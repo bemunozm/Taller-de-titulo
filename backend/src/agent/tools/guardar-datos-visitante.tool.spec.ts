@@ -154,7 +154,11 @@ describe('GuardarDatosVisitanteTool', () => {
       expect(VISITOR_DATA_MAX_LENGTHS.casa).toBe(
         columnLength('destinationHouse'),
       );
-      expect(VISITOR_DATA_MAX_LENGTHS.rut).toBe(columnLength('visitorRut'));
+      // El RUT dictado puede venir en palabras (hasta 120); lo que se guarda
+      // (RUT formateado o pasaporte de 6-12 caracteres) cabe en la columna.
+      expect(VISITOR_DATA_MAX_LENGTHS.rut).toBeGreaterThan(
+        columnLength('visitorRut'),
+      );
     });
   });
 });

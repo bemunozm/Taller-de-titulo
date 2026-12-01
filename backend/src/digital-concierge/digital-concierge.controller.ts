@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   Controller,
   ForbiddenException,
   Post,
@@ -22,6 +23,7 @@ import { ABRIR_ACCESO_TOOL_NAME } from '../agent/tools/abrir-acceso.tool';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { HouseNumberParamDto } from '../common/validation/house-number';
 import { DigitalConciergeService } from './services/digital-concierge.service';
+import { LiveSidebandService } from './services/live-sideband.service';
 import type { HouseContext } from './house-context';
 import {
   StartSessionDto,
@@ -73,6 +75,7 @@ export class DigitalConciergeController {
     private readonly toolDispatcher: ToolDispatcherService,
     private readonly toolRegistry: ToolRegistryService,
     private readonly authorizedContextFactory: AuthorizedContextFactory,
+    private readonly sideband: LiveSidebandService,
   ) {}
 
   /**
@@ -230,6 +233,17 @@ export class DigitalConciergeController {
       );
     }
 
+    // Una sesión con llamada Live activa ejecuta SUS tools en el backend por
+    // el sideband; permitir esta ruta en paralelo duplicaría efectos (notificar,
+    // finalizar). 409 (no 403): la credencial es válida, es el estado de la
+    // sesión el que lo impide. Va tras la verificación de dueño para no revelar
+    // el estado de sesiones ajenas.
+    if (this.sideband.hasCall(sessionId)) {
+      throw new ConflictException(
+        'La sesión tiene una llamada de voz activa: las herramientas las ejecuta el servidor',
+      );
+    }
+
     const ctx: AuthorizedContext = {
       ...this.authorizedContextFactory.fromRequest(req),
       sessionId,
@@ -283,6 +297,16 @@ export class DigitalConciergeController {
     } else {
       const ctx = this.authorizedContextFactory.fromRequest(req);
       await this.conciergeService.findSessionForTenant(sessionId, ctx);
+    }
+
+    // Con llamada Live activa, el cierre lo hace el sideband (manda
+    // `session.close` a OpenAI y cierra la sesión al confirmarse).
+    if (this.sideband.hasCall(sessionId)) {
+      await this.sideband.end(sessionId, dto.finalStatus);
+      return await this.conciergeService.getEndSummary(
+        sessionId,
+        dto.finalStatus,
+      );
     }
 
     return await this.conciergeService.endSession(sessionId, dto.finalStatus);

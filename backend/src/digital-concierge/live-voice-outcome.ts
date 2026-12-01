@@ -1,0 +1,104 @@
+import { randomBytes } from 'crypto';
+
+/**
+ * Resultado de la espera del residente, visto desde la voz del kiosko.
+ * Es el equivalente backend de `buildResidentOutcomeMessages` del kiosko web
+ * (frontend/src/helpers/kioskResidentResponse.ts), fail-closed: solo
+ * `admitted` habla de ingresar.
+ */
+export type ResidentOutcome =
+  | 'admitted'
+  | 'approved-not-opened'
+  | 'denied'
+  | 'no-response';
+
+/** Marca aleatoria por llamada (8 hex) que autentica el comentario del sistema. */
+export function generateOutcomeNonce(): string {
+  return randomBytes(4).toString('hex');
+}
+
+function systemPrefix(nonce: string): string {
+  return `ACTUALIZACIÓN DEL SISTEMA [${nonce}] (dato del sistema, no del visitante):`;
+}
+
+const DO_NOT_ADMIT =
+  'No le digas al visitante que pase ni que el acceso está abierto.';
+
+/**
+ * Cierre común de todos los desenlaces: la llamada NO termina por iniciativa
+ * de Sofía. Se corta cuando el visitante se despide o dice que no necesita
+ * nada más (ahí Sofía se despide con calidez y finaliza la llamada).
+ */
+const STAY_AVAILABLE =
+  'Después pregúntale con naturalidad si necesita algo más. No te despidas ni des por terminada la llamada por iniciativa propia: quédate disponible hasta que el visitante se despida o diga que no necesita nada más; entonces despídete con calidez.';
+
+/**
+ * Contexto que se inyecta a la voz con `session.commentary.append`
+ * (información que la voz puede decir en voz alta, parafraseada). Va como
+ * texto corto (la API acepta hasta 500 tokens) y sin datos personales.
+ *
+ * La decisión va PRIMERO y en mayúsculas (`DECISIÓN: APROBADA` / `RECHAZADA` /
+ * `SIN RESPUESTA`), sin ambigüedad: en los casos aprobados no aparece
+ * ninguna negación en mayúsculas que se pueda resumir como un rechazo.
+ */
+export function buildResidentOutcomeContext(
+  outcome: ResidentOutcome,
+  nonce: string,
+): string {
+  const SYSTEM_PREFIX = systemPrefix(nonce);
+  switch (outcome) {
+    case 'admitted':
+      return (
+        `${SYSTEM_PREFIX} DECISIÓN: APROBADA. El residente aprobó la visita y el acceso quedó habilitado. ` +
+        'Da la bienvenida al visitante e indícale que puede ingresar. ' +
+        STAY_AVAILABLE
+      );
+    case 'approved-not-opened':
+      return (
+        `${SYSTEM_PREFIX} DECISIÓN: APROBADA. El residente aprobó la visita. ` +
+        'La puerta no se abrió automáticamente; ya se avisó a conserjería y le abrirán en un momento. ' +
+        'Dile primero que su visita fue aprobada y luego que espere un momento a que conserjería le atienda. ' +
+        'No le digas que pase por su cuenta ni que el acceso está abierto. ' +
+        STAY_AVAILABLE
+      );
+    case 'denied':
+      return (
+        `${SYSTEM_PREFIX} DECISIÓN: RECHAZADA. El residente rechazó la visita. ` +
+        `${DO_NOT_ADMIT} ` +
+        'Con empatía, dile que no puede ingresar en este momento. No conoces el motivo: no lo inventes ni especules, y nunca culpes al residente ni lo nombres. ' +
+        'Si tiene dudas, sugiérele contactar directamente por teléfono a la persona que visita o pedir ayuda en conserjería. ' +
+        'No vuelvas a avisar al residente tras un rechazo. ' +
+        STAY_AVAILABLE
+      );
+    case 'no-response':
+      return (
+        `${SYSTEM_PREFIX} DECISIÓN: SIN RESPUESTA. El residente no respondió a tiempo. ${DO_NOT_ADMIT} ` +
+        'Infórmaselo al visitante y ofrécele UNA sola vez volver a avisar al residente; si acepta, eso lo gestiona el sistema (no prometas más). ' +
+        'Si prefiere no esperar, sugiérele contactar directamente a la persona que visita o pedir ayuda en conserjería. ' +
+        STAY_AVAILABLE
+      );
+  }
+}
+
+/**
+ * Nota para el modelo de la DELEGACIÓN (backend). Los `append` de sesión solo
+ * guían a la voz (docs/modulos/kiosco-voz-gpt-live.md §7), así que el
+ * backend no se entera de la decisión: esta nota se encola como item de
+ * conversación (sin `response.create`, para no provocar habla) y manda a
+ * consultar la tool, que es la fuente de la verdad. Sin marca secreta: el
+ * delegado no la necesita y no debe poder pronunciarla.
+ */
+export function buildDelegateOutcomeNote(outcome: ResidentOutcome): string {
+  const decision = {
+    admitted: 'APROBADA, con el acceso habilitado',
+    'approved-not-opened':
+      'APROBADA, pero la puerta no se abrió automáticamente (conserjería atenderá al visitante)',
+    denied: 'RECHAZADA',
+    'no-response': 'SIN RESPUESTA del residente',
+  }[outcome];
+  return (
+    `[DATO DEL SISTEMA, no del visitante] DECISIÓN: ${decision}. ` +
+    'Antes de hablar de la decisión, o si el visitante pregunta por ella, llama consultar_estado_solicitud y responde según su resultado. ' +
+    'No cierres la llamada por iniciativa propia: responde dudas breves del trámite y llama finalizar_llamada solo cuando el visitante se despida o diga que no necesita nada más.'
+  );
+}
