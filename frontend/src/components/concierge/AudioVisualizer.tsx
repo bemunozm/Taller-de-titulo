@@ -3,9 +3,11 @@ import { useEffect, useRef } from 'react';
 interface AudioVisualizerProps {
   isActive: boolean;
   state?: 'listening' | 'speaking' | 'idle';
+  /** Franja baja y sin texto (el estado ya se lee en otro lado): para pantallas sin scroll. */
+  compact?: boolean;
 }
 
-export function AudioVisualizer({ isActive, state = 'idle' }: AudioVisualizerProps) {
+export function AudioVisualizer({ isActive, state = 'idle', compact = false }: AudioVisualizerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const animationRef = useRef<number | undefined>(undefined);
   const timeRef = useRef<number>(0);
@@ -155,19 +157,23 @@ export function AudioVisualizer({ isActive, state = 'idle' }: AudioVisualizerPro
 
   return (
     <div className="w-full">
-      <div className="bg-white dark:bg-zinc-900 rounded-xl shadow-inner border border-zinc-200 dark:border-zinc-800 p-4 overflow-hidden">
+      <div
+        className={`bg-white dark:bg-zinc-900 rounded-xl shadow-inner border border-zinc-200 dark:border-zinc-800 overflow-hidden ${compact ? 'p-1.5' : 'p-4'}`}
+      >
         <canvas
           ref={canvasRef}
           width={1200}
           height={100}
-          className="w-full h-[100px]"
+          className={compact ? 'w-full h-9' : 'w-full h-[100px]'}
         />
       </div>
-      <div className="text-center mt-3">
-        <p className={`text-sm font-medium transition-colors ${getStatusColor()}`}>
-          {getStatusText()}
-        </p>
-      </div>
+      {!compact && (
+        <div className="text-center mt-3">
+          <p className={`text-sm font-medium transition-colors ${getStatusColor()}`}>
+            {getStatusText()}
+          </p>
+        </div>
+      )}
     </div>
   );
 }

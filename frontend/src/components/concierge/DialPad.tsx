@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { BackspaceIcon, PhoneIcon } from '@heroicons/react/24/outline';
 import { Heading } from '@/components/ui/Heading';
-import { Text } from '@/components/ui/Text';
 
 interface DialPadProps {
   onCall: (houseNumber: string) => void;
@@ -11,8 +10,9 @@ interface DialPadProps {
 /**
  * Componente de teclado numérico tipo citófono
  * Permite ingresar el número de casa antes de iniciar la llamada.
- * Pensado para un kiosko vertical: teclas altas y anchas (se aprietan con el
- * pulgar de pie) y todo el teclado a la vista sin desplazarse.
+ * Pensado para un kiosko vertical sin scroll: ocupa el alto que le deja la
+ * pantalla (el padre es una columna de altura fija) y las teclas se reparten
+ * ese alto, nunca bajo 48 px.
  */
 export function DialPad({ onCall, disabled = false }: DialPadProps) {
   const [input, setInput] = useState('');
@@ -47,26 +47,23 @@ export function DialPad({ onCall, disabled = false }: DialPadProps) {
   ];
 
   return (
-    <div className="w-full max-w-sm mx-auto">
+    <div className="mx-auto flex min-h-0 w-full max-w-sm flex-1 flex-col">
       {/* Header */}
-      <div className="text-center mb-4">
-        <Heading level={2} className="mb-1">
+      <div className="mb-2 shrink-0 text-center">
+        <Heading level={2} className="text-xl/7!">
           Marcar Casa/Departamento
         </Heading>
-        <Text>
-          Ingresa el número o código de la casa que deseas visitar
-        </Text>
       </div>
 
       {/* Display */}
-      <div className="bg-white dark:bg-zinc-900 rounded-2xl shadow-xl p-4 mb-4 border border-zinc-200 dark:border-zinc-800">
+      <div className="bg-white dark:bg-zinc-900 rounded-2xl shadow-xl p-2 mb-2 shrink-0 border border-zinc-200 dark:border-zinc-800">
         <div className="relative">
           <input
             type="text"
             value={input}
             readOnly
             placeholder="Ej: 15"
-            className="w-full text-center text-4xl font-mono font-bold text-zinc-950 dark:text-white bg-zinc-50 dark:bg-zinc-800 border-2 border-zinc-200 dark:border-zinc-700 rounded-xl py-3 px-14 focus:outline-none focus:border-blue-500 dark:focus:border-blue-400 transition-colors"
+            className="w-full text-center text-4xl font-mono font-bold text-zinc-950 dark:text-white bg-zinc-50 dark:bg-zinc-800 border-2 border-zinc-200 dark:border-zinc-700 rounded-xl py-2 px-14 focus:outline-none focus:border-blue-500 dark:focus:border-blue-400 transition-colors"
           />
           {input && (
             <button
@@ -81,8 +78,8 @@ export function DialPad({ onCall, disabled = false }: DialPadProps) {
       </div>
 
       {/* Teclado Numérico */}
-      <div className="bg-white dark:bg-zinc-900 rounded-2xl shadow-xl p-3 border border-zinc-200 dark:border-zinc-800">
-        <div className="grid grid-cols-3 gap-3">
+      <div className="flex min-h-0 flex-1 flex-col rounded-2xl border border-zinc-200 bg-white p-2 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="grid min-h-0 flex-1 grid-cols-3 grid-rows-[repeat(4,minmax(3rem,1fr))] gap-2">
           {buttons.map((btn) => {
             const isNumber = btn.type === 'number';
             const isClear = btn.value === 'clear';
@@ -99,7 +96,7 @@ export function DialPad({ onCall, disabled = false }: DialPadProps) {
             };
 
             // Estilos base para números
-            let buttonClass = "h-[4.25rem] bg-gradient-to-br active:scale-95 border rounded-xl font-bold shadow-sm hover:shadow-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100";
+            let buttonClass = "h-full min-h-12 bg-gradient-to-br active:scale-95 border rounded-xl font-bold shadow-sm hover:shadow-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100";
             
             if (isNumber) {
               buttonClass += " from-zinc-50 to-zinc-100 dark:from-zinc-800 dark:to-zinc-700 hover:from-zinc-100 hover:to-zinc-200 dark:hover:from-zinc-700 dark:hover:to-zinc-600 border-zinc-200 dark:border-zinc-600 text-3xl text-zinc-900 dark:text-white";

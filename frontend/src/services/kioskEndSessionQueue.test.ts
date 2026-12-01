@@ -191,3 +191,42 @@ describe('KioskEndSessionQueue.flush', () => {
     expect(queue.size).toBe(10)
   })
 })
+
+describe('cierre de sesiones de voz (gpt-live)', () => {
+  it('endVoiceOrQueue llama a endVoiceSession; ante la red, encola y reintenta con la misma ruta de voz', async () => {
+    const endVoice = vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValueOnce(networkError())
+    const endLegacy = vi.spyOn(ConciergeAPI, 'endSession').mockResolvedValue(END_RESPONSE)
+
+    await queue.endVoiceOrQueue('v-1')
+    expect(queue.size).toBe(1)
+
+    endVoice.mockResolvedValue(undefined)
+    await vi.advanceTimersByTimeAsync(KIOSK_END_QUEUE_RETRY_MS)
+
+    expect(endVoice).toHaveBeenCalledTimes(2)
+    expect(endVoice).toHaveBeenLastCalledWith('v-1', 'completed')
+    expect(endLegacy).not.toHaveBeenCalled()
+    expect(queue.size).toBe(0)
+  })
+
+  it('el motivo del cierre viaja en el primer intento y en el reintento encolado', async () => {
+    const endVoice = vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValueOnce(networkError())
+
+    await queue.endVoiceOrQueue('v-3', 'timeout')
+    expect(endVoice).toHaveBeenLastCalledWith('v-3', 'timeout')
+
+    endVoice.mockResolvedValue(undefined)
+    await vi.advanceTimersByTimeAsync(KIOSK_END_QUEUE_RETRY_MS)
+
+    expect(endVoice).toHaveBeenCalledTimes(2)
+    expect(endVoice).toHaveBeenLastCalledWith('v-3', 'timeout')
+    expect(queue.size).toBe(0)
+  })
+
+  it('un error definitivo (409) se propaga y no se encola', async () => {
+    vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValueOnce(httpError(409))
+
+    await expect(queue.endVoiceOrQueue('v-2')).rejects.toBeDefined()
+    expect(queue.size).toBe(0)
+  })
+})

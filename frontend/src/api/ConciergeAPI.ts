@@ -1,5 +1,6 @@
 import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import api from '@/lib/axios';
+import { KIOSK_VOICE_START_REQUEST_TIMEOUT_MS } from '@/helpers/kioskTimings';
 import { kioskCredentialStore, type KioskCredential } from '@/services/kioskCredentialStore';
 
 export interface ConciergeSessionResponse {
@@ -41,6 +42,75 @@ export interface RealtimeToolDefinition {
 export interface AgentConfigResponse {
   instructions: string;
   tools: RealtimeToolDefinition[];
+}
+
+/** `POST /concierge/voice/sessions` (voz gpt-live-1: el backend media el SDP). */
+export interface StartVoiceSessionRequest {
+  houseNumber: string;
+  sdpOffer: string;
+  socketId?: string;
+}
+
+export interface StartVoiceSessionResponse {
+  sessionId: string;
+  sdpAnswer: string;
+  maxCallSeconds: number;
+}
+
+/** Motivo con el que el kiosko cierra la sesión de voz (`POST .../end`). */
+export type VoiceEndReason = 'completed' | 'cancelled' | 'timeout';
+
+export type VoiceCallEndReason = 'finalized' | 'timeout' | 'closed' | 'error';
+
+/**
+ * Payload del evento de socket `concierge:voice_event` (namespace `/hub`).
+ * `tool_result.result` conserva la forma que devolvía `execute-tool`.
+ */
+export type ConciergeVoiceEvent =
+  | { type: 'tool_result'; sessionId: string; tool: string; result: ToolExecutionResponse }
+  | { type: 'awaiting_resident'; sessionId: string; waiting: boolean }
+  | { type: 'call_ended'; sessionId: string; reason: VoiceCallEndReason };
+
+export const CONCIERGE_VOICE_EVENT = 'concierge:voice_event';
+
+const VOICE_END_REASONS: readonly string[] = ['finalized', 'timeout', 'closed', 'error'];
+
+/** Valida el payload del socket: lo que no cumple el contrato se descarta. */
+export function parseConciergeVoiceEvent(payload: unknown): ConciergeVoiceEvent | null {
+  if (typeof payload !== 'object' || payload === null) {
+    return null;
+  }
+  const event = payload as Record<string, unknown>;
+  if (typeof event.sessionId !== 'string') {
+    return null;
+  }
+  switch (event.type) {
+    case 'tool_result': {
+      const result = event.result;
+      if (typeof event.tool !== 'string' || typeof result !== 'object' || result === null) {
+        return null;
+      }
+      if (typeof (result as Record<string, unknown>).success !== 'boolean') {
+        return null;
+      }
+      return {
+        type: 'tool_result',
+        sessionId: event.sessionId,
+        tool: event.tool,
+        result: result as ToolExecutionResponse,
+      };
+    }
+    case 'awaiting_resident':
+      return typeof event.waiting === 'boolean'
+        ? { type: 'awaiting_resident', sessionId: event.sessionId, waiting: event.waiting }
+        : null;
+    case 'call_ended':
+      return typeof event.reason === 'string' && VOICE_END_REASONS.includes(event.reason)
+        ? { type: 'call_ended', sessionId: event.sessionId, reason: event.reason as VoiceCallEndReason }
+        : null;
+    default:
+      return null;
+  }
 }
 
 export interface EndSessionRequest {
@@ -286,6 +356,25 @@ export class ConciergeAPI {
         metadata: navigator.userAgent,
         socketId,
       },
+    });
+  }
+
+  /** Abre la sesión de voz: el backend intercambia el SDP con OpenAI y devuelve el answer. */
+  static async startVoiceSession(request: StartVoiceSessionRequest): Promise<StartVoiceSessionResponse> {
+    return kioskRequest<StartVoiceSessionResponse>({
+      method: 'POST',
+      url: '/concierge/voice/sessions',
+      data: request,
+      timeout: KIOSK_VOICE_START_REQUEST_TIMEOUT_MS,
+    });
+  }
+
+  /** Cuelga la sesión de voz (204, idempotente); `reason` es el motivo del cierre. */
+  static async endVoiceSession(sessionId: string, reason: VoiceEndReason = 'completed'): Promise<void> {
+    await kioskRequest<unknown>({
+      method: 'POST',
+      url: `/concierge/voice/sessions/${encodeURIComponent(sessionId)}/end`,
+      data: { reason },
     });
   }
 

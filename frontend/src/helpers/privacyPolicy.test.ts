@@ -4,14 +4,11 @@ import indexCss from '../index.css?raw'
 import {
   THIRD_PARTY_FONT_PROVIDERS,
   DEFAULT_PRIVACY_CONTROLLER_NAME,
-  KIOSK_PRIVACY_NOTICE,
   PRIVACY_POLICY_SECTIONS,
   RETENTION_DAYS,
   RETENTION_RULES,
   formatRetention,
   getPrivacyController,
-  getPrivacyPolicyDisplayUrl,
-  getPrivacyPolicyUrl,
   getPrivacySection,
 } from './privacyPolicy'
 
@@ -70,15 +67,6 @@ describe('plazos de conservación (fuente única)', () => {
     }
   })
 
-  it('el aviso del kiosko usa el plazo de visitas', () => {
-    expect(KIOSK_PRIVACY_NOTICE).toContain(`se conservan ${RETENTION_DAYS.visits} días`)
-    expect(KIOSK_PRIVACY_NOTICE).toBe(
-      'Vas a hablar con Sofía, una asistente de inteligencia artificial. Para gestionar tu visita, tu voz se ' +
-        'procesa en tiempo real con un proveedor de IA (OpenAI, EE.UU.). Registramos tu nombre, RUT, teléfono, ' +
-        'patente y motivo, que se conservan 90 días.',
-    )
-  })
-
   it('formatRetention', () => {
     expect(formatRetention(30)).toBe('30 días')
     expect(formatRetention(1)).toBe('1 día')
@@ -108,15 +96,10 @@ describe('terceros que reciben la IP al cargar la app (fuentes)', () => {
   })
 })
 
-describe('secciones y URLs', () => {
+describe('secciones', () => {
   it('numera las 13 secciones en orden', () => {
     expect(PRIVACY_POLICY_SECTIONS).toHaveLength(13)
     expect(getPrivacySection('responsable')).toMatchObject({ number: '01', title: 'Responsable y contacto' })
     expect(getPrivacySection('version').number).toBe('13')
-  })
-
-  it('arma la URL absoluta (QR) y la corta legible de la política', () => {
-    expect(getPrivacyPolicyUrl('https://vigilia.example.cl')).toBe('https://vigilia.example.cl/privacy-policy')
-    expect(getPrivacyPolicyDisplayUrl('https://vigilia.example.cl')).toBe('vigilia.example.cl/privacy-policy')
   })
 })

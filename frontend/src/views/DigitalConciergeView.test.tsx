@@ -1,129 +1,142 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { kioskCredentialStore } from '@/services/kioskCredentialStore'
 import { kioskEndSessionQueue, KIOSK_END_QUEUE_RETRY_MS } from '@/services/kioskEndSessionQueue'
 import { RATE_LIMIT_MESSAGE } from '@/helpers/httpErrors'
 import {
+  KIOSK_CALL_ENDED_IDLE_MS,
+  KIOSK_CALL_MAX_MARGIN_MS,
   KIOSK_CALL_OFFLINE_GRACE_MS,
   KIOSK_CONNECTION_LOST_NOTICE_MS,
+  KIOSK_END_CALL_CONFIRM_MS,
   KIOSK_IDLE_RESET_MS,
+  KIOSK_SESSION_CLOSED_GRACE_MS,
+  KIOSK_TRANSCRIPT_TURN_GAP_MS,
   KIOSK_TRANSPORT_ERROR_GRACE_MS,
-  KIOSK_VOICE_CONNECT_TIMEOUT_MS,
   KIOSK_WATCHDOG_MS,
 } from '@/helpers/kioskTimings'
 import { KIOSK_SCREENSAVER_AFTER_MS } from '@/components/concierge/KioskScreensaver'
 import { KIOSK_PING_FAILURES_BEFORE_DOWN, KIOSK_PING_INTERVAL_MS, KIOSK_PING_RECHECK_MS, KIOSK_PING_RECOVERY_MS } from '@/hooks/kiosk/useKioskConnectivity'
 import { KIOSK_QR_RESULT_MS, KIOSK_QR_SCAN_TIMEOUT_MS } from '@/hooks/kiosk/useKioskQrRedeem'
-import { KIOSK_PRIVACY_NOTICE, KIOSK_PRIVACY_NOTICE_PARTS } from '@/helpers/privacyPolicy'
-import {
-  RESIDENT_APPROVAL_PROCESSING_LIMIT_MS,
-  RESIDENT_RESPONSE_MAX_WAIT_MS,
-  RESIDENT_RESPONSE_POLL_INTERVAL_MS,
-} from '@/helpers/residentResponseWatcher'
+import type { LiveVoiceCallbacks, LiveVoiceOptions } from '@/services/liveVoiceTransport'
 import { DigitalConciergeView } from './DigitalConciergeView'
 
-interface FakeTool {
-  name: string
-  execute: (input: unknown) => Promise<string>
+interface VoiceSessionInfo {
+  sessionId: string
+  sdpAnswer: string
+  maxCallSeconds: number
 }
 
-interface FakeRealtimeSession {
-  on: ReturnType<typeof vi.fn>
-  transport: { on: ReturnType<typeof vi.fn> }
-  connect: ReturnType<typeof vi.fn>
+interface FakeVoiceConnection {
+  session: VoiceSessionInfo
   close: ReturnType<typeof vi.fn>
-  sendMessage: ReturnType<typeof vi.fn>
 }
 
-// SDK de voz falso: registra las tools "delgadas" y las sesiones creadas.
-const realtime = vi.hoisted(() => ({
-  tools: [] as FakeTool[],
-  sessions: [] as FakeRealtimeSession[],
-  /** Si está definido, `session.connect()` falla con este error. */
+// Transporte WebRTC falso: registra las opciones (callbacks) y las conexiones abiertas.
+const voice = vi.hoisted(() => ({
+  options: [] as Array<{
+    negotiate: (sdpOffer: string) => Promise<unknown>
+    callbacks: Record<string, (...args: unknown[]) => void>
+    startTimeoutMs?: number
+    signal?: AbortSignal
+  }>,
+  connections: [] as FakeVoiceConnection[],
+  /** Si está definido, `connectLiveVoice` falla con este error tras negociar. */
   connectError: null as Error | null,
-  /** Si es true, `session.connect()` no termina nunca (voz que no conecta). */
-  connectHangs: false,
+  /** Si es true, `connectLiveVoice` negocia pero nunca llega a `session.started`. */
+  startHangs: false,
 }))
-vi.mock('@openai/agents/realtime', () => ({
-  RealtimeAgent: class {},
-  RealtimeSession: class {
-    on = vi.fn()
-    transport = { on: vi.fn() }
-    connect = vi.fn(async () => {
-      if (realtime.connectHangs) {
-        await new Promise(() => undefined)
+vi.mock('@/services/liveVoiceTransport', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/services/liveVoiceTransport')>()
+  return {
+    ...actual,
+    connectLiveVoice: vi.fn(async (options: LiveVoiceOptions<VoiceSessionInfo>) => {
+      voice.options.push({
+        negotiate: options.negotiate as (sdpOffer: string) => Promise<unknown>,
+        callbacks: options.callbacks as unknown as Record<string, (...args: unknown[]) => void>,
+        startTimeoutMs: options.startTimeoutMs,
+        signal: options.signal,
+      })
+      const session = await options.negotiate('offer-sdp')
+      if (voice.connectError) {
+        throw voice.connectError
       }
-      if (realtime.connectError) {
-        throw realtime.connectError
+      if (voice.startHangs) {
+        await new Promise((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => reject(new Error('Conexión de voz cancelada')))
+        })
       }
-    })
-    close = vi.fn()
-    sendMessage = vi.fn()
-    constructor() {
-      realtime.sessions.push(this)
-    }
-  },
-  tool: (config: FakeTool) => {
-    realtime.tools.push(config)
-    return config
-  },
-}))
+      const connection: FakeVoiceConnection = { session, close: vi.fn() }
+      voice.connections.push(connection)
+      return connection
+    }),
+  }
+})
 
 const apiMock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), request: vi.fn() }))
 vi.mock('@/lib/axios', () => ({ default: apiMock }))
 
-const socketMock = vi.hoisted(() => ({
-  connect: vi.fn(),
-  disconnect: vi.fn(),
-  getSocketId: vi.fn(() => 'hub-socket-1'),
-  on: vi.fn(() => () => undefined),
-}))
+const socketMock = vi.hoisted(() => {
+  const handlers = new Map<string, Set<(payload: unknown) => void>>()
+  return {
+    handlers,
+    connect: vi.fn(),
+    disconnect: vi.fn(),
+    getSocketId: vi.fn(() => 'hub-socket-1'),
+    on: vi.fn((event: string, handler: (payload: unknown) => void) => {
+      const set = handlers.get(event) ?? new Set()
+      set.add(handler)
+      handlers.set(event, set)
+      return () => {
+        set.delete(handler)
+      }
+    }),
+  }
+})
 vi.mock('@/services/KioskSocketService', () => ({ kioskSocket: socketMock }))
 
 const CREDENTIAL = { hubId: 'hub-kiosk-1', hubSecret: 'kiosk-secret' }
 /** En pantalla el hubId va enmascarado: solo sus últimos 4 caracteres. */
 const DEVICE_LABEL = 'Dispositivo ••••sk-1'
 const SESSION_ID = 'session-42'
-const POLL_MS = RESIDENT_RESPONSE_POLL_INTERVAL_MS
-const PENDING = { active: true, residentResponse: 'pending', entryRegistered: null, visitId: 'v-1' }
+const MAX_CALL_SECONDS = 300
 
 interface RequestConfig {
   url?: string
   data?: unknown
 }
 
-function toolDefinition(name: string) {
-  return { type: 'function', name, description: name, parameters: { type: 'object', properties: {} } }
-}
-
-/** Backend falso del kiosko; `status` decide qué devuelve cada consulta a /status. */
+/** Backend falso del kiosko. */
 interface BackendOptions {
-  notificado?: boolean
-  reenviado?: boolean
-  status?: () => unknown
-  /** Reemplaza la respuesta de agent-config (p. ej. un 429 o una promesa pendiente). */
-  agentConfig?: () => Promise<unknown>
-  /** `data` de una tool por nombre (tiene prioridad sobre las respuestas por defecto). */
+  /** Reemplaza la respuesta de `POST /concierge/voice/sessions` (p. ej. un 409 o una promesa pendiente). */
+  voiceStart?: () => Promise<unknown>
+  /** Duración máxima que informa el backend (por defecto 300 s). */
+  maxCallSeconds?: number
+  /** `data` de una tool por nombre, tal como la emite el backend en `tool_result`. */
   toolData?: Record<string, unknown>
   /** Respuesta de `GET /concierge/device` (el latido de conectividad); puede rechazar. */
   device?: () => Promise<unknown>
-  /** Respuesta de `/end`; puede rechazar. */
+  /** Respuesta de `/voice/sessions/:id/end`; puede rechazar. */
   end?: () => Promise<unknown>
   /** Respuesta de `/concierge/qr/redeem`; puede rechazar. */
   redeem?: (data: unknown) => Promise<unknown>
 }
 
+let currentToolData: Record<string, unknown> = {}
+
 function mockBackend({
-  notificado = true,
-  reenviado = true,
-  status = (): unknown => PENDING,
-  agentConfig,
+  voiceStart,
+  maxCallSeconds = MAX_CALL_SECONDS,
   toolData = {},
   device,
   end,
   redeem,
 }: BackendOptions = {}) {
+  currentToolData = {
+    notificar_residente: { notificado: true, mensaje: 'ok' },
+    ...toolData,
+  }
   apiMock.request.mockImplementation(async ({ url = '', data }: RequestConfig) => {
     if (url === '/concierge/device') {
       return device ? device() : { data: { hubId: CREDENTIAL.hubId, type: 'web-kiosk', organizationId: 'org-1' } }
@@ -131,46 +144,13 @@ function mockBackend({
     if (url === '/concierge/qr/redeem') {
       return redeem ? redeem(data) : { data: { status: 'granted', access: 'pedestrian', doorOpened: true } }
     }
-    if (url === '/concierge/session/start') {
-      return { data: { sessionId: SESSION_ID, ephemeralToken: 'ephemeral', expiresAt: '' } }
+    if (url === '/concierge/voice/sessions') {
+      return voiceStart
+        ? voiceStart()
+        : { data: { sessionId: SESSION_ID, sdpAnswer: 'answer-sdp', maxCallSeconds } }
     }
-    if (url.startsWith('/concierge/agent-config/') && agentConfig) {
-      return agentConfig()
-    }
-    if (url.startsWith('/concierge/agent-config/')) {
-      return {
-        data: {
-          instructions: 'prompt',
-          tools: [
-            toolDefinition('buscar_residente'),
-            toolDefinition('notificar_residente'),
-            toolDefinition('reenviar_notificacion'),
-            toolDefinition('finalizar_llamada'),
-          ],
-        },
-      }
-    }
-    if (url.endsWith('/execute-tool')) {
-      const toolName = (data as { toolName: string }).toolName
-      if (toolName in toolData) {
-        return { data: { success: true, data: toolData[toolName] } }
-      }
-      if (toolName === 'notificar_residente') {
-        return { data: { success: true, data: { notificado, mensaje: 'ok' } } }
-      }
-      if (toolName === 'reenviar_notificacion') {
-        return { data: { success: true, data: { reenviado, mensaje: 'ok' } } }
-      }
-      return { data: { success: true, data: {} } }
-    }
-    if (url.endsWith('/status')) {
-      return { data: status() }
-    }
-    if (url.endsWith('/end')) {
-      if (end) {
-        return end()
-      }
-      return { data: { sessionId: SESSION_ID, status: 'completed', duration: 1, visitCreated: true } }
+    if (url.startsWith('/concierge/voice/sessions/') && url.endsWith('/end')) {
+      return end ? end() : { data: undefined, status: 204 }
     }
     throw new Error(`URL inesperada: ${url}`)
   })
@@ -180,6 +160,13 @@ function requestsTo(suffix: string): RequestConfig[] {
   return apiMock.request.mock.calls
     .map(([config]) => config as RequestConfig)
     .filter((config) => (config.url ?? '').endsWith(suffix))
+}
+
+const END_URL = `/concierge/voice/sessions/${SESSION_ID}/end`
+
+/** Motivos (`data.reason`) con los que se llamó a `/end`. */
+function endReasons(): unknown[] {
+  return requestsTo('/end').map((config) => (config.data as { reason?: unknown } | undefined)?.reason)
 }
 
 /** Avanza el reloj falso y vacía las promesas pendientes dentro de `act`. */
@@ -192,16 +179,21 @@ async function flush(ms = 0): Promise<void> {
   })
 }
 
-/** Marca la casa 1 y pulsa "Llamar": queda en el aviso de privacidad (sin render). */
+/** Marca la casa 1 y pulsa "Llamar": la llamada parte de inmediato (sin render). */
 function pressCall(): void {
   fireEvent.click(screen.getByRole('button', { name: 'Número 1' }))
   fireEvent.click(screen.getByRole('button', { name: 'Llamar' }))
 }
 
-/** Marca la casa 1, pulsa "Llamar" y acepta el aviso de privacidad (sin render). */
+/** Cuelga como el visitante: "Terminar llamada" pide confirmar y "Sí, terminar" cuelga. */
+function hangUp(): void {
+  fireEvent.click(screen.getByRole('button', { name: /Terminar llamada/ }))
+  fireEvent.click(screen.getByRole('button', { name: 'Sí, terminar' }))
+}
+
+/** Marca la casa 1, pulsa "Llamar" y deja correr la conexión (sin render). */
 async function dialHouse(): Promise<void> {
   pressCall()
-  fireEvent.click(screen.getByRole('button', { name: 'Continuar' }))
   await flush()
   await flush()
 }
@@ -210,13 +202,13 @@ function getUserMediaMock(): ReturnType<typeof vi.fn> {
   return navigator.mediaDevices.getUserMedia as unknown as ReturnType<typeof vi.fn>
 }
 
-/** Marca la casa 1, inicia la llamada y espera a que la sesión de voz conecte. */
-async function startCall(): Promise<FakeRealtimeSession> {
+/** Marca la casa 1, inicia la llamada y espera a que la voz conecte. */
+async function startCall(): Promise<FakeVoiceConnection> {
   render(<DigitalConciergeView />)
   await dialHouse()
-  const session = realtime.sessions[0]
-  expect(session.connect).toHaveBeenCalled()
-  return session
+  const connection = voice.connections[0]
+  expect(connection).toBeDefined()
+  return connection
 }
 
 function httpError(status: number): AxiosError {
@@ -225,18 +217,31 @@ function httpError(status: number): AxiosError {
   return new AxiosError(`Request failed with status code ${status}`, 'ERR_BAD_REQUEST', config, undefined, response)
 }
 
-async function runTool(name: string): Promise<void> {
-  const tool = realtime.tools.find((candidate) => candidate.name === name)
-  expect(tool).toBeDefined()
-  await act(async () => {
-    await tool?.execute({})
+/** Emite un evento `concierge:voice_event` por el socket del kiosko. */
+function emitVoiceEvent(payload: Record<string, unknown>): void {
+  act(() => {
+    socketMock.handlers.get('concierge:voice_event')?.forEach((handler) => handler({ sessionId: SESSION_ID, ...payload }))
   })
 }
 
-function lastAgentInstruction(session: FakeRealtimeSession): string {
-  const calls = session.sendMessage.mock.calls
-  const message = calls[calls.length - 1]?.[0] as { content: Array<{ text: string }> } | undefined
-  return message?.content[0]?.text ?? ''
+/** El backend ejecutó una tool: llega `tool_result` con el mismo JSON que devolvía execute-tool. */
+function runTool(name: string): void {
+  emitVoiceEvent({ type: 'tool_result', tool: name, result: { success: true, data: currentToolData[name] ?? {} } })
+}
+
+function emitCallEnded(reason: 'finalized' | 'timeout' | 'closed' | 'error'): void {
+  emitVoiceEvent({ type: 'call_ended', reason })
+}
+
+/** Respuesta del residente por `visitor:response:<id>` (solo se muestra). */
+function emitResidentResponse(payload: Record<string, unknown>): void {
+  act(() => {
+    socketMock.handlers.get(`visitor:response:${SESSION_ID}`)?.forEach((handler) => handler({ sessionId: SESSION_ID, ...payload }))
+  })
+}
+
+function voiceCallbacks(): LiveVoiceCallbacks {
+  return voice.options[0].callbacks as unknown as LiveVoiceCallbacks
 }
 
 beforeEach(() => {
@@ -244,10 +249,11 @@ beforeEach(() => {
   vi.clearAllMocks()
   kioskEndSessionQueue.clear()
   Object.defineProperty(navigator, 'onLine', { configurable: true, value: true })
-  realtime.tools.length = 0
-  realtime.sessions.length = 0
-  realtime.connectError = null
-  realtime.connectHangs = false
+  voice.options.length = 0
+  voice.connections.length = 0
+  voice.connectError = null
+  voice.startHangs = false
+  socketMock.handlers.clear()
   window.localStorage.clear()
   kioskCredentialStore.clear()
   Object.defineProperty(navigator, 'mediaDevices', {
@@ -320,7 +326,7 @@ describe('DigitalConciergeView: desemparejar (gesto de operador + secret)', () =
 
   it('el panel abierto se cierra al empezar una llamada y no reaparece al volver al teclado', async () => {
     kioskCredentialStore.save(CREDENTIAL)
-    mockBackend({ agentConfig: () => Promise.reject(httpError(429)) })
+    mockBackend({ voiceStart: () => Promise.reject(httpError(429)) })
     render(<DigitalConciergeView />)
 
     pressDeviceId(3_000)
@@ -373,81 +379,31 @@ describe('DigitalConciergeView: desemparejar (gesto de operador + secret)', () =
   })
 })
 
-describe('DigitalConciergeView: aviso de privacidad antes del micrófono (Ley 21.719)', () => {
+describe('DigitalConciergeView: marcar la casa', () => {
   beforeEach(() => {
     kioskCredentialStore.save(CREDENTIAL)
   })
 
-  it('al marcar la casa muestra el aviso (§5.2) y NO pide el micrófono ni crea sesión', async () => {
+  it('Llamar pide el micrófono y crea la sesión de inmediato, sin pantalla intermedia', async () => {
     mockBackend()
     render(<DigitalConciergeView />)
 
     pressCall()
-    await flush()
-
-    const notice = screen.getByRole('region', { name: 'Antes de hablar con Sofía' })
-    for (const part of KIOSK_PRIVACY_NOTICE_PARTS) {
-      expect(notice).toHaveTextContent(part)
-    }
-    expect(notice).toHaveTextContent('OpenAI, EE.UU.')
-    expect(notice).toHaveTextContent('90 días')
-    expect(notice).toHaveAccessibleDescription(KIOSK_PRIVACY_NOTICE)
-    // QR con la URL absoluta de la política + URL corta legible.
-    expect(within(notice).getByRole('img', { name: 'Código QR del aviso de privacidad' })).toBeInTheDocument()
-    expect(notice).toHaveTextContent(`${window.location.host}/privacy-policy`)
-    expect(screen.getByRole('heading', { name: 'Antes de hablar con Sofía' })).toHaveFocus()
-
-    expect(getUserMediaMock()).not.toHaveBeenCalled()
-    expect(requestsTo('/concierge/session/start')).toHaveLength(0)
-    expect(screen.queryByRole('heading', { name: 'Marcar Casa/Departamento' })).not.toBeInTheDocument()
-  })
-
-  it('Cancelar vuelve al teclado sin pedir el micrófono ni crear sesión', async () => {
-    mockBackend()
-    render(<DigitalConciergeView />)
-
-    pressCall()
-    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }))
-    await flush()
-
-    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Continuar' })).not.toBeInTheDocument()
     expect(screen.queryByRole('region', { name: 'Antes de hablar con Sofía' })).not.toBeInTheDocument()
-    expect(getUserMediaMock()).not.toHaveBeenCalled()
-    expect(apiMock.request).not.toHaveBeenCalled()
-    expect(realtime.sessions).toHaveLength(0)
-  })
-
-  it('Escape equivale a Cancelar', async () => {
-    mockBackend()
-    render(<DigitalConciergeView />)
-
-    pressCall()
-    fireEvent.keyDown(document, { key: 'Escape' })
-    await flush()
-
-    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
-    expect(getUserMediaMock()).not.toHaveBeenCalled()
-    expect(apiMock.request).not.toHaveBeenCalled()
-  })
-
-  it('Continuar pide el micrófono y recién ahí crea la sesión', async () => {
-    mockBackend()
-    render(<DigitalConciergeView />)
-
-    pressCall()
-    expect(getUserMediaMock()).not.toHaveBeenCalled()
-
-    fireEvent.click(screen.getByRole('button', { name: 'Continuar' }))
-    await flush()
-    await flush()
-
     expect(getUserMediaMock()).toHaveBeenCalledTimes(1)
-    expect(getUserMediaMock()).toHaveBeenCalledWith({ audio: true })
-    expect(requestsTo('/concierge/session/start')).toHaveLength(1)
-    expect(realtime.sessions[0].connect).toHaveBeenCalled()
+    expect(getUserMediaMock()).toHaveBeenCalledWith({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    })
+
+    await flush()
+    await flush()
+
+    expect(requestsTo('/concierge/voice/sessions')).toHaveLength(1)
+    expect(voice.connections[0]).toBeDefined()
   })
 
-  it('micrófono denegado tras Continuar: vuelve al teclado con el error y sin sesión', async () => {
+  it('micrófono denegado al marcar: vuelve al teclado con el error y sin sesión', async () => {
     mockBackend()
     getUserMediaMock().mockRejectedValueOnce(new Error('NotAllowedError'))
     render(<DigitalConciergeView />)
@@ -457,9 +413,10 @@ describe('DigitalConciergeView: aviso de privacidad antes del micrófono (Ley 21
     expect(screen.getByRole('alert')).toHaveTextContent('No se pudo acceder al micrófono')
     expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
     expect(apiMock.request).not.toHaveBeenCalled()
+    expect(voice.connections).toHaveLength(0)
   })
 
-  it('Cancelar mientras el navegador pide el permiso: no abre la sesión', async () => {
+  it('mientras el navegador pide el permiso no se crea la sesión; al concederlo, sí', async () => {
     mockBackend()
     let grantMicrophone: (stream: unknown) => void = () => undefined
     getUserMediaMock().mockImplementationOnce(
@@ -471,72 +428,387 @@ describe('DigitalConciergeView: aviso de privacidad antes del micrófono (Ley 21
     render(<DigitalConciergeView />)
 
     pressCall()
-    fireEvent.click(screen.getByRole('button', { name: 'Continuar' }))
     await flush()
-    expect(screen.getByRole('button', { name: 'Conectando…' })).toBeDisabled()
+    expect(requestsTo('/concierge/voice/sessions')).toHaveLength(0)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }))
     grantMicrophone({ getTracks: () => [] })
     await flush()
     await flush()
 
-    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
-    expect(apiMock.request).not.toHaveBeenCalled()
-    expect(realtime.sessions).toHaveLength(0)
+    expect(requestsTo('/concierge/voice/sessions')).toHaveLength(1)
   })
 
-  it('"Ver aviso de privacidad" abre la política dentro del kiosko, sin enlaces que saquen de la pantalla', async () => {
-    mockBackend()
-    render(<DigitalConciergeView />)
-
-    pressCall()
-    fireEvent.click(screen.getByRole('button', { name: 'Ver aviso de privacidad' }))
-    await flush()
-
-    const dialog = screen.getByRole('dialog', { name: 'Aviso de privacidad' })
-    expect(within(dialog).getByRole('heading', { name: 'Proveedores que tratan datos por encargo' })).toBeInTheDocument()
-    expect(dialog).toHaveTextContent('OpenAI')
-    expect(within(dialog).queryAllByRole('link')).toHaveLength(0)
-
-    // Con la política abierta, Escape cierra el diálogo y no cancela la llamada.
-    fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape' })
-    await flush(500)
-    expect(screen.queryByRole('dialog', { name: 'Aviso de privacidad' })).not.toBeInTheDocument()
-    expect(screen.getByRole('region', { name: 'Antes de hablar con Sofía' })).toBeInTheDocument()
-    expect(getUserMediaMock()).not.toHaveBeenCalled()
-  })
-
-  it('el teclado también enlaza el aviso de privacidad (y "Cerrar" vuelve al teclado)', async () => {
-    render(<DigitalConciergeView />)
-
-    fireEvent.click(screen.getByRole('button', { name: 'Aviso de privacidad' }))
-    await flush()
-    const dialog = screen.getByRole('dialog', { name: 'Aviso de privacidad' })
-
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cerrar' }))
-    await flush(500)
-    expect(screen.queryByRole('dialog', { name: 'Aviso de privacidad' })).not.toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
-  })
 })
 
-describe('DigitalConciergeView: sesión del backend huérfana y 429', () => {
+describe('DigitalConciergeView: pantallas fijas (sin scroll)', () => {
   beforeEach(() => {
     kioskCredentialStore.save(CREDENTIAL)
   })
 
-  it('429 en agent-config tras crear la sesión: mensaje amable y la sesión se cierra (cancelled)', async () => {
-    mockBackend({ agentConfig: () => Promise.reject(httpError(429)) })
+  it('el inicio no tiene aviso de privacidad ni footer: solo caminos, teclado y el identificador del dispositivo', () => {
+    const { container } = render(<DigitalConciergeView />)
+
+    expect(screen.queryByRole('button', { name: 'Aviso de privacidad' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByText(/privacidad/i)).not.toBeInTheDocument()
+    expect(screen.getByRole('group', { name: '¿Cómo desea ingresar?' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Número 5' })).toBeInTheDocument()
+    expect(screen.getByText(DEVICE_LABEL)).toBeInTheDocument()
+
+    // Raíz del kiosko: altura de viewport dinámico y sin scroll de página.
+    expect(container.firstElementChild).toHaveClass('h-dvh', 'overflow-hidden')
+    expect(container.firstElementChild).not.toHaveClass('overflow-y-auto')
+  })
+
+  it('el panel de desemparejar abre superpuesto (no agrega alto a la pantalla)', () => {
+    render(<DigitalConciergeView />)
+
+    const deviceId = screen.getByText(DEVICE_LABEL)
+    fireEvent.pointerDown(deviceId)
+    act(() => {
+      vi.advanceTimersByTime(3_000)
+    })
+    fireEvent.pointerUp(deviceId)
+
+    const panel = screen.getByRole('heading', { name: 'Desemparejar este kiosko' }).closest('section')
+    expect(panel?.parentElement).toHaveClass('fixed', 'inset-0')
+  })
+
+  it('la vista QR también es de pantalla fija', () => {
+    const { container } = render(<DigitalConciergeView />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tengo un código QR' }))
+
+    expect(screen.getByRole('heading', { name: 'Acerque su código QR' })).toBeInTheDocument()
+    expect(container.firstElementChild).toHaveClass('h-dvh', 'overflow-hidden')
+  })
+
+  it('la llamada muestra a la vez casa, estado, transcripción con scroll propio y datos recopilados', async () => {
+    mockBackend({
+      toolData: {
+        guardar_datos_visitante: {
+          saved: { nombre: 'Ana Pérez', rut: '12.345.678-5', telefono: '+56911112222', patente: 'abcd12', motivo: 'Entrega' },
+        },
+      },
+    })
+    await startCall()
+    expect(document.querySelector('.h-dvh')).toHaveClass('overflow-hidden')
+
+    act(() => voiceCallbacks().onActivity?.('listening'))
+    act(() => voiceCallbacks().onTranscriptDelta?.({ speaker: 'visitor', delta: 'Hola, vengo a dejar un paquete' }))
+    runTool('guardar_datos_visitante')
+
+    // Estado de la llamada y casa marcada.
+    expect(screen.getByText('Casa 1')).toBeInTheDocument()
+    expect(screen.getByText('Escuchando...')).toBeInTheDocument()
+    expect(screen.getByText('Conectado')).toBeInTheDocument()
+
+    // Transcripción: el scroll es el de su lista, no el de la página.
+    const log = screen.getByRole('log', { name: 'Transcripción de la conversación' })
+    expect(log).toHaveClass('overflow-y-auto')
+    expect(within(log).getByText('Visitante')).toBeInTheDocument()
+    expect(within(log).getByText('Hola, vengo a dejar un paquete')).toBeInTheDocument()
+
+    // Datos recopilados: los cinco, en un bloque propio.
+    const data = screen.getByRole('region', { name: 'Datos del visitante' })
+    expect(within(data).getByText('Nombre')).toBeInTheDocument()
+    expect(within(data).getByText('RUT/Pasaporte')).toBeInTheDocument()
+    expect(within(data).getByText('Teléfono')).toBeInTheDocument()
+    expect(within(data).getByText('Vehículo')).toBeInTheDocument()
+    expect(within(data).getByText('Motivo de visita')).toBeInTheDocument()
+    expect(within(data).getByText('Ana Pérez')).toBeInTheDocument()
+    expect(within(data).getByText('12.345.678-5')).toBeInTheDocument()
+    expect(within(data).getByText('+56911112222')).toBeInTheDocument()
+    expect(within(data).getByText('ABCD12')).toBeInTheDocument()
+    expect(within(data).getByText('Entrega')).toBeInTheDocument()
+  })
+
+  it('con el residente notificado y sin respuesta, el estado dice que se espera al residente', async () => {
+    mockBackend()
+    await startCall()
+    expect(screen.queryByText('Esperando al residente')).not.toBeInTheDocument()
+
+    emitVoiceEvent({ type: 'awaiting_resident', waiting: true })
+
+    expect(screen.getByText('Esperando al residente')).toBeInTheDocument()
+  })
+})
+
+describe('DigitalConciergeView: llamada terminada, vuelta al inicio por inactividad', () => {
+  beforeEach(() => {
+    kioskCredentialStore.save(CREDENTIAL)
+  })
+
+  function say(delta: string): void {
+    act(() => voiceCallbacks().onTranscriptDelta?.({ speaker: 'visitor', delta }))
+  }
+
+  /** Cada forma en que termina una llamada; deja la vista en "Llamada terminada". */
+  const endCauses: Array<[string, () => Promise<void>]> = [
+    [
+      'el visitante la termina',
+      async () => {
+        hangUp()
+        await flush()
+      },
+    ],
+    [
+      'el backend cuelga (call_ended)',
+      async () => {
+        emitCallEnded('finalized')
+        await flush()
+      },
+    ],
+    [
+      'se cierra la sesión de voz',
+      async () => {
+        act(() => voiceCallbacks().onSessionClosed?.())
+        await flush(KIOSK_SESSION_CLOSED_GRACE_MS)
+      },
+    ],
+  ]
+
+  describe.each(endCauses)('cuando %s', (_cause, endCall) => {
+    it('queda en "Llamada terminada" con transcripción y datos, sin micrófono, y vuelve solo a los 15 s', async () => {
+      mockBackend({ toolData: { guardar_datos_visitante: { saved: { nombre: 'Ana Pérez' } } } })
+      await startCall()
+      say('Vengo a dejar un paquete')
+      runTool('guardar_datos_visitante')
+
+      await endCall()
+
+      expect(screen.getByText('Llamada terminada')).toBeInTheDocument()
+      expect(screen.getByText('Vengo a dejar un paquete')).toBeInTheDocument()
+      expect(screen.getByText('Ana Pérez')).toBeInTheDocument()
+      expect(document.querySelector('canvas')).toBeNull()
+      expect(screen.queryByRole('button', { name: /Terminar llamada/ })).not.toBeInTheDocument()
+
+      await flush(KIOSK_CALL_ENDED_IDLE_MS - 1)
+      expect(screen.getByText('Llamada terminada')).toBeInTheDocument()
+
+      await flush(1)
+      expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
+      expect(screen.queryByText('Vengo a dejar un paquete')).not.toBeInTheDocument()
+    })
+
+    it('un toque reinicia el plazo de 15 s', async () => {
+      mockBackend()
+      await startCall()
+      await endCall()
+
+      await flush(KIOSK_CALL_ENDED_IDLE_MS - 1_000)
+      fireEvent.pointerDown(document.body)
+      await flush(KIOSK_CALL_ENDED_IDLE_MS - 1)
+      expect(screen.getByText('Llamada terminada')).toBeInTheDocument()
+
+      await flush(1)
+      expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
+    })
+
+    it('"Volver al inicio" vuelve de inmediato', async () => {
+      mockBackend()
+      await startCall()
+      await endCall()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Volver al inicio' }))
+      await flush()
+
+      expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
+    })
+  })
+
+  it.each([
+    ['scroll', (el: HTMLElement) => fireEvent.scroll(el)],
+    ['wheel', (el: HTMLElement) => fireEvent.wheel(el)],
+    ['touchstart', (el: HTMLElement) => fireEvent.touchStart(el)],
+    ['keydown', (el: HTMLElement) => fireEvent.keyDown(el, { key: 'ArrowDown' })],
+  ])('un %s dentro de la transcripción reinicia el plazo', async (_name, interact) => {
+    mockBackend()
+    await startCall()
+    emitCallEnded('finalized')
+    await flush()
+    const log = screen.getByRole('log', { name: 'Transcripción de la conversación' })
+
+    await flush(KIOSK_CALL_ENDED_IDLE_MS - 1_000)
+    interact(log)
+    await flush(KIOSK_CALL_ENDED_IDLE_MS - 1)
+    expect(screen.getByText('Llamada terminada')).toBeInTheDocument()
+
+    await flush(1)
+    expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
+  })
+
+  it('no vuelve al inicio durante una llamada activa', async () => {
+    mockBackend()
+    await startCall()
+
+    await flush(KIOSK_CALL_ENDED_IDLE_MS * 3)
+
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
+    expect(screen.queryByText('Llamada terminada')).not.toBeInTheDocument()
+  })
+
+  it('no vuelve al inicio mientras se espera al residente', async () => {
+    mockBackend()
+    await startCall()
+    emitVoiceEvent({ type: 'awaiting_resident', waiting: true })
+
+    await flush(KIOSK_CALL_ENDED_IDLE_MS * 3)
+
+    expect(screen.getByText('Esperando al residente')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
+  })
+
+  it('si el visitante termina mientras se esperaba al residente, la respuesta queda sin respuesta', async () => {
+    mockBackend()
+    await startCall()
+    runTool('notificar_residente')
+    expect(screen.getByText('Pendiente')).toBeInTheDocument()
+
+    hangUp()
+    await flush()
+
+    expect(screen.queryByText('Pendiente')).not.toBeInTheDocument()
+    expect(screen.getByText('Sin respuesta')).toBeInTheDocument()
+  })
+})
+
+describe('DigitalConciergeView: terminar la llamada con confirmación', () => {
+  beforeEach(() => {
+    kioskCredentialStore.save(CREDENTIAL)
+  })
+
+  it('un solo toque no cuelga: pide confirmar y la llamada sigue viva', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    fireEvent.click(screen.getByRole('button', { name: /Terminar llamada/ }))
+    await flush()
+
+    expect(screen.getByText('¿Terminar la llamada?')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Sí, terminar' })).toBeInTheDocument()
+    expect(connection.close).not.toHaveBeenCalled()
+    expect(requestsTo('/end')).toHaveLength(0)
+  })
+
+  it('"Seguir" cancela la confirmación sin colgar', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    fireEvent.click(screen.getByRole('button', { name: /Terminar llamada/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Seguir' }))
+    await flush()
+
+    expect(screen.queryByText('¿Terminar la llamada?')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
+    expect(connection.close).not.toHaveBeenCalled()
+    expect(requestsTo('/end')).toHaveLength(0)
+  })
+
+  it('sin confirmar, la pregunta se revierte sola a los 5 s y la llamada sigue', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    fireEvent.click(screen.getByRole('button', { name: /Terminar llamada/ }))
+    await flush(KIOSK_END_CALL_CONFIRM_MS - 1)
+    expect(screen.getByText('¿Terminar la llamada?')).toBeInTheDocument()
+
+    await flush(1)
+    expect(screen.queryByText('¿Terminar la llamada?')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
+    expect(connection.close).not.toHaveBeenCalled()
+    expect(requestsTo('/end')).toHaveLength(0)
+  })
+
+  it('"Sí, terminar" cuelga con motivo completed', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    fireEvent.click(screen.getByRole('button', { name: /Terminar llamada/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Sí, terminar' }))
+    await flush()
+
+    expect(connection.close).toHaveBeenCalled()
+    expect(endReasons()).toEqual(['completed'])
+    // La llamada ya no está viva: el control pasa a "Volver al inicio" (un solo toque).
+    expect(screen.queryByRole('button', { name: /Terminar llamada/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Volver al inicio' })).toBeInTheDocument()
+  })
+
+  it('el botón para terminar vive en la barra superior, antes del estado y la transcripción', async () => {
+    mockBackend()
+    await startCall()
+
+    const button = screen.getByRole('button', { name: /Terminar llamada/ })
+    const log = screen.getByRole('log')
+    expect(button.compareDocumentPosition(log) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+})
+
+describe('DigitalConciergeView: abrir la voz (gpt-live)', () => {
+  beforeEach(() => {
+    kioskCredentialStore.save(CREDENTIAL)
+  })
+
+  it('camino feliz: el offer va al backend con la casa y el socketId, y queda conectada', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    expect(requestsTo('/concierge/voice/sessions')).toEqual([
+      expect.objectContaining({
+        data: { houseNumber: '1', sdpOffer: 'offer-sdp', socketId: 'hub-socket-1' },
+      }),
+    ])
+    expect(connection.session.sessionId).toBe(SESSION_ID)
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
+    // La casa marcada queda pre-cargada en el panel.
+    expect(screen.getByText('Casa 1')).toBeInTheDocument()
+    expect(requestsTo('/end')).toHaveLength(0)
+  })
+
+  it('409 (el kiosko ya tiene una llamada): mensaje amable, sin voz y sin /end', async () => {
+    mockBackend({ voiceStart: () => Promise.reject(httpError(409)) })
+    render(<DigitalConciergeView />)
+
+    await dialHouse()
+
+    expect(screen.getByRole('alert')).toHaveTextContent('ya tiene una llamada en curso')
+    expect(screen.queryByText(/status code 409/)).not.toBeInTheDocument()
+    expect(voice.connections).toHaveLength(0)
+    expect(requestsTo('/end')).toHaveLength(0)
+  })
+
+  it.each([502, 503])('%i (OpenAI no disponible): mensaje amable que remite al citófono', async (status) => {
+    mockBackend({ voiceStart: () => Promise.reject(httpError(status)) })
+    render(<DigitalConciergeView />)
+
+    await dialHouse()
+
+    expect(screen.getByRole('alert')).toHaveTextContent('El servicio de voz no está disponible')
+    expect(screen.getByRole('alert')).toHaveTextContent('citófono')
+    expect(screen.queryByText(new RegExp(`status code ${status}`))).not.toBeInTheDocument()
+    expect(voice.connections).toHaveLength(0)
+  })
+
+  it('429: mensaje de throttling amable', async () => {
+    mockBackend({ voiceStart: () => Promise.reject(httpError(429)) })
     render(<DigitalConciergeView />)
 
     await dialHouse()
 
     expect(screen.getByRole('alert')).toHaveTextContent(RATE_LIMIT_MESSAGE)
     expect(screen.queryByText(/status code 429/)).not.toBeInTheDocument()
-    expect(realtime.sessions).toHaveLength(0)
-    expect(requestsTo('/end')).toEqual([
-      expect.objectContaining({ url: `/concierge/session/${SESSION_ID}/end`, data: { finalStatus: 'cancelled' } }),
-    ])
+  })
+
+  it('falla la conexión WebRTC tras crear la sesión: error en pantalla y la sesión del backend se cierra', async () => {
+    voice.connectError = new Error('No se pudo establecer la conexión de voz a tiempo')
+    mockBackend()
+    render(<DigitalConciergeView />)
+
+    await dialHouse()
+
+    expect(screen.getByRole('alert')).toHaveTextContent('No se pudo establecer la conexión de voz a tiempo')
+    expect(requestsTo('/end')).toEqual([expect.objectContaining({ url: END_URL })])
 
     // "Cambiar Casa" no vuelve a cerrarla.
     fireEvent.click(screen.getByRole('button', { name: 'Cambiar Casa' }))
@@ -544,24 +816,19 @@ describe('DigitalConciergeView: sesión del backend huérfana y 429', () => {
     expect(requestsTo('/end')).toHaveLength(1)
   })
 
-  it('falla la conexión de voz: cierra la sesión de voz y la del backend', async () => {
-    realtime.connectError = new Error('No se pudo establecer la conexión de voz')
+  it('el transporte recibe el tope de 20 s para llegar a session.started', async () => {
     mockBackend()
-    render(<DigitalConciergeView />)
+    await startCall()
 
-    await dialHouse()
-
-    expect(screen.getByRole('alert')).toHaveTextContent('No se pudo establecer la conexión de voz')
-    expect(realtime.sessions[0].close).toHaveBeenCalled()
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'cancelled' } })])
+    expect(voice.options[0].startTimeoutMs).toBe(20_000)
   })
 
-  it('"Cambiar Casa" mientras conecta: cierra la sesión del backend y abandona el intento', async () => {
-    let resolveAgentConfig: (value: unknown) => void = () => undefined
+  it('"Cambiar Casa" mientras negocia: abandona el intento y cierra la sesión que llega tarde', async () => {
+    let resolveStart: (value: unknown) => void = () => undefined
     mockBackend({
-      agentConfig: () =>
+      voiceStart: () =>
         new Promise((resolve) => {
-          resolveAgentConfig = resolve
+          resolveStart = resolve
         }),
     })
     render(<DigitalConciergeView />)
@@ -569,73 +836,176 @@ describe('DigitalConciergeView: sesión del backend huérfana y 429', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Cambiar Casa' }))
     await flush()
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'cancelled' } })])
+    expect(requestsTo('/end')).toHaveLength(0)
 
-    // La respuesta tardía de agent-config ya no abre la llamada.
-    resolveAgentConfig({ data: { instructions: 'prompt', tools: [] } })
+    // La respuesta tardía del backend ya no abre la llamada y su sesión se cierra.
+    resolveStart({ data: { sessionId: SESSION_ID, sdpAnswer: 'answer-sdp', maxCallSeconds: MAX_CALL_SECONDS } })
     await flush()
     await flush()
 
-    expect(realtime.sessions).toHaveLength(0)
-    expect(requestsTo('/end')).toHaveLength(1)
+    expect(voice.connections).toHaveLength(0)
+    expect(requestsTo('/end')).toEqual([expect.objectContaining({ url: END_URL })])
     expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
   })
 
-  it('"Cambiar Casa" tras una llamada ya terminada no llama a /end de nuevo', async () => {
+  it('Terminar llamada: cierra la voz y llama a /voice/sessions/:id/end una sola vez', async () => {
     mockBackend()
-    await startCall()
+    const connection = await startCall()
 
-    fireEvent.click(screen.getByRole('button', { name: /Finalizar Sesión/ }))
+    hangUp()
     await flush()
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'completed' } })])
 
-    fireEvent.click(screen.getByRole('button', { name: 'Cambiar Casa' }))
+    expect(connection.close).toHaveBeenCalled()
+    expect(requestsTo('/end')).toEqual([expect.objectContaining({ url: END_URL })])
+    expect(endReasons()).toEqual(['completed'])
+
+    // Tras colgar queda el resultado a la vista y el botón vuelve al inicio sin cerrar de nuevo.
+    fireEvent.click(screen.getByRole('button', { name: 'Volver al inicio' }))
     await flush()
     expect(requestsTo('/end')).toHaveLength(1)
   })
+
+  it('desmontar con la llamada activa cierra con motivo cancelled', async () => {
+    mockBackend()
+    await startCall()
+
+    cleanup()
+    await flush()
+
+    expect(endReasons()).toEqual(['cancelled'])
+  })
+
+  it('un cierre fallido por la red conserva el motivo al reintentar desde la cola', async () => {
+    let attempts = 0
+    mockBackend({
+      end: async () => {
+        attempts += 1
+        if (attempts === 1) {
+          throw new AxiosError('Network Error', 'ERR_NETWORK')
+        }
+        return { data: undefined, status: 204 }
+      },
+    })
+    await startCall()
+
+    cleanup()
+    await flush()
+    await flush(KIOSK_END_QUEUE_RETRY_MS)
+
+    expect(endReasons()).toEqual(['cancelled', 'cancelled'])
+  })
+
+  it('carrera de arranque: call_ended ANTES de la respuesta del POST: aborta la conexión y no llama a /end', async () => {
+    voice.startHangs = true
+    let resolveStart: (value: unknown) => void = () => undefined
+    mockBackend({
+      voiceStart: () =>
+        new Promise((resolve) => {
+          resolveStart = resolve
+        }),
+    })
+    render(<DigitalConciergeView />)
+    await dialHouse()
+
+    // El socket entrega el call_ended mientras el POST sigue en vuelo.
+    emitCallEnded('closed')
+    resolveStart({ data: { sessionId: SESSION_ID, sdpAnswer: 'answer-sdp', maxCallSeconds: MAX_CALL_SECONDS } })
+    await flush()
+    await flush()
+
+    expect(voice.connections).toHaveLength(0)
+    expect(requestsTo('/end')).toHaveLength(0)
+    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
+  })
+
+  it('carrera de arranque: call_ended early con reason error muestra el aviso de corte', async () => {
+    voice.startHangs = true
+    let resolveStart: (value: unknown) => void = () => undefined
+    mockBackend({
+      voiceStart: () =>
+        new Promise((resolve) => {
+          resolveStart = resolve
+        }),
+    })
+    render(<DigitalConciergeView />)
+    await dialHouse()
+
+    emitCallEnded('error')
+    resolveStart({ data: { sessionId: SESSION_ID, sdpAnswer: 'answer-sdp', maxCallSeconds: MAX_CALL_SECONDS } })
+    await flush()
+    await flush()
+
+    expect(requestsTo('/end')).toHaveLength(0)
+    expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
+  })
+
+  it('carrera de arranque: call_ended DESPUÉS del POST y antes de session.started aborta de inmediato (sin esperar 20 s)', async () => {
+    voice.startHangs = true
+    mockBackend()
+    render(<DigitalConciergeView />)
+    await dialHouse()
+
+    expect(voice.options).toHaveLength(1)
+    const { signal } = voice.options[0]
+    expect(signal?.aborted).toBe(false)
+
+    emitCallEnded('finalized')
+    await flush()
+
+    expect(signal?.aborted).toBe(true)
+    expect(voice.connections).toHaveLength(0)
+    expect(requestsTo('/end')).toHaveLength(0)
+  })
+
+  it('"Cambiar Casa" durante la conexión aborta la conexión pendiente (micrófono libre)', async () => {
+    voice.startHangs = true
+    mockBackend()
+    render(<DigitalConciergeView />)
+    await dialHouse()
+    const { signal } = voice.options[0]
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cambiar Casa' }))
+    await flush()
+
+    expect(signal?.aborted).toBe(true)
+    expect(endReasons()).toEqual(['cancelled'])
+  })
 })
 
-describe('DigitalConciergeView: espera de la respuesta del residente', () => {
+describe('DigitalConciergeView: eventos de la llamada (concierge:voice_event)', () => {
   beforeEach(() => {
     kioskCredentialStore.save(CREDENTIAL)
   })
 
-  it('notificar_residente exitoso → polling → respuesta: instruye al agente y corta la llamada', async () => {
-    const statuses: unknown[] = [PENDING, { active: false, residentResponse: 'approved', entryRegistered: true }]
-    mockBackend({ status: () => statuses.shift() ?? PENDING })
-    const session = await startCall()
+  it('tool_result de guardar_datos_visitante llena el panel de datos recolectados', async () => {
+    mockBackend({
+      toolData: {
+        guardar_datos_visitante: { saved: { nombre: 'Ana Pérez', patente: 'ABCD12', motivo: 'Entrega' } },
+      },
+    })
+    await startCall()
 
-    await runTool('notificar_residente')
-    await flush(POLL_MS)
-    expect(session.sendMessage).not.toHaveBeenCalled()
+    runTool('guardar_datos_visitante')
 
-    await flush(POLL_MS)
-    expect(session.sendMessage).toHaveBeenCalledTimes(1)
-    expect(lastAgentInstruction(session)).toMatch(/bienvenida/)
-    expect(screen.getByText('El residente aprobó la visita. El acceso quedó habilitado.')).toBeInTheDocument()
-    expect(requestsTo('/status')).toHaveLength(2)
-
-    // Corte de seguridad: cierra la voz y la sesión del backend.
-    await flush(25_000)
-    expect(session.close).toHaveBeenCalled()
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'completed' } })])
+    expect(screen.getByText('Ana Pérez')).toBeInTheDocument()
+    expect(screen.getByText('ABCD12')).toBeInTheDocument()
+    expect(screen.getByText('Entrega')).toBeInTheDocument()
   })
 
   it('"Residente notificado" muestra la casa y la cantidad, nunca nombres', async () => {
     mockBackend({
       toolData: {
-        // Lo que recibe un web-kiosk: ids y conteo (sin `nombre`).
         buscar_residente: { encontrado: true, casa: 'A-1', residentes: [{ id: 'r-1' }, { id: 'r-2' }], cantidad_residentes: 2 },
         notificar_residente: { notificado: true, mensaje: 'ok', cantidad_notificados: 2 },
       },
     })
     await startCall()
 
-    await runTool('buscar_residente')
+    runTool('buscar_residente')
     // Encontrar la casa no es notificar.
     expect(screen.queryByText('Residente notificado')).not.toBeInTheDocument()
 
-    await runTool('notificar_residente')
+    runTool('notificar_residente')
     expect(screen.getByText('Residente notificado')).toBeInTheDocument()
     expect(screen.getByText('2 residentes de la casa A-1')).toBeInTheDocument()
   })
@@ -644,104 +1014,346 @@ describe('DigitalConciergeView: espera de la respuesta del residente', () => {
     mockBackend({ toolData: { notificar_residente: { notificado: true, mensaje: 'ok', cantidad_notificados: 1 } } })
     await startCall()
 
-    await runTool('notificar_residente')
+    runTool('notificar_residente')
 
     expect(screen.getByText('Residente de la casa 1')).toBeInTheDocument()
   })
 
-  it('notificar_residente con notificado:false no inicia la espera', async () => {
-    mockBackend({ notificado: false })
-    const session = await startCall()
+  it('notificar_residente con notificado:false no muestra espera', async () => {
+    mockBackend({ toolData: { notificar_residente: { notificado: false, mensaje: 'no' } } })
+    await startCall()
 
-    await runTool('notificar_residente')
-    await flush(RESIDENT_RESPONSE_MAX_WAIT_MS)
+    runTool('notificar_residente')
 
-    expect(requestsTo('/status')).toHaveLength(0)
-    expect(session.sendMessage).not.toHaveBeenCalled()
+    expect(screen.queryByText('Residente notificado')).not.toBeInTheDocument()
   })
 
-  it('sin respuesta en 3 minutos: el agente avisa, la sesión del backend se cierra ya (timeout) y se cuelga', async () => {
+  it('un tool_result fallido o de otra sesión se ignora', async () => {
+    mockBackend({ toolData: { buscar_residente: { encontrado: true, casa: 'Z-9' } } })
+    await startCall()
+
+    emitVoiceEvent({ type: 'tool_result', tool: 'buscar_residente', result: { success: false, error: 'x' } })
+    emitVoiceEvent({
+      type: 'tool_result',
+      sessionId: 'otra-sesion',
+      tool: 'buscar_residente',
+      result: { success: true, data: { encontrado: true, casa: 'Z-9' } },
+    })
+
+    expect(screen.queryByText('Z-9')).not.toBeInTheDocument()
+  })
+
+  it('awaiting_resident: muestra la respuesta pendiente de la espera', async () => {
     mockBackend()
-    const session = await startCall()
+    await startCall()
+    expect(screen.queryByText('Residente notificado')).not.toBeInTheDocument()
 
-    await runTool('notificar_residente')
-    await flush(RESIDENT_RESPONSE_MAX_WAIT_MS)
+    emitVoiceEvent({ type: 'awaiting_resident', waiting: true })
 
-    expect(lastAgentInstruction(session)).toMatch(/no respondió/)
-    expect(lastAgentInstruction(session)).not.toMatch(/bienvenida|puede ingresar/)
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'timeout' } })])
-    expect(session.close).not.toHaveBeenCalled()
-
-    await flush(15_000)
-    expect(session.close).toHaveBeenCalled()
-    // No se vuelve a cerrar en el backend al colgar.
-    expect(requestsTo('/end')).toHaveLength(1)
+    expect(screen.getByText('Residente notificado')).toBeInTheDocument()
+    expect(screen.getByText('Pendiente')).toBeInTheDocument()
   })
 
-  it('reenvío exitoso a los 2:30: la espera vence 3 min después del reenvío, no a los 3:00', async () => {
-    mockBackend({ reenviado: true })
-    const session = await startCall()
-    const resendAt = 150_000
+  it('la respuesta del residente (socket) solo se muestra: aprobada con ingreso registrado', async () => {
+    mockBackend()
+    await startCall()
+    runTool('notificar_residente')
+    emitVoiceEvent({ type: 'awaiting_resident', waiting: true })
 
-    await runTool('notificar_residente')
-    await flush(resendAt)
-    await runTool('reenviar_notificacion')
+    emitResidentResponse({ approved: true, entryRegistered: true })
+    expect(screen.getByText('El residente aprobó la visita. El acceso quedó habilitado.')).toBeInTheDocument()
 
-    await flush(RESIDENT_RESPONSE_MAX_WAIT_MS - resendAt)
-    expect(session.sendMessage).not.toHaveBeenCalled()
+    // Una segunda notificación no duplica el aviso.
+    emitResidentResponse({ approved: false })
+    expect(screen.queryByText('El residente rechazó la visita.')).not.toBeInTheDocument()
+    // El kiosko no cuelga ni cierra nada por su cuenta: eso lo hace el backend.
+    await flush(60_000)
     expect(requestsTo('/end')).toHaveLength(0)
-
-    await flush(resendAt - 1)
-    expect(session.sendMessage).not.toHaveBeenCalled()
-
-    await flush(1)
-    expect(lastAgentInstruction(session)).toMatch(/no respondió/)
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'timeout' } })])
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
   })
 
-  it('reenvío fallido a los 2:30: la espera vence igual a los 3:00', async () => {
-    mockBackend({ reenviado: false })
-    const session = await startCall()
-    const resendAt = 150_000
+  it('aprobada sin apertura automática: fail-closed, no dice que pase', async () => {
+    mockBackend()
+    await startCall()
+    runTool('notificar_residente')
 
-    await runTool('notificar_residente')
-    await flush(resendAt)
-    await runTool('reenviar_notificacion')
+    emitResidentResponse({ approved: true, entryRegistered: false })
 
-    await flush(RESIDENT_RESPONSE_MAX_WAIT_MS - resendAt - 1)
-    expect(session.sendMessage).not.toHaveBeenCalled()
-
-    await flush(1)
-    expect(lastAgentInstruction(session)).toMatch(/no respondió/)
+    expect(screen.getByText(/el acceso no se abrió automáticamente/i)).toBeInTheDocument()
+    expect(screen.queryByText(/El acceso quedó habilitado/)).not.toBeInTheDocument()
   })
 
-  it('approved + entryRegistered null por más de 30 s: acceso no abierto (fail-closed)', async () => {
-    mockBackend({ status: () => ({ active: false, residentResponse: 'approved', entryRegistered: null }) })
-    const session = await startCall()
+  it('rechazada: lo muestra', async () => {
+    mockBackend()
+    await startCall()
+    runTool('notificar_residente')
 
-    await runTool('notificar_residente')
-    await flush(POLL_MS)
-    expect(session.sendMessage).not.toHaveBeenCalled()
+    emitResidentResponse({ approved: false })
 
-    await flush(RESIDENT_APPROVAL_PROCESSING_LIMIT_MS)
-    expect(session.sendMessage).toHaveBeenCalledTimes(1)
-    expect(lastAgentInstruction(session)).toMatch(/acceso NO se abrió automáticamente/)
-    expect(lastAgentInstruction(session)).not.toMatch(/bienvenida|puede ingresar/)
+    expect(screen.getByText('El residente rechazó la visita.')).toBeInTheDocument()
   })
 
-  it('sesión cerrada sin respuesta (onClosed): el agente avisa y se cuelga sin volver a cerrar en el backend', async () => {
-    mockBackend({ status: () => ({ active: false, residentResponse: 'pending', entryRegistered: null }) })
-    const session = await startCall()
+  it('call_ended finalized: cierra la voz SIN llamar a /end, deja el resultado y vuelve solo al inicio', async () => {
+    mockBackend()
+    const connection = await startCall()
+    runTool('notificar_residente')
+    emitResidentResponse({ approved: true, entryRegistered: true })
 
-    await runTool('notificar_residente')
-    await flush(POLL_MS)
+    emitCallEnded('finalized')
+    await flush()
 
-    expect(lastAgentInstruction(session)).toMatch(/no pudo completarse o expiró/)
+    expect(connection.close).toHaveBeenCalled()
+    expect(requestsTo('/end')).toHaveLength(0)
+    expect(screen.queryByRole('button', { name: /Terminar llamada/ })).not.toBeInTheDocument()
+    // El resultado sigue a la vista unos segundos.
+    expect(screen.getByText('El residente aprobó la visita. El acceso quedó habilitado.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Volver al inicio' })).toBeInTheDocument()
+
+    await flush(KIOSK_CALL_ENDED_IDLE_MS)
+    expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
+  })
+
+  it('"Volver al inicio" tras la llamada adelanta el regreso', async () => {
+    mockBackend()
+    await startCall()
+    emitCallEnded('finalized')
+    await flush()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Volver al inicio' }))
+
+    expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
+  })
+
+  it('call_ended timeout durante la espera: avisa que el residente no respondió', async () => {
+    mockBackend()
+    const connection = await startCall()
+    runTool('notificar_residente')
+    emitVoiceEvent({ type: 'awaiting_resident', waiting: true })
+
+    emitCallEnded('timeout')
+    await flush()
+
+    expect(connection.close).toHaveBeenCalled()
+    expect(screen.getByText(/El residente no respondió/)).toBeInTheDocument()
+    expect(requestsTo('/end')).toHaveLength(0)
+  })
+
+  it('call_ended closed durante la espera: solicitud no completada', async () => {
+    mockBackend()
+    await startCall()
+    runTool('notificar_residente')
+    emitVoiceEvent({ type: 'awaiting_resident', waiting: true })
+
+    emitCallEnded('closed')
+    await flush()
+
     expect(screen.getByText(/La solicitud no pudo completarse o expiró/)).toBeInTheDocument()
+  })
 
-    await flush(15_000)
-    expect(session.close).toHaveBeenCalled()
-    expect(requestsTo('/end')).toHaveLength(0)
+  it('call_ended error: corte con aviso a pantalla completa', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    emitCallEnded('error')
+    await flush()
+
+    expect(connection.close).toHaveBeenCalled()
+    expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
+  })
+
+  it('un call_ended de otra sesión se ignora', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    emitVoiceEvent({ type: 'call_ended', sessionId: 'otra-sesion', reason: 'finalized' })
+    await flush()
+
+    expect(connection.close).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
+  })
+
+  it('un payload que no cumple el contrato se descarta', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    act(() => {
+      socketMock.handlers.get('concierge:voice_event')?.forEach((handler) => {
+        handler({ type: 'call_ended', sessionId: SESSION_ID, reason: 'inventado' })
+        handler(null)
+        handler('texto')
+      })
+    })
+
+    expect(connection.close).not.toHaveBeenCalled()
+  })
+
+  it('session.closed por el canal sin call_ended: cierra tras la gracia; si llega call_ended, manda ése', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    act(() => {
+      voiceCallbacks().onSessionClosed?.()
+    })
+    await flush(KIOSK_SESSION_CLOSED_GRACE_MS - 1)
+    expect(connection.close).not.toHaveBeenCalled()
+    await flush(1)
+    expect(connection.close).toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Volver al inicio' })).toBeInTheDocument()
+  })
+
+  it('red de seguridad: sin call_ended, cuelga a maxCallSeconds + margen', async () => {
+    mockBackend()
+    const connection = await startCall()
+    const limit = MAX_CALL_SECONDS * 1000 + KIOSK_CALL_MAX_MARGIN_MS
+
+    // La actividad de la llamada mantiene viva la sesión ante el vigía de 6 min.
+    for (let elapsed = 0; elapsed < limit - 60_000; elapsed += 60_000) {
+      await flush(60_000)
+      act(() => voiceCallbacks().onActivity?.('speaking'))
+    }
+    expect(connection.close).not.toHaveBeenCalled()
+
+    await flush(60_000)
+    expect(connection.close).toHaveBeenCalled()
+    expect(requestsTo('/end')).toEqual([expect.objectContaining({ url: END_URL })])
+    expect(endReasons()).toEqual(['timeout'])
+    expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
+  })
+
+  it('el estado de la voz se refleja en la pantalla (escuchando / hablando)', async () => {
+    mockBackend()
+    await startCall()
+
+    act(() => voiceCallbacks().onActivity?.('listening'))
+    expect(screen.getByText('Escuchando...')).toBeInTheDocument()
+
+    act(() => voiceCallbacks().onActivity?.('speaking'))
+    expect(screen.getByText('Hablando...')).toBeInTheDocument()
+
+    act(() => voiceCallbacks().onActivity?.('idle'))
+    expect(screen.getByText('Esperando...')).toBeInTheDocument()
+  })
+
+  describe('transcripción en vivo', () => {
+    function say(speaker: 'visitor' | 'agent', delta: string): void {
+      act(() => voiceCallbacks().onTranscriptDelta?.({ speaker, delta }))
+    }
+
+    it('agrupa los deltas en turnos por hablante, distingue visitante y Sofía y los intercala con los avisos', async () => {
+      mockBackend()
+      await startCall()
+      vi.setSystemTime(new Date('2026-01-01T12:00:00'))
+
+      say('agent', 'Buenas tardes, ')
+      say('agent', 'soy Sofía.')
+      vi.advanceTimersByTime(300)
+      say('visitor', 'Hola, vengo a la casa 1')
+      vi.advanceTimersByTime(300)
+      say('visitor', '2')
+
+      const log = screen.getByRole('log', { name: 'Transcripción de la conversación' })
+      expect(within(log).getByText('Buenas tardes, soy Sofía.')).toBeInTheDocument()
+      expect(within(log).getByText('Hola, vengo a la casa 12')).toBeInTheDocument()
+      expect(within(log).getAllByText('Sofía')).toHaveLength(1)
+      expect(within(log).getAllByText('Visitante')).toHaveLength(1)
+      expect(screen.getByText('2 mensajes')).toBeInTheDocument()
+
+      // Un aviso del sistema entra en la misma línea de tiempo, después de lo ya dicho.
+      vi.advanceTimersByTime(300)
+      runTool('notificar_residente')
+      emitResidentResponse({ approved: false })
+      const rejected = within(log).getByText(/rechaz/i)
+      const lastTurn = within(log).getByText('Hola, vengo a la casa 12')
+      expect(lastTurn.compareDocumentPosition(rejected) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    })
+
+    it('una pausa sin deltas parte el turno del mismo hablante', async () => {
+      mockBackend()
+      await startCall()
+
+      say('visitor', 'Mi nombre es Ana')
+      vi.advanceTimersByTime(KIOSK_TRANSCRIPT_TURN_GAP_MS + 1)
+      say('visitor', 'Vengo por una entrega')
+
+      const log = screen.getByRole('log')
+      expect(within(log).getByText('Mi nombre es Ana')).toBeInTheDocument()
+      expect(within(log).getByText('Vengo por una entrega')).toBeInTheDocument()
+      expect(screen.getByText('2 mensajes')).toBeInTheDocument()
+    })
+
+    it('ordena por la línea de tiempo de la sesión: el visitante que llega tarde queda antes de lo que Sofía dijo después', async () => {
+      mockBackend()
+      await startCall()
+      const timed = (speaker: 'visitor' | 'agent', delta: string, startMs: number, endMs: number) =>
+        act(() => voiceCallbacks().onTranscriptDelta?.({ speaker, delta, startMs, endMs }))
+
+      timed('agent', 'Buenas tardes.', 0, 800)
+      timed('agent', '¿En qué ayudo?', 3_000, 3_600)
+      timed('visitor', 'Vengo a la casa 12', 1_500, 2_600)
+
+      const log = screen.getByRole('log')
+      const text = log.textContent ?? ''
+      expect(text.indexOf('Buenas tardes.')).toBeLessThan(text.indexOf('Vengo a la casa 12'))
+      expect(text.indexOf('Vengo a la casa 12')).toBeLessThan(text.indexOf('¿En qué ayudo?'))
+      expect(screen.getByText('3 mensajes')).toBeInTheDocument()
+    })
+
+    it('Terminar llamada deja la transcripción a la vista y se borra de la memoria al volver al inicio', async () => {
+      mockBackend()
+      await startCall()
+      say('visitor', 'Mi RUT es 12.345.678-5')
+      expect(screen.getByText('Mi RUT es 12.345.678-5')).toBeInTheDocument()
+
+      hangUp()
+      await flush()
+      expect(screen.getByText('Mi RUT es 12.345.678-5')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Volver al inicio' }))
+      await flush()
+
+      expect(screen.queryByText(/12.345.678-5/)).not.toBeInTheDocument()
+    })
+
+    it('al terminar la llamada (call_ended) el habla y el resultado siguen a la vista hasta volver al inicio', async () => {
+      mockBackend()
+      await startCall()
+      runTool('notificar_residente')
+      say('visitor', 'Mi teléfono es 912345678')
+      expect(screen.getByText('Mi teléfono es 912345678')).toBeInTheDocument()
+      emitResidentResponse({ approved: true, entryRegistered: true })
+
+      emitCallEnded('finalized')
+      await flush()
+
+      expect(screen.getByText('Mi teléfono es 912345678')).toBeInTheDocument()
+      expect(screen.getByText('El residente aprobó la visita. El acceso quedó habilitado.')).toBeInTheDocument()
+
+      await flush(KIOSK_CALL_ENDED_IDLE_MS)
+      expect(screen.queryByText(/912345678/)).not.toBeInTheDocument()
+    })
+
+    it('un delta que llega tras terminar la llamada no revive la transcripción', async () => {
+      mockBackend()
+      await startCall()
+      const callbacks = voiceCallbacks()
+      emitCallEnded('finalized')
+      await flush()
+
+      act(() => callbacks.onTranscriptDelta?.({ speaker: 'visitor', delta: 'rezagado' }))
+
+      expect(screen.queryByText('rezagado')).not.toBeInTheDocument()
+    })
+
+    it('volver al inicio y entrar a otra llamada arranca sin transcripción previa', async () => {
+      mockBackend()
+      await startCall()
+      say('visitor', 'secreto 99')
+      emitCallEnded('finalized')
+      await flush(KIOSK_CALL_ENDED_IDLE_MS)
+
+      expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
+      expect(screen.queryByText('secreto 99')).not.toBeInTheDocument()
+    })
   })
 })
 
@@ -780,33 +1392,6 @@ function setNavigatorOnline(online: boolean): void {
 
 function networkError(): AxiosError {
   return new AxiosError('Network Error', 'ERR_NETWORK')
-}
-
-type Handler = (...args: unknown[]) => void
-
-function transportHandler(session: FakeRealtimeSession, event: string): Handler {
-  const call = session.transport.on.mock.calls.find(([name]) => name === event)
-  expect(call).toBeDefined()
-  return call?.[1] as Handler
-}
-
-function sessionHandler(session: FakeRealtimeSession, event: string): Handler {
-  const call = session.on.mock.calls.find(([name]) => name === event)
-  expect(call).toBeDefined()
-  return call?.[1] as Handler
-}
-
-/** El transporte WebRTC del SDK avisa su estado con `connection_change`. */
-function emitConnectionChange(session: FakeRealtimeSession, status: 'connecting' | 'connected' | 'disconnected'): void {
-  act(() => {
-    transportHandler(session, 'connection_change')(status)
-  })
-}
-
-function emitTransportEvent(session: FakeRealtimeSession, event: Record<string, unknown>): void {
-  act(() => {
-    sessionHandler(session, 'transport_event')(event)
-  })
 }
 
 const DIAL_HEADING = { name: 'Marcar Casa/Departamento' }
@@ -904,24 +1489,29 @@ describe('DigitalConciergeView: conectividad (sin red)', () => {
     expect(screen.queryByText('Use el citófono')).not.toBeInTheDocument()
   })
 })
+function emitConnectionState(state: RTCPeerConnectionState): void {
+  act(() => {
+    voiceCallbacks().onConnectionStateChange?.(state)
+  })
+}
 
 describe('DigitalConciergeView: corte a mitad de llamada', () => {
   beforeEach(() => {
     kioskCredentialStore.save(CREDENTIAL)
   })
 
-  it('el transporte de voz se desconecta: cierra la sesión local, avisa y vuelve solo al inicio a los 8 s', async () => {
+  it('la conexión WebRTC falla: cierra la voz, avisa y vuelve solo al inicio a los 8 s', async () => {
     mockBackend()
-    const session = await startCall()
-    expect(screen.getByRole('button', { name: /Finalizar Sesión/ })).toBeInTheDocument()
+    const connection = await startCall()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
 
-    emitConnectionChange(session, 'disconnected')
+    emitConnectionState('failed')
     await flush()
 
     expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
-    expect(session.close).toHaveBeenCalled()
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'cancelled' } })])
-    expect(screen.queryByRole('button', { name: /Finalizar Sesión/ })).not.toBeInTheDocument()
+    expect(connection.close).toHaveBeenCalled()
+    expect(requestsTo('/end')).toEqual([expect.objectContaining({ url: END_URL })])
+    expect(screen.queryByRole('button', { name: /Terminar llamada/ })).not.toBeInTheDocument()
 
     await flush(KIOSK_CONNECTION_LOST_NOTICE_MS - 1)
     expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
@@ -933,56 +1523,76 @@ describe('DigitalConciergeView: corte a mitad de llamada', () => {
 
   it('"Volver al inicio" adelanta el regreso', async () => {
     mockBackend()
-    const session = await startCall()
+    await startCall()
 
-    emitConnectionChange(session, 'disconnected')
+    emitConnectionState('failed')
     await flush()
     fireEvent.click(screen.getByRole('button', { name: 'Volver al inicio' }))
 
     expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
   })
 
-  it('un cambio a "connected" o "connecting" no corta nada', async () => {
+  it('"connecting" y "connected" no cortan nada', async () => {
     mockBackend()
-    const session = await startCall()
+    const connection = await startCall()
 
-    emitConnectionChange(session, 'connecting')
-    emitConnectionChange(session, 'connected')
+    emitConnectionState('connecting')
+    emitConnectionState('connected')
     await flush()
 
     expect(screen.queryByText('Se perdió la conexión')).not.toBeInTheDocument()
-    expect(session.close).not.toHaveBeenCalled()
+    expect(connection.close).not.toHaveBeenCalled()
   })
 
-  it('colgar a propósito (Finalizar Sesión) no se confunde con un corte', async () => {
+  it('"disconnected" da 8 s de gracia: si vuelve "connected" no corta', async () => {
     mockBackend()
-    const session = await startCall()
+    const connection = await startCall()
 
-    fireEvent.click(screen.getByRole('button', { name: /Finalizar Sesión/ }))
+    emitConnectionState('disconnected')
+    await flush(KIOSK_TRANSPORT_ERROR_GRACE_MS - 1)
+    emitConnectionState('connected')
+    await flush(KIOSK_TRANSPORT_ERROR_GRACE_MS * 2)
+
+    expect(connection.close).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
+  })
+
+  it('"disconnected" sin recuperación: corta a los 8 s', async () => {
+    mockBackend()
+    const connection = await startCall()
+
+    emitConnectionState('disconnected')
+    await flush(KIOSK_TRANSPORT_ERROR_GRACE_MS)
+
+    expect(connection.close).toHaveBeenCalled()
+    expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
+  })
+
+  it('colgar a propósito (Terminar llamada) no se confunde con un corte', async () => {
+    mockBackend()
+    await startCall()
+
+    hangUp()
     await flush()
-    // Cerrar la voz hace que el SDK emita "disconnected": ya no es la sesión vigente.
-    emitConnectionChange(session, 'disconnected')
+    // Cerrar la voz hace que WebRTC pase a "closed": ya no es la llamada vigente.
+    emitConnectionState('closed')
     await flush()
 
     expect(screen.queryByText('Se perdió la conexión')).not.toBeInTheDocument()
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'completed' } })])
+    expect(requestsTo('/end')).toEqual([expect.objectContaining({ url: END_URL })])
   })
 
-  it('corte en la espera del residente: se cierra la sesión y el polling se detiene', async () => {
+  it('corte en la espera del residente: se cierra la sesión y deja de escuchar la respuesta', async () => {
     mockBackend()
-    const session = await startCall()
-    await runTool('notificar_residente')
-    await flush(POLL_MS)
-    const pollsBefore = requestsTo('/status').length
-    expect(pollsBefore).toBeGreaterThan(0)
+    await startCall()
+    runTool('notificar_residente')
+    emitVoiceEvent({ type: 'awaiting_resident', waiting: true })
 
-    emitConnectionChange(session, 'disconnected')
+    emitConnectionState('failed')
     await flush()
     expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
-
-    await flush(POLL_MS * 3)
-    expect(requestsTo('/status')).toHaveLength(pollsBefore)
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'cancelled' } })])
+    expect(requestsTo('/end')).toEqual([expect.objectContaining({ url: END_URL })])
+    expect(socketMock.handlers.get(`visitor:response:${SESSION_ID}`)?.size ?? 0).toBe(0)
   })
 
   it('si el cierre en el backend falla por la red, queda en cola y se reintenta al volver la conexión', async () => {
@@ -993,38 +1603,39 @@ describe('DigitalConciergeView: corte a mitad de llamada', () => {
         if (endAttempts === 1) {
           throw networkError()
         }
-        return { data: { sessionId: SESSION_ID, status: 'cancelled', duration: 1, visitCreated: false } }
+        return { data: undefined, status: 204 }
       },
     })
-    const session = await startCall()
+    await startCall()
 
-    emitConnectionChange(session, 'disconnected')
+    emitConnectionState('failed')
     await flush()
     expect(requestsTo('/end')).toHaveLength(1)
     expect(kioskEndSessionQueue.size).toBe(1)
 
     await flush(KIOSK_END_QUEUE_RETRY_MS)
     expect(requestsTo('/end')).toHaveLength(2)
-    expect(requestsTo('/end')[1]).toEqual(expect.objectContaining({ data: { finalStatus: 'cancelled' } }))
+    expect(requestsTo('/end')[1]).toEqual(expect.objectContaining({ url: END_URL }))
     expect(kioskEndSessionQueue.size).toBe(0)
   })
 
   it('sin red por más de 10 s en plena llamada: se da por cortada (aunque el transporte no avise)', async () => {
     mockBackend({ device: () => Promise.reject(networkError()) })
-    const session = await startCall()
+    const connection = await startCall()
 
     setNavigatorOnline(false)
     await flush(KIOSK_CALL_OFFLINE_GRACE_MS - 1)
-    expect(session.close).not.toHaveBeenCalled()
+    expect(connection.close).not.toHaveBeenCalled()
 
     await flush(1)
-    expect(session.close).toHaveBeenCalled()
+    expect(connection.close).toHaveBeenCalled()
     expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
+    expect(endReasons()).toEqual(['timeout'])
   })
 
   it('un microcorte (la red vuelve dentro del margen) no corta la llamada', async () => {
     mockBackend()
-    const session = await startCall()
+    const connection = await startCall()
 
     setNavigatorOnline(false)
     await flush(KIOSK_CALL_OFFLINE_GRACE_MS / 2)
@@ -1033,108 +1644,87 @@ describe('DigitalConciergeView: corte a mitad de llamada', () => {
     await flush()
     await flush(KIOSK_CALL_OFFLINE_GRACE_MS)
 
-    expect(session.close).not.toHaveBeenCalled()
+    expect(connection.close).not.toHaveBeenCalled()
     expect(screen.queryByText('Se perdió la conexión')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Finalizar Sesión/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
   })
 
-  it('sin red en la espera del residente (sin transporte caído): también vuelve al inicio', async () => {
+  it('sin red en la espera del residente: también vuelve al inicio', async () => {
     mockBackend({ device: () => Promise.reject(networkError()) })
-    const session = await startCall()
-    await runTool('notificar_residente')
+    const connection = await startCall()
+    runTool('notificar_residente')
 
     setNavigatorOnline(false)
     await flush(KIOSK_CALL_OFFLINE_GRACE_MS)
 
-    expect(session.close).toHaveBeenCalled()
+    expect(connection.close).toHaveBeenCalled()
     expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
   })
 
-  it('un error del transporte sin señales de vida corta la llamada a los 8 s', async () => {
+  it('un error del servidor de voz sin señales de vida corta la llamada a los 8 s', async () => {
     mockBackend()
-    const session = await startCall()
+    const connection = await startCall()
 
-    emitTransportEvent(session, { type: 'error', error: { message: 'conexión rota' } })
-    expect(screen.getByRole('alert')).toHaveTextContent('Error: conexión rota')
+    act(() => voiceCallbacks().onError?.('rate_limit_exceeded'))
+    expect(screen.getByRole('alert')).toHaveTextContent('Hubo un problema con la conexión de voz.')
+    expect(screen.getByRole('alert')).not.toHaveTextContent('rate_limit_exceeded')
 
     await flush(KIOSK_TRANSPORT_ERROR_GRACE_MS - 1)
-    expect(session.close).not.toHaveBeenCalled()
+    expect(connection.close).not.toHaveBeenCalled()
 
     await flush(1)
-    expect(session.close).toHaveBeenCalled()
+    expect(connection.close).toHaveBeenCalled()
     expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
+    expect(endReasons()).toEqual(['cancelled'])
   })
 
   it('un error puntual seguido de actividad no corta la llamada y se limpia', async () => {
     mockBackend()
-    const session = await startCall()
+    const connection = await startCall()
 
-    emitTransportEvent(session, { type: 'error', error: { message: 'evento rechazado' } })
-    emitTransportEvent(session, { type: 'input_audio_buffer.speech_started' })
+    act(() => voiceCallbacks().onError?.(null))
+    act(() => voiceCallbacks().onActivity?.('listening'))
     await flush(KIOSK_TRANSPORT_ERROR_GRACE_MS * 2)
 
-    expect(session.close).not.toHaveBeenCalled()
-    expect(screen.queryByText(/evento rechazado/)).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Finalizar Sesión/ })).toBeInTheDocument()
-  })
-
-  it('un error del SDK (session "error") también arma el corte', async () => {
-    mockBackend()
-    const session = await startCall()
-
-    act(() => {
-      sessionHandler(session, 'error')({ type: 'error', error: new Error('data channel') })
-    })
-    await flush(KIOSK_TRANSPORT_ERROR_GRACE_MS)
-
-    expect(screen.getByText('Se perdió la conexión')).toBeInTheDocument()
-  })
-
-  it('la voz que nunca conecta: a los 20 s falla con mensaje y cierra la sesión del backend', async () => {
-    realtime.connectHangs = true
-    mockBackend()
-    render(<DigitalConciergeView />)
-    await dialHouse()
-
-    await flush(KIOSK_VOICE_CONNECT_TIMEOUT_MS)
-
-    expect(screen.getByRole('alert')).toHaveTextContent('No se pudo establecer la conexión de voz a tiempo')
-    expect(realtime.sessions[0].close).toHaveBeenCalled()
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'cancelled' } })])
+    expect(connection.close).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
   })
 })
 
 describe('DigitalConciergeView: vigía de la sesión (6 min)', () => {
   beforeEach(() => {
     kioskCredentialStore.save(CREDENTIAL)
-    mockBackend()
+    // Sin que el tope de duración del backend (más corto que 6 min) tape al vigía.
+    mockBackend({ maxCallSeconds: 3_600 })
   })
 
   it('una llamada sin ninguna actividad por 6 min se reinicia sola al inicio', async () => {
-    const session = await startCall()
+    const connection = await startCall()
 
     await flush(KIOSK_WATCHDOG_MS - 1)
-    expect(screen.getByRole('button', { name: /Finalizar Sesión/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
 
     await flush(1)
-    expect(session.close).toHaveBeenCalled()
-    expect(requestsTo('/end')).toEqual([expect.objectContaining({ data: { finalStatus: 'timeout' } })])
+    expect(connection.close).toHaveBeenCalled()
+    expect(requestsTo('/end')).toEqual([expect.objectContaining({ url: END_URL })])
+    expect(endReasons()).toEqual(['timeout'])
     expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
   })
 
-  it('la actividad de la llamada (eventos del transporte) mantiene viva la sesión', async () => {
-    const session = await startCall()
+  it('la actividad de la llamada mantiene viva la sesión', async () => {
+    const connection = await startCall()
 
     await flush(KIOSK_WATCHDOG_MS - 60_000)
-    emitTransportEvent(session, { type: 'output_audio_buffer.started' })
+    act(() => voiceCallbacks().onActivity?.('speaking'))
     await flush(KIOSK_WATCHDOG_MS - 60_000)
 
-    expect(session.close).not.toHaveBeenCalled()
-    expect(screen.getByRole('button', { name: /Finalizar Sesión/ })).toBeInTheDocument()
+    expect(connection.close).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
   })
 
   it('una conexión fallida (error en pantalla, "Cambiar Casa") vuelve sola al inicio a los 60 s', async () => {
-    mockBackend({ agentConfig: () => Promise.reject(httpError(429)) })
+    mockBackend({ voiceStart: () => Promise.reject(httpError(429)) })
     render(<DigitalConciergeView />)
     await dialHouse()
     expect(screen.getByRole('alert')).toHaveTextContent(RATE_LIMIT_MESSAGE)
@@ -1180,32 +1770,6 @@ describe('DigitalConciergeView: inactividad y salvapantallas', () => {
 
     await flush(1_000)
     expect(typedDigits()).toBe('')
-  })
-
-  it('a los 60 s sin tocar el aviso de privacidad, cancela: vuelve al teclado y limpia la casa marcada', async () => {
-    render(<DigitalConciergeView />)
-    pressCall()
-    expect(screen.getByRole('region', { name: 'Antes de hablar con Sofía' })).toBeInTheDocument()
-
-    await flush(KIOSK_IDLE_RESET_MS)
-
-    expect(screen.queryByRole('region', { name: 'Antes de hablar con Sofía' })).not.toBeInTheDocument()
-    expect(screen.getByRole('heading', DIAL_HEADING)).toBeInTheDocument()
-    expect(typedDigits()).toBe('')
-    expect(getUserMediaMock()).not.toHaveBeenCalled()
-    expect(requestsTo('/concierge/session/start')).toHaveLength(0)
-  })
-
-  it('el reinicio también cierra la política abierta', async () => {
-    render(<DigitalConciergeView />)
-    fireEvent.click(screen.getByRole('button', { name: 'Aviso de privacidad' }))
-    await flush()
-    expect(screen.getByRole('dialog', { name: 'Aviso de privacidad' })).toBeInTheDocument()
-
-    await flush(KIOSK_IDLE_RESET_MS)
-    await flush(500)
-
-    expect(screen.queryByRole('dialog', { name: 'Aviso de privacidad' })).not.toBeInTheDocument()
   })
 
   it('a los 90 s en el inicio aparece el salvapantallas; un toque lo despierta', async () => {
@@ -1258,7 +1822,7 @@ describe('DigitalConciergeView: inactividad y salvapantallas', () => {
     await flush(KIOSK_SCREENSAVER_AFTER_MS * 2)
 
     expect(screen.queryByRole('button', { name: 'Toque la pantalla para continuar' })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Finalizar Sesión/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
   })
 
   it('nunca se activa durante la espera del residente', async () => {
@@ -1266,15 +1830,6 @@ describe('DigitalConciergeView: inactividad y salvapantallas', () => {
     await runTool('notificar_residente')
 
     await flush(KIOSK_SCREENSAVER_AFTER_MS * 1.9)
-
-    expect(screen.queryByRole('button', { name: 'Toque la pantalla para continuar' })).not.toBeInTheDocument()
-  })
-
-  it('no se activa con el aviso de privacidad en pantalla (antes de que venza su reinicio)', async () => {
-    render(<DigitalConciergeView />)
-    pressCall()
-
-    await flush(KIOSK_IDLE_RESET_MS - 1_000)
 
     expect(screen.queryByRole('button', { name: 'Toque la pantalla para continuar' })).not.toBeInTheDocument()
   })

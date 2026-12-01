@@ -1,8 +1,7 @@
 /**
  * Contenido "de datos" de la política de privacidad pública (art. 14 ter,
- * Ley 21.719) y del aviso previo al micrófono del kiosko. Contrato de
- * contenido: `docs/modulos/privacidad-ley-21719.md` (§3 plazos, §5.2 aviso
- * del kiosko, §5.3 secciones de la política).
+ * Ley 21.719). Contrato de contenido: `docs/modulos/privacidad-ley-21719.md`
+ * (§3 plazos, §5.3 secciones de la política).
  */
 
 /** Ruta pública (sin sesión) de la política de privacidad. */
@@ -20,7 +19,7 @@ export const PRIVACY_POLICY_EFFECTIVE_DATE_LABEL = '9 de octubre de 2026'
 /**
  * Plazos de conservación por defecto del backend (`RetentionService`, P7 ·
  * `RETENTION_*_DAYS`). Son el ÚNICO lugar del frontend con estos números: la
- * tabla de la política, el resumen y el aviso del kiosko se derivan de acá.
+ * tabla de la política y el resumen se derivan de acá.
  * Si el backend se despliega con otros valores, se cambian aquí.
  */
 export const RETENTION_DAYS = {
@@ -280,26 +279,4 @@ export function getPrivacyController(env: Record<string, unknown> = import.meta.
     name: readEnvString(env.VITE_PRIVACY_CONTROLLER_NAME) ?? DEFAULT_PRIVACY_CONTROLLER_NAME,
     contactEmail: email !== null && EMAIL_PATTERN.test(email) ? email : null,
   }
-}
-
-// --- Kiosko: aviso previo al micrófono (§5.2) ---
-
-/** El texto del §5.2, por oraciones (el kiosko las muestra con un ícono cada una). */
-export const KIOSK_PRIVACY_NOTICE_PARTS = [
-  'Vas a hablar con Sofía, una asistente de inteligencia artificial.',
-  'Para gestionar tu visita, tu voz se procesa en tiempo real con un proveedor de IA (OpenAI, EE.UU.).',
-  `Registramos tu nombre, RUT, teléfono, patente y motivo, que se conservan ${RETENTION_DAYS.visits} días.`,
-] as const
-
-export const KIOSK_PRIVACY_NOTICE = KIOSK_PRIVACY_NOTICE_PARTS.join(' ')
-
-/** URL absoluta de la política, para el QR del kiosko. */
-export function getPrivacyPolicyUrl(origin: string = window.location.origin): string {
-  return new URL(PRIVACY_POLICY_ROUTE, origin).toString()
-}
-
-/** URL corta y legible ("condominio.cl/privacy-policy") para escribirla a mano. */
-export function getPrivacyPolicyDisplayUrl(origin: string = window.location.origin): string {
-  const { host } = new URL(origin)
-  return `${host}${PRIVACY_POLICY_ROUTE}`
 }
