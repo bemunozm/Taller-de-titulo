@@ -1,4 +1,14 @@
-import { Body, Controller, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Patch,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiForbiddenResponse,
@@ -12,6 +22,7 @@ import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { CreateHubDto } from './dto/create-hub.dto';
 import { UpdateHubDto } from './dto/update-hub.dto';
+import { HubOtaDto } from './dto/hub-ota.dto';
 import { HubsService } from './hub.service';
 
 /**
@@ -68,6 +79,27 @@ export class HubController {
   @ApiResponse({ status: 404, description: 'Hub no encontrado' })
   update(@Param('hubId') hubId: string, @Body() dto: UpdateHubDto) {
     return this.hubsService.update(hubId, dto);
+  }
+
+  @Post(':hubId/ota')
+  @RequirePermissions('platform.manage-hubs')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Ordenar una actualización OTA a un hub conectado (super-admin)',
+    description:
+      'Emite hub:ota SOLO a ese hub, con { version, file, sha256, size } del binario gate-module-<version>.bin de HUB_FIRMWARE_DIR.',
+  })
+  @ApiResponse({ status: 200, description: 'Orden entregada al hub' })
+  @ApiResponse({
+    status: 404,
+    description: 'Hub no existe, no está conectado o el firmware no existe',
+  })
+  @ApiResponse({
+    status: 409,
+    description: 'El hub no es un módulo de acceso (sin accessType)',
+  })
+  pushOta(@Param('hubId') hubId: string, @Body() dto: HubOtaDto) {
+    return this.hubsService.pushOta(hubId, dto.version);
   }
 
   @Post(':hubId/rotate-secret')

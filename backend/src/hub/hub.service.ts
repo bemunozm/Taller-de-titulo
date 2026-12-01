@@ -12,13 +12,27 @@ import { hashPassword } from '../auth/utils/auth.util';
 import { CreateHubDto } from './dto/create-hub.dto';
 import { UpdateHubDto } from './dto/update-hub.dto';
 import { Hub, HubType } from './entities/hub.entity';
-import { HubGateway } from './hub.gateway';
+import {
+  type HubAccessType,
+  readHubAccessType,
+  withHubAccessType,
+} from './hub-access-type';
+import { HubGateway, type HubOtaPayload } from './hub.gateway';
+import {
+  firmwareFileForVersion,
+  HubFirmwareService,
+} from './hub-firmware.service';
 
 /** Vista pública de un `Hub` — nunca incluye `secretHash`. */
-export type PublicHub = Omit<Hub, 'secretHash'>;
+export type PublicHub = Omit<Hub, 'secretHash'> & {
+  /** `Hub.config.accessType` (módulos ESP32); `undefined` = recibe todas las órdenes. */
+  accessType?: HubAccessType;
+};
 
 /** Datos de la identidad de un hub que, si cambian, invalidan su socket. */
-type HubIdentitySnapshot = Pick<Hub, 'type' | 'organizationId'>;
+type HubIdentitySnapshot = Pick<Hub, 'type' | 'organizationId'> & {
+  accessType: HubAccessType | undefined;
+};
 
 /** Respuesta de provisioning/rotación: el secret en CLARO, mostrado UNA VEZ. */
 export interface HubWithPlaintextSecret {
@@ -53,6 +67,7 @@ export class HubsService implements OnApplicationBootstrap {
     @InjectRepository(Hub)
     private readonly hubRepository: Repository<Hub>,
     private readonly hubGateway: HubGateway,
+    private readonly firmware: HubFirmwareService,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -104,6 +119,7 @@ export class HubsService implements OnApplicationBootstrap {
       // Retrocompat: sin `type` explícito, se asume `physical-hub` (todo hub
       // provisionado antes de esta tarea era una Raspberry Pi física).
       type: dto.type ?? HubType.PHYSICAL_HUB,
+      config: dto.accessType ? withHubAccessType(null, dto.accessType) : null,
       secretHash: await hashPassword(secret),
       active: true,
     });
@@ -140,8 +156,15 @@ export class HubsService implements OnApplicationBootstrap {
     const before: HubIdentitySnapshot = {
       type: hub.type,
       organizationId: hub.organizationId,
+      accessType: readHubAccessType(hub.config),
     };
-    Object.assign(hub, dto);
+    // `accessType` no es una columna: va dentro de `config` (jsonb).
+    const { accessType, ...columns } = dto;
+    Object.assign(hub, columns);
+    // `null` pasa `@IsOptional`: se trata como ausente (no borra el valor).
+    if (accessType) {
+      hub.config = withHubAccessType(hub.config, accessType);
+    }
     const saved = await this.hubRepository.save(hub);
     this.logger.log(`✅ Hub actualizado: ${saved.hubId}`);
 
@@ -151,6 +174,39 @@ export class HubsService implements OnApplicationBootstrap {
     }
 
     return this.toPublicHub(saved);
+  }
+
+  /**
+   * Ordena un OTA a UN hub conectado (`hub:ota`). El binario debe existir en
+   * `HUB_FIRMWARE_DIR`; el hub lo descarga con sus credenciales
+   * (`GET /hubs/firmware/:file`) y verifica el sha256.
+   *
+   * @throws NotFoundException si el hub, el firmware o la conexión no existen.
+   */
+  async pushOta(hubId: string, version: string): Promise<HubOtaPayload> {
+    const hub = await this.findEntityByHubId(hubId);
+    // El OTA es solo para los módulos ESP32 (portón/puerta), que siempre tienen
+    // `accessType`; la Raspberry legacy y los kioskos no lo tienen.
+    if (readHubAccessType(hub.config) === undefined) {
+      throw new ConflictException(
+        `El hub "${hubId}" no es un módulo de acceso (sin accessType): no admite OTA`,
+      );
+    }
+    const info = await this.firmware.resolve(firmwareFileForVersion(version));
+    if (!info) {
+      throw new NotFoundException(`Firmware ${version} no encontrado`);
+    }
+    const payload: HubOtaPayload = {
+      version,
+      file: info.file,
+      sha256: info.sha256,
+      size: info.size,
+    };
+    if (!this.hubGateway.sendOta(hub.hubId, hub.organizationId, payload)) {
+      throw new NotFoundException(`El hub "${hubId}" no está conectado`);
+    }
+    this.logger.log(`📦 OTA ${version} ordenado al hub ${hub.hubId}`);
+    return payload;
   }
 
   /**
@@ -182,6 +238,10 @@ export class HubsService implements OnApplicationBootstrap {
     if (after.organizationId !== before.organizationId) {
       return 'condominio cambiado';
     }
+    const accessAfter = readHubAccessType(after.config);
+    if (accessAfter !== before.accessType) {
+      return `accessType cambiado (${before.accessType ?? 'sin definir'} -> ${accessAfter ?? 'sin definir'})`;
+    }
     return null;
   }
 
@@ -199,6 +259,6 @@ export class HubsService implements OnApplicationBootstrap {
 
   private toPublicHub(hub: Hub): PublicHub {
     const { secretHash, ...publicHub } = hub;
-    return publicHub;
+    return { ...publicHub, accessType: readHubAccessType(hub.config) };
   }
 }

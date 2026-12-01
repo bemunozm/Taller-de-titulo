@@ -19,6 +19,9 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { VigiliaIoAdapter } from './common/websocket/vigilia-io.adapter';
 
+/** Idle keep-alive window; must exceed the ESP32 library's 5 s read timeout. */
+const HTTP_KEEP_ALIVE_TIMEOUT_MS = 15_000;
+
 // Debe coincidir con el `basePath` configurado en src/auth/better-auth.ts.
 const BETTER_AUTH_BASE_PATH = '/api/auth';
 
@@ -238,6 +241,17 @@ async function bootstrap() {
   } else {
     bootstrapLogger.log('Swagger UI (/api) deshabilitado');
   }
+  // Gate modules (ESP32, arduinoWebSockets 2.7.2) open the Engine.IO polling
+  // handshake with `Connection: keep-alive` and then send the WebSocket upgrade
+  // on the SAME socket. The polling body has no trailing newline, so the library
+  // blocks in readStringUntil('\n') for its 5 s TCP timeout before upgrading.
+  // Node's default keepAliveTimeout is also 5 s, so the server closed the socket
+  // just before the upgrade and the module never connected. Keep idle sockets
+  // open longer than that timeout (headersTimeout must exceed keepAliveTimeout).
+  const httpServer = app.getHttpServer() as { keepAliveTimeout: number; headersTimeout: number };
+  httpServer.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS;
+  httpServer.headersTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS + 1_000;
+
   const port = process.env.PORT ?? 3000;
   await app.listen(port, host);
   bootstrapLogger.log(

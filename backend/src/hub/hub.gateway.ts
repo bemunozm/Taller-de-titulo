@@ -15,10 +15,22 @@ import { Repository } from 'typeorm';
 import { Hub, HubType } from './entities/hub.entity';
 import { HubAuthFailureLimiter } from './hub-auth-failure-limiter';
 import { HubCredentialCache } from './hub-credential-cache';
+import { type HubAccessType, readHubAccessType } from './hub-access-type';
 import { isValidHubId, verifyHubCredentials } from './hub-credentials';
 
 /** Evento que acciona el relé del portón o la puerta (solo hubs físicos). */
 export const DOOR_OPEN_EVENT = 'hub:door_open';
+
+/** Evento que ordena a un hub actualizar su firmware por OTA. */
+export const HUB_OTA_EVENT = 'hub:ota';
+
+/** Orden de actualización OTA que recibe un hub (`hub:ota`). */
+export interface HubOtaPayload {
+  version: string;
+  file: string;
+  sha256: string;
+  size: number;
+}
 
 /** Prefijo del evento con la respuesta del residente (`visitor:response:<sessionId>`). */
 export const VISITOR_RESPONSE_EVENT_PREFIX = 'visitor:response:';
@@ -32,6 +44,8 @@ export interface HubSocketIdentity {
   hubId: string;
   type: HubType;
   organizationId: string | null;
+  /** Acceso que acciona el hub (ESP32 portón/puerta); `undefined` = recibe todo. */
+  accessType?: HubAccessType;
 }
 
 /** `socket.data` de un socket del namespace `/hub`. */
@@ -68,6 +82,8 @@ interface ConnectedHubInfo {
   organizationId: string | null;
   /** Fase 4 · P4 (D7): `hub:door_open` solo va a `physical-hub`. */
   type: HubType;
+  /** Filtra `hub:door_open`: solo recibe órdenes de su acceso (si está definido). */
+  accessType?: HubAccessType;
 }
 
 /** Orden de apertura que recibe el hub físico (`hub:door_open`). */
@@ -265,6 +281,7 @@ export class HubGateway
       hubId: hub.hubId,
       type: hub.type,
       organizationId: hub.organizationId,
+      accessType: readHubAccessType(hub.config),
     };
     this.credentialCache.store(identity, hubSecret, cacheGeneration);
     socket.data.hub = identity;
@@ -307,6 +324,7 @@ export class HubGateway
       lastSeen: new Date(),
       organizationId: identity.organizationId,
       type: identity.type,
+      accessType: identity.accessType,
     });
 
     if (previous && previous.socket.id !== client.id) {
@@ -451,9 +469,16 @@ export class HubGateway
    * Fase 4 · P4 (D7): orden de apertura SOLO a hubs `physical-hub`, nunca a
    * un `web-kiosk` (que no tiene relés: si la recibiera, el portón no se
    * abriría y el kiosko quedaría como "abierto").
-   *  1. Al hub de la sesión, si es físico, está conectado y es del mismo
-   *     condominio.
-   *  2. Si no, a todos los hubs físicos conectados del condominio.
+   *  1. Al hub de la sesión, si es físico, está conectado, es del mismo
+   *     condominio y su `accessType` acepta la orden.
+   *  2. Si no, a todos los hubs físicos conectados del condominio cuyo
+   *     `accessType` acepte la orden.
+   * Módulos ESP32 (portón = `vehicular`, puerta = `pedestrian`): un hub con
+   * `accessType` definido solo recibe órdenes de ese tipo; sin `accessType`
+   * (Raspberry Pi) recibe todas. Decisión: el hub de la sesión con
+   * `accessType` distinto al de la orden NO la recibe y se cae al filtro del
+   * condominio (misma semántica que cuando el hub de la sesión no está
+   * disponible), en vez de abrir el acceso equivocado o descartar la orden.
    * Sin condominio, o sin hubs físicos conectados: no-op con `warn`.
    *
    * @returns cantidad de hubs físicos que recibieron la orden.
@@ -471,7 +496,8 @@ export class HubGateway
     if (
       own &&
       own.type === HubType.PHYSICAL_HUB &&
-      own.organizationId === organizationId
+      own.organizationId === organizationId &&
+      this.acceptsDoorOpen(own, command)
     ) {
       own.socket.emit(DOOR_OPEN_EVENT, command);
       this.logger.log(
@@ -484,7 +510,8 @@ export class HubGateway
     for (const [hubId, info] of this.connectedHubs.entries()) {
       if (
         info.type === HubType.PHYSICAL_HUB &&
-        info.organizationId === organizationId
+        info.organizationId === organizationId &&
+        this.acceptsDoorOpen(info, command)
       ) {
         info.socket.emit(DOOR_OPEN_EVENT, command);
         sentCount += 1;
@@ -496,11 +523,54 @@ export class HubGateway
 
     if (sentCount === 0) {
       this.logger.warn(
-        `${DOOR_OPEN_EVENT} no entregado: no hay hubs físicos conectados del condominio ${organizationId}`,
+        `${DOOR_OPEN_EVENT} (${command.type}) no entregado: no hay hubs físicos conectados del condominio ${organizationId} que acepten ese acceso`,
       );
     }
 
     return sentCount;
+  }
+
+  /** Sin `accessType` el hub acepta cualquier orden; con él, solo la de su acceso. */
+  private acceptsDoorOpen(
+    info: ConnectedHubInfo,
+    command: DoorOpenCommand,
+  ): boolean {
+    return info.accessType === undefined || info.accessType === command.type;
+  }
+
+  /**
+   * Orden de actualización OTA SOLO al socket de `hubId` (nunca broadcast).
+   * Si `organizationId` viene, el hub conectado debe pertenecer a ese
+   * condominio.
+   *
+   * @returns `true` si el hub estaba conectado y se le emitió la orden.
+   */
+  sendOta(
+    hubId: string,
+    organizationId: string | null | undefined,
+    payload: HubOtaPayload,
+  ): boolean {
+    const entry = this.connectedHubs.get(hubId);
+    if (!entry) {
+      this.logger.warn(
+        `${HUB_OTA_EVENT} no entregado: el hub ${hubId} no está conectado`,
+      );
+      return false;
+    }
+    if (
+      organizationId !== undefined &&
+      entry.organizationId !== organizationId
+    ) {
+      this.logger.warn(
+        `${HUB_OTA_EVENT} no entregado: el hub ${hubId} no pertenece al condominio indicado`,
+      );
+      return false;
+    }
+    entry.socket.emit(HUB_OTA_EVENT, payload);
+    this.logger.log(
+      `📤 ${HUB_OTA_EVENT} (v${payload.version}) al hub ${hubId}`,
+    );
+    return true;
   }
 
   /**

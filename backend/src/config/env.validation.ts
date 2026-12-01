@@ -636,6 +636,10 @@ const envFieldsSchema = z.object({
     integerDuration(MAX_AI_VISION_DAILY_CAP, 'análisis'),
   ),
 
+  // Directorio con los binarios de firmware OTA de los módulos ESP32
+  // (gate-module-X.Y.Z.bin). Sin definir, GET /hubs/firmware/:file responde 404.
+  HUB_FIRMWARE_DIR: optionalNonBlank(z.string().trim().min(1)),
+
   // Segundos que las lecturas de una misma patente se agrupan en una pasada.
   LPR_PASSAGE_WINDOW_SECONDS: optionalNonBlank(
     integerDuration(MAX_LPR_PASSAGE_WINDOW_SECONDS, 'segundos'),

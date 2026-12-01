@@ -6,6 +6,7 @@ import { HubsService } from './hub.service';
 import { Hub, HubType } from './entities/hub.entity';
 import { CreateHubDto } from './dto/create-hub.dto';
 import { HubGateway } from './hub.gateway';
+import { HubFirmwareService } from './hub-firmware.service';
 
 /**
  * Tarea "kiosko web como device del condominio" (2026-07-12): cubre el
@@ -17,7 +18,8 @@ import { HubGateway } from './hub.gateway';
 describe('HubsService', () => {
   let service: HubsService;
   let hubRepository: jest.Mocked<Repository<Hub>>;
-  let hubGateway: { disconnectHub: jest.Mock };
+  let hubGateway: { disconnectHub: jest.Mock; sendOta: jest.Mock };
+  let firmware: { resolve: jest.Mock };
 
   const baseDto: CreateHubDto = {
     hubId: 'hub-001',
@@ -26,7 +28,11 @@ describe('HubsService', () => {
   };
 
   beforeEach(async () => {
-    hubGateway = { disconnectHub: jest.fn().mockReturnValue(true) };
+    hubGateway = {
+      disconnectHub: jest.fn().mockReturnValue(true),
+      sendOta: jest.fn().mockReturnValue(true),
+    };
+    firmware = { resolve: jest.fn() };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         HubsService,
@@ -41,6 +47,7 @@ describe('HubsService', () => {
           },
         },
         { provide: HubGateway, useValue: hubGateway },
+        { provide: HubFirmwareService, useValue: firmware },
       ],
     }).compile();
 
@@ -99,6 +106,102 @@ describe('HubsService', () => {
       await expect(
         service.provision({ ...baseDto, type: HubType.WEB_KIOSK }),
       ).rejects.toThrow(ConflictException);
+    });
+  });
+
+  describe('provision con accessType', () => {
+    it('persiste accessType en config y lo expone en la vista pública', async () => {
+      const { hub } = await service.provision({
+        ...baseDto,
+        accessType: 'pedestrian',
+      });
+
+      const created = hubRepository.create.mock.calls[0][0] as Partial<Hub>;
+      expect(created.config).toEqual({ accessType: 'pedestrian' });
+      expect(hub.accessType).toBe('pedestrian');
+    });
+
+    it('sin accessType: config null y accessType undefined (retrocompat)', async () => {
+      const { hub } = await service.provision(baseDto);
+
+      const created = hubRepository.create.mock.calls[0][0] as Partial<Hub>;
+      expect(created.config).toBeNull();
+      expect(hub.accessType).toBeUndefined();
+    });
+  });
+
+  describe('pushOta', () => {
+    const hubRow = {
+      hubId: 'hub-001',
+      organizationId: baseDto.organizationId,
+      config: { accessType: 'vehicular' },
+    } as Hub;
+    const info = {
+      file: 'gate-module-1.2.0.bin',
+      path: '/fw/gate-module-1.2.0.bin',
+      size: 10,
+      sha256: 'ab'.repeat(32),
+    };
+
+    it('emite hub:ota solo a ese hub con { version, file, sha256, size }', async () => {
+      hubRepository.findOne.mockResolvedValue(hubRow);
+      firmware.resolve.mockResolvedValue(info);
+
+      const payload = await service.pushOta('hub-001', '1.2.0');
+
+      expect(firmware.resolve).toHaveBeenCalledWith('gate-module-1.2.0.bin');
+      expect(hubGateway.sendOta).toHaveBeenCalledWith(
+        'hub-001',
+        baseDto.organizationId,
+        {
+          version: '1.2.0',
+          file: 'gate-module-1.2.0.bin',
+          sha256: info.sha256,
+          size: 10,
+        },
+      );
+      expect(payload.sha256).toBe(info.sha256);
+    });
+
+    it.each([null, {}, { accessType: 'banana' }])(
+      '409 si el hub no tiene accessType válido (config %j) y no resuelve ni emite',
+      async (config) => {
+        hubRepository.findOne.mockResolvedValue({ ...hubRow, config });
+
+        await expect(service.pushOta('hub-001', '1.2.0')).rejects.toThrow(
+          ConflictException,
+        );
+        expect(firmware.resolve).not.toHaveBeenCalled();
+        expect(hubGateway.sendOta).not.toHaveBeenCalled();
+      },
+    );
+
+    it('404 si el hub no está conectado', async () => {
+      hubRepository.findOne.mockResolvedValue(hubRow);
+      firmware.resolve.mockResolvedValue(info);
+      hubGateway.sendOta.mockReturnValue(false);
+
+      await expect(service.pushOta('hub-001', '1.2.0')).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+
+    it('404 si el firmware no existe (y no emite nada)', async () => {
+      hubRepository.findOne.mockResolvedValue(hubRow);
+      firmware.resolve.mockResolvedValue(null);
+
+      await expect(service.pushOta('hub-001', '9.9.9')).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(hubGateway.sendOta).not.toHaveBeenCalled();
+    });
+
+    it('404 si el hub no existe', async () => {
+      hubRepository.findOne.mockResolvedValue(null);
+
+      await expect(service.pushOta('nope', '1.2.0')).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 
@@ -177,6 +280,46 @@ describe('HubsService', () => {
       );
     });
 
+    it('PATCH que cambia accessType (undefined -> vehicular) desconecta y lo guarda en config', async () => {
+      hubRepository.findOne.mockResolvedValue(existingHub());
+
+      const result = await service.update('hub-001', {
+        accessType: 'vehicular',
+      });
+
+      expect(hubGateway.disconnectHub).toHaveBeenCalledWith(
+        'hub-001',
+        expect.stringContaining('accessType cambiado'),
+      );
+      const saved = hubRepository.save.mock.calls[0][0] as Hub;
+      expect(saved.config).toEqual({ accessType: 'vehicular' });
+      expect(result.accessType).toBe('vehicular');
+    });
+
+    it('PATCH accessType preserva el resto de config', async () => {
+      hubRepository.findOne.mockResolvedValue({
+        ...existingHub(),
+        config: { relayPin: 26, accessType: 'vehicular' },
+      });
+
+      await service.update('hub-001', { accessType: 'pedestrian' });
+
+      const saved = hubRepository.save.mock.calls[0][0] as Hub;
+      expect(saved.config).toEqual({ relayPin: 26, accessType: 'pedestrian' });
+      expect(hubGateway.disconnectHub).toHaveBeenCalled();
+    });
+
+    it('PATCH con el mismo accessType NO desconecta', async () => {
+      hubRepository.findOne.mockResolvedValue({
+        ...existingHub(),
+        config: { accessType: 'vehicular' },
+      });
+
+      await service.update('hub-001', { accessType: 'vehicular' });
+
+      expect(hubGateway.disconnectHub).not.toHaveBeenCalled();
+    });
+
     it('PATCH que no toca la identidad (p. ej. location) NO desconecta', async () => {
       hubRepository.findOne.mockResolvedValue(existingHub());
 
@@ -201,6 +344,7 @@ describe('HubsService — aviso de hubs sin condominio (corrección P5)', () => 
     service = new HubsService(
       { count } as unknown as Repository<Hub>,
       {} as HubGateway,
+      {} as HubFirmwareService,
     );
     warn = jest
       .spyOn(Logger.prototype, 'warn')

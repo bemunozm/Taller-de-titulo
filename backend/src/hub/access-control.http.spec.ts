@@ -1,0 +1,257 @@
+import {
+  type ExecutionContext,
+  type INestApplication,
+  UnauthorizedException,
+  ValidationPipe,
+} from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { Test } from '@nestjs/testing';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { getRepositoryToken } from '@nestjs/typeorm';
+import request from 'supertest';
+import type { App } from 'supertest/types';
+import { DataSource } from 'typeorm';
+import { AuditService } from '../audit/audit.service';
+import { AuditModule } from '../audit/entities/audit-log.entity';
+import { AuditInterceptor } from '../audit/interceptors/audit.interceptor';
+import { AuthGuard } from '../auth/auth.guard';
+import {
+  DEFAULT_PERMISSIONS,
+  MANUAL_OPEN_PERMISSION,
+} from '../common/constants/default-permissions.constant';
+import { DEFAULT_ROLES } from '../common/constants/default-roles.constant';
+import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
+import { TenantContextService } from '../common/tenant/tenant-context.service';
+import type { TenantContext } from '../common/tenant/tenant-context.types';
+import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
+import { User } from '../users/entities/user.entity';
+import { AccessControlController } from './access-control.controller';
+import { HubGateway } from './hub.gateway';
+
+const ORG_A = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
+const ORG_B = '1c6e7e46-3a7b-4a64-8e27-6c9a4f4d1b02';
+
+interface TestActor {
+  id: string;
+  permissions: string[];
+  tenantContext: TenantContext;
+}
+
+const ACTORS: Record<string, TestActor> = {
+  conserje: {
+    id: 'conserje-a',
+    permissions: [MANUAL_OPEN_PERMISSION],
+    tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
+  },
+  otro: {
+    id: 'conserje-b',
+    permissions: [MANUAL_OPEN_PERMISSION],
+    tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
+  },
+  residente: {
+    id: 'residente-a',
+    permissions: ['visits.read'],
+    tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
+  },
+  superadmin: {
+    id: 'root',
+    permissions: [MANUAL_OPEN_PERMISSION],
+    tenantContext: { organizationId: null, isSuperAdmin: true },
+  },
+};
+
+/**
+ * `POST /api/v1/access/manual-open` por HTTP, con `AuthorizationGuard`,
+ * `ValidationPipe`, throttler, `TenantContextService` y `AuditInterceptor`
+ * REALES (la sesión se reemplaza por un doble que lee `x-test-actor`; el
+ * gateway, por un doble).
+ */
+describe('POST /access/manual-open', () => {
+  let app: INestApplication<App>;
+  let sendDoorOpen: jest.Mock;
+  let auditLog: jest.Mock;
+
+  const fakeAuthGuard = {
+    canActivate(context: ExecutionContext): boolean {
+      const req = context.switchToHttp().getRequest<{
+        headers: Record<string, string | undefined>;
+        user?: unknown;
+        tenantContext?: TenantContext;
+      }>();
+      const actor = ACTORS[req.headers['x-test-actor'] ?? ''];
+      if (!actor) {
+        throw new UnauthorizedException();
+      }
+      req.user = {
+        id: actor.id,
+        roles: [
+          {
+            name: 'Rol',
+            permissions: actor.permissions.map((name) => ({ name })),
+          },
+        ],
+        family: null,
+      };
+      req.tenantContext = actor.tenantContext;
+      return true;
+    },
+  };
+
+  beforeEach(async () => {
+    sendDoorOpen = jest.fn().mockReturnValue(1);
+    auditLog = jest.fn().mockResolvedValue(undefined);
+
+    const moduleRef = await Test.createTestingModule({
+      imports: [ThrottlerModule.forRoot(THROTTLER_MODULE_OPTIONS)],
+      controllers: [AccessControlController],
+      providers: [
+        TenantContextService,
+        { provide: DataSource, useValue: {} },
+        { provide: HubGateway, useValue: { sendDoorOpen } },
+        { provide: getRepositoryToken(User), useValue: {} },
+        { provide: AuditService, useValue: { log: auditLog } },
+        {
+          provide: OrganizationMembershipService,
+          useValue: { getOrganizationIdForUser: jest.fn() },
+        },
+        { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
+      ],
+    })
+      .overrideGuard(AuthGuard)
+      .useValue(fakeAuthGuard)
+      .compile();
+
+    const expressApp =
+      moduleRef.createNestApplication<NestExpressApplication>();
+    expressApp.setGlobalPrefix('api/v1');
+    expressApp.useGlobalPipes(
+      new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+      }),
+    );
+    await expressApp.init();
+    app = expressApp;
+  });
+
+  afterEach(async () => {
+    await app?.close();
+  });
+
+  function open(actor: string | null, body: Record<string, unknown>) {
+    const req = request(app.getHttpServer()).post('/api/v1/access/manual-open');
+    return (actor ? req.set('x-test-actor', actor) : req).send(body);
+  }
+
+  async function auditEntries(): Promise<unknown[]> {
+    await new Promise((resolve) => setImmediate(resolve));
+    return auditLog.mock.calls.map(([entry]: [unknown]) => entry);
+  }
+
+  it('sin sesión: 401 y no abre nada', async () => {
+    expect((await open(null, { type: 'vehicular' })).status).toBe(401);
+    expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it('sin access.manual-open (residente): 403 y no abre nada', async () => {
+    expect((await open('residente', { type: 'pedestrian' })).status).toBe(403);
+    expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it('con permiso: usa el condominio de la sesión y responde delivered=true', async () => {
+    const response = await open('conserje', { type: 'vehicular' });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ delivered: true, modules: 1 });
+    expect(sendDoorOpen).toHaveBeenCalledWith(
+      { hubId: null, organizationId: ORG_A },
+      { type: 'vehicular' },
+    );
+  });
+
+  it('un organizationId en el body se rechaza (400) y nunca se usa', async () => {
+    const response = await open('conserje', {
+      type: 'vehicular',
+      organizationId: ORG_B,
+    });
+
+    expect(response.status).toBe(400);
+    expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it('ningún módulo conectado: 200 con delivered=false', async () => {
+    sendDoorOpen.mockReturnValue(0);
+
+    const response = await open('conserje', { type: 'pedestrian' });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ delivered: false, modules: 0 });
+  });
+
+  it('super-admin sin condominio: 403, no abre ningún acceso', async () => {
+    expect((await open('superadmin', { type: 'vehicular' })).status).toBe(403);
+    expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{}],
+    [{ type: 'garage' }],
+    [{ type: 1 }],
+    [{ type: 'vehicular', extra: 'x' }],
+  ])('400 con el cuerpo %p', async (body) => {
+    expect((await open('conserje', body)).status).toBe(400);
+    expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it('auditoría: usuario, condominio, tipo y resultado', async () => {
+    await open('conserje', { type: 'pedestrian' });
+
+    const entries = await auditEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      module: AuditModule.DIGITAL_CONCIERGE,
+      entityType: 'ManualAccessOpen',
+      userId: 'conserje-a',
+      organizationId: ORG_A,
+      newValue: { type: 'pedestrian', delivered: true, modules: 1 },
+    });
+  });
+
+  it('rate limit: 6 por minuto por usuario; el 7 responde 429 y no abre', async () => {
+    const statuses: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      statuses.push((await open('conserje', { type: 'vehicular' })).status);
+    }
+
+    expect(statuses.slice(0, 6).every((status) => status === 200)).toBe(true);
+    expect(statuses[6]).toBe(429);
+    expect(sendDoorOpen).toHaveBeenCalledTimes(6);
+  });
+
+  it('el límite es por usuario: otro usuario no lo comparte', async () => {
+    for (let i = 0; i < 6; i++) {
+      await open('conserje', { type: 'vehicular' });
+    }
+
+    expect((await open('conserje', { type: 'vehicular' })).status).toBe(429);
+    expect((await open('otro', { type: 'vehicular' })).status).toBe(200);
+  });
+});
+
+describe('catálogo de permisos: access.manual-open', () => {
+  it('existe en el catálogo sembrado', () => {
+    expect(
+      DEFAULT_PERMISSIONS.filter((p) => p.name === MANUAL_OPEN_PERMISSION),
+    ).toHaveLength(1);
+  });
+
+  it('lo tienen Administrador y Conserje (Super Admin recibe todos); el resto no', () => {
+    const holders = DEFAULT_ROLES.filter((role) =>
+      role.permissions.includes(MANUAL_OPEN_PERMISSION),
+    ).map((role) => role.name);
+
+    expect(holders.sort()).toEqual(['Administrador', 'Conserje']);
+  });
+});

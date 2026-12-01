@@ -1,6 +1,15 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsString, IsOptional, IsUUID, IsEnum, MaxLength, Matches } from 'class-validator';
+import {
+  IsString,
+  IsOptional,
+  IsUUID,
+  IsEnum,
+  IsIn,
+  MaxLength,
+  Matches,
+} from 'class-validator';
 import { HubType } from '../entities/hub.entity';
+import { HUB_ACCESS_TYPES, type HubAccessType } from '../hub-access-type';
 
 // Fase 1, Bloque A1.1 (docs/modulos/agente-cerebro.md §7/§11 — H1): antes no
 // existía ningún CRUD para provisionar hubs (la columna `Hub.organizationId`
@@ -54,4 +63,15 @@ export class CreateHubDto {
   @IsOptional()
   @IsEnum(HubType, { message: 'type debe ser "physical-hub" o "web-kiosk"' })
   type?: HubType;
+
+  @ApiPropertyOptional({
+    description:
+      'Acceso que acciona este hub (módulos ESP32): "vehicular" (portón) o "pedestrian" (puerta). Se guarda en config.accessType. Sin valor, el hub recibe cualquier orden de apertura (retrocompat con la Raspberry Pi).',
+    enum: HUB_ACCESS_TYPES,
+  })
+  @IsOptional()
+  @IsIn(HUB_ACCESS_TYPES, {
+    message: 'accessType debe ser "vehicular" o "pedestrian"',
+  })
+  accessType?: HubAccessType;
 }

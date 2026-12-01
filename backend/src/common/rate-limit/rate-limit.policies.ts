@@ -39,6 +39,9 @@ export interface RateLimitPolicy {
  *  - `privacy-erasure` (Fase 4 · P7.R): supresión por RUT, patente o usuario
  *    (`POST /privacy/erasure`, por usuario). Irreversible y barre varias
  *    tablas: acotado para frenar un abuso o un script descontrolado.
+ *  - `access-manual-open`: apertura manual del portón o la puerta desde la web
+ *    (`POST /access/manual-open`, por usuario). Acciona un relé físico: 6 por
+ *    minuto.
  */
 export const RATE_LIMIT_POLICIES = {
   'concierge-session-start': { limit: 6, ttl: MINUTE_MS },
@@ -56,6 +59,7 @@ export const RATE_LIMIT_POLICIES = {
   'mediamtx-auth': { limit: 300, ttl: MINUTE_MS },
   'privacy-data-export': { limit: 5, ttl: 60 * MINUTE_MS },
   'privacy-erasure': { limit: 20, ttl: 60 * MINUTE_MS },
+  'access-manual-open': { limit: 6, ttl: MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

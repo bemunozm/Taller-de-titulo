@@ -17,6 +17,7 @@ import {
   HubAuthFailureLimiter,
 } from '../hub-auth-failure-limiter';
 import { HubCredentialCache } from '../hub-credential-cache';
+import { type HubAccessType, readHubAccessType } from '../hub-access-type';
 import {
   HUB_UNAUTHORIZED_MESSAGE,
   isValidHubId,
@@ -35,6 +36,7 @@ export interface AuthenticatedHub {
   hubId: string;
   type: HubType;
   organizationId: string | null;
+  accessType?: HubAccessType;
 }
 
 /** Lo que el guard lee de la request HTTP y lo que deja en ella. */
@@ -172,6 +174,7 @@ export class HubAuthGuard implements CanActivate {
       hubId: hub.hubId,
       type: hub.type,
       organizationId: hub.organizationId,
+      accessType: readHubAccessType(hub.config),
     };
     // Si el hub se revocó durante el bcrypt, `store` no guarda nada.
     this.credentialCache.store(
@@ -190,6 +193,7 @@ export class HubAuthGuard implements CanActivate {
       hubId: hub.hubId,
       type: hub.type,
       organizationId: hub.organizationId,
+      accessType: hub.accessType,
     };
     request.tenantContext = {
       organizationId: hub.organizationId,

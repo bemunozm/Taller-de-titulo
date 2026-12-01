@@ -8,6 +8,9 @@ import { HubAuthFailureLimiter } from './hub-auth-failure-limiter';
 import { HubCredentialCache } from './hub-credential-cache';
 import { HubController } from './hub.controller';
 import { HubsService } from './hub.service';
+import { AccessControlController } from './access-control.controller';
+import { HubFirmwareController } from './hub-firmware.controller';
+import { HubFirmwareService } from './hub-firmware.service';
 import { AuthModule } from '../auth/auth.module';
 import { UsersModule } from '../users/users.module';
 
@@ -28,7 +31,9 @@ import { UsersModule } from '../users/users.module';
     UsersModule,
     AuthModule,
   ],
-  controllers: [HubController],
+  // `HubFirmwareController` (credenciales de máquina) aparte de `HubController`
+  // (sesión humana + RBAC). Las rutas no se solapan (`hubs/firmware/:file`).
+  controllers: [HubController, HubFirmwareController, AccessControlController],
   // Fase 4 · P4.B (D9, cyber N1): `HubAuthFailureLimiter` y
   // `HubCredentialCache` son UNA instancia compartida por `HubAuthGuard`
   // (HTTP) y el middleware de `HubGateway` (WebSocket); `disconnectHub`
@@ -37,6 +42,7 @@ import { UsersModule } from '../users/users.module';
     HubGateway,
     HubAuthGuard,
     HubsService,
+    HubFirmwareService,
     HubAuthFailureLimiter,
     HubCredentialCache,
   ],

@@ -86,6 +86,7 @@ describe('HubGateway', () => {
     organizationId: string | null,
     type: HubType = HubType.PHYSICAL_HUB,
     hash: string | null = secretHash,
+    config: unknown = null,
   ): Hub {
     return {
       id: `uuid-${hubId}`,
@@ -94,6 +95,7 @@ describe('HubGateway', () => {
       type,
       secretHash: hash,
       active: true,
+      config,
     } as Hub;
   }
 
@@ -115,9 +117,16 @@ describe('HubGateway', () => {
     organizationId: string | null,
     type: HubType = HubType.PHYSICAL_HUB,
     socketId = `sock-${hubId}`,
+    accessType?: 'vehicular' | 'pedestrian',
   ): Promise<FakeSocket> {
     hubRepository.findOne.mockResolvedValueOnce(
-      mockHub(hubId, organizationId, type),
+      mockHub(
+        hubId,
+        organizationId,
+        type,
+        secretHash,
+        accessType ? { accessType } : null,
+      ),
     );
     const socket = makeSocket(socketId, { hubId, hubSecret: SECRET });
     const error = await authenticate(socket);
@@ -642,6 +651,149 @@ describe('HubGateway', () => {
 
       expect(delivered).toBe(0);
       expect(emittedEvents(orphan)).not.toContain(DOOR_OPEN_EVENT);
+    });
+  });
+
+  describe('sendDoorOpen con accessType (módulos ESP32 portón/puerta)', () => {
+    const connectGate = (): Promise<FakeSocket> =>
+      connectHub('gate-A', ORG_A, HubType.PHYSICAL_HUB, 's-gate', 'vehicular');
+    const connectDoor = (): Promise<FakeSocket> =>
+      connectHub('door-A', ORG_A, HubType.PHYSICAL_HUB, 's-door', 'pedestrian');
+    const doorEvents = (socket: FakeSocket): number =>
+      emittedEvents(socket).filter((event) => event === DOOR_OPEN_EVENT).length;
+
+    it('vehicular -> solo el hub vehicular', async () => {
+      const gate = await connectGate();
+      const door = await connectDoor();
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'vehicular', plate: 'BBCD12' },
+      );
+
+      expect(delivered).toBe(1);
+      expect(doorEvents(gate)).toBe(1);
+      expect(doorEvents(door)).toBe(0);
+    });
+
+    it('pedestrian -> solo el hub peatonal', async () => {
+      const gate = await connectGate();
+      const door = await connectDoor();
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'pedestrian' },
+      );
+
+      expect(delivered).toBe(1);
+      expect(doorEvents(door)).toBe(1);
+      expect(doorEvents(gate)).toBe(0);
+    });
+
+    it('un hub SIN accessType (Raspberry) recibe ambos tipos', async () => {
+      const legacy = await connectHub('hub-pi', ORG_A);
+      const gate = await connectGate();
+
+      const vehicular = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'vehicular' },
+      );
+      const pedestrian = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'pedestrian' },
+      );
+
+      expect(vehicular).toBe(2);
+      expect(pedestrian).toBe(1);
+      expect(doorEvents(legacy)).toBe(2);
+      expect(doorEvents(gate)).toBe(1);
+    });
+
+    it('hub de la sesión con accessType distinto: no lo recibe; cae al broadcast filtrado', async () => {
+      const door = await connectDoor();
+      const gate = await connectGate();
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: 'door-A', organizationId: ORG_A },
+        { type: 'vehicular' },
+      );
+
+      expect(delivered).toBe(1);
+      expect(doorEvents(door)).toBe(0);
+      expect(doorEvents(gate)).toBe(1);
+    });
+
+    it('hub de la sesión con accessType coincidente: recibe solo él', async () => {
+      const gate = await connectGate();
+      const legacy = await connectHub('hub-pi', ORG_A);
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: 'gate-A', organizationId: ORG_A },
+        { type: 'vehicular' },
+      );
+
+      expect(delivered).toBe(1);
+      expect(doorEvents(gate)).toBe(1);
+      expect(doorEvents(legacy)).toBe(0);
+    });
+
+    it('solo hay un hub con otro accessType: no-op (0)', async () => {
+      const door = await connectDoor();
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'vehicular' },
+      );
+
+      expect(delivered).toBe(0);
+      expect(doorEvents(door)).toBe(0);
+    });
+
+    it('un accessType corrupto en config se ignora (recibe todo)', async () => {
+      hubRepository.findOne.mockResolvedValueOnce(
+        mockHub('hub-x', ORG_A, HubType.PHYSICAL_HUB, secretHash, {
+          accessType: 'banana',
+        }),
+      );
+      const socket = makeSocket('s-x', { hubId: 'hub-x', hubSecret: SECRET });
+      expect(await authenticate(socket)).toBeUndefined();
+      gateway.handleConnection(asHubSocket(socket));
+
+      expect(
+        gateway.sendDoorOpen(
+          { hubId: null, organizationId: ORG_A },
+          { type: 'pedestrian' },
+        ),
+      ).toBe(1);
+    });
+  });
+
+  describe('sendOta (solo al hub indicado)', () => {
+    const PAYLOAD = {
+      version: '1.2.0',
+      file: 'gate-module-1.2.0.bin',
+      sha256: 'ab'.repeat(32),
+      size: 1234,
+    };
+
+    it('emite hub:ota únicamente al hub pedido', async () => {
+      const target = await connectHub('gate-A', ORG_A);
+      const other = await connectHub('door-A', ORG_A);
+
+      expect(gateway.sendOta('gate-A', ORG_A, PAYLOAD)).toBe(true);
+      expect(target.emit).toHaveBeenCalledWith('hub:ota', PAYLOAD);
+      expect(emittedEvents(other)).not.toContain('hub:ota');
+    });
+
+    it('false si el hub no está conectado', () => {
+      expect(gateway.sendOta('nadie', ORG_A, PAYLOAD)).toBe(false);
+    });
+
+    it('false si el hub conectado es de otro condominio', async () => {
+      const foreign = await connectHub('gate-B', ORG_B);
+
+      expect(gateway.sendOta('gate-B', ORG_A, PAYLOAD)).toBe(false);
+      expect(emittedEvents(foreign)).not.toContain('hub:ota');
     });
   });
 

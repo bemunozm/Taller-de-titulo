@@ -1,6 +1,7 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { HubType } from './entities/hub.entity';
+import type { HubAccessType } from './hub-access-type';
 
 /** Vigencia de una credencial verificada desde su último uso (10 min). */
 export const HUB_CREDENTIAL_CACHE_TTL_MS = 10 * 60_000;
@@ -24,6 +25,8 @@ export interface CachedHubIdentity {
   hubId: string;
   type: HubType;
   organizationId: string | null;
+  /** Acceso que acciona el hub (`Hub.config.accessType`); `undefined` = todos. */
+  accessType?: HubAccessType;
 }
 
 interface CacheEntry {
