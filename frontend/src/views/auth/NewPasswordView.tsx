@@ -1,5 +1,4 @@
-import { useEffect, useRef } from "react"
-import { useMutation } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { useSearchParams } from "react-router-dom"
 import NewPasswordForm from "@/components/auth/NewPasswordForm"
 import { validateToken } from "@/api/AuthAPI"
@@ -16,18 +15,18 @@ import { Text, TextLink } from '@/components/ui/Text'
 export default function NewPasswordView() {
     const [searchParams] = useSearchParams()
     const token = searchParams.get('token') ?? ''
-    const hasValidated = useRef(false)
 
-    const { mutate, isPending, isSuccess, isError, error } = useMutation({
-        mutationFn: validateToken,
+    // Read-only check (the token is not consumed), so it's a query, not a
+    // mutation: firing a mutation from an effect behind a ref guard could stay
+    // `pending` forever under React StrictMode's mount/unmount/remount.
+    const { isLoading: isPending, isSuccess, isError, error } = useQuery({
+        queryKey: ['validate-reset-token', token],
+        queryFn: () => validateToken({ token }),
+        enabled: token !== '',
+        retry: false,
+        staleTime: Infinity,
+        refetchOnWindowFocus: false,
     })
-
-    useEffect(() => {
-        if (token && !hasValidated.current) {
-            hasValidated.current = true
-            mutate({ token })
-        }
-    }, [token, mutate])
 
     const showRetryHelp = !token || isError
 

@@ -1,8 +1,23 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
-import { RealtimeAgent, RealtimeSession, tool } from '@openai/agents/realtime';
-import { ConciergeAPI, type RealtimeToolDefinition, type ToolExecutionResponse } from '@/api/ConciergeAPI';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { isAxiosError } from 'axios';
+import {
+  CONCIERGE_VOICE_EVENT,
+  ConciergeAPI,
+  parseConciergeVoiceEvent,
+  type ConciergeVoiceEvent,
+  type StartVoiceSessionResponse,
+  type ToolExecutionResponse,
+  type VoiceCallEndReason,
+} from '@/api/ConciergeAPI';
 import { kioskSocket } from '@/services/KioskSocketService';
-import { kioskEndSessionQueue } from '@/services/kioskEndSessionQueue';
+import { kioskEndSessionQueue, type KioskFinalStatus } from '@/services/kioskEndSessionQueue';
+import {
+  connectLiveVoice,
+  requestKioskMicrophone,
+  type LiveVoiceActivity,
+  type LiveVoiceTranscriptDelta,
+  type LiveVoiceConnection,
+} from '@/services/liveVoiceTransport';
 import type { KioskCredential } from '@/services/kioskCredentialStore';
 import { useKioskCredential } from '@/hooks/useKioskCredential';
 import { useKioskConnectivity } from '@/hooks/kiosk/useKioskConnectivity';
@@ -10,19 +25,25 @@ import { useIdleTimeout } from '@/hooks/kiosk/useIdleTimeout';
 import { useKioskDocumentMode } from '@/hooks/kiosk/useKioskDocumentMode';
 import { useKioskPwa } from '@/hooks/kiosk/useKioskPwa';
 import { useWakeLock } from '@/hooks/kiosk/useWakeLock';
-import { useResidentResponseWatcher } from '@/hooks/useResidentResponseWatcher';
-import { buildResidentOutcomeMessages, type KioskWaitOutcome } from '@/helpers/kioskResidentResponse';
-import { getUserFacingErrorMessage } from '@/helpers/httpErrors';
+import {
+  buildResidentOutcomeMessages,
+  interpretResidentResponsePayload,
+  type KioskWaitOutcome,
+} from '@/helpers/kioskResidentResponse';
+import { RATE_LIMIT_MESSAGE, getUserFacingErrorMessage } from '@/helpers/httpErrors';
 import { describeNotifiedResidents, maskHubId } from '@/helpers/kiosk';
 import {
+  KIOSK_CALL_ENDED_IDLE_MS,
+  KIOSK_CALL_MAX_MARGIN_MS,
   KIOSK_CALL_OFFLINE_GRACE_MS,
   KIOSK_CONNECTION_LOST_NOTICE_MS,
   KIOSK_IDLE_RESET_MS,
+  KIOSK_SESSION_CLOSED_GRACE_MS,
   KIOSK_TRANSPORT_ERROR_GRACE_MS,
   KIOSK_VOICE_CONNECT_TIMEOUT_MS,
   KIOSK_WATCHDOG_MS,
-  withTimeout,
 } from '@/helpers/kioskTimings';
+import { appendTranscriptDelta, type SpeechTurn } from '@/helpers/transcriptTurns';
 import { useLongPress } from '@/hooks/useLongPress';
 import { KioskPairingScreen } from '@/components/concierge/KioskPairingScreen';
 import { KioskUnpairPanel } from '@/components/concierge/KioskUnpairPanel';
@@ -31,46 +52,25 @@ import { CollectedDataPanel, type CollectedData } from '@/components/concierge/C
 import { AudioVisualizer } from '@/components/concierge/AudioVisualizer';
 import { TranscriptDisplay, type TranscriptMessage } from '@/components/concierge/TranscriptDisplay';
 import { DialPad } from '@/components/concierge/DialPad';
-import { KioskPrivacyNotice } from '@/components/concierge/KioskPrivacyNotice';
+import { CallTopBar } from '@/components/concierge/CallTopBar';
 import { KioskErrorBoundary } from '@/components/concierge/KioskErrorBoundary';
 import { KioskHomePaths, type KioskHomePath } from '@/components/concierge/KioskHomePaths';
 import { KioskNotice } from '@/components/concierge/KioskNotice';
 import { KioskOfflineOverlay } from '@/components/concierge/KioskOfflineOverlay';
 import { KioskQrMode } from '@/components/concierge/KioskQrMode';
 import { KioskScreensaver, KIOSK_SCREENSAVER_AFTER_MS } from '@/components/concierge/KioskScreensaver';
-import { PrivacyPolicyDialog } from '@/components/privacy/PrivacyPolicyDialog';
-import { PhoneXMarkIcon, ExclamationCircleIcon } from '@heroicons/react/24/outline';
+import { ExclamationCircleIcon } from '@heroicons/react/24/outline';
 import { Subheading } from '@/components/ui/Heading';
 import { Text } from '@/components/ui/Text';
 import { Button } from '@/components/ui/Button';
 
-/** Margen para que el audio de despedida termine antes de cortar (el agente tarda ~3-5 s). */
-const FINALIZE_CALL_DELAY_MS = 8_000;
-/** Si el agente no llama a `finalizar_llamada()` tras la respuesta, se corta igual. */
-const SAFETY_HANGUP_DELAY_MS = 25_000;
-/**
- * Sin respuesta (sesión cerrada o espera vencida) la sesión ya terminó en el
- * backend y las tools fallan: alcanza para el mensaje de despedida.
- */
-const UNANSWERED_HANGUP_DELAY_MS = 15_000;
 /** Gesto de operador sobre el identificador del dispositivo para desemparejar. */
 const UNPAIR_LONG_PRESS_MS = 3_000;
 
-/**
- * Forma mínima de JSON Schema "object" que satisface `ToolInputParameters`
- * del SDK de Realtime (`JsonObjectSchemaNonStrict` no se exporta públicamente
- * desde `@openai/agents-core`/`@openai/agents-realtime`, así que no se puede
- * importar por nombre). Es solo una anotación de compilación: el valor real
- * en tiempo de ejecución sigue siendo `definition.parameters`, el JSON Schema
- * que el backend deriva de cada `VigiliaTool.inputSchema` (única fuente de
- * verdad — ver `buildRealtimeToolDefinitions` en el backend).
- */
-interface RealtimeToolParametersSchema {
-  type: 'object';
-  properties: Record<string, unknown>;
-  required: string[];
-  additionalProperties: true;
-}
+const VOICE_BUSY_MESSAGE = 'Este kiosko ya tiene una llamada en curso. Espera un momento e intenta de nuevo.';
+const VOICE_TRANSPORT_ERROR_MESSAGE = 'Hubo un problema con la conexión de voz.';
+const VOICE_UNAVAILABLE_MESSAGE =
+  'El servicio de voz no está disponible en este momento. Si necesita ingresar, use el citófono.';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -83,98 +83,21 @@ function clearTimer(timerRef: RefObject<ReturnType<typeof setTimeout> | null>): 
   }
 }
 
-/** Texto visible de un item `message` del historial de Realtime. */
-function messageText(content: unknown): string {
-  if (!Array.isArray(content) || content.length === 0) {
-    return '';
-  }
-  const first: unknown = content[0];
-  if (!isRecord(first)) {
-    return '';
-  }
-
-  const transcript = typeof first.transcript === 'string' ? first.transcript : '';
-  switch (first.type) {
-    // Las transcripciones están incluidas en el precio base de Realtime API.
-    case 'input_audio':
-      return transcript || '🎤 [Audio sin transcribir]';
-    case 'output_audio':
-      return transcript || '[Respuesta en progreso...]';
-    case 'text':
-      return typeof first.text === 'string' ? first.text : '';
-    default:
-      return '';
-  }
-}
-
-/**
- * Historial de Realtime → transcript del kiosko. Los mensajes de sistema que
- * se inyectan al agente (`input_text`) no tienen texto visible y quedan fuera.
- */
-function historyToTranscript(history: readonly unknown[]): TranscriptMessage[] {
-  const messages: TranscriptMessage[] = [];
-
-  for (const item of history) {
-    if (!isRecord(item) || item.type !== 'message') {
-      continue;
+/** Mensaje amable para un fallo al abrir la voz (409, 429, 502/503 u otro). */
+function describeVoiceStartError(err: unknown): string {
+  if (isAxiosError(err)) {
+    const status = err.response?.status;
+    if (status === 409) {
+      return VOICE_BUSY_MESSAGE;
     }
-    const role = item.role;
-    if (role !== 'user' && role !== 'assistant') {
-      continue;
+    if (status === 429) {
+      return RATE_LIMIT_MESSAGE;
     }
-    const content = messageText(item.content);
-    if (content.trim() === '') {
-      continue;
+    if (status === 502 || status === 503) {
+      return VOICE_UNAVAILABLE_MESSAGE;
     }
-    messages.push({
-      id: `msg-${String(item.itemId)}`,
-      role,
-      content,
-      timestamp: new Date(),
-    });
   }
-
-  return messages;
-}
-
-function describeTransportError(event: unknown): string {
-  if (isRecord(event) && isRecord(event.error) && typeof event.error.message === 'string') {
-    return event.error.message;
-  }
-  return 'Error desconocido';
-}
-
-/**
- * Construye una tool "delgada" para el SDK de Realtime a partir de la
- * definición que sirve el backend: NO ejecuta lógica de negocio localmente,
- * solo reenvía la llamada a `POST /concierge/session/:id/execute-tool` y
- * devuelve el resultado tal cual al modelo.
- */
-function buildRealtimeTool(
-  definition: RealtimeToolDefinition,
-  sessionId: string,
-  onResult: (toolName: string, result: ToolExecutionResponse) => void,
-) {
-  return tool({
-    name: definition.name,
-    description: definition.description,
-    parameters: definition.parameters as unknown as RealtimeToolParametersSchema,
-    strict: false,
-    async execute(input) {
-      const parameters = isRecord(input) ? input : {};
-      let result: ToolExecutionResponse;
-      try {
-        result = await ConciergeAPI.executeTool(sessionId, definition.name, parameters);
-      } catch {
-        // P. ej. la sesión ya terminó en el backend (espera vencida): el agente
-        // recibe un error y la llamada se corta por el timer de seguridad.
-        return JSON.stringify({ error: 'La herramienta no está disponible en este momento.' });
-      }
-      onResult(definition.name, result);
-
-      return JSON.stringify(result.success ? (result.data ?? {}) : { error: result.error });
-    },
-  });
+  return getUserFacingErrorMessage(err, 'Error al conectar con el conserje digital');
 }
 
 /**
@@ -221,10 +144,8 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [targetHouse, setTargetHouse] = useState<string | null>(null); // Casa marcada desde el DialPad
-  // Casa marcada que espera el "Continuar" del aviso de privacidad (antes del micrófono).
-  const [consentHouse, setConsentHouse] = useState<string | null>(null);
-  const [isPolicyOpen, setIsPolicyOpen] = useState(false);
-  const [awaitingResident, setAwaitingResident] = useState(false);
+  // La llamada terminó (el backend colgó): el resultado queda a la vista unos segundos.
+  const [callEnded, setCallEnded] = useState(false);
   const [isUnpairOpen, setIsUnpairOpen] = useState(false);
   const unpairGesture = useLongPress(() => setIsUnpairOpen(true), UNPAIR_LONG_PRESS_MS);
   // Camino del inicio y reinicio del teclado (sus dígitos viven dentro de `DialPad`: otra `key` lo vacía).
@@ -234,36 +155,69 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   const [notice, setNotice] = useState<'connection-lost' | null>(null);
   const [isScreensaverOn, setIsScreensaverOn] = useState(false);
   const { status: connectivityStatus } = useKioskConnectivity();
-  // Inicio: sin llamada ni casa marcada (teclado, aviso de privacidad o lector de QR).
+  // Inicio: sin llamada ni casa marcada (teclado o lector de QR).
   const isIdleAtDialPad = !isConnected && !targetHouse;
 
-  // Datos recolectados y transcripción
+  // Datos recolectados y avisos del sistema (la voz ya no entrega transcripción al kiosko)
   const [collectedData, setCollectedData] = useState<CollectedData>({});
-  const [transcript, setTranscript] = useState<TranscriptMessage[]>([]);
-  // Avisos del sistema: aparte del historial, que `history_updated` reemplaza entero.
   const [systemNotices, setSystemNotices] = useState<TranscriptMessage[]>([]);
+  // Habla del visitante y de Sofía agrupada en turnos. Solo en memoria: puede traer RUT/teléfono,
+  // no se persiste ni se loguea y se borra al terminar la llamada y al volver al inicio.
+  const [speechTurns, setSpeechTurns] = useState<SpeechTurn[]>([]);
 
-  // Referencias (valores que leen los closures del SDK y los timers)
+  // Referencias (valores que leen los closures de la voz, del socket y de los timers)
   const mountedRef = useRef(true);
-  const sessionRef = useRef<RealtimeSession | null>(null);
+  const voiceRef = useRef<LiveVoiceConnection<StartVoiceSessionResponse> | null>(null);
   const sessionIdRef = useRef<string | null>(null);
-  const isSpeakingRef = useRef(false); // Si el agente está reproduciendo audio
-  const finalizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const safetyHangupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // El backend espera al residente (evento `awaiting_resident`).
+  const awaitingResidentRef = useRef(false);
+  // La decisión del residente se muestra una sola vez por llamada.
+  const residentOutcomeShownRef = useRef(false);
   // Error del transporte pendiente: si no hay señales de vida, se corta la llamada.
   const transportErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Red de seguridad: `maxCallSeconds` + margen.
+  const maxCallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // `session.closed` por el canal de voz a la espera del `call_ended` del socket.
+  const sessionClosedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Cada intento de conexión tiene un número; "Cambiar Casa" o desmontar lo invalidan.
   const connectAttemptRef = useRef(0);
+  // Aborta el `connectLiveVoice` en curso (peer + micrófono) sin esperar el timeout de arranque.
+  const connectAbortRef = useRef<AbortController | null>(null);
+  // Hay un intento de conexión que aún no tiene `sessionIdRef` o `session.started`.
+  const connectingRef = useRef(false);
+  // `call_ended` que llegó por el socket antes de conocer el sessionId (la respuesta del POST).
+  const earlyCallEndedRef = useRef<Map<string, VoiceCallEndReason>>(new Map());
 
   /**
-   * Cierra la sesión en el backend, una sola vez (expira la solicitud pendiente).
+   * Cierra la sesión de voz en el backend, una sola vez (idempotente allá).
    * Si la red falla, el cierre queda en cola y se reintenta al volver la conexión.
    */
-  const endBackendSession = useCallback(async (finalStatus: 'completed' | 'cancelled' | 'timeout') => {
+  const endBackendSession = useCallback(async (reason: KioskFinalStatus = 'completed') => {
     const currentSessionId = sessionIdRef.current;
     sessionIdRef.current = null;
     if (currentSessionId) {
-      await kioskEndSessionQueue.endOrQueue(currentSessionId, finalStatus);
+      await kioskEndSessionQueue.endVoiceOrQueue(currentSessionId, reason);
+    }
+  }, []);
+
+  const clearCallTimers = useCallback(() => {
+    clearTimer(transportErrorTimerRef);
+    clearTimer(maxCallTimerRef);
+    clearTimer(sessionClosedTimerRef);
+  }, []);
+
+  /** Cierra la conexión WebRTC local (canal, peer, micrófono y audio). */
+  const closeVoice = useCallback(() => {
+    // Una conexión todavía en curso (sin `session.started`) se corta ya, no a los 20 s.
+    const pending = connectAbortRef.current;
+    connectAbortRef.current = null;
+    pending?.abort();
+    const voice = voiceRef.current;
+    voiceRef.current = null;
+    try {
+      voice?.close();
+    } catch {
+      // La voz ya estaba cerrada.
     }
   }, []);
 
@@ -272,18 +226,16 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     setIsConnected(false);
     setConversationState('idle');
     setSessionId(null);
-    setAwaitingResident(false);
+    setCallEnded(false);
     setCollectedData({});
-    setTranscript([]);
     setSystemNotices([]);
+    setSpeechTurns([]);
     setTargetHouse(null);
-    setConsentHouse(null);
     setError(null);
-    setIsPolicyOpen(false);
     setIsUnpairOpen(false);
     setHomePath('dial');
     setDialResetKey((current) => current + 1);
-    isSpeakingRef.current = false;
+    awaitingResidentRef.current = false;
   }, []);
 
   /**
@@ -292,21 +244,13 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
    * sesión del backend.
    */
   const abortCall = useCallback(
-    (finalStatus: 'cancelled' | 'timeout') => {
+    (reason: KioskFinalStatus) => {
       connectAttemptRef.current += 1;
-      clearTimer(finalizeTimerRef);
-      clearTimer(safetyHangupTimerRef);
-      clearTimer(transportErrorTimerRef);
-      const realtimeSession = sessionRef.current;
-      sessionRef.current = null;
-      try {
-        realtimeSession?.close();
-      } catch {
-        // La sesión de voz ya estaba cerrada.
-      }
-      void endBackendSession(finalStatus).catch(() => undefined);
+      clearCallTimers();
+      closeVoice();
+      void endBackendSession(reason).catch(() => undefined);
     },
-    [endBackendSession],
+    [clearCallTimers, closeVoice, endBackendSession],
   );
 
   /**
@@ -314,14 +258,17 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
    * o sin red más allá del margen): se cierra todo lo local, se avisa al
    * visitante y la vista vuelve sola al inicio.
    */
-  const handleConnectionLost = useCallback(() => {
-    if (!mountedRef.current) {
-      return;
-    }
-    abortCall('cancelled');
-    resetUi();
-    setNotice('connection-lost');
-  }, [abortCall, resetUi]);
+  const handleConnectionLost = useCallback(
+    (reason: KioskFinalStatus = 'cancelled') => {
+      if (!mountedRef.current) {
+        return;
+      }
+      abortCall(reason);
+      resetUi();
+      setNotice('connection-lost');
+    },
+    [abortCall, resetUi],
+  );
 
   /**
    * Un error del transporte puede ser puntual (el servidor rechazó un evento) o
@@ -334,7 +281,7 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     }
     transportErrorTimerRef.current = setTimeout(() => {
       transportErrorTimerRef.current = null;
-      handleConnectionLost();
+      handleConnectionLost('cancelled');
     }, KIOSK_TRANSPORT_ERROR_GRACE_MS);
   }, [handleConnectionLost]);
 
@@ -348,29 +295,22 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     },
   });
 
-  /** Desconecta la sesión de voz y cierra la sesión en el backend. */
+  /** Cuelga la llamada ("Terminar llamada", ya confirmada): cierra la voz y la sesión del backend. */
   const disconnectSession = useCallback(async () => {
-    clearTimer(finalizeTimerRef);
-    clearTimer(safetyHangupTimerRef);
-    clearTimer(transportErrorTimerRef);
+    connectAttemptRef.current += 1;
+    clearCallTimers();
+    closeVoice();
 
-    const realtimeSession = sessionRef.current;
-    sessionRef.current = null;
-
+    // El resultado (transcripción y datos) queda a la vista, como cuando cuelga el backend.
     setIsConnected(false);
     setConversationState('idle');
     setSessionId(null);
-    setAwaitingResident(false);
-    setCollectedData({});
-    setTranscript([]);
-    setSystemNotices([]);
-    isSpeakingRef.current = false;
-
-    try {
-      realtimeSession?.close();
-    } catch {
-      // La sesión de voz ya estaba cerrada.
-    }
+    setCallEnded(true);
+    // Si se esperaba al residente y el visitante cuelga, ya no hay respuesta que esperar.
+    setCollectedData((prev) =>
+      prev.residentResponse === 'pending' ? { ...prev, residentResponse: 'unanswered' } : prev,
+    );
+    awaitingResidentRef.current = false;
 
     try {
       await endBackendSession('completed');
@@ -379,12 +319,45 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
         setError(getUserFacingErrorMessage(err, 'No se pudo cerrar la sesión del conserje'));
       }
     }
-  }, [endBackendSession]);
+  }, [clearCallTimers, closeVoice, endBackendSession]);
+
+  // Habla (ordenada por la línea de tiempo de la sesión) y avisos del sistema: cada aviso va después
+  // del último turno que ya existía cuando llegó, sin depender de la hora de inicio del habla.
+  const transcriptMessages = useMemo<TranscriptMessage[]>(() => {
+    const speech: TranscriptMessage[] = speechTurns.map((turn) => ({
+      id: turn.id,
+      role: turn.speaker === 'visitor' ? 'user' : 'assistant',
+      kind: 'speech',
+      content: turn.text,
+      timestamp: new Date(turn.startedAt),
+    }));
+    // anchors[i] = avisos que van justo después del turno i (-1: antes de todos).
+    const anchors = new Map<number, TranscriptMessage[]>();
+    for (const notice of [...systemNotices].sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime())) {
+      const noticeAt = notice.timestamp.getTime();
+      let anchor = -1;
+      speechTurns.forEach((turn, index) => {
+        if (turn.startedAt <= noticeAt) {
+          anchor = index;
+        }
+      });
+      anchors.set(anchor, [...(anchors.get(anchor) ?? []), notice]);
+    }
+    return [...(anchors.get(-1) ?? []), ...speech.flatMap((message, index) => [message, ...(anchors.get(index) ?? [])])];
+  }, [speechTurns, systemNotices]);
+
+  const addSystemNotice = useCallback((content: string) => {
+    setSystemNotices((prev) => [
+      ...prev,
+      { id: `system-${Date.now()}-${prev.length}`, role: 'assistant', kind: 'system', content, timestamp: new Date() },
+    ]);
+  }, []);
 
   /**
-   * Sincroniza los paneles de UI (datos recolectados / espera de respuesta /
-   * fin de llamada) con el resultado de una tool ejecutada en el backend. Es
-   * lógica de presentación: el backend solo devuelve `{ success, data, error }`.
+   * Sincroniza los paneles de UI (datos recolectados / espera de respuesta)
+   * con el resultado de una tool que ejecutó el BACKEND (`concierge:voice_event`
+   * `tool_result`). Es lógica de presentación: el fin de la llamada llega en
+   * `call_ended`, no se deduce de `finalizar_llamada`.
    */
   const applyToolResultToUi = (toolName: string, result: ToolExecutionResponse) => {
     callActivity.reset();
@@ -423,31 +396,12 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
         if (data.notificado !== true) break;
         const notifiedCount =
           typeof data.cantidad_notificados === 'number' ? data.cantidad_notificados : undefined;
+        residentOutcomeShownRef.current = false;
         setCollectedData((prev) => ({
           ...prev,
           residentName: describeNotifiedResidents(prev.destinationHouse, notifiedCount),
           residentResponse: 'pending',
         }));
-        // Desde acá se espera la respuesta: socket + polling, con espera máxima.
-        setAwaitingResident(true);
-        break;
-      }
-      case 'reenviar_notificacion': {
-        // Un reenvío exitoso le da al residente una ventana completa para
-        // responder; uno fallido no cambia la espera.
-        if (data.reenviado === true) {
-          restartResidentWait();
-        }
-        break;
-      }
-      case 'finalizar_llamada': {
-        if (data.finalizada === true) {
-          clearTimer(finalizeTimerRef);
-          finalizeTimerRef.current = setTimeout(() => {
-            finalizeTimerRef.current = null;
-            void disconnectSession();
-          }, FINALIZE_CALL_DELAY_MS);
-        }
         break;
       }
       default:
@@ -456,63 +410,111 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   };
 
   /**
-   * Fin de la espera (llega una sola vez): respuesta del residente por socket
-   * o polling, sesión cerrada sin respuesta, o espera máxima vencida.
-   * Fail-closed: solo `admitted` (acceso efectivo) instruye la bienvenida; ver
-   * `buildResidentOutcomeMessages`. En todos los casos la llamada se corta.
+   * Muestra la decisión del residente (solo DISPLAY: el backend la inyecta a
+   * la voz). Fail-closed, ver `buildResidentOutcomeMessages`. Una vez por llamada.
    */
-  const handleResidentOutcome = (outcome: KioskWaitOutcome) => {
+  const showResidentOutcome = (outcome: KioskWaitOutcome) => {
+    if (residentOutcomeShownRef.current) {
+      return;
+    }
+    residentOutcomeShownRef.current = true;
     callActivity.reset();
+    awaitingResidentRef.current = false;
     const messages = buildResidentOutcomeMessages(outcome);
-    const unanswered = outcome === 'closed' || outcome === 'no-response';
-
-    if (outcome === 'no-response') {
-      // Se cierra ya en el backend: la solicitud expira y una aprobación
-      // tardía responde 409, sin abrir para nadie.
-      void endBackendSession('timeout').catch(() => undefined);
-    } else if (outcome === 'closed') {
-      // El backend ya dio la sesión por terminada: no queda nada que cerrar.
-      sessionIdRef.current = null;
-    }
-
-    setAwaitingResident(false);
     setCollectedData((prev) => ({ ...prev, residentResponse: messages.panelResponse }));
-    setSystemNotices((prev) => [
-      ...prev,
-      {
-        id: `system-${Date.now()}`,
-        role: 'assistant',
-        content: messages.transcript,
-        timestamp: new Date(),
-      },
-    ]);
-
-    try {
-      sessionRef.current?.sendMessage({
-        type: 'message',
-        role: 'user',
-        content: [{ type: 'input_text', text: messages.agentInstruction }],
-      });
-    } catch {
-      // Sin canal de voz abierto: el visitante igual ve el aviso en pantalla.
-    }
-
-    // Corte garantizado aunque el agente no llame a `finalizar_llamada()`.
-    clearTimer(safetyHangupTimerRef);
-    safetyHangupTimerRef.current = setTimeout(
-      () => {
-        safetyHangupTimerRef.current = null;
-        void disconnectSession();
-      },
-      unanswered ? UNANSWERED_HANGUP_DELAY_MS : SAFETY_HANGUP_DELAY_MS,
-    );
+    addSystemNotice(messages.transcript);
   };
 
-  const { restartMaxWait: restartResidentWait } = useResidentResponseWatcher({
-    sessionId,
-    awaitingResponse: awaitingResident,
-    onOutcome: handleResidentOutcome,
+  /**
+   * El backend colgó (`call_ended`) o el canal de voz se cerró: se libera lo
+   * local SIN llamar a `/end` (el backend ya cerró). Con `error` es un corte;
+   * en cualquier otro caso el resultado queda unos segundos a la vista.
+   */
+  const handleCallEnded = (reason: VoiceCallEndReason) => {
+    if (!mountedRef.current) {
+      return;
+    }
+    connectAttemptRef.current += 1;
+    clearCallTimers();
+    closeVoice();
+    sessionIdRef.current = null;
+
+    if (reason === 'error') {
+      resetUi();
+      setNotice('connection-lost');
+      return;
+    }
+
+    if (awaitingResidentRef.current && (reason === 'timeout' || reason === 'closed')) {
+      showResidentOutcome(reason === 'timeout' ? 'no-response' : 'closed');
+    }
+    awaitingResidentRef.current = false;
+    setIsConnected(false);
+    setConversationState('idle');
+    setSessionId(null);
+    setCallEnded(true);
+  };
+
+  const handleVoiceEvent = (event: ConciergeVoiceEvent) => {
+    if (event.sessionId !== sessionIdRef.current) {
+      // Carrera de arranque: el `call_ended` puede llegar antes que la respuesta del POST
+      // (aún no hay sessionId). Se guarda para aplicarlo en cuanto se conozca.
+      if (event.type === 'call_ended' && connectingRef.current && sessionIdRef.current === null) {
+        earlyCallEndedRef.current.set(event.sessionId, event.reason);
+      }
+      return;
+    }
+    switch (event.type) {
+      case 'tool_result':
+        applyToolResultToUi(event.tool, event.result);
+        break;
+      case 'awaiting_resident':
+        callActivity.reset();
+        awaitingResidentRef.current = event.waiting;
+        if (event.waiting) {
+          setCollectedData((prev) => ({
+            ...prev,
+            residentName: prev.residentName ?? describeNotifiedResidents(prev.destinationHouse),
+            residentResponse: prev.residentResponse ?? 'pending',
+          }));
+        }
+        break;
+      case 'call_ended':
+        handleCallEnded(event.reason);
+        break;
+    }
+  };
+
+  // Los listeners del socket se registran una vez y leen siempre la versión vigente.
+  const voiceEventHandlerRef = useRef(handleVoiceEvent);
+  const residentOutcomeHandlerRef = useRef(showResidentOutcome);
+  useEffect(() => {
+    voiceEventHandlerRef.current = handleVoiceEvent;
+    residentOutcomeHandlerRef.current = showResidentOutcome;
   });
+
+  // Eventos de la llamada ejecutados por el backend (`concierge:voice_event`).
+  useEffect(() => {
+    return kioskSocket.on(CONCIERGE_VOICE_EVENT, (payload) => {
+      const event = parseConciergeVoiceEvent(payload);
+      if (event) {
+        voiceEventHandlerRef.current(event);
+      }
+    });
+  }, []);
+
+  // Respuesta del residente, solo para mostrarla (el backend se la comunica a la voz).
+  useEffect(() => {
+    if (!sessionId) {
+      return;
+    }
+    return kioskSocket.on(`visitor:response:${sessionId}`, (payload) => {
+      const outcome = interpretResidentResponsePayload(payload, sessionId);
+      if (outcome) {
+        residentOutcomeHandlerRef.current(outcome);
+      }
+    });
+  }, [sessionId]);
 
   /**
    * Inicializa y conecta la sesión del conserje digital
@@ -524,7 +526,10 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     // Sigue vigente si la vista está montada y nadie lo canceló ("Cambiar Casa").
     const isCurrentAttempt = () => mountedRef.current && connectAttemptRef.current === attempt;
     let startedSessionId: string | null = null;
-    let realtimeSession: RealtimeSession | null = null;
+    let microphone: MediaStream | null = null;
+    // `call_ended` ya recibido para la sesión de este intento antes de arrancar la voz.
+    let endedEarlyReason: VoiceCallEndReason | null = null;
+    const abortController = new AbortController();
 
     /**
      * Cierra la sesión del backend de ESTE intento si todavía es la vigente
@@ -541,198 +546,171 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
 
     try {
       setError(null);
+      setCallEnded(false);
       setConversationState('processing');
 
-      // 0. Permisos de micrófono ANTES de cualquier cosa (y solo tras el "Continuar" del aviso)
+      // 0. Permisos de micrófono ANTES de cualquier cosa
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        // Se detiene de inmediato: el SDK abre su propio stream
-        stream.getTracks().forEach((track) => track.stop());
+        microphone = await requestKioskMicrophone();
       } catch {
         if (!isCurrentAttempt()) {
           return;
         }
-        setConsentHouse(null);
         setError('No se pudo acceder al micrófono. Por favor, permite el acceso al micrófono.');
         setConversationState('error');
         return;
       }
       // "Cancelar" mientras el navegador pedía el permiso: no se abre nada.
       if (!isCurrentAttempt()) {
+        microphone.getTracks().forEach((track) => track.stop());
         return;
       }
 
       // 1. Casa marcada
-      setConsentHouse(null);
       setTargetHouse(houseNumber);
-
-      // 2. Token efímero; el socketId es el del socket del kiosko en `/hub`
-      const { sessionId: newSessionId, ephemeralToken } = await ConciergeAPI.startSession(
-        kioskSocket.getSocketId(),
-      );
-      if (!isCurrentAttempt()) {
-        // Cancelado mientras se creaba: la sesión nueva no debe quedar ACTIVE.
-        void kioskEndSessionQueue.endOrQueue(newSessionId, 'cancelled').catch(() => undefined);
-        return;
-      }
-      startedSessionId = newSessionId;
-      sessionIdRef.current = newSessionId;
-      setSessionId(newSessionId);
-      setAwaitingResident(false);
       setSystemNotices([]);
-
-      // 3. Casa de destino pre-cargada
+      setSpeechTurns([]);
       setCollectedData({ destinationHouse: houseNumber });
+      awaitingResidentRef.current = false;
+      residentOutcomeShownRef.current = false;
 
-      // 4. Configuración del agente (prompt + tools): única fuente de verdad, el backend
-      const { instructions, tools: toolDefinitions } = await ConciergeAPI.getAgentConfig(houseNumber);
-      if (!isCurrentAttempt()) {
-        releaseStartedSession();
-        return;
-      }
-
-      // 5. Tools "delgadas": reenvían a execute-tool y aplican el resultado a la UI
-      const realtimeTools = toolDefinitions.map((definition) =>
-        buildRealtimeTool(definition, newSessionId, applyToolResultToUi),
-      );
-
-      const agent = new RealtimeAgent({
-        name: 'Conserje Digital',
-        instructions,
-        voice: 'sage',
-        tools: realtimeTools,
-      });
-
-      // 6. Sesión de Realtime con WebRTC (gpt-realtime-mini, GA)
-      const session = new RealtimeSession(agent, {
-        model: 'gpt-realtime-mini',
-        config: {
-          modalities: ['audio'],
-          inputAudioFormat: 'pcm16',
-          outputAudioFormat: 'pcm16',
-          inputAudioTranscription: {
-            model: 'whisper-1',
-            language: 'es',
+      // 2. Offer WebRTC → backend (que lo intercambia con OpenAI) → answer.
+      //    El socketId es el del socket del kiosko en `/hub`.
+      earlyCallEndedRef.current.clear();
+      connectingRef.current = true;
+      connectAbortRef.current = abortController;
+      const connection = await connectLiveVoice({
+        microphone,
+        signal: abortController.signal,
+        startTimeoutMs: KIOSK_VOICE_CONNECT_TIMEOUT_MS,
+        negotiate: async (sdpOffer) => {
+          const response = await ConciergeAPI.startVoiceSession({
+            houseNumber,
+            sdpOffer,
+            socketId: kioskSocket.getSocketId(),
+          });
+          startedSessionId = response.sessionId;
+          if (!isCurrentAttempt()) {
+            // Cancelado mientras se creaba: la sesión nueva no debe quedar viva.
+            void kioskEndSessionQueue.endVoiceOrQueue(response.sessionId, 'cancelled').catch(() => undefined);
+            throw new Error('Conexión de voz cancelada');
+          }
+          const earlyReason = earlyCallEndedRef.current.get(response.sessionId);
+          if (earlyReason !== undefined) {
+            // El backend ya colgó (no hay nada que cerrar): se aborta sin esperar `session.started`.
+            endedEarlyReason = earlyReason;
+            startedSessionId = null;
+            throw new Error('Conexión de voz cancelada');
+          }
+          sessionIdRef.current = response.sessionId;
+          setSessionId(response.sessionId);
+          return response;
+        },
+        callbacks: {
+          onActivity: (activity: LiveVoiceActivity) => {
+            if (!isCurrentAttempt()) {
+              return;
+            }
+            callActivity.reset();
+            // Cualquier señal de vida tras un error: el error no era fatal.
+            if (transportErrorTimerRef.current !== null) {
+              clearTimer(transportErrorTimerRef);
+              setError(null);
+            }
+            setConversationState(activity);
           },
-          turnDetection: {
-            type: 'server_vad',
-            threshold: 0.5,
-            prefix_padding_ms: 300,
-            silence_duration_ms: 500,
+          onTranscriptDelta: ({ speaker, delta, startMs, endMs }: LiveVoiceTranscriptDelta) => {
+            if (!isCurrentAttempt()) {
+              return;
+            }
+            const timing = startMs === undefined ? null : { startMs, endMs: endMs ?? startMs };
+            setSpeechTurns((prev) => appendTranscriptDelta(prev, speaker, delta, Date.now(), timing));
+          },
+          onConnectionStateChange: (state) => {
+            if (!isCurrentAttempt() || voiceRef.current === null) {
+              return;
+            }
+            if (state === 'failed' || state === 'closed') {
+              handleConnectionLost('cancelled');
+            } else if (state === 'disconnected') {
+              armTransportErrorCut();
+            } else if (state === 'connected' && transportErrorTimerRef.current !== null) {
+              clearTimer(transportErrorTimerRef);
+              setError(null);
+            }
+          },
+          onError: () => {
+            // El mensaje/código del servidor (OpenAI) no se muestra en la pantalla pública.
+            if (!isCurrentAttempt()) {
+              return;
+            }
+            setError(VOICE_TRANSPORT_ERROR_MESSAGE);
+            setConversationState('error');
+            armTransportErrorCut();
+          },
+          onSessionClosed: () => {
+            if (!isCurrentAttempt() || voiceRef.current === null || sessionClosedTimerRef.current !== null) {
+              return;
+            }
+            // El `call_ended` del socket trae el motivo real; si no llega, se cierra igual.
+            sessionClosedTimerRef.current = setTimeout(() => {
+              sessionClosedTimerRef.current = null;
+              handleCallEnded('closed');
+            }, KIOSK_SESSION_CLOSED_GRACE_MS);
           },
         },
       });
-      realtimeSession = session;
-
-      // 7. Eventos de la sesión
-      session.on('history_updated', (history) => {
-        callActivity.reset();
-        setTranscript(historyToTranscript(history));
-      });
-
-      session.on('audio_interrupted', () => {
-        setConversationState('listening');
-      });
-
-      // Eventos de transporte de bajo nivel (estados de audio)
-      session.on('transport_event', (event) => {
-        callActivity.reset();
-        // Cualquier otro evento tras un error es señal de vida: el error no era fatal.
-        if (event.type !== 'error' && transportErrorTimerRef.current !== null) {
-          clearTimer(transportErrorTimerRef);
-          setError(null);
-        }
-        switch (event.type) {
-          case 'input_audio_buffer.speech_started':
-            isSpeakingRef.current = false;
-            setConversationState('listening');
-            break;
-          case 'input_audio_buffer.speech_stopped':
-          case 'input_audio_buffer.committed':
-            setConversationState('processing');
-            break;
-          case 'output_audio_buffer.started':
-            isSpeakingRef.current = true;
-            setConversationState('speaking');
-            break;
-          case 'output_audio_buffer.stopped':
-          case 'output_audio_buffer.cleared':
-            isSpeakingRef.current = false;
-            setConversationState('idle');
-            break;
-          case 'response.done':
-            // Solo vuelve a idle si NO está reproduciendo audio
-            if (!isSpeakingRef.current) {
-              setConversationState('idle');
-            }
-            break;
-          case 'conversation.item.truncated':
-            // Audio interrumpido por el visitante
-            isSpeakingRef.current = false;
-            setConversationState('listening');
-            break;
-          case 'error':
-            isSpeakingRef.current = false;
-            setError(`Error: ${describeTransportError(event)}`);
-            setConversationState('error');
-            armTransportErrorCut();
-            break;
-          default:
-            break;
-        }
-      });
-
-      // Corte del enlace de voz a mitad de llamada: el transporte avisa con
-      // `connection_change` (el SDK cierra solo cuando WebRTC pasa a
-      // disconnected/failed/closed). Si la sesión ya se cerró acá (finalizar,
-      // cambiar casa), `sessionRef` ya no es esta y no es un corte.
-      session.transport.on('connection_change', (status) => {
-        if (status === 'disconnected' && isCurrentAttempt() && sessionRef.current === session) {
-          handleConnectionLost();
-        }
-      });
-      // Errores del SDK (canal de datos, protocolo): mismo trato que un error del transporte.
-      session.on('error', () => {
-        if (isCurrentAttempt()) {
-          armTransportErrorCut();
-        }
-      });
-
-      // 8. Conectar con el token efímero
-      await withTimeout(
-        session.connect({
-          apiKey: ephemeralToken,
-        }),
-        KIOSK_VOICE_CONNECT_TIMEOUT_MS,
-        'No se pudo establecer la conexión de voz a tiempo',
-      );
 
       // Cancelado o desmontado durante la conexión (p. ej. un 401 desemparejó el kiosko).
       if (!isCurrentAttempt()) {
-        session.close();
+        connection.close();
         releaseStartedSession();
         return;
       }
 
-      sessionRef.current = session;
+      voiceRef.current = connection;
       setIsConnected(true);
       setConversationState('speaking'); // El agente habla primero
+
+      // Red de seguridad: el backend ya corta a `maxCallSeconds`.
+      clearTimer(maxCallTimerRef);
+      maxCallTimerRef.current = setTimeout(
+        () => {
+          maxCallTimerRef.current = null;
+          abortCall('timeout');
+          resetUi();
+        },
+        connection.session.maxCallSeconds * 1000 + KIOSK_CALL_MAX_MARGIN_MS,
+      );
     } catch (err) {
-      // Falló después de crear la sesión (p. ej. 429 en agent-config o error al
-      // conectar la voz): se cierra todo para que la sesión no quede ACTIVE.
-      try {
-        realtimeSession?.close();
-      } catch {
-        // La sesión de voz no llegó a abrirse.
-      }
+      // Falló al abrir la voz (409/502/timeout...): se cierra todo para que la
+      // sesión no quede viva. `connectLiveVoice` ya liberó la peer connection.
+      microphone?.getTracks().forEach((track) => track.stop());
       releaseStartedSession();
 
       if (!isCurrentAttempt()) {
         return;
       }
+      if (endedEarlyReason !== null) {
+        // El backend colgó durante el arranque: mismo desenlace que un `call_ended` normal.
+        earlyCallEndedRef.current.clear();
+        connectAbortRef.current = null;
+        setSessionId(null);
+        resetUi();
+        if (endedEarlyReason === 'error') {
+          setNotice('connection-lost');
+        }
+        return;
+      }
       setSessionId(null);
-      setError(getUserFacingErrorMessage(err, 'Error al conectar con el conserje digital'));
+      setError(describeVoiceStartError(err));
       setConversationState('error');
+    } finally {
+      connectingRef.current = false;
+      earlyCallEndedRef.current.clear();
+      if (connectAbortRef.current === abortController) {
+        connectAbortRef.current = null;
+      }
     }
   };
 
@@ -742,42 +720,28 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
    */
   const handleChangeHouse = () => {
     connectAttemptRef.current += 1;
-    clearTimer(transportErrorTimerRef);
+    clearCallTimers();
+    closeVoice();
     void endBackendSession('cancelled').catch(() => undefined);
     setSessionId(null);
-    setAwaitingResident(false);
+    setCallEnded(false);
+    awaitingResidentRef.current = false;
     setSystemNotices([]);
-    setTranscript([]);
+    setSpeechTurns([]);
     setTargetHouse(null);
-    setConsentHouse(null);
     setCollectedData({});
     setError(null);
     setConversationState('idle');
   };
 
   /**
-   * El visitante marcó una casa: primero el aviso de privacidad (§5.2). El
-   * micrófono y la sesión se piden recién con "Continuar".
+   * El visitante marcó una casa: la llamada parte de inmediato.
    */
   const handleDial = (houseNumber: string) => {
     setIsUnpairOpen(false);
-    setIsPolicyOpen(false);
     setError(null);
-    setConsentHouse(houseNumber);
+    void connectSession(houseNumber);
   };
-
-  const handleConsentContinue = () => {
-    if (consentHouse !== null) {
-      void connectSession(consentHouse);
-    }
-  };
-
-  /** "Cancelar" el aviso: vuelve al teclado sin sesión (invalida un permiso en curso). */
-  const handleConsentCancel = useCallback(() => {
-    connectAttemptRef.current += 1;
-    setConsentHouse(null);
-    setConversationState('idle');
-  }, []);
 
   // Socket del kiosko en `/hub` mientras la vista esté montada con esta credencial.
   useEffect(() => {
@@ -787,25 +751,17 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     };
   }, [credential]);
 
-  // Limpieza al desmontar: timers, sesión de voz y sesión del backend abierta.
+  // Limpieza al desmontar: timers, voz y sesión del backend abierta.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      clearTimer(finalizeTimerRef);
-      clearTimer(safetyHangupTimerRef);
-      clearTimer(transportErrorTimerRef);
-      const realtimeSession = sessionRef.current;
-      sessionRef.current = null;
-      try {
-        realtimeSession?.close();
-      } catch {
-        // La sesión de voz ya estaba cerrada.
-      }
+      clearCallTimers();
+      closeVoice();
       // Best-effort: tras un 401 ya no hay credencial y esto falla en silencio.
       void endBackendSession('cancelled').catch(() => undefined);
     };
-  }, [endBackendSession]);
+  }, [clearCallTimers, closeVoice, endBackendSession]);
 
   // Con la red de vuelta se vacía la cola de cierres de sesión que no pudieron salir.
   useEffect(() => {
@@ -814,17 +770,25 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     }
   }, [connectivityStatus]);
 
-  // Sin red (o sin backend) en plena llamada o espera: pasado el margen se da por cortada.
+  // Sin red (o sin backend) en plena llamada: pasado el margen se da por cortada.
   const hasCall = sessionId !== null || isConnected;
   useEffect(() => {
     if (!hasCall || connectivityStatus === 'online') {
       return;
     }
-    const timer = setTimeout(handleConnectionLost, KIOSK_CALL_OFFLINE_GRACE_MS);
+    const timer = setTimeout(() => handleConnectionLost('timeout'), KIOSK_CALL_OFFLINE_GRACE_MS);
     return () => {
       clearTimeout(timer);
     };
   }, [hasCall, connectivityStatus, handleConnectionLost]);
+
+  // Llamada terminada (por quien sea): el resultado queda a la vista y la vista vuelve sola al
+  // inicio tras KIOSK_CALL_ENDED_IDLE_MS sin interacción (toques, scroll interno o teclas la reinician).
+  useIdleTimeout({
+    timeoutMs: KIOSK_CALL_ENDED_IDLE_MS,
+    enabled: callEnded && notice === null,
+    onIdle: resetUi,
+  });
 
   // El aviso de corte se retira solo y deja la vista en el inicio.
   useEffect(() => {
@@ -850,11 +814,9 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   // Salvapantallas: solo en el inicio, nunca con una llamada ni con la espera del residente.
   const canSleep =
     isIdleAtDialPad &&
-    consentHouse === null &&
     homePath === 'dial' &&
     notice === null &&
     !isUnpairOpen &&
-    !isPolicyOpen &&
     conversationState !== 'processing';
   useIdleTimeout({
     timeoutMs: KIOSK_SCREENSAVER_AFTER_MS,
@@ -869,32 +831,36 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
 
   const handleSelectPath = (path: KioskHomePath) => {
     setError(null);
-    setIsPolicyOpen(false);
     setIsUnpairOpen(false);
     setHomePath(path);
   };
 
-  const displayedTranscript = systemNotices.length > 0 ? [...transcript, ...systemNotices] : transcript;
   const isCoveredByOverlay = connectivityStatus !== 'online' || isScreensaverOn;
+
+  // Casa que se muestra en la barra de la llamada: el código exacto que halló Sofía, o la marcada.
+  const houseLabel = collectedData.destinationHouse ?? targetHouse;
+  const isAwaitingResident = isConnected && collectedData.residentResponse === 'pending';
 
   return (
     <>
+      {/*
+        Vista kiosko de pantalla fija: la altura es la del viewport dinámico, sin scroll de
+        página. Cada pantalla es una columna cuyos hijos flexibles (transcripción, teclado,
+        cámara) se encogen con `min-h-0` y solo desplazan su propio interior.
+      */}
       <div
         // Con el aviso de "sin conexión" o el salvapantallas encima, lo de abajo queda inerte.
         inert={isCoveredByOverlay}
-        className="h-dvh overflow-x-hidden overflow-y-auto bg-black pt-[max(1rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]"
+        className="flex h-dvh flex-col overflow-hidden overscroll-none bg-black pt-[max(0.75rem,env(safe-area-inset-top))] pr-[max(0.75rem,env(safe-area-inset-right))] pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))]"
       >
-        <div className="mx-auto flex min-h-full w-full max-w-md flex-col justify-center">
-
+        <div className="mx-auto flex min-h-0 w-full max-w-md flex-1 flex-col">
           {/* Error Alert */}
           {error && (
-            <div className="mb-4">
-              <div role="alert" className="bg-red-50 dark:bg-red-900/20 border-2 border-red-200 dark:border-red-800 rounded-xl p-5 flex items-start gap-4 shadow-lg">
-                <div className="flex-shrink-0 w-10 h-10 bg-red-100 dark:bg-red-900/50 rounded-lg flex items-center justify-center">
-                  <ExclamationCircleIcon className="w-6 h-6 text-red-600 dark:text-red-400" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <Subheading className="text-red-900 dark:text-red-100 mb-1">Error</Subheading>
+            <div className="mb-2 shrink-0">
+              <div role="alert" className="flex items-start gap-3 rounded-xl border-2 border-red-200 bg-red-50 p-3 shadow-lg dark:border-red-800 dark:bg-red-900/20">
+                <ExclamationCircleIcon aria-hidden="true" className="size-6 shrink-0 text-red-600 dark:text-red-400" />
+                <div className="min-w-0 flex-1">
+                  <Subheading className="text-red-900 dark:text-red-100">Error</Subheading>
                   <Text className="text-red-700 dark:text-red-300">{error}</Text>
                 </div>
               </div>
@@ -903,30 +869,22 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
 
           {/* Aviso: se perdió la conexión a mitad de la llamada o de la espera */}
           {notice === 'connection-lost' && (
-            <KioskNotice
-              tone="warning"
-              title="Se perdió la conexión"
-              detail="La llamada se cortó. Si necesita ingresar, use el citófono."
-            >
-              <Button color="cyan" onClick={() => setNotice(null)} className="mt-10 min-h-16 w-full items-center! text-lg!">
-                Volver al inicio
-              </Button>
-            </KioskNotice>
+            <div className="flex min-h-0 flex-1 flex-col justify-center">
+              <KioskNotice
+                tone="warning"
+                title="Se perdió la conexión"
+                detail="La llamada se cortó. Si necesita ingresar, use el citófono."
+              >
+                <Button color="cyan" onClick={() => setNotice(null)} className="mt-10 min-h-16 w-full items-center! text-lg!">
+                  Volver al inicio
+                </Button>
+              </KioskNotice>
+            </div>
           )}
 
-          {/* Vista: Aviso de privacidad (casa marcada, antes del micrófono) */}
-          {notice === null && isIdleAtDialPad && consentHouse !== null && (
-            <KioskPrivacyNotice
-              houseNumber={consentHouse}
-              isStarting={conversationState === 'processing'}
-              onContinue={handleConsentContinue}
-              onCancel={handleConsentCancel}
-            />
-          )}
-
-          {/* Inicio: los dos caminos (teclado o código QR) */}
-          {notice === null && isIdleAtDialPad && consentHouse === null && (
-            <div className="flex flex-col items-center">
+          {/* Inicio: los dos caminos (teclado o código QR), sin scroll */}
+          {notice === null && isIdleAtDialPad && (
+            <div className="flex min-h-0 flex-1 flex-col">
               {homePath === 'qr' ? (
                 <KioskQrMode onExit={() => setHomePath('dial')} />
               ) : (
@@ -939,31 +897,26 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
                     disabled={conversationState === 'processing'}
                   />
 
-                  <button
-                    type="button"
-                    onClick={() => setIsPolicyOpen(true)}
-                    className="mt-4 min-h-12 rounded-md px-3 py-1 text-base font-medium text-zinc-300 underline decoration-zinc-400/50 underline-offset-4 hover:text-zinc-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
-                  >
-                    Aviso de privacidad
-                  </button>
-                  <PrivacyPolicyDialog open={isPolicyOpen} onClose={() => setIsPolicyOpen(false)} />
-
                   {/*
                     Desemparejar: gesto de operador sin pista visible (mantener
                     presionado el identificador ~3 s) y luego el secret actual.
                     El hubId va enmascarado: el visitante no lee el identificador.
+                    Es la única línea bajo el teclado: la pantalla no tiene footer.
                   */}
                   <p
                     {...unpairGesture}
                     tabIndex={0}
                     // touch-none: un leve movimiento del dedo no dispara `pointercancel` (scroll/pan del navegador).
-                    className="mt-4 touch-none font-mono text-[0.7rem] text-zinc-400 select-none [-webkit-touch-callout:none] dark:text-zinc-500"
+                    className="mx-auto shrink-0 touch-none px-6 pt-2 font-mono text-[0.7rem] text-zinc-400 select-none [-webkit-touch-callout:none] dark:text-zinc-500"
                   >
                     Dispositivo {maskHubId(credential.hubId)}
                   </p>
 
+                  {/* Superpuesto: abrirlo no agrega alto a la pantalla ni la hace desplazable. */}
                   {isUnpairOpen && (
-                    <KioskUnpairPanel credential={credential} onCancel={() => setIsUnpairOpen(false)} />
+                    <div className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto bg-black/80 p-4">
+                      <KioskUnpairPanel credential={credential} onCancel={() => setIsUnpairOpen(false)} />
+                    </div>
                   )}
                 </>
               )}
@@ -972,47 +925,45 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
 
           {/* Vista: Conversación (cuando está conectado O ya marcó) */}
           {notice === null && !isIdleAtDialPad && (
-            <div className="space-y-4">
-              {/* Estado y controles */}
-              <div className="bg-white dark:bg-zinc-900 rounded-3xl shadow-xl border border-zinc-200 dark:border-zinc-800 p-5">
+            <div className="flex min-h-0 flex-1 flex-col gap-2">
+              {/* Casa + terminar llamada (arriba, lejos de la tecla "Llamar") */}
+              <CallTopBar
+                house={houseLabel}
+                isConnected={isConnected}
+                callEnded={callEnded}
+                onHangUp={() => {
+                  void disconnectSession();
+                }}
+                onLeave={handleChangeHouse}
+              />
+
+              {/* Estado de la llamada */}
+              <section
+                aria-label="Estado de la llamada"
+                className="shrink-0 rounded-2xl border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+              >
                 <ConversationStatus
                   state={conversationState}
                   isConnected={isConnected}
+                  awaitingResident={isAwaitingResident}
+                  ended={callEnded}
                 />
-
-                {/* Visualizador de Audio */}
-                <div className="mt-5">
+                {/* Sin micrófono tras terminar: el visualizador solo existe con la llamada. */}
+                {!callEnded && (
+                <div className="mt-2">
                   <AudioVisualizer
+                    compact
                     isActive={conversationState === 'listening' || conversationState === 'speaking'}
                     state={conversationState === 'listening' ? 'listening' : conversationState === 'speaking' ? 'speaking' : 'idle'}
                   />
                 </div>
+                )}
+              </section>
 
-                {/* Botones de Control */}
-                <div className="mt-5 flex justify-center">
-                  {!isConnected ? (
-                    <Button color="zinc" onClick={handleChangeHouse} className="min-h-14 w-full items-center! text-lg!">
-                      Cambiar Casa
-                    </Button>
-                  ) : (
-                    <Button
-                      color="red"
-                      onClick={() => {
-                        void disconnectSession();
-                      }}
-                      className="min-h-14 w-full items-center! text-lg!"
-                    >
-                      <PhoneXMarkIcon className="w-5 h-5" />
-                      Finalizar Sesión
-                    </Button>
-                  )}
-                </div>
-              </div>
+              {/* Transcripción: toma el alto que sobra y desplaza solo su lista */}
+              <TranscriptDisplay messages={transcriptMessages} />
 
-              {/* Transcripción */}
-              <TranscriptDisplay messages={displayedTranscript} />
-
-              {/* Datos Recolectados */}
+              {/* Datos recolectados: bloque compacto de alto acotado */}
               <CollectedDataPanel data={collectedData} />
             </div>
           )}

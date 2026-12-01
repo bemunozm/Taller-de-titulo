@@ -34,7 +34,7 @@ export function KioskUnpairPanel({ credential, onCancel }: KioskUnpairPanelProps
   return (
     <section
       aria-labelledby="kiosk-unpair-title"
-      className="mt-6 w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl ring-1 ring-zinc-950/10 dark:bg-zinc-900 dark:ring-white/10"
+      className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl ring-1 ring-zinc-950/10 dark:bg-zinc-900 dark:ring-white/10"
     >
       <h2 id="kiosk-unpair-title" className="text-base font-semibold text-zinc-950 dark:text-white">
         Desemparejar este kiosko

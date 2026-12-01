@@ -6,6 +6,8 @@ export type KioskFinalStatus = 'completed' | 'cancelled' | 'timeout'
 interface PendingEnd {
   sessionId: string
   finalStatus: KioskFinalStatus
+  /** Sesión de voz gpt-live (`/concierge/voice/sessions/:id/end`) en vez de la legacy. */
+  voice: boolean
   queuedAt: number
   attempts: number
 }
@@ -62,12 +64,24 @@ export class KioskEndSessionQueue {
     }
   }
 
+  /** Igual que `endOrQueue`, para una sesión de voz (idempotente en el backend). */
+  async endVoiceOrQueue(sessionId: string, reason: KioskFinalStatus = 'completed'): Promise<void> {
+    try {
+      await ConciergeAPI.endVoiceSession(sessionId, reason)
+    } catch (error) {
+      if (!isRetryableEndError(error)) {
+        throw error
+      }
+      this.enqueue(sessionId, reason, true)
+    }
+  }
+
   /** Deja un cierre pendiente (y programa su reintento). */
-  enqueue(sessionId: string, finalStatus: KioskFinalStatus): void {
+  enqueue(sessionId: string, finalStatus: KioskFinalStatus, voice = false): void {
     if (this.items.some((item) => item.sessionId === sessionId)) {
       return
     }
-    this.items.push({ sessionId, finalStatus, queuedAt: Date.now(), attempts: 0 })
+    this.items.push({ sessionId, finalStatus, voice, queuedAt: Date.now(), attempts: 0 })
     if (this.items.length > MAX_QUEUED) {
       this.items.shift()
     }
@@ -91,7 +105,11 @@ export class KioskEndSessionQueue {
           continue
         }
         try {
-          await ConciergeAPI.endSession(item.sessionId, item.finalStatus)
+          if (item.voice) {
+            await ConciergeAPI.endVoiceSession(item.sessionId, item.finalStatus)
+          } else {
+            await ConciergeAPI.endSession(item.sessionId, item.finalStatus)
+          }
         } catch (error) {
           const attempts = item.attempts + 1
           if (isRetryableEndError(error) && attempts < KIOSK_END_QUEUE_MAX_ATTEMPTS) {

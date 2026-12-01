@@ -5,6 +5,7 @@ import {
   ConciergeAPI,
   KIOSK_REQUEST_TIMEOUT_MS,
   KioskNotPairedError,
+  parseConciergeVoiceEvent,
   UnexpectedDeviceResponseError,
   UnexpectedQrRedeemResponseError,
 } from './ConciergeAPI'
@@ -307,5 +308,80 @@ describe('ConciergeAPI: llamadas del residente', () => {
     await ConciergeAPI.checkSessionStatus('s-1')
 
     expect(apiMock.post).toHaveBeenCalledWith('/concierge/session/s-1/status')
+  })
+})
+
+describe('ConciergeAPI: voz gpt-live', () => {
+  it('startVoiceSession manda offer, casa y socketId con los headers de hub', async () => {
+    kioskCredentialStore.save(CREDENTIAL)
+    apiMock.request.mockResolvedValueOnce({ data: { sessionId: 'v-1', sdpAnswer: 'answer', maxCallSeconds: 300 } })
+
+    const result = await ConciergeAPI.startVoiceSession({ houseNumber: '15', sdpOffer: 'offer', socketId: 'sock' })
+
+    expect(result).toEqual({ sessionId: 'v-1', sdpAnswer: 'answer', maxCallSeconds: 300 })
+    expect(apiMock.request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: 'POST',
+        timeout: 25_000,
+        url: '/concierge/voice/sessions',
+        headers: HUB_HEADERS,
+        withCredentials: false,
+        data: { houseNumber: '15', sdpOffer: 'offer', socketId: 'sock' },
+      }),
+    )
+  })
+
+  it('endVoiceSession usa la ruta de voz y escapa el id', async () => {
+    kioskCredentialStore.save(CREDENTIAL)
+    apiMock.request.mockResolvedValueOnce({ data: undefined })
+
+    await ConciergeAPI.endVoiceSession('a/b')
+
+    expect(apiMock.request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: 'POST',
+        url: '/concierge/voice/sessions/a%2Fb/end',
+        headers: HUB_HEADERS,
+        data: { reason: 'completed' },
+      }),
+    )
+  })
+
+  it('endVoiceSession manda el motivo del cierre', async () => {
+    kioskCredentialStore.save(CREDENTIAL)
+    apiMock.request.mockResolvedValue({ data: undefined })
+
+    await ConciergeAPI.endVoiceSession('v-1', 'cancelled')
+    await ConciergeAPI.endVoiceSession('v-1', 'timeout')
+
+    expect(apiMock.request).toHaveBeenNthCalledWith(1, expect.objectContaining({ data: { reason: 'cancelled' } }))
+    expect(apiMock.request).toHaveBeenNthCalledWith(2, expect.objectContaining({ data: { reason: 'timeout' } }))
+  })
+})
+
+describe('parseConciergeVoiceEvent', () => {
+  it('acepta los tres tipos del contrato', () => {
+    expect(
+      parseConciergeVoiceEvent({ type: 'tool_result', sessionId: 's', tool: 't', result: { success: true, data: {} } }),
+    ).toEqual({ type: 'tool_result', sessionId: 's', tool: 't', result: { success: true, data: {} } })
+    expect(parseConciergeVoiceEvent({ type: 'awaiting_resident', sessionId: 's', waiting: true })).toEqual({
+      type: 'awaiting_resident',
+      sessionId: 's',
+      waiting: true,
+    })
+    expect(parseConciergeVoiceEvent({ type: 'call_ended', sessionId: 's', reason: 'timeout' })).toEqual({
+      type: 'call_ended',
+      sessionId: 's',
+      reason: 'timeout',
+    })
+  })
+
+  it('descarta lo que no cumple el contrato', () => {
+    expect(parseConciergeVoiceEvent(null)).toBeNull()
+    expect(parseConciergeVoiceEvent({ type: 'call_ended', sessionId: 's', reason: 'x' })).toBeNull()
+    expect(parseConciergeVoiceEvent({ type: 'call_ended', reason: 'closed' })).toBeNull()
+    expect(parseConciergeVoiceEvent({ type: 'tool_result', sessionId: 's', tool: 't', result: {} })).toBeNull()
+    expect(parseConciergeVoiceEvent({ type: 'awaiting_resident', sessionId: 's' })).toBeNull()
+    expect(parseConciergeVoiceEvent({ type: 'otro', sessionId: 's' })).toBeNull()
   })
 })
