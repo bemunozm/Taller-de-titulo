@@ -1,0 +1,125 @@
+import {
+  buildDelegateOutcomeNote,
+  buildResidentOutcomeContext,
+  generateOutcomeNonce,
+  type ResidentOutcome,
+} from './live-voice-outcome';
+
+describe('live-voice-outcome', () => {
+  const NONCE = 'a1b2c3d4';
+  const OUTCOMES: ResidentOutcome[] = [
+    'admitted',
+    'approved-not-opened',
+    'denied',
+    'no-response',
+  ];
+
+  describe('buildResidentOutcomeContext (voz)', () => {
+    it.each([
+      ['admitted', 'DECISIÓN: APROBADA'],
+      ['approved-not-opened', 'DECISIÓN: APROBADA'],
+      ['denied', 'DECISIÓN: RECHAZADA'],
+      ['no-response', 'DECISIÓN: SIN RESPUESTA'],
+    ] as const)(
+      '%s: la decisión va primero, tras la marca',
+      (outcome, word) => {
+        const text = buildResidentOutcomeContext(outcome, NONCE);
+        expect(text).toContain(`[${NONCE}]`);
+        expect(text.indexOf(word)).toBeGreaterThan(text.indexOf(`[${NONCE}]`));
+        // La decisión es lo primero que se dice tras el prefijo del sistema.
+        expect(text).toMatch(/\): DECISIÓN: [A-ZÁÉÍÓÚ ]+\./);
+      },
+    );
+
+    it('los casos aprobados no llevan negaciones en mayúsculas ni la palabra rechazo', () => {
+      for (const outcome of ['admitted', 'approved-not-opened'] as const) {
+        const text = buildResidentOutcomeContext(outcome, NONCE);
+        expect(text).not.toMatch(/\bNO\b/);
+        expect(text).not.toMatch(/RECHAZ/i);
+      }
+    });
+
+    it('solo admitted le dice al visitante que puede ingresar; el resto prohíbe decir que pase', () => {
+      expect(buildResidentOutcomeContext('admitted', NONCE)).toContain(
+        'indícale que puede ingresar',
+      );
+      for (const outcome of OUTCOMES.filter((o) => o !== 'admitted')) {
+        const text = buildResidentOutcomeContext(outcome, NONCE);
+        expect(text).not.toContain('indícale que puede ingresar');
+        expect(text).toMatch(/[Nn]o le digas/);
+      }
+    });
+
+    it('approved-not-opened: aprobada primero, la puerta no se abrió sola y conserjería atiende', () => {
+      const text = buildResidentOutcomeContext('approved-not-opened', NONCE);
+      expect(text).toContain('La puerta no se abrió automáticamente');
+      expect(text).toContain('conserjería');
+      expect(text).toContain('su visita fue aprobada');
+    });
+  });
+
+  describe('tras la decisión Sofía se queda disponible', () => {
+    it.each(OUTCOMES)(
+      '%s: no manda despedirse ni colgar por iniciativa propia',
+      (outcome) => {
+        const text = buildResidentOutcomeContext(outcome, NONCE);
+        expect(text).toContain('No te despidas');
+        expect(text).toContain('necesita algo más');
+        expect(text).toContain('hasta que el visitante se despida');
+        expect(text).not.toMatch(/y despídete\.|Luego despídete/);
+      },
+    );
+
+    it('denied: empatía, sin motivo inventado, sin culpar, alternativas y sin re-notificar', () => {
+      const text = buildResidentOutcomeContext('denied', NONCE);
+      expect(text).toContain('No conoces el motivo');
+      expect(text).toContain('nunca culpes al residente ni lo nombres');
+      expect(text).toContain('por teléfono');
+      expect(text).toContain('conserjería');
+      expect(text).toContain('No vuelvas a avisar al residente');
+    });
+
+    it('no-response: ofrece UNA vez volver a avisar, o contactar directo / conserjería', () => {
+      const text = buildResidentOutcomeContext('no-response', NONCE);
+      expect(text).toContain('UNA sola vez volver a avisar al residente');
+      expect(text).toContain('contactar directamente');
+      expect(text).toContain('conserjería');
+    });
+  });
+
+  describe('buildDelegateOutcomeNote (delegación)', () => {
+    it.each([
+      ['admitted', 'APROBADA, con el acceso habilitado'],
+      ['approved-not-opened', 'APROBADA, pero la puerta no se abrió'],
+      ['denied', 'RECHAZADA'],
+      ['no-response', 'SIN RESPUESTA'],
+    ] as const)('%s lleva la decisión y manda a la tool', (outcome, text) => {
+      const note = buildDelegateOutcomeNote(outcome);
+      expect(note).toContain(`DECISIÓN: ${text}`);
+      expect(note).toContain('consultar_estado_solicitud');
+      expect(note).toContain('[DATO DEL SISTEMA');
+    });
+
+    it('manda a no cerrar por iniciativa propia', () => {
+      for (const outcome of OUTCOMES) {
+        const note = buildDelegateOutcomeNote(outcome);
+        expect(note).toContain('No cierres la llamada por iniciativa propia');
+        expect(note).toContain('finalizar_llamada');
+      }
+    });
+
+    it('es corta y no lleva marca secreta ni datos personales', () => {
+      for (const outcome of OUTCOMES) {
+        const note = buildDelegateOutcomeNote(outcome);
+        expect(note.length).toBeLessThan(700);
+        expect(note).not.toMatch(/[0-9a-f]{8}/);
+      }
+    });
+  });
+
+  it('generateOutcomeNonce: 8 hex distintos por llamada', () => {
+    const a = generateOutcomeNonce();
+    expect(a).toMatch(/^[0-9a-f]{8}$/);
+    expect(generateOutcomeNonce()).not.toBe(a);
+  });
+});

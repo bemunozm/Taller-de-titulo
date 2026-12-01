@@ -4,6 +4,17 @@ import { DigitalConciergeController } from './digital-concierge.controller';
 import { ConciergeResponseController } from './concierge-response.controller';
 import { ConciergeDeviceController } from './concierge-device.controller';
 import { KioskQrController } from './kiosk-qr.controller';
+import { LiveVoiceController } from './live-voice.controller';
+import { LiveVoiceConfig } from './live-voice.config';
+import { LiveVoiceSessionService } from './services/live-voice-session.service';
+import { LiveSessionCloser } from './services/live-session-closer';
+import { LiveSidebandService } from './services/live-sideband.service';
+import { LiveCallRegistry } from './services/live-call.registry';
+import { ResidentDecisionBus } from './services/resident-decision.bus';
+import {
+  createWsSidebandConnection,
+  SIDEBAND_CONNECTION_FACTORY,
+} from './services/sideband-connection';
 import { DigitalConciergeService } from './services/digital-concierge.service';
 import { RealtimeVoiceTokenService } from './services/realtime-voice-token.service';
 import { KioskQrService } from './services/kiosk-qr.service';
@@ -53,6 +64,7 @@ import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
     ConciergeResponseController,
     ConciergeDeviceController,
     KioskQrController, // canje de QR del kiosko (solo HubAuthGuard)
+    LiveVoiceController, // voz Live del kiosko (SDP + sideband)
   ],
   providers: [
     DigitalConciergeService,
@@ -61,6 +73,20 @@ import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
     SmsService,
     QRCodeService,
     ConciergeAuthGuard,
+    // Voz Live del kiosko (docs/modulos/kiosco-voz-gpt-live.md)
+    LiveVoiceConfig,
+    LiveVoiceSessionService,
+    LiveSidebandService,
+    LiveSessionCloser,
+    // SINGLETONS (sin deps request-scoped): estado y suscripciones compartidos
+    // entre las instancias por-request de DigitalConciergeService y
+    // LiveSidebandService. Ver sus docstrings.
+    ResidentDecisionBus,
+    LiveCallRegistry,
+    {
+      provide: SIDEBAND_CONNECTION_FACTORY,
+      useValue: createWsSidebandConnection,
+    },
   ],
   exports: [DigitalConciergeService, RealtimeVoiceTokenService],
 })

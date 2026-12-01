@@ -2,6 +2,7 @@ import type { FactoryProvider } from '@nestjs/common';
 import { VIGILIA_TOOLS } from './tool-registry.token';
 import { AbrirAccesoTool } from './tools/abrir-acceso.tool';
 import { BuscarResidenteTool } from './tools/buscar-residente.tool';
+import { ConsultarEstadoSolicitudTool } from './tools/consultar-estado-solicitud.tool';
 import { ConsultarAccesosRecientesTool } from './tools/consultar-accesos-recientes.tool';
 import { ConsultarVehiculoTool } from './tools/consultar-vehiculo.tool';
 import { ConsultarVisitasTool } from './tools/consultar-visitas.tool';
@@ -30,6 +31,8 @@ export const VIGILIA_TOOL_CLASSES = [
   ConsultarVehiculoTool,
   ConsultarVisitasTool,
   ConsultarAccesosRecientesTool,
+  // Voz Live del kiosko: verdad del estado de la solicitud (solo `web-kiosk`).
+  ConsultarEstadoSolicitudTool,
   // Fase 2, Bloque F2.2 (docs/modulos/agente-cerebro.md §12): apertura física
   // de accesos con autonomía condicional (`requiresApproval` dinámico).
   AbrirAccesoTool,

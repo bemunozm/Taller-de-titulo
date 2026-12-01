@@ -824,6 +824,85 @@ describe('HubGateway', () => {
     });
   });
 
+  describe('sendVoiceEvent (voz Live del kiosko)', () => {
+    const EVENT = {
+      type: 'awaiting_resident',
+      sessionId: 'sess-1',
+      waiting: true,
+    } as const;
+
+    it('hub no conectado: false y no emite', () => {
+      expect(
+        gateway.sendVoiceEvent(
+          { hubId: 'kiosk-1', organizationId: ORG_A },
+          EVENT,
+        ),
+      ).toBe(false);
+    });
+
+    it('sin hubId en el destino: false', () => {
+      expect(
+        gateway.sendVoiceEvent({ hubId: null, organizationId: ORG_A }, EVENT),
+      ).toBe(false);
+    });
+
+    it('condominio distinto al del dispositivo: false y NO emite', async () => {
+      const socket = await connectHub('kiosk-1', ORG_A, HubType.WEB_KIOSK);
+      socket.emit.mockClear();
+      expect(
+        gateway.sendVoiceEvent(
+          { hubId: 'kiosk-1', organizationId: ORG_B },
+          EVENT,
+        ),
+      ).toBe(false);
+      expect(socket.emit).not.toHaveBeenCalled();
+    });
+
+    it('emite solo al socket dueño (no a otros dispositivos del mismo condominio)', async () => {
+      const owner = await connectHub('kiosk-1', ORG_A, HubType.WEB_KIOSK);
+      const other = await connectHub('kiosk-2', ORG_A, HubType.WEB_KIOSK);
+      owner.emit.mockClear();
+      other.emit.mockClear();
+
+      expect(
+        gateway.sendVoiceEvent(
+          { hubId: 'kiosk-1', organizationId: ORG_A },
+          EVENT,
+        ),
+      ).toBe(true);
+      expect(owner.emit).toHaveBeenCalledWith('concierge:voice_event', EVENT);
+      expect(other.emit).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('onHubRevoked', () => {
+    it('disconnectHub avisa a los suscriptores (aunque no haya socket) y se puede cancelar', () => {
+      const listener = jest.fn();
+      const unsubscribe = gateway.onHubRevoked(listener);
+
+      gateway.disconnectHub('hub-A', 'secret rotado');
+      expect(listener).toHaveBeenCalledWith('hub-A');
+
+      unsubscribe();
+      gateway.disconnectHub('hub-A', 'secret rotado');
+      expect(listener).toHaveBeenCalledTimes(1);
+    });
+
+    it('un suscriptor que lanza no impide cortar el socket ni avisar a los demás', async () => {
+      const socket = await connectHub('hub-A', ORG_A);
+      const bad = jest.fn(() => {
+        throw new Error('boom');
+      });
+      const good = jest.fn();
+      gateway.onHubRevoked(bad);
+      gateway.onHubRevoked(good);
+
+      expect(gateway.disconnectHub('hub-A', 'secret rotado')).toBe(true);
+      expect(good).toHaveBeenCalledWith('hub-A');
+      expect(socket.disconnect).toHaveBeenCalledWith(true);
+    });
+  });
+
   describe('disconnectHub (rotar secret / desactivar)', () => {
     it('corta el socket conectado y lo saca del mapa', async () => {
       const socket = await connectHub('hub-A', ORG_A);

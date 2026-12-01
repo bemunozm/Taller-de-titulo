@@ -17,6 +17,7 @@ import {
   parseAiVisionRatePerMinute,
   parseLprPassageWindowSeconds,
   parseOpenAiApiBaseUrl,
+  parseOpenAiLiveConfig,
   parseRetentionDays,
   parseMediamtxAuthAllowedIps,
   parseTrustProxy,
@@ -1005,6 +1006,107 @@ describe('OPENAI_API_BASE_URL (Fase 4 · P8)', () => {
     );
     expect(() => parseOpenAiApiBaseUrl('ftp://x')).toThrow(
       /OPENAI_API_BASE_URL/,
+    );
+  });
+});
+
+describe('OPENAI_LIVE_* (voz Live del kiosko)', () => {
+  it('sin variables, los defaults son los de la brief', () => {
+    expect(parseOpenAiLiveConfig({})).toEqual({
+      model: 'gpt-live-1',
+      voice: 'marin',
+      delegateModel: 'gpt-6-luna',
+      maxCallSeconds: 360,
+      hangupDelayMs: 6000,
+      residentWaitSeconds: 180,
+      connectDeadlineSeconds: 30,
+      postOutcomeIdleSeconds: 30,
+      postOutcomeMaxSeconds: 120,
+      delegationStallSeconds: 6,
+    });
+    expect(parseOpenAiLiveConfig({ OPENAI_LIVE_MODEL: '  ' }).model).toBe(
+      'gpt-live-1',
+    );
+  });
+
+  it('lee los valores configurados', () => {
+    expect(
+      parseOpenAiLiveConfig({
+        OPENAI_LIVE_MODEL: 'gpt-live-2',
+        OPENAI_LIVE_VOICE: 'cedar',
+        OPENAI_LIVE_DELEGATE_MODEL: 'gpt-6-sol',
+        OPENAI_LIVE_MAX_CALL_SECONDS: '600',
+        OPENAI_LIVE_HANGUP_DELAY_MS: '0',
+        OPENAI_LIVE_RESIDENT_WAIT_SECONDS: '120',
+        OPENAI_LIVE_CONNECT_DEADLINE_SECONDS: '45',
+        OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS: '60',
+        OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS: '200',
+        OPENAI_LIVE_DELEGATION_STALL_SECONDS: '10',
+      }),
+    ).toEqual({
+      model: 'gpt-live-2',
+      voice: 'cedar',
+      delegateModel: 'gpt-6-sol',
+      maxCallSeconds: 600,
+      hangupDelayMs: 0,
+      residentWaitSeconds: 120,
+      connectDeadlineSeconds: 45,
+      postOutcomeIdleSeconds: 60,
+      postOutcomeMaxSeconds: 200,
+      delegationStallSeconds: 10,
+    });
+  });
+
+  it('validateEnv acepta valores válidos y vacíos', () => {
+    expect(() =>
+      validateEnv(
+        validEnv({
+          OPENAI_LIVE_MODEL: 'gpt-live-1',
+          OPENAI_LIVE_VOICE: '',
+          OPENAI_LIVE_MAX_CALL_SECONDS: '360',
+          OPENAI_LIVE_HANGUP_DELAY_MS: '6000',
+          OPENAI_LIVE_RESIDENT_WAIT_SECONDS: '180',
+          OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS: '30',
+          OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS: '120',
+          OPENAI_LIVE_DELEGATION_STALL_SECONDS: '6',
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it.each([
+    ['OPENAI_LIVE_MODEL', 'gpt live 1'],
+    ['OPENAI_LIVE_VOICE', 'marin; drop'],
+    ['OPENAI_LIVE_DELEGATE_MODEL', 'x'.repeat(65)],
+    ['OPENAI_LIVE_MAX_CALL_SECONDS', '10'],
+    ['OPENAI_LIVE_MAX_CALL_SECONDS', '99999'],
+    ['OPENAI_LIVE_MAX_CALL_SECONDS', 'abc'],
+    ['OPENAI_LIVE_HANGUP_DELAY_MS', '-1'],
+    ['OPENAI_LIVE_HANGUP_DELAY_MS', '60001'],
+    ['OPENAI_LIVE_RESIDENT_WAIT_SECONDS', '5'],
+    ['OPENAI_LIVE_RESIDENT_WAIT_SECONDS', '1801'],
+    ['OPENAI_LIVE_CONNECT_DEADLINE_SECONDS', '4'],
+    ['OPENAI_LIVE_CONNECT_DEADLINE_SECONDS', '301'],
+    ['OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS', '9'],
+    ['OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS', '121'],
+    ['OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS', 'abc'],
+    ['OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS', '29'],
+    ['OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS', '301'],
+    ['OPENAI_LIVE_DELEGATION_STALL_SECONDS', '2'],
+    ['OPENAI_LIVE_DELEGATION_STALL_SECONDS', '21'],
+    ['OPENAI_LIVE_DELEGATION_STALL_SECONDS', 'abc'],
+  ])('rechaza %s=%p nombrando la variable', (name, value) => {
+    expect(() => validateEnv(validEnv({ [name]: value }))).toThrow(
+      new RegExp(name),
+    );
+  });
+
+  it('parseOpenAiLiveConfig también lanza ante un valor inválido (fail-closed)', () => {
+    expect(() =>
+      parseOpenAiLiveConfig({ OPENAI_LIVE_MAX_CALL_SECONDS: '5' }),
+    ).toThrow(/OPENAI_LIVE_MAX_CALL_SECONDS/);
+    expect(() => parseOpenAiLiveConfig({ OPENAI_LIVE_VOICE: 'a b' })).toThrow(
+      /OPENAI_LIVE_VOICE/,
     );
   });
 });

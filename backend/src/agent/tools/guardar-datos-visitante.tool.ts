@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import { DigitalConciergeService } from '../../digital-concierge/services/digital-concierge.service';
+import { SPOKEN_RUT_MAX_LENGTH } from '../../common/utils/spoken-rut.util';
 import type { AuthorizedContext } from '../types/authorized-context.type';
 import type { VigiliaTool } from '../types/vigilia-tool.type';
 
@@ -11,13 +12,13 @@ import type { VigiliaTool } from '../types/vigilia-tool.type';
  * llegaba a la BD y respondía 500. `rut`, `telefono` y `patente` se
  * normalizan y validan antes de guardarse (RUT formateado, +569XXXXXXXX,
  * patente sin espacios) y el valor guardado cabe en su columna (32 / 15 /
- * 10); el tope de la entrada dictada es algo mayor para tolerar espacios y
- * guiones de la transcripción, y acota el texto que vuelve en el mensaje de
- * error.
+ * 10); el tope de la entrada dictada es mayor para tolerar espacios, guiones
+ * y un RUT dictado en palabras (hasta 120, ver `normalizeSpokenRut`), y acota
+ * el texto que vuelve en el mensaje de error.
  */
 export const VISITOR_DATA_MAX_LENGTHS = {
   nombre: 128,
-  rut: 32,
+  rut: SPOKEN_RUT_MAX_LENGTH,
   telefono: 32,
   patente: 20,
   motivo: 256,

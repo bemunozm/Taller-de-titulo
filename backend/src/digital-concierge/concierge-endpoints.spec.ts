@@ -26,6 +26,7 @@ import { ConsultarVisitasTool } from '../agent/tools/consultar-visitas.tool';
 import { FinalizarLlamadaTool } from '../agent/tools/finalizar-llamada.tool';
 import { GuardarDatosVisitanteTool } from '../agent/tools/guardar-datos-visitante.tool';
 import { NotificarResidenteTool } from '../agent/tools/notificar-residente.tool';
+import { ConsultarEstadoSolicitudTool } from '../agent/tools/consultar-estado-solicitud.tool';
 import { ReenviarNotificacionTool } from '../agent/tools/reenviar-notificacion.tool';
 import type { VigiliaTool } from '../agent/types/vigilia-tool.type';
 import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
@@ -52,12 +53,14 @@ import { VisitsService } from '../visits/visits.service';
 import { ConciergeDeviceController } from './concierge-device.controller';
 import { ConciergeResponseController } from './concierge-response.controller';
 import { DigitalConciergeController } from './digital-concierge.controller';
+import { LiveSidebandService } from './services/live-sideband.service';
 import {
   ConciergeSession,
   SessionStatus,
 } from './entities/concierge-session.entity';
 import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
 import { DigitalConciergeService } from './services/digital-concierge.service';
+import { ResidentDecisionBus } from './services/resident-decision.bus';
 import { RealtimeVoiceTokenService } from './services/realtime-voice-token.service';
 
 /**
@@ -112,6 +115,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
   let app: INestApplication<App>;
   let hubs: Record<string, Hub>;
   let storedSession: ConciergeSession;
+  let sideband: { hasCall: jest.Mock; end: jest.Mock };
   let sessionRepository: {
     findOne: jest.Mock;
     update: jest.Mock;
@@ -247,6 +251,10 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
       } as Hub,
     };
     storedSession = makeSession();
+    sideband = {
+      hasCall: jest.fn().mockReturnValue(false),
+      end: jest.fn().mockResolvedValue(undefined),
+    };
     sessionRepository = {
       findOne: jest.fn(() => Promise.resolve({ ...storedSession })),
       update: jest.fn(
@@ -303,6 +311,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
       { isEnabled: () => false } as unknown as SmsService,
       {} as QRCodeService,
       { get: () => undefined } as unknown as ConfigService,
+      new ResidentDecisionBus(),
     );
 
     hubRepository = {
@@ -323,6 +332,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
       new NotificarResidenteTool(conciergeService),
       new ReenviarNotificacionTool(conciergeService),
       new FinalizarLlamadaTool(conciergeService),
+      new ConsultarEstadoSolicitudTool(conciergeService),
       new ConsultarVehiculoTool({} as VehiclesService),
       new ConsultarVisitasTool(families, visits),
       new ConsultarAccesosRecientesTool({} as DetectionsService),
@@ -349,6 +359,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
         ConciergeAuthGuard,
         AuthorizedContextFactory,
         { provide: DigitalConciergeService, useValue: conciergeService },
+        { provide: LiveSidebandService, useValue: sideband },
         { provide: ToolDispatcherService, useValue: toolDispatcher },
         { provide: ToolRegistryService, useValue: toolRegistry },
         {
@@ -686,6 +697,47 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
       );
     });
 
+    it('execute-tool: con llamada Live activa -> 409 sin ejecutar nada (las tools las corre el sideband)', async () => {
+      sideband.hasCall.mockReturnValue(true);
+
+      await executeTool().set(asHub('kiosk-1')).expect(409);
+
+      expect(sideband.hasCall).toHaveBeenCalledWith(SESSION_ID);
+      expect(toolDispatcher.execute).not.toHaveBeenCalled();
+    });
+
+    it('execute-tool: un kiosko ajeno recibe 403 (no 409) aunque la sesión tenga llamada Live', async () => {
+      sideband.hasCall.mockReturnValue(true);
+
+      await executeTool().set(asHub('kiosk-2')).expect(403);
+    });
+
+    it('/end: con llamada Live activa delega en el sideband y no cierra la sesión directo', async () => {
+      sideband.hasCall.mockReturnValue(true);
+
+      const response = await request(app.getHttpServer())
+        .post(`/api/v1/concierge/session/${SESSION_ID}/end`)
+        .set(asHub('kiosk-1'))
+        .send({ finalStatus: 'cancelled' })
+        .expect(201);
+
+      expect(sideband.end).toHaveBeenCalledWith(
+        SESSION_ID,
+        SessionStatus.CANCELLED,
+      );
+      expect(sessionRepository.update).not.toHaveBeenCalled();
+      expect(response.body).toMatchObject({
+        sessionId: SESSION_ID,
+        status: SessionStatus.CANCELLED,
+      });
+    });
+
+    it('/end: sin llamada Live sigue el camino legacy', async () => {
+      await end().set(asHub('kiosk-1')).expect(201);
+
+      expect(sideband.end).not.toHaveBeenCalled();
+    });
+
     it('execute-tool: otro kiosko del MISMO condominio -> 403 sin ejecutar nada', async () => {
       await executeTool().set(asHub('kiosk-2')).expect(403);
 
@@ -825,11 +877,12 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
       'notificar_residente',
       'reenviar_notificacion',
     ];
+    const KIOSK_TOOLS = [...BASE_TOOLS, 'consultar_estado_solicitud'].sort();
 
-    it('kiosko web: sin abrir_acceso ni consultar_*, y el prompt no la menciona', async () => {
+    it('kiosko web: con consultar_estado_solicitud, sin abrir_acceso ni consultar_*, y el prompt no la menciona', async () => {
       const body = await agentConfig(asHub('kiosk-1'));
 
-      expect(toolNames(body)).toEqual(BASE_TOOLS);
+      expect(toolNames(body)).toEqual(KIOSK_TOOLS);
       expect(body.instructions).not.toContain('abrir_acceso');
     });
 

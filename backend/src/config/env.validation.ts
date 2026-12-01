@@ -209,7 +209,13 @@ export const DEFAULT_LPR_PASSAGE_FUZZY_SECONDS = 30;
 export const MAX_LPR_PASSAGE_FUZZY_SECONDS = 600;
 
 /** Unidad de una variable de duración entera (aparece en el mensaje de error). */
-type DurationUnit = 'segundos' | 'minutos' | 'horas' | 'días' | 'análisis';
+type DurationUnit =
+  | 'segundos'
+  | 'milisegundos'
+  | 'minutos'
+  | 'horas'
+  | 'días'
+  | 'análisis';
 
 /**
  * Motivo por el que `value` (ya recortado y no vacío) no es un entero de
@@ -557,6 +563,173 @@ export function parseOpenAiApiBaseUrl(raw: string | undefined): string {
   return `${url.origin}${url.pathname}`.replace(/\/+$/, '');
 }
 
+/**
+ * Voz del kiosko con la Live API de OpenAI (docs/modulos/kiosco-voz-gpt-live.md).
+ * Todas opcionales; los defaults los resuelve `parseOpenAiLiveConfig`.
+ *  - OPENAI_LIVE_MODEL (default gpt-live-1) y OPENAI_LIVE_VOICE (default marin).
+ *  - OPENAI_LIVE_DELEGATE_MODEL (default gpt-6-luna): modelo de backend de la
+ *    delegación Responses (razona y llama las tools).
+ *  - OPENAI_LIVE_MAX_CALL_SECONDS (default 360, 30 a 1800): tope de una llamada.
+ *  - OPENAI_LIVE_HANGUP_DELAY_MS (default 6000, 0 a 60000): espera entre
+ *    finalizar_llamada y el corte, para que termine de sonar la despedida.
+ *  - OPENAI_LIVE_RESIDENT_WAIT_SECONDS (default 180, 10 a 1800): espera máxima
+ *    de la respuesta del residente (igual que el kiosko: 3 min).
+ *  - OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS (default 30, 10 a 120): tras la
+ *    decisión del residente, silencio de todos que cierra la llamada.
+ *  - OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS (default 120, 30 a 300): tope duro de
+ *    la llamada tras la decisión del residente.
+ *  - OPENAI_LIVE_DELEGATION_STALL_SECONDS (default 6, 3 a 20): red de seguridad;
+ *    si el visitante respondió y la voz no delegó en N s, se le empuja a hacerlo.
+ */
+export const DEFAULT_OPENAI_LIVE_MODEL = 'gpt-live-1';
+export const DEFAULT_OPENAI_LIVE_VOICE = 'marin';
+export const DEFAULT_OPENAI_LIVE_DELEGATE_MODEL = 'gpt-6-luna';
+export const DEFAULT_OPENAI_LIVE_MAX_CALL_SECONDS = 360;
+export const MAX_OPENAI_LIVE_MAX_CALL_SECONDS = 1800;
+export const DEFAULT_OPENAI_LIVE_HANGUP_DELAY_MS = 6000;
+export const MAX_OPENAI_LIVE_HANGUP_DELAY_MS = 60_000;
+export const DEFAULT_OPENAI_LIVE_RESIDENT_WAIT_SECONDS = 180;
+export const MAX_OPENAI_LIVE_RESIDENT_WAIT_SECONDS = 1800;
+export const DEFAULT_OPENAI_LIVE_CONNECT_DEADLINE_SECONDS = 30;
+export const MAX_OPENAI_LIVE_CONNECT_DEADLINE_SECONDS = 300;
+export const DEFAULT_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS = 30;
+export const MIN_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS = 10;
+export const MAX_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS = 120;
+export const DEFAULT_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS = 120;
+export const MIN_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS = 30;
+export const MAX_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS = 300;
+export const DEFAULT_OPENAI_LIVE_DELEGATION_STALL_SECONDS = 6;
+export const MIN_OPENAI_LIVE_DELEGATION_STALL_SECONDS = 3;
+export const MAX_OPENAI_LIVE_DELEGATION_STALL_SECONDS = 20;
+
+const LIVE_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const LIVE_IDENTIFIER_MESSAGE =
+  'debe ser un identificador de hasta 64 caracteres (letras, números, . _ : -)';
+
+const liveIdentifier = z
+  .string()
+  .trim()
+  .regex(LIVE_IDENTIFIER_PATTERN, { message: LIVE_IDENTIFIER_MESSAGE });
+
+/** Configuración resuelta de la voz Live del kiosko. */
+export interface OpenAiLiveConfig {
+  model: string;
+  voice: string;
+  delegateModel: string;
+  maxCallSeconds: number;
+  hangupDelayMs: number;
+  residentWaitSeconds: number;
+  /** Plazo para ver señales de un par WebRTC vivo tras crear la sesión. */
+  connectDeadlineSeconds: number;
+  /**
+   * Cierre por silencio tras la decisión del residente: segundos sin habla de
+   * nadie (transcripciones) antes de cortar la llamada.
+   */
+  postOutcomeIdleSeconds: number;
+  /** Tope duro tras la decisión del residente, aunque sigan hablando. */
+  postOutcomeMaxSeconds: number;
+  /** Segundos sin delegación tras hablar el visitante antes de empujar a la voz. */
+  delegationStallSeconds: number;
+}
+
+function parseLiveIdentifier(
+  name: string,
+  raw: string | undefined,
+  fallback: string,
+): string {
+  const value = raw?.trim() ?? '';
+  if (value === '') {
+    return fallback;
+  }
+  if (!LIVE_IDENTIFIER_PATTERN.test(value)) {
+    throw new Error(`${name}: ${LIVE_IDENTIFIER_MESSAGE}`);
+  }
+  return value;
+}
+
+/**
+ * Interpreta las variables OPENAI_LIVE_*. Ausentes o vacías -> defaults. Un
+ * valor inválido lanza (fail-closed), aunque `validateEnv` ya lo haya
+ * rechazado al arrancar.
+ */
+export function parseOpenAiLiveConfig(
+  env: Readonly<Record<string, string | undefined>>,
+): OpenAiLiveConfig {
+  return {
+    model: parseLiveIdentifier(
+      'OPENAI_LIVE_MODEL',
+      env.OPENAI_LIVE_MODEL,
+      DEFAULT_OPENAI_LIVE_MODEL,
+    ),
+    voice: parseLiveIdentifier(
+      'OPENAI_LIVE_VOICE',
+      env.OPENAI_LIVE_VOICE,
+      DEFAULT_OPENAI_LIVE_VOICE,
+    ),
+    delegateModel: parseLiveIdentifier(
+      'OPENAI_LIVE_DELEGATE_MODEL',
+      env.OPENAI_LIVE_DELEGATE_MODEL,
+      DEFAULT_OPENAI_LIVE_DELEGATE_MODEL,
+    ),
+    maxCallSeconds: parseIntegerDuration(
+      'OPENAI_LIVE_MAX_CALL_SECONDS',
+      env.OPENAI_LIVE_MAX_CALL_SECONDS,
+      DEFAULT_OPENAI_LIVE_MAX_CALL_SECONDS,
+      MAX_OPENAI_LIVE_MAX_CALL_SECONDS,
+      'segundos',
+      30,
+    ),
+    hangupDelayMs: parseIntegerDuration(
+      'OPENAI_LIVE_HANGUP_DELAY_MS',
+      env.OPENAI_LIVE_HANGUP_DELAY_MS,
+      DEFAULT_OPENAI_LIVE_HANGUP_DELAY_MS,
+      MAX_OPENAI_LIVE_HANGUP_DELAY_MS,
+      'milisegundos',
+      0,
+    ),
+    residentWaitSeconds: parseIntegerDuration(
+      'OPENAI_LIVE_RESIDENT_WAIT_SECONDS',
+      env.OPENAI_LIVE_RESIDENT_WAIT_SECONDS,
+      DEFAULT_OPENAI_LIVE_RESIDENT_WAIT_SECONDS,
+      MAX_OPENAI_LIVE_RESIDENT_WAIT_SECONDS,
+      'segundos',
+      10,
+    ),
+    connectDeadlineSeconds: parseIntegerDuration(
+      'OPENAI_LIVE_CONNECT_DEADLINE_SECONDS',
+      env.OPENAI_LIVE_CONNECT_DEADLINE_SECONDS,
+      DEFAULT_OPENAI_LIVE_CONNECT_DEADLINE_SECONDS,
+      MAX_OPENAI_LIVE_CONNECT_DEADLINE_SECONDS,
+      'segundos',
+      5,
+    ),
+    postOutcomeIdleSeconds: parseIntegerDuration(
+      'OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS',
+      env.OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS,
+      DEFAULT_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS,
+      MAX_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS,
+      'segundos',
+      MIN_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS,
+    ),
+    postOutcomeMaxSeconds: parseIntegerDuration(
+      'OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS',
+      env.OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS,
+      DEFAULT_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS,
+      MAX_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS,
+      'segundos',
+      MIN_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS,
+    ),
+    delegationStallSeconds: parseIntegerDuration(
+      'OPENAI_LIVE_DELEGATION_STALL_SECONDS',
+      env.OPENAI_LIVE_DELEGATION_STALL_SECONDS,
+      DEFAULT_OPENAI_LIVE_DELEGATION_STALL_SECONDS,
+      MAX_OPENAI_LIVE_DELEGATION_STALL_SECONDS,
+      'segundos',
+      MIN_OPENAI_LIVE_DELEGATION_STALL_SECONDS,
+    ),
+  };
+}
+
 const httpUrl = (name: string) =>
   z
     .string({ error: REQUIRED.message })
@@ -694,6 +867,57 @@ const envFieldsSchema = z.object({
   // Origen de la API de OpenAI para las llamadas HTTP directas (Fase 4 · P8):
   // los e2e la apuntan a un servidor falso. En producción, https (ver abajo).
   OPENAI_API_BASE_URL: optionalNonBlank(openAiApiBaseUrl),
+
+  // Voz del kiosko con la Live API de OpenAI (gpt-live-1). Todas opcionales.
+  OPENAI_LIVE_MODEL: optionalNonBlank(liveIdentifier),
+  OPENAI_LIVE_VOICE: optionalNonBlank(liveIdentifier),
+  OPENAI_LIVE_DELEGATE_MODEL: optionalNonBlank(liveIdentifier),
+  OPENAI_LIVE_MAX_CALL_SECONDS: optionalNonBlank(
+    integerDuration(MAX_OPENAI_LIVE_MAX_CALL_SECONDS, 'segundos', 30),
+  ),
+  OPENAI_LIVE_HANGUP_DELAY_MS: optionalNonBlank(
+    z
+      .string()
+      .trim()
+      .superRefine((value, ctx) => {
+        const issue = integerDurationIssue(
+          value,
+          MAX_OPENAI_LIVE_HANGUP_DELAY_MS,
+          'milisegundos',
+          0,
+        );
+        if (issue) {
+          ctx.addIssue({ code: 'custom', message: issue });
+        }
+      }),
+  ),
+  OPENAI_LIVE_RESIDENT_WAIT_SECONDS: optionalNonBlank(
+    integerDuration(MAX_OPENAI_LIVE_RESIDENT_WAIT_SECONDS, 'segundos', 10),
+  ),
+  OPENAI_LIVE_CONNECT_DEADLINE_SECONDS: optionalNonBlank(
+    integerDuration(MAX_OPENAI_LIVE_CONNECT_DEADLINE_SECONDS, 'segundos', 5),
+  ),
+  OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS: optionalNonBlank(
+    integerDuration(
+      MAX_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS,
+      'segundos',
+      MIN_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS,
+    ),
+  ),
+  OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS: optionalNonBlank(
+    integerDuration(
+      MAX_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS,
+      'segundos',
+      MIN_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS,
+    ),
+  ),
+  OPENAI_LIVE_DELEGATION_STALL_SECONDS: optionalNonBlank(
+    integerDuration(
+      MAX_OPENAI_LIVE_DELEGATION_STALL_SECONDS,
+      'segundos',
+      MIN_OPENAI_LIVE_DELEGATION_STALL_SECONDS,
+    ),
+  ),
 
   // "SMS" con el QR de la visita aprobada (corrección P7, cyber B6): hoy es
   // un email a un sandbox de Mailtrap con el teléfono y el QR (una credencial

@@ -37,6 +37,11 @@ import { VisitEntryAlreadyRegisteredException } from '../../visits/visit-entry-a
 import { randomBytes } from 'crypto';
 import { SmsService } from '../../common/services/sms.service';
 import { errorMessage } from '../../common/utils/error-message.util';
+import {
+  ResidentDecisionBus,
+  type ResidentDecision,
+  type ResidentDecisionListener,
+} from './resident-decision.bus';
 import { QRCodeService } from '../../common/services/qrcode.service';
 import { HubGateway } from '../../hub/hub.gateway';
 import {
@@ -63,6 +68,10 @@ import {
   normalizeChileanPhone,
   normalizeChileanPlate,
 } from '../../common/utils/chilean-format.util';
+import {
+  describeUnderstoodRut,
+  normalizeSpokenRut,
+} from '../../common/utils/spoken-rut.util';
 import { isInTenantScope } from '../../common/tenant/tenant-context.util';
 
 /**
@@ -71,6 +80,11 @@ import { isInTenantScope } from '../../common/tenant/tenant-context.util';
  * servicio no conoce headers ni request, solo recibe el resultado ya
  * resuelto (hub autenticado, o sesión humana vía tenantContext).
  */
+export type {
+  ResidentDecision,
+  ResidentDecisionListener,
+} from './resident-decision.bus';
+
 export interface ConciergeSessionOrigin {
   hubId: string | null;
   source: 'web' | 'hub';
@@ -178,6 +192,15 @@ export interface SessionStatusResult {
   entryRegistered: boolean | null;
 }
 
+/** Resultado de `getRequestState` (tool `consultar_estado_solicitud`). */
+export interface RequestStateResult {
+  estado: 'esperando' | 'aprobada' | 'rechazada' | 'sin_respuesta';
+  /** `true` solo con aprobación Y acceso efectivamente abierto; `null` si aún no se sabe. */
+  accesoAbierto: boolean | null;
+  /** `false` mientras no se haya notificado a ningún residente. */
+  solicitudEnviada: boolean;
+}
+
 /** Actividad de una sesión (vigente y sin respuesta). */
 interface SessionActivity {
   active: boolean;
@@ -255,6 +278,8 @@ export class DigitalConciergeService {
     private readonly smsService: SmsService,
     private readonly qrcodeService: QRCodeService,
     configService: ConfigService,
+    /** Singleton: el estado compartido entre requests vive acá, no en esta instancia. */
+    private readonly decisionBus: ResidentDecisionBus,
   ) {
     this.requestValidityMs =
       parseVisitConciergeValidityHours(
@@ -293,7 +318,32 @@ export class DigitalConciergeService {
     const { token, expiresAt } =
       await this.tokenService.generateEphemeralToken();
 
-    // Crear sesión en BD
+    const sessionId = await this.createSession(socketId, origin);
+
+    return {
+      sessionId,
+      ephemeralToken: token,
+      expiresAt,
+    };
+  }
+
+  /**
+   * Abre una sesión para la voz Live del kiosko (docs/modulos/kiosco-voz-gpt-live.md):
+   * igual que `startSession` pero sin token efímero — el navegador nunca
+   * recibe una credencial de OpenAI; el SDP lo media el backend.
+   */
+  async startVoiceSession(
+    socketId: string | undefined,
+    origin: ConciergeSessionOrigin,
+  ): Promise<string> {
+    return this.createSession(socketId, origin);
+  }
+
+  /** Crea y persiste la `ConciergeSession` ACTIVE; devuelve su `sessionId`. */
+  private async createSession(
+    socketId: string | undefined,
+    origin: ConciergeSessionOrigin,
+  ): Promise<string> {
     const sessionId = randomBytes(16).toString('hex');
     const session = this.sessionRepository.create({
       sessionId,
@@ -313,11 +363,79 @@ export class DigitalConciergeService {
       `Session created: ${sessionId} (source=${origin.source}, organizationId=${origin.organizationId ?? 'null'})`,
     );
 
+    return sessionId;
+  }
+
+  /**
+   * Cierra la sesión solo si sigue ACTIVE (idempotente). Lo usa el sideband de
+   * la voz Live al terminar la llamada: `finalizar_llamada` ya la pudo cerrar.
+   *
+   * @returns `true` si esta llamada la cerró.
+   */
+  async endSessionIfActive(
+    sessionId: string,
+    finalStatus: SessionStatus,
+  ): Promise<boolean> {
+    const session = await this.findSessionById(sessionId);
+    if (session.status !== SessionStatus.ACTIVE) {
+      return false;
+    }
+    await this.endSession(sessionId, finalStatus);
+    return true;
+  }
+
+  /**
+   * Resumen para la respuesta del `/end` legacy cuando el cierre lo hace el
+   * sideband de la voz Live (asíncrono): la sesión puede seguir ACTIVE un
+   * instante, así que se informa el estado final pedido.
+   */
+  async getEndSummary(
+    sessionId: string,
+    requested: SessionStatus = SessionStatus.COMPLETED,
+  ): Promise<{
+    sessionId: string;
+    status: SessionStatus;
+    duration: number;
+    visitCreated: boolean;
+  }> {
+    const session = await this.findSessionById(sessionId);
+    const end = session.endTime ?? new Date();
     return {
       sessionId,
-      ephemeralToken: token,
-      expiresAt,
+      status:
+        session.status === SessionStatus.ACTIVE ? requested : session.status,
+      duration: Math.floor(
+        (end.getTime() - session.startTime.getTime()) / 1000,
+      ),
+      visitCreated: !!session.createdVisit,
     };
+  }
+
+  /**
+   * Suscribe a las decisiones del residente (`respondToVisitor`). Lo usa el
+   * sideband de la voz Live para decirle al visitante el resultado. Sin
+   * dependencia inversa: este servicio no conoce a quien escucha. Devuelve la
+   * función para desuscribirse.
+   */
+  onResidentDecision(listener: ResidentDecisionListener): () => void {
+    return this.decisionBus.subscribe(listener);
+  }
+
+  /** Avisa a los suscriptores; un listener que falla no afecta la respuesta del residente. */
+  private publishResidentDecision(
+    session: ConciergeSession,
+    approved: boolean,
+    entryRegistered: boolean,
+  ): void {
+    const decision: ResidentDecision = {
+      sessionId: session.sessionId,
+      outcome: !approved
+        ? 'denied'
+        : entryRegistered
+          ? 'admitted'
+          : 'approved-not-opened',
+    };
+    this.decisionBus.publish(decision);
   }
 
   /**
@@ -689,6 +807,10 @@ export class DigitalConciergeService {
 
     // 2. Todo lo demás va después de la apertura y no la puede impedir.
     await this.persistResidentResponse(session);
+    // La decisión se publica con la respuesta ya persistida: la voz consulta
+    // `consultar_estado_solicitud` apenas la recibe y debe leer `entryRegistered`
+    // definitivo (no un `null` transitorio). `persistResidentResponse` no lanza.
+    this.publishResidentDecision(session, approved, entryRegistered);
     const alert = this.entryAlert(entryOutcome, doorOrdered);
     if (alert) {
       await this.alertConserjes(session, visitId, alert);
@@ -797,6 +919,40 @@ export class DigitalConciergeService {
         residentResponse === 'approved'
           ? (session.entryRegistered ?? null)
           : null,
+    };
+  }
+
+  /**
+   * Estado de la solicitud de ESTA sesión para las tools de voz
+   * (`consultar_estado_solicitud`). La sesión ya viene resuelta y verificada
+   * contra el condominio (`findSessionForTenant`). Fail-closed:
+   * `accesoAbierto` solo es `true` con respuesta aprobada Y el ingreso
+   * efectivo persistido por `respondToVisitor`; `null` si todavía no se sabe
+   * (aprobada, pero el ingreso aún se procesa) y `false` si se rechazó.
+   * No lee ni devuelve datos personales.
+   */
+  getRequestState(session: ConciergeSession): RequestStateResult {
+    const solicitudEnviada = session.createdVisit != null;
+    const response = this.effectiveResidentResponse(session);
+    if (response === 'approved') {
+      return {
+        estado: 'aprobada',
+        accesoAbierto: session.entryRegistered ?? null,
+        solicitudEnviada,
+      };
+    }
+    if (response === 'denied') {
+      return { estado: 'rechazada', accesoAbierto: false, solicitudEnviada };
+    }
+    const visitStatus = session.createdVisit?.status;
+    const expired =
+      session.status === SessionStatus.TIMEOUT ||
+      visitStatus === VisitStatus.EXPIRED ||
+      visitStatus === VisitStatus.CANCELLED;
+    return {
+      estado: expired ? 'sin_respuesta' : 'esperando',
+      accesoAbierto: false,
+      solicitudEnviada,
     };
   }
 
@@ -1292,20 +1448,23 @@ export class DigitalConciergeService {
     }
 
     if (data.rut) {
-      if (looksLikeRut(data.rut)) {
-        if (isValidRut(data.rut)) {
-          session.visitorRut = formatRut(data.rut);
+      // El RUT llega tal como lo transcribió la voz ("... guion cero", "ka",
+      // cantidades en palabras): se lleva a CUERPO-DV antes de validar.
+      const rutInput = normalizeSpokenRut(data.rut);
+      if (looksLikeRut(rutInput)) {
+        if (isValidRut(rutInput)) {
+          session.visitorRut = formatRut(rutInput);
           patch.visitorRut = session.visitorRut;
         } else {
           campoInvalido = 'rut';
-          mensajeInvalido = `El RUT "${data.rut}" no tiene un dígito verificador válido.`;
+          mensajeInvalido = `El RUT que se entendió es ${describeUnderstoodRut(rutInput)} y su dígito verificador no coincide: seguramente se oyó mal un dígito. Léeselo al visitante tal cual y pídele que lo repita despacio, dígito por dígito.`;
         }
-      } else if (isValidPassport(data.rut)) {
-        session.visitorRut = data.rut.trim().toUpperCase();
+      } else if (isValidPassport(rutInput)) {
+        session.visitorRut = rutInput.trim().toUpperCase();
         patch.visitorRut = session.visitorRut;
       } else {
         campoInvalido = 'rut';
-        mensajeInvalido = `"${data.rut}" no parece un RUT ni un pasaporte válido.`;
+        mensajeInvalido = `"${data.rut}" no parece un RUT ni un pasaporte válido. Pídele al visitante que repita su RUT despacio, dígito por dígito.`;
       }
     }
 

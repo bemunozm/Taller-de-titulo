@@ -38,13 +38,17 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
     'reenviar_notificacion',
     'finalizar_llamada',
   ];
+  const ESTADO = 'consultar_estado_solicitud';
   const CONSULTAS = [
     'consultar_vehiculo',
     'consultar_visitas',
     'consultar_accesos_recientes',
   ];
 
-  let conciergeService: { findSessionForTenant: jest.Mock };
+  let conciergeService: {
+    findSessionForTenant: jest.Mock;
+    getRequestState: jest.Mock;
+  };
   let logsService: { log: jest.Mock };
   let pendingActionsService: { create: jest.Mock };
   let registry: ToolRegistryService;
@@ -98,6 +102,11 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
 
   beforeEach(async () => {
     conciergeService = {
+      getRequestState: jest.fn().mockReturnValue({
+        estado: 'aprobada',
+        accesoAbierto: false,
+        solicitudEnviada: true,
+      }),
       // Sesión sin casa de destino: `abrir_acceso` escala (fail-closed).
       findSessionForTenant: jest.fn().mockResolvedValue({
         sessionId: 'session-1',
@@ -134,11 +143,11 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
     );
   });
 
-  it('el catálogo real tiene las 9 tools y cada una declara allowedChannels explícitos (sin unknown)', () => {
+  it('el catálogo real tiene las 10 tools y cada una declara allowedChannels explícitos (sin unknown)', () => {
     const tools = registry.getAll();
 
     expect(tools.map((t) => t.name).sort()).toEqual(
-      [...BASE_TOOLS, ...CONSULTAS, 'abrir_acceso'].sort(),
+      [...BASE_TOOLS, ESTADO, ...CONSULTAS, 'abrir_acceso'].sort(),
     );
     for (const candidate of tools) {
       expect(Array.isArray(candidate.allowedChannels)).toBe(true);
@@ -168,6 +177,7 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
       reenviar_notificacion: { channels: everyChannel, scopes: [ACCESS] },
       finalizar_llamada: { channels: everyChannel, scopes: [ACCESS] },
       abrir_acceso: { channels: ['human', 'physical-hub'], scopes: [ACCESS] },
+      consultar_estado_solicitud: { channels: ['web-kiosk'], scopes: [ACCESS] },
       consultar_vehiculo: { channels: ['human'], scopes: [MANAGE] },
       consultar_visitas: { channels: ['human'], scopes: [MANAGE] },
       consultar_accesos_recientes: { channels: ['human'], scopes: [MANAGE] },
@@ -175,11 +185,11 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
   });
 
   describe('tools visibles por contexto (ToolRegistryService.getAvailableFor)', () => {
-    it('kiosko web: ni abrir_acceso ni consultar_*', () => {
-      expect(namesFor(kiosk())).toEqual([...BASE_TOOLS].sort());
+    it('kiosko web: consultar_estado_solicitud sí; ni abrir_acceso ni consultar_vehiculo/visitas/accesos', () => {
+      expect(namesFor(kiosk())).toEqual([...BASE_TOOLS, ESTADO].sort());
     });
 
-    it('hub físico: abrir_acceso sí, consultar_* no', () => {
+    it('hub físico: abrir_acceso sí, consultar_* y consultar_estado_solicitud no', () => {
       expect(namesFor(physicalHub())).toEqual(
         [...BASE_TOOLS, 'abrir_acceso'].sort(),
       );
@@ -228,6 +238,48 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
       );
       expect(audit.errorMessage).toContain('canal "web-kiosk"');
     });
+
+    it('kiosko -> consultar_estado_solicitud: ejecuta con la sesión del contexto y queda auditada', async () => {
+      const result = await dispatcher.execute(
+        tool('consultar_estado_solicitud'),
+        kiosk(),
+        {},
+      );
+
+      expect(result).toEqual({
+        estado: 'aprobada',
+        accesoAbierto: false,
+        solicitudEnviada: true,
+      });
+      expect(conciergeService.findSessionForTenant).toHaveBeenCalledWith(
+        'session-1',
+        expect.objectContaining({ tenantId: 'condo-A' }),
+      );
+      expect(lastAudit().metadata).toEqual(
+        expect.objectContaining({
+          toolName: 'consultar_estado_solicitud',
+          channel: 'web-kiosk',
+          success: true,
+        }),
+      );
+    });
+
+    it.each(['physical-hub', 'human'] as const)(
+      '%s -> consultar_estado_solicitud denegada por canal y auditada',
+      async (channel) => {
+        await expect(
+          dispatcher.execute(
+            tool('consultar_estado_solicitud'),
+            ctxFor(channel, [ACCESS, MANAGE]),
+            {},
+          ),
+        ).rejects.toThrow(ForbiddenException);
+        expect(conciergeService.getRequestState).not.toHaveBeenCalled();
+        expect(lastAudit().metadata).toEqual(
+          expect.objectContaining({ success: false }),
+        );
+      },
+    );
 
     it('hub físico -> abrir_acceso permitido: escala como antes (pendiente de aprobación)', async () => {
       const ctx = physicalHub();

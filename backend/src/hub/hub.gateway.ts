@@ -16,6 +16,10 @@ import { Hub, HubType } from './entities/hub.entity';
 import { HubAuthFailureLimiter } from './hub-auth-failure-limiter';
 import { HubCredentialCache } from './hub-credential-cache';
 import { isValidHubId, verifyHubCredentials } from './hub-credentials';
+import {
+  LIVE_VOICE_EVENT,
+  type LiveVoiceEvent,
+} from '../digital-concierge/dto/live-voice.dto';
 
 /** Evento que acciona el relé del portón o la puerta (solo hubs físicos). */
 export const DOOR_OPEN_EVENT = 'hub:door_open';
@@ -148,6 +152,8 @@ export class HubGateway
    * `handleConnection`).
    */
   private readonly revocations = new Map<string, number>();
+  /** Suscriptores de revocación (p. ej. el sideband de voz Live del kiosko). */
+  private readonly revocationListeners = new Set<(hubId: string) => void>();
 
   constructor(
     @InjectRepository(Hub)
@@ -549,6 +555,30 @@ export class HubGateway
   }
 
   /**
+   * `concierge:voice_event` (voz Live del kiosko) SOLO al socket dueño de la
+   * sesión (`session.hubId`), con el mismo criterio que `sendVisitorResponse`:
+   * sin caída al condominio y solo si el hub dueño sigue en el condominio de
+   * la sesión. Un kiosko desconectado pierde el evento (la llamada la corta
+   * el cierre de su WebRTC).
+   *
+   * @returns `true` si se entregó.
+   */
+  sendVoiceEvent(target: HubRoutingTarget, event: LiveVoiceEvent): boolean {
+    if (!target.hubId) {
+      return false;
+    }
+    const owner = this.connectedHubs.get(target.hubId);
+    if (!owner || owner.organizationId !== target.organizationId) {
+      this.logger.warn(
+        `${LIVE_VOICE_EVENT} (${event.type}) no entregado: el kiosko dueño no está conectado`,
+      );
+      return false;
+    }
+    owner.socket.emit(LIVE_VOICE_EVENT, event);
+    return true;
+  }
+
+  /**
    * Corta el socket conectado de un hub (Fase 4 · P4): lo usa `HubsService`
    * al rotar el secret, desactivar el hub o cambiar su tipo o condominio,
    * para que un socket autenticado con la identidad vieja no siga recibiendo
@@ -558,6 +588,7 @@ export class HubGateway
    */
   disconnectHub(hubId: string, reason: string): boolean {
     this.revocations.set(hubId, this.revocationCount(hubId) + 1);
+    this.notifyRevoked(hubId);
     // Fase 4 · P4.B (cyber N1): la credencial verificada deja de valer (rotar
     // secret, desactivar, cambiar tipo o condominio pasan por acá).
     this.credentialCache.invalidate(hubId);
@@ -571,6 +602,32 @@ export class HubGateway
     entry.socket.disconnect(true);
     this.logger.warn(`Hub ${hubId} desconectado por el servidor: ${reason}`);
     return true;
+  }
+
+  /**
+   * Suscribe a las revocaciones de un hub (`disconnectHub`): rotar secret,
+   * desactivar, cambiar tipo o condominio. Evita una dependencia circular con
+   * los módulos que reaccionan (voz Live).
+   *
+   * @returns función para cancelar la suscripción.
+   */
+  onHubRevoked(listener: (hubId: string) => void): () => void {
+    this.revocationListeners.add(listener);
+    return () => {
+      this.revocationListeners.delete(listener);
+    };
+  }
+
+  private notifyRevoked(hubId: string): void {
+    for (const listener of this.revocationListeners) {
+      try {
+        listener(hubId);
+      } catch (error: unknown) {
+        this.logger.error(
+          `Listener de revocación del hub ${hubId} falló: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
   }
 
   private revocationCount(hubId: string): number {
