@@ -7,7 +7,6 @@ import {
   VideoCameraIcon,
   ArrowPathIcon,
   CalendarIcon,
-  LockOpenIcon,
   QrCodeIcon,
   CameraIcon,
 } from '@heroicons/react/24/outline';
@@ -16,6 +15,7 @@ import { VisitsTrendChart } from '../components/dashboard/VisitsTrendChart';
 import { SystemHealthPanel } from '../components/dashboard/SystemHealthPanel';
 import { RecentActivityFeed } from '../components/dashboard/RecentActivityFeed';
 import { DetectionsTable } from '../components/dashboard/DetectionsTable';
+import { ManualOpenCard } from "../components/dashboard/ManualOpenCard";
 import DashboardAPI from '../api/DashboardAPI';
 import { Heading } from '@/components/ui/Heading';
 import { Button } from '@/components/ui/Button';
@@ -207,46 +207,15 @@ export default function DashboardView() {
         />
       </div>
 
+      {/* Apertura manual (solo con permiso access.manual-open) */}
+      <ManualOpenCard />
+
       {/* Panel de Acciones Rápidas */}
       <div className="bg-gradient-to-br from-blue-50 to-indigo-50 dark:from-blue-950/20 dark:to-indigo-950/20 rounded-lg border border-blue-200 dark:border-blue-900 p-6">
         <h3 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100 mb-4">
           Acciones Rápidas
         </h3>
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-          {/* Abrir Puerta */}
-          <button
-            onClick={() => {
-              console.log('Abriendo puerta principal...');
-            }}
-            className="w-full h-32 p-4 bg-white dark:bg-zinc-900 rounded-lg border border-zinc-200 dark:border-zinc-800 hover:border-green-400 dark:hover:border-green-600 hover:shadow-md transition-all group"
-          >
-            <div className="flex flex-col items-center justify-center gap-2 h-full">
-              <div className="p-3 bg-green-100 dark:bg-green-500/10 rounded-lg group-hover:bg-green-200 dark:group-hover:bg-green-500/20 transition-colors">
-                <LockOpenIcon className="h-6 w-6 text-green-600 dark:text-green-400" />
-              </div>
-              <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                Abrir Puerta
-              </span>
-            </div>
-          </button>
-
-          {/* Abrir Portón */}
-          <button
-            onClick={() => {
-              console.log('Abriendo portón vehicular...');
-            }}
-            className="w-full h-32 p-4 bg-white dark:bg-zinc-900 rounded-lg border border-zinc-200 dark:border-zinc-800 hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-md transition-all group"
-          >
-            <div className="flex flex-col items-center justify-center gap-2 h-full">
-              <div className="p-3 bg-blue-100 dark:bg-blue-500/10 rounded-lg group-hover:bg-blue-200 dark:group-hover:bg-blue-500/20 transition-colors">
-                <LockOpenIcon className="h-6 w-6 text-blue-600 dark:text-blue-400" />
-              </div>
-              <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-                Abrir Portón
-              </span>
-            </div>
-          </button>
-
+        <div className="grid grid-cols-2 gap-3">
           {/* Escanear QR */}
           <button
             onClick={() => {
