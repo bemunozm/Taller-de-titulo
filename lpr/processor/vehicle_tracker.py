@@ -12,6 +12,11 @@ inyectar (`model=`), asi que la logica (reproyeccion, trayectorias, TTL) se
 prueba con un doble. Si el modelo no carga, el tracker queda `available=False`,
 `update()` devuelve [] y la direccion cae a `width`/`none`: nunca tumba al worker.
 
+Runtime: el modelo es un `RuntimeModel` (`lpr/detector/runtime.py`; NCNN o torch). Cambiar
+de backend o de forma crea otra instancia de ultralytics y con ella un ByteTrack nuevo
+(ids crudos desde 1): `update()` lo detecta por `generation` y descarta sus ids de forma
+EXPLICITA, como `reset()`. Las mejoras torch -> NCNN solo se aplican sin vehiculos vivos.
+
 Ids canonicos: ByteTrack puede abrir un id NUEVO para el mismo vehiculo (oclusion,
 confianza baja de noche). `update()` reenlaza: si nace un id crudo cerca de uno
 perdido hace poco (`relink_seconds`), hereda su id CANONICO y la trayectoria sigue.
@@ -27,6 +32,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from lpr.detector.runtime import ModelUnavailable
+from lpr.settings import settings
 from lpr.utils.direction import DirectionLine, PathPoint
 
 Box = Tuple[float, float, float, float]
@@ -39,6 +46,9 @@ MAX_PATH_POINTS = 400
 # Segundos sin ver un track tras los cuales se olvida su trayectoria.
 DEFAULT_TTL_SECONDS = 10.0
 _LOCAL_MODEL = Path(__file__).resolve().parents[1] / 'yolo11n.pt'
+# La zona de deteccion la mueve el usuario y el recorte cambia de forma: las formas NCNN
+# del tracker se redondean a multiplos de 64 para acotar los exports (ver `shape_for`).
+TRACKER_SHAPE_MULTIPLE = 64
 # Configuracion propia de ByteTrack (umbrales explicitos) y su fallback de ultralytics.
 _TRACKER_TEMPLATE = Path(__file__).resolve().with_name('bytetrack_vigilia.yaml')
 FALLBACK_TRACKER = 'bytetrack.yaml'
@@ -60,11 +70,18 @@ def default_model_ref() -> str:
     return str(_LOCAL_MODEL)
 
 
-def _load_ultralytics_model(model_ref: str) -> Any:
+def _load_ultralytics_model(model_ref: str, *, multiple: int = TRACKER_SHAPE_MULTIPLE,
+                            stateful: bool = True, threads: Optional[int] = None) -> Any:
+    """Modelo de vehiculos: un `RuntimeModel` (NCNN o torch segun `LPR_RUNTIME`) sobre el
+    archivo local; un nombre sin archivo lo resuelve ultralytics como siempre (solo torch)."""
     # ultralytics auto-instala paquetes con pip en runtime salvo que se lo
     # impida; `lapx` ya esta declarado en requirements. Debe fijarse ANTES de
     # importarlo (lo lee al importar); `setdefault` respeta lo que defina el operador.
     os.environ.setdefault('YOLO_AUTOINSTALL', 'False')
+    if Path(model_ref).is_file():
+        from lpr.detector.runtime import open_model
+        return open_model(model_ref, multiple=multiple, stateful=stateful,
+                          threads=int(threads or settings.LPR_INFERENCE_THREADS))
     from ultralytics import YOLO  # perezoso: CI y tests no lo tienen
     return YOLO(model_ref)
 
@@ -182,6 +199,7 @@ class VehicleTracker:
         self._counter = 0
         self._line_key: Optional[DirectionLine] = None
         self._model: Any = model
+        self._generation: Optional[int] = None  # `RuntimeModel.generation` visto en el ultimo cuadro
         self.available = model is not None
         if model is None:
             ref = model_ref or default_model_ref()
@@ -200,6 +218,8 @@ class VehicleTracker:
                 # Degradacion segura: sin vehiculos las direcciones caen a width/none.
                 logging.exception('No se pudo cargar el modelo de vehiculos (%s): la direccion por '
                                   'linea queda desactivada en este worker', Path(ref).name)
+        if hasattr(self._model, 'set_switch_guard'):
+            self._model.set_switch_guard(self._no_live_tracks)
 
     # ------------------------------------------------------------------
     def tracker_config(self) -> str:
@@ -229,10 +249,15 @@ class VehicleTracker:
             kwargs['device'] = self.device
         try:
             results = self._model.track(image, **kwargs)
+        except ModelUnavailable:
+            # El runtime ya registro el error UNA vez: degradacion visible, no una traza por cuadro.
+            self.available = False
+            return []
         except Exception:
             # Un fallo puntual (OOM, frame raro) no tumba el worker: se pierde ese cuadro.
             logging.exception('Fallo el seguimiento de vehiculos en este cuadro')
             return []
+        self._sync_generation()
         detections: List[Tuple[int, Box, Optional[int]]] = []
         if not results or getattr(results[0], 'boxes', None) is None:
             return []
@@ -267,6 +292,24 @@ class VehicleTracker:
             del track.recent[:-VELOCITY_SAMPLES]
             found.append((canonical, frame_box))
         return found
+
+    def _no_live_tracks(self) -> bool:
+        """Punto seguro para mejorar de torch a NCNN: no hay vehiculos seguidos vivos
+        (expiraron por el TTL), asi que perder el estado de ByteTrack no cuesta nada."""
+        return not self._tracks
+
+    def _sync_generation(self) -> None:
+        """Si el modelo cambio de instancia (backend o forma), el ByteTrack nuevo reparte
+        ids crudos desde 1: mapearlos con `_canon` mezclaria vehiculos distintos. Se olvida
+        todo, igual que `reset()` (el contador canonico sigue: nunca se repite un id)."""
+        generation = getattr(self._model, 'generation', None)
+        if not isinstance(generation, int) or generation == self._generation:
+            return
+        if self._generation is not None:
+            logging.info('El modelo de vehiculos cambio de backend/forma (%s): se reinicia el seguimiento',
+                         getattr(self._model, 'describe', lambda: '?')())
+            self._clear_state()
+        self._generation = generation
 
     def _mint(self) -> int:
         """Id canonico fresco: contador monotonico, unico durante toda la vida del tracker."""

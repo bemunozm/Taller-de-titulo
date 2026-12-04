@@ -15,7 +15,10 @@ import requests
 
 from fastapi import FastAPI, HTTPException, Request, status, Depends
 from pydantic import BaseModel
-from lpr.mode_host import CONTROL_TOKEN_ENV, CONTROL_TOKEN_HEADER, THREAD_ENV_VARS, MODES as HOST_MODES
+from lpr.mode_host import (
+    CONTROL_TOKEN_ENV, CONTROL_TOKEN_HEADER, OMP_ENV_DEFAULTS, THREAD_ENV_VARS, MODES as HOST_MODES,
+    inference_threads_for,
+)
 from lpr.settings import settings
 from lpr.utils.logging_setup import configure_logging
 from lpr.utils.retention import purge_old_files
@@ -178,9 +181,11 @@ def _start_host_process(mode: str) -> Dict:
         # Token efímero del canal de control (loopback); distinto en cada arranque.
         env[CONTROL_TOKEN_ENV] = token
         # Acotar los hilos de cálculo ANTES de que torch/OpenMP se importen en el hijo.
-        threads = str(int(settings.LPR_INFERENCE_THREADS))
+        threads = str(inference_threads_for(mode))
         for var in THREAD_ENV_VARS:
             env.setdefault(var, threads)
+        for var, value in OMP_ENV_DEFAULTS.items():
+            env.setdefault(var, value)
 
         cmd = [sys.executable or 'python', '-m', 'lpr.mode_host', '--mode', mode, '--port', str(port)]
         proc = subprocess.Popen(cmd, stdout=bootstrap_log_file, stderr=subprocess.STDOUT, env=env, cwd=proj_str)

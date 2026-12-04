@@ -58,6 +58,19 @@ MAX_BODY_BYTES = 16 * 1024
 MAX_DRAIN_BYTES = 1024 * 1024
 MAX_RTSP_URL_LENGTH = 2048
 THREAD_ENV_VARS = ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS')
+# Variables de OpenMP que NO dependen del numero de hilos. `passive`: los hilos OpenMP
+# (el runtime de NCNN trae el suyo, aparte del de torch) duermen entre inferencias en vez de
+# girar en vacio (spin) y quemar CPU que necesitan las demas camaras del proceso.
+OMP_ENV_DEFAULTS = {'OMP_WAIT_POLICY': 'passive'}
+
+
+def inference_threads_for(mode: str) -> int:
+    """Hilos de calculo por inferencia del proceso de `mode`: el Guardian tiene su propio
+    valor (`LPR_GUARDIAN_INFERENCE_THREADS`: aloja hasta ~10 camaras)."""
+    if mode == 'guardia':
+        return int(settings.LPR_GUARDIAN_INFERENCE_THREADS)
+    return int(settings.LPR_INFERENCE_THREADS)
+
 
 # Estados de una camara dentro del proceso.
 STATUS_STARTING = 'starting'
@@ -531,6 +544,8 @@ def apply_thread_limits(threads: int) -> None:
     threads = max(1, int(threads))
     for name in THREAD_ENV_VARS:
         os.environ.setdefault(name, str(threads))
+    for name, value in OMP_ENV_DEFAULTS.items():
+        os.environ.setdefault(name, value)
     try:
         import cv2
         cv2.setNumThreads(threads)
@@ -571,7 +586,7 @@ def main(argv: Optional[list] = None) -> int:
     # redirige el stdout a un log de bootstrap acotado.
     configure_logging('worker', camera_id=f'host_{args.mode}', add_console=False, include_thread=True)
 
-    apply_thread_limits(int(settings.LPR_INFERENCE_THREADS))
+    apply_thread_limits(inference_threads_for(args.mode))
 
     host = CameraHost(args.mode, default_session_factory, RestartPolicy.from_settings(),
                       stop_timeout_seconds=float(settings.LPR_HOST_STOP_TIMEOUT_SECONDS))

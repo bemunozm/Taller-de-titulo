@@ -10,6 +10,15 @@
 # - Autocontenida: yolo11n.pt (release oficial de ultralytics, con sha256), el
 #   detector de patentes (Hugging Face) y el OCR se descargan AL CONSTRUIR; al
 #   arrancar no se necesita internet para los modelos.
+# - Runtime NCNN (LPR_RUNTIME=auto): en CPU ARM corre los YOLO 3-4x mas rapido que
+#   torch. Una red NCNN es de forma fija, asi que las formas comunes (patentes
+#   1088x1920, yolo11n 384x640 y 544x960) se PRE-EXPORTAN al construir en
+#   /opt/vigilia/cache (escribible por `vigilia`: las formas nuevas se exportan en
+#   runtime en segundo plano, mientras tanto se usa torch). Ver lpr/detector/runtime.py.
+#   La cache de exports (/opt/vigilia/cache/vigilia-lpr/models) SI va en un volumen con
+#   nombre (deploy/docker-compose.prod.yml): Docker lo siembra con lo pre-exportado y las
+#   formas de cada zona sobreviven a los redeploy. No uses un bind mount vacio ahi (taparia
+#   lo pre-exportado; funcionaria igual, exportando todo de nuevo en el primer arranque).
 # - Usuario no-root (uid 10001). Los modelos viven en /opt/vigilia (no en
 #   /root/.cache): un volumen montado sobre un cache no los tapa.
 # - CMD = el manager en 0.0.0.0:8000. El manager lanza UN proceso por modo
@@ -55,8 +64,28 @@ RUN pip install --index-url "${TORCH_INDEX_URL}" torch==2.8.0 torchvision==0.23.
     && pip install -r /tmp/requirements.txt \
     && pip uninstall -y opencv-python \
     && pip install --no-deps --force-reinstall opencv-python-headless==4.11.0.86 \
-    && python -c "import cv2, torch, torchvision, ultralytics, av, onnxruntime, fast_plate_ocr, lap, fastapi, uvicorn; print('cv2', cv2.__version__, '| torch', torch.__version__, '| ultralytics', ultralytics.__version__)" \
+    && python -c "import cv2, torch, torchvision, ultralytics, av, onnxruntime, fast_plate_ocr, lap, ncnn, fastapi, uvicorn; print('cv2', cv2.__version__, '| torch', torch.__version__, '| ultralytics', ultralytics.__version__)" \
     && rm -f /tmp/requirements.txt
+
+# `pnnx` (convierte TorchScript -> NCNN al exportar). ultralytics 8.3.0 lo busca en
+# site-packages/ultralytics/pnnx y, si falta, lo baja de GitHub: el contenedor de prod
+# puede no tener salida a internet y corre como `vigilia` (no puede escribir en
+# site-packages). El wheel `pnnx` (requirements.txt) trae el binario: aqui, como root, se
+# enlaza donde ultralytics lo busca; `vigilia` solo necesita ejecutarlo (todo es r-x para todos).
+RUN python - <<'PY'
+import importlib.util, os, pathlib, stat
+
+pnnx_dir = pathlib.Path(importlib.util.find_spec('pnnx').submodule_search_locations[0])
+binary = pnnx_dir / 'pnnx'
+ultralytics_dir = pathlib.Path(importlib.util.find_spec('ultralytics').submodule_search_locations[0])
+os.chmod(binary, os.stat(binary).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+link = ultralytics_dir / 'pnnx'
+if link.is_symlink() or link.exists():
+    link.unlink()
+link.symlink_to(binary)
+assert os.access(link, os.X_OK), f'{link} no es ejecutable'
+print('pnnx ->', link, '->', binary)
+PY
 
 USER vigilia
 
@@ -99,6 +128,30 @@ else:
 from fast_plate_ocr import LicensePlateRecognizer
 LicensePlateRecognizer(os.environ['LPR_OCR_MODEL'], device='cpu')
 print('ocr OK')
+PY
+
+# --- Cache de exports NCNN (capa cacheada: solo cambia si cambia lpr/detector/) --------
+# Pre-exporta las formas comunes con el MISMO codigo que usa el runtime (`warm_cache`),
+# asi la clave (hash del .pt + forma) coincide con la que se busca al arrancar. Solo se
+# copia `lpr/detector/` (+ el __init__ del paquete): el resto del codigo va despues y no
+# invalida esta capa. Si LPR_DETECTOR_MODEL cambia, hay que reconstruir.
+#   patentes 1088x1920 (cuadro completo 1920x1080 con detectorImgsz=1920)
+#   yolo11n  384x640   (vehiculos sobre el sub-stream 640x360 y recortes de zona 16:9)
+#   yolo11n  544x960   (Guardian, cuadro 1920x1080 a imgsz 960)
+COPY --chown=vigilia:vigilia lpr/__init__.py /app/lpr/__init__.py
+COPY --chown=vigilia:vigilia lpr/detector/ /app/lpr/detector/
+RUN python - <<'PY'
+import logging, os
+from pathlib import Path
+
+from lpr.detector.runtime import RUNTIME_NCNN, ModelRuntime, warm_cache
+from lpr.detector.yolo_detector import resolve_detector_path
+
+logging.basicConfig(level=logging.INFO, format='%(message)s')
+runtime = ModelRuntime(RUNTIME_NCNN)  # cache: $XDG_CACHE_HOME/vigilia-lpr/models
+warm_cache(Path(resolve_detector_path(os.environ['LPR_DETECTOR_MODEL'])), [(1088, 1920)], runtime)
+warm_cache(Path('/app/lpr/yolo11n.pt'), [(384, 640), (544, 960)], runtime)
+print('cache NCNN:', sorted(p.name for p in runtime.cache.root.iterdir() if not p.name.startswith('.')))
 PY
 
 # --- Código ----------------------------------------------------------------------

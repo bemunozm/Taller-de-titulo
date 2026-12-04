@@ -8,7 +8,8 @@ Ambos llaman a `GuardianPipeline.process(frame, now)`, así que lo que se mide e
 el replay es lo que corre en producción (incluido el gating).
 
 El modelo es el `yolo11n.pt` local de `lpr/` (misma ruta que `vehicle_tracker.py`):
-nunca se descargan pesos en runtime.
+nunca se descargan pesos en runtime. Se carga como `RuntimeModel` (NCNN o torch segun
+`LPR_RUNTIME`, ver `lpr/detector/runtime.py`).
 """
 import logging
 import os
@@ -20,11 +21,20 @@ from typing import Any, List, Optional, Sequence
 import cv2
 import numpy as np
 
+from lpr.detector.runtime import ModelUnavailable
 from lpr.processor.guardian_rules import AnomalyDecision, Detection
 
 PERSON_CLASS = 0
+# Lado mayor de entrada de YOLO por defecto; el worker lo toma de `LPR_GUARDIAN_IMGSZ`.
 DEFAULT_IMGSZ = 960
+# El sub-stream del Guardian tiene siempre la misma forma por camara: multiplos de 32
+# (p. ej. 1920x1080 a 960 -> red 544x960).
+GUARDIAN_SHAPE_MULTIPLE = 32
 DEFAULT_MOTION_PIXELS = 150
+# MOG2 corre sobre una version reducida del cuadro (ancho maximo): cuesta una fraccion y
+# el movimiento que importa (una persona) sigue siendo de decenas de pixeles. El umbral de
+# pixeles (`DEFAULT_MOTION_PIXELS`, pensado en resolucion nativa) se escala con el area.
+MOTION_MAX_WIDTH = 640
 # Si hubo personas en los últimos N s se corre YOLO aunque MOG2 no vea movimiento:
 # una persona quieta (merodeo) se funde con el fondo y dejaba al Guardián ciego.
 DEFAULT_RETENTION_SECONDS = 10.0
@@ -44,16 +54,26 @@ def load_model(path: Optional[Path] = None) -> Any:
         raise FileNotFoundError(model_path)
     # Debe fijarse ANTES de importar ultralytics (lo lee al importar).
     os.environ.setdefault('YOLO_AUTOINSTALL', 'False')
-    from ultralytics import YOLO  # perezoso: CI y tests no lo tienen
-    return YOLO(str(model_path))
+    from lpr.detector.runtime import open_model
+    from lpr.settings import settings
+    return open_model(model_path, multiple=GUARDIAN_SHAPE_MULTIPLE, stateful=True,
+                      threads=int(settings.LPR_GUARDIAN_INFERENCE_THREADS))
 
 
 def effective_device(model: Any, requested: Optional[str]) -> str:
-    """Dispositivo REAL del predictor si ya se creó; si no, el pedido o 'auto'."""
-    predictor = getattr(model, 'predictor', None)
-    device = getattr(getattr(predictor, 'model', None), 'device', None)
-    if device is not None:
-        return str(device)
+    """Backend/dispositivo REAL con el que corre el modelo: 'ncnn:<forma>' con NCNN, el
+    dispositivo del predictor de torch una vez creado; si no, el pedido o 'auto'. Nunca
+    lanza: es solo informacion del heartbeat (y un `AutoBackend` NCNN no siempre expone `device`)."""
+    try:
+        if getattr(model, 'runtime', None) == 'ncnn':
+            shape = getattr(model, 'active_shape', None)
+            return 'ncnn:cpu' + (f' {shape[0]}x{shape[1]}' if shape else '')
+        predictor = getattr(model, 'predictor', None)
+        device = getattr(getattr(predictor, 'model', None), 'device', None)
+        if device is not None:
+            return str(device)
+    except Exception:
+        logging.debug('No se pudo leer el dispositivo del modelo del Guardián', exc_info=True)
     return requested or 'auto'
 
 
@@ -91,17 +111,27 @@ class MotionGate:
         self._last_people = now
 
     def check(self, frame: np.ndarray, now: float, zone_polygons_px: Sequence[np.ndarray]) -> GateDecision:
+        height, width = frame.shape[:2]
+        threshold = self.pixel_threshold
+        if width > MOTION_MAX_WIDTH:
+            # Cuadro grande: MOG2, la apertura morfologica y las zonas corren reducidos.
+            small_w = MOTION_MAX_WIDTH
+            small_h = max(1, int(round(height * small_w / float(width))))
+            frame = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            threshold = max(1, int(round(self.pixel_threshold * (small_w * small_h) / float(width * height))))
+            zone_polygons_px = [np.round(poly * (small_w / float(width))).astype(np.int32)
+                                for poly in zone_polygons_px]
         mask = self._sub.apply(frame)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self._kernel)
         motion = False
         if not zone_polygons_px:
-            motion = int(np.count_nonzero(mask)) > self.pixel_threshold
+            motion = int(np.count_nonzero(mask)) > threshold
         else:
             # Solo cuenta el movimiento dentro de las zonas definidas.
             from lpr.utils.zones import polygon_mask
             for poly in zone_polygons_px:
                 inter = cv2.bitwise_and(mask, polygon_mask(mask.shape[:2], poly))
-                if int(np.count_nonzero(inter)) > self.pixel_threshold:
+                if int(np.count_nonzero(inter)) > threshold:
                     motion = True
                     break
         retained = (self._last_people is not None
@@ -150,6 +180,9 @@ class GuardianPipeline:
         self.gate = gate
         self.device = device
         self.imgsz = int(imgsz)
+        # Mejora torch -> NCNN solo sin personas seguidas (el ByteTrack nuevo reinicia los ids).
+        if hasattr(model, 'set_switch_guard'):
+            model.set_switch_guard(lambda: self.rules.active_tracks == 0)
 
     def process(self, frame: np.ndarray, now: float) -> FrameResult:
         h, w = frame.shape[:2]
@@ -162,8 +195,13 @@ class GuardianPipeline:
         started = time.perf_counter()
         # classes=[0] (solo personas), persist=True (ids entre frames); imgsz=960 es un
         # buen balance velocidad/alcance; device explícito (LPR_DEVICE) o auto.
-        results = self.model.track(frame, classes=[PERSON_CLASS], persist=True, tracker='bytetrack.yaml',
-                                   verbose=False, imgsz=self.imgsz, device=self.device)
+        try:
+            results = self.model.track(frame, classes=[PERSON_CLASS], persist=True, tracker='bytetrack.yaml',
+                                       verbose=False, imgsz=self.imgsz, device=self.device)
+        except ModelUnavailable:
+            # Modelo inutilizable (el runtime ya registro el error UNA vez): sin inferencia, sin traza por cuadro.
+            self.rules.purge(now)
+            return FrameResult(motion=gate.motion, retained=gate.retained)
         ms = (time.perf_counter() - started) * 1000.0
         people = count_people(results)
         if people:

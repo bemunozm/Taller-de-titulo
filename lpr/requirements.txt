@@ -42,6 +42,8 @@
 # La meta a futuro es SACAR torch/torchvision del runtime a favor de ONNX
 # (ultralytics exporta a .onnx y fast-plate-ocr ya corre sobre onnxruntime).
 # Eso elimina ~cientos de MB de dependencias nativas en ARM.
+# (La aceleracion en CPU ARM ya la da el runtime NCNN de arriba; ONNX no acelera: ver
+# docs/modulos/vision.md.)
 # =============================================================================
 
 # --- Visión / ML -------------------------------------------------------------
@@ -67,6 +69,14 @@ av==18.1.1; python_version < '3.12'
 fast-plate-ocr[onnx]==1.1.0
 # Runtime ONNX (lo arrastra fast-plate-ocr[onnx]; se fija explícito por reproducibilidad).
 onnxruntime==1.26.0
+# NCNN: runtime de inferencia de los YOLO en CPU (LPR_RUNTIME=auto|ncnn; ver lpr/detector/runtime.py).
+# Medido en el VPS ARM64 (Neoverse-N1, 4 vCPU): mismas cajas y confianzas, 2.5-4x mas rapido
+# que torch (detector de patentes 1920: 1300 -> 450 ms con 1 hilo, 285 con 2). Wheel aarch64
+# y x86_64; sin el paquete, `auto` cae a torch.
+ncnn==1.0.20261020
+# `pnnx`: convierte TorchScript -> NCNN al exportar. El wheel trae el binario (el Dockerfile lo
+# enlaza donde ultralytics lo busca, sin necesitar internet en runtime). Solo se usa para exportar.
+pnnx==20261020
 # Descarga de modelos desde Hugging Face Hub. Se fija en la línea 0.x: la 1.x
 # es una reescritura con cambios incompatibles que ultralytics/fast-plate-ocr
 # aún no adoptan.

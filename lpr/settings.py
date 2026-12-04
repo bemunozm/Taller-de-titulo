@@ -2,7 +2,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 from types import SimpleNamespace
 from pydantic import BaseModel, Field, field_validator
 
@@ -78,12 +78,26 @@ class Settings(BaseSettings):
     # Hilos de cálculo POR INFERENCIA (torch intra-op, OpenCV, BLAS/OpenMP y el
     # intra-op de onnxruntime del OCR). Con varias cámaras infiriendo a la vez en el
     # mismo proceso, dejar que cada llamada use varios núcleos solo sobresuscribe la
-    # CPU: medido en 4 vCPU Neoverse-N1 con 4 cámaras, 1 hilo da +35 % de fps totales
-    # que 2 o 4, y con una sola cámara la latencia por cuadro es la misma. Sube a 2+
+    # CPU: con torch, medido en 4 vCPU Neoverse-N1 con 4 cámaras, 1 hilo da +35 % de fps
+    # totales que 2 o 4 (con NCNN en el proceso de patentes 2 hilos sí ayudan). Sube a 2+
     # solo si hay pocas cámaras y núcleos de sobra. El manager lo exporta como
     # OMP_NUM_THREADS/MKL_NUM_THREADS/OPENBLAS_NUM_THREADS al lanzar el proceso (sin
     # pisar lo que defina el operador) y el proceso lo aplica a torch/OpenCV/ORT.
     LPR_INFERENCE_THREADS: int = Field(1, ge=1, le=64)
+    # Lo mismo para el proceso del GUARDIAN (hasta ~10 camaras infiriendo a la vez en un
+    # proceso: ahi 1 hilo por inferencia es lo que escala). Va aparte de la anterior porque
+    # el modo patente puede usar 2 (pocas camaras, mas nucleos libres) sin afectar al Guardian.
+    LPR_GUARDIAN_INFERENCE_THREADS: int = Field(1, ge=1, le=64)
+    # Runtime de los YOLO (detector de patentes, vehiculos, Guardian):
+    #   auto  = NCNN si el paquete `ncnn` importa (en CPU, 2.5-4x mas rapido que torch con las
+    #           mismas cajas); si no, o con una GPU, torch. Si falta el export de una forma se
+    #           sigue con torch mientras se exporta en segundo plano.
+    #   torch = siempre torch (.pt), como antes.
+    #   ncnn  = siempre NCNN; falla ruidosamente si no esta el paquete o un export no se puede hacer.
+    LPR_RUNTIME: Literal['auto', 'torch', 'ncnn'] = 'auto'
+    # Directorio ESCRIBIBLE de los exports NCNN (clave: hash del .pt + forma). Vacio =
+    # $XDG_CACHE_HOME/vigilia-lpr/models (~/.cache/vigilia-lpr/models sin XDG).
+    LPR_MODEL_CACHE: Optional[str] = None
     # Puerto base (loopback, NO se publica) del canal de control entre el manager y
     # cada proceso por modo: patente = base, guardia = base + 1.
     LPR_HOST_CONTROL_PORT_BASE: int = Field(8100, ge=1024, le=65000)
@@ -110,6 +124,9 @@ class Settings(BaseSettings):
     # ultralytics y lo que corría en producción; el portón 1920x1080 necesita
     # 1920 para ver patentes de ~40-80 px (evaluación 2026-10-20).
     LPR_DETECTOR_IMGSZ: int = Field(640, ge=32, le=4096)
+    # Lado mayor de entrada del YOLO del Guardian (personas). 960 = balance velocidad/alcance
+    # que corria hasta ahora; bajarlo acelera pero pierde personas lejanas.
+    LPR_GUARDIAN_IMGSZ: int = Field(960, ge=32, le=4096)
     # Dispositivo del detector ("cpu", "cuda:0"...). None = automático de
     # ultralytics. Es del HOST (hardware), por eso es global y no por cámara.
     LPR_DEVICE: Optional[str] = None
@@ -225,6 +242,13 @@ class Settings(BaseSettings):
     LPR_REST_RING_SECONDS: float = Field(5.0, ge=3, le=30)
     # Cuadros por segundo del chequeo de presencia sobre el sub-stream.
     LPR_REST_SUB_FPS: float = Field(2.0, gt=0, le=10)
+    # Tope (s) que un vehiculo QUIETO dentro de la zona (o una patente sin resolver)
+    # puede mantener activo el HD, contado desde el ultimo movimiento. Evita que un auto
+    # estacionado en la zona deje el HD decodificando para siempre. Si es menor que la
+    # ventana idle efectiva, rige esta. El movimiento nuevo siempre reactiva.
+    LPR_REST_MAX_ACTIVE_SECONDS: float = Field(90.0, gt=0, le=3600)
+    # Hilos del decoder del HD en modo reposo (compiten con la inferencia por los nucleos).
+    LPR_REST_HD_DECODE_THREADS: int = Field(2, ge=1, le=16)
 
     # Guardián — refetch periódico de zonas/config (Fase 3.C). Antes
     # `_fetch_zones()` solo corría en `__init__`: editar zonas o el toggle
@@ -263,13 +287,19 @@ class Settings(BaseSettings):
         # inválido no debe terminar en logs.
         hide_input_in_errors = True
 
-    @field_validator('LPR_SAMPLE_FPS', 'LPR_POLL_INTERVAL', 'LPR_DEVICE', 'LPR_CROP_MAX_W', mode='before')
+    @field_validator('LPR_SAMPLE_FPS', 'LPR_POLL_INTERVAL', 'LPR_DEVICE', 'LPR_CROP_MAX_W', 'LPR_MODEL_CACHE',
+                     mode='before')
     @classmethod
     def _empty_is_unset(cls, value: object) -> object:
         # Un `.env` con `LPR_CROP_MAX_W=` (vacío) significa "sin configurar".
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator('LPR_RUNTIME', mode='before')
+    @classmethod
+    def _runtime_is_case_insensitive(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator('WORKER_MANAGER_SECRET', mode='before')
     @classmethod

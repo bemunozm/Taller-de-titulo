@@ -88,8 +88,26 @@ def zone_crop(cfg: Any, frame: np.ndarray) -> Tuple[List[np.ndarray], Optional[T
     return polygons, rect
 
 
+@dataclass
+class ZoneView:
+    """The zone of a frame ready to be used: polygons in pixels, the envelope rectangle
+    and the contiguous crop of that rectangle. Built ONCE per frame and shared by the
+    plate detector and the vehicle tracker, so the crop is not copied twice."""
+    polygons: List[np.ndarray]
+    rect: Optional[Tuple[int, int, int, int]]
+    crop: Optional[np.ndarray]
+
+
+def zone_view(cfg: Any, frame: np.ndarray) -> ZoneView:
+    polygons, rect = zone_crop(cfg, frame)
+    if rect is None:
+        return ZoneView(polygons, None, None)
+    rx1, ry1, rx2, ry2 = rect
+    return ZoneView(polygons, rect, np.ascontiguousarray(frame[ry1:ry2, rx1:rx2]))
+
+
 def detect_plates(detector: Callable[..., Iterable[Any]], frame: np.ndarray,
-                  cfg: Any) -> List[Any]:
+                  cfg: Any, view: Optional[ZoneView] = None) -> List[Any]:
     """Run `detector(frame, min_conf)`, restricted to `cfg.zone` when set.
 
     With a zone the detector sees only the envelope rectangle of the zone, at
@@ -98,17 +116,22 @@ def detect_plates(detector: Callable[..., Iterable[Any]], frame: np.ndarray,
     re-projected to frame coordinates and those whose center falls outside the
     polygon(s) are dropped (street traffic, fixed false positives). Only in the
     zone case the detector is called with an extra `imgsz=` keyword.
+
+    `imgsz` is the longest side of the crop at the frame's scale (see `scaled_imgsz`); the
+    detector turns it into the network shape (`runtime.shape_for`: torch takes it as is,
+    NCNN gets the rectangular `(h, w)` at the same scale, each side rounded up).
+    `view` is the already built `zone_view` of this frame (computed here when omitted).
     """
     if getattr(cfg, 'detection_blocked', False):
         return []  # fail-closed: zone configured but invalid, nothing to look at
     min_conf = cfg.min_det_conf
     h, w = frame.shape[:2]
-    polygons, rect = zone_crop(cfg, frame)
-    if rect is None:
+    view = view or zone_view(cfg, frame)
+    polygons, rect, sub = view.polygons, view.rect, view.crop
+    if rect is None or sub is None:
         return list(detector(frame, min_conf) or [])
 
-    rx1, ry1, rx2, ry2 = rect
-    sub = np.ascontiguousarray(frame[ry1:ry2, rx1:rx2])
+    rx1, ry1, _rx2, _ry2 = rect
     imgsz = scaled_imgsz(int(getattr(cfg, 'detector_imgsz', 640)), max(h, w), max(sub.shape[:2]))
     boxes: List[Any] = []
     for det in detector(sub, min_conf, imgsz=imgsz) or []:
@@ -291,7 +314,8 @@ def process_frame(
     h, w = frame.shape[:2]
     line = direction_line_of(cfg)
     tracker.set_direction_line(line)
-    boxes = detect_plates(detector, frame, cfg)
+    view = zone_view(cfg, frame)
+    boxes = detect_plates(detector, frame, cfg, view)
     reads = list(iter_plate_reads(frame, boxes, fast_ocr, cfg, save_only_on_plate=save_only_on_plate))
 
     vehicles: List[Tuple[int, Tuple[float, float, float, float]]] = []
@@ -300,13 +324,10 @@ def process_frame(
     if vehicle_tracker is not None:
         vehicle_tracker.sync_line(line)
         if (force_vehicle_tracking or wants_vehicle_tracking(cfg)) and vehicle_tracker.available:
-            _polygons, rect = zone_crop(cfg, frame)
-            if rect is None:
+            if view.rect is None or view.crop is None:
                 vehicles = vehicle_tracker.update(frame, (0, 0), now)
             else:
-                rx1, ry1, rx2, ry2 = rect
-                vehicles = vehicle_tracker.update(np.ascontiguousarray(frame[ry1:ry2, rx1:rx2]),
-                                                  (rx1, ry1), now)
+                vehicles = vehicle_tracker.update(view.crop, (view.rect[0], view.rect[1]), now)
             paths = vehicle_tracker.paths()
             raw_ids = vehicle_tracker.raw_ids() if hasattr(vehicle_tracker, 'raw_ids') else None
 

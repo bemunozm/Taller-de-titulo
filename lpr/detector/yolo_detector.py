@@ -6,9 +6,12 @@ os.environ.setdefault('YOLO_AUTOINSTALL', 'False')
 
 from ultralytics import YOLO  # noqa: E402
 from huggingface_hub import hf_hub_download
+from pathlib import Path
 from typing import List, Optional, Tuple
 import numpy as np
 import logging
+
+from lpr.detector.runtime import ModelUnavailable
 
 
 class Detection:
@@ -20,7 +23,16 @@ class Detection:
         self.confidence = float(confidence)
 
 
-def load_detector(model_ref: str):
+# Las formas del detector de patentes se redondean a multiplos de 64 (no 32): la zona de
+# deteccion la mueve el usuario y cada forma distinta es un export NCNN de ~10 s. Con 64
+# hay la mitad de formas posibles por eje, a cambio de <= 63 px de relleno por lado
+# (~4 % de calculo en un recorte de 1280x736) y SIN bajar la escala por pixel.
+PLATE_SHAPE_MULTIPLE = 64
+
+
+def resolve_detector_path(model_ref: str) -> str:
+    """Ruta local de los pesos: el checkpoint de Hugging Face si `model_ref` es un repo
+    (`owner/name`; la ruta del snapshot conserva el `.pt`), o `model_ref` tal cual."""
     path = model_ref
     if '/' in model_ref:
         # intentar descargar checkpoint conocido
@@ -35,8 +47,19 @@ def load_detector(model_ref: str):
                 break
             except Exception:
                 continue
-    detector = YOLO(path)
-    return detector
+    return path
+
+
+def load_detector(model_ref: str):
+    """Detector de patentes: un `RuntimeModel` (NCNN o torch segun `LPR_RUNTIME`) que se
+    usa como el `YOLO` de antes: `detector(frame, imgsz=..., verbose=False)`. Un nombre sin
+    archivo local lo resuelve ultralytics como siempre y queda solo en torch."""
+    path = resolve_detector_path(model_ref)
+    if not Path(path).is_file():
+        return YOLO(path)
+    from lpr.detector.runtime import open_model
+    from lpr.settings import settings
+    return open_model(path, multiple=PLATE_SHAPE_MULTIPLE, threads=int(settings.LPR_INFERENCE_THREADS))
 
 
 def detect(detector, frame: np.ndarray, min_conf: float = 0.3,
@@ -48,7 +71,10 @@ def detect(detector, frame: np.ndarray, min_conf: float = 0.3,
         kwargs['imgsz'] = int(imgsz)
     if device is not None:
         kwargs['device'] = device
-    results = detector(frame, verbose=False, **kwargs)
+    try:
+        results = detector(frame, verbose=False, **kwargs)
+    except ModelUnavailable:
+        return []  # el runtime ya registro el error UNA vez: sin deteccion, sin traza por cuadro
     boxes: List[Detection] = []
     for res in results:
         if hasattr(res, 'boxes'):

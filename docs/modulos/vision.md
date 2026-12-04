@@ -12,7 +12,7 @@
 | Personas/merodeo (edge) | YOLOv11-**nano** (`yolo11n.pt`, COCO person) + ByteTrack, imgsz 960, ~5 FPS, motion-gating MOG2 | `lpr/processor/guardian_worker.py` |
 | Anomalías (nube) | **GPT-4o** Vision (detail low, 150 tok) | `backend/src/anomalies/services/vision-analysis.service.ts` |
 
-Todo corre en **CPU** (GPU opcional/manual; sin ONNX/NCNN/TensorRT propio). Edge target = **Raspberry Pi 5, sin presupuesto para Jetson** ([D5](../05-decisiones-tecnicas.md#d5)).
+Todo corre en **CPU** (GPU opcional/manual). Los YOLO corren sobre **NCNN** cuando está disponible y sobre torch si no (ver [Runtime de inferencia](#runtime-de-inferencia-ncnn--torch)); sin ONNX ni TensorRT propios. Edge target = **Raspberry Pi 5, sin presupuesto para Jetson** ([D5](../05-decisiones-tecnicas.md#d5)).
 
 ## 1. Detectores — en RPi5 CPU
 Novedad: **YOLO26** (Ultralytics, 14-ene-2026) **supersede a YOLO11**. NMS-free (sin supresión post-proceso) y sin DFL → export más simple.
@@ -158,9 +158,43 @@ Benchmark previo con capturas del mismo portón. Los valores son medianas y no i
 | ROI del portón x2 @1536 | 101.8 ms | 14.6 ms |
 
 - **A 8 fps hay 125 ms por cuadro.** En CPU, el cuadro completo a 1920 **no alcanza ese ritmo** y satura los 8 hilos. En GPU sobra margen para varias cámaras: el costo marginal a 8 fps es de ~0–2 W.
-- **ONNX en CPU no acelera** (1.0–1.6x más lento con el modelo nano). Lo que gana es peso de dependencias.
+- **ONNX en CPU no acelera** (1.0–1.6x más lento con el modelo nano). Lo que gana es peso de dependencias. En ARM64 lo que sí acelera es **NCNN**: 2.5–4x sobre torch con las mismas cajas y confianzas (mediciones en [Runtime de inferencia](#runtime-de-inferencia-ncnn--torch)).
 - **Para un edge sin GPU**, lo viable es la zona (ROI) a resolución nativa, que es lo que implementa `lprSettings.zone`. Hay que medirlo en el equipo candidato en la Fase 5 (D5).
 - Receta de GPU validada: comentario en `lpr/requirements.txt`.
+
+### Runtime de inferencia (NCNN / torch)
+
+En el VPS de producción (ARM64 Neoverse-N1, 4 vCPU, sin GPU, torch 2.8 CPU + ultralytics 8.3.0) los YOLO en torch eran el cuello de botella. Medido en ese VPS con la misma imagen y la misma detección (caja y confianza idénticas):
+
+| Modelo / entrada (forma de la red) | torch 1 hilo | NCNN 1 hilo | NCNN 2 hilos | NCNN 4 hilos |
+|---|---|---|---|---|
+| Detector de patentes, zona del portón (1024×1920) | 1440 ms | 512 ms | 284 ms | 223 ms |
+| Detector de patentes, zona de estacionamiento (704×1408) | — | 237 ms | 135 ms | — |
+| yolo11n vehículos sobre el recorte (384×640) | 190 ms | 60 ms | 38 ms | — |
+| yolo11n Guardián, sub-stream 640×360 a 960 (544×960) | 378 ms | 126 ms | — | — |
+
+Medición del 2026-12-04 con el runtime real (`ModelRuntime`, hilos fijados al cargar la red), mínimo de 8 corridas, una imagen real. En torch, `torch.set_num_threads(2)` no bajó el tiempo del detector (1443 ms).
+
+En vivo sobre las dos cámaras LPR del piloto (1920 px, 8 fps configurados, modo reposo, dry-run, `LPR_INFERENCE_THREADS=2`): de 0,2–0,45 cuadros/s efectivos con torch a 1,7–2,1 con NCNN, y de 1 patente emitida en ~2 h a 3 en 8 min. Esa corrida es anterior al arreglo de los hilos (las convoluciones corrían a 4 hilos por red, sobre-suscritas): con los hilos bien fijados falta repetirla con tráfico. Guardián con 10 cámaras reales a la vez (NCNN 544×960, 1 hilo): 0,97 cuadros/s por cámara (objetivo 1), ~160 ms por cuadro cuando corre el YOLO, 2,0 núcleos y 1,5 GB en total; el grueso de esos núcleos es el decode continuo de los 10 streams, no la inferencia.
+
+**Lo que NO alcanza todavía:** 8 cuadros/s reales por cámara LPR. Con la zona del portón (casi todo el cuadro) el detector solo ya son 284 ms. Las palancas que quedan, en orden: ajustar la zona al tramo donde se lee la patente (el recorte conserva la resolución nativa), buscar la patente solo dentro de la caja del vehículo, e INT8. Las dos últimas cambian la precisión y exigen verdad terreno antes.
+
+**Cómo funciona** (`lpr/detector/runtime.py`, `lpr/detector/ncnn_cache.py`):
+
+- **Un solo punto de carga.** `load_detector`, el tracker de vehículos, la presencia (modo reposo) y el Guardián piden su modelo al runtime y reciben un `RuntimeModel` que se usa como un `YOLO` de ultralytics (`predict`, `track`, `predictor`). `LPR_RUNTIME` elige: `auto` (NCNN si el paquete `ncnn` importa y no hay GPU; si no, torch), `torch` (el comportamiento de antes) o `ncnn` (falla ruidosamente si no se puede).
+- **Forma fija.** Una red NCNN se exporta para una forma `(h, w)` y **llamarla con otra aborta el proceso** (core dump, caen todas las cámaras del host). Por eso el `RuntimeModel` le impone SIEMPRE su forma (`imgsz=[h, w]`) sin importar lo que pida el llamador, y cada forma nueva abre una red nueva; hay tests que lo verifican con un doble que aborta ante cualquier forma ajena.
+- **Misma escala que torch, nunca menor.** Los llamadores siguen pidiendo `imgsz` = lado mayor. La forma NCNN sale del cuadro (o del recorte de la zona) a la escala `imgsz / lado_mayor`, con cada lado redondeado **hacia arriba** (múltiplo de 32; de 64 en patentes y vehículos). El letterbox exacto de NCNN deja entonces una escala por píxel ≥ a la de torch: la precisión a distancia no baja. Con torch el `imgsz` pasa tal cual.
+- **Por qué 64 en patentes y vehículos.** La zona de detección la mueve el usuario y cada forma distinta es un export de 8–14 s: con 64 hay la mitad de formas posibles por eje, a cambio de ≤ 63 px de relleno por lado (~4 % de cómputo en un recorte de 1280×736). El Guardián y la presencia tienen siempre la misma forma por cámara y usan 32.
+- **Caché de exports** (`LPR_MODEL_CACHE`, por defecto `$XDG_CACHE_HOME/vigilia-lpr/models`; en la imagen, `/opt/vigilia/cache/...`, escribible por el usuario `vigilia`). Clave = hash del contenido del `.pt` + `HxW`: cambiar los pesos nunca sirve un export viejo. El export es atómico (directorio temporal + `rename`) y con lock de hilo y de archivo, porque el proceso de patentes y el del Guardián pueden pedir el mismo export a la vez. Exporta con `pnnx`, que la imagen trae enlazado donde ultralytics lo busca (sin internet en runtime).
+- **Formas nuevas en caliente.** Si la zona cambia y no hay export de la forma nueva, **no se bloquea la inferencia**: se sigue con torch (acepta cualquier forma) mientras un hilo de fondo exporta, y se pasa a NCNN cuando está listo. Si el export falla, queda torch y se avisa un WARNING por forma (sin reintentos en bucle). Con `LPR_RUNTIME=ncnn` el export es síncrono y un fallo lanza.
+- **Seguimiento (`track(persist=True)`).** Cambiar de backend o de forma crea otra instancia de ultralytics, o sea un ByteTrack nuevo con ids crudos desde 1. `VehicleTracker` lo detecta (`RuntimeModel.generation`) y descarta sus ids de forma explícita, igual que `reset()`. La mejora torch → NCNN solo se aplica **sin vehículos (o personas) seguidos vivos**; un cambio de forma, que no se puede evitar, reinicia el seguimiento.
+- **Hilos.** `LPR_INFERENCE_THREADS` (patentes, vehículos, presencia) y `LPR_GUARDIAN_INFERENCE_THREADS` (Guardián) se aplican a la red NCNN **al cargarla**: NCNN fija los hilos de sus convoluciones en la carga, y cambiar `net.opt.num_threads` después solo afecta al resto de las capas y hace que NCNN escriba un aviso en stderr en cada inferencia. Como ultralytics crea la red sin dar opción de configurarla antes, `ncnn_load_threads` envuelve `ncnn.Net` durante la primera inferencia (que es cuando se carga). El manager exporta también `OMP_WAIT_POLICY=passive` para que los hilos OpenMP de NCNN duerman entre inferencias en vez de girar en vacío.
+- **Imagen Docker.** Pre-exporta al construir patentes 1088×1920, yolo11n 384×640 y yolo11n 544×960. El directorio del export debe terminar en `_ncnn_model`: ultralytics reconoce el formato solo por ese nombre. En producción la caché va en el volumen con nombre `lpr-model-cache` (Docker lo siembra con lo pre-exportado), así las formas propias de cada zona sobreviven a los redeploy; sin él, el primer vehículo tras cada despliegue se leería con torch mientras se exporta (~15 s).
+- **Si NCNN falla.** ultralytics carga la red en la primera inferencia, no al construir el modelo. Si esa primera inferencia falla, el cuadro se procesa con torch, la forma queda marcada y no se reintenta (un WARNING); una red que ya funcionó propaga sus errores como siempre.
+- **Pesos inválidos y reintentos.** Con NCNN utilizable los pesos se validan **al armar la cámara** sin cargar torch (existen, son legibles y son un zip de torch íntegro con `data.pkl`; atrapa los truncados). Sin NCNN utilizable (`LPR_RUNTIME=torch`, sin el paquete o con GPU) el modelo se carga al abrir, con el mismo error de antes. Si luego ni torch carga, el runtime registra **un** error y los llamadores degradan sin trazas por cuadro (`available=False`, sin detecciones). Un fallo de NCNN (export, carga o primera inferencia) deja esa forma en torch y se reintenta tras 10 min, hasta 3 fallos en total (un WARNING por intento); con tracks vivos el reintento respeta el `switch_guard`.
+- **Exports en serie.** Todos los exports de un proceso (y entre procesos) pasan por un único lock, así que solo hay uno a la vez: el pico de RAM es el de un export, no el de varias cámaras exportando formas distintas.
+- **Rollback.** Volver al comportamiento anterior exige **`LPR_RUNTIME=torch` Y `LPR_INFERENCE_THREADS=1`** (el compose de prod trae 2 para el proceso de patentes). Solo lo primero deja torch con 2 hilos, que con varias cámaras rinde menos.
+- **Medir.** `lpr.tools.replay_eval`, `lpr.tools.guardian_replay` y `lpr.tools.bench_host` aceptan `--runtime auto|torch|ncnn` e imprimen qué backend sirvió de verdad cada llamada (`runtime=...: yolo11n ncnn 384x640 x120, ...`). Para comparar con el mismo clip usa `--runtime torch` y `--runtime ncnn` (con `auto`, los primeros cuadros de una forma sin export van por torch).
 
 ### Límite físico y recomendación de cámara
 - **El límite es la cámara, no el software.** El OCR es confiable desde ~55–60 px de ancho de patente, con caracteres de ~15 px de alto. `porton-hd` entrega entre ~40 y ~94 px según la distancia, así que el sistema solo lee en el tramo final de la pasada, cuando el vehículo está cerca.
@@ -252,9 +286,16 @@ Una **pasada** (`vehicle_passages`, D8) agrupa todas las lecturas de **una paten
 | `LPR_VEHICLE_RELINK_SECONDS` | worker | 2 (0–10) | Un id nuevo cercano a uno perdido hace ≤ s hereda su id canónico; 0 = sin reenganche |
 | `LPR_VOTE_SETTLE_SECONDS` | worker | 1 (0–10) | Espera máxima por más lecturas si la participación del ganador al confirmar es < 0,8; 0 = no esperar |
 | `LPR_VOTE_FREEZE_AFTER_SETTLE` | worker | `true` | El texto se decide sin las lecturas de la espera de dirección |
+| `LPR_RUNTIME` | worker | `auto` | Runtime de los YOLO: `auto` (NCNN si el paquete está y no hay GPU; si no, torch), `torch` o `ncnn` (falla ruidosamente) |
+| `LPR_MODEL_CACHE` | worker | vacío = `$XDG_CACHE_HOME/vigilia-lpr/models` | Directorio **escribible** de los exports NCNN (clave: hash del `.pt` + forma) |
+| `LPR_INFERENCE_THREADS` | worker | 1 (compose de prod: 2) | Hilos de cálculo por inferencia en el proceso de patentes (NCNN, torch, OpenCV, OCR) |
+| `LPR_GUARDIAN_INFERENCE_THREADS` | worker | 1 (1–64) | Ídem para el proceso del Guardián (aloja hasta ~10 cámaras: 1 escala mejor) |
+| `LPR_GUARDIAN_IMGSZ` | worker | 960 (32–4096) | Lado mayor de entrada del YOLO del Guardián; bajarlo acelera pero pierde personas lejanas |
 | `LPR_REST_MODE` | worker | `false` | Modo reposo (D12): el HD se demuxa sin decodificar y solo se decodifica/analiza mientras pasa un vehículo en movimiento por la zona. Requiere PyAV y una URL terminada en `-hd`; si falta algo, bucle normal |
 | `LPR_REST_IDLE_SECONDS` | worker | 4 (>0–120) | Segundos sin vehículo en movimiento en la zona para volver a reposo (se liberan las patentes pendientes) |
-| `LPR_REST_RING_SECONDS` | worker | 5 (3–30) | Cobertura mínima del anillo de paquetes HD (≥ 2 GOPs con GOP de 2 s) |
+| `LPR_REST_RING_SECONDS` | worker | 5 (3–30; compose de prod: 8) | Cobertura mínima del anillo de paquetes HD (≥ 2 GOPs con GOP de 2 s). El catch-up al activar se presupuesta contra él (nunca se queda atrás del vivo): más anillo = más cuadros previos a la activación |
+| `LPR_REST_MAX_ACTIVE_SECONDS` | worker | 90 (>0–3600) | Un vehículo detenido en la zona (o una patente con lecturas pendientes) mantiene la cámara activa hasta este tope, contado desde el último movimiento; después vuelve a reposo y solo se reactiva con movimiento nuevo |
+| `LPR_REST_HD_DECODE_THREADS` | worker | 2 (1–16) | Hilos de decode del HD por cámara activa (sin tope competían con la inferencia) |
 | `LPR_REST_SUB_FPS` | worker | 2 (>0–10) | Chequeos de presencia por segundo sobre el sub-stream 640×360 |
 
 ## Configuración LPR por cámara (`lprSettings`)
@@ -314,7 +355,8 @@ frame -> motion gating (MOG2 + retención) -> YOLO yolo11n clase persona + ByteT
 ### Captura y rendimiento
 - **Gating con retención:** si hubo personas en los últimos ~10 s, YOLO corre aunque MOG2 no vea movimiento; una persona quieta se funde con el fondo y antes dejaba ciego al merodeo.
 - **Zonas en un hilo de fondo** (daemon que refresca cada `LPR_ZONES_REFETCH_SECONDS`, mínimo 5 s, y reemplaza la lista de forma atómica): la captura nunca espera al backend.
-- **Modelo local** `lpr/yolo11n.pt` (sin descarga en runtime; si falta, el worker termina para que el supervisor reintente) y `device` desde `LPR_DEVICE`.
+- **Modelo local** `lpr/yolo11n.pt` (sin descarga en runtime; si falta, el worker termina para que el supervisor reintente) y `device` desde `LPR_DEVICE`. Corre sobre el runtime NCNN/torch de arriba, con `LPR_GUARDIAN_IMGSZ` (960) y sus propios hilos (`LPR_GUARDIAN_INFERENCE_THREADS`, 1).
+- **MOG2 sobre un cuadro reducido:** la compuerta de movimiento trabaja con el cuadro escalado a ≤ 640 px de ancho (`MOTION_MAX_WIDTH`); el umbral de píxeles (`DEFAULT_MOTION_PIXELS`, 150 a resolución nativa) y las zonas se escalan con el área. Con un cuadro de ≤ 640 px de ancho no cambia nada.
 - **Sin JPG en disco:** el frame viaja en base64 en el POST.
 - **Heartbeat** cada 30 s en el log: fps de captura, inferencias por segundo, ms promedio por inferencia, device real, tracks activos, zonas y si está habilitado.
 

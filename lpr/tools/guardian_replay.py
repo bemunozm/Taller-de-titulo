@@ -48,6 +48,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from lpr.detector.runtime import add_runtime_argument, apply_runtime_argument, usage_summary
 from lpr.processor.guardian_rules import (
     ANOMALY_INTRUSION,
     ANOMALY_LOITERING,
@@ -288,7 +289,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument('--label', default='config')
     ap.add_argument('--out-json', help='write alerts + summary to this JSON file (default: '
                     'lpr/eval-data/guardian-replay-<label>.json, git-ignored)')
+    add_runtime_argument(ap)
     args = ap.parse_args(argv)
+    apply_runtime_argument(args.runtime)
     args.label = sanitize_label(args.label)
     if args.fps <= 0:
         ap.error('--fps must be > 0')
@@ -321,12 +324,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sc = score(alerts, [r for r in gt if r.clip in clip_tokens], args.margin)
     device = effective_device(model, args.device)
     print(format_report(args.label, args, sc, stats, device, len(labelled), len(zones)))
+    print(usage_summary())  # which backend really served the frames (torch vs NCNN)
 
     out_path = Path(args.out_json) if args.out_json else DEFAULT_DATA_DIR / f'guardian-replay-{args.label}.json'
     out_path.parent.mkdir(parents=True, exist_ok=True)
     summary = asdict(sc)
     summary['ms_per_inference'] = statistics.mean(stats.inference_ms) if stats.inference_ms else None
     summary['device'] = device
+    summary['runtime'] = usage_summary()
     out_path.write_text(json.dumps({'summary': summary, 'alerts': [asdict(a) for a in alerts]},
                                    ensure_ascii=False, indent=2), encoding='utf-8')
     return 0

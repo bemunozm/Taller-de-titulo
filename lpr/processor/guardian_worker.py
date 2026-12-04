@@ -23,7 +23,6 @@ import requests  # noqa: F401  (los tests parchean `guardian_worker.requests.get
 
 from lpr.api.client import consumes_dedupe, fetch_camera_json, post_anomaly
 from lpr.processor.guardian_pipeline import (
-    DEFAULT_IMGSZ,
     GuardianPipeline,
     MotionGate,
     effective_device,
@@ -66,7 +65,7 @@ class GuardianWorker:
             max_gap_seconds=max_gap_for_poll_interval(getattr(self.cfg, 'poll_interval', None))))
         self.pipeline = GuardianPipeline(
             model=self.model, rules=self.rules, gate=MotionGate(),
-            device=getattr(self.cfg, 'device', None), imgsz=DEFAULT_IMGSZ)
+            device=getattr(self.cfg, 'device', None), imgsz=int(settings.LPR_GUARDIAN_IMGSZ))
 
         max_workers = int(settings.LPR_MAX_WORKERS)
         # Parada cooperativa (ver `LprWorker.request_stop`) y prefijo de hilos por camara.
