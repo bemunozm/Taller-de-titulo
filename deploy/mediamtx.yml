@@ -478,14 +478,6 @@ srt: no
 srtAddress: :8890
 
 ###############################################
-# Global settings -> MoQ server
-#
-# Vigilia (prod): newer MediaMTX releases (>= 1.2x) enable a MoQ server by
-# default (TCP/UDP 8892, UDP 8893). Vigilia does not use it, so it stays
-# disabled like every other protocol listener that is not needed.
-moq: no
-
-###############################################
 # Default path settings
 
 # Settings in "pathDefaults" are applied anywhere,
