@@ -65,11 +65,13 @@ export function ManualOpenCard() {
 
   const mutation = useMutation({
     mutationFn: ({ type, organizationId }: ManualOpenVariables) => manualOpen(type, organizationId),
-    onSuccess: (result) => {
+    onSuccess: (result, { type }) => {
+      const target = type === 'vehicular' ? 'al portón' : 'a la puerta'
+      const module = type === 'vehicular' ? 'del portón' : 'de la puerta'
       if (result.delivered) {
-        toast.success('Orden enviada a la puerta')
+        toast.success(`Orden enviada ${target}`)
       } else {
-        toast.warning('El módulo de la puerta no está conectado')
+        toast.warning(`El módulo ${module} no está conectado. Intenta de nuevo en un momento.`)
       }
       setCooldown(true)
       cooldownTimer.current = setTimeout(() => setCooldown(false), COOLDOWN_MS)

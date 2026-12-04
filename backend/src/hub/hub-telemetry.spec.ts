@@ -1,4 +1,4 @@
-import { parseHubTelemetry } from './hub-telemetry';
+import { parseHubTelemetry, parseLinkRecovery } from './hub-telemetry';
 
 describe('parseHubTelemetry', () => {
   const FULL = {
@@ -17,6 +17,11 @@ describe('parseHubTelemetry', () => {
     cfgSource: 'cfg' as const,
     cfgCopies: 2,
     minStackFree: 2048,
+    wifiRecoveries: 2,
+    radioResetFailed: 0,
+    linkRebootStreak: 1,
+    lastScanCount: -1,
+    lastDisconnectReason: 201,
   };
 
   it('acepta el heartbeat completo del firmware', () => {
@@ -64,6 +69,16 @@ describe('parseHubTelemetry', () => {
     ['otaSlotBytes', 999_999_999],
     ['minStackFree', '100'],
     ['minStackFree', 99_999_999],
+    ['wifiRecoveries', -1],
+    ['wifiRecoveries', 4_294_967_296],
+    ['wifiRecoveries', '3'],
+    ['radioResetFailed', 1.5],
+    ['linkRebootStreak', -1],
+    ['lastScanCount', -2],
+    ['lastScanCount', 10_001],
+    ['lastDisconnectReason', -1],
+    ['lastDisconnectReason', 65_536],
+    ['lastDisconnectReason', null],
   ])('%s=%p se ignora, el resto se conserva', (key, value) => {
     const t = parseHubTelemetry({ ...FULL, [key]: value });
 
@@ -71,6 +86,49 @@ describe('parseHubTelemetry', () => {
     expect(t.firmwareVersion === undefined && key !== 'firmwareVersion').toBe(
       false,
     );
+  });
+
+  it('lastScanCount acepta -1 (escaneo fallido) y 0', () => {
+    expect(parseHubTelemetry({ lastScanCount: -1 }).lastScanCount).toBe(-1);
+    expect(parseHubTelemetry({ lastScanCount: 0 }).lastScanCount).toBe(0);
+  });
+
+  describe('parseLinkRecovery', () => {
+    it('acepta el payload de link_recovered', () => {
+      expect(
+        parseLinkRecovery({
+          state: 'link_recovered',
+          downMs: 125_000,
+          wifiRecoveries: 3,
+          linkRebootStreak: 0,
+          lastScanCount: 4,
+          lastDisconnectReason: 201,
+        }),
+      ).toEqual({
+        downMs: 125_000,
+        wifiRecoveries: 3,
+        linkRebootStreak: 0,
+        lastScanCount: 4,
+        lastDisconnectReason: 201,
+      });
+    });
+
+    it('ignora valores fuera de rango o de otro tipo', () => {
+      const r = parseLinkRecovery({
+        downMs: -5,
+        wifiRecoveries: '1',
+        linkRebootStreak: 1.5,
+        lastScanCount: 99_999,
+        lastDisconnectReason: -3,
+      });
+      expect(Object.values(r).every((v) => v === undefined)).toBe(true);
+    });
+
+    it.each([null, undefined, 'x', 7])('entrada %p: todo undefined', (i) => {
+      expect(
+        Object.values(parseLinkRecovery(i)).every((v) => v === undefined),
+      ).toBe(true);
+    });
   });
 
   it('ignora campos desconocidos', () => {

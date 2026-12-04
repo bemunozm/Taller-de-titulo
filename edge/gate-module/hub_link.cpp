@@ -1,6 +1,9 @@
 #include "hub_link.h"
 
 #include <WiFi.h>
+#include <esp_task_wdt.h>
+#include <esp_wifi.h>
+#include <esp_timer.h>
 
 namespace gate {
 
@@ -14,6 +17,19 @@ constexpr uint32_t SOCKET_ATTEMPT_TIMEOUT_MS = 20000;
 // A link that stayed registered this long is considered healthy again.
 constexpr uint32_t STABLE_AFTER_MS = 30000;
 constexpr size_t MAX_PACKET_BYTES = 2048;
+// Radio recovery, only while there is NO WiFi (not associated / network not
+// seen): the radio is reset 30 s, 1 min and 2 min after WiFi was lost (or after 3
+// scans in a row without the configured network, whichever comes first), then
+// every 2 min. Never closer than 30 s to the previous reset. If WiFi is associated
+// but the backend socket does not connect, the radio is NOT touched (only the
+// module restart of level 2 applies).
+constexpr uint32_t EMPTY_SCANS_BEFORE_RESET = 3;
+constexpr uint64_t WIFI_DOWN_RESET_STEPS_MS[] = {30ULL * 1000ULL, 60ULL * 1000ULL, 120ULL * 1000ULL};
+constexpr uint32_t WIFI_DOWN_RESET_STEP_COUNT = 3;
+constexpr uint64_t WIFI_DOWN_RESET_REPEAT_MS = 2ULL * 60ULL * 1000ULL;
+constexpr uint64_t MIN_RECOVERY_INTERVAL_MS = 30ULL * 1000ULL;
+constexpr uint32_t RADIO_OFF_PAUSE_MS = 300;
+constexpr uint32_t SLOW_SEND_MS = 3000;
 // Outgoing events are serialized into one static buffer (no String churn, so
 // no heap fragmentation over months of uptime).
 constexpr size_t MAX_EMIT_BYTES = 1024;
@@ -24,6 +40,8 @@ constexpr size_t MAX_EMIT_BYTES = 1024;
 constexpr const char* SOCKET_PATH = "/socket.io/?EIO=4";
 constexpr const char* HUB_NAMESPACE = "/hub";
 constexpr const char* HUB_CONNECTED_EVENT = "hub:connected";
+
+uint64_t uptime64() { return static_cast<uint64_t>(esp_timer_get_time() / 1000); }
 
 bool isDue(uint32_t now, uint32_t deadline) { return static_cast<int32_t>(now - deadline) >= 0; }
 
@@ -40,11 +58,15 @@ void HubLink::begin(const GateConfig& cfg, HubEventHandler handler) {
   cfg_ = &cfg;
   handler_ = handler;
 
-  WiFi.persistent(false);       // Credentials live in our NVS, not in the WiFi driver's.
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(false);  // Reconnection is driven here, with backoff.
-  WiFi.setSleep(false);          // Modem sleep adds latency to door commands.
-  WiFi.setHostname(("vigilia-gate-" + cfg.accessType).c_str());
+  configureRadio();
+  wifiUpAtMs_ = uptime64();
+  lastReadyAtMs_ = wifiUpAtMs_;
+  // Only records the reason code (no work in the event task).
+  WiFi.onEvent(
+      [this](arduino_event_id_t, arduino_event_info_t info) {
+        lastDisconnectReason_ = info.wifi_sta_disconnected.reason;
+      },
+      ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
   socket_.onEvent([this](socketIOmessageType_t type, uint8_t* payload, size_t length) {
     onSocketMessage(type, payload, length);
@@ -53,8 +75,90 @@ void HubLink::begin(const GateConfig& cfg, HubEventHandler handler) {
   retryAtMs_ = millis();
 }
 
+// Everything the radio needs at start-up AND after a radio reset.
+// Returns true if the radio ended up in STA mode.
+bool HubLink::configureRadio() {
+  WiFi.persistent(false);       // Credentials live in our NVS, not in the WiFi driver's.
+  WiFi.setHostname(("vigilia-gate-" + cfg_->accessType).c_str());  // Before mode(): applied when the netif is created.
+  const bool modeOk = WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);  // Reconnection is driven here, with backoff.
+  WiFi.setSleep(false);          // Modem sleep adds latency to door commands.
+  return modeOk && WiFi.getMode() == WIFI_STA;
+}
+
+// Full radio restart (WiFi driver off and on again) when association keeps
+// failing. Runs only between attempts (WifiWait), never mid-scan or mid-join.
+void HubLink::resetRadio(const char* why) {
+  ++wifiRecoveries_;
+  ++outageResets_;
+  lastRecoveryAtMs_ = uptime64();
+  recoveryActive_ = true;
+  emptyScans_ = 0;
+  Serial.printf("[link] %s: resetting the WiFi radio (recovery #%lu)\n", why, static_cast<unsigned long>(wifiRecoveries_));
+  WiFi.scanDelete();
+  const wifi_mode_t before = WiFi.getMode();
+  WiFi.disconnect(true, false);
+  // mode(WIFI_OFF) returns true without touching the driver if it was not started,
+  // and false if esp_wifi_stop failed: in either case stop and deinitialise the
+  // driver directly (NOT_INIT is fine) so the restart below really is a restart.
+  const bool offOk = WiFi.mode(WIFI_OFF);
+  if (!offOk || (before != WIFI_MODE_STA && before != WIFI_MODE_APSTA)) {
+    esp_wifi_stop();
+    esp_wifi_deinit();
+  }
+  delay(RADIO_OFF_PAUSE_MS);
+  if (!configureRadio()) {
+    ++radioResetFailed_;
+    Serial.println("[link] radio reset: WiFi did not come back in STA mode");
+  }
+  activeIndex_ = -1;
+  wifiBackoffMs_ = 0;
+  retryAtMs_ = millis();
+  setState(State::WifiWait);
+}
+
+void HubLink::maybeRecoverRadio() {
+  const uint64_t now = uptime64();
+  if (state_ == State::Ready) {
+    lastReadyAtMs_ = now;
+  }
+  if (state_ == State::SocketWait || state_ == State::SocketConnecting || state_ == State::Ready) {
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiUpAtMs_ = now;
+      outageResets_ = 0;
+    }
+    return;
+  }
+  if (state_ != State::WifiWait) {
+    return;  // Scanning / joining: let the attempt finish.
+  }
+  if (wifiRecoveries_ > 0 && now - lastRecoveryAtMs_ < MIN_RECOVERY_INTERVAL_MS) {
+    return;
+  }
+  // Step n of the outage is due at 30 s / 1 min / 2 min after WiFi was lost, then
+  // 2 min after the previous reset.
+  const uint64_t due = (outageResets_ < WIFI_DOWN_RESET_STEP_COUNT)
+                           ? wifiUpAtMs_ + WIFI_DOWN_RESET_STEPS_MS[outageResets_]
+                           : lastRecoveryAtMs_ + WIFI_DOWN_RESET_REPEAT_MS;
+  if (emptyScans_ >= EMPTY_SCANS_BEFORE_RESET) {
+    resetRadio("3 scans without a configured network");
+  } else if (now >= due) {
+    resetRadio("no WiFi");
+  }
+}
+
+bool HubLink::takeRecoveryReport(uint64_t& downMs) {
+  if (!recoveryReportPending_) {
+    return false;
+  }
+  recoveryReportPending_ = false;
+  downMs = recoveryDownMs_;
+  return true;
+}
+
 void HubLink::loop() {
   const uint32_t now = millis();
+  maybeRecoverRadio();
   switch (state_) {
     case State::WifiWait:
       if (isDue(now, retryAtMs_)) {
@@ -93,7 +197,9 @@ bool HubLink::emitWithAck(const char* event, JsonDocument& body, uint32_t& ackId
 
 // Wire format: `/hub,[<ackId>]["event",{...}]` (the library adds "42").
 bool HubLink::emitPacket(const char* event, JsonDocument& body, uint32_t ackId) {
-  if (state_ != State::Ready) {
+  // After a failed write the link is considered dead until it is re-established:
+  // every further write on a stalled TCP link can block ~10 s (see below).
+  if (state_ != State::Ready || socketLost_) {
     return false;
   }
   JsonDocument packet;
@@ -113,7 +219,23 @@ bool HubLink::emitPacket(const char* event, JsonDocument& body, uint32_t ackId) 
   if (json == 0) {
     return false;
   }
-  return socket_.send(sIOtype_EVENT, buffer, static_cast<size_t>(prefix) + json);
+  // A write on a stalled link blocks up to ~10 s inside the core
+  // (NetworkClient::write: 10 retries x 1 s select). Several writes in one loop
+  // pass (ws ping + online + heartbeat ...) could add up to the 30 s watchdog, so
+  // the watchdog is fed before each emit (each emit alone is bounded) and a failed
+  // send drops the socket instead of letting more writes pile up.
+  // NOTE: the watchdog is fed once PER emit. Never call emit() in a loop: each
+  // call may block ~10 s on a stalled link, and the feed would hide a loop of them.
+  esp_task_wdt_reset();
+  const uint32_t sendStartedMs = millis();
+  const bool sent = socket_.send(sIOtype_EVENT, buffer, static_cast<size_t>(prefix) + json);
+  // SocketIOclient::send can return true after a partial write: a send that took
+  // more than 3 s means a stalled link and a possibly truncated frame, so the
+  // socket is dropped anyway.
+  if (!sent || millis() - sendStartedMs > SLOW_SEND_MS) {
+    socketLost_ = true;
+  }
+  return sent;
 }
 
 const char* HubLink::stateName() const {
@@ -153,6 +275,8 @@ void HubLink::startScan() {
   activeIndex_ = -1;
   WiFi.scanDelete();
   if (WiFi.scanNetworks(true) == WIFI_SCAN_FAILED) {
+    lastScanCount_ = -1;
+    ++emptyScans_;
     retryWifi("scan could not start");
     return;
   }
@@ -165,15 +289,20 @@ void HubLink::pollScan(uint32_t now) {
   if (found == WIFI_SCAN_RUNNING) {
     if (now - stateSinceMs_ > SCAN_TIMEOUT_MS) {
       WiFi.scanDelete();
+      lastScanCount_ = -1;
+      ++emptyScans_;
       retryWifi("scan timed out");
     }
     return;
   }
   if (found < 0) {
     WiFi.scanDelete();
+    lastScanCount_ = -1;
+    ++emptyScans_;
     retryWifi("scan failed");
     return;
   }
+  lastScanCount_ = found;
 
   int bestProfile = -1;
   int bestRssi = -1000;
@@ -190,9 +319,11 @@ void HubLink::pollScan(uint32_t now) {
   WiFi.scanDelete();
 
   if (bestProfile < 0) {
+    ++emptyScans_;  // A mute radio (0 networks) and "others visible, ours not" both count.
     retryWifi("no configured network is visible");
     return;
   }
+  emptyScans_ = 0;
   activeIndex_ = bestProfile;
   Serial.printf("[link] joining '%s' (rssi %d dBm)\n", cfg_->net[bestProfile].ssid.c_str(), bestRssi);
   WiFi.begin(cfg_->net[bestProfile].ssid.c_str(), cfg_->net[bestProfile].psk.c_str());
@@ -347,6 +478,13 @@ void HubLink::onEventPacket(const char* body, size_t length) {
 
   if (strcmp(event, HUB_CONNECTED_EVENT) == 0) {
     Serial.println("[link] registered with the backend");
+    const uint64_t nowMs = uptime64();
+    if (recoveryActive_) {
+      recoveryDownMs_ = nowMs - lastReadyAtMs_;
+      recoveryReportPending_ = true;
+      recoveryActive_ = false;
+    }
+    lastReadyAtMs_ = nowMs;
     readySinceMs_ = millis();
     setState(State::Ready);
   }

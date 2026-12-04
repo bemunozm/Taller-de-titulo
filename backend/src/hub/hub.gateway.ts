@@ -25,7 +25,12 @@ import {
 } from './hub-access-type';
 import { isValidHubId, verifyHubCredentials } from './hub-credentials';
 import { HubEventAuditor } from './hub-event-auditor';
-import { type HubTelemetry, parseHubTelemetry } from './hub-telemetry';
+import {
+  type HubLinkRecovery,
+  type HubTelemetry,
+  parseHubTelemetry,
+  parseLinkRecovery,
+} from './hub-telemetry';
 
 /** Evento que acciona el relé del portón o la puerta (solo hubs físicos). */
 export const DOOR_OPEN_EVENT = 'hub:door_open';
@@ -85,7 +90,10 @@ const RATE_LIMITED_EVENTS: ReadonlySet<string> = new Set([
   'hub:error',
 ]);
 
-/** Máximo de `hub:error` + `hub:stateChanged` por hub y ventana; el resto se descarta. */
+/** Una fila de auditoría `HubLinkRecovered` por hub como máximo cada esta ventana. */
+export const HUB_LINK_RECOVERED_AUDIT_INTERVAL_MS = 5 * 60_000;
+
+/** Máximo de `hub:error` +`hub:stateChanged` por hub y ventana; el resto se descarta. */
 export const HUB_EVENT_RATE_LIMIT = 30;
 export const HUB_EVENT_RATE_WINDOW_MS = 60_000;
 
@@ -208,6 +216,8 @@ interface ConnectedHubInfo {
   cfgStorageWarned?: boolean;
   /** Ya se avisó de credenciales con una sola copia o cargadas de la zona legacy (una vez por conexión). */
   cfgCopiesWarned?: boolean;
+  /** Ya se avisó de reinicios de radio que no volvieron a STA (una vez por conexión). */
+  radioResetFailedWarned?: boolean;
   /** Ventana del límite de `hub:error`/`hub:stateChanged`. */
   eventWindow?: { startedAt: number; count: number; warned: boolean };
 }
@@ -319,6 +329,8 @@ export class HubGateway
   private readonly displacements = new Map<string, number[]>();
   /** Última vez que un desplazamiento repetido se escribió en `audit_logs`, por `hubId`. */
   private readonly displacementAudited = new Map<string, number>();
+  /** Última vez que un `link_recovered` se escribió en `audit_logs`, por `hubId`. */
+  private readonly linkRecoveredAudited = new Map<string, number>();
   /**
    * Órdenes `hub:door_open` emitidas y aún sin confirmar ni rechazar, por
    * `<hubId>:<commandId>` (solo el MISMO hub puede cerrarlas). Acotado y con
@@ -581,7 +593,9 @@ export class HubGateway
     } else if (state === 'relay_pulsed') {
       this.settleCommand(hub.hubId, commandId, true);
     }
-    if (state === 'pulse_rejected') {
+    if (state === 'link_recovered') {
+      this.recordLinkRecovered(hub, parseLinkRecovery(data));
+    } else if (state === 'pulse_rejected') {
       // El firmware no accionó el relé: la orden se perdió (anillo de
       // seguridad, enfriamiento u ocupado), no es un cambio de estado normal.
       this.logger.warn(
@@ -594,6 +608,42 @@ export class HubGateway
     }
 
     return { success: true };
+  }
+
+  /**
+   * El módulo recuperó el enlace (radio reiniciada o módulo reiniciado):
+   * `warn` legible con la caída y los contadores, y una fila en `audit_logs`
+   * como máximo cada `HUB_LINK_RECOVERED_AUDIT_INTERVAL_MS` por hub.
+   */
+  private recordLinkRecovered(
+    identity: HubSocketIdentity,
+    recovery: HubLinkRecovery,
+  ): void {
+    const { hubId } = identity;
+    const seconds =
+      recovery.downMs === undefined
+        ? 'n/a'
+        : String(Math.round(recovery.downMs / 1000));
+    const value = (n: number | undefined): string =>
+      n === undefined ? 'n/a' : String(n);
+    this.logger.warn(
+      `Hub ${hubId} recuperó el enlace tras ${seconds} s caído (reinicios de radio=${value(recovery.wifiRecoveries)}, reinicios del módulo seguidos=${value(recovery.linkRebootStreak)}, redes vistas=${value(recovery.lastScanCount)}, motivo de desconexión=${value(recovery.lastDisconnectReason)})`,
+    );
+
+    const now = Date.now();
+    const lastAudited = this.linkRecoveredAudited.get(hubId);
+    if (
+      lastAudited !== undefined &&
+      now - lastAudited < HUB_LINK_RECOVERED_AUDIT_INTERVAL_MS
+    ) {
+      return;
+    }
+    this.linkRecoveredAudited.set(hubId, now);
+    this.eventAuditor.recordLinkRecovered(
+      hubId,
+      this.connectedHubs.get(hubId)?.organizationId ?? null,
+      recovery,
+    );
   }
 
   /** Hub reporta un error o evento crítico. */
@@ -735,6 +785,16 @@ export class HubGateway
       entry.cfgCopiesWarned = true;
       this.logger.warn(
         `Hub ${hubId} reporta cfgSource=${next.cfgSource ?? 'n/a'} cfgCopies=${next.cfgCopies ?? 'n/a'}: una sola copia de sus credenciales o cargadas de la zona que el core puede borrar`,
+      );
+    }
+    if (
+      next.radioResetFailed !== undefined &&
+      next.radioResetFailed > 0 &&
+      !entry.radioResetFailedWarned
+    ) {
+      entry.radioResetFailedWarned = true;
+      this.logger.warn(
+        `Hub ${hubId} reporta radioResetFailed=${next.radioResetFailed}: tras reiniciar la radio WiFi el módulo no volvió al modo STA`,
       );
     }
     if (next.cryptoSelfTest === false && previous?.cryptoSelfTest !== false) {
