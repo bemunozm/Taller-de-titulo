@@ -5,13 +5,25 @@
 # requirements.txt` produzca el mismo entorno en una Raspberry Pi limpia.
 # Mantener sincronizado con la lista `dependencies` de pyproject.toml.
 #
-# --- ARM / Raspberry Pi (aarch64) --------------------------------------------
-# En RPi5 / ARM64, `torch` y `torchvision` suelen necesitar un índice de wheels
-# aparte (o los paquetes del sistema). Si `pip install torch` falla en la Pi,
-# instalar torch/torchvision primero desde el índice oficial, por ejemplo:
-#   pip install torch==2.8.0 torchvision==0.23.0 \
-#       --index-url https://download.pytorch.org/whl/cpu
-# y luego `pip install -r requirements.txt` para el resto.
+# --- CPU / ARM64 (Docker, VPS Hetzner CAX, Raspberry Pi) ---------------------
+# Instalación validada en aarch64 (Python 3.11, VPS Neoverse-N1, 2026-12-04):
+#   pip install torch==2.8.0 torchvision==0.23.0 #       --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+#   pip uninstall -y opencv-python          # ver "opencv" abajo
+#   pip install --no-deps --force-reinstall opencv-python-headless==4.11.0.86
+# (lpr/Dockerfile hace exactamente esto.) Con torch ya instalado desde el
+# índice CPU, `pip install -r` lo da por satisfecho ("2.8.0+cpu" cumple ==2.8.0);
+# sin ese paso, en x86_64 PyPI traería torch con CUDA (varios GB).
+#
+# - opencv: ultralytics declara `opencv-python` (con GUI) como dependencia, y
+#   pip lo instala junto a `opencv-python-headless` (ambos escriben `cv2/`). En
+#   un servidor/contenedor se deja SOLO el headless: los dos comandos de arriba.
+# - numpy: ultralytics 8.3.0 exige numpy<2, de ahí numpy==1.26.4 (el mismo que
+#   resolvió la receta de GPU). Subir a numpy 2 exige subir ultralytics (y con
+#   eso torch >= 2.9.1) y revalidar el detector.
+# - av: PyAV 19 pide Python >= 3.12; en 3.11 (Raspberry Pi OS Bookworm, la imagen
+#   Docker) se usa 18.1.1 (marcadores de entorno abajo). Ambas traen ffmpeg
+#   embebido en la wheel (no hace falta ffmpeg del sistema).
 #
 # --- GPU NVIDIA (receta validada 2026-10-20) ---------------------------------
 # La config recomendada de la cámara del portón (detector a 1920, 8 fps) no
@@ -22,7 +34,7 @@
 #       --index-url https://download.pytorch.org/whl/cu128
 #   (verificar: python -c "import torch; print(torch.cuda.get_arch_list())" -> incluye sm_120)
 # con ultralytics==8.3.0 (el de abajo; funciona con torch 2.11). En ese venv pip
-# resolvió numpy 1.26.4 por el `numpy<2` de ultralytics (ver el CONFLICTO abajo).
+# resolvió numpy 1.26.4 por el `numpy<2` de ultralytics (el mismo pin de abajo).
 # En el host del worker: LPR_DEVICE=cuda:0 (el OCR sigue en CPU: LPR_OCR_DEVICE=cpu).
 # Esto NO cambia las versiones fijadas de este archivo: es una instalación aparte.
 #
@@ -38,11 +50,8 @@
 torch==2.8.0
 torchvision==0.23.0
 # YOLO (detector de patentes). 8.3.x es la línea estable madura usada hoy.
-# CONFLICTO CONOCIDO (detectado en Fase 4 · P2, sin resolver): ultralytics 8.3.0
-# declara `numpy<2.0.0`, pero abajo se fija numpy==2.4.4 → `pip install -r`
-# falla con ResolutionImpossible. Además pide `opencv-python` (no headless).
-# Resolverlo exige subir ultralytics (y con eso torch >= 2.9.1) y revalidar el
-# detector; queda como decisión pendiente, no se cambia a ciegas.
+# 8.3.0 declara `numpy<2.0.0` (por eso numpy==1.26.4 abajo) y `opencv-python`
+# (con GUI; ver la nota de ARM arriba: se reemplaza por el headless).
 ultralytics==8.3.0
 # ByteTrack (`model.track(tracker='bytetrack.yaml')`) necesita `lap`; sin él
 # ultralytics lo auto-instala en RUNTIME (pip dentro del worker: frágil y sin
@@ -52,7 +61,8 @@ lapx==0.10.0
 # OpenCV headless (sin GUI) — el requerido en edge/servidor.
 opencv-python-headless==4.11.0.86
 # PyAV: lector RTSP del modo reposo (LPR_REST_MODE; demux sin decodificar + sub-stream).
-av==19.0.2
+av==19.0.2; python_version >= '3.12'
+av==18.1.1; python_version < '3.12'
 # OCR de patentes sobre onnxruntime (modelo cct-s-v1 → requiere fast-plate-ocr >= 1.0).
 fast-plate-ocr[onnx]==1.1.0
 # Runtime ONNX (lo arrastra fast-plate-ocr[onnx]; se fija explícito por reproducibilidad).
@@ -63,7 +73,9 @@ onnxruntime==1.26.0
 huggingface-hub==0.35.3
 
 # --- Utilidades base ---------------------------------------------------------
-numpy==2.4.4
+# 1.26.4: ultralytics 8.3.0 exige numpy<2 (la 1.26.x es la última con wheels para
+# Python 3.9-3.12 en aarch64 y x86_64).
+numpy==1.26.4
 # 12.3.0: corrige vulnerabilidades publicadas de 12.2.x (Fase 4 · P2).
 Pillow==12.3.0
 requests==2.33.1

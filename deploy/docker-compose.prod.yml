@@ -143,7 +143,10 @@ services:
       dockerfile: lpr/Dockerfile
     image: vigilia-lpr:local
     restart: unless-stopped
-    mem_limit: ${LPR_MEM_LIMIT:-3g}
+    # One process per mode (patente / guardia) hosts every camera of that mode;
+    # measured ~3.1 GB for 4+4 HD cameras on the CAX21.
+    mem_limit: ${LPR_MEM_LIMIT:-5g}
+    stop_grace_period: 30s
     depends_on:
       backend:
         condition: service_healthy
@@ -163,8 +166,7 @@ services:
       LOG_LEVEL: ${LPR_LOG_LEVEL:-INFO}
     volumes:
       - lpr-detections:/app/lpr/detecciones
-      - lpr-logs:/app/logs
-      - hf-cache:/root/.cache
+      - lpr-logs:/app/lpr/logs
     networks:
       - vigilia
     logging: *default-logging
@@ -181,4 +183,3 @@ volumes:
   hub-firmware:
   lpr-detections:
   lpr-logs:
-  hf-cache:

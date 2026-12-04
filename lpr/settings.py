@@ -65,13 +65,30 @@ class Settings(BaseSettings):
     LPR_SUPERVISOR_RESTART_WINDOW_SECONDS: float = Field(300.0, gt=0)
     LPR_SUPERVISOR_BACKOFF_BASE_SECONDS: float = Field(2.0, gt=0)
     LPR_SUPERVISOR_BACKOFF_MAX_SECONDS: float = Field(60.0, gt=0)
-    # Límite duro de procesos worker concurrentes que el manager acepta arrancar.
+    # Límite duro de CÁMARAS (workers) concurrentes que el manager acepta registrar,
+    # sumando los dos modos. Ya no cuenta procesos: hay UN proceso por modo
+    # (`patente` y `guardia`) y cada cámara es un hilo dentro de él (lpr/mode_host.py).
     LPR_MAX_PROCS: int = Field(8, ge=1)
-    # Hilos del ThreadPoolExecutor DENTRO de cada proceso worker (no confundir
-    # con LPR_MAX_PROCS, que cuenta procesos). Declarada acá porque Settings
+    # Hilos del ThreadPoolExecutor DENTRO de cada worker de cámara (no confundir
+    # con LPR_MAX_PROCS, que cuenta cámaras). Declarada acá porque Settings
     # rechaza variables extra del .env; antes los workers la leían de os.environ
     # y ponerla en el .env impedía arrancar.
     LPR_MAX_WORKERS: int = Field(1, ge=1)
+    # Hilos de cálculo POR INFERENCIA (torch intra-op, OpenCV, BLAS/OpenMP y el
+    # intra-op de onnxruntime del OCR). Con varias cámaras infiriendo a la vez en el
+    # mismo proceso, dejar que cada llamada use varios núcleos solo sobresuscribe la
+    # CPU: medido en 4 vCPU Neoverse-N1 con 4 cámaras, 1 hilo da +35 % de fps totales
+    # que 2 o 4, y con una sola cámara la latencia por cuadro es la misma. Sube a 2+
+    # solo si hay pocas cámaras y núcleos de sobra. El manager lo exporta como
+    # OMP_NUM_THREADS/MKL_NUM_THREADS/OPENBLAS_NUM_THREADS al lanzar el proceso (sin
+    # pisar lo que defina el operador) y el proceso lo aplica a torch/OpenCV/ORT.
+    LPR_INFERENCE_THREADS: int = Field(1, ge=1, le=64)
+    # Puerto base (loopback, NO se publica) del canal de control entre el manager y
+    # cada proceso por modo: patente = base, guardia = base + 1.
+    LPR_HOST_CONTROL_PORT_BASE: int = Field(8100, ge=1024, le=65000)
+    # Tiempo máximo (s) que un proceso por modo espera a que sus cámaras liberen las
+    # patentes pendientes al detenerse; el manager le da un margen extra antes de matarlo.
+    LPR_HOST_STOP_TIMEOUT_SECONDS: float = Field(8.0, gt=0, le=120)
 
     # LPR worker
     LPR_RTSP_URL: Optional[str] = None

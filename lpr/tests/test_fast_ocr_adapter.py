@@ -102,3 +102,40 @@ def test_modelo_real_no_lanza_y_devuelve_str():
     assert isinstance(res.text, str) and '_' not in res.text
     assert 0.0 <= res.confidence <= 1.0
     assert len(res.char_confidences) in (0, len(res.text))
+
+
+def _fake_ocr_modules(monkeypatch):
+    """`fast_plate_ocr` y `onnxruntime` dobles: registran con que opciones se crea el modelo."""
+    import sys
+    import types
+
+    created = {}
+
+    class SessionOptions:
+        intra_op_num_threads = 0
+
+    class LicensePlateRecognizer:
+        def __init__(self, model_name, **kwargs):
+            created['model'], created['kwargs'] = model_name, kwargs
+
+    ort = types.ModuleType('onnxruntime')
+    ort.SessionOptions = SessionOptions
+    ocr = types.ModuleType('fast_plate_ocr')
+    ocr.LicensePlateRecognizer = LicensePlateRecognizer
+    monkeypatch.setitem(sys.modules, 'onnxruntime', ort)
+    monkeypatch.setitem(sys.modules, 'fast_plate_ocr', ocr)
+    return created
+
+
+def test_intra_op_threads_se_pasan_como_sess_options(monkeypatch):
+    created = _fake_ocr_modules(monkeypatch)
+    ocr = FastPlateOCR(device='cpu', intra_op_threads=1)
+    assert ocr._inst is not None
+    assert created['kwargs']['device'] == 'cpu'
+    assert created['kwargs']['sess_options'].intra_op_num_threads == 1
+
+
+def test_sin_tope_de_hilos_el_modelo_se_crea_como_siempre(monkeypatch):
+    created = _fake_ocr_modules(monkeypatch)
+    FastPlateOCR(device='cpu')
+    assert created['kwargs'] == {'device': 'cpu'}

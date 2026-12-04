@@ -30,7 +30,8 @@ LOG_DIR = Path(__file__).resolve().parent.parent / 'logs'
 _NOISY_LOGGERS = ('urllib3', 'urllib3.connectionpool', 'ultralytics')
 
 
-def configure_logging(component: str, camera_id: Optional[str] = None, add_console: bool = True) -> logging.Logger:
+def configure_logging(component: str, camera_id: Optional[str] = None, add_console: bool = True,
+                      include_thread: bool = False) -> logging.Logger:
     """Configura el logger raíz con rotación acotada y devuelve el logger.
 
     `component` identifica el proceso ('manager' o 'worker'); si se pasa
@@ -43,6 +44,10 @@ def configure_logging(component: str, camera_id: Optional[str] = None, add_conso
     bootstrap acotado (ver `api/manager.py`); duplicar ahí todas las líneas
     de log (no solo las de arranque) reintroduciría el crecimiento sin cota
     que esta fase busca eliminar.
+
+    `include_thread=True` agrega el nombre del hilo a cada linea: el proceso
+    compartido por modo (`lpr/mode_host.py`) aloja varias camaras y cada una corre en
+    hilos `cam-<id>` / `frames-<id>_N`, que es como se distingue de quien es cada linea.
     """
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -53,7 +58,10 @@ def configure_logging(component: str, camera_id: Optional[str] = None, add_conso
     root = logging.getLogger()
     root.setLevel(level)
 
-    fmt = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    line = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    if include_thread:
+        line = '%(asctime)s - [%(threadName)s] - %(name)s - %(levelname)s - %(message)s'
+    fmt = logging.Formatter(line)
 
     # Idempotente: si ya se configuró este proceso (p.ej. tests que llaman
     # configure_logging más de una vez), no duplicar handlers.

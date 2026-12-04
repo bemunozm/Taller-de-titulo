@@ -2,7 +2,7 @@
 # lpr — dependencias para CORRER LOS TESTS en CI (Fase 4 · P8.C)
 # =============================================================================
 # Por qué existe: `requirements.txt` (runtime del edge) hoy NO es instalable
-# (ultralytics 8.3.0 exige numpy<2 y se fija numpy==2.4.4; ver el comentario
+# (ultralytics 8.3.0 exige numpy<2 y se fija numpy==1.26.4; ver el comentario
 # ahí) y además arrastra torch/torchvision/onnxruntime (cientos de MB). Los
 # tests no los necesitan: `tests/test_worker_dedupe.py` y
 # `tests/test_guardian_zones_auth.py` reemplazan `ultralytics` y
@@ -21,7 +21,7 @@
 # =============================================================================
 
 # --- Compartidas con requirements.txt (mismas versiones) ---------------------
-numpy==2.4.4
+numpy==1.26.4
 opencv-python-headless==4.11.0.86
 Pillow==12.3.0
 requests==2.33.1

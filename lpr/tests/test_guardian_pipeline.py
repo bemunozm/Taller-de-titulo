@@ -275,3 +275,18 @@ def test_heartbeat_reports_and_resets_counters(guardian_module, monkeypatch, cap
     line = next(r.getMessage() for r in caplog.records if 'HEARTBEAT' in r.getMessage())
     assert 'cuda:0' in line and '25.0 ms' in line and 'captura 1.97 fps' in line
     assert (worker._reads, worker._inferences, worker._inference_ms) == (0, 0, 0.0)
+
+
+def test_request_stop_termina_el_bucle_de_captura(guardian_module, monkeypatch):
+    worker = make_worker(guardian_module, monkeypatch)
+    reads = []
+
+    class _Cap:
+        def read(self):
+            reads.append(1)
+            if len(reads) == 3:
+                worker.request_stop()
+            return True, np.zeros((48, 64, 3), dtype=np.uint8)
+
+    worker.start_capture_loop(_Cap())  # vuelve en vez de colgarse
+    assert len(reads) == 3

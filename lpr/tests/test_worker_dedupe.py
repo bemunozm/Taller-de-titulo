@@ -392,3 +392,23 @@ def test_cambiar_sample_fps_reconfigura_el_mismo_tracker_sin_recargar_el_modelo(
     assert tracker._model is model and model.predictor.trackers[0] is byte
     assert (byte.args.track_buffer, byte.max_time_lost, byte.frame_id) == (12, 12, 0)
     assert tracker.sample_fps == 4.0
+
+
+def test_request_stop_termina_el_bucle_de_captura_sin_excepcion(worker, backend, monkeypatch):
+    """El proceso compartido por modo detiene una camara en caliente (hilo): el bucle
+    debe salir solo tras `request_stop`, sin SystemExit ni KeyboardInterrupt."""
+    import signal
+    monkeypatch.setattr(signal, "signal", lambda *a, **k: None)
+    worker.start_settings_sync = lambda *a, **k: None
+    worker.cfg.poll_interval = 1.0
+    reads = []
+
+    class _Cap:
+        def read(self):
+            reads.append(1)
+            if len(reads) == 3:
+                worker.request_stop()
+            return True, np.zeros((48, 64, 3), dtype=np.uint8)
+
+    worker.start_capture_loop(_Cap())  # vuelve en vez de colgarse
+    assert len(reads) == 3

@@ -1,0 +1,44 @@
+# Ignorado por `docker build -f lpr/Dockerfile .` (BuildKit usa <Dockerfile>.dockerignore
+# en lugar del .dockerignore de la raiz, que queda libre para otros servicios).
+# Contexto = raiz del repo: solo se necesita lpr/.
+
+# Todo lo que no es del servicio lpr
+/*
+!/lpr
+
+# Datos de ejecucion / personales (Ley 21.719): nunca dentro de la imagen
+lpr/detecciones
+lpr/logs
+lpr/test_video
+lpr/eval-data
+lpr/crops
+lpr/frames
+
+# Videos y salidas de evaluacion
+**/*.mp4
+**/*.mkv
+**/*.avi
+**/*.mov
+lpr/**/replay-*.json
+
+# Modelos: se descargan al construir (con sha256), no se copian del equipo
+**/*.pt
+
+# Secretos y entornos locales (solo se versiona .env.example)
+**/.env
+**/.env.*
+!**/.env.example
+
+# Entornos y caches
+**/.venv
+**/venv
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.egg-info
+**/.pytest_cache
+**/.codegraph
+
+# No hacen falta en runtime
+lpr/Dockerfile
+lpr/Dockerfile.dockerignore
