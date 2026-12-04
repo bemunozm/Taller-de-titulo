@@ -156,8 +156,14 @@ services:
       WORKER_MANAGER_HOST: 0.0.0.0
       WORKER_MANAGER_PORT: "8000"
       LPR_SERVICE_API_KEY: ${LPR_SERVICE_API_KEY:?LPR_SERVICE_API_KEY is required (issue it after the first admin exists, see README)}
-      LPR_MAX_PROCS: ${LPR_MAX_PROCS:-2}
+      # Counts CAMERAS (all modes), not processes, since one process hosts a mode.
+      LPR_MAX_PROCS: ${LPR_MAX_PROCS:-8}
       LPR_MAX_WORKERS: ${LPR_MAX_WORKERS:-1}
+      # Torch/OpenCV/ONNX threads per process; 1 measured best with several cameras.
+      LPR_INFERENCE_THREADS: ${LPR_INFERENCE_THREADS:-1}
+      # Rest mode: watch the substream and only decode the HD stream on motion.
+      # Required on a CPU-only host (continuous 1920 px LPR does not fit).
+      LPR_REST_MODE: ${LPR_REST_MODE:-true}
       LPR_OCR_DEVICE: ${LPR_OCR_DEVICE:-cpu}
       LPR_DETECTOR_IMGSZ: ${LPR_DETECTOR_IMGSZ:-640}
       LPR_DRY_RUN: ${LPR_DRY_RUN:-false}
