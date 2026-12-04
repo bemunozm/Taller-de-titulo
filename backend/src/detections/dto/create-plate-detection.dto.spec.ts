@@ -1,5 +1,38 @@
 import { BadRequestException, ValidationPipe } from '@nestjs/common';
-import { CreatePlateDetectionDto } from './create-plate-detection.dto';
+import { existsSync, readFileSync } from 'fs';
+import { dirname, join } from 'path';
+import {
+  CreatePlateDetectionDto,
+  META_TRACK_VEHICLE_IDS_MAX,
+} from './create-plate-detection.dto';
+
+/**
+ * Contrato compartido de `meta.track` (`contracts/plate-track-meta.json`, en
+ * la raíz del repo): el worker LPR prueba contra el mismo archivo que no emite
+ * claves fuera de él. Una clave desconocida acá es un 400 que pierde la patente.
+ */
+interface TrackContract {
+  keys: string[];
+  vehicleIdsMax: number;
+  example: Record<string, unknown>;
+}
+
+function findContractFile(): string {
+  let dir = __dirname;
+  for (;;) {
+    const candidate = join(dir, 'contracts', 'plate-track-meta.json');
+    if (existsSync(candidate)) return candidate;
+    const parent = dirname(dir);
+    if (parent === dir) {
+      throw new Error('No se encontró contracts/plate-track-meta.json');
+    }
+    dir = parent;
+  }
+}
+
+const trackContract = JSON.parse(
+  readFileSync(findContractFile(), 'utf8'),
+) as TrackContract;
 
 const pipe = new ValidationPipe({
   whitelist: true,
@@ -123,6 +156,41 @@ describe('CreatePlateDetectionDto (meta.direction_source / track.vehicle_id)', (
         ...BASE,
         meta: { track: { ...TRACK, vehicle_id: vehicleId } },
       }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('acepta el meta.track completo que emite el worker (contrato compartido)', async () => {
+    const dto = await validate({ ...BASE, meta: { track: trackContract.example } });
+
+    expect(dto.meta?.track).toEqual(trackContract.example);
+    expect(Object.keys(trackContract.example).sort()).toEqual(
+      [...trackContract.keys].sort(),
+    );
+  });
+
+  it('vehicle_ids: hasta el tope del contrato sí, uno más no', async () => {
+    expect(META_TRACK_VEHICLE_IDS_MAX).toBe(trackContract.vehicleIdsMax);
+    const ids = Array.from({ length: META_TRACK_VEHICLE_IDS_MAX }, (_, i) => i);
+    await expect(
+      validate({ ...BASE, meta: { track: { ...TRACK, vehicle_ids: ids } } }),
+    ).resolves.toBeDefined();
+    await expect(
+      validate({
+        ...BASE,
+        meta: { track: { ...TRACK, vehicle_ids: [...ids, 1] } },
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it.each([
+    ['settled texto', { settled: 'true' }],
+    ['vehicle_uid negativo', { vehicle_uid: -1 }],
+    ['vehicle_ids con decimal', { vehicle_ids: [1.5] }],
+    ['vehicle_ids con negativo', { vehicle_ids: [-1] }],
+    ['vehicle_ids que no es arreglo', { vehicle_ids: 7 }],
+  ])('rechaza track con %s', async (_name, extra) => {
+    await expect(
+      validate({ ...BASE, meta: { track: { ...TRACK, ...extra } } }),
     ).rejects.toThrow(BadRequestException);
   });
 

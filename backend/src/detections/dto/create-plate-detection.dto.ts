@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsNumber, IsArray, IsIn, IsInt, IsObject, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsString, IsOptional, IsNumber, IsArray, IsBoolean, IsIn, IsInt, IsObject, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 
@@ -11,6 +11,13 @@ import {
 
 export const PLATE_DIRECTIONS = PASSAGE_DIRECTIONS;
 export type PlateDirection = PassageDirection;
+
+/**
+ * Tope de `meta.track.vehicle_ids`. El worker lo recorta al mismo largo
+ * (`MAX_VEHICLE_RAW_IDS_META` en `lpr/processor/plate_tracker.py`): la
+ * validación rechaza campos desconocidos, así que el contrato va en ambos lados.
+ */
+export const META_TRACK_VEHICLE_IDS_MAX = 64;
 
 /** Resumen del seguimiento + voto que confirmó la lectura (worker LPR). */
 export class MetaTrackDto {
@@ -44,6 +51,33 @@ export class MetaTrackDto {
   @Max(2147483647)
   @ApiPropertyOptional({ description: 'Id del track del vehículo (ByteTrack) en el worker', example: 7 })
   vehicle_id?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  @ApiPropertyOptional({
+    description: 'El texto ganador se asentó por voto del vehículo (sin esperar el plazo)',
+    example: false,
+  })
+  settled?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  @ApiPropertyOptional({ description: 'Id canónico del vehículo en el worker', example: 7 })
+  vehicle_uid?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(META_TRACK_VEHICLE_IDS_MAX)
+  @IsInt({ each: true })
+  @Min(0, { each: true })
+  @Max(2147483647, { each: true })
+  @ApiPropertyOptional({
+    description: 'Ids crudos de ByteTrack que el worker fusionó en este vehículo',
+    example: [7, 12],
+  })
+  vehicle_ids?: number[];
 }
 
 class MetaPlateDto {
