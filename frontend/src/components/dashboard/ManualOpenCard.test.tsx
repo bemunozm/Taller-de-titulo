@@ -88,7 +88,9 @@ describe('ManualOpenCard', () => {
     await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
 
     await waitFor(() =>
-      expect(toastMock.warning).toHaveBeenCalledWith('El módulo de la puerta no está conectado'),
+      expect(toastMock.warning).toHaveBeenCalledWith(
+        'El módulo del portón no está conectado. Intenta de nuevo en un momento.',
+      ),
     )
     expect(toastMock.success).not.toHaveBeenCalled()
   })
