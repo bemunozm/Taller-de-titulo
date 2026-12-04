@@ -1,0 +1,43 @@
+# /etc/vigilia-relay/iot-bridge.conf  (600 root)
+#
+# Puente IoT OPCIONAL: AP Wi-Fi para los modulos ESP32 del porton y la puerta
+# + puente nginx hacia el backend. Si este archivo NO existe, install.sh no
+# hace nada de esto (y apaga el Wi-Fi, como siempre). Ver README, "Puente IoT".
+#
+# Formato CLAVE=valor, una por linea, sin comillas. Las claves desconocidas
+# abortan el instalador antes de tocar nada.
+#
+#   sudo install -m 600 -o root -g root /opt/vigilia-relay/iot-bridge.conf.example /etc/vigilia-relay/iot-bridge.conf
+#   sudo nano /etc/vigilia-relay/iot-bridge.conf
+#   sudo bash /opt/vigilia-relay/install.sh
+
+# Backend al que se reenvia: esquema://host[:puerto], sin ruta. Obligatorio.
+#   Por Tailscale: la IP 100.x de la maquina del backend.
+#   Hacia el VPS:  https://api.tu-dominio.cl  (se verifica el certificado)
+#   http:// solo vale hacia Tailscale (100.64.0.0/10, *.ts.net), redes privadas o loopback:
+#   hacia cualquier otro host se exige https:// (el secreto del modulo no viaja en claro).
+# Para cambiar de uno a otro: edita esta linea y vuelve a correr install.sh.
+# Descomenta y pon el tuyo (sin valor, el instalador aborta a proposito):
+# IOT_UPSTREAM=http://100.64.0.10:3000
+
+# ATENCION: los modulos ESP32 quedan SELLADOS con este SSID, esta clave y esta
+# direccion. Si cambian, los modulos no vuelven a conectarse y no hay forma de
+# reconfigurarlos sin reflashearlos. Si la Pi ya tiene el AP (instalacion
+# manual), usa EXACTAMENTE los mismos valores.
+IOT_SSID=Vigilia-IoT
+
+# Archivo (600 root) con la clave WPA2, UNA linea, 24 a 63 caracteres. La clave
+# nunca va en este archivo ni en el repo. Para crearla:
+#   sudo sh -c 'umask 077; openssl rand -base64 33 | tr -d "\n" > /etc/vigilia-relay/iot-psk'
+IOT_PSK_FILE=/etc/vigilia-relay/iot-psk
+
+# IP de la Pi en el AP (con prefijo). Los modulos solo conocen esta IP.
+IOT_ADDRESS=10.42.0.1/24
+
+# Puerto del puente en esa IP (1024-65535).
+IOT_LISTEN_PORT=8080
+
+# Opcionales. Sin valor, no se tocan (el AP elige el canal y el pais ya esta puesto).
+# IOT_CHANNEL=6        (1-11; los ESP32 son 2,4 GHz)
+# IOT_COUNTRY=CL       (si el Wi-Fi no tiene pais, el AP no levanta)
+# IOT_IFACE=wlan0

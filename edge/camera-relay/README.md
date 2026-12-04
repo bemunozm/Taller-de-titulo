@@ -21,8 +21,9 @@ DS-7616NI-K2/16P     RTSP :554                RTSP :8554 (solo tailnet)         
 | `vigilia_relay.py` | CLI `vigilia-relay` (Python 3 stdlib). Se instala en `/usr/local/bin/vigilia-relay`. |
 | `netwatch.sh` | Vigilante de red (timer cada 3 min). |
 | `relay.env.example`, `cameras.conf.example` | Plantillas de `/etc/vigilia-relay/`. |
-| `systemd/` | `vigilia-relay.service` (MediaMTX endurecido), `vigilia-relay-netwatch.{service,timer}` y `vigilia-relay-follow-nvr.{service,timer}` (sigue la IP del NVR por su MAC). |
-| `system/` | Drop-ins: watchdog, journald, unattended-upgrades (`52vigilia-relay`) y rpi-swap. |
+| `systemd/` | `vigilia-relay.service` (MediaMTX endurecido), `vigilia-relay-netwatch.{service,timer}` y `vigilia-relay-follow-nvr.{service,timer}` (sigue la IP del NVR por su MAC); con el puente IoT, `vigilia-iot-nginx.service` y `vigilia-iot-firewall.service`. |
+| `system/` | Drop-ins: watchdog, journald, unattended-upgrades (`52vigilia-relay`) y rpi-swap; plantillas del [puente IoT](#puente-iot-opcional) (`iot-nginx.conf.tmpl`, `iot-firewall.nft.tmpl`). |
+| `iot-bridge.conf.example` | Plantilla de `/etc/vigilia-relay/iot-bridge.conf`: activa el [puente IoT](#puente-iot-opcional) (AP Wi-Fi de los módulos ESP32 + nginx + nftables). Opcional. |
 | `tailscale-acl.example.hujson` | Política del tailnet (tags, SSH `check`, tests). |
 | `tests/`, `e2e/` | Pytest (incluye el contract test con MediaMTX real) y E2E en Windows con NVR falso. No van a la Pi. |
 
@@ -433,6 +434,10 @@ journalctl -u vigilia-relay-update -f
 - Al pasar de la 0.3.0 a la 0.3.1, el primer `apply` reinicia MediaMTX una vez
   (cambió la cabecera del drop-in de la red permitida, que ya no lleva la
   versión del kit). Después, las actualizaciones no lo reinician.
+- **0.4.0** agrega el [puente IoT](#puente-iot-opcional), opcional: sin
+  `/etc/vigilia-relay/iot-bridge.conf` el instalador no cambia nada. Si la Pi ya
+  tiene el AP de los módulos armado a mano, **crea ese archivo antes** de
+  actualizar (si no, `install.sh` aborta en vez de apagar el Wi-Fi).
 - Sin Internet en la Pi: deja `mediamtx_v1.15.2_linux_arm64.tar.gz` junto a
   `install.sh`. Igual se verifican el SHA256 del tar y el del binario.
 
@@ -676,7 +681,239 @@ identidad Tailscale del nodo.
 | Mucha latencia | Tailscale por DERP (sin conexión directa) | `tailscale ping vigilia-relay` dice "via DERP": revisa que la red permita UDP saliente (41641) |
 | `get_throttled` ≠ 0x0 | Bajo voltaje (bit 0/16) o temperatura (bit 3/19) | Fuente oficial de 2,5 A; ventilación |
 | La Pi se reinicia sola | netwatch (más de 30 min sin red) o el watchdog | `journalctl -b -1 -u vigilia-relay-netwatch`; `journalctl -b -1 -p warning` |
-| Hace falta el Wi-Fi | `install.sh` lo apagó (`dtoverlay=disable-wifi`) | Borra esa línea de `/boot/firmware/config.txt` y `sudo reboot` (y configura el Wi-Fi con `nmtui`) |
+| Hace falta el Wi-Fi | `install.sh` lo apagó (`dtoverlay=disable-wifi`) | Borra esa línea de `/boot/firmware/config.txt` y `sudo reboot` (y configura el Wi-Fi con `nmtui`). Para el AP de los módulos ESP32 no hace falta: ver [Puente IoT](#puente-iot-opcional) |
+| `install.sh`: `Falta /etc/vigilia-relay/iot-bridge.conf pero existe el perfil 'vigilia-iot'` | La Pi tiene el AP de los módulos y se corrió el instalador sin la config del puente | Créala ([Puente IoT](#puente-iot-opcional)); `VIGILIA_RELAY_IOT_DISABLE=1` solo si quieres quitar el puente a propósito |
+| `install.sh`: `El perfil 'vigilia-iot' del AP ya existe y difiere` | `iot-bridge.conf` no coincide con el AP actual (SSID, clave o dirección) | Corrige el archivo para que coincida; no cambies el AP sin reflashear los módulos ([Puente IoT](#no-cambies-el-ssid-la-clave-ni-la-dirección)) |
+| Los módulos no conectan tras reiniciar la Pi | El AP o nginx no subieron | [Verificar desde la Pi](#verificar-desde-la-pi); `journalctl -u vigilia-iot-nginx -n 50` |
+
+## Puente IoT (opcional)
+
+La misma Pi puede ser el puente de los **módulos ESP32 que abren el portón y la
+puerta**: levanta una red Wi-Fi propia (`Vigilia-IoT`) y reenvía solo lo que los
+módulos necesitan al backend. Es **opt-in**: sin `/etc/vigilia-relay/iot-bridge.conf`
+el instalador no hace nada de esto (y apaga el Wi-Fi, como siempre).
+
+```
+ESP32 ──WPA2──> wlan0 (AP, 10.42.0.1)          Pi                       backend
+ Vigilia-IoT     nginx 10.42.0.1:8080 ──> /socket.io/ , /api/v1/hubs/firmware/ ──> http://100.x.y.z:3000 (Tailscale)
+                 todo lo demás: 404                                        └─> https://api.tu-dominio.cl (VPS)
+```
+
+Qué instala `install.sh` cuando el archivo existe:
+
+| Pieza | Detalle |
+|---|---|
+| AP | Perfil NetworkManager `vigilia-iot` (modo `ap`, `ipv4.method shared`, WPA2-PSK/CCMP, `ap-isolation`, sin IPv6, autoconnect con prioridad). Un archivo `.nmconnection` 600 escrito sin pasar la clave por argumentos de proceso. |
+| Puente | `vigilia-iot-nginx.service`: una instancia **propia** de nginx (`/etc/vigilia-iot-bridge/nginx.conf`), sin root, que escucha **solo** en `10.42.0.1:8080` (no en eth0 ni tailscale0). Reenvía `/socket.io/` (polling y WebSocket) y `/api/v1/hubs/firmware/`; el resto responde 404. Sobrescribe `X-Forwarded-For`/`X-Real-IP` con la IP real del módulo y quita las cabeceras de IP falsificables; `X-Hub-Id`/`X-Hub-Secret` pasan y **no se registran** (sin `access_log`). Con `https://` verifica el certificado contra las CA del sistema. Reintenta solo cada 5 s si el Wi-Fi tarda en dar la IP. El `nginx.service` de la distro queda apagado y enmascarado. |
+| Firewall | UFW: en `wlan0` solo 67/udp (DHCP) y el puerto del puente, más `route deny` explícito. Y `vigilia-iot-firewall.service`, una tabla nftables `inet vigilia_iot` (ver abajo). |
+| Wi-Fi | **No** se aplica `dtoverlay=disable-wifi` (Bluetooth sigue apagado) y la limpieza de perfiles Wi-Fi de `install.sh` conserva el de `vigilia-iot` (cualquier otro perfil Wi-Fi se sigue borrando). |
+
+### Por qué hay una tabla nftables además de UFW
+
+El modo `shared` de NetworkManager activa `net.ipv4.ip_forward`, levanta un
+dnsmasq (DNS en el 53) y agrega su propio NAT; y `tailscaled` pone `ts-forward`
+**primero** en FORWARD, con ACCEPT para todo lo que sale por `tailscale0`. Las
+reglas de UFW no controlan nada de eso. En nftables basta que **una** cadena del
+mismo hook haga `drop`, así que `vigilia_iot` (prioridad -10, se carga antes que
+la red) deja a la WLAN sin reenvío hacia eth0, tailscale0 ni Internet (IPv4 e
+IPv6) y a la Pi solo le llegan DHCP y el puente. Se probó con namespaces: **sin**
+la tabla, un cliente de la WLAN llegaba a la LAN y a otros puertos de la Pi; **con**
+ella, no.
+
+### Instalación
+
+```bash
+# 1. La clave del AP: un archivo 600 de root, una línea, 24 a 63 caracteres (nunca en el repo).
+sudo sh -c 'umask 077; openssl rand -base64 33 | tr -d "\n" > /etc/vigilia-relay/iot-psk'
+
+# 2. La configuración (600 root). Edita IOT_UPSTREAM (obligatorio) y revisa el resto.
+sudo install -m 600 -o root -g root /opt/vigilia-relay/iot-bridge.conf.example /etc/vigilia-relay/iot-bridge.conf
+sudo nano /etc/vigilia-relay/iot-bridge.conf
+
+# 3. Instalar (o actualizar el kit: ver "Actualizar el kit"). Idempotente.
+sudo bash /opt/vigilia-relay/install.sh
+```
+
+`iot-bridge.conf` es `CLAVE=valor` (sin comillas; nunca se ejecuta). Todo se valida
+**antes de tocar nada** y una clave mal escrita aborta:
+
+| Clave | Default | Notas |
+|---|---|---|
+| `IOT_UPSTREAM` | — (obligatoria) | `http://100.x.y.z:3000` (Tailscale) o `https://api.tu-dominio.cl`. Solo `esquema://host[:puerto]`. **`http://` solo hacia una IP de Tailscale (100.64.0.0/10), privada (10/8, 172.16/12, 192.168/16), loopback o un nombre `*.ts.net`**; hacia cualquier otro host se exige `https://`, porque el secreto del módulo (`X-Hub-Secret`, también en el CONNECT de socket.io y en la descarga OTA) viajaría en claro. Esquema y host se normalizan a minúsculas. |
+| `IOT_SSID` | `Vigilia-IoT` | 1-32 caracteres `[A-Za-z0-9._-]`. |
+| `IOT_PSK_FILE` | `/etc/vigilia-relay/iot-psk` | 600 root, una línea de 24-63 caracteres. La clave **no** puede ir en este archivo. |
+| `IOT_ADDRESS` | `10.42.0.1/24` | Red privada, prefijo /16-/29, sin solaparse con la de eth0. |
+| `IOT_LISTEN_PORT` | `8080` | 1024-65535. |
+| `IOT_IFACE` | `wlan0` | |
+| `IOT_CHANNEL` | (no se toca) | 1-11 (los ESP32 son 2,4 GHz). |
+| `IOT_COUNTRY` | (no se toca) | Si el Wi-Fi no tiene país, el AP no levanta (`CL`). |
+
+### No cambies el SSID, la clave ni la dirección
+
+Los módulos ESP32 **quedan sellados** con `Vigilia-IoT`, su clave y
+`10.42.0.1:8080`: no hay forma de reconfigurarlos sin reflashearlos. Si la Pi
+pierde esa red, el portón deja de abrir desde la app. Por eso `install.sh`:
+
+- **nunca cambia** SSID, clave ni dirección de un AP que ya existe: si el perfil
+  `vigilia-iot` difiere de `iot-bridge.conf`, **aborta antes de tocar nada** y lista
+  qué difiere (sin mostrar claves). Solo con `VIGILIA_RELAY_IOT_FORCE=1` lo
+  reescribe (guarda el anterior en `/etc/vigilia-iot-bridge/vigilia-iot.nmconnection.prev`
+  y, si el AP nuevo no levanta, lo restaura y aborta);
+- aplica ajustes menores (`ap-isolation`, cifrado, IPv6, prioridad) **sin reiniciar
+  el AP** (un reinicio corta a los módulos): quedan guardados y rigen en el
+  próximo reinicio del AP o de la Pi. Si lo que queda pendiente es
+  `ap-isolation`, el instalador termina con un aviso destacado y el comando
+  exacto (ver [Aislamiento entre clientes](#aislamiento-entre-clientes-ap-isolation-efectivo));
+- **un AP sano nunca se activa, reinicia ni recrea** sin `VIGILIA_RELAY_IOT_FORCE=1`:
+  solo se activa si se crea el perfil, con `FORCE`, o si NetworkManager confirma
+  que está **inactivo** (si `nmcli` no responde, no se toca). Tampoco se cambia
+  el país del Wi-Fi con el AP activo salvo `FORCE`;
+- si el AP existe y **falta** `iot-bridge.conf`, **aborta** en vez de apagar el
+  Wi-Fi y borrar el perfil (para quitar el puente a propósito:
+  `VIGILIA_RELAY_IOT_DISABLE=1`).
+
+Con `systemd-run` las variables van con `--setenv=VIGILIA_RELAY_IOT_FORCE=1`.
+
+### Migrar la Pi con el puente armado a mano (socat)
+
+La Pi del condominio tiene hoy el AP `vigilia-iot`, el servicio `vigilia-iot-bridge`
+(socat hacia el backend) y reglas de UFW puestas a mano. Con el kit:
+
+1. **Respaldo** (por Tailscale SSH):
+   ```bash
+   sudo cp /etc/NetworkManager/system-connections/vigilia-iot.nmconnection ~/vigilia-iot.nmconnection.bak
+   sudo ufw status numbered > ~/ufw.bak; systemctl cat vigilia-iot-bridge > ~/vigilia-iot-bridge.unit.bak
+   ```
+2. **Los valores actuales, tal cual** (los módulos ya los tienen sellados):
+   ```bash
+   nmcli -g 802-11-wireless.ssid,ipv4.addresses connection show vigilia-iot     # SSID y dirección
+   sudo sh -c 'umask 077; nmcli -s -g 802-11-wireless-security.psk connection show vigilia-iot | tr -d "\n" > /etc/vigilia-relay/iot-psk'
+   systemctl cat vigilia-iot-bridge | grep -i socat                              # el destino actual
+   ```
+3. **`/etc/vigilia-relay/iot-bridge.conf`** con esos valores (`IOT_SSID`, `IOT_ADDRESS`,
+   `IOT_UPSTREAM` = el destino del socat). Si algo no coincide, `install.sh` aborta
+   sin tocar nada.
+4. **Actualiza el kit** ([Actualizar el kit](#actualizar-el-kit-remoto)) y corre `install.sh`. Orden:
+   valida y prueba `nginx -t` y `nft -c` **sin tocar nada**; carga la tabla
+   nftables; deja el AP como está; apaga y enmascara el `nginx.service` de la
+   distro; **detiene el socat y arranca nginx de inmediato** (la ventana sin
+   servicio es de ~1 s: los módulos reconectan solos). Si nginx no escucha en
+   `10.42.0.1:8080`, **vuelve a arrancar el socat** y aborta. Solo con nginx
+   verificado deshabilita el socat (el archivo de la unidad queda).
+5. **Verifica** ([abajo](#verificar-desde-la-pi)) y mira en los logs del backend que los módulos reconectaron.
+6. **Limpieza**, cuando todo ande:
+   ```bash
+   sudo ufw status numbered        # borra las reglas de wlan0 manuales que duplican las del kit
+   sudo rm /etc/systemd/system/vigilia-iot-bridge.service && sudo systemctl daemon-reload
+   ```
+
+### Apuntar el puente al VPS (o a otro backend)
+
+Edita **solo** `IOT_UPSTREAM` y vuelve a correr `install.sh`:
+
+```bash
+sudo sed -i 's#^IOT_UPSTREAM=.*#IOT_UPSTREAM=https://api.tu-dominio.cl#' /etc/vigilia-relay/iot-bridge.conf
+sudo bash /opt/vigilia-relay/install.sh          # valida, y recarga nginx; el AP no se toca
+sudo systemctl restart vigilia-iot-nginx         # fuerza a los módulos a reconectar al destino nuevo
+```
+
+- `reload` no corta las conexiones abiertas: los WebSockets viejos siguen yendo
+  al destino anterior hasta que se cierren; el `restart` los reconecta ya.
+- Con `https://` se verifica el certificado (CA del sistema, hora correcta en la Pi).
+  Un nombre se resuelve **al arrancar/recargar** nginx: si la IP del VPS cambia,
+  `sudo systemctl reload vigilia-iot-nginx`.
+- `nginx -t` resuelve el nombre al validar: sin DNS en ese momento, el instalador aborta
+  sin tocar nada.
+- El backend debe confiar en el proxy (`TRUST_PROXY`) para leer la IP real del módulo
+  en `X-Forwarded-For`.
+
+### Verificar desde la Pi
+
+```bash
+systemctl is-active vigilia-iot-nginx vigilia-iot-firewall      # active / active
+nmcli -t -f NAME,DEVICE connection show --active | grep vigilia-iot   # el AP, activo
+sudo ss -ltnp | grep nginx                                      # SOLO 10.42.0.1:8080
+curl -s -o /dev/null -w '%{http_code}\n' http://10.42.0.1:8080/ # 404 (solo hay 2 rutas)
+curl -s -o /dev/null -w '%{http_code}\n' 'http://10.42.0.1:8080/socket.io/?EIO=4&transport=polling' -H 'X-Hub-Id: x' -H 'X-Hub-Secret: y'  # lo que responda el backend
+sudo nft list table inet vigilia_iot                            # forward y input de la WLAN con drop
+journalctl -u vigilia-iot-nginx -n 30 --no-pager
+```
+
+**Comprobación del aislamiento** (desde un notebook conectado a `Vigilia-IoT` con
+la clave; todo debe **fallar** salvo el puente):
+
+```bash
+curl -m 3 http://10.42.0.1:8080/              # 404: el puente responde
+curl -m 3 http://10.42.0.1:22/                # sin respuesta (SSH cerrado)
+nslookup example.com 10.42.0.1                # sin respuesta (el dnsmasq de NM no se expone)
+ping -c1 -W2 192.168.1.2                      # sin respuesta (la LAN del NVR)
+ping -c1 -W2 1.1.1.1                          # sin respuesta (sin salida a Internet)
+curl -m 3 http://192.168.1.2/                 # sin respuesta
+```
+
+Y por el lado de la Pi, `sudo nft list table inet vigilia_iot` debe mostrar los
+`counter packets N` de los `drop` subiendo al hacer esas pruebas.
+
+### Aislamiento entre clientes (ap-isolation efectivo)
+
+Sin `ap-isolation`, un módulo comprometido puede hacer ARP spoofing a otro de la
+misma WLAN. El archivo del perfil puede decir `ap-isolation=1` y el AP en
+ejecución no aplicarlo (NetworkManager no lo toma hasta reactivar el AP). Para ver
+lo que **corre**, no lo que dice el archivo, NetworkManager expone por D-Bus la
+conexión aplicada al dispositivo (`Device.GetAppliedConnection`); el instalador la
+lee en cada corrida y `iot_report_isolation` la muestra:
+
+```bash
+sudo bash -c 'source /opt/vigilia-relay/install.sh && iot_report_isolation'
+# ap-isolation: ACTIVO en el AP en ejecución                (exit 0)
+# ap-isolation: NO activo en el AP en ejecución (aplica con: ...)   (exit 1)
+# ap-isolation: no se pudo comprobar ...                    (exit 2)
+```
+
+Equivalente a mano (necesita `busctl` y `python3`):
+
+```bash
+dev=$(busctl --json=short call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager GetDeviceByIpIface s wlan0 | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0])')
+busctl --json=short call org.freedesktop.NetworkManager "$dev" org.freedesktop.NetworkManager.Device GetAppliedConnection u 0 \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0].get("802-11-wireless",{}).get("ap-isolation",{}).get("data"))'   # 1 = activo
+```
+
+`nmcli connection show vigilia-iot` y `nmcli -g 802-11-wireless.ap-isolation ...`
+leen el **perfil**, no el AP en ejecución, y `iw` no tiene un lector de esta
+opción: no sirven para esta comprobación.
+
+Si queda pendiente, el instalador lo avisa al final. Aplicarlo **corta a los
+módulos unos segundos** (reconectan solos): hazlo en una ventana de mantenimiento.
+
+```bash
+sudo nmcli connection down vigilia-iot; sudo nmcli connection up vigilia-iot
+```
+
+Para repetir la comprobación de aislamiento de red del apartado anterior y ésta,
+usa el mismo notebook: desde un cliente de la WLAN, el ping a otro cliente debe
+fallar.
+
+### Archivos del puente en la Pi
+
+| Ruta | Permisos | Contenido |
+|---|---|---|
+| `/etc/vigilia-relay/iot-bridge.conf` | 600 root | Configuración (ver arriba). |
+| `/etc/vigilia-relay/iot-psk` | 600 root | Clave WPA2 del AP (una línea). |
+| `/etc/NetworkManager/system-connections/vigilia-iot.nmconnection` | 600 root | Perfil del AP (lleva la clave). |
+| `/etc/vigilia-iot-bridge/nginx.conf`, `firewall.nft` | 644 root | Generados por `install.sh`: no se editan. |
+| `/etc/vigilia-iot-bridge/vigilia-iot.nmconnection.prev` | 600 root | Perfil anterior, solo tras un `FORCE`. |
+
+### Riesgos conocidos
+
+- NetworkManager deja `net.ipv4.ip_forward=1` mientras el AP esté activo. La tabla
+  `vigilia_iot` cubre la WLAN; el reenvío entre eth0 y tailscale0 sigue cerrado
+  por UFW (`deny routed`) y por la ACL de Tailscale.
+- Si el Wi-Fi tarda en dar la IP del AP al arrancar, el puente no sirve hasta que
+  aparezca (nginx reintenta cada 5 s); los módulos reconectan solos.
+- Un `restart` del AP (`nmcli connection down/up vigilia-iot`, `systemctl restart
+  NetworkManager`) corta a los módulos unos segundos.
+- Sin `MemoryDenyWriteExecute` en la unidad de nginx (no se verificó con el nginx de
+  la distro en la Pi); el resto del endurecimiento se probó con systemd real.
 
 ## Botón de apagado (opcional, solo documentado)
 
@@ -781,9 +1018,16 @@ El job `camera-relay` de `.github/workflows/ci.yml` corre:
 - pytest en 3.11 (Bookworm) y 3.13 (Trixie), con el binario `linux_amd64`
   verificado por SHA256;
 - shellcheck y `bash -n`;
-- `systemd-analyze security`: `--threshold=20` para el relay y
-  `--threshold=30` para netwatch y follow-nvr.
+- `systemd-analyze security`: `--threshold=20` para el relay y el nginx del puente
+  IoT (medido 1,3) y `--threshold=30` para netwatch, follow-nvr y el firewall
+  del puente (medido 2,0-2,2).
 
 `tests/test_install_sh.py` carga `install.sh` con `source` (no corre `main`) y
-prueba la limpieza de las copias de la clave del Wi-Fi y de cloud-init sobre
-una carpeta temporal. Solo corre en POSIX con bash (en Windows se salta).
+prueba, sobre una carpeta temporal y con `systemctl`, `nmcli`, `ufw`, `nft` y
+`nginx -t` reemplazados por funciones de bash que registran sus llamadas: la
+limpieza de las copias de la clave del Wi-Fi y de cloud-init, y el puente IoT
+(validaciones, que el AP existente no se toque sin `FORCE`, orden, idempotencia,
+migración desde socat con rollback, y el sitio de nginx renderizado; con `nginx`
+instalado también le pasa `nginx -t`). Solo corre en POSIX con bash (en Windows
+se salta: usa un contenedor, p. ej. `debian:bookworm-slim` con `python3-pytest` y
+`nginx-light`).
