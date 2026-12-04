@@ -521,13 +521,17 @@ pathDefaults:
   sourceFingerprint:
   # If the source is a URL, it will be pulled only when at least
   # one reader is connected, saving bandwidth.
-  sourceOnDemand: no
+  # Vigilia (prod): the cameras come from the condominium relay over its
+  # limited uplink, so a camera is only pulled while someone is watching it.
+  # The backend registers paths without this field, so this default applies.
+  sourceOnDemand: yes
   # If sourceOnDemand is "yes", readers will be put on hold until the source is
   # ready or until this amount of time has passed.
-  sourceOnDemandStartTimeout: 10s
+  # Vigilia (prod): 15s because the relay is on-demand too (cloud -> Pi -> NVR).
+  sourceOnDemandStartTimeout: 15s
   # If sourceOnDemand is "yes", the source will be closed when there are no
   # readers connected and this amount of time has passed.
-  sourceOnDemandCloseAfter: 10s
+  sourceOnDemandCloseAfter: 30s
   # Maximum number of readers. Zero means no limit.
   maxReaders: 0
   # SRT encryption passphrase required to read from this path.
