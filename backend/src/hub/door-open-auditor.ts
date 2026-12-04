@@ -1,0 +1,102 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { AuditService } from '../audit/audit.service';
+import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
+import { errorMessage } from '../common/utils/error-message.util';
+import { redactPersonalData } from '../common/privacy/pii-redaction';
+import type { DoorAccessType } from './hub-access-type';
+
+/** Quién pidió la apertura física. */
+export type DoorOpenSource =
+  /** Apertura manual desde la web (`POST /access/manual-open`). */
+  | 'manual'
+  /** Lectura de patente autorizada por el worker LPR. */
+  | 'lpr'
+  /** Tool `abrir_acceso` del agente (citófono o conserje). */
+  | 'agent_tool'
+  /** Respuesta del residente a la visita del citófono/kiosko. */
+  | 'concierge_response'
+  /** Canje de QR en el kiosko. */
+  | 'kiosk_qr';
+
+/** Lo que queda en `audit_logs` de una orden de apertura física. */
+export interface DoorOpenAuditEntry {
+  source: DoorOpenSource;
+  accessType: DoorAccessType;
+  organizationId: string | null;
+  /** Cuántos módulos recibieron la orden (`HubGateway.sendDoorOpen`). */
+  modules: number;
+  /** `commandId` que viajó en `hub:door_open`: une esta fila con el log del hub. */
+  commandId: string;
+  /** Usuario humano que la pidió (apertura manual); sin él, queda null. */
+  userId?: string | null;
+  /** Hub/dispositivo de la sesión que originó la orden. */
+  hubId?: string | null;
+  sessionId?: string | null;
+  visitId?: string | null;
+  detectionId?: string | null;
+  /** Patente (se enmascara antes de guardarse, igual que el resto de la auditoría). */
+  plate?: string | null;
+  /** Actor del agente (usuario o hub) y su canal. */
+  actorId?: string | null;
+  channel?: string | null;
+}
+
+/** Tipo de entidad de las filas de auditoría de una orden de apertura. */
+export const DOOR_OPEN_AUDIT_ENTITY_TYPE = 'DoorOpenCommand';
+
+/**
+ * Auditoría de TODA apertura física (relé del portón o la puerta). Se usa
+ * desde cada punto que llama a `HubGateway.sendDoorOpen`.
+ *
+ * BEST-EFFORT y fuera del camino crítico: `record` NO es asíncrono para quien
+ * lo llama y nunca lanza; la escritura corre aparte y un fallo solo deja un
+ * warning. Una auditoría caída no puede impedir ni retrasar una apertura (la
+ * orden ya salió hacia el hub antes de llamar acá).
+ *
+ * La fila usa `AuditAction.CREATE` + `entityType: 'DoorOpenCommand'` con el
+ * `commandId` como `entityId` (mismo módulo que la apertura manual y el canje
+ * de QR). Reutiliza una acción existente a propósito: `AuditAction` es un
+ * enum de Postgres y uno nuevo exigiría una migración. La patente pasa por
+ * `redactPersonalData` (`AB**12`); nunca se guardan RUT, teléfono ni nombres.
+ */
+@Injectable()
+export class DoorOpenAuditor {
+  private readonly logger = new Logger(DoorOpenAuditor.name);
+
+  constructor(private readonly auditService: AuditService) {}
+
+  record(entry: DoorOpenAuditEntry): void {
+    void this.write(entry).catch((error: unknown) => {
+      this.logger.warn(
+        `No se pudo auditar la apertura (${entry.source}, commandId=${entry.commandId}): ${errorMessage(error)}`,
+      );
+    });
+  }
+
+  private async write(entry: DoorOpenAuditEntry): Promise<void> {
+    const delivered = entry.modules > 0;
+    await this.auditService.log({
+      module: AuditModule.DIGITAL_CONCIERGE,
+      action: AuditAction.CREATE,
+      organizationId: entry.organizationId,
+      userId: entry.userId ?? undefined,
+      entityId: entry.commandId,
+      entityType: DOOR_OPEN_AUDIT_ENTITY_TYPE,
+      newValue: redactPersonalData({
+        source: entry.source,
+        accessType: entry.accessType,
+        delivered,
+        modules: entry.modules,
+        commandId: entry.commandId,
+        hubId: entry.hubId ?? undefined,
+        sessionId: entry.sessionId ?? undefined,
+        visitId: entry.visitId ?? undefined,
+        detectionId: entry.detectionId ?? undefined,
+        plate: entry.plate ?? undefined,
+        actorId: entry.actorId ?? undefined,
+        channel: entry.channel ?? undefined,
+      }),
+      description: `Apertura física (${entry.source}, ${entry.accessType}): ${delivered ? 'orden entregada' : 'sin módulos conectados'}`,
+    });
+  }
+}

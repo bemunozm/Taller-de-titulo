@@ -10,6 +10,7 @@ import { MediamtxModule } from 'src/mediamtx/mediamtx.module';
 import { AuthModule } from 'src/auth/auth.module';
 import { UsersModule } from 'src/users/users.module';
 import { MediamtxSyncService } from './mediamtx-sync.service';
+import { LprAccessConfigWarner } from './lpr-access-config.warner';
 
 @Module({
   imports: [
@@ -26,6 +27,7 @@ import { MediamtxSyncService } from './mediamtx-sync.service';
     CameraViewGuard,
     WorkerNotifierService,
     MediamtxSyncService,
+    LprAccessConfigWarner,
   ],
   exports: [CameraViewGuard, CamerasService, WorkerNotifierService],
 })

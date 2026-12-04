@@ -9,6 +9,7 @@ import { resolveLogLevels } from './common/logging/log-levels';
 import { buildHttpCorsOptions } from './common/http/http-cors.options';
 import { parseListenHost, parseTrustProxy } from './config/env.validation';
 import {
+  applyHttpServerTimeouts,
   isSwaggerEnabled,
   trustProxyExposureWarning,
 } from './config/server-exposure';
@@ -238,6 +239,10 @@ async function bootstrap() {
   } else {
     bootstrapLogger.log('Swagger UI (/api) deshabilitado');
   }
+  // Keep-alive más largo que el de Node para los módulos ESP32 (el porqué, en
+  // `HTTP_KEEP_ALIVE_TIMEOUT_MS`, config/server-exposure.ts).
+  applyHttpServerTimeouts(app.getHttpServer());
+
   const port = process.env.PORT ?? 3000;
   await app.listen(port, host);
   bootstrapLogger.log(

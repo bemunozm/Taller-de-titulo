@@ -1,8 +1,11 @@
+import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import {
   DOOR_OPEN_EVENT,
+  HUB_DISPLACEMENT_WARN_THRESHOLD,
+  HUB_EVENT_RATE_LIMIT,
   HUB_WS_UNAUTHORIZED_ERROR,
   HubGateway,
   type HubNamespace,
@@ -17,6 +20,8 @@ import {
   HubAuthFailureLimiter,
 } from './hub-auth-failure-limiter';
 import { HubCredentialCache } from './hub-credential-cache';
+import { HubEventAuditor } from './hub-event-auditor';
+import { anyNumber, anyString } from '../test-utils/matchers';
 
 /**
  * Fase 1, Bloque A1.1 (H1/H2) y Fase 4 · P4 (D6/D7).
@@ -37,6 +42,10 @@ describe('HubGateway', () => {
   let hubRepository: jest.Mocked<Repository<Hub>>;
   let limiter: HubAuthFailureLimiter;
   let cache: HubCredentialCache;
+  let eventAuditor: {
+    recordDisplacement: jest.Mock;
+    recordDoorOpenRejected: jest.Mock;
+  };
   let middleware: (socket: HubSocket, next: (error?: Error) => void) => void;
 
   const ORG_A = '11111111-1111-4111-8111-111111111111';
@@ -86,6 +95,7 @@ describe('HubGateway', () => {
     organizationId: string | null,
     type: HubType = HubType.PHYSICAL_HUB,
     hash: string | null = secretHash,
+    config: unknown = null,
   ): Hub {
     return {
       id: `uuid-${hubId}`,
@@ -94,6 +104,7 @@ describe('HubGateway', () => {
       type,
       secretHash: hash,
       active: true,
+      config,
     } as Hub;
   }
 
@@ -115,9 +126,16 @@ describe('HubGateway', () => {
     organizationId: string | null,
     type: HubType = HubType.PHYSICAL_HUB,
     socketId = `sock-${hubId}`,
+    accessType?: 'vehicular' | 'pedestrian' | 'all',
   ): Promise<FakeSocket> {
     hubRepository.findOne.mockResolvedValueOnce(
-      mockHub(hubId, organizationId, type),
+      mockHub(
+        hubId,
+        organizationId,
+        type,
+        secretHash,
+        accessType ? { accessType } : null,
+      ),
     );
     const socket = makeSocket(socketId, { hubId, hubSecret: SECRET });
     const error = await authenticate(socket);
@@ -139,11 +157,19 @@ describe('HubGateway', () => {
   });
 
   beforeEach(async () => {
+    eventAuditor = {
+      recordDisplacement: jest.fn(),
+      recordDoorOpenRejected: jest.fn(),
+    };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         HubGateway,
         HubAuthFailureLimiter,
         HubCredentialCache,
+        {
+          provide: HubEventAuditor,
+          useValue: eventAuditor,
+        },
         {
           provide: getRepositoryToken(Hub),
           useValue: { findOne: jest.fn() },
@@ -313,9 +339,9 @@ describe('HubGateway', () => {
     const BAD_AUTH = { hubId: 'hub-A', hubSecret: 'secret-incorrecto' };
     const GOOD_AUTH = { hubId: 'hub-A', hubSecret: SECRET };
 
-    function exhaustIp(ip: string = IP): void {
+    function exhaustIp(ip: string = IP, hubId: string = 'hub-A'): void {
       for (let i = 0; i < HUB_AUTH_MAX_FAILURES; i++) {
-        const reservation = limiter.tryBegin(ip);
+        const reservation = limiter.tryBegin(ip, hubId);
         if (reservation.ok) {
           reservation.attempt.fail();
         }
@@ -346,7 +372,7 @@ describe('HubGateway', () => {
       ).resolves.toBeUndefined();
       exhaustIp();
       for (let i = 0; i < HUB_AUTH_MAX_IN_FLIGHT_GLOBAL; i++) {
-        limiter.tryBegin(`198.51.100.${i + 1}`);
+        limiter.tryBegin(`198.51.100.${i + 1}`, 'hub-A');
       }
       hubRepository.findOne.mockClear();
 
@@ -394,6 +420,7 @@ describe('HubGateway', () => {
 
     it('sin oráculo de hubId: bajo bloqueo, un hubId existente sin caché y uno inexistente reciben el mismo error', async () => {
       exhaustIp();
+      exhaustIp(IP, 'hub-fantasma');
       hubRepository.findOne.mockResolvedValue(mockHub('hub-A', ORG_A));
 
       const existing = await authenticate(makeSocket('a', GOOD_AUTH));
@@ -474,7 +501,11 @@ describe('HubGateway', () => {
       resolveLookup(mockHub('hub-A', ORG_A));
       await authenticating;
 
-      expect(limiter.stats()).toEqual({ inFlight: 0, trackedIps: 0 });
+      expect(limiter.stats()).toEqual({
+        inFlight: 0,
+        trackedIps: 0,
+        trackedHubPairs: 0,
+      });
       expect(cache.size()).toBe(0);
     });
   });
@@ -486,12 +517,14 @@ describe('HubGateway', () => {
         ORG_A,
         HubType.PHYSICAL_HUB,
         'sock-old',
+        'all',
       );
       const newSocket = await connectHub(
         'hub-A',
         ORG_A,
         HubType.PHYSICAL_HUB,
         'sock-new',
+        'all',
       );
 
       expect(oldSocket.disconnect).toHaveBeenCalled();
@@ -543,9 +576,22 @@ describe('HubGateway', () => {
   });
 
   describe('sendDoorOpen (D7 — solo hubs físicos)', () => {
+    /** Hub físico con `accessType: all` (modo legacy explícito): recibe ambos accesos. */
+    const connectAll = (
+      hubId: string,
+      organizationId: string | null,
+    ): Promise<FakeSocket> =>
+      connectHub(
+        hubId,
+        organizationId,
+        HubType.PHYSICAL_HUB,
+        `sock-${hubId}`,
+        'all',
+      );
+
     it('va al hub FÍSICO de la sesión cuando está conectado (y a ningún otro)', async () => {
-      const own = await connectHub('hub-A1', ORG_A);
-      const other = await connectHub('hub-A2', ORG_A);
+      const own = await connectAll('hub-A1', ORG_A);
+      const other = await connectAll('hub-A2', ORG_A);
 
       const delivered = gateway.sendDoorOpen(
         { hubId: 'hub-A1', organizationId: ORG_A },
@@ -556,15 +602,17 @@ describe('HubGateway', () => {
       expect(own.emit).toHaveBeenCalledWith(DOOR_OPEN_EVENT, {
         type: 'vehicular',
         visitId: 'visit-1',
+        commandId: anyString(),
+        issuedAt: anyNumber(),
       });
       expect(emittedEvents(other)).not.toContain(DOOR_OPEN_EVENT);
     });
 
     it('sesión de un KIOSKO: nunca al kiosko; va a los hubs físicos del condominio', async () => {
       const kiosk = await connectHub('kiosk-A', ORG_A, HubType.WEB_KIOSK);
-      const physical1 = await connectHub('hub-A1', ORG_A);
-      const physical2 = await connectHub('hub-A2', ORG_A);
-      const otherOrg = await connectHub('hub-B', ORG_B);
+      const physical1 = await connectAll('hub-A1', ORG_A);
+      const physical2 = await connectAll('hub-A2', ORG_A);
+      const otherOrg = await connectAll('hub-B', ORG_B);
 
       const delivered = gateway.sendDoorOpen(
         { hubId: 'kiosk-A', organizationId: ORG_A },
@@ -580,7 +628,7 @@ describe('HubGateway', () => {
 
     it('por condominio (sin hub de sesión, p. ej. LPR): solo a los físicos, nunca a un kiosko', async () => {
       const kiosk = await connectHub('kiosk-A', ORG_A, HubType.WEB_KIOSK);
-      const physical = await connectHub('hub-A', ORG_A);
+      const physical = await connectAll('hub-A', ORG_A);
 
       const delivered = gateway.sendDoorOpen(
         { hubId: null, organizationId: ORG_A },
@@ -589,14 +637,16 @@ describe('HubGateway', () => {
 
       expect(delivered).toBe(1);
       expect(physical.emit).toHaveBeenCalledWith(DOOR_OPEN_EVENT, {
+        // Minimización: la patente NO sale al dispositivo.
         type: 'vehicular',
-        plate: 'BBCD12',
+        commandId: anyString(),
+        issuedAt: anyNumber(),
       });
       expect(emittedEvents(kiosk)).not.toContain(DOOR_OPEN_EVENT);
     });
 
     it('hub de la sesión desconectado: cae a los físicos del condominio', async () => {
-      const fallback = await connectHub('hub-A2', ORG_A);
+      const fallback = await connectAll('hub-A2', ORG_A);
 
       const delivered = gateway.sendDoorOpen(
         { hubId: 'hub-desconectado', organizationId: ORG_A },
@@ -608,8 +658,8 @@ describe('HubGateway', () => {
     });
 
     it('hub de la sesión de OTRO condominio: no lo usa (va a los físicos del condominio de la sesión)', async () => {
-      const foreign = await connectHub('hub-B', ORG_B);
-      const own = await connectHub('hub-A', ORG_A);
+      const foreign = await connectAll('hub-B', ORG_B);
+      const own = await connectAll('hub-A', ORG_A);
 
       gateway.sendDoorOpen(
         { hubId: 'hub-B', organizationId: ORG_A },
@@ -633,7 +683,7 @@ describe('HubGateway', () => {
     });
 
     it('condominio nulo: no-op (0), aunque haya hubs físicos sin condominio conectados', async () => {
-      const orphan = await connectHub('hub-null', null);
+      const orphan = await connectAll('hub-null', null);
 
       const delivered = gateway.sendDoorOpen(
         { hubId: 'hub-null', organizationId: null },
@@ -642,6 +692,332 @@ describe('HubGateway', () => {
 
       expect(delivered).toBe(0);
       expect(emittedEvents(orphan)).not.toContain(DOOR_OPEN_EVENT);
+    });
+  });
+
+  describe('sendDoorOpen con accessType (módulos ESP32 portón/puerta)', () => {
+    const connectGate = (): Promise<FakeSocket> =>
+      connectHub('gate-A', ORG_A, HubType.PHYSICAL_HUB, 's-gate', 'vehicular');
+    const connectDoor = (): Promise<FakeSocket> =>
+      connectHub('door-A', ORG_A, HubType.PHYSICAL_HUB, 's-door', 'pedestrian');
+    const doorEvents = (socket: FakeSocket): number =>
+      emittedEvents(socket).filter((event) => event === DOOR_OPEN_EVENT).length;
+
+    it('vehicular -> solo el hub vehicular', async () => {
+      const gate = await connectGate();
+      const door = await connectDoor();
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'vehicular', plate: 'BBCD12' },
+      );
+
+      expect(delivered).toBe(1);
+      expect(doorEvents(gate)).toBe(1);
+      expect(doorEvents(door)).toBe(0);
+    });
+
+    it('pedestrian -> solo el hub peatonal', async () => {
+      const gate = await connectGate();
+      const door = await connectDoor();
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'pedestrian' },
+      );
+
+      expect(delivered).toBe(1);
+      expect(doorEvents(door)).toBe(1);
+      expect(doorEvents(gate)).toBe(0);
+    });
+
+    it('un hub con accessType "all" (modo legacy explícito) recibe ambos tipos', async () => {
+      const legacy = await connectHub(
+        'hub-pi',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's-pi',
+        'all',
+      );
+      const gate = await connectGate();
+
+      const vehicular = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'vehicular' },
+      );
+      const pedestrian = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'pedestrian' },
+      );
+
+      expect(vehicular).toBe(2);
+      expect(pedestrian).toBe(1);
+      expect(doorEvents(legacy)).toBe(2);
+      expect(doorEvents(gate)).toBe(1);
+    });
+
+    it('FAIL-CLOSED: un hub físico SIN accessType no recibe ninguna apertura', async () => {
+      const legacy = await connectHub('hub-pi', ORG_A);
+      const gate = await connectGate();
+
+      const vehicular = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'vehicular' },
+      );
+      const pedestrian = gateway.sendDoorOpen(
+        { hubId: 'hub-pi', organizationId: ORG_A },
+        { type: 'pedestrian' },
+      );
+
+      expect(vehicular).toBe(1);
+      expect(pedestrian).toBe(0);
+      expect(doorEvents(legacy)).toBe(0);
+      expect(doorEvents(gate)).toBe(1);
+    });
+
+    it('un hub físico sin accessType deja un warn al conectarse (una vez por conexión, no por comando)', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        await connectHub('hub-pi', ORG_A);
+        const afterConnect = warn.mock.calls.filter(([message]) =>
+          String(message).includes('sin accessType'),
+        );
+        expect(afterConnect).toHaveLength(1);
+        expect(String(afterConnect[0][0])).toContain('hub-pi');
+
+        for (let i = 0; i < 3; i++) {
+          gateway.sendDoorOpen(
+            { hubId: 'hub-pi', organizationId: ORG_A },
+            { type: 'vehicular' },
+          );
+        }
+        expect(
+          warn.mock.calls.filter(([message]) =>
+            String(message).includes('sin accessType'),
+          ),
+        ).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('un kiosko web sin accessType no genera ese warn (nunca recibe aperturas)', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        await connectHub('kiosk-A', ORG_A, HubType.WEB_KIOSK);
+        expect(
+          warn.mock.calls.filter(([message]) =>
+            String(message).includes('sin accessType'),
+          ),
+        ).toHaveLength(0);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('hub de la sesión con accessType distinto: no lo recibe; cae al broadcast filtrado', async () => {
+      const door = await connectDoor();
+      const gate = await connectGate();
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: 'door-A', organizationId: ORG_A },
+        { type: 'vehicular' },
+      );
+
+      expect(delivered).toBe(1);
+      expect(doorEvents(door)).toBe(0);
+      expect(doorEvents(gate)).toBe(1);
+    });
+
+    it('hub de la sesión con accessType coincidente: recibe solo él', async () => {
+      const gate = await connectGate();
+      const legacy = await connectHub(
+        'hub-pi',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's-pi',
+        'all',
+      );
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: 'gate-A', organizationId: ORG_A },
+        { type: 'vehicular' },
+      );
+
+      expect(delivered).toBe(1);
+      expect(doorEvents(gate)).toBe(1);
+      expect(doorEvents(legacy)).toBe(0);
+    });
+
+    it('solo hay un hub con otro accessType: no-op (0)', async () => {
+      const door = await connectDoor();
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'vehicular' },
+      );
+
+      expect(delivered).toBe(0);
+      expect(doorEvents(door)).toBe(0);
+    });
+
+    it('un accessType corrupto en config se trata como ausente: no recibe aperturas (fail-closed)', async () => {
+      hubRepository.findOne.mockResolvedValueOnce(
+        mockHub('hub-x', ORG_A, HubType.PHYSICAL_HUB, secretHash, {
+          accessType: 'banana',
+        }),
+      );
+      const socket = makeSocket('s-x', { hubId: 'hub-x', hubSecret: SECRET });
+      expect(await authenticate(socket)).toBeUndefined();
+      gateway.handleConnection(asHubSocket(socket));
+
+      expect(
+        gateway.sendDoorOpen(
+          { hubId: null, organizationId: ORG_A },
+          { type: 'pedestrian' },
+        ),
+      ).toBe(0);
+      expect(emittedEvents(socket)).not.toContain(DOOR_OPEN_EVENT);
+    });
+
+    it('un config ilegible (no objeto) tampoco recibe aperturas', async () => {
+      hubRepository.findOne.mockResolvedValueOnce(
+        mockHub('hub-y', ORG_A, HubType.PHYSICAL_HUB, secretHash, 'basura'),
+      );
+      const socket = makeSocket('s-y', { hubId: 'hub-y', hubSecret: SECRET });
+      expect(await authenticate(socket)).toBeUndefined();
+      gateway.handleConnection(asHubSocket(socket));
+
+      expect(
+        gateway.sendDoorOpen(
+          { hubId: null, organizationId: ORG_A },
+          { type: 'vehicular' },
+        ),
+      ).toBe(0);
+    });
+  });
+
+  describe('sendDoorOpen: frescura (commandId + issuedAt)', () => {
+    it('todo comando lleva commandId (UUID) e issuedAt (epoch ms numérico)', async () => {
+      const gate = await connectHub(
+        'gate-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's-gate',
+        'vehicular',
+      );
+      const before = Date.now();
+
+      gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'vehicular', plate: 'BBCD12' },
+      );
+
+      const [event, payload] = gate.emit.mock.calls.find(
+        ([name]) => name === DOOR_OPEN_EVENT,
+      ) as [string, Record<string, unknown>];
+      expect(event).toBe(DOOR_OPEN_EVENT);
+      expect(payload.commandId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(typeof payload.issuedAt).toBe('number');
+      expect(payload.issuedAt as number).toBeGreaterThanOrEqual(before);
+      expect(payload.issuedAt as number).toBeLessThanOrEqual(Date.now());
+      expect(payload).toMatchObject({ type: 'vehicular' });
+      expect(payload).not.toHaveProperty('plate');
+    });
+
+    it('cada orden recibe un commandId distinto', async () => {
+      const gate = await connectHub(
+        'gate-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's-gate',
+        'vehicular',
+      );
+
+      for (let i = 0; i < 3; i++) {
+        gateway.sendDoorOpen(
+          { hubId: null, organizationId: ORG_A },
+          { type: 'vehicular' },
+        );
+      }
+
+      const ids = (
+        gate.emit.mock.calls as Array<[string, { commandId: string }]>
+      )
+        .filter(([name]) => name === DOOR_OPEN_EVENT)
+        .map(([, payload]) => payload.commandId);
+      expect(new Set(ids).size).toBe(3);
+    });
+
+    it('respeta el commandId que da el llamador (para dejarlo en la auditoría)', async () => {
+      const gate = await connectHub(
+        'gate-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's-gate',
+        'vehicular',
+      );
+
+      gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type: 'vehicular', commandId: 'cmd-del-llamador' },
+      );
+
+      expect(gate.emit).toHaveBeenCalledWith(
+        DOOR_OPEN_EVENT,
+        expect.objectContaining({ commandId: 'cmd-del-llamador' }),
+      );
+    });
+  });
+
+  describe('sendOta (solo al hub indicado)', () => {
+    const PAYLOAD = {
+      version: '1.2.0',
+      file: 'gate-module-1.2.0.bin',
+      sha256: 'ab'.repeat(32),
+      size: 1234,
+      signature: 'MEUCIQ==',
+    };
+
+    it('emite hub:ota únicamente al hub pedido', async () => {
+      const target = await connectHub('gate-A', ORG_A);
+      const other = await connectHub('door-A', ORG_A);
+
+      expect(gateway.sendOta('gate-A', ORG_A, PAYLOAD)).toBe(true);
+      expect(target.emit).toHaveBeenCalledWith('hub:ota', PAYLOAD);
+      expect(emittedEvents(other)).not.toContain('hub:ota');
+    });
+
+    it('false si el hub no está conectado', () => {
+      expect(gateway.sendOta('nadie', ORG_A, PAYLOAD)).toBe(false);
+    });
+
+    it('false si el hub conectado es de otro condominio', async () => {
+      const foreign = await connectHub('gate-B', ORG_B);
+
+      expect(gateway.sendOta('gate-B', ORG_A, PAYLOAD)).toBe(false);
+      expect(emittedEvents(foreign)).not.toContain('hub:ota');
+    });
+  });
+
+  describe('sendConfig (hub:config solo al hub indicado)', () => {
+    it('emite hub:config { pulseMs } únicamente al hub pedido', async () => {
+      const target = await connectHub('gate-A', ORG_A);
+      const other = await connectHub('door-A', ORG_A);
+
+      expect(gateway.sendConfig('gate-A', ORG_A, { pulseMs: 450 })).toBe(true);
+      expect(target.emit).toHaveBeenCalledWith('hub:config', { pulseMs: 450 });
+      expect(emittedEvents(other)).not.toContain('hub:config');
+    });
+
+    it('false si el hub no está conectado o es de otro condominio', async () => {
+      const foreign = await connectHub('gate-B', ORG_B);
+
+      expect(gateway.sendConfig('nadie', ORG_A, { pulseMs: 300 })).toBe(false);
+      expect(gateway.sendConfig('gate-B', ORG_A, { pulseMs: 300 })).toBe(false);
+      expect(emittedEvents(foreign)).not.toContain('hub:config');
     });
   });
 
@@ -711,6 +1087,890 @@ describe('HubGateway', () => {
 
       expect(delivered).toBe(false);
       expect(emittedEvents(moved)).not.toContain('visitor:response:sess-1');
+    });
+  });
+
+  describe('serverTime numérico (epoch ms)', () => {
+    it('hub:connected y el ack del heartbeat llevan serverTime como número', async () => {
+      const before = Date.now();
+      const socket = await connectHub('hub-A', ORG_A);
+
+      const connected = (
+        socket.emit.mock.calls as Array<[string, { serverTime: unknown }]>
+      ).find(([name]) => name === 'hub:connected');
+      expect(typeof connected?.[1].serverTime).toBe('number');
+      expect(connected?.[1].serverTime as number).toBeGreaterThanOrEqual(
+        before,
+      );
+
+      const ack = gateway.handleHeartbeat(asHubSocket(socket), {});
+      expect(typeof ack.serverTime).toBe('number');
+    });
+  });
+
+  describe('hub:stateChanged / hub:error (rechazos del firmware)', () => {
+    let warn: jest.SpyInstance;
+    let error: jest.SpyInstance;
+    let log: jest.SpyInstance;
+
+    beforeEach(() => {
+      warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      error = jest.spyOn(Logger.prototype, 'error').mockImplementation();
+      log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    });
+
+    afterEach(() => {
+      warn.mockRestore();
+      error.mockRestore();
+      log.mockRestore();
+    });
+
+    const messagesOf = (spy: jest.SpyInstance): string[] =>
+      (spy.mock.calls as unknown[][]).map((call) => String(call[0]));
+
+    it.each([
+      'stale_command',
+      'duplicate_command',
+      'missing_freshness',
+      'clock_unsynced',
+      'busy_ota',
+      'type_mismatch',
+      'rollback_pending',
+      'config_rate_limited',
+      'config_invalid',
+      'signature_missing',
+      'signature_invalid',
+    ])(
+      'hub:error con reason "%s": warn (no error) con hubId y commandId',
+      async (reason) => {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+
+        const result = gateway.handleError(asHubSocket(socket), {
+          error: 'door_open rejected',
+          reason,
+          commandId: 'cmd-123',
+        });
+
+        expect(result.success).toBe(true);
+        expect(error).not.toHaveBeenCalled();
+        const message = messagesOf(warn).find((m) => m.includes(reason));
+        expect(message).toContain('gate-A');
+        expect(message).toContain('cmd-123');
+      },
+    );
+
+    it('hub:error ordinario (sin motivo de rechazo): error con hubId, detalle y commandId', async () => {
+      const socket = await connectHub('gate-A', ORG_A);
+
+      gateway.handleError(asHubSocket(socket), {
+        error: 'relay fault',
+        commandId: 'cmd-9',
+      });
+
+      expect(
+        warn.mock.calls.some(([m]) => String(m).includes('relay fault')),
+      ).toBe(false);
+      const message = messagesOf(error)[0];
+      expect(message).toContain('gate-A');
+      expect(message).toContain('relay fault');
+      expect(message).toContain('cmd-9');
+    });
+
+    it('hub:error neutraliza saltos de línea del firmware (log injection)', async () => {
+      const socket = await connectHub('gate-A', ORG_A);
+
+      gateway.handleError(asHubSocket(socket), {
+        error: 'x\nFALSO LOG',
+        commandId: 'c\r\nz',
+      });
+
+      expect(messagesOf(error)[0]).not.toMatch(/[\r\n]/);
+    });
+
+    it('hub:stateChanged pulse_rejected: warn con hubId, commandId y motivo', async () => {
+      const socket = await connectHub('gate-A', ORG_A);
+      warn.mockClear();
+
+      const result = gateway.handleStateChange(asHubSocket(socket), {
+        state: 'pulse_rejected',
+        commandId: 'cmd-77',
+        reason: 'cooldown',
+      });
+
+      expect(result.success).toBe(true);
+      const message = messagesOf(warn)[0];
+      expect(message).toContain('gate-A');
+      expect(message).toContain('cmd-77');
+      expect(message).toContain('cooldown');
+    });
+
+    it('hub:stateChanged relay_pulsed: log informativo con commandId (no warn)', async () => {
+      const socket = await connectHub('gate-A', ORG_A);
+      warn.mockClear();
+      log.mockClear();
+
+      gateway.handleStateChange(asHubSocket(socket), {
+        state: 'relay_pulsed',
+        commandId: 'cmd-5',
+      });
+
+      expect(warn).not.toHaveBeenCalled();
+      const message = messagesOf(log)[0];
+      expect(message).toContain('relay_pulsed');
+      expect(message).toContain('cmd-5');
+    });
+  });
+
+  describe('S1: un módulo de acceso solo emite heartbeat, stateChanged y error', () => {
+    const asModule = (): Promise<FakeSocket> =>
+      connectHub('gate-A', ORG_A, HubType.PHYSICAL_HUB, 's-gate', 'vehicular');
+
+    it.each([
+      [
+        'hub:heartbeat',
+        (s: FakeSocket) => gateway.handleHeartbeat(asHubSocket(s), {}),
+      ],
+      [
+        'hub:stateChanged',
+        (s: FakeSocket) =>
+          gateway.handleStateChange(asHubSocket(s), { state: 'online' }),
+      ],
+      [
+        'hub:error',
+        (s: FakeSocket) => gateway.handleError(asHubSocket(s), { error: 'x' }),
+      ],
+    ])('%s: permitido', async (_event, call) => {
+      const socket = await asModule();
+
+      expect(call(socket).success).toBe(true);
+    });
+
+    it('hub:keypad (del citófono): rechazado para el módulo', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await asModule();
+
+        expect(
+          gateway.handleKeypadInput(asHubSocket(socket), { houseNumber: '1' }),
+        ).toEqual({ success: false });
+        expect(
+          warn.mock.calls.some(([m]) =>
+            String(m).includes('hub:keypad rechazado'),
+          ),
+        ).toBe(true);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('un citófono (all) y un hub sin accessType siguen pudiendo emitir hub:keypad', async () => {
+      const pi = await connectHub(
+        'pi',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's-pi',
+        'all',
+      );
+      const bare = await connectHub('bare', ORG_A);
+
+      expect(gateway.handleKeypadInput(asHubSocket(pi), {}).success).toBe(true);
+      expect(gateway.handleKeypadInput(asHubSocket(bare), {}).success).toBe(
+        true,
+      );
+    });
+  });
+
+  describe('límite de hub:error y hub:stateChanged por hub', () => {
+    it(`descarta por encima de ${HUB_EVENT_RATE_LIMIT} por minuto, con un único warn por ventana, y se reinicia al pasar la ventana`, async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      jest.useFakeTimers({
+        now: Date.now(),
+        doNotFake: ['nextTick', 'setImmediate'],
+      });
+      try {
+        const socket = await connectHub(
+          'gate-A',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          's',
+          'vehicular',
+        );
+        warn.mockClear();
+        const results: boolean[] = [];
+        for (let i = 0; i < HUB_EVENT_RATE_LIMIT + 10; i++) {
+          results.push(
+            (i % 2 === 0
+              ? gateway.handleError(asHubSocket(socket), { error: 'x' })
+              : gateway.handleStateChange(asHubSocket(socket), { state: 's' })
+            ).success,
+          );
+        }
+
+        expect(results.filter(Boolean)).toHaveLength(HUB_EVENT_RATE_LIMIT);
+        expect(
+          warn.mock.calls.filter(([m]) =>
+            String(m).includes('descartan los excedentes'),
+          ),
+        ).toHaveLength(1);
+        // El heartbeat no se limita.
+        expect(gateway.handleHeartbeat(asHubSocket(socket), {}).success).toBe(
+          true,
+        );
+
+        jest.advanceTimersByTime(61_000);
+        expect(
+          gateway.handleError(asHubSocket(socket), { error: 'x' }).success,
+        ).toBe(true);
+      } finally {
+        jest.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('S3: desplazamiento con posible secret robado', () => {
+    it('deja UNA fila de auditoría por ventana con hubId y conteo (best-effort)', async () => {
+      for (let i = 0; i < HUB_DISPLACEMENT_WARN_THRESHOLD + 3; i++) {
+        await connectHub(
+          'gate-A',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          `s-${i}`,
+          'all',
+        );
+      }
+
+      expect(eventAuditor.recordDisplacement).toHaveBeenCalledTimes(1);
+      expect(eventAuditor.recordDisplacement).toHaveBeenCalledWith(
+        'gate-A',
+        ORG_A,
+        HUB_DISPLACEMENT_WARN_THRESHOLD,
+        10,
+      );
+    });
+
+    it('en una ventana nueva vuelve a auditar', async () => {
+      jest.useFakeTimers({
+        now: Date.now(),
+        doNotFake: ['nextTick', 'setImmediate'],
+      });
+      try {
+        for (let i = 0; i < HUB_DISPLACEMENT_WARN_THRESHOLD + 1; i++) {
+          await connectHub(
+            'gate-A',
+            ORG_A,
+            HubType.PHYSICAL_HUB,
+            `a-${i}`,
+            'all',
+          );
+        }
+        jest.advanceTimersByTime(11 * 60_000);
+        for (let i = 0; i < HUB_DISPLACEMENT_WARN_THRESHOLD + 1; i++) {
+          await connectHub(
+            'gate-A',
+            ORG_A,
+            HubType.PHYSICAL_HUB,
+            `b-${i}`,
+            'all',
+          );
+        }
+
+        expect(eventAuditor.recordDisplacement).toHaveBeenCalledTimes(2);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('C3: "entregado" = "emitido": correlación de confirmaciones y rechazos', () => {
+    let warn: jest.SpyInstance;
+    let log: jest.SpyInstance;
+    beforeEach(() => {
+      warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    });
+    afterEach(() => {
+      warn.mockRestore();
+      log.mockRestore();
+    });
+
+    const emitTo = (type: 'vehicular' | 'pedestrian' = 'vehicular'): string => {
+      const calls = gatewaySentCommandIds;
+      void calls;
+      gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG_A },
+        { type, commandId: `cmd-${++seq}` },
+      );
+      return `cmd-${seq}`;
+    };
+    let seq = 0;
+    const gatewaySentCommandIds: string[] = [];
+
+    it.each([
+      'stale_command',
+      'duplicate_command',
+      'missing_freshness',
+      'clock_unsynced',
+      'busy_ota',
+      'type_mismatch',
+    ])(
+      'hub:error %s con el commandId: warn + fila de auditoría "NO ejecutada" con la razón',
+      async (reason) => {
+        const socket = await connectHub(
+          'gate-A',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          's',
+          'vehicular',
+        );
+        const id = emitTo();
+
+        gateway.handleError(asHubSocket(socket), {
+          error: 'rechazo',
+          reason,
+          commandId: id,
+        });
+
+        expect(eventAuditor.recordDoorOpenRejected).toHaveBeenCalledWith(
+          'gate-A',
+          ORG_A,
+          id,
+          'vehicular',
+          reason,
+        );
+        expect(
+          warn.mock.calls.some(
+            ([m]) =>
+              String(m).includes('NO ejecutada') && String(m).includes(id),
+          ),
+        ).toBe(true);
+      },
+    );
+
+    it('pulse_rejected (busy/cooldown) con el commandId: NO ejecutada con la razón', async () => {
+      const socket = await connectHub(
+        'gate-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's',
+        'vehicular',
+      );
+      const id = emitTo();
+
+      gateway.handleStateChange(asHubSocket(socket), {
+        state: 'pulse_rejected',
+        reason: 'cooldown',
+        commandId: id,
+      });
+
+      expect(eventAuditor.recordDoorOpenRejected).toHaveBeenCalledWith(
+        'gate-A',
+        ORG_A,
+        id,
+        'vehicular',
+        'cooldown',
+      );
+    });
+
+    it('relay_pulsed con el commandId: log de ejecutada, sin fila de rechazo, y no se cierra dos veces', async () => {
+      const socket = await connectHub(
+        'gate-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's',
+        'vehicular',
+      );
+      const id = emitTo();
+
+      gateway.handleStateChange(asHubSocket(socket), {
+        state: 'relay_pulsed',
+        commandId: id,
+      });
+      gateway.handleError(asHubSocket(socket), {
+        error: 'x',
+        reason: 'duplicate_command',
+        commandId: id,
+      });
+
+      expect(
+        log.mock.calls.some(
+          ([m]) => String(m).includes('EJECUTADA') && String(m).includes(id),
+        ),
+      ).toBe(true);
+      expect(eventAuditor.recordDoorOpenRejected).not.toHaveBeenCalled();
+    });
+
+    it('solo el MISMO hub al que se emitió puede cerrar la orden', async () => {
+      await connectHub(
+        'gate-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's-a',
+        'vehicular',
+      );
+      const other = await connectHub(
+        'gate-B',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's-b',
+        'pedestrian',
+      );
+      const id = emitTo('vehicular');
+
+      gateway.handleError(asHubSocket(other), {
+        error: 'x',
+        reason: 'clock_unsynced',
+        commandId: id,
+      });
+
+      expect(eventAuditor.recordDoorOpenRejected).not.toHaveBeenCalled();
+    });
+
+    it('un commandId desconocido o una orden expirada (2 min) no escribe nada', async () => {
+      jest.useFakeTimers({
+        now: Date.now(),
+        doNotFake: ['nextTick', 'setImmediate'],
+      });
+      try {
+        const socket = await connectHub(
+          'gate-A',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          's',
+          'vehicular',
+        );
+        const id = emitTo();
+        gateway.handleError(asHubSocket(socket), {
+          error: 'x',
+          reason: 'stale_command',
+          commandId: 'inventado',
+        });
+        jest.advanceTimersByTime(2 * 60_000 + 1);
+        emitTo(); // dispara la purga de expiradas
+        gateway.handleError(asHubSocket(socket), {
+          error: 'x',
+          reason: 'stale_command',
+          commandId: id,
+        });
+
+        expect(eventAuditor.recordDoorOpenRejected).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('la memoria de órdenes pendientes está acotada (300): las más viejas se descartan', async () => {
+      const socket = await connectHub(
+        'gate-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's',
+        'vehicular',
+      );
+      const first = emitTo();
+      for (let i = 0; i < 305; i++) {
+        emitTo();
+      }
+
+      gateway.handleError(asHubSocket(socket), {
+        error: 'x',
+        reason: 'stale_command',
+        commandId: first,
+      });
+
+      expect(eventAuditor.recordDoorOpenRejected).not.toHaveBeenCalled();
+    });
+
+    it('un accessType reportado distinto del registrado: warn de configuración inconsistente, una vez por conexión', async () => {
+      const socket = await connectHub(
+        'gate-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        's',
+        'vehicular',
+      );
+      warn.mockClear();
+
+      gateway.handleStateChange(asHubSocket(socket), {
+        state: 'relay_pulsed',
+        accessType: 'pedestrian',
+      });
+      gateway.handleError(asHubSocket(socket), {
+        error: 'x',
+        accessType: 'pedestrian',
+      });
+      gateway.handleStateChange(asHubSocket(socket), {
+        state: 'relay_pulsed',
+        accessType: 'vehicular',
+      });
+
+      expect(
+        warn.mock.calls.filter(([m]) =>
+          String(m).includes('configuración inconsistente'),
+        ),
+      ).toHaveLength(1);
+    });
+
+    it.each([
+      'ota_rate_limited',
+      'floor_write_failed',
+      'below_version_floor',
+      'reboot_rejected',
+    ])('hub:error %s: warn (no error)', async (reason) => {
+      const error = jest.spyOn(Logger.prototype, 'error').mockImplementation();
+      try {
+        const socket = await connectHub(
+          'gate-A',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          's',
+          'vehicular',
+        );
+        gateway.handleError(asHubSocket(socket), { error: 'x', reason });
+
+        expect(error).not.toHaveBeenCalled();
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    it.each(['crypto_selftest_failed', 'confirm_failed'])(
+      'hub:error %s: warn destacado [CRÍTICO]',
+      async (reason) => {
+        const socket = await connectHub(
+          'gate-A',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          's',
+          'vehicular',
+        );
+        warn.mockClear();
+
+        gateway.handleError(asHubSocket(socket), { error: 'x', reason });
+
+        expect(
+          warn.mock.calls.some(
+            ([m]) =>
+              String(m).includes('CRÍTICO') && String(m).includes(reason),
+          ),
+        ).toBe(true);
+      },
+    );
+  });
+
+  describe('sendReboot (hub:reboot solo al hub indicado)', () => {
+    it('emite hub:reboot {} únicamente al hub pedido; false si no está conectado o es de otro condominio', async () => {
+      const target = await connectHub('gate-A', ORG_A);
+      const other = await connectHub('door-A', ORG_A);
+      const foreign = await connectHub('gate-B', ORG_B);
+
+      expect(gateway.sendReboot('gate-A', ORG_A)).toBe(true);
+      expect(target.emit).toHaveBeenCalledWith('hub:reboot', {});
+      expect(emittedEvents(other)).not.toContain('hub:reboot');
+      expect(gateway.sendReboot('nadie', ORG_A)).toBe(false);
+      expect(gateway.sendReboot('gate-B', ORG_A)).toBe(false);
+      expect(emittedEvents(foreign)).not.toContain('hub:reboot');
+    });
+  });
+
+  describe('telemetría nueva: slot OTA pequeño', () => {
+    it('warn UNA vez por conexión si otaSlotBytes < 0x1E0000; sin warn con el slot nuevo; se expone', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+        const hb = { versionFloor: '1.1.0', minStackFree: 2048 };
+
+        gateway.handleHeartbeat(asHubSocket(socket), {
+          ...hb,
+          otaSlotBytes: 0x140000,
+        });
+        gateway.handleHeartbeat(asHubSocket(socket), {
+          ...hb,
+          otaSlotBytes: 0x140000,
+        });
+
+        expect(
+          warn.mock.calls.filter(([m]) => String(m).includes('otaSlotBytes')),
+        ).toHaveLength(1);
+        expect(gateway.getHubTelemetry('gate-A')).toMatchObject({
+          otaSlotBytes: 0x140000,
+          versionFloor: '1.1.0',
+          minStackFree: 2048,
+        });
+
+        const big = await connectHub('gate-B', ORG_A);
+        warn.mockClear();
+        gateway.handleHeartbeat(asHubSocket(big), { otaSlotBytes: 0x1e0000 });
+        expect(
+          warn.mock.calls.some(([m]) => String(m).includes('otaSlotBytes')),
+        ).toBe(false);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('cfgSource y cfgCopies del heartbeat', () => {
+    it.each([
+      [{ cfgSource: 'legacy', cfgCopies: 2 }],
+      [{ cfgSource: 'cfg', cfgCopies: 1 }],
+      [{ cfgCopies: 0 }],
+    ])('%j: warn UNA vez por conexión y se expone', async (hb) => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+
+        gateway.handleHeartbeat(asHubSocket(socket), hb);
+        gateway.handleHeartbeat(asHubSocket(socket), hb);
+
+        expect(
+          warn.mock.calls.filter(([m]) => String(m).includes('cfgCopies')),
+        ).toHaveLength(1);
+        expect(gateway.getHubTelemetry('gate-A')).toMatchObject(hb);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('cfg con 2 copias no avisa; valores fuera de la unión o del rango se ignoran', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+
+        gateway.handleHeartbeat(asHubSocket(socket), {
+          cfgSource: 'cfg',
+          cfgCopies: 2,
+        });
+        gateway.handleHeartbeat(asHubSocket(socket), {
+          cfgSource: 'otro',
+          cfgCopies: 3,
+        });
+
+        expect(
+          warn.mock.calls.some(([m]) => String(m).includes('cfgCopies')),
+        ).toBe(false);
+        expect(gateway.getHubTelemetry('gate-A')?.cfgCopies).toBeUndefined();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('cfgStorage del heartbeat', () => {
+    it.each(['legacy_table', 'error'])(
+      '%s: warn UNA vez por conexión',
+      async (value) => {
+        const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+        try {
+          const socket = await connectHub('gate-A', ORG_A);
+          warn.mockClear();
+
+          gateway.handleHeartbeat(asHubSocket(socket), { cfgStorage: value });
+          gateway.handleHeartbeat(asHubSocket(socket), { cfgStorage: value });
+
+          expect(
+            warn.mock.calls.filter(([m]) => String(m).includes('cfgStorage')),
+          ).toHaveLength(1);
+          expect(gateway.getHubTelemetry('gate-A')?.cfgStorage).toBe(value);
+        } finally {
+          warn.mockRestore();
+        }
+      },
+    );
+
+    it('ok no avisa; un valor desconocido se ignora sin avisar', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+
+        gateway.handleHeartbeat(asHubSocket(socket), { cfgStorage: 'ok' });
+        gateway.handleHeartbeat(asHubSocket(socket), { cfgStorage: 'raro' });
+
+        expect(
+          warn.mock.calls.some(([m]) => String(m).includes('cfgStorage')),
+        ).toBe(false);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('telemetría del heartbeat', () => {
+    const HB = {
+      firmwareVersion: '1.2.0',
+      freeHeap: 100_000,
+      resetReason: 'POWERON',
+      timeSynced: true,
+      cryptoSelfTest: true,
+      uptime: 5000,
+      desconocido: 'x',
+    };
+    let log: jest.SpyInstance;
+    let warn: jest.SpyInstance;
+
+    beforeEach(() => {
+      log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+      warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    });
+    afterEach(() => {
+      log.mockRestore();
+      warn.mockRestore();
+    });
+    const msgs = (spy: jest.SpyInstance): string[] =>
+      (spy.mock.calls as unknown[][]).map((c) => String(c[0]));
+
+    it('guarda la última telemetría validada (sin campos desconocidos) y la expone', async () => {
+      const socket = await connectHub('gate-A', ORG_A);
+
+      gateway.handleHeartbeat(asHubSocket(socket), HB);
+
+      expect(gateway.getHubTelemetry('gate-A')).toMatchObject({
+        firmwareVersion: '1.2.0',
+        freeHeap: 100_000,
+        resetReason: 'POWERON',
+      });
+      expect(gateway.getHubTelemetry('gate-A')).not.toHaveProperty(
+        'desconocido',
+      );
+      expect(gateway.getHubTelemetry('nadie')).toBeUndefined();
+    });
+
+    it('loguea (log) la versión y el resetReason al primer reporte y solo cuando cambian', async () => {
+      const socket = await connectHub('gate-A', ORG_A);
+      log.mockClear();
+
+      gateway.handleHeartbeat(asHubSocket(socket), HB);
+      gateway.handleHeartbeat(asHubSocket(socket), HB);
+      expect(
+        msgs(log).filter((m) => m.includes('firmware 1.2.0')),
+      ).toHaveLength(1);
+      expect(
+        msgs(log).filter((m) => m.includes('resetReason=POWERON')),
+      ).toHaveLength(1);
+
+      gateway.handleHeartbeat(asHubSocket(socket), {
+        ...HB,
+        firmwareVersion: '1.3.0',
+        resetReason: 'SW',
+      });
+      expect(
+        msgs(log).some(
+          (m) => m.includes('firmware 1.3.0') && m.includes('antes 1.2.0'),
+        ),
+      ).toBe(true);
+      expect(msgs(log).some((m) => m.includes('resetReason=SW'))).toBe(true);
+    });
+
+    it('warn si cryptoSelfTest o timeSynced son false (una vez por transición, no por heartbeat)', async () => {
+      const socket = await connectHub('gate-A', ORG_A);
+      warn.mockClear();
+
+      for (let i = 0; i < 3; i++) {
+        gateway.handleHeartbeat(asHubSocket(socket), {
+          ...HB,
+          cryptoSelfTest: false,
+          timeSynced: false,
+        });
+      }
+
+      expect(
+        msgs(warn).filter((m) => m.includes('cryptoSelfTest=false')),
+      ).toHaveLength(1);
+      expect(
+        msgs(warn).filter((m) => m.includes('timeSynced=false')),
+      ).toHaveLength(1);
+    });
+
+    it('la telemetría se pierde al desconectarse el hub', async () => {
+      const socket = await connectHub('gate-A', ORG_A);
+      gateway.handleHeartbeat(asHubSocket(socket), HB);
+
+      gateway.handleDisconnect(asHubSocket(socket));
+
+      expect(gateway.getHubTelemetry('gate-A')).toBeUndefined();
+    });
+  });
+
+  describe('desplazamientos repetidos de un hubId', () => {
+    it(`avisa al llegar a ${HUB_DISPLACEMENT_WARN_THRESHOLD} desplazamientos en la ventana y no bloquea la reconexión`, async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        let last: FakeSocket | undefined;
+        for (let i = 0; i <= HUB_DISPLACEMENT_WARN_THRESHOLD; i++) {
+          last = await connectHub(
+            'gate-A',
+            ORG_A,
+            HubType.PHYSICAL_HUB,
+            `s-${i}`,
+            'vehicular',
+          );
+        }
+
+        const alerts = warn.mock.calls.filter(([m]) =>
+          String(m).includes('desplazado'),
+        );
+        // Desplazamientos: conexión 2..N+1 => N; avisa desde el N-ésimo.
+        expect(alerts).toHaveLength(1);
+        expect(String(alerts[0][0])).toContain('gate-A');
+        // La última conexión sigue ganando (no se bloquea).
+        expect(gateway.isHubConnected('gate-A')).toBe(true);
+        expect(last?.disconnect).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('menos desplazamientos que el umbral: sin aviso', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        for (let i = 0; i < HUB_DISPLACEMENT_WARN_THRESHOLD; i++) {
+          await connectHub(
+            'gate-A',
+            ORG_A,
+            HubType.PHYSICAL_HUB,
+            `s-${i}`,
+            'all',
+          );
+        }
+
+        expect(
+          warn.mock.calls.some(([m]) => String(m).includes('desplazado')),
+        ).toBe(false);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('los desplazamientos fuera de la ventana de 10 min no cuentan', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      jest.useFakeTimers({
+        now: Date.now(),
+        doNotFake: ['nextTick', 'setImmediate'],
+      });
+      try {
+        for (let i = 0; i < HUB_DISPLACEMENT_WARN_THRESHOLD + 2; i++) {
+          await connectHub(
+            'gate-A',
+            ORG_A,
+            HubType.PHYSICAL_HUB,
+            `s-${i}`,
+            'all',
+          );
+          jest.advanceTimersByTime(11 * 60_000);
+        }
+
+        expect(
+          warn.mock.calls.some(([m]) => String(m).includes('desplazado')),
+        ).toBe(false);
+      } finally {
+        jest.useRealTimers();
+        warn.mockRestore();
+      }
     });
   });
 

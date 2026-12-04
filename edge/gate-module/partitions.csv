@@ -1,0 +1,16 @@
+# Partition table of the gate module (picked up from the sketch folder by the
+# esp32 core, which copies it over the one selected by the fqbn). It CANNOT be
+# changed by OTA once a module is sealed.
+#
+# Name,    Type, SubType, Offset,   Size,     Flags
+# Default NVS: mutable values (pulseMs, version floor, PHY calibration). The
+# Arduino core formats it by itself if it looks broken, so nothing precious lives here.
+nvs,       data, nvs,     0x9000,   0x5000,
+otadata,   data, ota,     0xe000,   0x2000,
+app0,      app,  ota_0,   0x10000,  0x1E0000,
+app1,      app,  ota_1,   0x1F0000, 0x1E0000,
+# Provisioning (hubId, hubSecret, accessType, WiFi/bridge profiles). A second NVS
+# partition that the core never touches. 0x3E0000-0x400000 is left unused. There
+# is no coredump partition on purpose: a panic must not spend seconds writing
+# 64 KB to flash with the relay pin possibly still driven.
+cfg,       data, nvs,     0x3D0000, 0x10000,

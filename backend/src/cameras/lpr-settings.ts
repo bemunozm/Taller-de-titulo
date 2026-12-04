@@ -76,13 +76,18 @@ export interface WorkerLprSettingsView {
 
 /**
  * ¿La cámara solo REGISTRA (nunca abre el portón ni escala al conserje)?
- * Fail-closed: solo `null`/ausente, o `action` ausente/`'access'`, conservan
- * el comportamiento de control de acceso; cualquier otro valor (incluido uno
- * corrupto en la columna jsonb) se trata como "solo registrar".
+ * Fail-closed: una cámara decide acceso SOLO si `lprSettings.action` es
+ * `'access'` de forma EXPLÍCITA. `null`, `undefined`, un objeto sin `action`,
+ * un valor corrupto en la columna jsonb o cualquier otro `action` -> solo
+ * registrar. (Antes, sin configuración la cámara controlaba el acceso.)
  */
 export function isRegisterOnly(settings: unknown): boolean {
-  if (settings === null || settings === undefined) return false;
-  if (typeof settings !== 'object' || Array.isArray(settings)) return true;
-  const { action } = settings as { action?: unknown };
-  return !(action === undefined || action === null || action === 'access');
+  if (
+    typeof settings !== 'object' ||
+    settings === null ||
+    Array.isArray(settings)
+  ) {
+    return true;
+  }
+  return (settings as { action?: unknown }).action !== 'access';
 }

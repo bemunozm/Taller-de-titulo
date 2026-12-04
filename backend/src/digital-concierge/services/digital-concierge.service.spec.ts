@@ -31,6 +31,7 @@ import {
 import { VisitEntryAlreadyRegisteredException } from '../../visits/visit-entry-already-registered.exception';
 import { NotificationsGateway } from '../../notifications/notifications.gateway';
 import { HubGateway } from '../../hub/hub.gateway';
+import type { DoorOpenAuditor } from '../../hub/door-open-auditor';
 import { SmsService } from '../../common/services/sms.service';
 import { QRCodeService } from '../../common/services/qrcode.service';
 import type {
@@ -38,6 +39,7 @@ import type {
   DeviceConciergeActor,
   HumanConciergeActor,
 } from '../concierge-actor';
+import { anyString } from '../../test-utils/matchers';
 
 /** Sin VISIT_CONCIERGE_VALIDITY_HOURS: la visita del conserje vale el default (4 h). */
 const noConfig = { get: () => undefined } as unknown as ConfigService;
@@ -106,6 +108,7 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       {} as unknown as NotificationsService,
       {} as unknown as NotificationsGateway,
       {} as unknown as HubGateway,
+      { record: jest.fn() } as unknown as DoorOpenAuditor,
       { isEnabled: () => false } as unknown as SmsService,
       {} as unknown as QRCodeService,
       noConfig,
@@ -369,6 +372,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
   };
   let qrcodeService: { generateAccessQR: jest.Mock };
   let smsService: { isEnabled: jest.Mock; sendQRCodeSMS: jest.Mock };
+  let doorOpenAuditor: { record: jest.Mock };
 
   function buildService(config: ConfigService = noConfig) {
     return new DigitalConciergeService(
@@ -380,6 +384,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       notificationsService as unknown as NotificationsService,
       {} as unknown as NotificationsGateway,
       hubGateway as unknown as HubGateway,
+      doorOpenAuditor as unknown as DoorOpenAuditor,
       smsService as unknown as SmsService,
       qrcodeService as unknown as QRCodeService,
       config,
@@ -497,6 +502,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       markVisitorActionTaken: jest.fn(),
       notifyByRoleForOrganization: jest.fn().mockResolvedValue([]),
     };
+    doorOpenAuditor = { record: jest.fn() };
     hubGateway = {
       sendDoorOpen: jest.fn<number, [unknown, unknown]>().mockReturnValue(1),
       sendVisitorResponse: jest
@@ -719,6 +725,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(doorOpenCalls()[0][1]).toEqual({
         type: 'pedestrian',
         visitId: VISIT_ID,
+        commandId: anyString(),
       });
       expect(persistedResponses()).toEqual(['approved']);
       // Fase 4 · P4: el acceso efectivo se guarda junto con la respuesta.
@@ -763,6 +770,19 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       );
       expect(doorOpenCalls()[0][1]).toEqual({
         type: 'vehicular',
+        visitId: VISIT_ID,
+        commandId: anyString(),
+      });
+      // Auditoría best-effort de la apertura física, con el mismo commandId.
+      expect(doorOpenAuditor.record).toHaveBeenCalledTimes(1);
+      expect(doorOpenAuditor.record).toHaveBeenCalledWith({
+        source: 'concierge_response',
+        accessType: 'vehicular',
+        organizationId: ORG,
+        modules: 1,
+        commandId: (doorOpenCalls()[0][1] as { commandId: string }).commandId,
+        hubId: 'hub-1',
+        sessionId: anyString(),
         visitId: VISIT_ID,
       });
     });

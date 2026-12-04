@@ -70,7 +70,9 @@ describe('POST /detections/plates — pasadas multicámara (e2e)', () => {
     ensureStatus(
       await condominium.admin.http.patch(
         `${API}/cameras/${camera.id}/lpr-settings`,
-        settings,
+        // `PATCH` reemplaza la configuración: sin `action` explícito la cámara
+        // solo registraría (fail-closed).
+        { action: 'access', ...settings },
       ),
       [200],
       'configurar la cámara',

@@ -370,7 +370,7 @@ const lprSettingsShape = {
 /** Lectura (respuestas del backend): tolerante con claves extra. */
 export const lprSettingsSchema = z.object(lprSettingsShape)
 
-/** Mínimo de lecturas con control de acceso (action ausente = access). */
+/** Mínimo de lecturas con control de acceso explícito (action ausente = register, sin mínimo). */
 export const LPR_MIN_CONFIRM_READS_ACCESS = 3
 
 /**
@@ -404,7 +404,7 @@ export const lprSettingsRequestSchema = z
             }
         }
         if (
-            (value.action ?? 'access') === 'access' &&
+            value.action === 'access' &&
             value.confirmReads !== undefined &&
             value.confirmReads < LPR_MIN_CONFIRM_READS_ACCESS
         ) {

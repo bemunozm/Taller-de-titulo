@@ -7,6 +7,7 @@ import { ConciergeDeviceController } from '../../digital-concierge/concierge-dev
 import { ConciergeResponseController } from '../../digital-concierge/concierge-response.controller';
 import { DigitalConciergeController } from '../../digital-concierge/digital-concierge.controller';
 import { MediamtxAuthController } from '../../mediamtx/auth/mediamtx-auth.controller';
+import { AccessControlController } from '../../hub/access-control.controller';
 import { PrivacyController } from '../../privacy/privacy.controller';
 import {
   DEFAULT_THROTTLER_NAME,
@@ -167,6 +168,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'privacy-data-export',
     ],
     ['POST /privacy/erasure', PrivacyController, 'erase', 'privacy-erasure'],
+    [
+      'POST /access/manual-open',
+      AccessControlController,
+      'manualOpen',
+      'access-manual-open',
+    ],
   ];
 
   /** Controllers con rutas limitadas (y donde se buscan rutas sin declarar). */
@@ -179,9 +186,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     PendingActionsController,
     MediamtxAuthController,
     PrivacyController,
+    AccessControlController,
   ];
 
-  it('exactamente estas 21 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 22 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -200,7 +208,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(21);
+    expect(limited).toHaveLength(22);
   });
 
   it.each(ROUTES)(
@@ -246,6 +254,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'mediamtx-auth': { limit: 300, ttl: minute },
       'privacy-data-export': { limit: 5, ttl: 60 * minute },
       'privacy-erasure': { limit: 20, ttl: 60 * minute },
+      'access-manual-open': { limit: 6, ttl: minute },
     });
   });
 

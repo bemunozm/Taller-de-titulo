@@ -1,0 +1,84 @@
+# /etc/systemd/system/vigilia-iot-nginx.service (lo instala install.sh, solo con
+# /etc/vigilia-relay/iot-bridge.conf)
+#
+# Puente de los modulos ESP32 (portón/puerta) hacia el backend: nginx escucha SOLO
+# en la IP de la Pi en el AP (10.42.0.1:8080) y reenvía /socket.io/ y
+# /api/v1/hubs/firmware/. Config: /etc/vigilia-iot-bridge/nginx.conf (la genera
+# install.sh desde iot-bridge.conf).
+#
+# - Instancia propia de nginx (-c): no usa nginx.service de la distro, que
+#   install.sh deshabilita y enmascara (su sitio por defecto escucha en todas las
+#   interfaces).
+# - Restart=always y StartLimitIntervalSec=0: si el Wi-Fi tarda en dar la IP del
+#   AP en el arranque, nginx falla con "Cannot assign requested address" y
+#   reintenta cada 5 s hasta que aparezca (el boot no falla). Los modulos
+#   sellados dependen de este puente: tiene que recuperarse solo.
+# - Sin red permitida por IPAddressAllow: el destino puede ser un nombre
+#   (VPS) cuya IP cambie; el filtrado de la WLAN lo hace vigilia-iot-firewall.
+# - Sin MemoryDenyWriteExecute: no se pudo verificar con el nginx de la distro
+#   en la Pi (PCRE con JIT).
+[Unit]
+Description=Vigilia - puente IoT (nginx: modulos ESP32 hacia el backend)
+Documentation=file:/opt/vigilia-relay/README.md
+Wants=network-online.target vigilia-iot-firewall.service
+After=network-online.target NetworkManager.service vigilia-iot-firewall.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=vigilia-iot
+Group=vigilia-iot
+RuntimeDirectory=vigilia-iot-nginx
+RuntimeDirectoryMode=0750
+ExecStart=/usr/sbin/nginx -e stderr -c /etc/vigilia-iot-bridge/nginx.conf
+ExecReload=/usr/sbin/nginx -e stderr -c /etc/vigilia-iot-bridge/nginx.conf -s reload
+WorkingDirectory=/
+Restart=always
+RestartSec=5s
+TimeoutStopSec=15s
+
+# Recursos: la Pi 3B tiene 1 GB; son un par de websockets.
+MemoryMax=96M
+TasksMax=64
+LimitNOFILE=1024
+UMask=0077
+
+# Privilegios: puerto > 1024 y sin root.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+KeyringMode=private
+
+# Sistema de archivos: solo lee su config y los certificados del sistema.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateMounts=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectProc=invisible
+ProcSubset=pid
+
+# Kernel
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+# Red: IPv4/IPv6 y Unix (resolución de nombres).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

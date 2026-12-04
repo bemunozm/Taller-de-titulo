@@ -10,15 +10,138 @@ import {
 } from '@nestjs/websockets';
 import { DefaultEventsMap, Namespace, Socket } from 'socket.io';
 import { Logger } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Hub, HubType } from './entities/hub.entity';
 import { HubAuthFailureLimiter } from './hub-auth-failure-limiter';
 import { HubCredentialCache } from './hub-credential-cache';
+import {
+  acceptsDoorAccess,
+  type DoorAccessType,
+  type HubAccessType,
+  isDoorAccessType,
+  readHubAccessType,
+} from './hub-access-type';
 import { isValidHubId, verifyHubCredentials } from './hub-credentials';
+import { HubEventAuditor } from './hub-event-auditor';
+import { type HubTelemetry, parseHubTelemetry } from './hub-telemetry';
 
 /** Evento que acciona el relé del portón o la puerta (solo hubs físicos). */
 export const DOOR_OPEN_EVENT = 'hub:door_open';
+
+/** Evento que ordena a un hub actualizar su firmware por OTA. */
+export const HUB_OTA_EVENT = 'hub:ota';
+
+/** Evento que ajusta la configuración remota de un módulo (hoy, `pulseMs`). */
+export const HUB_CONFIG_EVENT = 'hub:config';
+
+/** Evento que ordena un reinicio remoto (el firmware lo acepta con uptime >= 10 min, sin OTA ni rollback pendiente). */
+export const HUB_REBOOT_EVENT = 'hub:reboot';
+
+/** Tamaño de slot OTA del firmware actual; uno menor es la tabla de particiones antigua. */
+export const OTA_SLOT_SIZE_MIN = 0x1e0000;
+
+/**
+ * Orden de actualización OTA que recibe un hub (`hub:ota`). `signature` es la
+ * firma ECDSA P-256 (DER, base64) del manifiesto
+ * `vigilia-gate-ota-v1\n<version>\n<sha256>`; viaja SOLO por acá, no por la
+ * descarga del binario.
+ */
+export interface HubOtaPayload {
+  version: string;
+  file: string;
+  sha256: string;
+  size: number;
+  signature: string;
+}
+
+/** Ajuste remoto de un módulo (`hub:config`). */
+export interface HubConfigPayload {
+  /** Duración del pulso del relé, en milisegundos. */
+  pulseMs: number;
+}
+
+/** Ventana en la que se cuentan los desplazamientos de un mismo `hubId`. */
+export const HUB_DISPLACEMENT_WINDOW_MS = 10 * 60_000;
+
+/** Desplazamientos dentro de la ventana a partir de los cuales se avisa. */
+export const HUB_DISPLACEMENT_WARN_THRESHOLD = 3;
+
+/**
+ * Eventos que un módulo de acceso (ESP32 vehicular|pedestrian) puede emitir.
+ * Cualquier otro (p. ej. `hub:keypad`, del citófono) se rechaza: su credencial
+ * puede extraerse del equipo sellado.
+ */
+const ACCESS_MODULE_EVENTS: ReadonlySet<string> = new Set([
+  'hub:heartbeat',
+  'hub:stateChanged',
+  'hub:error',
+]);
+
+/** Eventos que un hub puede inundar (se acotan por hub y ventana). */
+const RATE_LIMITED_EVENTS: ReadonlySet<string> = new Set([
+  'hub:stateChanged',
+  'hub:error',
+]);
+
+/** Máximo de `hub:error` + `hub:stateChanged` por hub y ventana; el resto se descarta. */
+export const HUB_EVENT_RATE_LIMIT = 30;
+export const HUB_EVENT_RATE_WINDOW_MS = 60_000;
+
+/**
+ * Motivos con los que el firmware rechaza una orden (`hub:error.reason`):
+ * son rechazos esperables de frescura/estado, no fallos del módulo.
+ */
+const DOOR_OPEN_REJECTION_REASONS: ReadonlySet<string> = new Set([
+  'stale_command',
+  'duplicate_command',
+  'missing_freshness',
+  'clock_unsynced',
+  'busy_ota',
+  'type_mismatch',
+  'rollback_pending',
+  'config_rate_limited',
+  'config_invalid',
+  'signature_missing',
+  'signature_invalid',
+  'ota_rate_limited',
+  'crypto_selftest_failed',
+  'confirm_failed',
+  'floor_write_failed',
+  'below_version_floor',
+  'reboot_rejected',
+]);
+
+/**
+ * Razones que implican que el módulo no podrá actualizarse o confirmar una
+ * versión: se destacan en el log.
+ */
+const CRITICAL_REJECTION_REASONS: ReadonlySet<string> = new Set([
+  'crypto_selftest_failed',
+  'confirm_failed',
+]);
+
+/** Razones con las que el firmware NO pulsa por una orden `hub:door_open`. */
+const DOOR_OPEN_ORDER_REJECTIONS: ReadonlySet<string> = new Set([
+  'stale_command',
+  'duplicate_command',
+  'missing_freshness',
+  'clock_unsynced',
+  'busy_ota',
+  'type_mismatch',
+]);
+
+/** Cuánto se recuerda una orden emitida y cuántas como máximo (memoria acotada). */
+const PENDING_COMMAND_TTL_MS = 2 * 60_000;
+const PENDING_COMMAND_MAX = 300;
+
+interface PendingDoorCommand {
+  hubId: string;
+  organizationId: string | null;
+  accessType: DoorAccessType;
+  emittedAt: number;
+}
 
 /** Prefijo del evento con la respuesta del residente (`visitor:response:<sessionId>`). */
 export const VISITOR_RESPONSE_EVENT_PREFIX = 'visitor:response:';
@@ -32,6 +155,11 @@ export interface HubSocketIdentity {
   hubId: string;
   type: HubType;
   organizationId: string | null;
+  /**
+   * Acceso que acciona el hub (ESP32 portón/puerta, o `all` para el modo
+   * legacy explícito); `undefined` = NO recibe órdenes de apertura.
+   */
+  accessType?: HubAccessType;
 }
 
 /** `socket.data` de un socket del namespace `/hub`. */
@@ -68,13 +196,52 @@ interface ConnectedHubInfo {
   organizationId: string | null;
   /** Fase 4 · P4 (D7): `hub:door_open` solo va a `physical-hub`. */
   type: HubType;
+  /** Filtra `hub:door_open` (fail-closed): sin `accessType` no recibe aperturas. */
+  accessType?: HubAccessType;
+  /** Última telemetría de heartbeat (solo en memoria). */
+  telemetry?: HubTelemetry;
+  /** Ya se avisó de un `accessType` reportado distinto del registrado (una vez por conexión). */
+  accessMismatchWarned?: boolean;
+  /** Ya se avisó de un slot OTA pequeño (una vez por conexión). */
+  smallSlotWarned?: boolean;
+  /** Ya se avisó de un almacenamiento de credenciales no sano (una vez por conexión). */
+  cfgStorageWarned?: boolean;
+  /** Ya se avisó de credenciales con una sola copia o cargadas de la zona legacy (una vez por conexión). */
+  cfgCopiesWarned?: boolean;
+  /** Ventana del límite de `hub:error`/`hub:stateChanged`. */
+  eventWindow?: { startedAt: number; count: number; warned: boolean };
 }
 
-/** Orden de apertura que recibe el hub físico (`hub:door_open`). */
+/** Orden de apertura que pide un llamador a `sendDoorOpen`. */
 export interface DoorOpenCommand {
-  type: 'vehicular' | 'pedestrian';
+  type: DoorAccessType;
   visitId?: string | null;
   plate?: string;
+  /**
+   * Identificador de la orden. Si el llamador lo genera (para dejarlo en la
+   * auditoría), se respeta; si no, `sendDoorOpen` genera uno.
+   */
+  commandId?: string;
+}
+
+/**
+ * Lo que recibe el hub físico (`hub:door_open`): la orden más los datos de
+ * frescura que el firmware exige (`commandId` único, `issuedAt` en epoch ms)
+ * para rechazar órdenes viejas o repetidas.
+ */
+export interface DoorOpenPayload extends DoorOpenCommand {
+  commandId: string;
+  /** Instante de emisión, epoch en milisegundos. */
+  issuedAt: number;
+}
+
+/** Texto de origen externo apto para un log: sin caracteres de control y acotado. */
+function logSafe(value: string | undefined, max = 120): string {
+  if (value === undefined) {
+    return 'n/a';
+  }
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, max);
 }
 
 /** Hub y condominio a los que se dirige un evento (p. ej. una `ConciergeSession`). */
@@ -148,12 +315,23 @@ export class HubGateway
    * `handleConnection`).
    */
   private readonly revocations = new Map<string, number>();
+  /** Instantes de los últimos desplazamientos (last-wins) por `hubId`. */
+  private readonly displacements = new Map<string, number[]>();
+  /** Última vez que un desplazamiento repetido se escribió en `audit_logs`, por `hubId`. */
+  private readonly displacementAudited = new Map<string, number>();
+  /**
+   * Órdenes `hub:door_open` emitidas y aún sin confirmar ni rechazar, por
+   * `<hubId>:<commandId>` (solo el MISMO hub puede cerrarlas). Acotado y con
+   * expiración: "entregado" significa solo "emitido".
+   */
+  private readonly pendingCommands = new Map<string, PendingDoorCommand>();
 
   constructor(
     @InjectRepository(Hub)
     private readonly hubRepository: Repository<Hub>,
     private readonly failureLimiter: HubAuthFailureLimiter,
     private readonly credentialCache: HubCredentialCache,
+    private readonly eventAuditor: HubEventAuditor,
   ) {}
 
   /**
@@ -227,7 +405,7 @@ export class HubGateway
     const clientIp = this.failureLimiter.clientIpFromHandshake(
       socket.handshake,
     );
-    const reservation = this.failureLimiter.tryBegin(clientIp);
+    const reservation = this.failureLimiter.tryBegin(clientIp, hubId);
     if (!reservation.ok) {
       return false;
     }
@@ -265,6 +443,7 @@ export class HubGateway
       hubId: hub.hubId,
       type: hub.type,
       organizationId: hub.organizationId,
+      accessType: readHubAccessType(hub.config),
     };
     this.credentialCache.store(identity, hubSecret, cacheGeneration);
     socket.data.hub = identity;
@@ -307,6 +486,7 @@ export class HubGateway
       lastSeen: new Date(),
       organizationId: identity.organizationId,
       type: identity.type,
+      accessType: identity.accessType,
     });
 
     if (previous && previous.socket.id !== client.id) {
@@ -314,6 +494,15 @@ export class HubGateway
         `Reconexión del hub ${identity.hubId}: se desconecta el socket anterior ${previous.socket.id} (nuevo: ${client.id})`,
       );
       previous.socket.disconnect(true);
+      this.recordDisplacement(identity.hubId);
+    }
+
+    // Una vez por conexión (no por orden): un hub físico sin `accessType` no
+    // recibe aperturas (fail-closed) y conviene que el instalador lo vea.
+    if (identity.type === HubType.PHYSICAL_HUB && !identity.accessType) {
+      this.logger.warn(
+        `Hub físico ${identity.hubId} sin accessType válido (vehicular|pedestrian|all): NO recibirá órdenes de apertura. Configúralo con PATCH /api/v1/hubs/${identity.hubId} { accessType }`,
+      );
     }
 
     this.logger.log(
@@ -322,7 +511,9 @@ export class HubGateway
 
     client.emit('hub:connected', {
       hubId: identity.hubId,
-      serverTime: new Date(),
+      // Epoch en milisegundos (número): el firmware lo usa para validar la
+      // frescura de `hub:door_open.issuedAt`.
+      serverTime: Date.now(),
       message: 'Conectado exitosamente al backend',
     });
   }
@@ -378,7 +569,29 @@ export class HubGateway
     }
 
     const state = readStringField(data, 'state') ?? 'desconocido';
-    this.logger.log(`🔄 Hub ${hub.hubId} cambió de estado: ${state}`);
+    const commandId = readStringField(data, 'commandId');
+    this.checkReportedAccessType(hub, data);
+    if (state === 'pulse_rejected') {
+      this.settleCommand(
+        hub.hubId,
+        commandId,
+        false,
+        readStringField(data, 'reason') ?? 'pulse_rejected',
+      );
+    } else if (state === 'relay_pulsed') {
+      this.settleCommand(hub.hubId, commandId, true);
+    }
+    if (state === 'pulse_rejected') {
+      // El firmware no accionó el relé: la orden se perdió (anillo de
+      // seguridad, enfriamiento u ocupado), no es un cambio de estado normal.
+      this.logger.warn(
+        `Hub ${hub.hubId} rechazó el pulso (commandId=${logSafe(commandId)}, motivo=${logSafe(readStringField(data, 'reason'))})`,
+      );
+    } else {
+      this.logger.log(
+        `🔄 Hub ${hub.hubId} cambió de estado: ${logSafe(state)}${commandId ? ` (commandId=${logSafe(commandId)})` : ''}`,
+      );
+    }
 
     return { success: true };
   }
@@ -395,13 +608,39 @@ export class HubGateway
     }
 
     const error = readStringField(data, 'error') ?? 'sin detalle';
-    this.logger.error(`❌ Error en Hub ${hub.hubId}: ${error}`);
+    const reason = readStringField(data, 'reason');
+    const commandId = readStringField(data, 'commandId');
+    const detail = `error=${logSafe(error)}, motivo=${logSafe(reason)}, commandId=${logSafe(commandId)}`;
+    this.checkReportedAccessType(hub, data);
+    const orderRejection = [reason, error].find(
+      (value): value is string =>
+        value !== undefined && DOOR_OPEN_ORDER_REJECTIONS.has(value),
+    );
+    if (orderRejection) {
+      this.settleCommand(hub.hubId, commandId, false, orderRejection);
+    }
+    // Rechazo de frescura/estado de una orden: esperable, no es un fallo.
+    const isRejection =
+      DOOR_OPEN_REJECTION_REASONS.has(reason ?? '') ||
+      DOOR_OPEN_REJECTION_REASONS.has(error);
+    if (isRejection) {
+      const critical = [reason, error].some(
+        (value) => value !== undefined && CRITICAL_REJECTION_REASONS.has(value),
+      );
+      this.logger.warn(
+        critical
+          ? `🚨 [CRÍTICO] Hub ${hub.hubId} no podrá actualizarse o confirmar una versión (${detail})`
+          : `⚠️ Hub ${hub.hubId} rechazó una orden (${detail})`,
+      );
+    } else {
+      this.logger.error(`❌ Error en Hub ${hub.hubId}: ${detail}`);
+    }
 
     return { success: true };
   }
 
   /**
-   * Hub reporta heartbeat (cada 30 segundos). Fase 4 · P6.R: además renueva
+   * Hub reporta heartbeat (cada 60 segundos; el firmware ESP32 manda además su telemetría). Fase 4 · P6.R: además renueva
    * su credencial en el caché (`touch`), así un hub conectado sigue
    * autenticando sus llamadas HTTP sin bcrypt mientras su socket viva (hasta
    * la edad máxima de 24 h). Solo un socket registrado llega acá.
@@ -410,7 +649,7 @@ export class HubGateway
   handleHeartbeat(
     @ConnectedSocket() client: HubSocket,
     @MessageBody() data: unknown,
-  ): { success: boolean; serverTime?: Date } {
+  ): { success: boolean; serverTime?: number } {
     const hub = this.touchRegisteredHub(client, 'hub:heartbeat');
     if (!hub) {
       return { success: false };
@@ -422,8 +661,9 @@ export class HubGateway
     this.logger.debug(
       `💓 Heartbeat de ${hub.hubId}${uptime === undefined ? '' : ` (uptime: ${Math.floor(uptime / 1000)}s)`}`,
     );
+    this.recordTelemetry(hub.hubId, parseHubTelemetry(data));
 
-    return { success: true, serverTime: new Date() };
+    return { success: true, serverTime: Date.now() };
   }
 
   /** Hubs conectados. */
@@ -433,6 +673,78 @@ export class HubGateway
       type: data.type,
       lastSeen: data.lastSeen,
     }));
+  }
+
+  /** Última telemetría de heartbeat de un hub conectado (`undefined` si no está conectado o no mandó). */
+  getHubTelemetry(hubId: string): HubTelemetry | undefined {
+    return this.connectedHubs.get(hubId)?.telemetry;
+  }
+
+  /**
+   * Guarda la telemetría y loguea lo relevante: `log` al cambiar la versión de
+   * firmware o el motivo de reinicio (o en el primer reporte); `warn` al pasar
+   * a `cryptoSelfTest` o `timeSynced` en false (no en cada heartbeat).
+   */
+  private recordTelemetry(hubId: string, next: HubTelemetry): void {
+    const entry = this.connectedHubs.get(hubId);
+    if (!entry) {
+      return;
+    }
+    const previous = entry.telemetry;
+    entry.telemetry = next;
+
+    if (
+      next.firmwareVersion !== undefined &&
+      next.firmwareVersion !== previous?.firmwareVersion
+    ) {
+      this.logger.log(
+        `Hub ${hubId} firmware ${next.firmwareVersion}${previous?.firmwareVersion ? ` (antes ${previous.firmwareVersion})` : ''}`,
+      );
+    }
+    if (
+      next.resetReason !== undefined &&
+      next.resetReason !== previous?.resetReason
+    ) {
+      this.logger.log(`Hub ${hubId} resetReason=${next.resetReason}`);
+    }
+    if (
+      next.otaSlotBytes !== undefined &&
+      next.otaSlotBytes < OTA_SLOT_SIZE_MIN &&
+      !entry.smallSlotWarned
+    ) {
+      entry.smallSlotWarned = true;
+      this.logger.warn(
+        `Hub ${hubId} reporta otaSlotBytes=${next.otaSlotBytes} < ${OTA_SLOT_SIZE_MIN}: tabla de particiones antigua, no podrá recibir imágenes grandes`,
+      );
+    }
+    if (
+      next.cfgStorage !== undefined &&
+      next.cfgStorage !== 'ok' &&
+      !entry.cfgStorageWarned
+    ) {
+      entry.cfgStorageWarned = true;
+      this.logger.warn(
+        `Hub ${hubId} reporta cfgStorage=${next.cfgStorage}: sus credenciales están en una zona que el core puede borrar (tabla de particiones antigua o error de almacenamiento)`,
+      );
+    }
+    if (
+      !entry.cfgCopiesWarned &&
+      (next.cfgSource === 'legacy' ||
+        (next.cfgCopies !== undefined && next.cfgCopies < 2))
+    ) {
+      entry.cfgCopiesWarned = true;
+      this.logger.warn(
+        `Hub ${hubId} reporta cfgSource=${next.cfgSource ?? 'n/a'} cfgCopies=${next.cfgCopies ?? 'n/a'}: una sola copia de sus credenciales o cargadas de la zona que el core puede borrar`,
+      );
+    }
+    if (next.cryptoSelfTest === false && previous?.cryptoSelfTest !== false) {
+      this.logger.warn(`Hub ${hubId} reporta cryptoSelfTest=false`);
+    }
+    if (next.timeSynced === false && previous?.timeSynced !== false) {
+      this.logger.warn(
+        `Hub ${hubId} reporta timeSynced=false (reloj sin sincronizar: rechazará aperturas)`,
+      );
+    }
   }
 
   /** ¿El hub está conectado? */
@@ -451,9 +763,19 @@ export class HubGateway
    * Fase 4 · P4 (D7): orden de apertura SOLO a hubs `physical-hub`, nunca a
    * un `web-kiosk` (que no tiene relés: si la recibiera, el portón no se
    * abriría y el kiosko quedaría como "abierto").
-   *  1. Al hub de la sesión, si es físico, está conectado y es del mismo
-   *     condominio.
-   *  2. Si no, a todos los hubs físicos conectados del condominio.
+   *  1. Al hub de la sesión, si es físico, está conectado, es del mismo
+   *     condominio y su `accessType` acepta la orden.
+   *  2. Si no, a todos los hubs físicos conectados del condominio cuyo
+   *     `accessType` acepte la orden.
+   * Enrutamiento FAIL-CLOSED por `accessType` (portón = `vehicular`, puerta =
+   * `pedestrian`, `all` = modo legacy explícito para ambos): un hub solo recibe
+   * órdenes de su acceso, y un hub SIN `accessType` válido no recibe ninguna.
+   * Decisión: el hub de la sesión con `accessType` distinto al de la orden NO
+   * la recibe y se cae al filtro del condominio (misma semántica que cuando el
+   * hub de la sesión no está disponible), en vez de abrir el acceso
+   * equivocado o descartar la orden.
+   * Todo comando emitido lleva `commandId` e `issuedAt` (frescura): el
+   * firmware rechaza órdenes viejas, repetidas o sin ellos.
    * Sin condominio, o sin hubs físicos conectados: no-op con `warn`.
    *
    * @returns cantidad de hubs físicos que recibieron la orden.
@@ -467,15 +789,27 @@ export class HubGateway
       return 0;
     }
 
+    // Minimización de datos: la patente NO sale al dispositivo (el firmware no
+    // la usa y ese tramo va en claro); sigue en `DoorOpenCommand` para la
+    // auditoría. `visitId` es un UUID opaco que el firmware solo reenvía.
+    const payload: DoorOpenPayload = {
+      type: command.type,
+      ...(command.visitId !== undefined ? { visitId: command.visitId } : {}),
+      commandId: command.commandId ?? randomUUID(),
+      issuedAt: Date.now(),
+    };
+
     const own = target.hubId ? this.connectedHubs.get(target.hubId) : undefined;
     if (
       own &&
       own.type === HubType.PHYSICAL_HUB &&
-      own.organizationId === organizationId
+      own.organizationId === organizationId &&
+      this.acceptsDoorOpen(own, command)
     ) {
-      own.socket.emit(DOOR_OPEN_EVENT, command);
+      own.socket.emit(DOOR_OPEN_EVENT, payload);
+      this.trackCommand(target.hubId ?? '', own, payload);
       this.logger.log(
-        `📤 ${DOOR_OPEN_EVENT} (${command.type}) al hub físico de la sesión ${target.hubId}`,
+        `📤 ${DOOR_OPEN_EVENT} (${command.type}, commandId=${payload.commandId}) al hub físico de la sesión ${target.hubId}`,
       );
       return 1;
     }
@@ -484,23 +818,216 @@ export class HubGateway
     for (const [hubId, info] of this.connectedHubs.entries()) {
       if (
         info.type === HubType.PHYSICAL_HUB &&
-        info.organizationId === organizationId
+        info.organizationId === organizationId &&
+        this.acceptsDoorOpen(info, command)
       ) {
-        info.socket.emit(DOOR_OPEN_EVENT, command);
+        info.socket.emit(DOOR_OPEN_EVENT, payload);
+        this.trackCommand(hubId, info, payload);
         sentCount += 1;
         this.logger.log(
-          `📤 ${DOOR_OPEN_EVENT} (${command.type}) al hub físico ${hubId} (org: ${organizationId})`,
+          `📤 ${DOOR_OPEN_EVENT} (${command.type}, commandId=${payload.commandId}) al hub físico ${hubId} (org: ${organizationId})`,
         );
       }
     }
 
     if (sentCount === 0) {
       this.logger.warn(
-        `${DOOR_OPEN_EVENT} no entregado: no hay hubs físicos conectados del condominio ${organizationId}`,
+        `${DOOR_OPEN_EVENT} (${command.type}, commandId=${payload.commandId}) no entregado: no hay hubs físicos conectados del condominio ${organizationId} que acepten ese acceso`,
       );
     }
 
     return sentCount;
+  }
+
+  /** Recuerda una orden emitida (acotado y con expiración) para correlacionar su confirmación o rechazo. */
+  private trackCommand(
+    hubId: string,
+    info: ConnectedHubInfo,
+    payload: DoorOpenPayload,
+  ): void {
+    const now = Date.now();
+    for (const [key, pending] of this.pendingCommands) {
+      if (now - pending.emittedAt >= PENDING_COMMAND_TTL_MS) {
+        this.pendingCommands.delete(key);
+      }
+    }
+    while (this.pendingCommands.size >= PENDING_COMMAND_MAX) {
+      const oldest = this.pendingCommands.keys().next();
+      if (oldest.done) {
+        break;
+      }
+      this.pendingCommands.delete(oldest.value);
+    }
+    this.pendingCommands.set(`${hubId}:${payload.commandId}`, {
+      hubId,
+      organizationId: info.organizationId,
+      accessType: payload.type,
+      emittedAt: now,
+    });
+  }
+
+  /**
+   * Cierra una orden pendiente con la respuesta del MISMO hub al que se emitió.
+   * Rechazada: `warn` + fila en `audit_logs` (NO ejecutada, con la razón).
+   * Ejecutada (`relay_pulsed`): solo `log` (la fila de la orden ya está en
+   * `audit_logs`; otra duplicaría). Sin pendiente (expiró, otro hub,
+   * duplicada): no hace nada.
+   */
+  private settleCommand(
+    hubId: string,
+    commandId: string | undefined,
+    executed: boolean,
+    reason?: string,
+  ): void {
+    if (!commandId) {
+      return;
+    }
+    const key = `${hubId}:${commandId}`;
+    const pending = this.pendingCommands.get(key);
+    if (!pending) {
+      return;
+    }
+    this.pendingCommands.delete(key);
+    if (executed) {
+      this.logger.log(
+        `Orden ${logSafe(commandId)} (${pending.accessType}) EJECUTADA por el hub ${hubId}`,
+      );
+      return;
+    }
+    this.logger.warn(
+      `Orden ${logSafe(commandId)} (${pending.accessType}) NO ejecutada por el hub ${hubId}: ${logSafe(reason)}`,
+    );
+    this.eventAuditor.recordDoorOpenRejected(
+      hubId,
+      pending.organizationId,
+      commandId,
+      pending.accessType,
+      reason ?? 'desconocida',
+    );
+  }
+
+  /** Un módulo que reporta un `accessType` distinto del registrado: configuración inconsistente (una vez por conexión). */
+  private checkReportedAccessType(
+    identity: HubSocketIdentity,
+    data: unknown,
+  ): void {
+    const reported = readStringField(data, 'accessType');
+    const entry = this.connectedHubs.get(identity.hubId);
+    if (
+      reported === undefined ||
+      !entry ||
+      entry.accessMismatchWarned ||
+      reported === identity.accessType
+    ) {
+      return;
+    }
+    entry.accessMismatchWarned = true;
+    this.logger.warn(
+      `Hub ${identity.hubId} reporta accessType=${logSafe(reported, 20)} pero la BD tiene ${identity.accessType ?? 'ninguno'}: configuración inconsistente`,
+    );
+  }
+
+  /** Fail-closed: sin `accessType` no recibe; `all` recibe ambas; si no, solo la de su acceso. */
+  private acceptsDoorOpen(
+    info: ConnectedHubInfo,
+    command: DoorOpenCommand,
+  ): boolean {
+    return acceptsDoorAccess(info.accessType, command.type);
+  }
+
+  /**
+   * Orden de actualización OTA SOLO al socket de `hubId` (nunca broadcast).
+   * Si `organizationId` viene, el hub conectado debe pertenecer a ese
+   * condominio.
+   *
+   * @returns `true` si el hub estaba conectado y se le emitió la orden.
+   */
+  sendOta(
+    hubId: string,
+    organizationId: string | null | undefined,
+    payload: HubOtaPayload,
+  ): boolean {
+    const entry = this.connectedHubs.get(hubId);
+    if (!entry) {
+      this.logger.warn(
+        `${HUB_OTA_EVENT} no entregado: el hub ${hubId} no está conectado`,
+      );
+      return false;
+    }
+    if (
+      organizationId !== undefined &&
+      entry.organizationId !== organizationId
+    ) {
+      this.logger.warn(
+        `${HUB_OTA_EVENT} no entregado: el hub ${hubId} no pertenece al condominio indicado`,
+      );
+      return false;
+    }
+    entry.socket.emit(HUB_OTA_EVENT, payload);
+    this.logger.log(
+      `📤 ${HUB_OTA_EVENT} (v${payload.version}) al hub ${hubId}`,
+    );
+    return true;
+  }
+
+  /**
+   * Ajuste remoto (`hub:config`) SOLO al socket de `hubId` (nunca broadcast),
+   * con la misma verificación de condominio que `sendOta`.
+   *
+   * @returns `true` si el hub estaba conectado y se le emitió el ajuste.
+   */
+  sendConfig(
+    hubId: string,
+    organizationId: string | null | undefined,
+    payload: HubConfigPayload,
+  ): boolean {
+    const entry = this.connectedHubs.get(hubId);
+    if (!entry) {
+      this.logger.warn(
+        `${HUB_CONFIG_EVENT} no entregado: el hub ${hubId} no está conectado`,
+      );
+      return false;
+    }
+    if (
+      organizationId !== undefined &&
+      entry.organizationId !== organizationId
+    ) {
+      this.logger.warn(
+        `${HUB_CONFIG_EVENT} no entregado: el hub ${hubId} no pertenece al condominio indicado`,
+      );
+      return false;
+    }
+    entry.socket.emit(HUB_CONFIG_EVENT, payload);
+    this.logger.log(
+      `📤 ${HUB_CONFIG_EVENT} (pulseMs=${payload.pulseMs}) al hub ${hubId}`,
+    );
+    return true;
+  }
+
+  /** Reinicio remoto (`hub:reboot`, payload `{}`) SOLO al socket de `hubId`. */
+  sendReboot(
+    hubId: string,
+    organizationId: string | null | undefined,
+  ): boolean {
+    const entry = this.connectedHubs.get(hubId);
+    if (!entry) {
+      this.logger.warn(
+        `${HUB_REBOOT_EVENT} no entregado: el hub ${hubId} no está conectado`,
+      );
+      return false;
+    }
+    if (
+      organizationId !== undefined &&
+      entry.organizationId !== organizationId
+    ) {
+      this.logger.warn(
+        `${HUB_REBOOT_EVENT} no entregado: el hub ${hubId} no pertenece al condominio indicado`,
+      );
+      return false;
+    }
+    entry.socket.emit(HUB_REBOOT_EVENT, {});
+    this.logger.log(`📤 ${HUB_REBOOT_EVENT} al hub ${hubId}`);
+    return true;
   }
 
   /**
@@ -573,6 +1100,40 @@ export class HubGateway
     return true;
   }
 
+  /**
+   * Cuenta los desplazamientos (una reconexión que expulsa al socket anterior)
+   * de un `hubId`. Varios en poco tiempo suelen indicar dos dispositivos con
+   * el mismo hubId (clonado) o un hub en bucle de reconexión. Solo avisa: una
+   * reconexión legítima tras un corte debe seguir funcionando.
+   */
+  private recordDisplacement(hubId: string): void {
+    const now = Date.now();
+    const recent = (this.displacements.get(hubId) ?? []).filter(
+      (at) => now - at < HUB_DISPLACEMENT_WINDOW_MS,
+    );
+    recent.push(now);
+    this.displacements.set(hubId, recent);
+    if (recent.length >= HUB_DISPLACEMENT_WARN_THRESHOLD) {
+      this.logger.warn(
+        `Hub ${hubId} desplazado ${recent.length} veces en ${HUB_DISPLACEMENT_WINDOW_MS / 60_000} min: ¿dos dispositivos con el mismo hubId o un hub en bucle de reconexión?`,
+      );
+      // Posible secret robado: queda en `audit_logs`, una vez por ventana.
+      const lastAudited = this.displacementAudited.get(hubId);
+      if (
+        lastAudited === undefined ||
+        now - lastAudited >= HUB_DISPLACEMENT_WINDOW_MS
+      ) {
+        this.displacementAudited.set(hubId, now);
+        this.eventAuditor.recordDisplacement(
+          hubId,
+          this.connectedHubs.get(hubId)?.organizationId ?? null,
+          recent.length,
+          HUB_DISPLACEMENT_WINDOW_MS / 60_000,
+        );
+      }
+    }
+  }
+
   private revocationCount(hubId: string): number {
     return this.revocations.get(hubId) ?? 0;
   }
@@ -602,7 +1163,50 @@ export class HubGateway
       return null;
     }
 
+    // Un módulo de acceso solo emite heartbeat, stateChanged y error.
+    if (
+      isDoorAccessType(identity.accessType) &&
+      !ACCESS_MODULE_EVENTS.has(event)
+    ) {
+      this.logger.warn(
+        `${event} rechazado: el módulo de acceso ${identity.hubId} no puede emitirlo`,
+      );
+      return null;
+    }
+
+    if (
+      RATE_LIMITED_EVENTS.has(event) &&
+      !this.withinEventRate(entry, identity.hubId)
+    ) {
+      return null;
+    }
+
     entry.lastSeen = new Date();
     return identity;
+  }
+
+  /**
+   * Límite por hub de `hub:error` + `hub:stateChanged`: por encima de
+   * `HUB_EVENT_RATE_LIMIT` por ventana se descartan, con un único warn por
+   * ventana, para que un hub no inunde los logs.
+   */
+  private withinEventRate(entry: ConnectedHubInfo, hubId: string): boolean {
+    const now = Date.now();
+    let window = entry.eventWindow;
+    if (!window || now - window.startedAt >= HUB_EVENT_RATE_WINDOW_MS) {
+      window = { startedAt: now, count: 0, warned: false };
+      entry.eventWindow = window;
+    }
+    window.count += 1;
+    if (window.count <= HUB_EVENT_RATE_LIMIT) {
+      return true;
+    }
+    if (!window.warned) {
+      window.warned = true;
+      this.logger.warn(
+        `Hub ${hubId} supera ${HUB_EVENT_RATE_LIMIT} eventos hub:error/hub:stateChanged por minuto: se descartan los excedentes`,
+      );
+    }
+    return false;
   }
 }

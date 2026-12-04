@@ -1,12 +1,14 @@
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   HttpException,
   HttpStatus,
   Injectable,
   Logger,
   UnauthorizedException,
 } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { InjectRepository } from '@nestjs/typeorm';
 import type { IncomingHttpHeaders } from 'http';
 import { Repository } from 'typeorm';
@@ -17,6 +19,12 @@ import {
   HubAuthFailureLimiter,
 } from '../hub-auth-failure-limiter';
 import { HubCredentialCache } from '../hub-credential-cache';
+import {
+  type HubAccessType,
+  isDoorAccessType,
+  readHubAccessType,
+} from '../hub-access-type';
+import { ALLOW_ACCESS_MODULES_KEY } from '../decorators/allow-access-modules.decorator';
 import {
   HUB_UNAUTHORIZED_MESSAGE,
   isValidHubId,
@@ -35,6 +43,7 @@ export interface AuthenticatedHub {
   hubId: string;
   type: HubType;
   organizationId: string | null;
+  accessType?: HubAccessType;
 }
 
 /** Lo que el guard lee de la request HTTP y lo que deja en ella. */
@@ -89,6 +98,7 @@ export class HubAuthGuard implements CanActivate {
     private readonly hubRepository: Repository<Hub>,
     private readonly failureLimiter: HubAuthFailureLimiter,
     private readonly credentialCache: HubCredentialCache,
+    private readonly reflector: Reflector,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -118,6 +128,7 @@ export class HubAuthGuard implements CanActivate {
     // IP bloqueada o una ráfaga). Un secret distinto es un fallo normal.
     const cached = this.credentialCache.lookup(hubId, providedSecret);
     if (cached) {
+      this.assertRouteAllowed(context, cached);
       this.authenticate(request, cached);
       return true;
     }
@@ -128,7 +139,7 @@ export class HubAuthGuard implements CanActivate {
     // curso (de la IP o del backend) -> 429 sin gastar CPU, para cualquier
     // `hubId` (no revela cuáles existen).
     const clientIp = request.ip ?? request.socket?.remoteAddress;
-    const reservation = this.failureLimiter.tryBegin(clientIp);
+    const reservation = this.failureLimiter.tryBegin(clientIp, hubId);
     if (!reservation.ok) {
       throw new HttpException(
         HUB_AUTH_THROTTLED_MESSAGE,
@@ -172,6 +183,7 @@ export class HubAuthGuard implements CanActivate {
       hubId: hub.hubId,
       type: hub.type,
       organizationId: hub.organizationId,
+      accessType: readHubAccessType(hub.config),
     };
     // Si el hub se revocó durante el bcrypt, `store` no guarda nada.
     this.credentialCache.store(
@@ -179,9 +191,38 @@ export class HubAuthGuard implements CanActivate {
       providedSecret,
       cacheGeneration,
     );
+    this.assertRouteAllowed(context, authenticatedHub);
     this.authenticate(request, authenticatedHub);
 
     return true;
+  }
+
+  /**
+   * Fail-closed: la credencial de un módulo de acceso (ESP32, `accessType`
+   * vehicular|pedestrian) solo sirve en las rutas marcadas con
+   * `@AllowAccessModules()` (hoy, la descarga de firmware). En cualquier otra
+   * -citófono, kiosko, `units/ai-enabled`...- recibe 403.
+   */
+  private assertRouteAllowed(
+    context: ExecutionContext,
+    hub: AuthenticatedHub,
+  ): void {
+    if (!isDoorAccessType(hub.accessType)) {
+      return;
+    }
+    const allowed = this.reflector.getAllAndOverride<boolean | undefined>(
+      ALLOW_ACCESS_MODULES_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+    if (allowed === true) {
+      return;
+    }
+    this.logger.warn(
+      `Credencial de módulo de acceso ${hub.hubId} rechazada en una ruta no permitida`,
+    );
+    throw new ForbiddenException(
+      'La credencial de un módulo de acceso no sirve en esta ruta',
+    );
   }
 
   /** Deja la identidad del dispositivo y su tenant en la request. */
@@ -190,6 +231,7 @@ export class HubAuthGuard implements CanActivate {
       hubId: hub.hubId,
       type: hub.type,
       organizationId: hub.organizationId,
+      accessType: hub.accessType,
     };
     request.tenantContext = {
       organizationId: hub.organizationId,

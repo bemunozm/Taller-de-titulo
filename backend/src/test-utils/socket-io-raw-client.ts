@@ -162,11 +162,19 @@ export class RawSocketIoClient {
     return this.closed;
   }
 
-  /** CONNECT a un namespace: `{ ok: true, sid }` o el mensaje de CONNECT_ERROR. */
-  connectNamespace(namespace = '/'): Promise<NamespaceConnectResult> {
+  /**
+   * CONNECT a un namespace: `{ ok: true, sid }` o el mensaje de CONNECT_ERROR.
+   * `auth` viaja como payload del CONNECT (`0/hub,{...}`), igual que el `auth`
+   * de socket.io-client o de un cliente embebido (ESP32).
+   */
+  connectNamespace(
+    namespace = '/',
+    auth?: Record<string, unknown>,
+  ): Promise<NamespaceConnectResult> {
     return new Promise((resolve) => {
       this.connectWaiters.set(namespace, resolve);
-      this.send(`0${namespacePrefix(namespace)}`);
+      const payload = auth === undefined ? '' : JSON.stringify(auth);
+      this.send(`0${namespacePrefix(namespace)}${payload}`);
     });
   }
 

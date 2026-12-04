@@ -139,14 +139,14 @@ function IsMinReadsForAccess(): PropertyDecorator {
       target: target.constructor,
       propertyName: String(propertyKey),
       options: {
-        message: `confirmReads debe ser al menos ${MIN_CONFIRM_READS_FOR_ACCESS} cuando la acción es "access" (o no se indica): una sola lectura no basta para abrir el portón`,
+        message: `confirmReads debe ser al menos ${MIN_CONFIRM_READS_FOR_ACCESS} cuando la acción es "access": una sola lectura no basta para abrir el portón`,
       },
       validator: {
         validate(value: unknown, args: ValidationArguments): boolean {
           if (typeof value !== 'number') return true;
           const { action } = args.object as { action?: unknown };
-          const isAccess = action === undefined || action === 'access';
-          return !isAccess || value >= MIN_CONFIRM_READS_FOR_ACCESS;
+          // Fail-closed: sin `action` la cámara solo registra, sin mínimo.
+          return action !== 'access' || value >= MIN_CONFIRM_READS_FOR_ACCESS;
         },
       },
     });

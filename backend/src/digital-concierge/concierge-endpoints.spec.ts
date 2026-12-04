@@ -36,10 +36,12 @@ import { Hub, HubType } from '../hub/entities/hub.entity';
 import { HubAuthGuard } from '../hub/guards/hub-auth.guard';
 import {
   HUB_AUTH_MAX_FAILURES,
+  HUB_AUTH_MAX_FAILURES_PER_IP,
   HubAuthFailureLimiter,
 } from '../hub/hub-auth-failure-limiter';
 import { HubCredentialCache } from '../hub/hub-credential-cache';
 import { HubGateway } from '../hub/hub.gateway';
+import type { DoorOpenAuditor } from '../hub/door-open-auditor';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SmsService } from '../common/services/sms.service';
@@ -300,6 +302,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
       notificationsService as unknown as NotificationsService,
       {} as NotificationsGateway,
       hubGateway as unknown as HubGateway,
+      { record: jest.fn() } as unknown as DoorOpenAuditor,
       { isEnabled: () => false } as unknown as SmsService,
       {} as QRCodeService,
       { get: () => undefined } as unknown as ConfigService,
@@ -331,6 +334,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
         families,
         visits,
         hubGateway as unknown as HubGateway,
+        { record: jest.fn() } as unknown as DoorOpenAuditor,
       ),
     ] as VigiliaTool<unknown, unknown>[]);
 
@@ -1039,15 +1043,33 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
         .set(headers);
     }
 
-    /** Fallos basura desde la IP del test, con hubIds que no existen. */
-    async function garbage(times: number): Promise<void> {
+    /** IP de las requests de supertest (`::ffff:127.0.0.1` -> 127.0.0.1). */
+    const TEST_IP = '127.0.0.1';
+
+    /**
+     * Carga el limitador (el de la app) con `times` fallos de (IP, `hubId`):
+     * llegar por HTTP al límite de un mismo hubId chocaría antes con el
+     * throttler de la ruta (10/min por hub).
+     */
+    function failures(times: number, hubId: string): void {
+      const limiter = app.get(HubAuthFailureLimiter);
       for (let i = 0; i < times; i++) {
-        await device({ 'X-Hub-Id': `hub-fantasma-${i}`, 'X-Hub-Secret': 'x' });
+        const reservation = limiter.tryBegin(TEST_IP, hubId);
+        if (reservation.ok) {
+          reservation.attempt.fail();
+        }
       }
     }
 
-    it('tras 20 fallos desde la IP, un hub sin éxito previo desde ella recibe 429 sin consultar la BD (sin bcrypt)', async () => {
-      await garbage(HUB_AUTH_MAX_FAILURES);
+    /** Fallos basura con hubIds que rotan (cada uno bajo su propio límite). */
+    function garbage(times: number): void {
+      for (let i = 0; i < times; i++) {
+        failures(1, `hub-fantasma-${i}`);
+      }
+    }
+
+    it('tras 20 fallos de (IP, hubId), ese hub sin éxito previo recibe 429 sin consultar la BD (sin bcrypt)', async () => {
+      failures(HUB_AUTH_MAX_FAILURES, 'kiosk-1');
       hubRepository.findOne.mockClear();
 
       const blocked = await device(asHub('kiosk-1')).expect(429);
@@ -1056,20 +1078,37 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
       expect(JSON.stringify(blocked.body)).not.toContain('kiosk-1');
     }, 20_000);
 
+    it('el bloqueo de (IP, kiosk-1) NO afecta a otro hubId de la misma IP', async () => {
+      failures(HUB_AUTH_MAX_FAILURES, 'kiosk-1');
+
+      await device(asHub('kiosk-1')).expect(429);
+      await device(asHub('kiosk-2')).expect(200);
+    }, 20_000);
+
     it('el kiosko legítimo (credencial cacheada) sigue entrando tras 20+ fallos basura', async () => {
       await device(asHub('kiosk-1')).expect(200);
-      await garbage(HUB_AUTH_MAX_FAILURES + 5);
+      failures(HUB_AUTH_MAX_FAILURES + 5, 'kiosk-1');
 
       await device(asHub('kiosk-1')).expect(200);
       await device({
-        'X-Hub-Id': 'hub-fantasma-0',
-        'X-Hub-Secret': 'x',
+        'X-Hub-Id': 'kiosk-1',
+        'X-Hub-Secret': 'secret-incorrecto',
       }).expect(429);
+    }, 20_000);
+
+    it('rotar hubIds no esquiva el límite: el tope global de la IP bloquea a un hub sin caché', async () => {
+      garbage(HUB_AUTH_MAX_FAILURES_PER_IP);
+      hubRepository.findOne.mockClear();
+
+      await device(asHub('kiosk-2')).expect(429);
+      expect(hubRepository.findOne).not.toHaveBeenCalled();
     }, 20_000);
 
     it('bajo bloqueo, un hubId existente sin caché, uno inexistente y un secret incorrecto responden lo mismo (429)', async () => {
       await device(asHub('kiosk-1')).expect(200);
-      await garbage(HUB_AUTH_MAX_FAILURES);
+      failures(HUB_AUTH_MAX_FAILURES, 'kiosk-1');
+      failures(HUB_AUTH_MAX_FAILURES, 'kiosk-2');
+      failures(HUB_AUTH_MAX_FAILURES, 'hub-que-no-existe');
 
       const responses = await Promise.all([
         device(asHub('kiosk-2')),
@@ -1083,7 +1122,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
     }, 20_000);
 
     it('el bloqueo también corta ConciergeAuthGuard (rutas /concierge/session/*)', async () => {
-      await garbage(HUB_AUTH_MAX_FAILURES);
+      failures(HUB_AUTH_MAX_FAILURES, 'kiosk-1');
       hubRepository.findOne.mockClear();
 
       await status().set(asHub('kiosk-1')).expect(429);

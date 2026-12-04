@@ -1,10 +1,7 @@
 import { forwardRef, type ComponentPropsWithoutRef, type ReactNode } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import { listCondominiums } from '@/api/OnboardingAPI'
 import { Description, Field, Label } from '@/components/ui/Fieldset'
 import { Select } from '@/components/ui/Select'
-
-const CONDOMINIUMS_QUERY_KEY = ['condominiums'] as const
+import { useCondominiums } from '@/hooks/useCondominiums'
 
 type SelectProps = Omit<ComponentPropsWithoutRef<typeof Select>, 'children' | 'invalid'>
 
@@ -26,11 +23,7 @@ export const CondominiumSelect = forwardRef<HTMLSelectElement, CondominiumSelect
   { label = 'Condominio *', description, errorMessage, disabled, ...selectProps },
   ref,
 ) {
-  const { data: condominiums = [], isLoading, isError } = useQuery({
-    queryKey: CONDOMINIUMS_QUERY_KEY,
-    queryFn: listCondominiums,
-    staleTime: 5 * 60_000,
-  })
+  const { data: condominiums = [], isLoading, isError } = useCondominiums()
 
   return (
     <Field>

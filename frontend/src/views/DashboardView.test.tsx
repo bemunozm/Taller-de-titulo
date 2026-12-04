@@ -20,6 +20,8 @@ vi.mock('@/components/dashboard/VisitsTrendChart', () => ({ VisitsTrendChart: ()
 vi.mock('@/components/dashboard/SystemHealthPanel', () => ({ SystemHealthPanel: () => null }))
 vi.mock('@/components/dashboard/RecentActivityFeed', () => ({ RecentActivityFeed: () => null }))
 vi.mock('@/components/dashboard/DetectionsTable', () => ({ DetectionsTable: () => null }))
+// Covered by ManualOpenCard.test.tsx; it imports the axios client, which reads VITE_API_URL at load.
+vi.mock('@/components/dashboard/ManualOpenCard', () => ({ ManualOpenCard: () => null }))
 
 beforeEach(() => {
   vi.clearAllMocks()

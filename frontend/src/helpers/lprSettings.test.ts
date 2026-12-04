@@ -19,7 +19,7 @@ function submit(settings: LprSettings | null) {
 describe('línea de dirección en el formulario LPR', () => {
   it('sin configuración, la línea arranca vacía y no viaja en el payload', () => {
     expect(toLprFormValues(null).directionLine).toBeNull()
-    expect(submit(null)).toEqual({ action: 'access' })
+    expect(submit(null)).toEqual({ action: 'register' })
   })
 
   it('carga la línea guardada y la reenvía completa (el PATCH reemplaza todo)', () => {
@@ -60,7 +60,7 @@ describe('valores recomendados para patentes', () => {
     if (!parsed.success) return
     const payload = toLprSettingsPayload(parsed.data)
     expect(payload).toEqual({
-      action: 'access',
+      action: 'register',
       detectorImgsz: 1920,
       sampleFps: 8,
       confirmReads: 3,

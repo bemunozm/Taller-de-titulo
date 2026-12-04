@@ -37,6 +37,12 @@ interface AuditedRequest {
    * prioridad sobre `captureResponse`; se sanea igual que cualquier valor.
    */
   auditNewValue?: unknown;
+  /**
+   * Condominio EFECTIVO de la operación cuando difiere del contexto del actor
+   * (un super-admin que actúa sobre un condominio que indica en el body). Si
+   * está, tiene prioridad sobre `tenantContext.organizationId`.
+   */
+  auditOrganizationId?: string;
   /** Lo deja `TenantInterceptor` (o un guard de dispositivo) antes del handler. */
   tenantContext?: TenantContext;
 }
@@ -226,6 +232,9 @@ export class AuditInterceptor implements NestInterceptor {
   private async organizationIdOf(
     audit: AuditRequestContext,
   ): Promise<string | null> {
+    if (audit.request.auditOrganizationId) {
+      return audit.request.auditOrganizationId;
+    }
     const context = audit.request.tenantContext;
     if (context) {
       return context.organizationId;

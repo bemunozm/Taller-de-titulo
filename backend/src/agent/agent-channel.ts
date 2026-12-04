@@ -1,4 +1,5 @@
 import { HubType } from '../hub/entities/hub.entity';
+import { type HubAccessType, isDoorAccessType } from '../hub/hub-access-type';
 
 /**
  * Canales por los que llega un turno del agente-cerebro (Fase 4 · P4.B, D6/D8):
@@ -30,10 +31,18 @@ export function isAgentChannel(value: unknown): value is AgentChannel {
 }
 
 /**
- * Canal de un dispositivo según su `Hub.type`. Un tipo no contemplado (p. ej.
+ * Canal de un dispositivo según su `Hub.type` y su `accessType`. Un tipo no contemplado (p. ej.
  * un valor nuevo del enum sin regla de canal) cae en `unknown`: fail-closed.
  */
-export function channelForHubType(type: HubType): AgentChannel {
+export function channelForHubType(
+  type: HubType,
+  accessType?: HubAccessType,
+): AgentChannel {
+  // Un módulo de acceso (ESP32 vehicular|pedestrian) no es un citófono: su
+  // credencial puede extraerse del equipo sellado, así que no obtiene tools.
+  if (isDoorAccessType(accessType)) {
+    return 'unknown';
+  }
   switch (type) {
     case HubType.PHYSICAL_HUB:
       return 'physical-hub';

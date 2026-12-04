@@ -204,6 +204,31 @@ describe('POST /detections/plates — apertura según la visita (e2e)', () => {
     });
   });
 
+  it('fail-closed: una cámara SIN configurar (sin action) solo registra, aunque el residente esté autorizado', async () => {
+    const unconfigured = await scenario.createCamera(
+      condominium.admin,
+      'LPR sin configurar',
+      { lprAction: 'unconfigured' },
+    );
+    const plate = randomPlate();
+    ensureStatus(
+      await condominium.admin.http.post(`${API}/vehicles`, {
+        plate,
+        ownerId: resident.id,
+        accessLevel: 'residente',
+        vehicleType: 'auto',
+      }),
+      [201],
+      'registrar el vehículo del residente',
+    );
+
+    const result = await reportPlate(lpr, unconfigured.id, plate);
+
+    expect(result.status).toBe(201);
+    expect(result.decision).toBe('Registrado');
+    expect(result.requiresApproval).toBe(false);
+  });
+
   it('sin API key la ingesta responde 401', async () => {
     const anonymous = scenario.newClient();
 

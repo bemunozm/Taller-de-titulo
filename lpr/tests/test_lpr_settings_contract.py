@@ -94,8 +94,11 @@ def test_reglas_numericas_del_contrato_coinciden_con_el_worker(base):
     assert apply_camera_settings(base, {'sampleFps': hi + 0.1}).sample_fps == base.sample_fps
     n = rules['confirmReads']
     assert apply_camera_settings(base, {'action': 'register', 'confirmReads': n['max']}).confirm_reads == n['max']
-    assert apply_camera_settings(base, {'confirmReads': n['minWhenAccess']}).confirm_reads == n['minWhenAccess']
-    assert apply_camera_settings(base, {'confirmReads': n['minWhenAccess'] - 1}).confirm_reads == base.confirm_reads
+    access_min = n['minWhenAccess']
+    assert apply_camera_settings(base, {'action': 'access', 'confirmReads': access_min}).confirm_reads == access_min
+    assert apply_camera_settings(base, {'action': 'access', 'confirmReads': access_min - 1}).confirm_reads == base.confirm_reads
+    # action ausente = register (fail-closed): sin mínimo de acceso.
+    assert apply_camera_settings(base, {'confirmReads': access_min - 1}).confirm_reads == access_min - 1
 
 
 def test_limites_de_la_zona_del_contrato(base):

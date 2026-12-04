@@ -31,6 +31,12 @@
 #   /etc/sudoers.d/010_pi-nopasswd verificando con `sudo -l` que el admin
 #   conserva sudo por grupo (si no, lo restaura).
 #
+# - OPCIONAL, solo si existe /etc/vigilia-relay/iot-bridge.conf: puente IoT. AP
+#   Wi-Fi para los módulos ESP32 del portón y la puerta (NetworkManager) + nginx
+#   que reenvía solo /socket.io/ y /api/v1/hubs/firmware/ al backend + tabla
+#   nftables que aísla esa WLAN. Sin ese archivo no cambia nada (README, "Puente
+#   IoT"). Con él, el Wi-Fi NO se apaga y el perfil del AP no se borra.
+#
 # NO corre `tailscale up` (es interactivo y no tiene timeout): lo imprime al
 # final junto con los pasos siguientes.
 #
@@ -69,6 +75,27 @@ CLI="/usr/local/bin/vigilia-relay"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/10-vigilia-relay.conf"
 NOPASSWD_SUDOERS="/etc/sudoers.d/010_pi-nopasswd"
 KIT_DIR="$(builtin cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Puente IoT (opcional; se activa con la existencia de IOT_CONF). Rutas en
+# variables solo para que los tests apunten a una carpeta temporal.
+IOT_CONF="$ETC_DIR/iot-bridge.conf"
+IOT_PROFILE="vigilia-iot"                 # id del perfil NetworkManager del AP
+IOT_ETC_DIR="/etc/vigilia-iot-bridge"     # nginx.conf y firewall.nft generados
+IOT_SERVICE_USER="vigilia-iot"
+IOT_RUN_DIR="/run/vigilia-iot-nginx"
+IOT_LEGACY_UNIT="vigilia-iot-bridge.service" # el puente manual con socat
+IOT_NGINX_UNIT="vigilia-iot-nginx.service"
+IOT_FIREWALL_UNIT="vigilia-iot-firewall.service"
+IOT_NFT_TABLE="vigilia_iot"
+NGINX_BIN="/usr/sbin/nginx"
+SYSTEMD_DIR="/etc/systemd/system"
+POLICY_RC_D="/usr/sbin/policy-rc.d"
+BOOT_CONFIG_FILES=(/boot/firmware/config.txt /boot/config.txt)
+ROOT_UID=0                                 # dueño exigido a iot-bridge.conf y a la clave del AP
+IOT_WAIT_SECONDS=15                        # espera a que nginx escuche tras arrancarlo
+IOT_ENABLED=0
+IOT_AP_PENDING=0                           # 1 si hay cambios del AP que aplican al reiniciarlo
+IOT_AP_ISOLATION_PENDING=0                 # 1 si ap-isolation NO rige todavía en el AP en ejecución
 CURL=(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2)
 
 export DEBIAN_FRONTEND=noninteractive
@@ -129,9 +156,14 @@ temp_dir() {
         TEMP_DIR="$(mktemp -d -p /var/tmp vigilia-relay-install.XXXXXX)"
     fi
 }
+POLICY_RC_D_CREATED=0
 cleanup() {
     if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
         rm -rf -- "$TEMP_DIR"
+    fi
+    # Si apt falló con el bloqueo de arranque de servicios puesto, no se queda.
+    if [[ "$POLICY_RC_D_CREATED" == 1 ]]; then
+        rm -f -- "$POLICY_RC_D"
     fi
 }
 trap cleanup EXIT
@@ -170,7 +202,9 @@ check_platform() {
     for file in vigilia_relay.py netwatch.sh VERSION relay.env.example cameras.conf.example \
         systemd/vigilia-relay.service systemd/vigilia-relay-netwatch.service systemd/vigilia-relay-netwatch.timer \
         systemd/vigilia-relay-follow-nvr.service systemd/vigilia-relay-follow-nvr.timer \
-        system/watchdog.conf system/journald.conf system/52vigilia-relay system/rpi-swap.conf; do
+        system/watchdog.conf system/journald.conf system/52vigilia-relay system/rpi-swap.conf \
+        iot-bridge.conf.example system/iot-nginx.conf.tmpl system/iot-firewall.nft.tmpl \
+        systemd/vigilia-iot-nginx.service systemd/vigilia-iot-firewall.service; do
         if [[ ! -f "$KIT_DIR/$file" ]]; then
             error "Falta $file en $KIT_DIR: copia el kit completo (carpeta camera-relay)"
         fi
@@ -218,6 +252,10 @@ unit_exists() {
 install_packages() {
     step "Paquetes"
     local packages=(ffmpeg ufw unattended-upgrades gpg ca-certificates curl iputils-ping iperf3 python3)
+    if [[ $IOT_ENABLED -eq 1 ]]; then
+        # dnsmasq-base: el modo `shared` de NetworkManager lo lanza para el DHCP del AP.
+        packages+=(network-manager dnsmasq-base nftables nginx-light)
+    fi
     local missing=() package
     for package in "${packages[@]}"; do
         if ! package_installed "$package"; then
@@ -229,7 +267,19 @@ install_packages() {
         return
     fi
     apt-get update
+    # El postinst de nginx lo arranca con su sitio por defecto en TODAS las
+    # interfaces, y UFW aún no está configurado: policy-rc.d (101) impide arrancar
+    # servicios durante esta instalación. Si ya había uno, no se toca.
+    if [[ " ${missing[*]} " == *" nginx-light "* && ! -e "$POLICY_RC_D" ]]; then
+        printf '#!/bin/sh\nexit 101\n' > "$POLICY_RC_D"
+        chmod 0755 "$POLICY_RC_D"
+        POLICY_RC_D_CREATED=1
+    fi
     apt-get install -y --no-install-recommends "${missing[@]}"
+    if [[ "$POLICY_RC_D_CREATED" == 1 ]]; then
+        rm -f -- "$POLICY_RC_D"
+        POLICY_RC_D_CREATED=0
+    fi
     changed "Instalado: ${missing[*]}"
 }
 
@@ -245,6 +295,14 @@ configure_ufw() {
     ufw allow in on tailscale0 comment 'vigilia-relay: tailnet (filtra la ACL)' > /dev/null
     ufw allow 41641/udp comment 'vigilia-relay: Tailscale directo' > /dev/null
     ufw allow in on eth0 to any port 22 proto tcp comment 'vigilia-relay: SSH local de respaldo' > /dev/null
+    if [[ $IOT_ENABLED -eq 1 ]]; then
+        # La WLAN de los módulos: solo DHCP y el puente hacia la Pi; sin reenvío
+        # (routed deny ya lo bloquea; las reglas explícitas lo dejan a la vista).
+        ufw allow in on "$IOT_IFACE" to any port 67 proto udp comment 'vigilia-iot: DHCP del AP' > /dev/null
+        ufw allow in on "$IOT_IFACE" to "$IOT_AP_IP" port "$IOT_LISTEN_PORT" proto tcp comment 'vigilia-iot: puente a los modulos' > /dev/null
+        ufw route deny in on "$IOT_IFACE" comment 'vigilia-iot: la WLAN no reenvia' > /dev/null
+        ufw route deny out on "$IOT_IFACE" comment 'vigilia-iot: nada reenvia a la WLAN' > /dev/null
+    fi
     # Solo si está inactivo: re-habilitarlo recargaría las reglas sin necesidad.
     local status
     status="$(ufw status 2> /dev/null || true)"
@@ -254,6 +312,9 @@ configure_ufw() {
     after="$(ufw status verbose)"
     if [[ "$before" != "$after" ]]; then
         changed "UFW: deny incoming; tailscale0, 41641/udp y 22/tcp por eth0"
+        if [[ $IOT_ENABLED -eq 1 ]]; then
+            info "UFW: en $IOT_IFACE solo 67/udp (DHCP) y $IOT_LISTEN_PORT/tcp; sin reenvío"
+        fi
     else
         info "UFW ya configurado"
     fi
@@ -387,18 +448,32 @@ configure_system() {
             fi
         fi
     done
-    # Bluetooth y Wi-Fi apagados en el firmware (radios que el relay no usa;
-    # para reactivar el Wi-Fi: borrar la línea disable-wifi y reiniciar).
+    configure_radio_overlays
+}
+
+# Bluetooth y Wi-Fi apagados en el firmware (radios que el relay no usa; para reactivar el Wi-Fi:
+# borrar la línea disable-wifi y reiniciar). Con el puente IoT el Wi-Fi es el AP: solo Bluetooth.
+configure_radio_overlays() {
     local boot_config="" candidate overlay
-    for candidate in /boot/firmware/config.txt /boot/config.txt; do
+    for candidate in "${BOOT_CONFIG_FILES[@]}"; do
         if [[ -f "$candidate" ]]; then
             boot_config="$candidate"
             break
         fi
     done
     if [[ -n "$boot_config" ]]; then
-        local missing_overlays=()
-        for overlay in disable-bt disable-wifi; do
+        local missing_overlays=() wanted_overlays=(disable-bt disable-wifi)
+        if [[ $IOT_ENABLED -eq 1 ]]; then
+            # El Wi-Fi es el AP de los módulos ESP32: solo se apaga Bluetooth.
+            wanted_overlays=(disable-bt)
+            if grep -qx 'dtoverlay=disable-wifi' "$boot_config"; then
+                cp -p "$boot_config" "$boot_config.vigilia-relay.bak"
+                sed -i '/^dtoverlay=disable-wifi$/d' "$boot_config"
+                NEEDS_REBOOT=1
+                changed "Quitado dtoverlay=disable-wifi de $boot_config: el Wi-Fi es el AP IoT (al reiniciar; respaldo: $boot_config.vigilia-relay.bak)"
+            fi
+        fi
+        for overlay in "${wanted_overlays[@]}"; do
             if ! grep -qx "dtoverlay=$overlay" "$boot_config"; then
                 missing_overlays+=("$overlay")
             fi
@@ -456,7 +531,9 @@ install_kit() {
         tailscale-acl.example.hujson install.sh \
         systemd/vigilia-relay.service systemd/vigilia-relay-netwatch.service systemd/vigilia-relay-netwatch.timer \
         systemd/vigilia-relay-follow-nvr.service systemd/vigilia-relay-follow-nvr.timer \
-        system/watchdog.conf system/journald.conf system/52vigilia-relay system/rpi-swap.conf; do
+        system/watchdog.conf system/journald.conf system/52vigilia-relay system/rpi-swap.conf \
+        iot-bridge.conf.example system/iot-nginx.conf.tmpl system/iot-firewall.nft.tmpl \
+        systemd/vigilia-iot-nginx.service systemd/vigilia-iot-firewall.service; do
         if [[ ! -f "$KIT_DIR/$file" ]]; then
             continue
         fi
@@ -597,6 +674,860 @@ install_units() {
     else
         warn "vigilia-relay.service no está activo: journalctl -u vigilia-relay -n 50"
     fi
+}
+
+# --- 8b. puente IoT (opcional): AP Wi-Fi de los módulos ESP32 + nginx + nftables ----------------------
+# Se activa SOLO si existe $IOT_CONF (/etc/vigilia-relay/iot-bridge.conf). Sin él, nada de esto
+# corre y el instalador se comporta como siempre. Los módulos ESP32 del portón y la puerta quedan
+# sellados con el SSID, la clave y la dirección del AP: por eso este paso valida todo antes de
+# tocar nada, nunca cambia esos tres valores de un AP existente sin VIGILIA_RELAY_IOT_FORCE=1 y
+# el AP solo se reinicia si el operador lo pidió.
+
+# Claves reconocidas de iot-bridge.conf (cualquier otra aborta: un typo no puede pasar de largo).
+IOT_KEYS=(IOT_SSID IOT_PSK_FILE IOT_ADDRESS IOT_LISTEN_PORT IOT_UPSTREAM IOT_CHANNEL IOT_COUNTRY IOT_IFACE)
+# Puertos que usa el kit: el puente no puede ocuparlos.
+IOT_RESERVED_PORTS=(8554 9997 41641)
+IOT_PSK_PATTERN='^[A-Za-z0-9._~+=@#%^&*()!,:;<>?/-]{24,63}$'
+
+iot_reset_config() {
+    IOT_SSID="Vigilia-IoT"
+    IOT_PSK_FILE="$ETC_DIR/iot-psk"
+    IOT_ADDRESS="10.42.0.1/24"
+    IOT_LISTEN_PORT="8080"
+    IOT_UPSTREAM=""
+    IOT_CHANNEL=""
+    IOT_COUNTRY=""
+    IOT_IFACE="wlan0"
+    IOT_PSK=""
+}
+
+# Lee CLAVE=valor sin ejecutar nada (nunca `source`: el archivo es de root, pero es config, no código).
+iot_read_conf() {
+    local file="$1" line key value lineno=0 known k
+    local -A seen=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        lineno=$((lineno + 1))
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        if [[ -z "$line" || "$line" == \#* ]]; then
+            continue
+        fi
+        if [[ ! "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]]; then
+            error "$file línea $lineno: se espera CLAVE=valor (no se muestra el contenido)"
+        fi
+        key="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        known=0
+        for k in "${IOT_KEYS[@]}"; do
+            if [[ "$k" == "$key" ]]; then
+                known=1
+            fi
+        done
+        if [[ $known -eq 0 ]]; then
+            if [[ "$key" == IOT_PSK ]]; then
+                error "$file línea $lineno: la clave del AP NO va en este archivo: ponla en un archivo 600 y apúntalo con IOT_PSK_FILE"
+            fi
+            error "$file línea $lineno: clave desconocida '$key' (válidas: ${IOT_KEYS[*]})"
+        fi
+        if [[ -n "${seen[$key]:-}" ]]; then
+            error "$file línea $lineno: $key está repetida"
+        fi
+        seen[$key]=1
+        if [[ "$value" == *[\"\'\\\`\$]* ]]; then
+            error "$file línea $lineno: el valor de $key no admite comillas, barra invertida, \$ ni acento grave"
+        fi
+        # Vacío = valor por defecto (IOT_UPSTREAM no tiene: es obligatorio).
+        if [[ -n "$value" ]]; then
+            printf -v "$key" '%s' "$value"
+        fi
+    done < "$file"
+}
+
+ipv4_to_int() {
+    local ip="$1" octet n=0
+    if [[ ! "$ip" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        return 1
+    fi
+    for octet in "${BASH_REMATCH[@]:1:4}"; do
+        if [[ ! "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] || ((octet > 255)); then
+            return 1
+        fi
+        n=$((n * 256 + octet))
+    done
+    echo "$n"
+}
+
+iot_validate_address() {
+    local ip_int mask net broadcast
+    if [[ ! "$IOT_ADDRESS" =~ ^([0-9.]+)/([0-9]{1,2})$ ]]; then
+        error "IOT_ADDRESS inválida: se espera a.b.c.d/prefijo (ej.: 10.42.0.1/24)"
+    fi
+    IOT_AP_IP="${BASH_REMATCH[1]}"
+    IOT_AP_PREFIX=$((10#${BASH_REMATCH[2]}))
+    if ! ip_int="$(ipv4_to_int "$IOT_AP_IP")"; then
+        error "IOT_ADDRESS inválida: '$IOT_AP_IP' no es una IPv4"
+    fi
+    if ((IOT_AP_PREFIX < 16 || IOT_AP_PREFIX > 29)); then
+        error "IOT_ADDRESS inválida: el prefijo debe estar entre /16 y /29"
+    fi
+    # Red privada (RFC 1918): el AP no puede pisar rutas públicas.
+    if ! ((ip_int >> 24 == 10 || ip_int >> 20 == 2753 || ip_int >> 16 == 49320)); then
+        error "IOT_ADDRESS inválida: debe ser una red privada (10/8, 172.16/12 o 192.168/16)"
+    fi
+    mask=$(((0xFFFFFFFF << (32 - IOT_AP_PREFIX)) & 0xFFFFFFFF))
+    net=$((ip_int & mask))
+    broadcast=$((net | (~mask & 0xFFFFFFFF)))
+    if ((ip_int == net || ip_int == broadcast)); then
+        error "IOT_ADDRESS inválida: $IOT_AP_IP es la dirección de red o de broadcast de $IOT_ADDRESS"
+    fi
+    IOT_AP_INT=$ip_int
+}
+
+# CIDRs de eth0 (la LAN del NVR). Función aparte para que los tests la reemplacen.
+iot_lan_cidrs() {
+    ip -4 -o addr show dev eth0 2> /dev/null | awk '{ print $4 }'
+}
+
+# La red del AP no puede solaparse con la de eth0: la Pi no sabría por dónde ir a una u otra.
+iot_check_lan_overlap() {
+    local cidr lan_ip lan_prefix lan_int common mask
+    while read -r cidr; do
+        if [[ ! "$cidr" =~ ^([0-9.]+)/([0-9]+)$ ]]; then
+            continue
+        fi
+        lan_ip="${BASH_REMATCH[1]}"
+        lan_prefix=$((10#${BASH_REMATCH[2]}))
+        lan_int="$(ipv4_to_int "$lan_ip")" || continue
+        common=$((lan_prefix < IOT_AP_PREFIX ? lan_prefix : IOT_AP_PREFIX))
+        mask=$(((0xFFFFFFFF << (32 - common)) & 0xFFFFFFFF))
+        if (((lan_int & mask) == (IOT_AP_INT & mask))); then
+            error "IOT_ADDRESS ($IOT_ADDRESS) se solapa con la red de eth0 ($cidr): elige otra (ej.: 10.42.0.1/24)"
+        fi
+    done < <(iot_lan_cidrs)
+}
+
+# ¿El host es una IPv4 literal de una red que no es Internet (CGNAT de Tailscale, RFC 1918, loopback) o
+# un nombre *.ts.net (MagicDNS: siempre dentro del tailnet)? Solo hacia esos vale http://.
+iot_host_is_private() {
+    local host="$1" ip_int
+    if [[ "$host" =~ ^[0-9.]+$ ]]; then
+        ip_int="$(ipv4_to_int "$host")" || return 1
+        ((ip_int >> 22 == 401 || ip_int >> 24 == 10 || ip_int >> 20 == 2753 || ip_int >> 16 == 49320 || ip_int >> 24 == 127))
+        return
+    fi
+    [[ "$host" == ?*.ts.net ]]
+}
+
+# IOT_UPSTREAM = esquema://host[:puerto], sin ruta, sin credenciales.
+iot_validate_upstream() {
+    local url="$IOT_UPSTREAM" host port
+    if [[ -z "$url" ]]; then
+        error "Falta IOT_UPSTREAM en $IOT_CONF (el backend: http://100.x.y.z:3000 por Tailscale o https://api.tu-dominio.cl)"
+    fi
+    url="${url%/}"
+    url="${url,,}" # esquema y host no distinguen mayúsculas
+    if [[ ! "$url" =~ ^(https?)://([A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)(:([0-9]{1,5}))?$ ]]; then
+        error "IOT_UPSTREAM inválido: se espera http://host[:puerto] o https://host[:puerto], sin ruta, sin credenciales y sin IPv6 literal"
+    fi
+    IOT_UP_SCHEME="${BASH_REMATCH[1]}"
+    host="${BASH_REMATCH[2]}"
+    port="${BASH_REMATCH[5]:-}"
+    if [[ "$host" == *..* ]]; then
+        error "IOT_UPSTREAM inválido: el host tiene '..'"
+    fi
+    # Si parece una IPv4 (solo dígitos y puntos), tiene que serlo de verdad.
+    if [[ "$host" =~ ^[0-9.]+$ ]] && ! ipv4_to_int "$host" > /dev/null; then
+        error "IOT_UPSTREAM inválido: '$host' no es una IPv4"
+    fi
+    # El hubSecret (CONNECT de socket.io y X-Hub-Secret de la descarga OTA) viaja por este tramo: en
+    # claro solo si el tramo es una red privada o el tailnet (WireGuard); cualquier otro host, https.
+    if [[ "$IOT_UP_SCHEME" == http ]] && ! iot_host_is_private "$host"; then
+        error "IOT_UPSTREAM http:// hacia '$host' no se acepta: el secreto del módulo (X-Hub-Secret) viajaría en claro. http:// solo vale hacia una IP de Tailscale (100.64.0.0/10), privada (10/8, 172.16/12, 192.168/16), loopback o un nombre *.ts.net; para cualquier otro host usa https://"
+    fi
+    if [[ -z "$port" ]]; then
+        if [[ "$IOT_UP_SCHEME" == https ]]; then
+            port=443
+        else
+            port=80
+        fi
+    fi
+    port=$((10#$port))
+    if ((port < 1 || port > 65535)); then
+        error "IOT_UPSTREAM inválido: puerto fuera de 1-65535"
+    fi
+    IOT_UP_HOST="$host"
+    IOT_UPSTREAM="${IOT_UP_SCHEME}://${host}:${port}"
+    # Host de la cabecera Host: sin el puerto si es el del esquema.
+    if [[ ("$IOT_UP_SCHEME" == https && $port -eq 443) || ("$IOT_UP_SCHEME" == http && $port -eq 80) ]]; then
+        IOT_UP_AUTHORITY="$host"
+    else
+        IOT_UP_AUTHORITY="$host:$port"
+    fi
+    if [[ "$host" == "$IOT_AP_IP" && "$port" == "$IOT_LISTEN_PORT" ]]; then
+        error "IOT_UPSTREAM apunta al propio puente ($IOT_AP_IP:$IOT_LISTEN_PORT): sería un bucle"
+    fi
+}
+
+# La clave del AP: archivo 600 de root, una línea, 24 a 63 caracteres. Nunca se imprime ni se pasa
+# como argumento de un proceso (se escribe al archivo de NetworkManager con builtins).
+iot_read_psk() {
+    local file="$IOT_PSK_FILE" owner mode content
+    if [[ "$file" != /* ]]; then
+        error "IOT_PSK_FILE debe ser una ruta absoluta"
+    fi
+    if [[ ! -f "$file" ]]; then
+        error "No existe $file (IOT_PSK_FILE). Créalo con permisos 600 y la clave en una línea; si el AP ya existe, usa su clave actual (README, \"Puente IoT\")"
+    fi
+    owner="$(stat -c %u "$file")"
+    mode="$(stat -c %a "$file")"
+    if [[ "$owner" != "$ROOT_UID" ]]; then
+        error "$file debe ser de root (dueño actual: uid $owner)"
+    fi
+    if ((8#$mode & 8#077)); then
+        error "$file tiene permisos $mode: la clave del AP no puede ser legible por otros (sudo chmod 600 $file)"
+    fi
+    content="$(cat "$file")"
+    content="${content%$'\r'}"
+    if [[ "$content" == *$'\n'* ]]; then
+        error "$file debe tener UNA sola línea (la clave)"
+    fi
+    if [[ ! "$content" =~ $IOT_PSK_PATTERN ]]; then
+        error "La clave de $file no sirve: 24 a 63 caracteres de [A-Za-z0-9] y . _ ~ + = @ # % ^ & * ( ) ! , : ; < > ? / - (sin espacios, comillas ni barra invertida). No se muestra"
+    fi
+    IOT_PSK="$content"
+}
+
+iot_validate_config() {
+    local port
+    if [[ ! "$IOT_SSID" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then
+        error "IOT_SSID inválido: 1 a 32 caracteres de [A-Za-z0-9._-]"
+    fi
+    if [[ ! "$IOT_IFACE" =~ ^[a-z][a-z0-9]{0,14}$ ]]; then
+        error "IOT_IFACE inválida (ej.: wlan0)"
+    fi
+    if [[ ! "$IOT_LISTEN_PORT" =~ ^[0-9]{1,5}$ ]] || ((10#$IOT_LISTEN_PORT < 1024 || 10#$IOT_LISTEN_PORT > 65535)); then
+        error "IOT_LISTEN_PORT inválido: un número entre 1024 y 65535"
+    fi
+    IOT_LISTEN_PORT=$((10#$IOT_LISTEN_PORT))
+    for port in "${IOT_RESERVED_PORTS[@]}"; do
+        if ((IOT_LISTEN_PORT == port)); then
+            error "IOT_LISTEN_PORT $port lo usa otro servicio del relay"
+        fi
+    done
+    if [[ -n "$IOT_CHANNEL" ]]; then
+        if [[ ! "$IOT_CHANNEL" =~ ^[0-9]{1,2}$ ]] || ((10#$IOT_CHANNEL < 1 || 10#$IOT_CHANNEL > 11)); then
+            error "IOT_CHANNEL inválido: 1 a 11 (los ESP32 son 2,4 GHz)"
+        fi
+        IOT_CHANNEL=$((10#$IOT_CHANNEL))
+    fi
+    if [[ -n "$IOT_COUNTRY" && ! "$IOT_COUNTRY" =~ ^[A-Z]{2}$ ]]; then
+        error "IOT_COUNTRY inválido: dos letras mayúsculas (ej.: CL)"
+    fi
+    iot_validate_address
+    iot_check_lan_overlap
+    iot_validate_upstream
+    iot_read_psk
+}
+
+# --- perfil NetworkManager del AP (keyfile) ---
+# nm_keyfile_get <archivo> <clave> <sección>...: valor de la clave en la primera sección que la tenga
+# (NetworkManager escribe `wifi`, pero también lee `802-11-wireless`).
+nm_keyfile_get() {
+    local file="$1" key="$2" section value
+    shift 2
+    for section in "$@"; do
+        if value="$(awk -v sec="[$section]" -v key="$key" '
+            /^[[:space:]]*\[/ { s = $0; gsub(/[[:space:]]/, "", s); in_sec = (s == sec); next }
+            in_sec && index($0, "=") {
+                name = substr($0, 1, index($0, "=") - 1); gsub(/[[:space:]]/, "", name)
+                if (name == key) {
+                    v = substr($0, index($0, "=") + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                    print v; found = 1; exit
+                }
+            }
+            END { exit !found }' "$file")"; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Archivo del perfil del AP (por el id, no por el nombre del archivo).
+iot_find_profile() {
+    local file
+    if [[ ! -d "$NM_CONNECTIONS_DIR" ]]; then
+        return 0
+    fi
+    for file in "$NM_CONNECTIONS_DIR"/*; do
+        if [[ -f "$file" && "$(nm_connection_key "$file" id)" == "$IOT_PROFILE" ]]; then
+            printf '%s\n' "$file"
+            return 0
+        fi
+    done
+}
+
+iot_new_uuid() {
+    cat /proc/sys/kernel/random/uuid
+}
+
+# iot_render_profile <uuid> <canal> <banda>: el keyfile completo. La clave sale por printf (builtin).
+iot_render_profile() {
+    local uuid="$1" channel="$2" band="$3"
+    printf '%s\n' '# vigilia-iot: AP de los modulos ESP32 (lo escribe install.sh del relay). NO cambies' \
+        '# el SSID, la clave ni la direccion: los modulos sellados no se pueden reconfigurar.'
+    printf '[connection]\nid=%s\nuuid=%s\ntype=wifi\ninterface-name=%s\nautoconnect=true\nautoconnect-priority=100\n\n' \
+        "$IOT_PROFILE" "$uuid" "$IOT_IFACE"
+    printf '[wifi]\nmode=ap\nssid=%s\nband=%s\n' "$IOT_SSID" "${band:-bg}"
+    if [[ -n "$channel" ]]; then
+        printf 'channel=%s\n' "$channel"
+    fi
+    printf 'ap-isolation=1\n\n'
+    printf '[wifi-security]\nkey-mgmt=wpa-psk\nproto=rsn\npairwise=ccmp\ngroup=ccmp\npsk=%s\n\n' "$IOT_PSK"
+    printf '[ipv4]\nmethod=shared\naddress1=%s\n\n[ipv6]\nmethod=disabled\n\n[proxy]\n' "$IOT_ADDRESS"
+}
+
+# iot_profile_diff <archivo>: llena IOT_DIFF_CRITICAL (lo que dejaría sin red a los módulos sellados)
+# e IOT_DIFF_SOFT (endurecimiento y preferencias: no cortan a nadie). Compara sin imprimir valores.
+iot_profile_diff() {
+    local file="$1" value
+    IOT_DIFF_CRITICAL=()
+    IOT_DIFF_SOFT=()
+    value="$(nm_keyfile_get "$file" ssid wifi 802-11-wireless || true)"
+    [[ "$value" == "$IOT_SSID" ]] || IOT_DIFF_CRITICAL+=("SSID")
+    value="$(nm_keyfile_get "$file" mode wifi 802-11-wireless || true)"
+    [[ "$value" == ap ]] || IOT_DIFF_CRITICAL+=("modo (debe ser ap)")
+    value="$(nm_keyfile_get "$file" key-mgmt wifi-security 802-11-wireless-security || true)"
+    [[ "$value" == wpa-psk ]] || IOT_DIFF_CRITICAL+=("seguridad (debe ser wpa-psk)")
+    value="$(nm_keyfile_get "$file" psk wifi-security 802-11-wireless-security || true)"
+    [[ "$value" == "$IOT_PSK" ]] || IOT_DIFF_CRITICAL+=("clave WPA2")
+    value="$(nm_keyfile_get "$file" method ipv4 || true)"
+    [[ "$value" == shared ]] || IOT_DIFF_CRITICAL+=("ipv4.method (debe ser shared)")
+    value="$(nm_keyfile_get "$file" address1 ipv4 || true)"
+    [[ "${value%%,*}" == "$IOT_ADDRESS" ]] || IOT_DIFF_CRITICAL+=("dirección del AP")
+
+    value="$(nm_keyfile_get "$file" ap-isolation wifi 802-11-wireless || true)"
+    [[ "$value" == 1 || "$value" == true ]] || IOT_DIFF_SOFT+=("ap-isolation")
+    value="$(nm_keyfile_get "$file" autoconnect connection || echo true)"
+    [[ "$value" == true || "$value" == 1 ]] || IOT_DIFF_SOFT+=("autoconnect")
+    value="$(nm_keyfile_get "$file" autoconnect-priority connection || true)"
+    [[ "$value" == 100 ]] || IOT_DIFF_SOFT+=("autoconnect-priority")
+    value="$(nm_keyfile_get "$file" interface-name connection || true)"
+    [[ "$value" == "$IOT_IFACE" ]] || IOT_DIFF_SOFT+=("interface-name")
+    value="$(nm_keyfile_get "$file" proto wifi-security 802-11-wireless-security || true)"
+    [[ "$value" == rsn ]] || IOT_DIFF_SOFT+=("proto=rsn")
+    value="$(nm_keyfile_get "$file" pairwise wifi-security 802-11-wireless-security || true)"
+    [[ "$value" == ccmp ]] || IOT_DIFF_SOFT+=("pairwise=ccmp")
+    value="$(nm_keyfile_get "$file" group wifi-security 802-11-wireless-security || true)"
+    [[ "$value" == ccmp ]] || IOT_DIFF_SOFT+=("group=ccmp")
+    value="$(nm_keyfile_get "$file" method ipv6 || true)"
+    [[ "$value" == disabled || "$value" == ignore ]] || IOT_DIFF_SOFT+=("ipv6")
+    if [[ -n "$IOT_CHANNEL" ]]; then
+        value="$(nm_keyfile_get "$file" channel wifi 802-11-wireless || true)"
+        [[ "$value" == "$IOT_CHANNEL" ]] || IOT_DIFF_SOFT+=("channel")
+        value="$(nm_keyfile_get "$file" band wifi 802-11-wireless || true)"
+        [[ "$value" == bg ]] || IOT_DIFF_SOFT+=("band")
+    fi
+}
+
+join_by_comma() {
+    local IFS=,
+    echo "$*"
+}
+
+# Plan del AP, SOLO lectura: si el perfil existe y difiere en algo crítico, aborta antes de tocar nada.
+iot_ap_plan() {
+    IOT_AP_FILE="$(iot_find_profile)"
+    IOT_DIFF_CRITICAL=()
+    IOT_DIFF_SOFT=()
+    if [[ -z "$IOT_AP_FILE" ]]; then
+        return 0
+    fi
+    iot_profile_diff "$IOT_AP_FILE"
+    if ((${#IOT_DIFF_CRITICAL[@]} > 0)) && [[ "${VIGILIA_RELAY_IOT_FORCE:-0}" != "1" ]]; then
+        error "El perfil '$IOT_PROFILE' del AP ya existe y difiere de $IOT_CONF en: $(join_by_comma "${IOT_DIFF_CRITICAL[@]}"). Cambiar el SSID, la clave o la dirección del AP deja SIN RED a los módulos ESP32 ya sellados (portón y puerta): no se pueden reconfigurar sin reflashearlos. No se tocó nada. Si el archivo está mal, corrígelo para que coincida con el AP actual (README, \"Puente IoT\"). Si de verdad quieres cambiarlo (y vas a reflashear los módulos), repite con VIGILIA_RELAY_IOT_FORCE=1"
+    fi
+}
+
+# Perfil del AP sin iot-bridge.conf: install.sh apagaría el Wi-Fi y borraría el perfil, y el portón
+# dejaría de abrir desde la app. Se aborta salvo VIGILIA_RELAY_IOT_DISABLE=1.
+iot_guard_orphan() {
+    if [[ "${VIGILIA_RELAY_IOT_DISABLE:-0}" == "1" ]]; then
+        return 0
+    fi
+    local reason=""
+    if [[ -n "$(iot_find_profile)" ]]; then
+        reason="existe el perfil NetworkManager '$IOT_PROFILE' (el AP de los módulos ESP32)"
+    elif systemctl is-active --quiet "$IOT_LEGACY_UNIT" 2> /dev/null; then
+        reason="está activo $IOT_LEGACY_UNIT (el puente de los módulos ESP32)"
+    elif systemctl is-active --quiet "$IOT_NGINX_UNIT" 2> /dev/null; then
+        reason="está activo $IOT_NGINX_UNIT (el puente de los módulos ESP32)"
+    fi
+    if [[ -n "$reason" ]]; then
+        error "Falta $IOT_CONF pero $reason: sin ese archivo el instalador apagaría el Wi-Fi y borraría el perfil, y el portón/la puerta dejarían de abrir desde la app (los módulos sellados no se reconfiguran). Crea el archivo (iot-bridge.conf.example; README, \"Puente IoT\") o, si de verdad quitas el puente, define VIGILIA_RELAY_IOT_DISABLE=1"
+    fi
+}
+
+# Primer paso de main (después de check_platform): valida todo antes de tocar el sistema.
+iot_load_config() {
+    IOT_ENABLED=0
+    if [[ ! -e "$IOT_CONF" ]]; then
+        iot_guard_orphan
+        return 0
+    fi
+    step "Puente IoT: configuración"
+    if [[ ! -f "$IOT_CONF" ]]; then
+        error "$IOT_CONF no es un archivo regular"
+    fi
+    if [[ "$(stat -c %u "$IOT_CONF")" != "$ROOT_UID" ]]; then
+        error "$IOT_CONF debe ser de root"
+    fi
+    chmod 0600 "$IOT_CONF"
+    iot_reset_config
+    iot_read_conf "$IOT_CONF"
+    iot_validate_config
+    iot_ap_plan
+    IOT_ENABLED=1
+    info "Puente IoT activo: AP '$IOT_SSID' ($IOT_ADDRESS en $IOT_IFACE) -> $IOT_UPSTREAM por ${IOT_AP_IP}:${IOT_LISTEN_PORT}"
+}
+
+# --- piezas del sistema (funciones aparte para que los tests las reemplacen) ---
+nm_reload() {
+    nmcli connection reload
+}
+
+nm_activate() {
+    nmcli --wait 30 connection up "$1" > /dev/null
+}
+
+# 0 = activo, 1 = no activo, 2 = no se pudo saber (nmcli falló). Con 2 nunca se activa nada: un
+# `connection up` sobre un AP sano lo reiniciaría y cortaría a los módulos.
+nm_profile_active() {
+    local active
+    if ! active="$(nmcli -t -f NAME connection show --active 2> /dev/null)"; then
+        return 2
+    fi
+    if grep -qx "$1" <<< "$active"; then
+        return 0
+    fi
+    return 1
+}
+
+# Estado EFECTIVO de ap-isolation en el AP en ejecución (no el del archivo): NetworkManager expone por
+# D-Bus la conexión aplicada al dispositivo (Device.GetAppliedConnection), que es lo que corre.
+# Imprime active, inactive o unknown. Se usa también suelto:
+#   sudo bash -c 'source /opt/vigilia-relay/install.sh && iot_report_isolation'
+iot_ap_isolation_effective() {
+    local iface="${IOT_IFACE:-wlan0}" reply path applied value
+    if ! reply="$(busctl --json=short call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager \
+        org.freedesktop.NetworkManager GetDeviceByIpIface s "$iface" 2> /dev/null)"; then
+        echo unknown
+        return 0
+    fi
+    path="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["data"][0])' <<< "$reply" 2> /dev/null || true)"
+    if [[ -z "$path" ]] || ! applied="$(busctl --json=short call org.freedesktop.NetworkManager "$path" \
+        org.freedesktop.NetworkManager.Device GetAppliedConnection u 0 2> /dev/null)"; then
+        echo unknown
+        return 0
+    fi
+    # Sin 802-11-wireless/ap-isolation en la conexión aplicada (o -1/0) el aislamiento NO está activo.
+    value="$(python3 -c '
+import json, sys
+settings = json.load(sys.stdin)["data"][0]
+wifi = settings.get("802-11-wireless", {})
+print(wifi.get("ap-isolation", {}).get("data", 0))' <<< "$applied" 2> /dev/null || echo error)"
+    case "$value" in
+        1) echo active ;;
+        error) echo unknown ;;
+        *) echo inactive ;;
+    esac
+}
+
+iot_report_isolation() {
+    case "$(iot_ap_isolation_effective)" in
+        active) echo "ap-isolation: ACTIVO en el AP en ejecución" ;;
+        inactive)
+            echo "ap-isolation: NO activo en el AP en ejecución (aplica con: sudo nmcli connection down ${IOT_PROFILE:-vigilia-iot}; sudo nmcli connection up ${IOT_PROFILE:-vigilia-iot})"
+            return 1
+            ;;
+        *)
+            echo "ap-isolation: no se pudo comprobar (¿el AP no está activo o NetworkManager no responde por D-Bus?)"
+            return 2
+            ;;
+    esac
+}
+
+# Aviso destacado al final de la instalación si el aislamiento entre clientes de la WLAN aún no rige.
+iot_print_isolation_warning() {
+    if [[ "${IOT_AP_ISOLATION_PENDING:-0}" != 1 ]]; then
+        return 0
+    fi
+    warn "AISLAMIENTO ENTRE CLIENTES DE LA WLAN IoT: NO ACTIVO TODAVÍA. El perfil '$IOT_PROFILE' ya tiene ap-isolation=1, pero el AP en ejecución no lo aplica hasta reiniciarse; mientras tanto un módulo comprometido puede hacer ARP spoofing a otro."
+    cat << EOF
+     Aplícalo en una ventana de mantenimiento (CORTA A LOS MÓDULOS ESP32 unos segundos, hasta que reconecten):
+       sudo nmcli connection down $IOT_PROFILE; sudo nmcli connection up $IOT_PROFILE
+     Comprueba el estado en ejecución:
+       sudo bash -c 'source /opt/vigilia-relay/install.sh && iot_report_isolation'
+EOF
+}
+
+# nginx -t como el usuario del servicio (así los directorios temporales quedan suyos).
+iot_nginx_check() {
+    setpriv --reuid="$IOT_SERVICE_USER" --regid="$IOT_SERVICE_USER" --clear-groups "$NGINX_BIN" -e stderr -t -c "$1"
+}
+
+iot_nft_check() {
+    nft -c -f "$1"
+}
+
+iot_firewall_loaded() {
+    nft list table inet "$IOT_NFT_TABLE" > /dev/null 2>&1
+}
+
+iot_listening() {
+    local listing address="${IOT_AP_IP//./\\.}"
+    listing="$(ss -Htln "sport = :$IOT_LISTEN_PORT" 2> /dev/null || true)"
+    grep -Eq "(^|[[:space:]])${address}:${IOT_LISTEN_PORT}([[:space:]]|$)" <<< "$listing"
+}
+
+iot_wait_listening() {
+    local waited=0
+    while ((waited < IOT_WAIT_SECONDS)); do
+        if iot_listening; then
+            return 0
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    iot_listening
+}
+
+iot_ensure_country() {
+    if [[ -z "$IOT_COUNTRY" ]]; then
+        return 0
+    fi
+    local current
+    current="$(iw reg get 2> /dev/null | awk '/^country/ { sub(":", "", $2); print $2; exit }' || true)"
+    if [[ "$current" == "$IOT_COUNTRY" ]]; then
+        return 0
+    fi
+    # Cambiar el país puede reiniciar la radio: con el AP activo (o sin saberlo) solo con FORCE.
+    local state=0
+    nm_profile_active "$IOT_PROFILE" || state=$?
+    if [[ $state -ne 1 && "${VIGILIA_RELAY_IOT_FORCE:-0}" != "1" ]]; then
+        warn "El país del Wi-Fi es '${current:-?}' y IOT_COUNTRY pide $IOT_COUNTRY: no se cambia con el AP activo (la radio puede reiniciarse y cortar a los módulos). Hazlo en una ventana de mantenimiento: sudo raspi-config nonint do_wifi_country $IOT_COUNTRY"
+        return 0
+    fi
+    if command -v raspi-config > /dev/null 2>&1; then
+        raspi-config nonint do_wifi_country "$IOT_COUNTRY"
+        changed "País del Wi-Fi: $IOT_COUNTRY"
+    else
+        warn "No pude fijar el país del Wi-Fi a $IOT_COUNTRY (no hay raspi-config): sin país el AP puede no levantar (sudo iw reg set $IOT_COUNTRY)"
+    fi
+}
+
+# render_template <plantilla> CLAVE=valor...: reemplaza @CLAVE@ (sin sed: sin escapes que romper).
+render_template() {
+    local text pair key template="$1"
+    shopt -u patsub_replacement 2> /dev/null || true
+    text="$(cat "$template")"
+    shift
+    for pair in "$@"; do
+        key="${pair%%=*}"
+        text="${text//"@${key}@"/"${pair#*=}"}"
+    done
+    if grep -Eq '@[A-Z_]+@' <<< "$text"; then
+        error "Error interno: quedaron @MARCAS@ sin reemplazar en $template"
+    fi
+    printf '%s\n' "$text"
+}
+
+# iot_render_nginx <listen>
+iot_render_nginx() {
+    local tls=""
+    if [[ "$IOT_UP_SCHEME" == https ]]; then
+        tls="$(printf '%s\n' \
+            '        # Upstream https: certificado verificado contra las CA del sistema.' \
+            '        proxy_ssl_server_name on;' \
+            "        proxy_ssl_name $IOT_UP_HOST;" \
+            '        proxy_ssl_verify on;' \
+            '        proxy_ssl_verify_depth 4;' \
+            '        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;' \
+            '        proxy_ssl_protocols TLSv1.2 TLSv1.3;')"
+    fi
+    render_template "$KIT_DIR/system/iot-nginx.conf.tmpl" \
+        "LISTEN=$1" "LISTEN_ADDRESS=$IOT_AP_IP" "LISTEN_PORT=$IOT_LISTEN_PORT" "SSID=$IOT_SSID" \
+        "UPSTREAM=$IOT_UPSTREAM" "UPSTREAM_AUTHORITY=$IOT_UP_AUTHORITY" "UPSTREAM_TLS=$tls"
+}
+
+iot_render_firewall() {
+    render_template "$KIT_DIR/system/iot-firewall.nft.tmpl" "IFACE=$IOT_IFACE" "PORT=$IOT_LISTEN_PORT" "SSID=$IOT_SSID"
+}
+
+iot_create_user() {
+    if getent passwd "$IOT_SERVICE_USER" > /dev/null; then
+        info "Usuario $IOT_SERVICE_USER ya existe"
+    else
+        useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$IOT_SERVICE_USER"
+        changed "Usuario de sistema $IOT_SERVICE_USER (nginx del puente IoT)"
+    fi
+    if [[ -f /etc/cron.deny ]] && ! grep -qx "$IOT_SERVICE_USER" /etc/cron.deny; then
+        printf '%s\n' "$IOT_SERVICE_USER" >> /etc/cron.deny
+    fi
+}
+
+# Valida la config de nginx SIN tocar el servicio: el candidato se prueba con un socket unix (nginx -t
+# hace bind, y la IP del AP puede no existir todavía) y recién entonces se promueve.
+IOT_NGINX_CHANGED=0
+iot_stage_nginx() {
+    local check="$IOT_ETC_DIR/nginx.check.conf" new="$IOT_ETC_DIR/nginx.conf.new" target="$IOT_ETC_DIR/nginx.conf" output
+    iot_render_nginx "unix:$IOT_RUN_DIR/check.sock" > "$check"
+    chmod 0644 "$check"
+    if ! output="$(iot_nginx_check "$check" 2>&1)"; then
+        rm -f -- "$check" "$IOT_RUN_DIR/check.sock"
+        printf '%s\n' "$output" >&2
+        error "nginx -t rechaza la configuración del puente (no se activó ni se tocó ningún servicio). Si el destino es un nombre, la Pi necesita DNS ahora mismo para validarlo"
+    fi
+    rm -f -- "$check" "$IOT_RUN_DIR/check.sock"
+    iot_render_nginx "${IOT_AP_IP}:${IOT_LISTEN_PORT}" > "$new"
+    if [[ -f "$target" ]] && cmp -s "$new" "$target"; then
+        rm -f -- "$new"
+        info "Config de nginx del puente ya al día"
+    else
+        chmod 0644 "$new"
+        mv -f "$new" "$target"
+        IOT_NGINX_CHANGED=1
+        changed "Config de nginx del puente: solo /socket.io/ y /api/v1/hubs/firmware/ hacia $IOT_UPSTREAM, escucha en ${IOT_AP_IP}:${IOT_LISTEN_PORT}"
+    fi
+}
+
+IOT_FIREWALL_CHANGED=0
+iot_stage_firewall() {
+    local new="$IOT_ETC_DIR/firewall.nft.new" target="$IOT_ETC_DIR/firewall.nft"
+    iot_render_firewall > "$new"
+    if ! iot_nft_check "$new"; then
+        rm -f -- "$new"
+        error "nft rechaza las reglas del firewall IoT (no se activó nada)"
+    fi
+    if [[ -f "$target" ]] && cmp -s "$new" "$target"; then
+        rm -f -- "$new"
+    else
+        chmod 0644 "$new"
+        mv -f "$new" "$target"
+        IOT_FIREWALL_CHANGED=1
+    fi
+}
+
+IOT_UNITS_CHANGED=0
+iot_install_units() {
+    local unit
+    for unit in vigilia-iot-firewall.service vigilia-iot-nginx.service; do
+        if install_file "$KIT_DIR/systemd/$unit" "$SYSTEMD_DIR/$unit" 0644; then
+            IOT_UNITS_CHANGED=1
+        fi
+    done
+    if [[ $IOT_UNITS_CHANGED -eq 1 ]]; then
+        systemctl daemon-reload
+        changed "Unidades del puente IoT instaladas"
+    fi
+}
+
+# La tabla nftables va ANTES que el AP: nunca hay clientes en la WLAN sin las reglas.
+iot_apply_firewall() {
+    if ! systemctl is-enabled --quiet "$IOT_FIREWALL_UNIT" 2> /dev/null; then
+        systemctl enable "$IOT_FIREWALL_UNIT" > /dev/null 2>&1
+    fi
+    if ! systemctl is-active --quiet "$IOT_FIREWALL_UNIT" 2> /dev/null; then
+        systemctl start "$IOT_FIREWALL_UNIT"
+        changed "Firewall de la WLAN IoT cargado (tabla inet $IOT_NFT_TABLE: sin reenvío, solo DHCP y $IOT_LISTEN_PORT/tcp)"
+    elif [[ $IOT_FIREWALL_CHANGED -eq 1 || $IOT_UNITS_CHANGED -eq 1 ]]; then
+        systemctl reload "$IOT_FIREWALL_UNIT"
+        changed "Firewall de la WLAN IoT recargado (en una sola transacción)"
+    else
+        info "Firewall de la WLAN IoT ya cargado"
+    fi
+    if ! iot_firewall_loaded; then
+        error "La tabla nftables inet $IOT_NFT_TABLE no quedó cargada: no se sigue (revisa journalctl -u vigilia-iot-firewall)"
+    fi
+}
+
+# AP con NetworkManager. Nunca reinicia un AP sano: un reinicio corta a los módulos.
+iot_apply_ap() {
+    local rendered file uuid="" channel="$IOT_CHANNEL" band="" activate=0 forced=0 prev=""
+    temp_dir
+    rendered="$TEMP_DIR/iot-profile.nmconnection"
+    iot_ensure_country
+    file="${IOT_AP_FILE:-}"
+    if [[ -z "$file" ]]; then
+        file="$NM_CONNECTIONS_DIR/$IOT_PROFILE.nmconnection"
+        iot_render_profile "$(iot_new_uuid)" "$channel" "" > "$rendered"
+        install_file "$rendered" "$file" 0600 || true
+        nm_reload
+        activate=1
+        changed "AP '$IOT_SSID': perfil NetworkManager '$IOT_PROFILE' creado (WPA2-PSK, ap-isolation, $IOT_ADDRESS)"
+    else
+        # Se conservan el uuid y, si el operador no fijó IOT_CHANNEL, el canal y la banda actuales.
+        uuid="$(nm_keyfile_get "$file" uuid connection || true)"
+        if [[ -z "$channel" ]]; then
+            channel="$(nm_keyfile_get "$file" channel wifi 802-11-wireless || true)"
+            band="$(nm_keyfile_get "$file" band wifi 802-11-wireless || true)"
+        fi
+        if [[ -z "$uuid" ]]; then
+            uuid="$(iot_new_uuid)"
+        fi
+        if ((${#IOT_DIFF_CRITICAL[@]} > 0)); then
+            # iot_ap_plan ya exigió VIGILIA_RELAY_IOT_FORCE=1.
+            forced=1
+            prev="$IOT_ETC_DIR/$IOT_PROFILE.nmconnection.prev"
+            install -D -m 0600 -o root -g root "$file" "$prev"
+            warn "VIGILIA_RELAY_IOT_FORCE=1: se cambia $(join_by_comma "${IOT_DIFF_CRITICAL[@]}") del AP '$IOT_PROFILE' y se reinicia; los módulos con la config anterior perderán la red (respaldo del perfil: $prev)"
+            iot_render_profile "$uuid" "$channel" "$band" > "$rendered"
+            install_file "$rendered" "$file" 0600 || true
+            nm_reload
+            activate=1
+            changed "AP '$IOT_PROFILE' reescrito (forzado)"
+        elif ((${#IOT_DIFF_SOFT[@]} > 0)); then
+            iot_render_profile "$uuid" "$channel" "$band" > "$rendered"
+            install_file "$rendered" "$file" 0600 || true
+            nm_reload
+            IOT_AP_PENDING=1
+            changed "AP '$IOT_PROFILE': ajustes guardados ($(join_by_comma "${IOT_DIFF_SOFT[@]}")); NO se reinició el AP para no cortar a los módulos: aplican en el próximo reinicio del AP o de la Pi"
+        else
+            chmod 0600 "$file"
+            info "AP '$IOT_PROFILE' ya configurado (sin cambios, sin reiniciar)"
+        fi
+    fi
+    if [[ $activate -eq 1 ]]; then
+        if ! nm_activate "$IOT_PROFILE"; then
+            if [[ $forced -eq 1 ]]; then
+                install_file "$prev" "$file" 0600 || true
+                nm_reload
+                nm_activate "$IOT_PROFILE" || true
+                error "El AP no levantó con la configuración nueva: se restauró el perfil anterior ($prev)"
+            fi
+            warn "No pude activar el AP ahora (¿país del Wi-Fi sin definir, wlan0 ausente o bloqueada por rfkill?). NetworkManager lo reintenta solo: nmcli connection up $IOT_PROFILE"
+        fi
+    else
+        local state=0
+        nm_profile_active "$IOT_PROFILE" || state=$?
+        if [[ $state -eq 1 ]]; then
+            if ! nm_activate "$IOT_PROFILE"; then
+                warn "El AP '$IOT_PROFILE' no está activo y no pude activarlo: nmcli connection up $IOT_PROFILE"
+            fi
+        elif [[ $state -eq 2 ]]; then
+            warn "No pude saber si el AP '$IOT_PROFILE' está activo (nmcli falló): no lo toco"
+        else
+            # AP sano y sin tocar: ¿rige ya ap-isolation en ejecución? (el archivo puede decir una cosa y el AP otra)
+            case "$(iot_ap_isolation_effective)" in
+                inactive) IOT_AP_ISOLATION_PENDING=1 ;;
+                unknown)
+                    warn "No pude comprobar el ap-isolation efectivo del AP en ejecución (busctl/D-Bus): compruébalo a mano (README, \"Puente IoT\")"
+                    if [[ " ${IOT_DIFF_SOFT[*]:-} " == *" ap-isolation "* ]]; then
+                        IOT_AP_ISOLATION_PENDING=1
+                    fi
+                    ;;
+                *) ;;
+            esac
+        fi
+    fi
+}
+
+# nginx.service de la distro (sitio por defecto en todas las interfaces): fuera.
+iot_disable_distro_nginx() {
+    if ! unit_exists nginx.service; then
+        return 0
+    fi
+    if [[ "$(systemctl is-enabled nginx.service 2> /dev/null || true)" != "masked" ]]; then
+        systemctl disable --now nginx.service > /dev/null 2>&1 || true
+        systemctl mask nginx.service > /dev/null 2>&1
+        changed "nginx.service de la distro apagado y enmascarado (el puente usa $IOT_NGINX_UNIT)"
+    fi
+}
+
+iot_legacy_present() {
+    local body
+    if ! unit_exists "$IOT_LEGACY_UNIT"; then
+        return 1
+    fi
+    body="$(systemctl cat "$IOT_LEGACY_UNIT" 2> /dev/null || true)"
+    grep -q socat <<< "$body"
+}
+
+iot_legacy_same_port() {
+    local body
+    body="$(systemctl cat "$IOT_LEGACY_UNIT" 2> /dev/null || true)"
+    grep -Eq ":${IOT_LISTEN_PORT}([^0-9]|$)" <<< "$body"
+}
+
+# Arranca el puente nginx. Con el socat manual activo en el mismo puerto: lo para y levanta nginx de
+# inmediato (la ventana sin servicio es de un segundo); si nginx no escucha, vuelve a arrancar el
+# viejo y aborta. El viejo se deshabilita SOLO después de verificar a nginx.
+iot_start_bridge() {
+    local legacy=0 legacy_active=0
+    if iot_legacy_present; then
+        legacy=1
+        if systemctl is-active --quiet "$IOT_LEGACY_UNIT" 2> /dev/null; then
+            legacy_active=1
+        fi
+    fi
+    if ! systemctl is-enabled --quiet "$IOT_NGINX_UNIT" 2> /dev/null; then
+        systemctl enable "$IOT_NGINX_UNIT" > /dev/null 2>&1
+        changed "$IOT_NGINX_UNIT habilitado"
+    fi
+    if systemctl is-active --quiet "$IOT_NGINX_UNIT" 2> /dev/null; then
+        if [[ $IOT_UNITS_CHANGED -eq 1 ]]; then
+            systemctl restart "$IOT_NGINX_UNIT"
+            changed "$IOT_NGINX_UNIT reiniciado (unidad nueva)"
+        elif [[ $IOT_NGINX_CHANGED -eq 1 ]]; then
+            systemctl reload "$IOT_NGINX_UNIT"
+            changed "$IOT_NGINX_UNIT recargado (config nueva)"
+        else
+            info "$IOT_NGINX_UNIT ya activo y al día (sin reiniciar)"
+        fi
+    elif [[ $legacy_active -eq 1 ]] && iot_legacy_same_port; then
+        systemctl stop "$IOT_LEGACY_UNIT"
+        if systemctl start "$IOT_NGINX_UNIT" && iot_wait_listening; then
+            changed "Puente migrado: nginx sirve ${IOT_AP_IP}:${IOT_LISTEN_PORT} (el socat manual quedó detenido)"
+        else
+            systemctl stop "$IOT_NGINX_UNIT" > /dev/null 2>&1 || true
+            systemctl start "$IOT_LEGACY_UNIT" || true
+            error "nginx no quedó escuchando en ${IOT_AP_IP}:${IOT_LISTEN_PORT}: se volvió a arrancar $IOT_LEGACY_UNIT y el puente sigue como antes. Revisa: journalctl -u $IOT_NGINX_UNIT -n 50"
+        fi
+    else
+        if systemctl start "$IOT_NGINX_UNIT" && iot_wait_listening; then
+            changed "$IOT_NGINX_UNIT iniciado: escucha en ${IOT_AP_IP}:${IOT_LISTEN_PORT}"
+        else
+            warn "$IOT_NGINX_UNIT no escucha todavía en ${IOT_AP_IP}:${IOT_LISTEN_PORT} (¿el AP aún no tiene su IP?). Reintenta solo cada 5 s; revisa: journalctl -u $IOT_NGINX_UNIT -n 50"
+        fi
+    fi
+    if [[ $legacy -eq 1 ]]; then
+        if [[ $legacy_active -eq 1 ]] && ! iot_legacy_same_port; then
+            warn "$IOT_LEGACY_UNIT sigue activo en OTRO puerto y expone toda la API del backend a la WLAN: detenerlo y deshabilitarlo a mano"
+        elif systemctl is-enabled --quiet "$IOT_LEGACY_UNIT" 2> /dev/null; then
+            systemctl disable "$IOT_LEGACY_UNIT" > /dev/null 2>&1
+            changed "$IOT_LEGACY_UNIT (socat) deshabilitado: lo reemplaza nginx. El archivo de la unidad queda (bórralo cuando quieras)"
+        fi
+    fi
+}
+
+configure_iot_bridge() {
+    if [[ $IOT_ENABLED -ne 1 ]]; then
+        return 0
+    fi
+    step "Puente IoT (AP $IOT_SSID, nginx, nftables)"
+    iot_create_user
+    install -d -m 0755 -o root -g root "$IOT_ETC_DIR"
+    install -d -m 0750 -o "$IOT_SERVICE_USER" -g "$IOT_SERVICE_USER" "$IOT_RUN_DIR"
+    iot_stage_nginx
+    iot_stage_firewall
+    iot_install_units
+    iot_apply_firewall
+    iot_apply_ap
+    iot_disable_distro_nginx
+    iot_start_bridge
 }
 
 # --- 9. sshd (SSH de la LAN: solo clave, solo el admin) ------------------------------------------
@@ -769,6 +1700,11 @@ remove_wifi_profiles() {
             kind="$(nm_connection_key "$file" type)"
             iface="$(nm_connection_key "$file" interface-name)"
             if [[ "$kind" == wifi || "$kind" == 802-11-wireless ]] && [[ "$iface" != eth0 ]]; then
+                # El perfil del AP IoT es el único Wi-Fi que se conserva: sus módulos
+                # sellados no pueden reconfigurarse. Cualquier otro perfil se borra.
+                if [[ $IOT_ENABLED -eq 1 && "$(nm_connection_key "$file" id)" == "$IOT_PROFILE" ]]; then
+                    continue
+                fi
                 nm_wifi+=("$file")
             fi
         done
@@ -951,10 +1887,26 @@ Pasos siguientes (ver $OPT_DIR/README.md):
        sudo vigilia-relay urls
        sudo vigilia-relay status
 EOF
+    if [[ $IOT_ENABLED -eq 1 ]]; then
+        cat << EOF
+
+  5. Puente IoT ($IOT_SSID -> $IOT_UPSTREAM). Comprobar en la Pi:
+       sudo nft list table inet $IOT_NFT_TABLE          # firewall de la WLAN cargado
+       systemctl is-active $IOT_NGINX_UNIT $IOT_FIREWALL_UNIT
+       curl -s -o /dev/null -w '%{http_code}\n' http://${IOT_AP_IP}:${IOT_LISTEN_PORT}/    # 404 (solo hay 2 rutas)
+     Para apuntar a otro backend: edita IOT_UPSTREAM en $IOT_CONF y vuelve a correr install.sh.
+     NO cambies SSID, clave ni dirección: los módulos sellados quedarían sin red (README, "Puente IoT").
+EOF
+        iot_print_isolation_warning
+        if [[ $IOT_AP_PENDING -eq 1 ]]; then
+            warn "Hay ajustes del AP guardados que aplican al reiniciar el AP o la Pi (no se reinició para no cortar a los módulos ESP32)."
+        fi
+    fi
 }
 
 main() {
     check_platform
+    iot_load_config
     check_ssh_interface
     install_packages
     configure_ufw
@@ -965,6 +1917,7 @@ main() {
     install_mediamtx
     configure_etc
     install_units
+    configure_iot_bridge
     configure_sshd
     configure_cloud_init
     configure_sudo_tty

@@ -102,8 +102,12 @@ humano no cambia.
 
 | Evento | Descripción | Payload | A quién |
 |--------|-------------|---------|---------|
-| `hub:connected` | Confirmación de conexión | `{ hubId, serverTime, message }` | Al socket que se conectó |
-| `hub:door_open` | Orden de apertura del relé | `{ type: 'vehicular' \| 'pedestrian', visitId?, plate? }` | Solo hubs `physical-hub` (ver 2.2) |
+| `hub:connected` | Confirmación de conexión | `{ hubId, serverTime, message }` (`serverTime` = epoch en **ms**, número; igual en el ack de `hub:heartbeat`) | Al socket que se conectó |
+| `hub:door_open` | Orden de apertura del relé | `{ type: 'vehicular' \| 'pedestrian', visitId?, commandId, issuedAt } (sin patente: minimización de datos)` (`commandId` UUID único por orden; `issuedAt` epoch ms: el firmware rechaza órdenes viejas, repetidas o sin ellos) | Solo hubs `physical-hub` con `accessType` explícito (`vehicular`/`pedestrian`/`all`); sin `accessType` NO recibe aperturas (fail-closed) |
+| `hub:ota` | Actualización de firmware | `{ version, file, sha256, size, signature }` (`signature` = ECDSA P-256 DER en base64 de `vigilia-gate-ota-v1`, `<version>` y `<sha256>` separados por salto de línea (`
+`); solo viaja aquí, no por la descarga) | Solo al módulo indicado (`accessType` vehicular\|pedestrian) |
+| `hub:config` | Ajuste remoto del módulo | `{ pulseMs }` (100-1000) | Solo al módulo indicado |
+| `hub:reboot` | Reinicio remoto | `{}` (el firmware lo acepta con uptime >= 10 min, sin OTA ni rollback pendiente; responde `hub:stateChanged` `{state:"rebooting"}` o `hub:error` `reboot_rejected`) | Solo al módulo indicado |
 | `visitor:response:<sessionId>` | Respuesta a la solicitud de visita | `{ sessionId, approved, entryRegistered, timestamp, ... }` | Solo al dispositivo dueño de la sesión (ver 2.2) |
 
 **Métodos Públicos**:
@@ -169,8 +173,28 @@ defecto — mismo criterio que `platform.manage-organizations`).
 | POST | `/hubs` | Provisiona un hub nuevo. Genera el secret y lo devuelve **en texto plano una única vez**. |
 | GET | `/hubs` | Lista los hubs (sin `secretHash`). |
 | GET | `/hubs/:hubId` | Detalle de un hub. |
-| PATCH | `/hubs/:hubId` | Actualiza ubicación/descripción/organización/estado activo. Si lo desactiva o cambia su `type` u `organizationId`, desconecta su socket. |
-| POST | `/hubs/:hubId/rotate-secret` | Invalida el secret anterior y genera uno nuevo (p.ej. ante sospecha de compromiso). Desconecta el socket conectado con el secret viejo. |
+| PATCH | `/hubs/:hubId` | Actualiza ubicación/descripción/organización/estado activo/`accessType`. Si lo desactiva o cambia su `type`, `organizationId` o `accessType`, desconecta su socket. Queda auditado (reversible, no se bloquea). |
+| POST | `/hubs/:hubId/rotate-secret` | Invalida el secret anterior y genera uno nuevo (p.ej. ante sospecha de compromiso). Desconecta el socket conectado con el secret viejo. **Módulo ESP32 (`accessType` vehicular\|pedestrian): 409 salvo body `{ "confirmSealedModule": true }`** (su secret solo cambia por consola serial; rotarlo lo deja huérfano, sin OTA). Auditado, indicando si fue forzado. No existe endpoint de borrado de hubs. |
+| POST | `/hubs/:hubId/ota` | Ordena un OTA `{ version }` al módulo conectado. Exige `gate-module-X.Y.Z.bin` **y** `gate-module-X.Y.Z.bin.sig` en `HUB_FIRMWARE_DIR`; con `HUB_FIRMWARE_PUBLIC_KEYS` verifica la firma (409 si falta, es inválida o no verifica). |
+| POST | `/hubs/:hubId/reboot` | Body `{}`. Emite `hub:reboot` solo a ese módulo ESP32 (409 si no lo es, 404 si no está conectado, 429 por más de 3 reinicios en 10 min por hub). Mismos guards que OTA/config (anti-CSRF, super-admin, `platform.manage-hubs`). Auditado (`HubReboot`). |
+| POST | `/hubs/:hubId/config` | `{ pulseMs }` (100-1000): emite `hub:config` solo a ese módulo ESP32 (409 si no lo es, 404 si no está conectado). Auditado. |
+| POST | `/access/manual-open` | Apertura manual `{ type, organizationId? }`; `organizationId` solo lo respeta el super-admin (400 si falta/no existe); otro condominio para un usuario normal -> 403. |
+
+### Migración a otra BD / VPS (módulos ESP32 sellados)
+
+Un módulo sellado no puede cambiar su `hubSecret`, así que en la BD nueva hay
+que registrar el hub con el **mismo `hubId` y el mismo secret**:
+`POST /api/v1/hubs` con `{ hubId, location, organizationId, accessType, hubSecret }`
+(`hubSecret`: 64-72 caracteres hex, no trivial; solo `platform.manage-hubs`). Se
+guarda su hash y la respuesta **no** lo devuelve; no se escribe en logs ni en
+auditoría. Sin `hubSecret`, el backend genera uno y lo muestra una sola vez.
+
+### Límite de fallos de credencial
+
+`HubAuthFailureLimiter` cuenta por **(IP, hubId)** (20 fallos / 5 min, también
+para hubIds inexistentes) y, además, un tope global por IP de 100 fallos / 5 min
+que frena la rotación de hubIds. Los dos ESP32 y la Raspberry comparten IP: el
+bloqueo de uno no afecta a los demás.
 
 Identidad del dispositivo (Fase 4 · P4): `GET /concierge/device` (solo
 `HubAuthGuard`, headers `X-Hub-Id` + `X-Hub-Secret`) devuelve
@@ -567,6 +591,59 @@ El backend registra estos eventos críticos:
 4. ⏳ Actualización OTA (Over-The-Air) de firmware
 5. ⏳ Alertas push cuando un hub se desconecta
 6. ⏳ Métricas de uso (llamadas procesadas, tiempo promedio, etc.)
+
+### Credencial de módulo de acceso (ESP32): lista blanca
+
+Un hub con `accessType` `vehicular` o `pedestrian` es un módulo de acceso y su
+credencial (extraíble del equipo sellado) solo sirve para (a) el socket `/hub`,
+donde solo puede emitir `hub:heartbeat`, `hub:stateChanged` y `hub:error`, y
+(b) `GET /hubs/firmware/:file` (que **solo** sirve a módulos de acceso). En
+cualquier otra ruta protegida por credencial de hub (`HubAuthGuard` y, por
+composición, `ConciergeAuthGuard`) responde 403 salvo que la ruta lleve
+`@AllowAccessModules()`: una ruta nueva queda denegada por defecto. Su canal de
+agente es `unknown` (sin tools). Los hubs `all` (Raspberry) y los kioskos no
+cambian. Además, `hub:error` + `hub:stateChanged` se acotan a 30 eventos por
+minuto por hub (el excedente se descarta con un warn por ventana).
+
+### Anti-CSRF y super-admin en la gestión de hubs
+
+`POST /access/manual-open` y todo `/hubs` (crear, actualizar, rotar secret,
+OTA, config) exigen `Content-Type: application/json` (415 si no) y un `Origin`
+igual a `FRONTEND_URL` (403 si falta o difiere), porque la cookie de sesión es
+SameSite=Lax. Con curl o Swagger:
+`-H "Content-Type: application/json" -H "Origin: https://app.ejemplo.cl"`.
+`/hubs` exige además super-admin de plataforma (no solo `platform.manage-hubs`).
+
+### Telemetría del heartbeat
+
+Campos validados (tipo y rango; lo desconocido se ignora) y expuestos en `GET /hubs` y `GET /hubs/:hubId` como `telemetry`: `firmwareVersion`, `versionFloor` (semver; piso anti-rollback), `otaSlotBytes` (bytes), `cfgSource` (`cfg` \| `legacy`), `cfgCopies` (0 a 2; warn una vez por conexión si `cfgSource` es `legacy` o hay menos de 2 copias), `cfgStorage` (`ok` | `legacy_table` | `error`; warn una vez por conexión si no es `ok`: credenciales en una zona que el core puede borrar), `minStackFree` (bytes), `freeHeap`, `minFreeHeap`, `maxAllocHeap`, `rssi`, `resetReason`, `timeSynced`, `cryptoSelfTest`, `uptime`. Un `otaSlotBytes` menor que 0x1E0000 deja un warn (una vez por conexión: tabla de particiones antigua). `POST /hubs/:hubId/ota` responde 409 si la versión pedida no es mayor que `max(firmwareVersion, versionFloor)` reportados, indicando cuál lo impide.
+
+### Órdenes de apertura: "entregado" = "emitido"
+
+El backend recuerda 2 min (máx. 300) cada `commandId` emitido por hub. Si ese
+mismo hub responde `hub:error` (`stale_command`, `duplicate_command`,
+`missing_freshness`, `clock_unsynced`, `busy_ota`, `type_mismatch`) o
+`hub:stateChanged` `pulse_rejected` con el `commandId`, queda un `warn` y una
+fila en `audit_logs` (`entityType: 'DoorOpenRejected'`, `executed: false`,
+razón); un `relay_pulsed` deja un log de orden ejecutada. Un `accessType`
+reportado distinto del registrado deja un warn de configuración inconsistente.
+Los desplazamientos repetidos de un hubId (≥3 en 10 min) dejan una fila
+`HubDisplacement` por ventana.
+
+### Checklist de despliegue (sin migración de datos)
+
+1. **Cámaras:** el backend arranca con un warn por las cámaras con LPR que no
+   tienen `lprSettings.action = 'access'` explícito: solo registran. Marca a
+   propósito las que deben abrir (`PATCH /cameras/:id/lpr-settings`
+   `{ "action": "access" }`).
+2. **Hubs físicos:** asigna `accessType` (`vehicular`, `pedestrian` o `all`) a cada
+   hub físico activo (`PATCH /hubs/:hubId`); sin él no recibe aperturas (el
+   arranque deja un warn).
+3. Variables nuevas: `HUB_FIRMWARE_DIR` (+ `HUB_FIRMWARE_PUBLIC_KEYS`, obligatoria
+   en producción si hay `HUB_FIRMWARE_DIR`), `TRUST_PROXY` = número exacto de
+   proxies delante del backend (el nginx de la Raspberry no cuenta).
+4. Migración de un módulo sellado: ver "Migración a otra BD / VPS" (crear con su
+   `hubSecret`, o copiar la fila con su `secretHash`).
 
 ## Recursos Adicionales
 

@@ -1,0 +1,19 @@
+{
+  "description": "Test vector for the gate-module signed OTA. The key is EPHEMERAL and worthless (the private key was discarded); it is NOT one of the keys embedded in ota_pubkeys.h.",
+  "algorithm": "ECDSA P-256 over SHA-256 of `message`; signature is DER, base64 (standard alphabet)",
+  "publicKeyHex": "0491e4ad3928070d1d02d81ec47dd5faa0e04a97804773176c6cdb748e51ef7ae6b6ffa02b974e151e4ef3eef2b2a0d3a88e19f3a3c08b206c4f35a5399fc684c4",
+  "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkeStOSgHDR0C2B7EfdX6oOBKl4BH\ncxdsbNt0jlHveua2/6Arl04VHk7z7vKyoNOojhnzo8CLIGxPNaU5n8aExA==\n-----END PUBLIC KEY-----\n",
+  "version": "1.1.0",
+  "sha256": "bf037b7ce9077f2a6f785593d245af62f6778c5a8cd3176a177356983c8f075f",
+  "message": "vigilia-gate-ota-v1\n1.1.0\nbf037b7ce9077f2a6f785593d245af62f6778c5a8cd3176a177356983c8f075f",
+  "messageHex": "766967696c69612d676174652d6f74612d76310a312e312e300a62663033376237636539303737663261366637383535393364323435616636326636373738633561386364333137366131373733353639383363386630373566",
+  "signature": "MEYCIQDJh0hNBrjfqE7Zf6pOWZB8r+DL6O3cOwx4SDVTWbkBWwIhAPorxQ1iiy1c/Q5jLDmD9LJoCLpiG21P7pZ4xoVUCgCp",
+  "signatureDerHex": "3046022100c987484d06b8dfa84ed97faa4e59907cafe0cbe8eddc3b0c7848355359b9015b022100fa2bc50d628b2d5cfd0e632c3983f4b26808ba621b6d4fee9678c685540a00a9",
+  "expect": {
+    "valid": true,
+    "validIfVersionIs": {
+      "1.1.1": false
+    },
+    "validIfSha256Uppercased": "message must use the LOWERCASE digest; the firmware lowercases before verifying"
+  }
+}

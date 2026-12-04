@@ -14,6 +14,7 @@
  */
 import {
   CONDOMINIUM_VIEW_ALL_PERMISSION,
+  MANUAL_OPEN_PERMISSION,
   PRIVACY_MANAGE_PERMISSION,
 } from './default-permissions.constant';
 
@@ -41,6 +42,9 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     description:
       'Gestión completa de usuarios, roles, familias y configuraciones',
     permissions: [
+      // Apertura manual del portón/puerta
+      MANUAL_OPEN_PERMISSION,
+
       // Autenticación (credenciales de servicio)
       'auth.manage-service-tokens',
 
@@ -151,6 +155,9 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
     name: 'Conserje',
     description: 'Control de acceso, visitas, vehículos y monitoreo de cámaras',
     permissions: [
+      // Apertura manual del portón/puerta
+      MANUAL_OPEN_PERMISSION,
+
       // Perfil
       'users.profile',
       'users.update-profile',

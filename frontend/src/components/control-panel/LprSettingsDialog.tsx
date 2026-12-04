@@ -264,9 +264,18 @@ function LprSettingsForm({ camera, initial, canEdit, onClose }: LprSettingsFormP
               </Select>
               <Description>
                 {action === 'register'
-                  ? '"Solo registrar" nunca abre el portón ni escala al conserje: solo guarda la lectura.'
+                  ? '"Solo registrar" nunca abre el portón ni escala al conserje: solo guarda la lectura. Es el modo de toda cámara sin configurar.'
                   : '"Control de acceso" decide según el vehículo: puede abrir el portón o consultar al conserje.'}
               </Description>
+              {action === 'access' && (
+                <p
+                  role="status"
+                  className="mt-2 rounded-lg bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-400"
+                >
+                  Con este modo la cámara podrá abrir el portón de verdad cuando reconozca un vehículo autorizado. Actívalo
+                  solo si esta cámara apunta al acceso vehicular.
+                </p>
+              )}
             </Field>
 
             <Field>

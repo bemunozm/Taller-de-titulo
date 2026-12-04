@@ -308,6 +308,10 @@ jobs:
           test "$("$dir/mediamtx" --version)" = "$MEDIAMTX_VERSION"
           echo "MEDIAMTX_BIN=$dir/mediamtx" >> "$GITHUB_ENV"
 
+      # Para que el test del puente IoT le pase `nginx -t` al sitio renderizado.
+      - name: nginx (para nginx -t del puente IoT)
+        run: command -v nginx > /dev/null || sudo apt-get install -y --no-install-recommends nginx-light
+
       - name: Tests (incluye el contract test con el binario real)
         run: python -m pytest edge/camera-relay/tests -p no:cacheprovider -rs
 
@@ -319,12 +323,68 @@ jobs:
           bash -n edge/camera-relay/netwatch.sh
 
       # Meta del plan: exposición < 2.0 (--threshold va en décimas).
-      - name: systemd-analyze security de la unidad del relay
-        run: systemd-analyze security --offline=true --threshold=20 edge/camera-relay/systemd/vigilia-relay.service
+      - name: systemd-analyze security de la unidad del relay y del nginx del puente IoT
+        run: |
+          systemd-analyze security --offline=true --threshold=20 edge/camera-relay/systemd/vigilia-relay.service
+          systemd-analyze security --offline=true --threshold=20 edge/camera-relay/systemd/vigilia-iot-nginx.service
 
       # Oneshots de root (netwatch 2.1-2.3, follow-nvr 2.5-2.7 según el systemd):
       # necesitan root (ufw, ip, setpriv); el tope evita que se aflojen.
-      - name: systemd-analyze security de netwatch y follow-nvr
+      - name: systemd-analyze security de netwatch, follow-nvr y el firewall del puente IoT
         run: |
           systemd-analyze security --offline=true --threshold=30 edge/camera-relay/systemd/vigilia-relay-netwatch.service
           systemd-analyze security --offline=true --threshold=30 edge/camera-relay/systemd/vigilia-relay-follow-nvr.service
+          systemd-analyze security --offline=true --threshold=30 edge/camera-relay/systemd/vigilia-iot-firewall.service
+
+  # Firmware de los módulos de apertura ESP32 (edge/gate-module): tests de la
+  # herramienta de firma OTA y compilación del sketch con el perfil fijado en
+  # sketch.yaml (core, WebSockets y ArduinoJson con versión exacta). Los warnings
+  # del código propio rompen el job; los de librerías/core de terceros no.
+  gate-module:
+    name: gate-module
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: edge/gate-module
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Tests de la herramienta de firma (node --test)
+        run: node --test tools/sign-firmware.test.mjs
+
+      - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: 1.6.0
+
+      - name: Cache del core y las librerías de Arduino
+        uses: actions/cache@v4
+        with:
+          path: ~/.arduino15
+          key: arduino15-${{ runner.os }}-${{ hashFiles('edge/gate-module/sketch.yaml') }}
+
+      - name: Compilar con build.sh (perfil gate-module, partitions.csv, sin warnings propios)
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee build.log
+          if grep -E 'warning:' build.log | grep -v -E '\.arduino15|/libraries/'; then
+            echo "::error::el código de gate-module compila con warnings"
+            exit 1
+          fi
+
+      - name: Tabla de particiones generada (nvs, otadata, app0, app1, cfg; no cambia por OTA)
+        run: node tools/check-partitions.mjs build/gate-module.ino.partitions.bin
+
+      - name: Comprobar la imagen (magic, tamaño del slot OTA, marcador de versión)
+        run: |
+          version=$(sed -n 's/.*define FIRMWARE_VERSION_TEXT "\([0-9.]*\)".*/\1/p' version.h)
+          node tools/sign-firmware.mjs check --bin "build/gate-module-${version}.bin"
+          size=$(stat -c %s "build/gate-module-${version}.bin")
+          echo "binario: ${size} bytes de 1966080 (slot OTA, partitions.csv)"
+          test "${size}" -le 1966080

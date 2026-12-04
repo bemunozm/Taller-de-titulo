@@ -68,7 +68,7 @@ export class AuthorizedContextFactory {
         isSuperAdmin: false,
         userId: undefined,
         role: 'hub',
-        channel: channelForHubType(request.hub.type),
+        channel: channelForHubType(request.hub.type, request.hub.accessType),
         scopes: [...HUB_BASELINE_SCOPES],
         requestId: uuidv4(),
       };

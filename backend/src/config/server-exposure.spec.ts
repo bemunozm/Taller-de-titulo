@@ -10,7 +10,13 @@ import {
   validateEnv,
   type ValidatedEnv,
 } from './env.validation';
-import { isSwaggerEnabled, trustProxyExposureWarning } from './server-exposure';
+import {
+  applyHttpServerTimeouts,
+  HTTP_HEADERS_TIMEOUT_MS,
+  HTTP_KEEP_ALIVE_TIMEOUT_MS,
+  isSwaggerEnabled,
+  trustProxyExposureWarning,
+} from './server-exposure';
 
 const validKey = Buffer.alloc(32, 7).toString('base64');
 
@@ -272,5 +278,26 @@ describe('backend/.env.example', () => {
     'CLOUDINARY_API_SECRET',
   ])('documenta %s', (name) => {
     expect(example).toMatch(new RegExp(`^#? ?${name}=`, 'm'));
+  });
+});
+
+describe('timeouts del servidor HTTP (módulos ESP32)', () => {
+  it('keepAliveTimeout supera con holgura los ~5 s que el cliente Arduino tarda por request de polling', () => {
+    expect(HTTP_KEEP_ALIVE_TIMEOUT_MS).toBe(15_000);
+    expect(HTTP_KEEP_ALIVE_TIMEOUT_MS).toBeGreaterThan(5_000);
+  });
+
+  it('headersTimeout es mayor que keepAliveTimeout', () => {
+    expect(HTTP_HEADERS_TIMEOUT_MS).toBeGreaterThan(HTTP_KEEP_ALIVE_TIMEOUT_MS);
+  });
+
+  it('applyHttpServerTimeouts los fija en el servidor (sobre los 5 s por defecto de Node)', () => {
+    const server = { keepAliveTimeout: 5_000, headersTimeout: 60_000 };
+
+    applyHttpServerTimeouts(server);
+
+    expect(server.keepAliveTimeout).toBe(HTTP_KEEP_ALIVE_TIMEOUT_MS);
+    expect(server.headersTimeout).toBe(HTTP_HEADERS_TIMEOUT_MS);
+    expect(server.headersTimeout).toBeGreaterThan(server.keepAliveTimeout);
   });
 });

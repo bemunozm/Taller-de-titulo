@@ -7,8 +7,13 @@ import { CreateHubDto } from './create-hub.dto';
 // cambiarlo acá lo desincronizaría del dispositivo real. Para reemplazar el
 // secret existe un endpoint dedicado (`POST /hubs/:hubId/rotate-secret`), no
 // este PATCH genérico.
-export class UpdateHubDto extends PartialType(OmitType(CreateHubDto, ['hubId'] as const)) {
-  @ApiPropertyOptional({ description: 'Habilitar/deshabilitar el hub (un hub inactivo no puede autenticarse)' })
+export class UpdateHubDto extends PartialType(
+  OmitType(CreateHubDto, ['hubId', 'hubSecret'] as const),
+) {
+  @ApiPropertyOptional({
+    description:
+      'Habilitar/deshabilitar el hub (un hub inactivo no puede autenticarse)',
+  })
   @IsOptional()
   @IsBoolean()
   active?: boolean;

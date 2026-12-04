@@ -1008,3 +1008,100 @@ describe('OPENAI_API_BASE_URL (Fase 4 · P8)', () => {
     );
   });
 });
+
+describe('HUB_FIRMWARE_PUBLIC_KEYS', () => {
+  const KEY_A = `04${'ab'.repeat(64)}`;
+
+  it('es opcional: ausente o en blanco no falla', () => {
+    expect(() => validateEnv(validEnv())).not.toThrow();
+    expect(() =>
+      validateEnv(validEnv({ HUB_FIRMWARE_PUBLIC_KEYS: '   ' })),
+    ).not.toThrow();
+  });
+
+  it.each([
+    ['no hex', 'zz'.repeat(65)],
+    ['largo incorrecto', `04${'ab'.repeat(63)}`],
+    ['punto comprimido', `02${'ab'.repeat(32)}`],
+    ['elemento vacío', `${KEY_A},`],
+    ['una buena y una mala', `${KEY_A},1234`],
+  ])('rechaza (%s) con un mensaje que nombra la variable', (_c, value) => {
+    expect(() =>
+      validateEnv(validEnv({ HUB_FIRMWARE_PUBLIC_KEYS: value })),
+    ).toThrow(/HUB_FIRMWARE_PUBLIC_KEYS/);
+  });
+
+  it('rechaza un punto que no está en la curva sin imprimir su valor', () => {
+    // `ab..ab` tiene el formato correcto pero no es un punto de P-256.
+    let message = '';
+    try {
+      validateEnv(validEnv({ HUB_FIRMWARE_PUBLIC_KEYS: KEY_A }));
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toMatch(/HUB_FIRMWARE_PUBLIC_KEYS/);
+    expect(message).not.toContain(KEY_A);
+  });
+
+  it('acepta una o varias claves P-256 reales', () => {
+    const { generateKeyPairSync } =
+      jest.requireActual<typeof import('node:crypto')>('node:crypto');
+    const hexOf = (): string => {
+      const { publicKey } = generateKeyPairSync('ec', {
+        namedCurve: 'prime256v1',
+      });
+      const jwk = publicKey.export({ format: 'jwk' });
+      return `04${Buffer.from(jwk.x ?? '', 'base64url').toString('hex')}${Buffer.from(jwk.y ?? '', 'base64url').toString('hex')}`;
+    };
+    const keys = [hexOf(), hexOf()];
+
+    expect(() =>
+      validateEnv(validEnv({ HUB_FIRMWARE_PUBLIC_KEYS: keys[0] })),
+    ).not.toThrow();
+    expect(() =>
+      validateEnv(
+        validEnv({ HUB_FIRMWARE_PUBLIC_KEYS: ` ${keys.join(' , ')} ` }),
+      ),
+    ).not.toThrow();
+  });
+});
+
+describe('HUB_FIRMWARE_PUBLIC_KEYS en producción (S4)', () => {
+  const prod = (overrides: Record<string, unknown> = {}) =>
+    validEnv({
+      NODE_ENV: 'production',
+      FRONTEND_URL: 'https://app.vigilia.test',
+      ...overrides,
+    });
+
+  it('producción con HUB_FIRMWARE_DIR y sin claves: falla el arranque con un mensaje claro', () => {
+    expect(() =>
+      validateEnv(prod({ HUB_FIRMWARE_DIR: '/var/lib/vigilia/firmware' })),
+    ).toThrow(/HUB_FIRMWARE_PUBLIC_KEYS/);
+  });
+
+  it('producción sin HUB_FIRMWARE_DIR no exige claves', () => {
+    expect(() => validateEnv(prod())).not.toThrow();
+  });
+
+  it('producción con ambas: pasa', () => {
+    const { generateKeyPairSync } =
+      jest.requireActual<typeof import('node:crypto')>('node:crypto');
+    const jwk = generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+    }).publicKey.export({ format: 'jwk' });
+    const hex = `04${Buffer.from(jwk.x ?? '', 'base64url').toString('hex')}${Buffer.from(jwk.y ?? '', 'base64url').toString('hex')}`;
+
+    expect(() =>
+      validateEnv(
+        prod({ HUB_FIRMWARE_DIR: '/fw', HUB_FIRMWARE_PUBLIC_KEYS: hex }),
+      ),
+    ).not.toThrow();
+  });
+
+  it('fuera de producción, solo con HUB_FIRMWARE_DIR: no falla (solo warning en pushOta)', () => {
+    expect(() =>
+      validateEnv(validEnv({ HUB_FIRMWARE_DIR: '/fw' })),
+    ).not.toThrow();
+  });
+});

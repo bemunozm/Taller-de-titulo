@@ -1,0 +1,54 @@
+# /etc/systemd/system/vigilia-iot-firewall.service (lo instala install.sh, solo
+# con /etc/vigilia-relay/iot-bridge.conf)
+#
+# Carga la tabla nftables `inet vigilia_iot` (/etc/vigilia-iot-bridge/firewall.nft):
+# la WLAN de los módulos ESP32 no reenvía a eth0, tailscale0 ni a Internet, y a la
+# Pi solo le llegan DHCP y el puente. Ver el porqué en system/iot-firewall.nft.tmpl.
+# El archivo reemplaza la tabla entera en una sola transacción: `reload` no deja
+# un instante sin reglas.
+#
+# - Se carga antes que la red (network-pre.target): NetworkManager levanta el AP
+#   con las reglas ya puestas.
+# - Sin ExecStop: parar el servicio no borra la tabla (fail-closed; se va al
+#   reiniciar). Para quitarla: nft delete table inet vigilia_iot.
+[Unit]
+Description=Vigilia - firewall de la WLAN IoT (nftables)
+Documentation=file:/opt/vigilia-relay/README.md
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/etc/vigilia-iot-bridge/firewall.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/vigilia-iot-bridge/firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/vigilia-iot-bridge/firewall.nft
+
+# Endurecimiento: solo habla netlink con el kernel.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+IPAddressDeny=any
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

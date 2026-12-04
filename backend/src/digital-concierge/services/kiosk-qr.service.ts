@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
 } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { AuditService } from '../../audit/audit.service';
 import {
   AuditAction,
@@ -123,7 +124,8 @@ export class KioskQrService {
 
     const access =
       visit.type === VisitType.VEHICULAR ? 'vehicular' : 'pedestrian';
-    const doorOpened = this.openDoor(kiosk, visit, access);
+    const commandId = randomUUID();
+    const doorOpened = this.openDoor(kiosk, visit, access, commandId);
     if (!doorOpened) {
       await this.alertConserjes(kiosk, visit);
     }
@@ -131,7 +133,14 @@ export class KioskQrService {
     this.logger.log(
       `Canje de QR en kiosko ${kiosk.hubId}: concedido (visita=${visit.id}, acceso=${access}, puerta=${doorOpened ? 'abierta' : 'NO abierta'})`,
     );
-    await this.audit(kiosk, visit.id, 'granted', undefined, doorOpened);
+    await this.audit(
+      kiosk,
+      visit.id,
+      'granted',
+      undefined,
+      doorOpened,
+      commandId,
+    );
     return { status: 'granted', access, doorOpened };
   }
 
@@ -166,6 +175,7 @@ export class KioskQrService {
     kiosk: KioskRedeemer,
     visit: Visit,
     access: 'pedestrian' | 'vehicular',
+    commandId: string,
   ): boolean {
     try {
       // `hubId: null`: la orden va a los hubs físicos del condominio, nunca
@@ -173,7 +183,7 @@ export class KioskQrService {
       return (
         this.hubGateway.sendDoorOpen(
           { hubId: null, organizationId: kiosk.organizationId },
-          { type: access, visitId: visit.id },
+          { type: access, visitId: visit.id, commandId },
         ) > 0
       );
     } catch (error) {
@@ -231,6 +241,7 @@ export class KioskQrService {
     result: 'granted' | 'denied',
     reason?: RedeemQrDenialReason,
     doorOpened?: boolean,
+    commandId?: string,
   ): Promise<void> {
     try {
       await this.auditService.log({
@@ -245,6 +256,8 @@ export class KioskQrService {
           result,
           reason,
           doorOpened,
+          // Une esta fila con el `hub:door_open` que recibió el módulo.
+          commandId,
         },
         description: `Canje de QR en kiosko: ${result}`,
       });

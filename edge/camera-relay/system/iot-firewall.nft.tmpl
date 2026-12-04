@@ -1,0 +1,37 @@
+# /etc/vigilia-iot-bridge/firewall.nft (lo genera install.sh del relay desde
+# system/iot-firewall.nft.tmpl; lo carga vigilia-iot-firewall.service).
+#
+# La WLAN de los modulos ESP32 ("@SSID@", interfaz @IFACE@) NO es de confianza:
+# solo puede hablar con el puente (@PORT@/tcp) y pedir DHCP (67/udp). UFW ya
+# lo restringe, pero hay tres cosas que reglas de UFW no controlan:
+#
+# 1. El modo `shared` de NetworkManager activa net.ipv4.ip_forward, levanta un
+#    dnsmasq (DNS en el 53) y agrega sus propias reglas: un NAT hacia afuera y
+#    reglas de aceptacion para el 53/67 en tablas/cadenas aparte.
+# 2. tailscaled pone `ts-forward` primero en FORWARD, con ACCEPT para todo lo que
+#    sale por tailscale0: sin otra regla, la WLAN llegaria al tailnet (con la
+#    identidad de la Pi) por el NAT de NetworkManager.
+# 3. Un ACCEPT en una tabla no anula un DROP de otra: en nftables basta que UNA
+#    cadena base del mismo hook haga drop. Esta tabla es independiente (inet,
+#    se recarga entera en una sola transaccion) y se evalua antes (priority -10).
+#
+# Resultado: los clientes de la WLAN no reenvian a eth0, tailscale0 ni a Internet
+# (ni en IPv4 ni en IPv6), y a la Pi solo le llegan DHCP y el puente. El DNS que
+# ofrece dnsmasq (53) queda cerrado: los modulos usan IPs.
+table inet vigilia_iot
+delete table inet vigilia_iot
+
+table inet vigilia_iot {
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "@IFACE@" counter drop comment "WLAN IoT: sin reenvio hacia otras redes"
+        oifname "@IFACE@" counter drop comment "WLAN IoT: sin reenvio desde otras redes"
+    }
+
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "@IFACE@" udp dport 67 accept comment "DHCP"
+        iifname "@IFACE@" tcp dport @PORT@ accept comment "puente IoT"
+        iifname "@IFACE@" counter drop comment "WLAN IoT: nada mas llega a la Pi (53, SSH, ICMP...)"
+    }
+}

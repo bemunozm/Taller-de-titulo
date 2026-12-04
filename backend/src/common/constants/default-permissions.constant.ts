@@ -28,10 +28,27 @@ export const CONDOMINIUM_VIEW_ALL_PERMISSION = 'condominium.view-all';
  */
 export const PRIVACY_MANAGE_PERMISSION = 'privacy.manage';
 
+/**
+ * Apertura manual del portón o la puerta peatonal desde la web
+ * (`POST /access/manual-open`). Super Administrador (todos los permisos),
+ * Administrador y Conserje; el Residente no.
+ */
+export const MANUAL_OPEN_PERMISSION = 'access.manual-open';
+
 /** Prefijo de los permisos exclusivos de la plataforma (super-admin). */
 export const PLATFORM_PERMISSION_PREFIX = 'platform.';
 
 export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
+  // ============================================
+  // CONTROL DE ACCESO: apertura manual de portón/puerta
+  // ============================================
+  {
+    name: MANUAL_OPEN_PERMISSION,
+    description: 'Abrir manualmente el portón o la puerta peatonal',
+    module: 'access',
+    action: 'manual-open',
+  },
+
   // ============================================
   // AUTENTICACIÓN
   // NOTA: la mayoría de rutas de auth (registro/login/recuperación) son

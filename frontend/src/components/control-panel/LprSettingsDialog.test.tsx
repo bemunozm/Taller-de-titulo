@@ -98,10 +98,10 @@ describe('LprSettingsDialog: carga', () => {
     expect(screen.getByText(/1 zona definida/)).toBeInTheDocument()
   })
 
-  it('sin configuración (null) muestra control de acceso y los campos vacíos con su default', async () => {
+  it('sin configuración (null) muestra solo registrar y los campos vacíos con su default', async () => {
     await renderDialog(null)
 
-    expect(screen.getByLabelText('Modo')).toHaveValue('access')
+    expect(screen.getByLabelText('Modo')).toHaveValue('register')
     expect(screen.getByLabelText('Dirección')).toHaveValue('')
     expect(screen.getByLabelText('FPS de muestreo')).toHaveValue(null)
     expect(screen.getByLabelText('FPS de muestreo')).toHaveAttribute('placeholder', '1')
@@ -115,6 +115,24 @@ describe('LprSettingsDialog: carga', () => {
     await user.selectOptions(screen.getByLabelText('Modo'), 'register')
 
     expect(screen.getByText(/nunca abre el portón ni escala al conserje/)).toBeInTheDocument()
+  })
+
+  it('sin action guardada (objeto sin modo) también se muestra como solo registrar', async () => {
+    await renderDialog({ sampleFps: 4 })
+
+    expect(screen.getByLabelText('Modo')).toHaveValue('register')
+  })
+
+  it('al elegir "Control de acceso" advierte que la cámara podrá abrir el portón de verdad', async () => {
+    const { user } = await renderDialog(null)
+    expect(screen.queryByText(/podrá abrir el portón de verdad/)).not.toBeInTheDocument()
+
+    await user.selectOptions(screen.getByLabelText('Modo'), 'access')
+
+    expect(screen.getByText(/podrá abrir el portón de verdad/)).toBeInTheDocument()
+
+    await user.selectOptions(screen.getByLabelText('Modo'), 'register')
+    expect(screen.queryByText(/podrá abrir el portón de verdad/)).not.toBeInTheDocument()
   })
 
   it('si la carga falla muestra el error y permite reintentar', async () => {
@@ -176,7 +194,7 @@ describe('LprSettingsDialog: guardado', () => {
     await user.click(screen.getByRole('button', { name: 'Guardar' }))
 
     await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
-    expect(lastSavedPayload()).toEqual({ action: 'access' })
+    expect(lastSavedPayload()).toEqual({ action: 'register' })
   })
 
   it('"Sin tope de ancho máximo" envía crop.maxWidth null', async () => {
@@ -187,7 +205,7 @@ describe('LprSettingsDialog: guardado', () => {
     await user.click(screen.getByRole('button', { name: 'Guardar' }))
 
     await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
-    expect(lastSavedPayload()).toEqual({ action: 'access', crop: { minWidth: 40, maxWidth: null } })
+    expect(lastSavedPayload()).toEqual({ action: 'register', crop: { minWidth: 40, maxWidth: null } })
   })
 
   it('carga maxWidth null como "sin tope"', async () => {
@@ -255,6 +273,7 @@ describe('LprSettingsDialog: validación', () => {
 
   it('en control de acceso exige al menos 3 lecturas (bloquea el envío)', async () => {
     const { user } = await renderDialog(null)
+    await user.selectOptions(screen.getByLabelText('Modo'), 'access')
 
     await user.type(screen.getByLabelText('Lecturas para confirmar'), '2')
     await user.click(screen.getByRole('button', { name: 'Guardar' }))
@@ -283,7 +302,7 @@ describe('LprSettingsDialog: validación', () => {
     await user.click(screen.getByRole('button', { name: 'Guardar' }))
 
     await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
-    expect(lastSavedPayload()).toEqual({ action: 'access', crop: { minWidth: 60, maxWidth: null } })
+    expect(lastSavedPayload()).toEqual({ action: 'register', crop: { minWidth: 60, maxWidth: null } })
   })
 
   it('un envío inválido muestra un aviso visible y un toast', async () => {
@@ -325,7 +344,7 @@ describe('LprSettingsDialog: enderezar patente', () => {
     await user.click(screen.getByRole('button', { name: 'Guardar' }))
 
     await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
-    expect(lastSavedPayload()).toEqual({ action: 'access', plateRotationDeg: -12.5 })
+    expect(lastSavedPayload()).toEqual({ action: 'register', plateRotationDeg: -12.5 })
   })
 
   it('vacío se omite del payload', async () => {

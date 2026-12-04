@@ -8,6 +8,12 @@ import { HubAuthFailureLimiter } from './hub-auth-failure-limiter';
 import { HubCredentialCache } from './hub-credential-cache';
 import { HubController } from './hub.controller';
 import { HubsService } from './hub.service';
+import { AccessControlController } from './access-control.controller';
+import { HubFirmwareController } from './hub-firmware.controller';
+import { HubFirmwareService } from './hub-firmware.service';
+import { DoorOpenAuditor } from './door-open-auditor';
+import { HubEventAuditor } from './hub-event-auditor';
+import { AuditModule } from '../audit/audit.module';
 import { AuthModule } from '../auth/auth.module';
 import { UsersModule } from '../users/users.module';
 
@@ -27,8 +33,12 @@ import { UsersModule } from '../users/users.module';
     // (UnknownDependenciesException) aunque `AuthModule` ya la declare.
     UsersModule,
     AuthModule,
+    // `DoorOpenAuditor`: auditoría de toda apertura física (`audit_logs`).
+    AuditModule,
   ],
-  controllers: [HubController],
+  // `HubFirmwareController` (credenciales de máquina) aparte de `HubController`
+  // (sesión humana + RBAC). Las rutas no se solapan (`hubs/firmware/:file`).
+  controllers: [HubController, HubFirmwareController, AccessControlController],
   // Fase 4 · P4.B (D9, cyber N1): `HubAuthFailureLimiter` y
   // `HubCredentialCache` son UNA instancia compartida por `HubAuthGuard`
   // (HTTP) y el middleware de `HubGateway` (WebSocket); `disconnectHub`
@@ -37,8 +47,11 @@ import { UsersModule } from '../users/users.module';
     HubGateway,
     HubAuthGuard,
     HubsService,
+    HubFirmwareService,
     HubAuthFailureLimiter,
     HubCredentialCache,
+    DoorOpenAuditor,
+    HubEventAuditor,
   ],
   // Re-exporta `TypeOrmModule` (no solo `HubAuthGuard`): otros módulos que
   // usan `@UseGuards(HubAuthGuard)` por referencia de clase (p.ej.
@@ -55,6 +68,7 @@ import { UsersModule } from '../users/users.module';
     HubsService,
     HubAuthFailureLimiter,
     HubCredentialCache,
+    DoorOpenAuditor,
   ],
 })
 export class HubModule {}
