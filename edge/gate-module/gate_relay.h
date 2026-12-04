@@ -10,6 +10,11 @@ constexpr uint16_t RELAY_HARD_CAP_MS = 1000;
 // Minimum rest time between the end of a pulse and the next one.
 constexpr uint32_t RELAY_COOLDOWN_MS = 2000;
 
+// GPIO of the relay module's IN1. A compile-time constant on purpose: the panic
+// callback must not depend on any RAM variable.
+constexpr uint8_t RELAY_PIN_NUMBER = 26;
+static_assert(RELAY_PIN_NUMBER < 32, "the panic callback uses the GPIO 0-31 set-bit register");
+
 enum class PulseResult { Started, Busy, Cooldown };
 
 // Drives one active-low relay (LOW = contact closed) as a momentary push.

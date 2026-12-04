@@ -4,7 +4,12 @@ default_profile: gate-module
 
 profiles:
   gate-module:
-    fqbn: esp32:esp32:esp32
+    # The partition table is partitions.csv in this folder (the esp32 core copies a
+    # sketch-level partitions.csv over the scheme chosen here): two 0x1E0000 OTA slots
+    # plus the 'cfg' provisioning partition. The PartitionScheme below only supplies the
+    # same upload size limit (1966080). The table is NOT changeable by OTA: it is fixed
+    # before sealing a module.
+    fqbn: esp32:esp32:esp32:PartitionScheme=min_spiffs
     platforms:
       - platform: esp32:esp32 (3.3.12)
         platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json

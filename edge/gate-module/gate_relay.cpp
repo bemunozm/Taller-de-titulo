@@ -1,18 +1,59 @@
 #include "gate_relay.h"
 
+#include <driver/gpio.h>
+#include <esp_system.h>
 #include <esp_timer.h>
+#include <soc/gpio_reg.h>
+#include <soc/soc.h>
 
 namespace gate {
 
 namespace {
 constexpr uint16_t MIN_PULSE_MS = 50;
+
+volatile uint8_t shutdownPin = 0;
+volatile bool shutdownPinSet = false;
+
+// Runs on every orderly restart (ESP.restart, esp_restart, OTA reboot, rollback
+// reboot): leaves the contact open before the chip resets.
+void openRelayOnShutdown() {
+  if (shutdownPinSet) {
+    gpio_set_level(static_cast<gpio_num_t>(shutdownPin), 1);
+  }
 }
+
+// Called by the arduino-esp32 core from __wrap_esp_panic_handler (esp32-hal-misc.c),
+// i.e. in panic context on the faulting core: exception, abort(), task / interrupt
+// watchdog panic. A panic ends in a CPU reset that does NOT reset the GPIO domain,
+// so without this the pin would keep its LOW level (contact closed) through the
+// panic printout, the bootloader and the boot: seconds, far above the 1000 ms cap.
+// It must not block nor take locks, so it writes the set-bit register directly
+// (GPIO 0-31 only; the relay pin is 26) and lives in IRAM so it runs even if the
+// flash cache is unavailable. (The core runs a short stack walk before calling it.)
+// A brownout or hardware (RTC) watchdog reset resets the GPIO domain itself and
+// never reaches this code.
+void IRAM_ATTR openRelayOnPanic(arduino_panic_info_t*, void*) {
+  // Compile-time pin; harmless even if the pin was never set up as an output.
+  *reinterpret_cast<volatile uint32_t*>(GPIO_OUT_W1TS_REG) = 1UL << RELAY_PIN_NUMBER;
+}
+}  // namespace
 
 void GateRelay::begin(uint8_t pin) {
   pin_ = pin;
-  digitalWrite(pin_, HIGH);  // Level first: contact open before the pin drives.
+  // In arduino-esp32 3.x digitalWrite() on a pin that is not yet an output does
+  // nothing, so the inactive level is latched with the IDF GPIO API first: the
+  // pull-up holds the line high and the output register already says HIGH when
+  // the output driver is enabled (no LOW glitch at boot).
+  const gpio_num_t gpio = static_cast<gpio_num_t>(pin_);
+  gpio_pullup_en(gpio);
+  gpio_set_level(gpio, 1);
   pinMode(pin_, OUTPUT);
+  gpio_set_level(gpio, 1);
   digitalWrite(pin_, HIGH);
+  shutdownPin = pin_;
+  shutdownPinSet = true;
+  esp_register_shutdown_handler(openRelayOnShutdown);
+  set_arduino_panic_handler(openRelayOnPanic, nullptr);
 
   const esp_timer_create_args_t args = {
       .callback = &GateRelay::onTimer,
@@ -74,8 +115,8 @@ void GateRelay::onTimer(void* self) {
 void GateRelay::release() {
   digitalWrite(pin_, HIGH);
   if (active_) {
+    releasedAtMs_ = millis();  // Before clearing active_: pulse() never sees a stale value.
     active_ = false;
-    releasedAtMs_ = millis();
   }
 }
 

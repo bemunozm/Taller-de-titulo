@@ -59,6 +59,13 @@ void SerialConsole::execute(String line) {
   String rest = line;
   const String command = takeToken(rest);
 
+  const bool mutating = command == "set" || command == "clear" || command == "pulse" || command == "reboot";
+  if (mutating && (hooks_.localAccessOpen == nullptr || !hooks_.localAccessOpen())) {
+    Serial.println("locked: set/clear/pulse/reboot only work in the 10 minutes after a power-up or EN reset.");
+    Serial.println("Reset the module with the EN button or by cutting its power, then retry; 'show' and 'help' always work.");
+    return;
+  }
+
   if (command == "help") {
     printHelp();
   } else if (command == "show") {
@@ -107,6 +114,7 @@ void SerialConsole::printHelp() {
   Serial.println("  clear <key>          remove a value");
   Serial.println("  pulse                local test pulse (same as the BOOT button)");
   Serial.println("  reboot               restart the module");
+  Serial.println("set/clear/pulse/reboot are locked unless the module was just powered up or reset with EN (10 min window).");
   Serial.println("keys:");
   printConfigKeys(Serial);
 }

@@ -11,6 +11,7 @@ struct ConsoleHooks {
   void (*localPulse)();          // `pulse`: same as pressing the BOOT button.
   void (*printStatus)(Print&);   // Runtime state appended to `show`.
   void (*prepareReboot)();       // Called right before `reboot` (relay off).
+  bool (*localAccessOpen)();     // True while `pulse`, `set`, `clear` and `reboot` are allowed.
 };
 
 // Line-based provisioning console on the USB serial port (115200 baud).

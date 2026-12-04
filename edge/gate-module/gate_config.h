@@ -27,8 +27,25 @@ struct GateConfig {
   uint16_t pulseMs = DEFAULT_PULSE_MS;
 };
 
-// Reads the configuration from NVS. Invalid stored values are dropped.
+// Where the provisioning lives: "cfg" partition (Ok), the default NVS because
+// the flash still has the old partition table (LegacyTable), or "cfg" could not
+// be initialised (Error: never erased automatically; provisioning is read from
+// the legacy copy and writes to it are refused).
+enum class StorageStatus { Ok, LegacyTable, Error };
+
+// Reads the configuration from NVS (provisioning from "cfg", migrating it once
+// from the default NVS if needed; pulseMs from the default NVS). Invalid stored
+// values are dropped. Must run after the Arduino core initialised the default NVS.
 void loadConfig(GateConfig& cfg);
+
+StorageStatus configStorageStatus();
+const char* configStorageName();  // "ok" | "legacy_table" | "error"
+bool configWasMigrated();
+// Where this boot's provisioning was actually loaded from: "cfg" or "legacy"
+// (the default NVS copy).
+const char* configSourceName();
+// Complete provisioning copies (0, 1 or 2) after the boot-time repair.
+int configCopies();
 
 // Returns a description of what is missing for the module to connect, or
 // nullptr when it is fully provisioned.

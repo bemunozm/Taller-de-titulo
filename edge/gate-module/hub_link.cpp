@@ -14,6 +14,9 @@ constexpr uint32_t SOCKET_ATTEMPT_TIMEOUT_MS = 20000;
 // A link that stayed registered this long is considered healthy again.
 constexpr uint32_t STABLE_AFTER_MS = 30000;
 constexpr size_t MAX_PACKET_BYTES = 2048;
+// Outgoing events are serialized into one static buffer (no String churn, so
+// no heap fragmentation over months of uptime).
+constexpr size_t MAX_EMIT_BYTES = 1024;
 
 // engine.io v4 over a plain TCP bridge. The library does the HTTP polling
 // handshake and the websocket upgrade itself; "EIO=4" also makes it drop its
@@ -78,7 +81,18 @@ void HubLink::loop() {
   }
 }
 
-bool HubLink::emit(const char* event, JsonDocument& body) {
+bool HubLink::emit(const char* event, JsonDocument& body) { return emitPacket(event, body, 0); }
+
+bool HubLink::emitWithAck(const char* event, JsonDocument& body, uint32_t& ackId) {
+  ackId = nextAckId_++;
+  if (nextAckId_ == 0) {
+    nextAckId_ = 1;
+  }
+  return emitPacket(event, body, ackId);
+}
+
+// Wire format: `/hub,[<ackId>]["event",{...}]` (the library adds "42").
+bool HubLink::emitPacket(const char* event, JsonDocument& body, uint32_t ackId) {
   if (state_ != State::Ready) {
     return false;
   }
@@ -87,12 +101,19 @@ bool HubLink::emit(const char* event, JsonDocument& body) {
   args.add(event);
   args.add(body);
 
-  // ArduinoJson 7 REPLACES the content of a String passed to serializeJson
-  // (v6 appended), so the JSON is serialized on its own and then prefixed.
-  String json;
-  serializeJson(packet, json);
-  String message = String(HUB_NAMESPACE) + "," + json;
-  return socket_.send(sIOtype_EVENT, message);
+  static char buffer[MAX_EMIT_BYTES + 48];
+  int prefix = snprintf(buffer, sizeof(buffer), "%s,", HUB_NAMESPACE);
+  if (ackId != 0) {
+    prefix += snprintf(buffer + prefix, sizeof(buffer) - prefix, "%lu", static_cast<unsigned long>(ackId));
+  }
+  if (prefix <= 0 || measureJson(packet) > MAX_EMIT_BYTES) {
+    return false;
+  }
+  const size_t json = serializeJson(packet, buffer + prefix, sizeof(buffer) - prefix);
+  if (json == 0) {
+    return false;
+  }
+  return socket_.send(sIOtype_EVENT, buffer, static_cast<size_t>(prefix) + json);
 }
 
 const char* HubLink::stateName() const {
@@ -195,6 +216,7 @@ void HubLink::startSocket() {
   const NetProfile& net = cfg_->net[activeIndex_];
   Serial.printf("[link] connecting to %s:%u\n", net.host.c_str(), net.port);
   socketLost_ = false;
+  socket_.releaseTcp();  // See GateSocket: begin() would leak the previous client.
   // Empty subprotocol (none sent). Heartbeat: ws ping every 15 s, drop after
   // two unanswered ones, to detect a half-dead TCP link in about 35 s.
   socket_.begin(net.host, net.port, SOCKET_PATH, "", 15000, 10000, 2);
@@ -269,7 +291,12 @@ void HubLink::onSocketMessage(socketIOmessageType_t type, uint8_t* payload, size
       break;
     case sIOtype_EVENT:
       if (length > 0 && length <= MAX_PACKET_BYTES) {
-        onEventPacket(String(reinterpret_cast<const char*>(payload), length));
+        onEventPacket(reinterpret_cast<const char*>(payload), length);
+      }
+      break;
+    case sIOtype_ACK:
+      if (length > 0 && length <= MAX_PACKET_BYTES) {
+        onAckPacket(reinterpret_cast<const char*>(payload), length);
       }
       break;
     default:
@@ -291,19 +318,25 @@ void HubLink::sendNamespaceConnect() {
   socket_.send(sIOtype_CONNECT, message);
 }
 
-// Parses `/hub,["event",{...}]` and forwards it to the handler.
-void HubLink::onEventPacket(const String& body) {
-  const char* json = body.c_str();
+// True when `body` starts with the "/hub," namespace prefix.
+static bool hasHubPrefix(const char* body, size_t length) {
+  const size_t nameLength = strlen(HUB_NAMESPACE);
+  return length > nameLength + 1 && strncmp(body, HUB_NAMESPACE, nameLength) == 0 && body[nameLength] == ',';
+}
+
+// Parses `/hub,["event",{...}]` and forwards it to the handler. Parsed straight
+// from the library buffer (bounded by `length`): no String copy.
+void HubLink::onEventPacket(const char* body, size_t length) {
   // Only "/hub,"-prefixed packets are ours; a packet without a namespace
   // belongs to "/" and must never be processed as /hub.
-  const size_t prefixLength = strlen(HUB_NAMESPACE) + 1;
-  if (strncmp(json, HUB_NAMESPACE, strlen(HUB_NAMESPACE)) != 0 || json[prefixLength - 1] != ',') {
+  if (!hasHubPrefix(body, length)) {
     return;
   }
-  json += prefixLength;
+  const size_t prefixLength = strlen(HUB_NAMESPACE) + 1;
 
   JsonDocument doc;
-  if (deserializeJson(doc, json) != DeserializationError::Ok || !doc.is<JsonArray>()) {
+  if (deserializeJson(doc, body + prefixLength, length - prefixLength) != DeserializationError::Ok ||
+      !doc.is<JsonArray>()) {
     Serial.println("[link] ignoring malformed event packet");
     return;
   }
@@ -319,6 +352,34 @@ void HubLink::onEventPacket(const String& body) {
   }
   if (handler_ != nullptr) {
     handler_(event, doc[1]);
+  }
+}
+
+// Parses `/hub,<id>[{...}]` (acknowledgement of one of our events).
+void HubLink::onAckPacket(const char* body, size_t length) {
+  if (!hasHubPrefix(body, length) || state_ != State::Ready) {
+    return;
+  }
+  const size_t prefixLength = strlen(HUB_NAMESPACE) + 1;
+  size_t i = prefixLength;
+  uint32_t id = 0;
+  size_t digits = 0;
+  while (i < length && body[i] >= '0' && body[i] <= '9' && digits < 9) {
+    id = id * 10 + static_cast<uint32_t>(body[i] - '0');
+    ++i;
+    ++digits;
+  }
+  if (digits == 0 || i >= length || body[i] != '[') {
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, body + i, length - i) != DeserializationError::Ok || !doc.is<JsonArray>()) {
+    return;
+  }
+  lastAckId_ = id;
+  if (handler_ != nullptr) {
+    handler_("hub:ack", doc[0]);
   }
 }
 

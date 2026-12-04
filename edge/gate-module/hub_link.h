@@ -8,7 +8,10 @@
 
 namespace gate {
 
-// Called for every socket.io event received on the /hub namespace.
+// Called for every socket.io event received on the /hub namespace. A socket.io
+// acknowledgement of one of OUR events is delivered with the pseudo-event name
+// "hub:ack" and the first acknowledgement argument as payload (the id is in
+// HubLink::lastAckId()).
 using HubEventHandler = void (*)(const char* event, JsonVariantConst payload);
 
 // WiFi + socket.io link to the backend `/hub` namespace.
@@ -17,6 +20,21 @@ using HubEventHandler = void (*)(const char* event, JsonVariantConst payload);
 // that belongs to that network, authenticates with hubId/hubSecret and keeps
 // everything alive with exponential backoff (capped at 30 s). loop() never
 // blocks longer than one TCP connect attempt (about 5 s, a library limit).
+// SocketIOclient plus one fix: WebSocketsClient::begin() forgets (without
+// deleting) the WiFiClient of the previous attempt, so every reconnect through
+// begin() leaks one object. During a days-long backend outage that exhausts the
+// heap. releaseTcp() deletes it first, exactly as the library does itself
+// before each of its own reconnect attempts. Only call it while disconnected.
+class GateSocket : public SocketIOclient {
+ public:
+  void releaseTcp() {
+    if (_client.tcp != nullptr) {
+      delete _client.tcp;
+      _client.tcp = nullptr;
+    }
+  }
+};
+
 class HubLink {
  public:
   void begin(const GateConfig& cfg, HubEventHandler handler);
@@ -27,6 +45,12 @@ class HubLink {
 
   // Emits a `/hub` event. Returns false when the link is not ready.
   bool emit(const char* event, JsonDocument& body);
+
+  // Same, but asks the backend to acknowledge: the id used is returned in
+  // `ackId` and the answer arrives as the "hub:ack" pseudo-event.
+  bool emitWithAck(const char* event, JsonDocument& body, uint32_t& ackId);
+
+  uint32_t lastAckId() const { return lastAckId_; }
 
   const char* stateName() const;
   int rssi() const;
@@ -47,10 +71,12 @@ class HubLink {
   void retryWifi(const char* reason);
   void retrySocket(const char* reason);
   void onSocketMessage(socketIOmessageType_t type, uint8_t* payload, size_t length);
-  void onEventPacket(const String& body);
+  void onEventPacket(const char* body, size_t length);
+  void onAckPacket(const char* body, size_t length);
+  bool emitPacket(const char* event, JsonDocument& body, uint32_t ackId);
   void sendNamespaceConnect();
 
-  SocketIOclient socket_;
+  GateSocket socket_;
   const GateConfig* cfg_ = nullptr;
   HubEventHandler handler_ = nullptr;
 
@@ -62,6 +88,8 @@ class HubLink {
   uint32_t socketBackoffMs_ = 0;
   uint32_t readySinceMs_ = 0;
   bool socketLost_ = false;
+  uint32_t nextAckId_ = 1;
+  uint32_t lastAckId_ = 0;
 };
 
 }  // namespace gate
