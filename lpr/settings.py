@@ -342,8 +342,10 @@ class WorkerConfig(BaseModel):
     # --- Configuración por cámara (lprSettings del backend, ver
     # `apply_camera_settings`). Los defaults equivalen a "sin configuración".
     # `action` solo viaja para que el worker sepa el modo: la política de
-    # apertura vive en el backend, que es quien abre el portón.
-    action: str = Field('access', pattern='^(register|access)$')
+    # apertura vive en el backend, que es quien abre el portón. Fail-closed:
+    # solo `action='access'` EXPLÍCITO decide acceso; sin configuración la
+    # cámara solo registra (igual que `isRegisterOnly` del backend).
+    action: str = Field('register', pattern='^(register|access)$')
     # entry/exit fijan la dirección; 'both' la infiere por la tendencia del
     # ancho de la caja; 'unknown' (default sin config) no infiere nada.
     direction: str = Field('unknown', pattern='^(entry|exit|both|unknown)$')
@@ -453,9 +455,10 @@ def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backe
 # repo), que comparten backend, frontend y este worker: si cambias una, cambia el
 # archivo (ver `tests/test_lpr_settings_contract.py`).
 ALLOWED_DETECTOR_IMGSZ = (640, 960, 1280, 1920)
-# En modo acceso (el que puede abrir el portón) menos de 3 lecturas concordantes
-# por vehículo no es aceptable (la evaluación con N=2 dio una patente incorrecta).
-# Solo `action='register'` puede bajar de ahí.
+# En modo acceso (`action='access'` EXPLÍCITO: el único que puede abrir el
+# portón) menos de 3 lecturas concordantes por vehículo no es aceptable (la
+# evaluación con N=2 dio una patente incorrecta). Sin `action` la cámara solo
+# registra (fail-closed) y puede bajar de ahí, como con `action='register'`.
 MIN_CONFIRM_READS_ACCESS = 3
 MAX_ZONE_POLYGONS = 20
 MAX_ZONE_POINTS = 100
@@ -554,8 +557,8 @@ def camera_settings_updates(settings_dict: Optional[Mapping[str, Any]]) -> Dict[
             updates['action'] = action
         else:
             warn('action', action)
-    # `action` ausente = access (la política segura).
-    effective_action = updates.get('action', 'access')
+    # `action` ausente = register (fail-closed: solo 'access' explícito abre).
+    effective_action = updates.get('action', 'register')
 
     direction = settings_dict.get('direction')
     if direction is not None:
@@ -606,7 +609,7 @@ def camera_settings_updates(settings_dict: Optional[Mapping[str, Any]]) -> Dict[
         value_i = _as_int(reads)
         if value_i is None or not 1 <= value_i <= 10:
             warn('confirmReads', reads)
-        elif value_i < MIN_CONFIRM_READS_ACCESS and effective_action != 'register':
+        elif value_i < MIN_CONFIRM_READS_ACCESS and effective_action == 'access':
             logging.warning('lprSettings.confirmReads=%d no se aplica en modo acceso (mínimo %d)',
                             value_i, MIN_CONFIRM_READS_ACCESS)
         else:

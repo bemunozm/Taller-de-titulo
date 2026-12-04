@@ -274,8 +274,19 @@ export class E2eScenario {
     return this.newClient({ 'x-api-key': apiKey });
   }
 
-  /** Cámara del condominio del admin (sin MediaMTX ni LPR manager en los e2e). */
-  async createCamera(admin: E2eActor, label: string): Promise<E2eCamera> {
+  /**
+   * Cámara del condominio del admin (sin MediaMTX ni LPR manager en los e2e).
+   *
+   * Fail-closed: una cámara solo decide acceso (y abre el portón) con
+   * `lprSettings.action = 'access'` EXPLÍCITO. Por eso, por defecto la cámara
+   * se crea con ese `action` (`PATCH /cameras/:id/lpr-settings`); con
+   * `lprAction: 'unconfigured'` queda sin configurar, es decir, solo registra.
+   */
+  async createCamera(
+    admin: E2eActor,
+    label: string,
+    options: { lprAction?: 'access' | 'unconfigured' } = {},
+  ): Promise<E2eCamera> {
     const sourceUrl = `rtsp://e2e:clave-${uniqueSuffix()}@192.0.2.10:554/stream1`;
     const response = ensureStatus(
       await admin.http.post(`${API}/cameras`, {
@@ -288,7 +299,17 @@ export class E2eScenario {
       [201],
       `crear la cámara de ${label}`,
     );
-    return { id: stringAt(response.json, 'id', 'cámara'), sourceUrl };
+    const id = stringAt(response.json, 'id', 'cámara');
+    if ((options.lprAction ?? 'access') === 'access') {
+      ensureStatus(
+        await admin.http.patch(`${API}/cameras/${id}/lpr-settings`, {
+          action: 'access',
+        }),
+        [200],
+        `configurar la cámara de ${label} con control de acceso`,
+      );
+    }
+    return { id, sourceUrl };
   }
 
   /** Requests que recibió el servidor falso de OpenAI en esta corrida. */

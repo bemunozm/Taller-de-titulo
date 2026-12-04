@@ -157,7 +157,7 @@ describe('LprSettingsDialog: línea de dirección', () => {
 
     await user.click(screen.getByRole('button', { name: 'Guardar' }))
     await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
-    expect(lastSavedPayload()).toEqual({ action: 'access', zone: ZONE, directionLine: NEW_LINE })
+    expect(lastSavedPayload()).toEqual({ action: 'register', zone: ZONE, directionLine: NEW_LINE })
   })
 
   it('borrar la línea en el editor (null) la quita del PATCH', async () => {
@@ -170,7 +170,7 @@ describe('LprSettingsDialog: línea de dirección', () => {
     await user.click(screen.getByRole('button', { name: 'Guardar' }))
 
     await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
-    expect(lastSavedPayload()).toEqual({ action: 'access', zone: ZONE })
+    expect(lastSavedPayload()).toEqual({ action: 'register', zone: ZONE })
   })
 
   it('un editor que no entrega línea (undefined) conserva la del formulario', async () => {
@@ -182,7 +182,7 @@ describe('LprSettingsDialog: línea de dirección', () => {
     await user.click(screen.getByRole('button', { name: 'Guardar' }))
 
     await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
-    expect(lastSavedPayload()).toEqual({ action: 'access', zone: ZONE, directionLine: LINE })
+    expect(lastSavedPayload()).toEqual({ action: 'register', zone: ZONE, directionLine: LINE })
   })
 
   it('reenvía sin cambios la línea ya guardada (el PATCH reemplaza todo)', async () => {

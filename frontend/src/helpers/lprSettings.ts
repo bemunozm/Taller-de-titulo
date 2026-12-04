@@ -179,8 +179,9 @@ function numberToField(value: number | undefined): string {
 export function toLprFormValues(settings: LprSettings | null): LprFormValues {
   const crop = settings?.crop
   return {
-    // Sin `action` el backend aplica control de acceso: se muestra explícito.
-    action: settings?.action ?? 'access',
+    // Fail-closed: solo `action: 'access'` explícito controla el acceso. Sin
+    // configuración (o sin `action`) la cámara solo registra, y se muestra así.
+    action: settings?.action ?? 'register',
     direction: settings?.direction ?? '',
     detectorImgsz: settings?.detectorImgsz === undefined ? '' : String(settings.detectorImgsz),
     sampleFps: numberToField(settings?.sampleFps),

@@ -198,11 +198,18 @@ describe('UpdateLprSettingsDto', () => {
       expect(await messagesFor(body)).toMatch(message);
     });
 
-    it('confirmReads < 3 con acción de acceso (explícita o implícita)', async () => {
-      expect(await messagesFor({ confirmReads: 2 })).toMatch(/al menos 3/);
+    it('confirmReads < 3 con acción de acceso EXPLÍCITA', async () => {
+      expect(await messagesFor({ action: 'access', confirmReads: 2 })).toMatch(
+        /al menos 3/,
+      );
       expect(await messagesFor({ action: 'access', confirmReads: 1 })).toMatch(
         /al menos 3/,
       );
+    });
+
+    it('action ausente = solo registrar (fail-closed): confirmReads 1 y 2 sin mínimo de acceso', async () => {
+      await expect(validate({ confirmReads: 1 })).resolves.toBeDefined();
+      await expect(validate({ confirmReads: 2 })).resolves.toBeDefined();
     });
 
     it('confirmReads 1 y 2 sí con register; 3 con acceso', async () => {

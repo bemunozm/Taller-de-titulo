@@ -61,7 +61,7 @@ def test_defaults_globales_equivalen_al_comportamiento_previo(base):
     assert (base.min_crop_ratio, base.max_crop_ratio) == (2.0, 12.0)
     assert base.detector_imgsz == 640 and base.confirm_reads == 3
     assert base.device is None and base.ocr_device == 'cpu'
-    assert base.zone is None and base.action == 'access' and base.direction == 'unknown'
+    assert base.zone is None and base.action == 'register' and base.direction == 'unknown'
 
 
 def test_env_alimenta_la_config(env):
@@ -129,8 +129,6 @@ def test_zona_vacia_limpia_la_zona(base):
     {'sampleFps': 0.5}, {'sampleFps': 99}, {'sampleFps': '8'}, {'confirmReads': 0}, {'confirmReads': 11},
     {'confirmReads': 2.5}, {'crop': 'x'}, {'crop': {'minWidth': -1}}, {'crop': {'minRatio': 0}},
     {'crop': {'maxWidth': 0}},
-    # el modo acceso (action ausente) exige al menos 3 lecturas
-    {'confirmReads': 1}, {'action': 'access', 'confirmReads': 2},
     # los pares de recorte van completos o no van
     {'crop': {'minRatio': 0.8}}, {'crop': {'maxWidth': 250}}, {'crop': {'minWidth': 60}},
 ])
@@ -225,11 +223,26 @@ def test_previous_no_se_muta(base):
 
 # --- minimos en modo acceso -------------------------------------------------
 
-def test_modo_acceso_exige_al_menos_tres_lecturas(base):
-    assert apply_camera_settings(base, {'confirmReads': 2}).confirm_reads == base.confirm_reads
-    assert apply_camera_settings(base, {'action': 'access', 'confirmReads': 1}).confirm_reads == base.confirm_reads
-    assert apply_camera_settings(base, {'confirmReads': 3}).confirm_reads == 3
-    assert apply_camera_settings(base, {'confirmReads': 7}).confirm_reads == 7
+def test_modo_acceso_explicito_exige_al_menos_tres_lecturas(base, caplog):
+    for reads in (1, 2):
+        with caplog.at_level(logging.WARNING):
+            cfg = apply_camera_settings(base, {'action': 'access', 'confirmReads': reads})
+        # el modo se aplica, pero el N insuficiente no (se conserva el default)
+        assert cfg.action == 'access' and cfg.confirm_reads == base.confirm_reads
+    assert 'no se aplica en modo acceso' in caplog.text
+    assert apply_camera_settings(base, {'action': 'access', 'confirmReads': 3}).confirm_reads == 3
+    assert apply_camera_settings(base, {'action': 'access', 'confirmReads': 7}).confirm_reads == 7
+
+
+def test_action_ausente_es_registrar_fail_closed(base):
+    # Sin `action` la cámara solo registra (igual que `isRegisterOnly` del backend):
+    # no se exige el mínimo de lecturas del modo acceso.
+    assert base.action == 'register'
+    cfg = apply_camera_settings(base, {'confirmReads': 2})
+    assert cfg.action == 'register' and cfg.confirm_reads == 2
+    assert apply_camera_settings(base, {'confirmReads': 1}).confirm_reads == 1
+    assert apply_camera_settings(base, {}).action == 'register'
+    assert apply_camera_settings(base, None).action == 'register'
 
 
 def test_modo_registrar_puede_bajar_de_tres_lecturas(base):
