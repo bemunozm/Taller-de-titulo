@@ -11,6 +11,7 @@ import type { VisitsService } from '../visits/visits.service';
 import type { NotificationsService } from '../notifications/notifications.service';
 import type { UsersService } from '../users/users.service';
 import type { HubGateway } from '../hub/hub.gateway';
+import type { DoorOpenAuditor } from '../hub/door-open-auditor';
 import type { Vehicle } from '../vehicles/entities/vehicle.entity';
 import type { Visit } from '../visits/entities/visit.entity';
 import { VisitStatus } from '../visits/entities/visit.entity';
@@ -69,7 +70,12 @@ describe('DetectionsService — pasadas', () => {
   }
 
   beforeEach(() => {
-    camera = { id: CAMERA_ID, organizationId: ORG, lprSettings: null };
+    // Fail-closed: solo `action: 'access'` EXPLÍCITO decide acceso.
+    camera = {
+      id: CAMERA_ID,
+      organizationId: ORG,
+      lprSettings: { action: 'access' },
+    };
     detectionsRepo = {
       create: jest.fn((value: object) => ({ ...value })),
       save: jest.fn((value: object) =>
@@ -112,6 +118,7 @@ describe('DetectionsService — pasadas', () => {
         isActiveMemberOfOrganization: jest.fn().mockResolvedValue(true),
       } as unknown as UsersService,
       hub as unknown as HubGateway,
+      { record: jest.fn() } as unknown as DoorOpenAuditor,
       visits as unknown as VisitsService,
       noConfig,
       asPassagesService(passages),
@@ -183,7 +190,7 @@ describe('DetectionsService — pasadas', () => {
 
   describe('reclamo de la pasada', () => {
     it('se hace ANTES de cualquier efecto, con la patente normalizada y la dirección de la lectura', async () => {
-      camera.lprSettings = { directionLine: LINE };
+      camera.lprSettings = { action: 'access', directionLine: LINE };
       await service.createDetection(
         dto({ direction: 'exit', direction_source: 'line' }),
         ORG,
@@ -229,7 +236,7 @@ describe('DetectionsService — pasadas', () => {
     const claimedReading = () => passages.claim.mock.calls[0][1];
 
     it('line sin directionLine en la cámara baja a width', async () => {
-      camera.lprSettings = null;
+      camera.lprSettings = { action: 'access' };
       await service.createDetection(
         dto({ direction: 'exit', direction_source: 'line' }),
         ORG,
@@ -239,7 +246,7 @@ describe('DetectionsService — pasadas', () => {
     });
 
     it('line con directionLine en la cámara se conserva', async () => {
-      camera.lprSettings = { directionLine: LINE };
+      camera.lprSettings = { action: 'access', directionLine: LINE };
       await service.createDetection(
         dto({ direction: 'exit', direction_source: 'line' }),
         ORG,
@@ -249,17 +256,17 @@ describe('DetectionsService — pasadas', () => {
     });
 
     it('camera solo vale si la cámara tiene ESA dirección fija', async () => {
-      camera.lprSettings = { direction: 'entry' };
+      camera.lprSettings = { action: 'access', direction: 'entry' };
       await service.createDetection(
         dto({ direction: 'exit', direction_source: 'camera' }),
         ORG,
       );
-      camera.lprSettings = { direction: 'exit' };
+      camera.lprSettings = { action: 'access', direction: 'exit' };
       await service.createDetection(
         dto({ direction: 'exit', direction_source: 'camera' }),
         ORG,
       );
-      camera.lprSettings = { direction: 'both' };
+      camera.lprSettings = { action: 'access', direction: 'both' };
       await service.createDetection(
         dto({ direction: 'exit', direction_source: 'camera' }),
         ORG,
@@ -273,7 +280,7 @@ describe('DetectionsService — pasadas', () => {
     });
 
     it('la detección guarda la fuente EFECTIVA y, aparte, lo que declaró el worker si difiere', async () => {
-      camera.lprSettings = null;
+      camera.lprSettings = { action: 'access' };
       await service.createDetection(
         dto({ direction: 'exit', direction_source: 'line' }),
         ORG,
@@ -288,7 +295,7 @@ describe('DetectionsService — pasadas', () => {
     });
 
     it('si lo declarado coincide con lo verificado no se guarda direction_source_declared', async () => {
-      camera.lprSettings = { directionLine: LINE };
+      camera.lprSettings = { action: 'access', directionLine: LINE };
       await service.createDetection(
         dto({ direction: 'exit', direction_source: 'line' }),
         ORG,
@@ -452,7 +459,7 @@ describe('DetectionsService — pasadas', () => {
 
   describe('líder de la pasada', () => {
     it('residente: intento enlazado a la pasada, método según su dirección, una apertura y respuesta con la pasada', async () => {
-      camera.lprSettings = { direction: 'exit' };
+      camera.lprSettings = { action: 'access', direction: 'exit' };
       const result = await service.createDetection(
         dto({ direction: 'exit', direction_source: 'camera' }),
         ORG,
@@ -660,6 +667,7 @@ describe('DetectionsService — pasadas', () => {
         notifications as unknown as NotificationsService,
         {} as UsersService,
         hub as unknown as HubGateway,
+        { record: jest.fn() } as unknown as DoorOpenAuditor,
         visits as unknown as VisitsService,
         noConfig,
         asPassagesService(passages),

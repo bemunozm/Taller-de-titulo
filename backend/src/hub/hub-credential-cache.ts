@@ -25,7 +25,7 @@ export interface CachedHubIdentity {
   hubId: string;
   type: HubType;
   organizationId: string | null;
-  /** Acceso que acciona el hub (`Hub.config.accessType`); `undefined` = todos. */
+  /** Acceso que acciona el hub (`Hub.config.accessType`); `undefined` = ninguno (fail-closed). */
   accessType?: HubAccessType;
 }
 

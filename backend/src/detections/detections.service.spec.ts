@@ -15,6 +15,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { UsersService } from '../users/users.service';
 import type { User } from '../users/entities/user.entity';
 import { HubGateway } from '../hub/hub.gateway';
+import type { DoorOpenAuditor } from '../hub/door-open-auditor';
 import { VisitsService } from '../visits/visits.service';
 import type { Vehicle } from '../vehicles/entities/vehicle.entity';
 import type { Notification } from '../notifications/entities/notification.entity';
@@ -29,6 +30,7 @@ import { VisitExitAlreadyRegisteredException } from '../visits/visit-exit-alread
 import { Visit, VisitStatus, VisitType } from '../visits/entities/visit.entity';
 import type { FamiliesService } from '../families/families.service';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
+import { anyString } from '../test-utils/matchers';
 
 /** Sin VISIT_EXIT_COOLDOWN_MINUTES: la espera post-ingreso usa el default (5 min). */
 const noConfig = { get: () => undefined } as unknown as ConfigService;
@@ -87,6 +89,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
     Pick<UsersService, 'findOne' | 'isActiveMemberOfOrganization'>
   >;
   let hubGateway: jest.Mocked<Pick<HubGateway, 'sendDoorOpen'>>;
+  let doorOpenAuditor: { record: jest.Mock };
   let visitsService: Pick<VisitsService, never>;
 
   const CAMERA_ID = '11111111-1111-1111-1111-111111111111';
@@ -118,9 +121,11 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
       ),
     };
     cameraRepository = {
+      // Fail-closed: solo `lprSettings.action === 'access'` decide acceso.
       findOne: jest.fn().mockResolvedValue({
         id: CAMERA_ID,
         organizationId: CAMERA_ORG_ID,
+        lprSettings: { action: 'access' },
       }),
     };
     vehiclesService = { findByPlate: jest.fn() };
@@ -134,6 +139,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
       isActiveMemberOfOrganization: jest.fn().mockResolvedValue(true),
     };
     hubGateway = { sendDoorOpen: jest.fn().mockReturnValue(1) };
+    doorOpenAuditor = { record: jest.fn() };
     visitsService = {};
 
     service = new DetectionsService(
@@ -144,6 +150,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
       notificationsService as unknown as NotificationsService,
       usersService as unknown as UsersService,
       hubGateway as unknown as HubGateway,
+      doorOpenAuditor as unknown as DoorOpenAuditor,
       visitsService as VisitsService,
       noConfig,
       asPassagesService(
@@ -251,6 +258,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         notificationsService as unknown as NotificationsService,
         usersService as unknown as UsersService,
         hubGateway as unknown as HubGateway,
+        { record: jest.fn() } as unknown as DoorOpenAuditor,
         {
           validateAccess: jest
             .fn()
@@ -283,6 +291,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           notificationsService as unknown as NotificationsService,
           usersService as unknown as UsersService,
           hubGateway as unknown as HubGateway,
+          { record: jest.fn() } as unknown as DoorOpenAuditor,
           visitsService as VisitsService,
           noConfig,
           asPassagesService(
@@ -322,6 +331,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           notificationsService as unknown as NotificationsService,
           usersService as unknown as UsersService,
           hubGateway as unknown as HubGateway,
+          { record: jest.fn() } as unknown as DoorOpenAuditor,
           visitsService as VisitsService,
           noConfig,
           asPassagesService(
@@ -393,6 +403,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         notificationsService as unknown as NotificationsService,
         usersService as unknown as UsersService,
         hubGateway as unknown as HubGateway,
+        doorOpenAuditor as unknown as DoorOpenAuditor,
         localVisitsService as unknown as VisitsService,
         noConfig,
         asPassagesService(
@@ -448,8 +459,36 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         {
           type: 'vehicular',
           plate: 'ABCD12',
+          commandId: anyString(),
         },
       );
+    });
+
+    it('audita la apertura por LPR (best-effort): origen, acceso, módulos, commandId y patente (enmascarada al guardarse)', async () => {
+      const visit = buildValidVisit({ status: 'pending' });
+      localVisitsService.validateAccess.mockResolvedValue({
+        valid: true,
+        visit: visit as unknown as Visit,
+        message: 'ok',
+      });
+      localVisitsService.checkIn.mockResolvedValue(visit as unknown as Visit);
+      hubGateway.sendDoorOpen.mockReturnValue(2);
+
+      await localService.createDetection(baseDto, CAMERA_ORG_ID);
+
+      const sent = hubGateway.sendDoorOpen.mock.calls[0][1] as {
+        commandId: string;
+      };
+      expect(doorOpenAuditor.record).toHaveBeenCalledTimes(1);
+      expect(doorOpenAuditor.record).toHaveBeenCalledWith({
+        source: 'lpr',
+        accessType: 'vehicular',
+        organizationId: CAMERA_ORG_ID,
+        modules: 2,
+        commandId: sent.commandId,
+        detectionId: anyString(),
+        plate: 'ABCD12',
+      });
     });
 
     it('reingreso (visita ready) también abre el portón y hace check-in nuevamente', async () => {
@@ -471,6 +510,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         {
           type: 'vehicular',
           plate: 'ABCD12',
+          commandId: anyString(),
         },
       );
     });
@@ -496,6 +536,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         {
           type: 'vehicular',
           plate: 'ABCD12',
+          commandId: anyString(),
         },
       );
     });
@@ -596,6 +637,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         {
           type: 'vehicular',
           plate: 'ABCD12',
+          commandId: anyString(),
         },
       );
     });
@@ -624,6 +666,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         {
           type: 'vehicular',
           plate: 'ABCD12',
+          commandId: anyString(),
         },
       );
       expect(attemptsRepo.create).toHaveBeenCalledWith(
@@ -765,6 +808,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
         isActiveMemberOfOrganization: isActiveMember,
       } as unknown as UsersService,
       hubGateway as unknown as HubGateway,
+      { record: jest.fn() } as unknown as DoorOpenAuditor,
       visitsService as VisitsService,
       config,
       asPassagesService(
@@ -820,9 +864,12 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       ),
     };
     cameraRepository = {
-      findOne: jest
-        .fn()
-        .mockResolvedValue({ id: CAMERA_ID, organizationId: ORG }),
+      // Fail-closed: solo `lprSettings.action === 'access'` decide acceso.
+      findOne: jest.fn().mockResolvedValue({
+        id: CAMERA_ID,
+        organizationId: ORG,
+        lprSettings: { action: 'access' },
+      }),
     };
     vehiclesService = { findByPlate: jest.fn().mockResolvedValue(null) };
     isActiveMember = jest
@@ -949,7 +996,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       expect(lastDecision()).toBe('Permitido');
       expect(hubGateway.sendDoorOpen).toHaveBeenCalledWith(
         { hubId: null, organizationId: ORG },
-        { type: 'vehicular', plate: PLATE },
+        { type: 'vehicular', plate: PLATE, commandId: anyString() },
       );
     });
   });
@@ -1282,7 +1329,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
         expect((result as { isExit: boolean }).isExit).toBe(isExit);
         expect(hubGateway.sendDoorOpen).toHaveBeenCalledWith(
           { hubId: null, organizationId: ORG },
-          { type: 'vehicular', plate: PLATE },
+          { type: 'vehicular', plate: PLATE, commandId: anyString() },
         );
       },
     );
@@ -1424,7 +1471,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       expect((result as { isExit: boolean }).isExit).toBe(true);
       expect(hubGateway.sendDoorOpen).toHaveBeenCalledWith(
         { hubId: null, organizationId: ORG },
-        { type: 'vehicular', plate: PLATE },
+        { type: 'vehicular', plate: PLATE, commandId: anyString() },
       );
     });
 
@@ -1984,6 +2031,10 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       ['un valor desconocido', { action: 'otro' }],
       ['un valor corrupto no objeto', 'register'],
       ['un arreglo', []],
+      ['null (cámara sin configurar)', null],
+      ['sin la propiedad', undefined],
+      ['un objeto sin action (solo zona)', { zone: [] }],
+      ['action null', { action: null }],
     ])(
       'fail-closed: lprSettings con %s tampoco abre el portón',
       async (_name, settings) => {
@@ -1999,10 +2050,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
     );
 
     it.each([
-      ['null', null],
-      ['sin la propiedad', undefined],
       ['action access', { action: 'access', direction: 'both' }],
-      ['solo zona', { zone: [] }],
+      ['action access con zona', { action: 'access', zone: [] }],
     ])(
       'access (%s): residente activo -> Permitido y abre el portón, como hoy',
       async (_name, settings) => {
@@ -2059,7 +2108,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
         expect(lastDecision()).toBe('Permitido');
         expect(hubGateway.sendDoorOpen).toHaveBeenCalledWith(
           expect.anything(),
-          { type: 'vehicular', plate: 'BCDF12' },
+          { type: 'vehicular', plate: 'BCDF12', commandId: anyString() },
         );
       });
 

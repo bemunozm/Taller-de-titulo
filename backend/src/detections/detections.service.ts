@@ -9,6 +9,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'node:crypto';
 import { hasActiveVisitHost } from '../visits/visit-host';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, type SelectQueryBuilder } from 'typeorm';
@@ -28,6 +29,7 @@ import {
   NotificationPriority,
 } from '../notifications/entities/notification.entity';
 import { HubGateway } from '../hub/hub.gateway';
+import { DoorOpenAuditor } from '../hub/door-open-auditor';
 import {
   applyTenantFilter,
   scopeWhere,
@@ -106,6 +108,7 @@ export class DetectionsService {
     private readonly notificationsService: NotificationsService,
     private readonly usersService: UsersService,
     private readonly hubGateway: HubGateway,
+    private readonly doorOpenAuditor: DoorOpenAuditor,
     @Inject(forwardRef(() => VisitsService))
     private readonly visitsService: VisitsService,
     configService: ConfigService,
@@ -599,13 +602,26 @@ export class DetectionsService {
       // detección (`saved.organizationId`, tarea #19), nunca un broadcast
       // global. Fase 4 · P4 (D7): `sendDoorOpen` entrega solo a los hubs
       // FÍSICOS del condominio, nunca a un kiosko web.
-      this.hubGateway.sendDoorOpen(
+      const commandId = randomUUID();
+      const modules = this.hubGateway.sendDoorOpen(
         { hubId: null, organizationId: saved.organizationId },
         {
           type: 'vehicular',
           plate: dto.plate,
+          commandId,
         },
       );
+      // Auditoría best-effort de la apertura física (no la retrasa ni la
+      // impide; la patente se enmascara al guardarse).
+      this.doorOpenAuditor.record({
+        source: 'lpr',
+        accessType: 'vehicular',
+        organizationId: saved.organizationId,
+        modules,
+        commandId,
+        detectionId: saved.id,
+        plate: dto.plate,
+      });
     }
 
     return {

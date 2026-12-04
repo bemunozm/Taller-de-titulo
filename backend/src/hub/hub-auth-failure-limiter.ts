@@ -3,8 +3,18 @@ import { ConfigService } from '@nestjs/config';
 import { isIPv4, isIPv6 } from 'node:net';
 import { parseTrustProxy } from '../config/env.validation';
 
-/** Fallos de credencial admitidos por IP (o /64) dentro de la ventana. */
+/**
+ * Fallos de credencial admitidos por par (IP o /64, `hubId`) dentro de la
+ * ventana. Los dos módulos ESP32 y la Raspberry salen con la misma IP: el
+ * contador es por `hubId` para que los fallos de uno no bloqueen a los demás.
+ */
 export const HUB_AUTH_MAX_FAILURES = 20;
+
+/**
+ * Tope global de fallos por IP (o /64), sumando todos los `hubId`: frena a
+ * quien rota `hubId` para esquivar el contador por par (y acota la memoria).
+ */
+export const HUB_AUTH_MAX_FAILURES_PER_IP = 100;
 
 /** Ventana deslizante del contador de fallos (5 minutos). */
 export const HUB_AUTH_FAILURE_WINDOW_MS = 5 * 60_000;
@@ -16,8 +26,9 @@ export const HUB_AUTH_MAX_IN_FLIGHT_PER_IP = 3;
 export const HUB_AUTH_MAX_IN_FLIGHT_GLOBAL = 8;
 
 /**
- * Tope de IPs con fallos en memoria. Al superarlo se descarta la IP con la
- * actividad más antigua: la memoria nunca crece sin cota.
+ * Tope de claves con fallos en memoria (por contador: IPs y pares IP+hubId).
+ * Al superarlo se descarta la clave con la actividad más antigua: la memoria
+ * nunca crece sin cota.
  */
 export const HUB_AUTH_MAX_TRACKED_KEYS = 10_000;
 
@@ -30,8 +41,10 @@ export const HUB_AUTH_THROTTLED_MESSAGE =
 
 /** Por qué se rechazó un intento sin verificar la credencial. */
 export type HubAuthRejection =
-  /** La IP superó su límite de fallos. */
+  /** La IP superó su tope global de fallos (suma de todos los `hubId`). */
   | 'ip_blocked'
+  /** El par (IP, `hubId`) superó su límite de fallos. */
+  | 'hub_blocked'
   /** La IP ya tiene el máximo de verificaciones en curso. */
   | 'ip_busy'
   /** El backend ya tiene el máximo de verificaciones en curso. */
@@ -129,6 +142,14 @@ export function clientIpKey(ip: string | undefined): string {
   const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(value);
   if (mapped && isIPv4(mapped[1])) {
     return mapped[1];
+  }
+  // IPv4 mapeada en forma hexadecimal (`::ffff:102:304` = 1.2.3.4): misma
+  // clave que la forma con puntos, si no un atacante duplica su contador.
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(value);
+  if (mappedHex) {
+    const high = Number.parseInt(mappedHex[1], 16);
+    const low = Number.parseInt(mappedHex[2], 16);
+    return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
   }
   if (isIPv4(value)) {
     return value;
@@ -237,9 +258,13 @@ function evictOldest<V>(map: Map<string, V>, maxKeys: number): void {
  *  - Como mucho `HUB_AUTH_MAX_IN_FLIGHT_PER_IP` verificaciones en curso por IP
  *    y `HUB_AUTH_MAX_IN_FLIGHT_GLOBAL` en todo el backend: el exceso se
  *    rechaza sin bcrypt.
- *  - Una IP con `HUB_AUTH_MAX_FAILURES` fallos en la ventana queda bloqueada
- *    para CUALQUIER `hubId` (cyber N1: sin excepciones por `hubId`, la
- *    respuesta bajo bloqueo no revela qué `hubId` existen).
+ *  - Un par (IP, `hubId`) con `HUB_AUTH_MAX_FAILURES` fallos en la ventana
+ *    queda bloqueado SIN afectar a otro `hubId` de la misma IP (los módulos
+ *    ESP32 y la Raspberry comparten IP). Se cuenta también para `hubId`
+ *    inexistentes (la respuesta bajo bloqueo no revela cuáles existen, cyber
+ *    N1). Además, la IP tiene un tope global de `HUB_AUTH_MAX_FAILURES_PER_IP`
+ *    fallos sumando todos los `hubId`: frena la rotación de `hubId` y acota
+ *    las claves en memoria (como mucho ese tope de pares por IP y ventana).
  *  - IPv6 se cuenta por /64.
  *
  * Todo en memoria (una sola instancia del backend en el piloto), con topes y
@@ -252,6 +277,12 @@ export class HubAuthFailureLimiter implements OnModuleDestroy {
   // timestamps: perdonar un intento reservado (`succeed`/`abort`) nunca
   // borra un fallo real que se haya descartado al recortar la lista.
   private readonly ipFailures = new SlidingWindowCounter(
+    HUB_AUTH_FAILURE_WINDOW_MS,
+    HUB_AUTH_MAX_FAILURES_PER_IP + HUB_AUTH_MAX_IN_FLIGHT_GLOBAL,
+    HUB_AUTH_MAX_TRACKED_KEYS,
+  );
+  /** Fallos por par (IP, `hubId`); también cuenta hubIds inexistentes. */
+  private readonly pairFailures = new SlidingWindowCounter(
     HUB_AUTH_FAILURE_WINDOW_MS,
     HUB_AUTH_MAX_FAILURES + HUB_AUTH_MAX_IN_FLIGHT_GLOBAL,
     HUB_AUTH_MAX_TRACKED_KEYS,
@@ -283,14 +314,20 @@ export class HubAuthFailureLimiter implements OnModuleDestroy {
     );
   }
 
-  /** Reserva un intento de verificación (bcrypt) para la IP, o lo rechaza. */
+  /**
+   * Reserva un intento de verificación (bcrypt) para (IP, `hubId`), o lo
+   * rechaza. El `hubId` ya debe haber pasado `isValidHubId` (acotado a 64
+   * caracteres); se cuenta exista o no, para no revelar cuáles existen.
+   */
   tryBegin(
     ip: string | undefined,
+    hubId: string,
     now: number = Date.now(),
   ): HubAuthReservation {
     const ipKey = clientIpKey(ip);
+    const pairKey = `${ipKey}|${hubId}`;
 
-    const rejection = this.rejectionFor(ipKey, now);
+    const rejection = this.rejectionFor(ipKey, pairKey, now);
     if (rejection) {
       // debug: un rechazo por intento inundaría el log durante un ataque. El
       // warn sale una vez, al alcanzar el límite (ver abajo).
@@ -303,9 +340,15 @@ export class HubAuthFailureLimiter implements OnModuleDestroy {
     this.inFlightByIp.set(ipKey, (this.inFlightByIp.get(ipKey) ?? 0) + 1);
     this.globalInFlight += 1;
     this.ipFailures.add(ipKey, now);
-    if (this.ipFailures.count(ipKey, now) === HUB_AUTH_MAX_FAILURES) {
+    this.pairFailures.add(pairKey, now);
+    if (this.pairFailures.count(pairKey, now) === HUB_AUTH_MAX_FAILURES) {
       this.logger.warn(
-        `Límite de fallos de credencial de dispositivo alcanzado para la IP ${ipKey}: se rechaza sin verificar durante la ventana`,
+        `Límite de fallos de credencial alcanzado para la IP ${ipKey} y el hubId ${hubId}: se rechaza sin verificar durante la ventana`,
+      );
+    }
+    if (this.ipFailures.count(ipKey, now) === HUB_AUTH_MAX_FAILURES_PER_IP) {
+      this.logger.warn(
+        `Tope global de fallos de credencial alcanzado para la IP ${ipKey}: se rechaza sin verificar durante la ventana`,
       );
     }
 
@@ -318,6 +361,7 @@ export class HubAuthFailureLimiter implements OnModuleDestroy {
       this.release(ipKey);
       if (forgive) {
         this.ipFailures.remove(ipKey, now);
+        this.pairFailures.remove(pairKey, now);
       }
     };
 
@@ -334,19 +378,28 @@ export class HubAuthFailureLimiter implements OnModuleDestroy {
   /** Purga los contadores vencidos. */
   purgeExpired(now: number = Date.now()): void {
     this.ipFailures.purge(now);
+    this.pairFailures.purge(now);
   }
 
   /** Tamaño de cada estructura (diagnóstico y tests). */
-  stats(): { trackedIps: number; inFlight: number } {
+  stats(): { trackedIps: number; trackedHubPairs: number; inFlight: number } {
     return {
       trackedIps: this.ipFailures.size(),
+      trackedHubPairs: this.pairFailures.size(),
       inFlight: this.globalInFlight,
     };
   }
 
-  private rejectionFor(ipKey: string, now: number): HubAuthRejection | null {
-    if (this.ipFailures.count(ipKey, now) >= HUB_AUTH_MAX_FAILURES) {
+  private rejectionFor(
+    ipKey: string,
+    pairKey: string,
+    now: number,
+  ): HubAuthRejection | null {
+    if (this.ipFailures.count(ipKey, now) >= HUB_AUTH_MAX_FAILURES_PER_IP) {
       return 'ip_blocked';
+    }
+    if (this.pairFailures.count(pairKey, now) >= HUB_AUTH_MAX_FAILURES) {
+      return 'hub_blocked';
     }
     if ((this.inFlightByIp.get(ipKey) ?? 0) >= HUB_AUTH_MAX_IN_FLIGHT_PER_IP) {
       return 'ip_busy';

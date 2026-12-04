@@ -237,9 +237,9 @@ describe('HubAuthGuard', () => {
     const GOOD = { 'x-hub-id': 'hub-A', 'x-hub-secret': 'secret-hub-A' };
 
     /** Agota el límite de la IP con intentos fallidos. */
-    function exhaustIp(ip: string = IP): void {
+    function exhaustIp(ip: string = IP, hubId: string = 'hub-A'): void {
       for (let i = 0; i < HUB_AUTH_MAX_FAILURES; i++) {
-        const reservation = limiter.tryBegin(ip);
+        const reservation = limiter.tryBegin(ip, hubId);
         if (reservation.ok) {
           reservation.attempt.fail();
         }
@@ -249,7 +249,7 @@ describe('HubAuthGuard', () => {
     /** Ocupa el semáforo global con verificaciones "en curso". */
     function saturateServer(): void {
       for (let i = 0; i < HUB_AUTH_MAX_IN_FLIGHT_GLOBAL; i++) {
-        limiter.tryBegin(`198.51.100.${i + 1}`);
+        limiter.tryBegin(`198.51.100.${i + 1}`, 'hub-A');
       }
     }
 
@@ -298,7 +298,7 @@ describe('HubAuthGuard', () => {
         UnauthorizedException,
       );
 
-      expect(tryBegin).toHaveBeenCalledWith(IP);
+      expect(tryBegin).toHaveBeenCalledWith(IP, 'hub-A');
       expect(limiter.stats().trackedIps).toBe(1);
     });
 
@@ -317,6 +317,7 @@ describe('HubAuthGuard', () => {
     it('sin oráculo de hubId: bajo bloqueo, un hubId existente sin caché y uno inexistente responden igual (429)', async () => {
       hubRepository.findOne.mockResolvedValue(mockHub());
       exhaustIp();
+      exhaustIp(IP, 'hub-fantasma');
 
       const existing = await statusOf(guard.canActivate(makeContext(GOOD)));
       const unknown = await statusOf(
@@ -342,7 +343,11 @@ describe('HubAuthGuard', () => {
       );
       await expect(guard.canActivate(makeContext(GOOD))).resolves.toBe(true);
 
-      expect(limiter.stats()).toEqual({ trackedIps: 1, inFlight: 0 });
+      expect(limiter.stats()).toEqual({
+        trackedIps: 1,
+        trackedHubPairs: 1,
+        inFlight: 0,
+      });
     });
 
     it('ráfaga concurrente de 100 desde una IP: como mucho 3 verificaciones (bcrypt), el resto 429', async () => {
@@ -376,6 +381,28 @@ describe('HubAuthGuard', () => {
       ).resolves.toBe(true);
     });
 
+    it('el bloqueo de (IP, hub-A) no afecta a otro hubId de la misma IP', async () => {
+      exhaustIp();
+      hubRepository.findOne.mockImplementation(({ where }) =>
+        Promise.resolve(
+          (where as { hubId: string }).hubId === 'hub-B'
+            ? mockHub({ hubId: 'hub-B' })
+            : null,
+        ),
+      );
+      const hubBHeaders = {
+        'x-hub-id': 'hub-B',
+        'x-hub-secret': 'secret-hub-A',
+      };
+
+      await expect(guard.canActivate(makeContext(BAD))).rejects.toThrow(
+        HttpException,
+      );
+      await expect(guard.canActivate(makeContext(hubBHeaders))).resolves.toBe(
+        true,
+      );
+    });
+
     it('si la BD falla, el intento no cuenta como fallo (abort) y el error se propaga', async () => {
       hubRepository.findOne.mockRejectedValue(new Error('ECONNREFUSED'));
 
@@ -385,7 +412,11 @@ describe('HubAuthGuard', () => {
         );
       }
 
-      expect(limiter.stats()).toEqual({ trackedIps: 0, inFlight: 0 });
+      expect(limiter.stats()).toEqual({
+        trackedIps: 0,
+        trackedHubPairs: 0,
+        inFlight: 0,
+      });
     });
 
     it('faltan headers: 401 sin reservar intento (no hubo bcrypt)', async () => {

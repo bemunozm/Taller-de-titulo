@@ -19,6 +19,7 @@ import type { VisitsService } from '../visits/visits.service';
 import type { NotificationsService } from '../notifications/notifications.service';
 import type { UsersService } from '../users/users.service';
 import type { HubGateway } from '../hub/hub.gateway';
+import type { DoorOpenAuditor } from '../hub/door-open-auditor';
 import type { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { VisitStatus, type Visit } from '../visits/entities/visit.entity';
 import {
@@ -152,6 +153,7 @@ suite('Pasadas de vehículos (Postgres real)', () => {
         isActiveMemberOfOrganization: jest.fn().mockResolvedValue(true),
       } as unknown as UsersService,
       { sendDoorOpen } as unknown as HubGateway,
+      { record: jest.fn() } as unknown as DoorOpenAuditor,
       { validateAccess, checkOut } as unknown as VisitsService,
       noConfig,
       passages,

@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { isIP } from 'net';
 import { z } from 'zod';
+import { firmwarePublicKeysIssue } from '../hub/hub-firmware-signature';
 
 /**
  * Validación de configuración al arranque (P2, docs/modulos/hardening-pre-piloto.md §2).
@@ -640,6 +641,21 @@ const envFieldsSchema = z.object({
   // (gate-module-X.Y.Z.bin). Sin definir, GET /hubs/firmware/:file responde 404.
   HUB_FIRMWARE_DIR: optionalNonBlank(z.string().trim().min(1)),
 
+  // Claves públicas P-256 (hex de 130 caracteres, punto sin comprimir) con las
+  // que se verifica la firma de cada OTA antes de ordenarlo. Opcional: sin
+  // definir, solo se valida el formato de la firma y queda un warning.
+  HUB_FIRMWARE_PUBLIC_KEYS: optionalNonBlank(
+    z
+      .string()
+      .trim()
+      .superRefine((value, ctx) => {
+        const issue = firmwarePublicKeysIssue(value);
+        if (issue) {
+          ctx.addIssue({ code: 'custom', message: issue });
+        }
+      }),
+  ),
+
   // Segundos que las lecturas de una misma patente se agrupan en una pasada.
   LPR_PASSAGE_WINDOW_SECONDS: optionalNonBlank(
     integerDuration(MAX_LPR_PASSAGE_WINDOW_SECONDS, 'segundos'),
@@ -762,6 +778,20 @@ export const envSchema = envFieldsSchema.superRefine((env, ctx) => {
       path: ['MEDIAMTX_AUTH_SECRET'],
       message:
         'es obligatoria cuando MEDIAMTX_URL está definida o CAMERAS_REGISTER_IN_MEDIAMTX=true (genera una con `openssl rand -base64 32`)',
+    });
+  }
+  // OTA firmado: en producción, con binarios publicados la verificación de la
+  // firma en el backend es obligatoria (fuera de producción solo hay warning).
+  if (
+    env.NODE_ENV === 'production' &&
+    env.HUB_FIRMWARE_DIR !== undefined &&
+    env.HUB_FIRMWARE_PUBLIC_KEYS === undefined
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['HUB_FIRMWARE_PUBLIC_KEYS'],
+      message:
+        'es obligatoria en producción cuando HUB_FIRMWARE_DIR está definida (claves públicas P-256 en hex con las que se verifica la firma de cada OTA)',
     });
   }
   // Fase 4 · P8: la request lleva OPENAI_API_KEY; en producción, nunca en claro.

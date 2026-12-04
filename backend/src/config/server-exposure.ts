@@ -42,3 +42,35 @@ export function isSwaggerEnabled(
     env.NODE_ENV !== 'production',
   );
 }
+
+/**
+ * Tiempo que Node mantiene abierto un socket HTTP inactivo (keep-alive).
+ *
+ * POR QUÉ 15 s: los módulos de acceso (ESP32, arduinoWebSockets 2.7.2) abren el
+ * handshake de polling de Engine.IO con `Connection: keep-alive` y mandan el
+ * upgrade a WebSocket por el MISMO socket. El cuerpo del polling no termina en
+ * salto de línea, así que la librería queda ~5 s en `readStringUntil('\n')`
+ * hasta su timeout TCP antes de hacer el upgrade. El `keepAliveTimeout` por
+ * defecto de Node también es 5 s: el servidor cerraba el socket justo antes
+ * del upgrade y el módulo nunca conectaba. Debe superar con holgura esos 5 s.
+ */
+export const HTTP_KEEP_ALIVE_TIMEOUT_MS = 15_000;
+
+/**
+ * `headersTimeout` DEBE ser mayor que `keepAliveTimeout`: si no, Node puede
+ * cerrar un socket reutilizado mientras espera los headers de la siguiente
+ * request y el cliente ve un reset intermitente.
+ */
+export const HTTP_HEADERS_TIMEOUT_MS = HTTP_KEEP_ALIVE_TIMEOUT_MS + 1_000;
+
+/** Lo mínimo que se ajusta de un `http.Server`. */
+export interface HttpServerTimeouts {
+  keepAliveTimeout: number;
+  headersTimeout: number;
+}
+
+/** Aplica los timeouts del servidor HTTP (ver `HTTP_KEEP_ALIVE_TIMEOUT_MS`). */
+export function applyHttpServerTimeouts(server: HttpServerTimeouts): void {
+  server.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
+}

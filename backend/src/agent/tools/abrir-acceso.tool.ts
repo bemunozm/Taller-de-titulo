@@ -1,9 +1,11 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { FamiliesService } from '../../families/families.service';
 import { DigitalConciergeService } from '../../digital-concierge/services/digital-concierge.service';
 import type { ConciergeSession } from '../../digital-concierge/entities/concierge-session.entity';
 import { HubGateway } from '../../hub/hub.gateway';
+import { DoorOpenAuditor } from '../../hub/door-open-auditor';
 import { NON_TERMINAL_VISIT_STATUSES } from '../../visits/visits.constants';
 import { VisitsService } from '../../visits/visits.service';
 import type { AuthorizedContext } from '../types/authorized-context.type';
@@ -135,6 +137,7 @@ export class AbrirAccesoTool
     private readonly familiesService: FamiliesService,
     private readonly visitsService: VisitsService,
     private readonly hubGateway: HubGateway,
+    private readonly doorOpenAuditor: DoorOpenAuditor,
   ) {}
 
   /**
@@ -193,13 +196,29 @@ export class AbrirAccesoTool
 
     // Fase 4 · P4 (D7): `sendDoorOpen` entrega solo a hubs físicos (el de la
     // sesión o, si no, los del condominio), nunca a un kiosko web.
+    const accessType = input.tipo === 'porton' ? 'vehicular' : 'pedestrian';
+    const commandId = randomUUID();
     const delivered = this.hubGateway.sendDoorOpen(session, {
-      type: input.tipo === 'porton' ? 'vehicular' : 'pedestrian',
+      type: accessType,
       // `visitId` es informativo para el hub (ver
       // websocket-client.service.ts::onDoorOpenCommand, que solo lee
       // `data.type`) — no siempre hay una `Visit` asociada (p.ej. autonomía
       // por visita pre-aprobada que aún no hizo check-in).
       visitId: session.createdVisit?.id ?? null,
+      commandId,
+    });
+    // Auditoría best-effort de la apertura física (no la retrasa ni la impide).
+    this.doorOpenAuditor.record({
+      source: 'agent_tool',
+      accessType,
+      organizationId: session.organizationId,
+      modules: delivered,
+      commandId,
+      hubId: session.hubId,
+      sessionId: session.sessionId,
+      visitId: session.createdVisit?.id ?? null,
+      actorId: ctx.userId ?? null,
+      channel: ctx.channel,
     });
 
     if (delivered === 0) {

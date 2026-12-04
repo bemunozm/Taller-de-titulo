@@ -4,6 +4,7 @@ import { DetectionsService } from '../detections/detections.service';
 import { DigitalConciergeService } from '../digital-concierge/services/digital-concierge.service';
 import { FamiliesService } from '../families/families.service';
 import { HubGateway } from '../hub/hub.gateway';
+import { DoorOpenAuditor } from '../hub/door-open-auditor';
 import type { CreateSystemLogDto } from '../logs/dto/create-system-log.dto';
 import type { LogsService } from '../logs/logs.service';
 import { VehiclesService } from '../vehicles/vehicles.service';
@@ -124,6 +125,7 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
         { provide: VehiclesService, useValue: {} },
         { provide: DetectionsService, useValue: {} },
         { provide: HubGateway, useValue: {} },
+        { provide: DoorOpenAuditor, useValue: { record: jest.fn() } },
       ],
     }).compile();
     registry = moduleRef.get(ToolRegistryService);

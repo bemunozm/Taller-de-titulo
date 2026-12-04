@@ -22,13 +22,16 @@ import {
 } from '../common/constants/default-permissions.constant';
 import { DEFAULT_ROLES } from '../common/constants/default-roles.constant';
 import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
+import { ConfigService } from '@nestjs/config';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
 import { User } from '../users/entities/user.entity';
 import { AccessControlController } from './access-control.controller';
 import { HubGateway } from './hub.gateway';
+import { anyString } from '../test-utils/matchers';
 
+const FRONTEND_URL = 'https://app.vigilia.test';
 const ORG_A = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
 const ORG_B = '1c6e7e46-3a7b-4a64-8e27-6c9a4f4d1b02';
 
@@ -71,6 +74,7 @@ describe('POST /access/manual-open', () => {
   let app: INestApplication<App>;
   let sendDoorOpen: jest.Mock;
   let auditLog: jest.Mock;
+  let dataSourceQuery: jest.Mock;
 
   const fakeAuthGuard = {
     canActivate(context: ExecutionContext): boolean {
@@ -101,13 +105,24 @@ describe('POST /access/manual-open', () => {
   beforeEach(async () => {
     sendDoorOpen = jest.fn().mockReturnValue(1);
     auditLog = jest.fn().mockResolvedValue(undefined);
+    // `organizationExists`: ORG_A y ORG_B existen; cualquier otro, no.
+    dataSourceQuery = jest.fn((_sql: string, params: string[]) =>
+      Promise.resolve([ORG_A, ORG_B].includes(params[0]) ? [{ ok: 1 }] : []),
+    );
 
     const moduleRef = await Test.createTestingModule({
       imports: [ThrottlerModule.forRoot(THROTTLER_MODULE_OPTIONS)],
       controllers: [AccessControlController],
       providers: [
         TenantContextService,
-        { provide: DataSource, useValue: {} },
+        {
+          provide: ConfigService,
+          useValue: {
+            get: (key: string): string | undefined =>
+              key === 'FRONTEND_URL' ? FRONTEND_URL : undefined,
+          },
+        },
+        { provide: DataSource, useValue: { query: dataSourceQuery } },
         { provide: HubGateway, useValue: { sendDoorOpen } },
         { provide: getRepositoryToken(User), useValue: {} },
         { provide: AuditService, useValue: { log: auditLog } },
@@ -141,7 +156,9 @@ describe('POST /access/manual-open', () => {
   });
 
   function open(actor: string | null, body: Record<string, unknown>) {
-    const req = request(app.getHttpServer()).post('/api/v1/access/manual-open');
+    const req = request(app.getHttpServer())
+      .post('/api/v1/access/manual-open')
+      .set('Origin', FRONTEND_URL);
     return (actor ? req.set('x-test-actor', actor) : req).send(body);
   }
 
@@ -149,6 +166,63 @@ describe('POST /access/manual-open', () => {
     await new Promise((resolve) => setImmediate(resolve));
     return auditLog.mock.calls.map(([entry]: [unknown]) => entry);
   }
+
+  describe('anti-CSRF (JSON + Origin)', () => {
+    const post = () =>
+      request(app.getHttpServer())
+        .post('/api/v1/access/manual-open')
+        .set('x-test-actor', 'conserje');
+
+    it('formulario urlencoded desde otro subdominio con la cookie: 415 y no abre', async () => {
+      const response = await post()
+        .set('Origin', 'https://evil.vigilia.test')
+        .type('form')
+        .send('type=vehicular');
+
+      expect(response.status).toBe(415);
+      expect(sendDoorOpen).not.toHaveBeenCalled();
+    });
+
+    it('text/plain: 415', async () => {
+      const response = await post()
+        .set('Origin', FRONTEND_URL)
+        .set('Content-Type', 'text/plain')
+        .send('{"type":"vehicular"}');
+
+      expect(response.status).toBe(415);
+      expect(sendDoorOpen).not.toHaveBeenCalled();
+    });
+
+    it('JSON sin Origin: 403', async () => {
+      const response = await post().send({ type: 'vehicular' });
+
+      expect(response.status).toBe(403);
+      expect(sendDoorOpen).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'https://evil.vigilia.test',
+      'http://app.vigilia.test',
+      'null',
+      'https://app.vigilia.test.evil.com',
+    ])('JSON con Origin %s: 403', async (origin) => {
+      const response = await post()
+        .set('Origin', origin)
+        .send({ type: 'vehicular' });
+
+      expect(response.status).toBe(403);
+      expect(sendDoorOpen).not.toHaveBeenCalled();
+    });
+
+    it('JSON con charset y el Origin del frontend: pasa', async () => {
+      const response = await post()
+        .set('Origin', FRONTEND_URL)
+        .set('Content-Type', 'application/json; charset=utf-8')
+        .send(JSON.stringify({ type: 'vehicular' }));
+
+      expect(response.status).toBe(200);
+    });
+  });
 
   it('sin sesión: 401 y no abre nada', async () => {
     expect((await open(null, { type: 'vehicular' })).status).toBe(401);
@@ -167,14 +241,37 @@ describe('POST /access/manual-open', () => {
     expect(response.body).toEqual({ delivered: true, modules: 1 });
     expect(sendDoorOpen).toHaveBeenCalledWith(
       { hubId: null, organizationId: ORG_A },
-      { type: 'vehicular' },
+      { type: 'vehicular', commandId: anyString() },
     );
   });
 
-  it('un organizationId en el body se rechaza (400) y nunca se usa', async () => {
+  it('usuario normal con un organizationId DISTINTO al suyo: 403 (no se ignora en silencio) y no abre', async () => {
     const response = await open('conserje', {
       type: 'vehicular',
       organizationId: ORG_B,
+    });
+
+    expect(response.status).toBe(403);
+    expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it('usuario normal con SU propio organizationId: se acepta (redundante, inofensivo)', async () => {
+    const response = await open('conserje', {
+      type: 'vehicular',
+      organizationId: ORG_A,
+    });
+
+    expect(response.status).toBe(200);
+    expect(sendDoorOpen).toHaveBeenCalledWith(
+      { hubId: null, organizationId: ORG_A },
+      expect.objectContaining({ type: 'vehicular' }),
+    );
+  });
+
+  it('organizationId que no es un UUID: 400', async () => {
+    const response = await open('superadmin', {
+      type: 'vehicular',
+      organizationId: 'no-es-uuid',
     });
 
     expect(response.status).toBe(400);
@@ -190,9 +287,55 @@ describe('POST /access/manual-open', () => {
     expect(response.body).toEqual({ delivered: false, modules: 0 });
   });
 
-  it('super-admin sin condominio: 403, no abre ningún acceso', async () => {
-    expect((await open('superadmin', { type: 'vehicular' })).status).toBe(403);
+  it('super-admin sin organizationId: 400 con un mensaje claro, no abre ningún acceso', async () => {
+    const response = await open('superadmin', { type: 'vehicular' });
+
+    expect(response.status).toBe(400);
+    expect(JSON.stringify(response.body)).toContain('organizationId');
     expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it('super-admin con organizationId de un condominio que existe: abre en ESE condominio', async () => {
+    const response = await open('superadmin', {
+      type: 'pedestrian',
+      organizationId: ORG_B,
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ delivered: true, modules: 1 });
+    expect(sendDoorOpen).toHaveBeenCalledWith(
+      { hubId: null, organizationId: ORG_B },
+      { type: 'pedestrian', commandId: anyString() },
+    );
+  });
+
+  it('super-admin con un condominio inexistente: 400 y no abre', async () => {
+    const response = await open('superadmin', {
+      type: 'pedestrian',
+      organizationId: '9b9b9b9b-9b9b-4b9b-8b9b-9b9b9b9b9b9b',
+    });
+
+    expect(response.status).toBe(400);
+    expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it('auditoría del super-admin: queda con el condominio EFECTIVO y el commandId', async () => {
+    await open('superadmin', { type: 'vehicular', organizationId: ORG_B });
+
+    const entries = await auditEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      userId: 'root',
+      organizationId: ORG_B,
+      newValue: {
+        type: 'vehicular',
+        delivered: true,
+        modules: 1,
+        commandId: (
+          sendDoorOpen.mock.calls[0] as [unknown, { commandId: string }]
+        )[1].commandId,
+      },
+    });
   });
 
   it.each([
@@ -215,7 +358,12 @@ describe('POST /access/manual-open', () => {
       entityType: 'ManualAccessOpen',
       userId: 'conserje-a',
       organizationId: ORG_A,
-      newValue: { type: 'pedestrian', delivered: true, modules: 1 },
+      newValue: {
+        type: 'pedestrian',
+        delivered: true,
+        modules: 1,
+        commandId: anyString(),
+      },
     });
   });
 

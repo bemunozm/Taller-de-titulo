@@ -16,6 +16,8 @@ import {
 } from './hub.gateway';
 import { HubAuthFailureLimiter } from './hub-auth-failure-limiter';
 import { HubCredentialCache } from './hub-credential-cache';
+import { HubEventAuditor } from './hub-event-auditor';
+import { anyNumber, anyString } from '../test-utils/matchers';
 
 const ORG = '11111111-1111-4111-8111-111111111111';
 const SECRET = 'secret-del-modulo-esp32';
@@ -62,6 +64,10 @@ describe('HubGateway — handshake y enrutamiento de un módulo ESP32 (servidor 
         HubGateway,
         HubAuthFailureLimiter,
         HubCredentialCache,
+        {
+          provide: HubEventAuditor,
+          useValue: { recordDisplacement: jest.fn() },
+        },
         {
           provide: getRepositoryToken(Hub),
           useValue: {
@@ -118,7 +124,11 @@ describe('HubGateway — handshake y enrutamiento de un módulo ESP32 (servidor 
     const gate = await connectModule('gate-A');
 
     expect(gate.eventsNamed('hub:connected')).toEqual([
-      expect.objectContaining({ hubId: 'gate-A' }),
+      expect.objectContaining({
+        hubId: 'gate-A',
+        // Epoch en ms (número): el firmware valida la frescura con él.
+        serverTime: anyNumber(),
+      }),
     ]);
     expect(gateway.isHubConnected('gate-A')).toBe(true);
   });
@@ -161,9 +171,19 @@ describe('HubGateway — handshake y enrutamiento de un módulo ESP32 (servidor 
     await door.waitForEvent(DOOR_OPEN_EVENT);
     await gate.waitForEvent(DOOR_OPEN_EVENT);
     expect(gate.eventsNamed(DOOR_OPEN_EVENT)).toEqual([
-      { type: 'vehicular', plate: 'BBCD12' },
+      {
+        type: 'vehicular',
+        commandId: anyString(),
+        issuedAt: anyNumber(),
+      },
     ]);
-    expect(door.eventsNamed(DOOR_OPEN_EVENT)).toEqual([{ type: 'pedestrian' }]);
+    expect(door.eventsNamed(DOOR_OPEN_EVENT)).toEqual([
+      {
+        type: 'pedestrian',
+        commandId: anyString(),
+        issuedAt: anyNumber(),
+      },
+    ]);
   });
 
   it('hub:ota llega solo al módulo indicado', async () => {
@@ -174,6 +194,7 @@ describe('HubGateway — handshake y enrutamiento de un módulo ESP32 (servidor 
       file: 'gate-module-1.2.0.bin',
       sha256: 'ab'.repeat(32),
       size: 1234,
+      signature: 'MEUCIQ==',
     };
 
     expect(gateway.sendOta('gate-A', ORG, payload)).toBe(true);
@@ -186,5 +207,67 @@ describe('HubGateway — handshake y enrutamiento de un módulo ESP32 (servidor 
     );
     await door.waitForEvent(DOOR_OPEN_EVENT);
     expect(door.eventsNamed(HUB_OTA_EVENT)).toEqual([]);
+  });
+  it('heartbeat con id de ack: responde { success, serverTime } con serverTime numérico (epoch ms) y guarda la telemetría', async () => {
+    const gate = await connectModule('gate-A');
+    const before = Date.now();
+
+    const ack = (await gate.emitWithAck(
+      'hub:heartbeat',
+      {
+        uptime: 60_000,
+        firmwareVersion: '1.2.0',
+        freeHeap: 150_000,
+        timeSynced: true,
+      },
+      '/hub',
+    )) as { success: boolean; serverTime: unknown };
+
+    expect(ack.success).toBe(true);
+    expect(typeof ack.serverTime).toBe('number');
+    expect(ack.serverTime as number).toBeGreaterThanOrEqual(before);
+    expect(gateway.getHubTelemetry('gate-A')).toMatchObject({
+      firmwareVersion: '1.2.0',
+      freeHeap: 150_000,
+    });
+  });
+
+  it('S1: un módulo de acceso no puede emitir hub:keypad (ack success:false) pero sí hub:error', async () => {
+    const gate = await connectModule('gate-A');
+
+    await expect(
+      gate.emitWithAck('hub:keypad', { houseNumber: '1' }, '/hub'),
+    ).resolves.toEqual({ success: false });
+    await expect(
+      gate.emitWithAck(
+        'hub:error',
+        { error: 'x', reason: 'stale_command' },
+        '/hub',
+      ),
+    ).resolves.toEqual({ success: true });
+  });
+
+  it('reconexión last-wins: el socket anterior se cierra y la orden llega solo al nuevo', async () => {
+    const first = await connectModule('gate-A');
+    const second = await connectModule('gate-A');
+
+    await first.waitForClose();
+    expect(
+      gateway.sendDoorOpen(
+        { hubId: null, organizationId: ORG },
+        { type: 'vehicular' },
+      ),
+    ).toBe(1);
+    await second.waitForEvent(DOOR_OPEN_EVENT);
+    expect(first.eventsNamed(DOOR_OPEN_EVENT)).toEqual([]);
+  });
+
+  it('rotar el secret (disconnectHub) corta el socket conectado', async () => {
+    const gate = await connectModule('gate-A');
+
+    expect(gateway.disconnectHub('gate-A', 'secret rotado')).toBe(true);
+
+    await gate.waitForClose();
+    expect(gateway.isHubConnected('gate-A')).toBe(false);
   });
 });

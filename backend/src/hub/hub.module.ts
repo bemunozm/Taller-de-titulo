@@ -11,6 +11,9 @@ import { HubsService } from './hub.service';
 import { AccessControlController } from './access-control.controller';
 import { HubFirmwareController } from './hub-firmware.controller';
 import { HubFirmwareService } from './hub-firmware.service';
+import { DoorOpenAuditor } from './door-open-auditor';
+import { HubEventAuditor } from './hub-event-auditor';
+import { AuditModule } from '../audit/audit.module';
 import { AuthModule } from '../auth/auth.module';
 import { UsersModule } from '../users/users.module';
 
@@ -30,6 +33,8 @@ import { UsersModule } from '../users/users.module';
     // (UnknownDependenciesException) aunque `AuthModule` ya la declare.
     UsersModule,
     AuthModule,
+    // `DoorOpenAuditor`: auditoría de toda apertura física (`audit_logs`).
+    AuditModule,
   ],
   // `HubFirmwareController` (credenciales de máquina) aparte de `HubController`
   // (sesión humana + RBAC). Las rutas no se solapan (`hubs/firmware/:file`).
@@ -45,6 +50,8 @@ import { UsersModule } from '../users/users.module';
     HubFirmwareService,
     HubAuthFailureLimiter,
     HubCredentialCache,
+    DoorOpenAuditor,
+    HubEventAuditor,
   ],
   // Re-exporta `TypeOrmModule` (no solo `HubAuthGuard`): otros módulos que
   // usan `@UseGuards(HubAuthGuard)` por referencia de clase (p.ej.
@@ -61,6 +68,7 @@ import { UsersModule } from '../users/users.module';
     HubsService,
     HubAuthFailureLimiter,
     HubCredentialCache,
+    DoorOpenAuditor,
   ],
 })
 export class HubModule {}

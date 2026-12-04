@@ -18,6 +18,7 @@ import type {
   VisitsService,
 } from '../../visits/visits.service';
 import { KioskQrService, type KioskRedeemer } from './kiosk-qr.service';
+import { anyString } from '../../test-utils/matchers';
 
 describe('KioskQrService', () => {
   const ORG = '11111111-1111-4111-8111-111111111111';
@@ -117,7 +118,11 @@ describe('KioskQrService', () => {
       );
       expect(hubGateway.sendDoorOpen).toHaveBeenCalledWith(
         { hubId: null, organizationId: ORG },
-        { type: 'pedestrian', visitId: VISIT_ID },
+        {
+          type: 'pedestrian',
+          visitId: VISIT_ID,
+          commandId: anyString(),
+        },
       );
       expect(
         notificationsService.notifyByRoleForOrganization,
@@ -139,7 +144,7 @@ describe('KioskQrService', () => {
       });
       expect(hubGateway.sendDoorOpen).toHaveBeenCalledWith(
         { hubId: null, organizationId: ORG },
-        { type: 'vehicular', visitId: VISIT_ID },
+        { type: 'vehicular', visitId: VISIT_ID, commandId: anyString() },
       );
     });
 
@@ -408,6 +413,13 @@ describe('KioskQrService', () => {
           source: 'kiosk',
           hubId: 'kiosk-1',
           result: 'granted',
+          // Une la fila con el hub:door_open que recibió el módulo.
+          commandId: (
+            hubGateway.sendDoorOpen.mock.calls[0] as [
+              unknown,
+              { commandId: string },
+            ]
+          )[1].commandId,
         }),
       });
       expect(entry).not.toHaveProperty('userId');

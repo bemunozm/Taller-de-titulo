@@ -25,6 +25,7 @@ import type { VehiclesService } from '../vehicles/vehicles.service';
 import type { NotificationsService } from '../notifications/notifications.service';
 import type { UsersService } from '../users/users.service';
 import type { HubGateway } from '../hub/hub.gateway';
+import type { DoorOpenAuditor } from '../hub/door-open-auditor';
 import type { VisitsService } from '../visits/visits.service';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
@@ -132,6 +133,7 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
       {} as NotificationsService,
       usersService as unknown as UsersService,
       {} as HubGateway,
+      { record: jest.fn() } as unknown as DoorOpenAuditor,
       {} as VisitsService,
       noConfig,
       asPassagesService(createPassagesDouble()),
@@ -587,6 +589,7 @@ describe('DetectionsService — SQL del claim de respond (P5.C)', () => {
       {} as NotificationsService,
       {} as UsersService,
       {} as HubGateway,
+      { record: jest.fn() } as unknown as DoorOpenAuditor,
       {} as VisitsService,
       noConfig,
       asPassagesService(createPassagesDouble()),

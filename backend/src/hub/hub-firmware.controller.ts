@@ -1,15 +1,19 @@
 import {
   Controller,
+  ForbiddenException,
   Get,
   NotFoundException,
   Param,
+  Req,
   Res,
   StreamableFile,
   UseGuards,
 } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
-import { HubAuthGuard } from './guards/hub-auth.guard';
+import { AllowAccessModules } from './decorators/allow-access-modules.decorator';
+import { isDoorAccessType } from './hub-access-type';
+import { type AuthenticatedHub, HubAuthGuard } from './guards/hub-auth.guard';
 import { HubFirmwareService } from './hub-firmware.service';
 
 /**
@@ -19,6 +23,7 @@ import { HubFirmwareService } from './hub-firmware.service';
  * segmento más que `GET hubs/:hubId`, así que no se solapan.
  */
 @ApiTags('Hubs (Fase 1)')
+@AllowAccessModules()
 @UseGuards(HubAuthGuard)
 @Controller('hubs/firmware')
 export class HubFirmwareController {
@@ -39,8 +44,15 @@ export class HubFirmwareController {
   async download(
     @Param('file') file: string,
     @Res({ passthrough: true }) res: Response,
+    @Req() req: { hub?: AuthenticatedHub },
   ): Promise<StreamableFile> {
-    const info = await this.firmware.resolve(file);
+    // Solo para módulos de acceso (ESP32): coherente con `@AllowAccessModules`.
+    if (!isDoorAccessType(req.hub?.accessType)) {
+      throw new ForbiddenException(
+        'Solo los módulos de acceso descargan firmware',
+      );
+    }
+    const info = await this.firmware.resolveForDownload(file);
     if (!info) {
       throw new NotFoundException('Firmware no encontrado');
     }

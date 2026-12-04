@@ -8,11 +8,13 @@ import { FamiliesService } from '../../families/families.service';
 import { VisitsService } from '../../visits/visits.service';
 import { VisitStatus, VisitType } from '../../visits/entities/visit.entity';
 import { HubGateway } from '../../hub/hub.gateway';
+import type { DoorOpenAuditor } from '../../hub/door-open-auditor';
 import type { ConciergeSession } from '../../digital-concierge/entities/concierge-session.entity';
 import type { Family } from '../../families/entities/family.entity';
 import type { Visit } from '../../visits/entities/visit.entity';
 import type { Vehicle } from '../../vehicles/entities/vehicle.entity';
 import type { AuthorizedContext } from '../types/authorized-context.type';
+import { anyString } from '../../test-utils/matchers';
 
 /**
  * Fase 2, Bloque F2.2 (docs/modulos/agente-cerebro.md §12) — cobertura de
@@ -39,6 +41,7 @@ describe('AbrirAccesoTool', () => {
   let familiesService: jest.Mocked<Pick<FamiliesService, 'findByDepartment'>>;
   let visitsService: jest.Mocked<Pick<VisitsService, 'findAll'>>;
   let hubGateway: jest.Mocked<Pick<HubGateway, 'sendDoorOpen'>>;
+  let doorOpenAuditor: { record: jest.Mock };
 
   const NOW = new Date('2026-07-12T12:00:00Z');
 
@@ -141,12 +144,14 @@ describe('AbrirAccesoTool', () => {
     // los del condominio) vive en `HubGateway.sendDoorOpen` y se prueba en
     // hub.gateway.spec.ts; acá basta con la cantidad de hubs que recibieron.
     hubGateway = { sendDoorOpen: jest.fn().mockReturnValue(1) };
+    doorOpenAuditor = { record: jest.fn() };
 
     tool = new AbrirAccesoTool(
       conciergeService as unknown as DigitalConciergeService,
       familiesService as unknown as FamiliesService,
       visitsService as unknown as VisitsService,
       hubGateway as unknown as HubGateway,
+      doorOpenAuditor as unknown as DoorOpenAuditor,
     );
   });
 
@@ -401,9 +406,52 @@ describe('AbrirAccesoTool', () => {
       expect(hubGateway.sendDoorOpen).toHaveBeenCalledWith(session, {
         type: 'vehicular',
         visitId: 'visit-9',
+        commandId: anyString(),
       });
       expect(result.abierto).toBe(true);
       expect(result.mensaje).toContain('portón');
+    });
+
+    it('audita la apertura (best-effort) con tipo, origen, módulos, commandId y referencias', async () => {
+      const session = makeSession({
+        hubId: 'hub-001',
+        organizationId: 'condo-A',
+        createdVisit: { id: 'visit-9' } as Visit,
+      });
+      conciergeService.findSessionForTenant.mockResolvedValue(session);
+      hubGateway.sendDoorOpen.mockReturnValue(2);
+
+      await tool.execute(makeCtx(), { tipo: 'porton' });
+
+      const sent = hubGateway.sendDoorOpen.mock.calls[0][1] as {
+        commandId: string;
+      };
+      expect(doorOpenAuditor.record).toHaveBeenCalledTimes(1);
+      expect(doorOpenAuditor.record).toHaveBeenCalledWith({
+        source: 'agent_tool',
+        accessType: 'vehicular',
+        organizationId: 'condo-A',
+        modules: 2,
+        commandId: sent.commandId,
+        hubId: 'hub-001',
+        sessionId: session.sessionId,
+        visitId: 'visit-9',
+        actorId: null,
+        channel: anyString(),
+      });
+    });
+
+    it('audita también la orden sin módulos conectados (modules 0)', async () => {
+      conciergeService.findSessionForTenant.mockResolvedValue(
+        makeSession({ hubId: 'kiosk-001', organizationId: 'condo-A' }),
+      );
+      hubGateway.sendDoorOpen.mockReturnValue(0);
+
+      await tool.execute(makeCtx(), { tipo: 'puerta' });
+
+      expect(doorOpenAuditor.record).toHaveBeenCalledWith(
+        expect.objectContaining({ accessType: 'pedestrian', modules: 0 }),
+      );
     });
 
     it('tipo "puerta" -> pedestrian (sin visita asociada: visitId null)', async () => {
@@ -418,7 +466,7 @@ describe('AbrirAccesoTool', () => {
           hubId: 'kiosk-001',
           organizationId: 'condo-A',
         }),
-        { type: 'pedestrian', visitId: null },
+        { type: 'pedestrian', visitId: null, commandId: anyString() },
       );
       expect(result.abierto).toBe(true);
       expect(result.mensaje).toContain('puerta');

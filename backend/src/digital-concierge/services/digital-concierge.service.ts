@@ -34,11 +34,12 @@ import {
   type Visit,
 } from '../../visits/entities/visit.entity';
 import { VisitEntryAlreadyRegisteredException } from '../../visits/visit-entry-already-registered.exception';
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import { SmsService } from '../../common/services/sms.service';
 import { errorMessage } from '../../common/utils/error-message.util';
 import { QRCodeService } from '../../common/services/qrcode.service';
 import { HubGateway } from '../../hub/hub.gateway';
+import { DoorOpenAuditor } from '../../hub/door-open-auditor';
 import {
   CONCIERGE_MANAGE_PERMISSION,
   type ConciergeActor,
@@ -252,6 +253,7 @@ export class DigitalConciergeService {
     private readonly notificationsService: NotificationsService,
     private readonly notificationsGateway: NotificationsGateway,
     private readonly hubGateway: HubGateway, // Para comunicarse con la Raspberry Pi
+    private readonly doorOpenAuditor: DoorOpenAuditor,
     private readonly smsService: SmsService,
     private readonly qrcodeService: QRCodeService,
     configService: ConfigService,
@@ -963,7 +965,24 @@ export class DigitalConciergeService {
       `Emitiendo comando de apertura al hub (${type}) para la visita ${visitId}`,
     );
     try {
-      return this.hubGateway.sendDoorOpen(session, { type, visitId }) > 0;
+      const commandId = randomUUID();
+      const modules = this.hubGateway.sendDoorOpen(session, {
+        type,
+        visitId,
+        commandId,
+      });
+      // Auditoría best-effort de la apertura física (no la retrasa ni la impide).
+      this.doorOpenAuditor.record({
+        source: 'concierge_response',
+        accessType: type,
+        organizationId: session.organizationId,
+        modules,
+        commandId,
+        hubId: session.hubId,
+        sessionId: session.sessionId,
+        visitId,
+      });
+      return modules > 0;
     } catch (error) {
       // Sin apertura confirmada: el caller lo trata como "sin hub físico"
       // (`entryRegistered=false` y alerta a conserjería).
