@@ -44,6 +44,7 @@ describe('HubGateway', () => {
   let cache: HubCredentialCache;
   let eventAuditor: {
     recordDisplacement: jest.Mock;
+    recordLinkRecovered: jest.Mock;
     recordDoorOpenRejected: jest.Mock;
   };
   let middleware: (socket: HubSocket, next: (error?: Error) => void) => void;
@@ -159,6 +160,7 @@ describe('HubGateway', () => {
   beforeEach(async () => {
     eventAuditor = {
       recordDisplacement: jest.fn(),
+      recordLinkRecovered: jest.fn(),
       recordDoorOpenRejected: jest.fn(),
     };
     const module: TestingModule = await Test.createTestingModule({
@@ -1754,6 +1756,135 @@ describe('HubGateway', () => {
           warn.mock.calls.some(([m]) => String(m).includes('cfgCopies')),
         ).toBe(false);
         expect(gateway.getHubTelemetry('gate-A')?.cfgCopies).toBeUndefined();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('diagnóstico de enlace WiFi', () => {
+    const RECOVERED = {
+      state: 'link_recovered',
+      downMs: 125_000,
+      wifiRecoveries: 3,
+      linkRebootStreak: 1,
+      lastScanCount: -1,
+      lastDisconnectReason: 201,
+    };
+
+    it('el heartbeat expone los campos y radioResetFailed>0 avisa UNA vez por conexión', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+        const hb = {
+          wifiRecoveries: 2,
+          radioResetFailed: 1,
+          linkRebootStreak: 0,
+          lastScanCount: -1,
+          lastDisconnectReason: 201,
+        };
+
+        gateway.handleHeartbeat(asHubSocket(socket), hb);
+        gateway.handleHeartbeat(asHubSocket(socket), hb);
+
+        expect(gateway.getHubTelemetry('gate-A')).toMatchObject(hb);
+        expect(
+          warn.mock.calls.filter(([m]) =>
+            String(m).includes('radioResetFailed'),
+          ),
+        ).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('radioResetFailed=0 no avisa', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+        gateway.handleHeartbeat(asHubSocket(socket), { radioResetFailed: 0 });
+        expect(
+          warn.mock.calls.some(([m]) => String(m).includes('radioResetFailed')),
+        ).toBe(false);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('link_recovered: warn legible y una fila de auditoría', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+
+        gateway.handleStateChange(asHubSocket(socket), RECOVERED);
+
+        const message = String(
+          warn.mock.calls.find(([m]) => String(m).includes('recuperó'))?.[0],
+        );
+        expect(message).toContain('gate-A');
+        expect(message).toContain('125 s');
+        expect(message).toContain('reinicios de radio=3');
+        expect(message).toContain('redes vistas=-1');
+        expect(eventAuditor.recordLinkRecovered).toHaveBeenCalledWith(
+          'gate-A',
+          ORG_A,
+          {
+            downMs: 125_000,
+            wifiRecoveries: 3,
+            linkRebootStreak: 1,
+            lastScanCount: -1,
+            lastDisconnectReason: 201,
+          },
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('limita la auditoría a una por hub cada 5 min (el warn sigue)', async () => {
+      jest.useFakeTimers({
+        now: Date.now(),
+        doNotFake: ['nextTick', 'setImmediate'],
+      });
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        const other = await connectHub('gate-B', ORG_A);
+        warn.mockClear();
+
+        gateway.handleStateChange(asHubSocket(socket), RECOVERED);
+        gateway.handleStateChange(asHubSocket(socket), RECOVERED);
+        gateway.handleStateChange(asHubSocket(other), RECOVERED);
+        expect(eventAuditor.recordLinkRecovered).toHaveBeenCalledTimes(2);
+        expect(
+          warn.mock.calls.filter(([m]) => String(m).includes('recuperó')),
+        ).toHaveLength(3);
+
+        jest.advanceTimersByTime(5 * 60_000 + 1);
+        gateway.handleStateChange(asHubSocket(socket), RECOVERED);
+        expect(eventAuditor.recordLinkRecovered).toHaveBeenCalledTimes(3);
+      } finally {
+        warn.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('link_recovered con campos inválidos no rompe y los marca n/a', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+
+        gateway.handleStateChange(asHubSocket(socket), {
+          state: 'link_recovered',
+          downMs: 'x',
+          wifiRecoveries: -4,
+        });
+
+        expect(String(warn.mock.calls[0][0])).toContain('n/a s caído');
       } finally {
         warn.mockRestore();
       }
