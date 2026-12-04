@@ -124,12 +124,27 @@ def _wire_manager(monkeypatch, tmp_path, popen=None):
     monkeypatch.setattr(mgr, 'BACKEND_URL', 'http://backend.test/api/v1')
     monkeypatch.setattr(mgr.subprocess, 'Popen', fake_popen)
     monkeypatch.setattr(mgr, '_host_request', channel)
+    # El supervisor real (hilo) queda apagado: los tests lo avanzan a mano con `_supervise_once`.
+    monkeypatch.setattr(mgr, '_supervisor_loop', lambda: None)
     _clear_state()
     return channel, spawned
 
 
-def _register(client, camera_id, mode='patente', rtsp='rtsp://user:pass@cam/stream'):
+def _post_register(client, camera_id, mode='patente', rtsp='rtsp://user:pass@cam/stream'):
     return client.post('/register-camera', json={'cameraId': camera_id, 'rtspUrl': rtsp, 'mode': mode})
+
+
+def _register(client, camera_id, mode='patente', rtsp='rtsp://user:pass@cam/stream'):
+    """Registra y deja pasar un ciclo del supervisor (que es quien empuja la camara)."""
+    response = _post_register(client, camera_id, mode, rtsp)
+    mgr._supervise_once()
+    return response
+
+
+def _unregister(client, camera_id):
+    response = client.post('/unregister-camera', json={'cameraId': camera_id})
+    mgr._supervise_once()
+    return response
 
 
 def test_start_host_process_builds_expected_entry(tmp_path, monkeypatch):
@@ -230,11 +245,11 @@ def test_unregister_removes_only_that_camera_and_keeps_the_process(tmp_path, mon
         with TestClient(mgr.APP) as client:
             _register(client, 'cam1')
             _register(client, 'cam2')
-            r = client.post('/unregister-camera', json={'cameraId': 'cam1'})
+            r = _unregister(client, 'cam1')
             assert r.json() == {'status': 'stopped'}
             assert sorted(channel.cameras) == ['cam2']
             assert spawned[0]['proc'].poll() is None          # el proceso sigue para cam2
-            assert client.post('/unregister-camera', json={'cameraId': 'nope'}).json() == {'status': 'not_found'}
+            assert _unregister(client, 'nope').json() == {'status': 'not_found'}
     finally:
         _clear_state()
 
@@ -245,7 +260,7 @@ def test_unregister_the_last_camera_of_a_mode_stops_its_process(tmp_path, monkey
         with TestClient(mgr.APP) as client:
             _register(client, 'cam1')
             _register(client, 'cam1_guardia', mode='guardia')
-            client.post('/unregister-camera', json={'cameraId': 'cam1'})
+            _unregister(client, 'cam1')
             by_mode = {s['cmd'][4]: s['proc'] for s in spawned}
             assert by_mode['patente'].poll() == 0             # terminado (libera RAM de torch)
             assert by_mode['guardia'].poll() is None
@@ -442,3 +457,76 @@ def test_shutdown_terminates_every_process(tmp_path, monkeypatch):
         assert mgr._HOSTS == {} and mgr._CAMERAS == {}
     finally:
         _clear_state()
+
+
+# --- Registro rapido y sin carreras ------------------------------------------------
+def test_register_and_unregister_do_no_network_io_and_answer_ok(tmp_path, monkeypatch):
+    channel, spawned = _wire_manager(monkeypatch, tmp_path)
+    try:
+        with TestClient(mgr.APP) as client:
+            r = _post_register(client, 'cam1')
+            assert r.status_code == 200 and r.json()['status'] == 'started'
+            assert channel.calls == []                     # nada de GET/PUT bajo _SYNC_LOCKS
+            assert mgr._HOSTS['patente']['proc'] is spawned[0]['proc']
+
+            assert client.post('/unregister-camera', json={'cameraId': 'cam1'}).json() == {'status': 'stopped'}
+            assert channel.calls == []
+            assert spawned[0]['proc'].poll() is None       # el supervisor lo detiene despues
+            mgr._supervise_once()
+            assert spawned[0]['proc'].poll() == 0 and 'patente' not in mgr._HOSTS
+    finally:
+        _clear_state()
+
+
+def test_stop_host_does_not_stop_a_mode_that_got_a_camera_meanwhile(tmp_path, monkeypatch):
+    channel, spawned = _wire_manager(monkeypatch, tmp_path)
+    try:
+        with TestClient(mgr.APP) as client:
+            _register(client, 'cam1')
+            client.post('/unregister-camera', json={'cameraId': 'cam1'})   # modo vacio
+            _post_register(client, 'cam2')                                 # alta inmediata
+            mgr._stop_host('patente')                                      # decision tomada antes del alta
+            assert spawned[0]['proc'].poll() is None
+            assert mgr._HOSTS['patente']['status'] == 'running'
+            mgr._supervise_once()
+            assert 'cam2' in channel.cameras                               # no quedo huerfana
+    finally:
+        _clear_state()
+
+
+def test_register_while_the_host_is_stopping_is_accepted_and_a_new_host_is_started(tmp_path, monkeypatch):
+    channel, spawned = _wire_manager(monkeypatch, tmp_path)
+    try:
+        with TestClient(mgr.APP) as client:
+            _register(client, 'cam1')
+            mgr._HOSTS['patente']['status'] = 'stopping'                   # _stop_host en curso
+            r = _post_register(client, 'cam2')
+            assert r.status_code == 200 and 'cam2' in mgr._CAMERAS         # antes: 503
+            assert len(spawned) == 1
+            del mgr._HOSTS['patente']                                      # _stop_host termino
+            mgr._supervise_once()
+            assert len(spawned) == 2 and mgr._HOSTS['patente']['status'] == 'running'
+            assert 'cam2' in channel.cameras
+    finally:
+        _clear_state()
+
+
+def test_replacing_a_failed_host_inherits_the_restart_budget(tmp_path, monkeypatch):
+    _wire_manager(monkeypatch, tmp_path)
+    try:
+        with TestClient(mgr.APP) as client:
+            _register(client, 'cam1')
+            host = mgr._HOSTS['patente']
+            host.update(status='failed', restarts=5, restart_window_start=123.0)
+            host['proc']._exit_code = 1
+            _post_register(client, 'cam1', rtsp='rtsp://otra')
+            new = mgr._HOSTS['patente']
+            assert new is not host and new['status'] == 'running'
+            assert new['restarts'] == 5 and new['restart_window_start'] == 123.0
+    finally:
+        _clear_state()
+
+
+def test_max_cameras_default_is_8():
+    from lpr.settings import Settings
+    assert Settings.model_fields['LPR_MAX_PROCS'].default == 8

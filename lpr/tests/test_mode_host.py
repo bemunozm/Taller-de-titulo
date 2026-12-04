@@ -353,3 +353,36 @@ def test_apply_thread_limits_sets_env_without_overriding_the_operator(monkeypatc
 def test_restart_policy_backoff_is_exponential_and_capped():
     policy = mh.RestartPolicy(5, 300.0, 2.0, 60.0)
     assert [policy.delay(n) for n in (1, 2, 3, 6, 10)] == [2.0, 4.0, 8.0, 60.0, 60.0]
+
+
+# --- Content-Length y autenticacion previa a leer el cuerpo ---------------------------
+def _raw_request(control, head_lines, body=b''):
+    import socket
+    port = int(control.base.rsplit(':', 1)[1])
+    sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+    try:
+        sock.sendall(('\r\n'.join(head_lines) + '\r\n\r\n').encode() + body)
+        return sock.recv(4096).decode('latin-1')
+    finally:
+        sock.close()
+
+
+@pytest.mark.parametrize('length', ['abc', '-1', '1e3', '12 34', '١٢'])
+def test_invalid_content_length_is_rejected_with_400(control, length):
+    reply = _raw_request(control, ['PUT /cameras/cam1 HTTP/1.1', 'Host: x', f'{mh.CONTROL_TOKEN_HEADER}: {TOKEN}',
+                                   f'Content-Length: {length}'])
+    assert reply.startswith('HTTP/1.1 400')
+    assert control.host.snapshot() == {}
+
+
+def test_unauthenticated_request_is_rejected_before_the_body_is_read(control):
+    # Content-Length enorme y ni un byte de cuerpo: si se leyera antes de autenticar, el
+    # servidor se quedaria esperando; la respuesta 401 llega igual (y no un 413).
+    reply = _raw_request(control, ['PUT /cameras/cam1 HTTP/1.1', 'Host: x', 'Content-Length: 99999999'])
+    assert reply.startswith('HTTP/1.1 401')
+    assert control.host.snapshot() == {}
+
+
+def test_unauthenticated_oversized_body_gets_401_not_413(control):
+    r = control.call('PUT', '/cameras/cam1', headers={}, json={'rtspUrl': 'rtsp://x/' + 'a' * (mh.MAX_BODY_BYTES + 10)})
+    assert r.status_code == 401

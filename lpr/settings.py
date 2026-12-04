@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     # Límite duro de CÁMARAS (workers) concurrentes que el manager acepta registrar,
     # sumando los dos modos. Ya no cuenta procesos: hay UN proceso por modo
     # (`patente` y `guardia`) y cada cámara es un hilo dentro de él (lpr/mode_host.py).
+    # El nombre se conserva por compatibilidad con .env/compose existentes.
     LPR_MAX_PROCS: int = Field(8, ge=1)
     # Hilos del ThreadPoolExecutor DENTRO de cada worker de cámara (no confundir
     # con LPR_MAX_PROCS, que cuenta cámaras). Declarada acá porque Settings

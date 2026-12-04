@@ -55,6 +55,11 @@ _SYNC_LOCKS: Dict[str, threading.Lock] = {mode: threading.Lock() for mode in HOS
 _HOST_HTTP = requests.Session()
 _HOST_HTTP.trust_env = False
 
+# Cámaras registradas explícitamente cuyo empuje al proceso aún no se confirmó: se
+# re-empujan aunque el proceso las tenga en `failed` (un POST /register-camera es la
+# intervención manual). El registro no hace I/O: lo empuja el supervisor.
+_PENDING_PUSH: set = set()
+
 _SHUTDOWN_EVENT = threading.Event()
 # Despierta al supervisor antes de su intervalo (p. ej. tras registrar una cámara).
 _WAKE_EVENT = threading.Event()
@@ -258,6 +263,7 @@ def _sync_host(mode: str, force: Iterable[str] = ()) -> bool:
             if info is None or info['status'] != 'running' or not _host_alive(info):
                 return False
             desired = _cameras_of_mode(mode)
+            forced |= _PENDING_PUSH & set(desired)
         try:
             resp = _host_request(info, 'GET', '/status', timeout=3.0)
             if resp.status_code != 200:
@@ -275,6 +281,9 @@ def _sync_host(mode: str, force: Iterable[str] = ()) -> bool:
                 resp = _host_request(info, 'PUT', f'/cameras/{cid}', body=payload, timeout=10.0)
                 if resp.status_code != 200:
                     logger.error('Host %s rechazó registrar %s: HTTP %s', mode, cid, resp.status_code)
+                else:
+                    with _LOCK:
+                        _PENDING_PUSH.discard(cid)
             for cid in remote:
                 if cid not in desired:
                     _host_request(info, 'DELETE', f'/cameras/{cid}', timeout=_stop_wait_seconds())
@@ -300,6 +309,10 @@ def _stop_host(mode: str) -> None:
         info = _HOSTS.get(mode)
         if info is None:
             return
+        # Una cámara registrada entre la decisión de parar y este lock (baja de la última
+        # + alta inmediata) la dejaría huérfana: solo se para un modo realmente vacío.
+        if _cameras_of_mode(mode):
+            return
         info['status'] = 'stopping'
         proc = info['proc']
         logger.info(f"--- [STOPPING] Host {mode} (PID {proc.pid}) ---")
@@ -321,17 +334,6 @@ def _stop_host(mode: str) -> None:
             del _HOSTS[mode]
 
 
-def _after_camera_removed(mode: str) -> None:
-    """Tras quitar una cámara: si el modo quedó sin cámaras, se libera su proceso
-    (cada uno retiene ~cientos de MB de torch); si no, se da de baja solo el hilo."""
-    with _LOCK:
-        empty = not _cameras_of_mode(mode)
-    if empty:
-        _stop_host(mode)
-    else:
-        _sync_host(mode)
-
-
 @APP.post('/register-camera')
 def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret)):
     if not payload.rtspUrl:
@@ -345,17 +347,17 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
     if mode not in HOST_MODES:
         raise HTTPException(status_code=400, detail=f'invalid mode (expected one of {", ".join(HOST_MODES)})')
 
-    previous_mode: Optional[str] = None
+    # Sin I/O de red ni esperas: el backend da 5 s (WORKER_MANAGER_TIMEOUT) y hace un
+    # solo POST. Aquí solo se actualiza el estado deseado y se despierta al supervisor,
+    # que arranca el proceso si falta y empuja la cámara (ver `_supervise_once`).
     with _LOCK:
         existing = _CAMERAS.get(camera_id)
         host = _HOSTS.get(mode)
-        if host is not None and host['status'] == 'stopping':
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                                detail=f'el proceso {mode} se está deteniendo; reintenta en unos segundos')
 
         if existing is not None and existing['mode'] == mode and existing['rtspUrl'] == payload.rtspUrl:
             camera_state = (host or {}).get('snapshot', {}).get(camera_id, {}).get('status')
-            if host is not None and host['status'] != 'failed' and camera_state not in ('failed', 'stopped'):
+            if (host is not None and host['status'] not in ('failed', 'stopping')
+                    and camera_state not in ('failed', 'stopped')):
                 return {'status': 'already_running', 'pid': host['proc'].pid}
 
         if existing is None:
@@ -365,20 +367,25 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=f'límite de cámaras concurrentes alcanzado ({max_cameras}); no se registra {camera_id}',
                 )
-        elif existing['mode'] != mode:
-            previous_mode = existing['mode']
 
-        # Proceso del modo: se arranca si no existe; uno muerto/fallido (sin reinicio
-        # pendiente) se cosecha y reemplaza, en vez de mentir con 'already_running'.
-        if host is not None and host['status'] != 'restarting' and (host['status'] == 'failed' or not _host_alive(host)):
+        # Proceso del modo: uno muerto/fallido (sin reinicio pendiente) se cosecha y
+        # reemplaza, en vez de mentir con 'already_running'. Uno que se está deteniendo
+        # no se toca: cuando termine, el supervisor arranca otro porque ya hay cámaras.
+        if host is not None and host['status'] != 'restarting' and (host['status'] == 'failed' or (
+                host['status'] != 'stopping' and not _host_alive(host))):
             try:
                 host['proc'].wait(timeout=1)
             except Exception:
                 pass
             _close_bootstrap_handle(host)
             del _HOSTS[mode]
-            host = None
-        if host is None:
+            old = host
+            host = _start_host_process(mode)
+            # No se elude el tope de reinicios: el reemplazo hereda el contador y la ventana.
+            host['restarts'] = old.get('restarts', 0)
+            host['restart_window_start'] = old.get('restart_window_start', host['restart_window_start'])
+            _HOSTS[mode] = host
+        elif host is None:
             host = _start_host_process(mode)
             _HOSTS[mode] = host
 
@@ -389,13 +396,10 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
             'mountPath': payload.mountPath,
             'registered_at': time.time(),
         }
-        pid = host['proc'].pid
-        log_path = host['log_path']
+        _PENDING_PUSH.add(camera_id)
+        pid = host['proc'].pid if host is not None else None
+        log_path = host['log_path'] if host is not None else None
 
-    if previous_mode is not None:
-        _after_camera_removed(previous_mode)
-    # Empuje inmediato (mejor esfuerzo); si el proceso aún arranca, lo hace el supervisor.
-    _sync_host(mode, force={camera_id})
     _WAKE_EVENT.set()
     return {'status': 'started', 'pid': pid, 'log': log_path}
 
@@ -408,9 +412,10 @@ def unregister_camera(payload: UnregisterPayload, auth: bool = Depends(_check_se
         if cam is None:
             return {'status': 'not_found'}
         mode = cam['mode']
+        _PENDING_PUSH.discard(camera_id)
     logger.info(f"--- [UNREGISTER] Camera {camera_id} ({mode}) ---")
-    # Bajo el estado deseado ya sin la cámara, el supervisor tampoco la reanima.
-    _after_camera_removed(mode)
+    # Sin I/O: el supervisor da de baja el hilo (o el proceso, si el modo queda vacío).
+    _WAKE_EVENT.set()
     return {'status': 'stopped'}
 
 
@@ -604,8 +609,31 @@ def _sync_all_hosts():
             logger.exception('Error sincronizando el host %s', mode)
 
 
+def _start_missing_hosts():
+    """Modos con cámaras deseadas y sin proceso (se detuvo mientras se registraba una
+    cámara, o el registro lo dejó para después): se arranca el proceso."""
+    with _LOCK:
+        for mode in HOST_MODES:
+            if mode in _HOSTS or not _cameras_of_mode(mode):
+                continue
+            try:
+                _HOSTS[mode] = _start_host_process(mode)
+            except HTTPException as e:
+                logger.error('No se pudo arrancar el host %s: %s', mode, e.detail)
+
+
+def _stop_idle_hosts():
+    """Libera el proceso de un modo sin cámaras (cada uno retiene cientos de MB de torch)."""
+    with _LOCK:
+        idle = [m for m, h in _HOSTS.items() if h['status'] != 'stopping' and not _cameras_of_mode(m)]
+    for mode in idle:
+        _stop_host(mode)  # revalida bajo lock: una cámara recién registrada lo cancela
+
+
 def _supervise_once():
     _supervise_processes_once()
+    _stop_idle_hosts()
+    _start_missing_hosts()
     _sync_all_hosts()
 
 
@@ -613,7 +641,8 @@ def _supervisor_wait_seconds() -> float:
     """Mientras algún proceso aún no confirma sus cámaras (está importando torch), se
     revisa cada segundo para que arranquen sin esperar al intervalo normal."""
     with _LOCK:
-        pending = any(h['status'] == 'running' and not h['synced'] for h in _HOSTS.values())
+        pending = bool(_PENDING_PUSH) or any(
+            h['status'] == 'running' and not h['synced'] for h in _HOSTS.values())
     return 1.0 if pending else float(settings.LPR_SUPERVISOR_INTERVAL)
 
 
@@ -699,6 +728,7 @@ def _terminate_all_children():
     with _LOCK:
         _HOSTS.clear()
         _CAMERAS.clear()
+        _PENDING_PUSH.clear()
 
 
 @APP.on_event('startup')

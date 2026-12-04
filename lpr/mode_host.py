@@ -424,11 +424,33 @@ def make_control_server(host: CameraHost, token: str, port: int,
             self.end_headers()
             self.wfile.write(raw)
 
+        def _content_length(self) -> Optional[int]:
+            """Content-Length como entero >= 0, o None si falta/no es valido (sin cuerpo = 0)."""
+            raw = self.headers.get('Content-Length')
+            if raw is None or raw.strip() == '':
+                return 0
+            if not raw.strip().isascii() or not raw.strip().isdigit():
+                return None
+            return int(raw.strip())
+
+        def _discard_body(self) -> None:
+            """Descarta (acotado) un cuerpo ya rechazado: responder y cerrar con datos sin
+            leer le llega al cliente como un reset de conexion. Se llama DESPUES de decidir."""
+            length = self._content_length() or 0
+            remaining = min(length, MAX_DRAIN_BYTES)
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 64 * 1024))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+
         def _authorized(self) -> bool:
             supplied = self.headers.get(CONTROL_TOKEN_HEADER, '')
             if hmac.compare_digest(supplied.encode('utf-8'), token.encode('utf-8')):
                 return True
+            self.close_connection = True
             self._send(401, {'error': 'unauthorized'})
+            self._discard_body()
             return False
 
         def _camera_id(self) -> Optional[str]:
@@ -446,22 +468,20 @@ def make_control_server(host: CameraHost, token: str, port: int,
                 self._send(404, {'error': 'not found'})
 
         def do_PUT(self) -> None:  # noqa: N802
-            length = int(self.headers.get('Content-Length') or 0)
-            if length > MAX_BODY_BYTES:
-                # Se descarta (acotado) lo que el cliente ya esta enviando: responder y
-                # cerrar con el cuerpo sin leer le llega como un reset de conexion.
-                self.close_connection = True
-                remaining = min(length, MAX_DRAIN_BYTES)
-                while remaining > 0:
-                    chunk = self.rfile.read(min(remaining, 64 * 1024))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                self._send(413, {'error': 'body too large'})
-                return
-            raw = self.rfile.read(length) if length > 0 else b''
+            # Primero se autentica; el cuerpo no se lee hasta que el llamador es de confianza.
             if not self._authorized():
                 return
+            length = self._content_length()
+            if length is None:
+                self.close_connection = True
+                self._send(400, {'error': 'invalid Content-Length'})
+                return
+            if length > MAX_BODY_BYTES:
+                self.close_connection = True
+                self._send(413, {'error': 'body too large'})
+                self._discard_body()
+                return
+            raw = self.rfile.read(length) if length > 0 else b''
             camera_id = self._camera_id()
             if camera_id is None:
                 self._send(404, {'error': 'not found'})
