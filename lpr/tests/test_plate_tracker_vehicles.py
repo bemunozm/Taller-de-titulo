@@ -244,3 +244,38 @@ def test_camara_fija_entry_con_motion_hacia_la_salida_emite_exit_por_motion():
     confirm(tr, paths=moving)
     (em,) = tr.update([obs(505, 400, 5)], now=4.3, paths={5: moving}, frame_size=FRAME)
     assert (em.direction, em.direction_source) == ('exit', 'motion')
+
+
+# --------------------------------------------------------------------------
+# Modo reposo: pistas sin resolver y vaciado acotado por id
+# --------------------------------------------------------------------------
+def test_unresolved_tracks_no_cuenta_las_pistas_ya_emitidas():
+    tr = tracker()
+    assert tr.unresolved_tracks == 0
+    confirm(tr, paths=BEFORE)                                      # confirmada, esperando direccion
+    assert tr.active_tracks == 1 and tr.unresolved_tracks == 1
+    (em,) = tr.update([obs(505, 400, 5)], now=0.5, paths={5: CROSSED}, frame_size=FRAME)
+    assert em.text == 'BBCD12'
+    assert tr.active_tracks == 1 and tr.unresolved_tracks == 0     # el vehiculo sigue vivo, ya emitio
+
+
+def test_unresolved_tracks_cuenta_lecturas_sin_confirmar():
+    tr = tracker()
+    tr.update([obs(500, 400, 5)], now=0.0, paths={5: BEFORE}, frame_size=FRAME)
+    assert tr.unresolved_tracks == 1
+
+
+def test_flush_con_before_id_no_toca_las_pistas_nacidas_despues():
+    tr = tracker()
+    confirm(tr, vehicle_id=5, paths=BEFORE)
+    boundary = tr.next_track_id
+    both = {5: BEFORE, 6: BEFORE}
+    for i in range(3):                                             # llega el vehiculo 6 y se confirma
+        tr.update([obs(500, 400, 5), obs(800 + i, 400, 6, text='ZZZZ99')], now=1.0 + i * 0.1, paths=both,
+                  frame_size=FRAME)
+    assert tr.unresolved_tracks == 2
+    (old,) = tr.flush(before_id=boundary)
+    assert old.text == 'BBCD12' and tr.unresolved_tracks == 1     # la de 6 sigue esperando su direccion
+    assert tr.flush(before_id=boundary) == []                      # idempotente
+    (new,) = tr.flush()
+    assert new.text == 'ZZZZ99' and tr.unresolved_tracks == 0

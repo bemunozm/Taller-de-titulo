@@ -509,9 +509,10 @@ def test_desactivar_libera_los_pendientes_y_para_el_hd(worker_module, tmp_path):
     calls = []
     w._rest = SimpleNamespace(hd=SimpleNamespace(deactivate=lambda: calls.append('hd-off'),
                                                  activate=lambda: calls.append('hd-on')))
-    w.flush_pending = lambda: calls.append('flush') or 2
+    w.flush_pending = lambda *_a: calls.append('flush') or 2
     w._rest_activate()
     w._rest_deactivate()
+    w._flush_future.result(3)                       # el vaciado corre en segundo plano
     assert calls == ['hd-on', 'hd-off', 'flush']
     w.executor.shutdown(wait=False)
 
@@ -982,7 +983,7 @@ def test_h6_el_catchup_bloqueante_no_retiene_el_lock_de_reposo(worker_module, tm
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd')
     entered, release = threading.Event(), threading.Event()
 
-    def slow_submit(frame, now_ts=None, track_now=None, block=False):
+    def slow_submit(frame, now_ts=None, track_now=None, block=False, max_wait=None, activation=None):
         entered.set()
         release.wait(3)
 
@@ -1007,7 +1008,8 @@ def test_h8_el_puente_del_reloj_es_al_menos_dos_intervalos(worker_module, tmp_pa
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd')
     w.cfg = w.cfg.model_copy(update={'poll_interval': poll})
     seen = []
-    w.submit_frame = lambda frame, now_ts=None, track_now=None, block=False: seen.append((now_ts, track_now))
+    w.submit_frame = lambda frame, now_ts=None, track_now=None, block=False, max_wait=None, activation=None: seen.append(
+        (now_ts, track_now))
     rt = _hd_rt([(0.0, False), (1.5, False)])
     t = threading.Thread(target=w._rest_hd_loop, args=(rt,), daemon=True)
     t.start()
@@ -1036,7 +1038,8 @@ def test_h7_un_error_en_un_cuadro_no_tumba_el_bucle_del_sub_stream(worker_module
         return []
 
     sub.next_frames = next_frames
-    ctl = SimpleNamespace(tick=lambda: None, sub_decoded=0, poll_window=lambda: None, observe=lambda m: None)
+    ctl = SimpleNamespace(tick=lambda: None, sub_decoded=0, poll_window=lambda: None, observe=lambda m: None,
+                          set_idle_floor=lambda s: None, active_seconds=lambda: 0.0)
     rt = SimpleNamespace(hd=SimpleNamespace(failed=False), sub=sub, controller=ctl, change=None, sub_gate=None,
                          presence=None)
     with pytest.raises(SystemExit):
@@ -1050,7 +1053,7 @@ def test_hd_no_envia_un_cuadro_si_se_desactivo_justo_antes_del_submit(worker_mod
 
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd')
     seen = []
-    w.submit_frame = lambda *a, **k: seen.append(1)
+    w._process_frame = lambda *a, **k: seen.append(1)   # submit_frame real: la conversion es perezosa
     rt = SimpleNamespace(hd=HdFake([]), stop=threading.Event(), controller=SimpleNamespace(hd_decoded=0))
 
     def image():

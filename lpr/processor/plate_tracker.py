@@ -49,6 +49,11 @@ Box = Tuple[float, float, float, float]
 # Max readings/widths kept per track (a parked car with a noisy OCR would grow forever).
 MAX_HISTORY = 200
 
+# Max raw ByteTrack ids sent in `meta.track.vehicle_ids`. The backend rejects longer
+# lists (and any unknown key) with a 400 that loses the plate: the shape of
+# `meta.track` is pinned for both sides in `contracts/plate-track-meta.json`.
+MAX_VEHICLE_RAW_IDS_META = 64
+
 # Winner share at which the text is considered settled (no settle wait).
 SETTLE_SHARE = 0.8
 # Post-emission winner flip that is worth a warning: share of the new winner.
@@ -123,7 +128,7 @@ class PlateEmission:
         if self.vehicle_id is not None:
             meta['vehicle_id'] = self.vehicle_id
             meta['vehicle_uid'] = self.vehicle_id
-            meta['vehicle_ids'] = list(self.vehicle_raw_ids)
+            meta['vehicle_ids'] = list(self.vehicle_raw_ids)[-MAX_VEHICLE_RAW_IDS_META:]
         return meta
 
 
@@ -234,6 +239,18 @@ class PlateTracker:
     def active_tracks(self) -> int:
         return len(self._tracks)
 
+    @property
+    def unresolved_tracks(self) -> int:
+        """Open tracks that have NOT emitted yet (reads pending / waiting for direction):
+        `active_tracks` also counts the already emitted ones while their vehicle lives."""
+        return sum(1 for tr in self._tracks if not tr.done)
+
+    @property
+    def next_track_id(self) -> int:
+        """Id the next track will get: ids grow monotonically, so every track born from
+        now on has an id >= this value (see `flush(before_id=...)`)."""
+        return self._next_id
+
     def set_direction_line(self, line: Optional[DirectionLine]) -> None:
         """Changing the line does NOT rebuild the tracker (the voting state does
         not depend on it) but the trajectories cached per track were measured
@@ -334,10 +351,13 @@ class PlateTracker:
                 emissions.append(self._finalize(tr))
         return emissions
 
-    def flush(self) -> List[PlateEmission]:
+    def flush(self, before_id: Optional[int] = None) -> List[PlateEmission]:
         """Emit every confirmed plate still waiting for its direction (end of a
-        recorded clip; a live stream never needs it: tracks close on their own)."""
-        return [self._finalize(tr) for tr in self._tracks if tr.pending is not None and not tr.done]
+        recorded clip; a live stream never needs it: tracks close on their own).
+        `before_id`: only tracks with a smaller id (born before that `next_track_id`
+        snapshot); later ones keep waiting for their own direction / settle."""
+        return [self._finalize(tr) for tr in self._tracks
+                if tr.pending is not None and not tr.done and (before_id is None or tr.id < before_id)]
 
     def _is_open(self, track: _Track, t: float, alive: Optional[set]) -> bool:
         """A vehicle track lives as long as its vehicle; anything else, `max_gap_seconds`."""
