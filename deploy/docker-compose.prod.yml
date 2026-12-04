@@ -1,0 +1,191 @@
+# Vigilia production stack (ARM64 VPS, deployed by Dokploy from Git).
+# Dokploy attaches the Traefik labels / dokploy-network to frontend and backend
+# (domains are configured in Dokploy, not here) and writes the .env next to
+# this file. See deploy/README.md and deploy/.env.example.
+
+name: vigilia
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: ${DB_USER:-vigilia}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      POSTGRES_DB: ${DB_NAME:-vigilia}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - vigilia
+    logging: *default-logging
+
+  backend:
+    build:
+      context: ../backend
+    image: vigilia-backend:local
+    restart: unless-stopped
+    mem_limit: 768m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Published for the ESP32 gate modules (reached over Tailscale). Hetzner's
+    # firewall blocks 3000 from the internet; public traffic goes through
+    # Traefik (/api, /socket.io) instead.
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      TRUST_PROXY: "1"
+      # Database
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${DB_USER:-vigilia}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      DB_NAME: ${DB_NAME:-vigilia}
+      DB_SYNCHRONIZE: "false"
+      # Auth / URLs
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?BETTER_AUTH_SECRET is required}
+      BETTER_AUTH_URL: ${PUBLIC_URL:-https://vigilia.evonova.cl}
+      FRONTEND_URL: ${PUBLIC_URL:-https://vigilia.evonova.cl}
+      CAMERAS_ENCRYPTION_KEY: ${CAMERAS_ENCRYPTION_KEY:?CAMERAS_ENCRYPTION_KEY is required}
+      # AI
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?OPENAI_API_KEY is required}
+      AGENT_MODEL_PROVIDER: ${AGENT_MODEL_PROVIDER:-openai}
+      AGENT_MODEL_ID: ${AGENT_MODEL_ID:-gpt-4.1}
+      # Mail (optional)
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      # Profile photos / privacy purge (optional)
+      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME:-}
+      CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
+      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
+      # MediaMTX: the backend registers cameras via the Control API and proxies
+      # WHEP; MediaMTX calls back the backend auth hook from a fixed IP.
+      MEDIAMTX_URL: http://mediamtx:8889
+      MEDIAMTX_CONTROL_URL: http://mediamtx:9997
+      MEDIAMTX_AUTH_SECRET: ${MEDIAMTX_AUTH_SECRET:?MEDIAMTX_AUTH_SECRET is required}
+      MEDIAMTX_AUTH_ALLOWED_IPS: 172.30.0.10
+      CAMERAS_REGISTER_IN_MEDIAMTX: "true"
+      # LPR / Guardian manager
+      WORKER_MANAGER_URL: http://lpr:8000
+      WORKER_MANAGER_SECRET: ${WORKER_MANAGER_SECRET:?WORKER_MANAGER_SECRET is required}
+      # ESP32 OTA firmware (signature verification is mandatory in production
+      # when the directory is set).
+      HUB_FIRMWARE_DIR: /data/firmware
+      HUB_FIRMWARE_PUBLIC_KEYS: ${HUB_FIRMWARE_PUBLIC_KEYS:?HUB_FIRMWARE_PUBLIC_KEYS is required (P-256 public keys, hex)}
+      # Optional tuning
+      LOG_LEVEL: ${LOG_LEVEL:-}
+      RETENTION_ENABLED: ${RETENTION_ENABLED:-}
+      RETENTION_DRY_RUN: ${RETENTION_DRY_RUN:-}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
+    volumes:
+      - hub-firmware:/data/firmware
+    networks:
+      - vigilia
+    logging: *default-logging
+
+  frontend:
+    build:
+      context: ../frontend
+      args:
+        VITE_API_URL: ${PUBLIC_URL:-https://vigilia.evonova.cl}/api/v1
+        VITE_WS_URL: ${PUBLIC_URL:-https://vigilia.evonova.cl}
+        VITE_PRIVACY_CONTROLLER_NAME: ${VITE_PRIVACY_CONTROLLER_NAME:-}
+        VITE_PRIVACY_CONTACT_EMAIL: ${VITE_PRIVACY_CONTACT_EMAIL:-}
+    image: vigilia-frontend:local
+    restart: unless-stopped
+    mem_limit: 64m
+    networks:
+      - vigilia
+    logging: *default-logging
+
+  mediamtx:
+    # Pinned to 1.15.2 (same as the camera relay). 1.22.1 deadlocks its Control
+    # API when an API request triggers a config reload (paths/replace): the API
+    # closes and never comes back, so camera registration fails.
+    image: bluenviron/mediamtx:${MEDIAMTX_VERSION:-1.15.2}
+    restart: unless-stopped
+    mem_limit: 256m
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+    # WebRTC media (ICE-UDP). Signaling (8889) and the Control API (9997) stay
+    # on the private network; the backend is the only client.
+    ports:
+      - "8189:8189/udp"
+    networks:
+      vigilia:
+        ipv4_address: 172.30.0.10
+    logging: *default-logging
+
+  lpr:
+    # Contract: implemented by lpr/Dockerfile (build context = repo root).
+    # Opt-in: enabled with COMPOSE_PROFILES=vision in the .env, so the core
+    # stack can be deployed (and stays up) without the vision workers.
+    profiles: ["vision"]
+    build:
+      context: ..
+      dockerfile: lpr/Dockerfile
+    image: vigilia-lpr:local
+    restart: unless-stopped
+    # One process per mode (patente / guardia) hosts every camera of that mode;
+    # measured ~3.1 GB for 4+4 HD cameras on the CAX21.
+    mem_limit: ${LPR_MEM_LIMIT:-5g}
+    stop_grace_period: 30s
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      WORKER_BACKEND_URL: http://backend:3000/api/v1
+      WORKER_MANAGER_SECRET: ${WORKER_MANAGER_SECRET:?WORKER_MANAGER_SECRET is required}
+      WORKER_MANAGER_HOST: 0.0.0.0
+      WORKER_MANAGER_PORT: "8000"
+      LPR_SERVICE_API_KEY: ${LPR_SERVICE_API_KEY:?LPR_SERVICE_API_KEY is required (issue it after the first admin exists, see README)}
+      # Counts CAMERAS (all modes), not processes, since one process hosts a mode.
+      LPR_MAX_PROCS: ${LPR_MAX_PROCS:-8}
+      LPR_MAX_WORKERS: ${LPR_MAX_WORKERS:-1}
+      # Torch/OpenCV/ONNX threads per process; 1 measured best with several cameras.
+      LPR_INFERENCE_THREADS: ${LPR_INFERENCE_THREADS:-1}
+      # Rest mode: watch the substream and only decode the HD stream on motion.
+      # Required on a CPU-only host (continuous 1920 px LPR does not fit).
+      LPR_REST_MODE: ${LPR_REST_MODE:-true}
+      LPR_OCR_DEVICE: ${LPR_OCR_DEVICE:-cpu}
+      LPR_DETECTOR_IMGSZ: ${LPR_DETECTOR_IMGSZ:-640}
+      LPR_DRY_RUN: ${LPR_DRY_RUN:-false}
+      LPR_RETENTION_DAYS: ${LPR_RETENTION_DAYS:-7}
+      LPR_RETENTION_MAX_MB: ${LPR_RETENTION_MAX_MB:-2000}
+      LOG_LEVEL: ${LPR_LOG_LEVEL:-INFO}
+    volumes:
+      - lpr-detections:/app/lpr/detecciones
+      - lpr-logs:/app/lpr/logs
+    networks:
+      - vigilia
+    logging: *default-logging
+
+networks:
+  vigilia:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  postgres-data:
+  hub-firmware:
+  lpr-detections:
+  lpr-logs:

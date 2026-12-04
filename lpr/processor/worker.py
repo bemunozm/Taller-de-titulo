@@ -89,11 +89,18 @@ class LprWorker:
         self._enable_lpr: Optional[bool] = None
         self._settings_stop = threading.Event()
         self._settings_thread: Optional[threading.Thread] = None
+        # Parada cooperativa del bucle de captura (`request_stop`): el proceso
+        # compartido por modo (`lpr/mode_host.py`) aloja varias camaras como hilos
+        # y no puede matar un hilo; el bucle comprueba esta marca en cada vuelta.
+        self._stop_event = threading.Event()
         self.emitted_cache = {}
         # executor para procesar frames asincrónicamente y future de control
         max_workers = int(settings.LPR_MAX_WORKERS)
+        # El prefijo identifica la camara en los logs cuando varias comparten proceso.
+        thread_prefix = f"frames-{getattr(cfg, 'camera_id', 'cam')}"
         try:
-            self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+            self.executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix=thread_prefix)
         except Exception:
             # fallback a un executor simple si ocurre algo
             self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -217,6 +224,12 @@ class LprWorker:
                 logging.exception('No se pudo emitir una patente pendiente al detener')
         return len(pending)
 
+    def request_stop(self) -> None:
+        """Pide que `start_capture_loop` termine (liberando pendientes). Seguro desde
+        otro hilo; el bucle sale tras el `cap.read()` en curso (acotado por el timeout
+        de lectura del stream)."""
+        self._stop_event.set()
+
     def start_capture_loop(self, cap):
         # SIGTERM (supervisor/manager) normalmente mata el proceso sin ejecutar
         # `finally`; se convierte en SystemExit para poder liberar los pendientes.
@@ -241,7 +254,7 @@ class LprWorker:
         max_failures = int(settings.LPR_STREAM_MAX_READ_FAILURES)
         stale_seconds = float(settings.LPR_STREAM_STALE_SECONDS)
         try:
-            while True:
+            while not self._stop_event.is_set():
                 ret, frame = cap.read()
                 now = time.time()
                 if not ret:
@@ -434,7 +447,7 @@ class LprWorker:
         last_change = time.time()
         errors = 0
         last_error_log = 0.0
-        while True:
+        while not self._stop_event.is_set():
             if rt.hd.failed or rt.sub.failed:
                 logging.error('No se pudo reconectar el stream RTSP (%s) tras varios intentos; terminando '
                               'proceso para que el supervisor lo reinicie limpio',

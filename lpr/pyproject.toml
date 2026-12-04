@@ -14,17 +14,20 @@ requires-python = ">=3.11"
 # Dependencias de runtime. Se mantienen sincronizadas a mano con
 # requirements.txt (mismas versiones). requirements.txt es el punto de entrada
 # para `pip install -r` y lleva los comentarios/guía de ARM; esta lista es la
-# que consume `pip install .` / `pip install -e .`.
+# que consume `pip install .` / `pip install -e .`. Ver en requirements.txt la
+# receta CPU/ARM64 (torch desde el índice CPU, opencv-python -> headless).
 dependencies = [
   "torch==2.8.0",
   "torchvision==0.23.0",
   "ultralytics==8.3.0",
   "lapx==0.10.0",
   "opencv-python-headless==4.11.0.86",
+  "av==19.0.2; python_version >= '3.12'",
+  "av==18.1.1; python_version < '3.12'",
   "fast-plate-ocr[onnx]==1.1.0",
   "onnxruntime==1.26.0",
   "huggingface-hub==0.35.3",
-  "numpy==2.4.4",
+  "numpy==1.26.4",
   "Pillow==12.3.0",
   "requests==2.33.1",
   "fastapi==0.136.1",

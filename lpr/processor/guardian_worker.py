@@ -69,8 +69,12 @@ class GuardianWorker:
             device=getattr(self.cfg, 'device', None), imgsz=DEFAULT_IMGSZ)
 
         max_workers = int(settings.LPR_MAX_WORKERS)
+        # Parada cooperativa (ver `LprWorker.request_stop`) y prefijo de hilos por camara.
+        self._stop_event = threading.Event()
+        thread_prefix = f"frames-{getattr(cfg, 'camera_id', 'cam')}"
         try:
-            self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+            self.executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix=thread_prefix)
         except Exception:
             self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.processing_future = None
@@ -179,6 +183,10 @@ class GuardianWorker:
     # ------------------------------------------------------------------
     # Captura
     # ------------------------------------------------------------------
+    def request_stop(self) -> None:
+        """Pide que `start_capture_loop` termine. Seguro desde otro hilo."""
+        self._stop_event.set()
+
     def start_capture_loop(self, cap):
         last_frame_ts = 0
         last_successful_read_ts = time.time()
@@ -188,7 +196,7 @@ class GuardianWorker:
         stale_seconds = float(settings.LPR_STREAM_STALE_SECONDS)
         self._ensure_zones_thread()
         try:
-            while True:
+            while not self._stop_event.is_set():
                 ret, frame = cap.read()
                 now = time.time()
                 if not ret:
