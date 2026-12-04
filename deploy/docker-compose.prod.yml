@@ -71,6 +71,10 @@ services:
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
+      # Profile photos / privacy purge (optional)
+      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME:-}
+      CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
+      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
       # MediaMTX: the backend registers cameras via the Control API and proxies
       # WHEP; MediaMTX calls back the backend auth hook from a fixed IP.
       MEDIAMTX_URL: http://mediamtx:8889
