@@ -10,10 +10,14 @@ export interface ManualOpenResult {
 }
 
 /**
- * `POST /access/manual-open`. Los errores HTTP (403, 429, ...) se propagan tal
- * cual como AxiosError; la UI los distingue por status.
+ * `POST /access/manual-open`. Los errores HTTP (400, 403, 429, ...) se propagan
+ * tal cual como AxiosError; la UI los distingue por status.
+ *
+ * `organizationId` solo lo respeta el backend para el super-admin (que no
+ * pertenece a ningún condominio); para cualquier otro actor no debe enviarse.
  */
-export async function manualOpen(type: ManualOpenType): Promise<ManualOpenResult> {
-  const { data } = await api.post<ManualOpenResult>('/access/manual-open', { type })
+export async function manualOpen(type: ManualOpenType, organizationId?: string): Promise<ManualOpenResult> {
+  const body = organizationId ? { type, organizationId } : { type }
+  const { data } = await api.post<ManualOpenResult>('/access/manual-open', body)
   return data
 }
