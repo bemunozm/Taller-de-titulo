@@ -175,9 +175,11 @@ class Settings(BaseSettings):
     LPR_DETECTOR_MODEL: str = 'morsetechlab/yolov11-license-plate-detection'
     LPR_OCR_MODEL: str = 'cct-s-v1-global-model'
     LPR_MIN_DET_CONF: float = 0.3
+    # El worker YA NO escribe evidencia a disco (todas las fotos viajan al backend, que las sube
+    # a R2). Este directorio solo se usa para BORRAR, una vez al arrancar el manager, los
+    # archivos que dejaron las versiones anteriores (JPG de detección, su .json con la patente
+    # en claro y los crops): ver `lpr/utils/retention.py`.
     LPR_DETECTIONS_DIR: str = './lpr/detecciones'
-    LPR_SAVE_CROPS_DIR: str = './lpr/detecciones/crops'
-    LPR_SAVE_FRAMES_DIR: str = './lpr/detecciones/frames'
     # OBSOLETOS desde el seguimiento + voto (sin efecto en el worker): LPR_DET_HIGH_CONF,
     # LPR_OCR_HIGH_CONF, LPR_MIN_CHAR_CONF_RATIO, LPR_DET_CONF_THRESHOLD,
     # LPR_OCR_CONF_THRESHOLD, LPR_CONFIRM_FRAMES, LPR_CONFIRM_SECONDS,
@@ -204,7 +206,13 @@ class Settings(BaseSettings):
     # plate regex may be empty in .env; treat empty as unset/None
     LPR_PLATE_REGEX: Optional[str] = None
     LPR_MIN_CHAR_CONF: float = Field(0.30, ge=0, le=1)
+    # False = el worker no envía ninguna imagen (ni el recorte ni el cuadro completo).
     LPR_INCLUDE_SNAPSHOT: bool = True
+    # Calidad JPEG de TODA la evidencia (cuadro completo y recorte de la patente, anomalías y
+    # pasos peatonales). Siempre a la resolución nativa del cuadro: no se reduce ni recomprime
+    # para ahorrar espacio. Solo baja si una imagen no cabe en el tope del backend
+    # (`lpr/utils/images.py`).
+    LPR_EVIDENCE_JPEG_QUALITY: int = Field(90, ge=50, le=100)
     # ÚNICA credencial del LPR contra el backend (Fase 4 · P2: se retiraron
     # WORKER_BACKEND_TOKEN y LPR_WORKER_TOKEN, que mandaban un Bearer JWT que
     # el backend ya no acepta). API key de servicio (plugin `apiKey` de
@@ -260,11 +268,17 @@ class Settings(BaseSettings):
     # `enableGuardian` en la UI no tenía efecto hasta reiniciar el proceso.
     LPR_ZONES_REFETCH_SECONDS: float = Field(60.0, gt=0)
 
-    # Retención de disco (Fase 3.C). Sin esto, detecciones/crops/frames
-    # crecen sin cota y llenan la SD de la Raspberry Pi.
-    LPR_RETENTION_DAYS: float = Field(7, ge=0)
-    LPR_RETENTION_MAX_MB: float = Field(2000, ge=0)
-    LPR_RETENTION_CHECK_INTERVAL_SECONDS: float = Field(3600.0, gt=0)
+    # OBSOLETOS desde que las fotos van a R2 por el backend (sin efecto en el worker): el worker
+    # ya no escribe evidencia a disco ni sube a Cloudinary, así que no hay retención de disco
+    # que configurar. LPR_SAVE_CROPS_DIR, LPR_SAVE_FRAMES_DIR, LPR_RETENTION_* y CLOUDINARY_*.
+    # Se declaran igual porque Settings rechaza variables extra del .env: quitarlas rompería el
+    # arranque de un .env existente. Se pueden borrar de los .env y de esta lista cuando ya no
+    # queden .env viejos.
+    LPR_SAVE_CROPS_DIR: Optional[str] = None
+    LPR_SAVE_FRAMES_DIR: Optional[str] = None
+    LPR_RETENTION_DAYS: Optional[float] = None
+    LPR_RETENTION_MAX_MB: Optional[float] = None
+    LPR_RETENTION_CHECK_INTERVAL_SECONDS: Optional[float] = None
 
     # Logging
     LOG_LEVEL: str = 'INFO'
@@ -273,14 +287,13 @@ class Settings(BaseSettings):
     LPR_LOG_MAX_BYTES: int = Field(10_000_000, gt=0)
     LPR_LOG_BACKUP_COUNT: int = Field(3, ge=0)
 
-    # Cloudinary
     CLOUDINARY_CLOUD_NAME: Optional[str] = None
     CLOUDINARY_API_KEY: Optional[str] = None
     CLOUDINARY_API_SECRET: Optional[str] = None
-    CLOUDINARY_UPLOAD: bool = False
-    CLOUDINARY_DELETE_LOCAL: bool = False
-    CLOUDINARY_UPLOAD_RETRIES: int = 3
-    CLOUDINARY_RETRY_BACKOFF: float = 1.0
+    CLOUDINARY_UPLOAD: Optional[bool] = None
+    CLOUDINARY_DELETE_LOCAL: Optional[bool] = None
+    CLOUDINARY_UPLOAD_RETRIES: Optional[int] = None
+    CLOUDINARY_RETRY_BACKOFF: Optional[float] = None
 
     class Config:
         # `LPR_ENV_FILE` permite apuntar a otro archivo (los tests lo fijan a uno
@@ -349,8 +362,6 @@ class Settings(BaseSettings):
         # mutate self in-place (acceptable for settings bootstrap)
         try:
             self.LPR_DETECTIONS_DIR = _resolve(self.LPR_DETECTIONS_DIR)
-            self.LPR_SAVE_CROPS_DIR = _resolve(self.LPR_SAVE_CROPS_DIR)
-            self.LPR_SAVE_FRAMES_DIR = _resolve(self.LPR_SAVE_FRAMES_DIR)
         except Exception:
             # non-fatal: leave values as-is
             pass
@@ -383,9 +394,6 @@ class WorkerConfig(BaseModel):
     ocr_model: str = Field('cct-s-v1-global-model', min_length=1)
     min_det_conf: float = Field(0.3, ge=0, le=1)
     dry_run: bool = True
-    save_crops_dir: Optional[str] = Field('', description='path to save crop images')
-    save_frames_dir: Optional[str] = Field('', description='path to save frames')
-    detections_dir: str = Field('detecciones', min_length=1)
     min_crop_w: int = Field(30, ge=0)
     max_crop_w: Optional[int] = Field(None, ge=1)
     min_crop_h: int = Field(10, ge=0)
@@ -469,9 +477,6 @@ def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backe
         ocr_model=(settings.LPR_OCR_MODEL or 'cct-s-v1-global-model'),
         min_det_conf=settings.LPR_MIN_DET_CONF or 0.3,
         dry_run=dry,
-        save_crops_dir=(settings.LPR_SAVE_CROPS_DIR or ''),
-        save_frames_dir=(settings.LPR_SAVE_FRAMES_DIR or ''),
-        detections_dir=(settings.LPR_DETECTIONS_DIR or 'detecciones'),
         min_crop_w=settings.LPR_CROP_MIN_W,
         max_crop_w=settings.LPR_CROP_MAX_W,
         min_crop_h=settings.LPR_CROP_MIN_H,
@@ -480,24 +485,6 @@ def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backe
         max_crop_ratio=settings.LPR_CROP_MAX_RATIO,
     )
 
-    pkg_dir = Path(__file__).parent
-    project_root = pkg_dir.parent
-
-    def _resolve_path(p: Optional[str]) -> Optional[str]:
-        if not p:
-            return p
-        path = Path(p)
-        if path.is_absolute():
-            return str(path)
-        s = str(p).lstrip('./\\')
-        first_part = Path(s).parts[0] if Path(s).parts else ''
-        if first_part == 'lpr':
-            return str((project_root / Path(s)).resolve())
-        return str((pkg_dir / Path(s)).resolve())
-
-    cfg.detections_dir = _resolve_path(settings.LPR_DETECTIONS_DIR or cfg.detections_dir)
-    cfg.save_crops_dir = _resolve_path(settings.LPR_SAVE_CROPS_DIR or cfg.save_crops_dir)
-    cfg.save_frames_dir = _resolve_path(settings.LPR_SAVE_FRAMES_DIR or cfg.save_frames_dir)
     return cfg
 
 

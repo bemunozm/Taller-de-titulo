@@ -19,6 +19,7 @@ import pytest
 import requests
 
 from lpr.api import client
+from lpr.utils import images
 from lpr.processor.guardian_rules import (
     ANOMALY_INTRUSION,
     ANOMALY_LOITERING,
@@ -522,34 +523,35 @@ def test_the_passage_photo_is_sent_at_native_resolution_when_it_fits(gw, monkeyp
     assert _decode(post.calls[0]['json']['snapshot_jpeg_b64']).shape[:2] == (1080, 1920)
 
 
-def test_the_passage_photo_is_downscaled_to_1280_only_if_native_does_not_fit(gw, monkeypatch):
-    worker, post = passage_worker(gw, monkeypatch, [201], snapshot=True)
-    hd = _gradient_hd()
-    native = worker._snapshot_b64(hd, (900.0, 400.0, 1000.0, 700.0), 'x', 'test')
-    monkeypatch.setattr(gw, 'PASSAGE_SNAPSHOT_MAX_CHARS', len(native) - 1)
-    worker._send_passage(_photo(gw, hd))
-    assert _decode(post.calls[0]['json']['snapshot_jpeg_b64']).shape[:2] == (720, 1280)
-
-
-def test_the_passage_photo_is_dropped_only_if_not_even_the_reduced_one_fits(gw, monkeypatch, caplog):
-    worker, post = passage_worker(gw, monkeypatch, [201], snapshot=True)
-    monkeypatch.setattr(gw, 'PASSAGE_SNAPSHOT_MAX_CHARS', 10)
-    with caplog.at_level('WARNING'):
-        worker._send_passage(_photo(gw, _gradient_hd()))
-    assert len(post.calls) == 1 and 'snapshot_jpeg_b64' not in post.calls[0]['json']
-    assert any('sin foto' in r.getMessage() for r in caplog.records)
-
-
 def test_a_photo_over_the_backend_cap_is_dropped_but_the_passage_is_still_sent(gw, monkeypatch, caplog):
     """El backend responde 400 a una foto mas larga que su tope y un 400 no se reintenta:
-    sin esto el paso se perderia entero."""
+    sin esto el paso se perderia entero. (El resguardo de tamaño compartido: test_evidence_images.)"""
     worker, post = passage_worker(gw, monkeypatch, [201], snapshot=True)
-    monkeypatch.setattr(gw, 'PASSAGE_SNAPSHOT_MAX_CHARS', 10)
+    monkeypatch.setattr(images, 'MAX_IMAGE_B64_CHARS', 10)
     with caplog.at_level('WARNING'):
         drive(worker, ramp(300, 700, 21))
     assert len(post.calls) == 1 and 'snapshot_jpeg_b64' not in post.calls[0]['json']
     assert post.calls[0]['json']['direction'] in ('entry', 'exit')
     assert any('sin foto' in r.getMessage() for r in caplog.records)
+
+
+def test_the_passage_photo_is_hd_quality_90_by_default(gw, monkeypatch):
+    worker, post = passage_worker(gw, monkeypatch, [201], snapshot=True)
+    seen = []
+    real = images._jpeg_bytes
+    monkeypatch.setattr(images, '_jpeg_bytes', lambda bgr, quality: seen.append(quality) or real(bgr, quality))
+    worker._send_passage(_photo(gw, _gradient_hd()))
+    assert seen == [90]
+
+
+def test_an_old_backend_that_rejects_the_hd_photo_still_gets_the_passage(gw, monkeypatch):
+    """Backend sin actualizar: su tope es de 600.000 caracteres y responde 400. El paso se
+    reenvia UNA vez sin la foto en vez de perderse."""
+    worker, post = passage_worker(gw, monkeypatch, [400, 201], snapshot=True)
+    drive(worker, ramp(300, 700, 21))
+    assert len(post.calls) == 2
+    assert 'snapshot_jpeg_b64' in post.calls[0]['json'] and 'snapshot_jpeg_b64' not in post.calls[1]['json']
+    assert post.calls[1]['json']['direction'] == post.calls[0]['json']['direction']
 
 
 def test_with_a_passage_line_the_motion_gate_looks_at_the_whole_frame(gw, monkeypatch):
@@ -830,12 +832,12 @@ def marked(value):
 
 
 class _Recorder:
-    """Sustituye `_passage_snapshot` para ver con que cuadro y caja se armo la foto."""
+    """Sustituye `_snapshot_b64` para ver con que cuadro y caja se armo la foto."""
 
     def __init__(self):
         self.calls = []
 
-    def __call__(self, frame, bbox, label):
+    def __call__(self, frame, bbox, label, what):
         self.calls.append((int(frame[0, 0, 0]), tuple(bbox), label))
         return 'FOTO'
 
@@ -843,7 +845,7 @@ class _Recorder:
 def photo_worker(gw, monkeypatch, statuses=(201,)):
     worker, post = passage_worker(gw, monkeypatch, list(statuses), snapshot=True)
     rec = _Recorder()
-    monkeypatch.setattr(worker, '_passage_snapshot', rec)
+    monkeypatch.setattr(worker, '_snapshot_b64', rec)
     return worker, post, rec
 
 
@@ -968,3 +970,18 @@ def test_a_frame_arriving_after_the_deadline_cannot_become_the_photo():
     events = crossing_then(rules, [(3.0, [(1, person(640, height=260.0), 0.9)])])
     assert kinds(events) == [('candidate', 1), ('ready', 1)]
     assert events[0].bbox == person(560)
+
+
+def test_the_anomaly_photo_is_the_annotated_full_frame_in_hd_quality_90(gw, monkeypatch):
+    """Anomalía: mismo cuadro completo anotado, resolución nativa y calidad 90 (antes q70)."""
+    sent = []
+    monkeypatch.setattr(gw, 'post_anomaly', lambda url, payload, dry_run=True: sent.append(payload) or 201)
+    worker = make_worker(gw, monkeypatch, {'enableGuardian': True, 'guardianZones': []}, include_snapshot=True)
+    seen = []
+    real = images._jpeg_bytes
+    monkeypatch.setattr(images, '_jpeg_bytes', lambda bgr, q: seen.append((q, bgr.shape[:2])) or real(bgr, q))
+    decision = SimpleNamespace(type='loitering', bbox=(900.0, 400.0, 1000.0, 700.0), conf=0.8,
+                               duration_seconds=12.0, track_id=3, zone_index=0)
+    worker._trigger_anomaly(_gradient_hd(), decision)
+    assert seen == [(90, (1080, 1920))]
+    assert _decode(sent[0]['meta']['snapshot_jpeg_b64']).shape[:2] == (1080, 1920)

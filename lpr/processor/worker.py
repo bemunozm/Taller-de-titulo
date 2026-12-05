@@ -1,10 +1,8 @@
 import logging
 import signal
 import time
-import os
 import re
 import sys
-import json
 import cv2
 from typing import Optional
 import concurrent.futures
@@ -13,13 +11,12 @@ import numpy as np
 from pathlib import Path
 
 from lpr.detector.yolo_detector import Detection
-from lpr.utils.images import frame_to_pil, pil_to_base64
+from lpr.utils.images import encode_evidence_b64, frame_to_pil
 from lpr.utils.capture import reconnect_capture
 from lpr.ocr.fast_ocr_adapter import FastPlateOCR
 from lpr.processor.pipeline import STATUS_SHAPE_REJECTED, make_tracker, process_frame, wants_vehicle_tracking
 from lpr.processor.plate_tracker import PlateEmission
 from lpr.processor.vehicle_tracker import VehicleTracker
-from lpr.storage.fs_storage import save_image_pil
 from lpr.api.client import consumes_dedupe, fetch_camera_json, is_success, post_event
 from lpr.processor.rules import analyze_char_confidences
 from lpr.settings import apply_camera_settings, settings
@@ -137,15 +134,6 @@ class LprWorker:
         self._rest_lock = threading.RLock()
         # Telemetría de fps efectivos (contadores baratos; un log cada 60 s).
         self._throughput = ThroughputMeter()
-        # directorio donde se guardan las detecciones completas (frames anotados)
-        # usar la ruta ya normalizada por cfg (config.py se encarga de resolver relativas)
-        self.detections_dir = getattr(self.cfg, 'detections_dir', 'detecciones')
-
-        try:
-            os.makedirs(self.detections_dir, exist_ok=True)
-        except Exception:
-            logging.exception('No se pudo crear detections_dir %s', self.detections_dir)
-        logging.info('LPR detections_dir set to %s', self.detections_dir)
 
     # ------------------------------------------------------------------
     # Config por cámara (lprSettings) con refetch en caliente
@@ -858,9 +846,38 @@ class LprWorker:
         for emission in emissions:
             self._handle_emission(frame, emission, now_ts)
 
+    @staticmethod
+    def _encode_evidence(image, what: str) -> Optional[str]:
+        """JPEG HD en base64 dentro del tope del backend; si falla la codificación la patente
+        se envía igual, sin esa foto (el registro no depende de la imagen)."""
+        try:
+            return encode_evidence_b64(image, what)
+        except Exception:
+            logging.exception('No se pudo codificar %s; la detección se envía sin esa foto', what)
+            return None
+
+    def _annotated_frame_b64(self, frame: np.ndarray, emission: PlateEmission) -> Optional[str]:
+        """El cuadro COMPLETO de la mejor lectura, a resolución nativa, con la caja y la
+        etiqueta de la lectura dibujadas. Una sola copia del cuadro (el original puede estar
+        retenido por el seguimiento) y una sola codificación JPEG por emisión."""
+        try:
+            annotated = frame.copy()
+        except Exception:
+            logging.exception('No se pudo copiar el cuadro de la detección; se envía sin esa foto')
+            return None
+        try:
+            # La caja de la mejor lectura, sobre el cuadro en que se leyo.
+            fx1, fy1, fx2, fy2 = (int(v) for v in emission.box)
+            cv2.rectangle(annotated, (fx1, fy1), (fx2, fy2), (0, 255, 255), 3)
+            label = f'{emission.text} det:{emission.det_conf:.2f} ocr:{emission.ocr_conf:.2f}'
+            cv2.putText(annotated, label, (fx1, max(20, fy1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+        except Exception:
+            logging.exception('Error anotando el cuadro de la detección; se envía sin anotar')
+        return self._encode_evidence(annotated, 'el cuadro de la detección')
+
     def _handle_emission(self, frame: np.ndarray, emission: PlateEmission, now_ts: float):
-        """Una emisión por vehículo (seguimiento) ya votada: dedupe, guardado
-        best-effort y POST. El dedupe solo se consume si el backend aceptó."""
+        """Una emisión por vehículo (seguimiento) ya votada: dedupe, imágenes de
+        evidencia en memoria y POST. El dedupe solo se consume si el backend aceptó."""
         plate_clean = emission.text
         # dedupe DESLIZANTE: una emisión descartada refresca la marca, así que
         # la ventana corre desde la ÚLTIMA vez que se vio la patente y no desde
@@ -885,9 +902,17 @@ class LprWorker:
         # construir payload en forma del DTO: campos principales + meta
         meta: dict = {}
         meta['bbox'] = [x1c, y1c, x2c, y2c]
-        # incluir snapshot en base64 solo si está habilitado por env
-        if bool(settings.LPR_INCLUDE_SNAPSHOT) and best is not None and best.pil_crop is not None:
-            meta['snapshot_jpeg_b64'] = pil_to_base64(best.pil_crop)
+        # Imágenes de evidencia (JPEG HD en base64, solo en memoria: NADA se escribe a disco ni
+        # se sube desde aquí; el backend las guarda en R2). Sin `LPR_INCLUDE_SNAPSHOT` no hay
+        # ninguna: ni el recorte ni el cuadro completo.
+        if bool(settings.LPR_INCLUDE_SNAPSHOT):
+            if best is not None and best.pil_crop is not None:
+                crop_b64 = self._encode_evidence(best.pil_crop, 'el recorte de la patente')
+                if crop_b64 is not None:
+                    meta['snapshot_jpeg_b64'] = crop_b64
+            frame_b64 = self._annotated_frame_b64(frame, emission)
+            if frame_b64 is not None:
+                meta['full_frame_jpeg_b64'] = frame_b64
         meta['char_confidences'] = char_conf
         meta['char_conf_min'] = char_stats['min']
         meta['char_conf_mean'] = char_stats['mean']
@@ -907,62 +932,6 @@ class LprWorker:
             # el backend identifica la cámara por `cameraId`, no por mountPath.
             'detectionTimestamp': int(now_ts * 1000),  # Timestamp en milisegundos desde epoch
         }
-
-        # El guardado de imagen/JSON/Cloudinary es best-effort: si falla,
-        # igual se emite (el registro no debe depender de escribir a disco).
-        try:
-            stamp = int(time.time())
-            det_fname = f'{self.cfg.camera_id}_det_{stamp}.jpg'
-            det_path = os.path.join(self.detections_dir, det_fname)
-            frame_det = frame.copy()
-            try:
-                # La caja de la mejor lectura, sobre el cuadro en que se leyo.
-                fx1, fy1, fx2, fy2 = (int(v) for v in emission.box)
-                cv2.rectangle(frame_det, (fx1, fy1), (fx2, fy2), (0, 255, 255), 3)
-                label = f'{plate_clean} det:{emission.det_conf:.2f} ocr:{emission.ocr_conf:.2f}'
-                cv2.putText(frame_det, label, (fx1, max(20, fy1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
-            except Exception:
-                logging.exception('Error anotando frame de detección')
-            cv2.imwrite(det_path, frame_det)
-            logging.info('Guardada detección en %s', det_path)
-            # publicar la ruta de la detección (esta es la imagen que debe enviarse al backend)
-            payload['detection_path'] = det_path
-            payload['full_frame_path'] = det_path
-            # subir la detección a Cloudinary si está configurado
-            if bool(settings.CLOUDINARY_UPLOAD):
-                try:
-                    from lpr.storage.fs_storage import (
-                        CLOUDINARY_FRAMES_FOLDER,
-                        upload_to_cloudinary,
-                    )
-                    public_id = f"{CLOUDINARY_FRAMES_FOLDER}/{self.cfg.camera_id}_det_{stamp}"
-                    try:
-                        remote_url = upload_to_cloudinary(det_path, public_id=public_id)
-                        # update payload to point to remote detection image
-                        payload['detection_path'] = remote_url
-                        payload['full_frame_path'] = remote_url
-                        logging.info('Uploaded det image to Cloudinary: %s', remote_url)
-                        if bool(settings.CLOUDINARY_DELETE_LOCAL):
-                            try:
-                                os.remove(det_path)
-                            except Exception:
-                                logging.exception('No se pudo eliminar archivo local %s', det_path)
-                    except Exception:
-                        logging.exception('Error subiendo det image a Cloudinary, manteniendo local path')
-                except Exception:
-                    logging.exception('Error manejando Cloudinary upload')
-            try:
-                with open(det_path + '.json', 'w', encoding='utf-8') as mf:
-                    json.dump(payload.copy(), mf, ensure_ascii=False, indent=2)
-            except Exception:
-                logging.exception('No se pudo guardar metadata JSON')
-            if self.cfg.save_crops_dir and best is not None and best.pil_crop is not None:
-                try:
-                    save_image_pil(self.cfg.save_crops_dir, f'{self.cfg.camera_id}_crop_high_{stamp}.jpg', best.pil_crop)
-                except Exception:
-                    logging.exception('No se pudo guardar crop high')
-        except Exception:
-            logging.exception('Error guardando la detección')
 
         # Solo logs enmascarados: el payload enviado lleva la patente real, el log no.
         logging.info('Evento: placa=%s cámara=%s dirección=%s (%s) track=%s', mask_plate(plate_clean),

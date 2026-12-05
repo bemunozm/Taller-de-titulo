@@ -72,7 +72,6 @@ def worker(worker_module, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, 'LPR_DEDUP_SECONDS', DEDUP_SECONDS)
     monkeypatch.setattr(settings, 'LPR_PLATE_REGEX', None)
     monkeypatch.setattr(settings, 'LPR_INCLUDE_SNAPSHOT', False)
-    monkeypatch.setattr(settings, 'CLOUDINARY_UPLOAD', False)
     # El seguimiento de vehiculos se crea siempre (voto por vehiculo): estos tests
     # parten SIN modelo (degradado) para no cargar ultralytics; los que lo necesitan
     # inyectan un doble en `worker.vehicle_tracker`.

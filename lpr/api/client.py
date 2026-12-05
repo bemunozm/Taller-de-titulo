@@ -67,7 +67,8 @@ def _redact_dto_for_log(dto: dict) -> dict:
             safe[key] = mask_plate(safe[key])
     meta = safe.get('meta')
     if isinstance(meta, dict):
-        safe['meta'] = {k: v for k, v in meta.items() if k not in ('snapshot_jpeg_b64', 'char_confidences')}
+        safe['meta'] = {k: v for k, v in meta.items()
+                        if k not in ('snapshot_jpeg_b64', 'full_frame_jpeg_b64', 'char_confidences')}
     return safe
 
 
@@ -101,6 +102,53 @@ def _post_request(url: str, dto: dict, dry_run: bool = True) -> int:
                 time.sleep(backoff)
                 backoff *= 2
     return STATUS_NOT_SENT
+
+# Un backend sin actualizar rechaza con 400 lo que no conoce (claves nuevas) o lo que supera su
+# tope (fotos HD); un proxy puede responder 413. El registro vale más que la foto: ante esos
+# códigos se reintenta UNA vez por escalón sin la(s) imagen(es) que pudo causar el rechazo. Un
+# 400 sin imágenes de por medio no se reintenta (el cuerpo ya no cambiaría).
+_IMAGE_REJECTED_STATUSES = (400, 413)
+_image_fallback_warned: set = set()
+
+
+def _without_paths(dto: dict, paths) -> Optional[dict]:
+    """Copia de `dto` sin las claves de `paths` (tuplas: ('k',) o ('meta', 'k')); None si
+    ninguna estaba presente (no hay nada que quitar)."""
+    reduced = dict(dto)
+    removed = False
+    for path in paths:
+        if len(path) == 1:
+            if reduced.pop(path[0], None) is not None:
+                removed = True
+        else:
+            inner = reduced.get(path[0])
+            if isinstance(inner, dict) and inner.get(path[1]) is not None:
+                reduced[path[0]] = {k: v for k, v in inner.items() if k != path[1]}
+                removed = True
+    return reduced if removed else None
+
+
+def _post_degrading_images(url: str, dto: dict, dry_run: bool, stages, what: str) -> int:
+    """`_post_request` y, si el backend rechaza el cuerpo (400/413), reintenta sin las imágenes
+    de cada escalón de `stages` hasta que lo acepte. Avisa UNA vez por tipo de evento
+    (`what`) en WARNING; las siguientes veces en INFO, para no inundar el log mientras el
+    backend siga sin actualizar."""
+    status = _post_request(url, dto, dry_run)
+    current = dto
+    for paths in stages:
+        if status not in _IMAGE_REJECTED_STATUSES:
+            break
+        reduced = _without_paths(current, paths)
+        if reduced is None:
+            continue
+        level = logging.INFO if what in _image_fallback_warned else logging.WARNING
+        _image_fallback_warned.add(what)
+        logging.log(level, 'El backend rechazó %s con %s: se reintenta sin %s (¿backend sin actualizar o '
+                    'foto sobre su tope?)', what, status, ', '.join('.'.join(p) for p in paths))
+        status = _post_request(url, reduced, dry_run)
+        current = reduced
+    return status
+
 
 def backend_base_url(backend_url: str) -> str:
     """Raíz de la API a partir de la URL de ingesta configurada.
@@ -177,7 +225,6 @@ def post_event(backend_url: str, payload: dict, dry_run: bool = True) -> int:
         'det_confidence': payload.get('det_confidence'),
         'ocr_confidence': payload.get('ocr_confidence'),
         'detectionTimestamp': payload.get('detectionTimestamp'),
-        'full_frame_path': payload.get('full_frame_path'),
     }
 
     # Meta de patente
@@ -186,7 +233,9 @@ def post_event(backend_url: str, payload: dict, dry_run: bool = True) -> int:
     # ('camera'|'line'|'motion'|'width'|'none') y `track` ({id, reads, votes,
     # winner_share, vehicle_id?}) son el contrato de la ingesta con el
     # seguimiento + voto.
-    allowed_meta = ['bbox', 'snapshot_jpeg_b64', 'char_confidences', 'char_conf_min', 'char_conf_mean',
+    # `snapshot_jpeg_b64` = recorte de la patente; `full_frame_jpeg_b64` = cuadro completo
+    # anotado (`contracts/media-storage.json`). El worker YA NO envía `full_frame_path`.
+    allowed_meta = ['bbox', 'snapshot_jpeg_b64', 'full_frame_jpeg_b64', 'char_confidences', 'char_conf_min', 'char_conf_mean',
                     'confirmed_by', 'direction', 'direction_source', 'track']
     for k in allowed_meta:
         if k in payload: meta[k] = payload.get(k)
@@ -197,8 +246,10 @@ def post_event(backend_url: str, payload: dict, dry_run: bool = True) -> int:
             if k in allowed_meta: meta[k] = v
             
     if meta: dto['meta'] = meta
-    
-    return _post_request(url, dto, dry_run)
+
+    return _post_degrading_images(url, dto, dry_run,
+                                  stages=[[('meta', 'full_frame_jpeg_b64')], [('meta', 'snapshot_jpeg_b64')]],
+                                  what='la patente')
 
 def passage_delivery_settled(status_code: int) -> bool:
     """¿El paso de la bitácora peatonal queda resuelto (no se reintenta)?
@@ -223,7 +274,7 @@ def post_pedestrian_passage(backend_url: str, payload: dict, dry_run: bool = Tru
     url = f'{backend_base_url(backend_url)}/pedestrian-passages'
     dto = {key: payload[key] for key in ('cameraId', 'direction', 'crossedAt', 'trackId', 'confidence',
                                          'snapshot_jpeg_b64') if payload.get(key) is not None}
-    return _post_request(url, dto, dry_run)
+    return _post_degrading_images(url, dto, dry_run, stages=[[('snapshot_jpeg_b64',)]], what='el paso peatonal')
 
 
 def post_anomaly(backend_url: str, payload: dict, dry_run: bool = True) -> int:
@@ -245,5 +296,6 @@ def post_anomaly(backend_url: str, payload: dict, dry_run: bool = True) -> int:
         'detectionTimestamp': payload.get('detectionTimestamp'),
         'meta': payload.get('meta', {})
     }
-    
-    return _post_request(url, dto, dry_run)
+
+    return _post_degrading_images(url, dto, dry_run, stages=[[('meta', 'snapshot_jpeg_b64')]],
+                                  what='la anomalía')

@@ -49,7 +49,7 @@ from lpr.processor.guardian_rules import (
 from lpr.settings import settings
 from lpr.utils.capture import reconnect_capture
 from lpr.utils.direction import DirectionLine
-from lpr.utils.images import frame_to_pil, pil_to_base64
+from lpr.utils.images import encode_evidence_b64
 
 HEARTBEAT_SECONDS = 30.0
 FIRST_ZONES_FETCH_TIMEOUT = 3.0
@@ -57,11 +57,6 @@ FIRST_ZONES_FETCH_TIMEOUT = 3.0
 MIN_ZONES_REFETCH_SECONDS = 5.0
 # Tras un fallo el hilo reintenta a 2, 4, 8 s... hasta el intervalo normal.
 ZONES_BACKOFF_BASE_SECONDS = 2.0
-# Foto de un paso de la bitacora peatonal. El backend acepta hasta 600.000 caracteres de
-# base64 (`create-pedestrian-passage.dto.ts`): se deja margen. Se intenta a resolución
-# nativa; solo si no cabe se reduce a este ancho, y si aun así no cabe va sin foto.
-PASSAGE_SNAPSHOT_MAX_WIDTH = 1280
-PASSAGE_SNAPSHOT_MAX_CHARS = 590_000
 
 
 @dataclass
@@ -382,9 +377,12 @@ class GuardianWorker:
             self._on_passage_event(frame, event)
 
     def _snapshot_b64(self, frame: np.ndarray, bbox, label: str, what: str) -> Optional[str]:
-        """Contexto visual: el frame completo con la caja dibujada (JPEG q70, base64), para
-        anomalías y pasos por igual. Solo en memoria: nada se escribe a disco. Si falla el
-        anotado se envía el recorte; sin `include_snapshot` no hay foto."""
+        """Contexto visual: el frame completo con la caja dibujada (JPEG HD en base64: resolución
+        nativa, calidad `LPR_EVIDENCE_JPEG_QUALITY`), para anomalías y pasos por igual. Solo en
+        memoria: nada se escribe a disco ni se sube desde aquí (el backend la guarda en R2). El
+        tope de tamaño del backend lo cuida `encode_evidence_b64` (calidad, luego resolución,
+        luego sin foto). Si falla el anotado se envía el recorte; sin `include_snapshot` no hay
+        foto."""
         if not getattr(self.cfg, 'include_snapshot', True):
             return None
         h, w = frame.shape[:2]
@@ -395,37 +393,13 @@ class GuardianWorker:
             cv2.rectangle(annotated, (x1c, y1c), (x2c, y2c), (0, 0, 255), 3)
             cv2.putText(annotated, label, (x1c, max(20, y1c - 10)), cv2.FONT_HERSHEY_SIMPLEX,
                         0.8, (0, 0, 255), 2)
-            return pil_to_base64(frame_to_pil(annotated), quality=70)
+            return encode_evidence_b64(annotated, what)
         except Exception:
             logging.exception('Error anotando/convirtiendo el frame de %s; se envía el recorte', what)
             try:
-                return pil_to_base64(frame_to_pil(frame[y1c:y2c, x1c:x2c]))
+                return encode_evidence_b64(frame[y1c:y2c, x1c:x2c], what)
             except Exception:
                 logging.exception('Error convirtiendo el recorte a B64')
-        return None
-
-    def _passage_snapshot(self, frame: np.ndarray, bbox, label: str) -> Optional[str]:
-        """Foto del paso, dentro del tope del backend (`PASSAGE_SNAPSHOT_MAX_CHARS`).
-
-        Se intenta a resolución nativa. El backend rechaza con 400 una foto más larga y un
-        400 no se reintenta (el paso se perdería entero), así que solo si no cabe se reduce
-        a `PASSAGE_SNAPSHOT_MAX_WIDTH`, y si aun así no cabe el paso se envía SIN foto: vale
-        más el registro que la imagen."""
-        snapshot = self._snapshot_b64(frame, bbox, label, 'el paso')
-        if snapshot is None or len(snapshot) <= PASSAGE_SNAPSHOT_MAX_CHARS:
-            return snapshot
-        h, w = frame.shape[:2]
-        if w > PASSAGE_SNAPSHOT_MAX_WIDTH:
-            scale = PASSAGE_SNAPSHOT_MAX_WIDTH / float(w)
-            small = cv2.resize(frame, (PASSAGE_SNAPSHOT_MAX_WIDTH, max(1, int(round(h * scale)))),
-                               interpolation=cv2.INTER_AREA)
-            reduced = self._snapshot_b64(small, tuple(float(v) * scale for v in bbox), label, 'el paso')
-            if reduced is not None and len(reduced) <= PASSAGE_SNAPSHOT_MAX_CHARS:
-                logging.info('La foto del paso de %s pesaba %d caracteres a resolución nativa: se envía a %d px',
-                             self.cfg.camera_id, len(snapshot), PASSAGE_SNAPSHOT_MAX_WIDTH)
-                return reduced
-        logging.warning('La foto del paso de %s supera el tope (%d caracteres): se envía el paso sin foto',
-                        self.cfg.camera_id, PASSAGE_SNAPSHOT_MAX_CHARS)
         return None
 
     # -- bitácora peatonal: mejor cuadro de la ventana --------------------
@@ -476,8 +450,8 @@ class GuardianWorker:
         try:
             snapshot_b64 = None
             if photo.frame is not None and photo.bbox is not None:
-                snapshot_b64 = self._passage_snapshot(
-                    photo.frame, photo.bbox, f'P-{decision.track_id} {decision.direction}')
+                snapshot_b64 = self._snapshot_b64(
+                    photo.frame, photo.bbox, f'P-{decision.track_id} {decision.direction}', 'el paso')
             photo.frame = None  # suelta la copia del cuadro cuanto antes
         except Exception:
             logging.exception('Error preparando la foto del paso: se envía sin foto')

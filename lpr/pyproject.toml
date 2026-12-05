@@ -67,7 +67,6 @@ packages = [
   "lpr.api",
   "lpr.detector",
   "lpr.ocr",
-  "lpr.storage",
   "lpr.utils",
   "lpr.processor",
 ]

@@ -158,7 +158,9 @@ PY
 COPY --chown=vigilia:vigilia lpr/ /app/lpr/
 
 # Datos que escribe el servicio. OJO: los logs del código van a /app/lpr/logs (no a
-# /app/logs), y las detecciones a /app/lpr/detecciones. Monta los volúmenes ahí.
+# /app/logs). El worker ya NO escribe evidencia a disco (las fotos van al backend -> R2):
+# /app/lpr/detecciones solo conserva lo que dejaron versiones anteriores, y el manager lo
+# vacía (JPG/.json) al arrancar. Se mantiene el directorio (propiedad de `vigilia`) para ello.
 VOLUME ["/app/lpr/detecciones", "/app/lpr/logs"]
 
 EXPOSE 8000

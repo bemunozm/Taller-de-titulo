@@ -26,3 +26,16 @@ import os  # noqa: E402
 os.environ['LPR_ENV_FILE'] = str(Path(__file__).resolve().parent / '.env.does-not-exist')
 for _name in [n for n in os.environ if n.startswith(('LPR_', 'WORKER_', 'CLOUDINARY_')) and n != 'LPR_ENV_FILE']:
     del os.environ[_name]
+
+
+# --- La limpieza de evidencia vieja nunca toca un directorio real ------------
+# El manager borra al arrancar (`TestClient`) los JPG/.json de `LPR_DETECTIONS_DIR`
+# (`lpr/utils/legacy_evidence.py`). Cada test apunta ese directorio a uno temporal:
+# jamás debe vaciar el de la máquina de desarrollo.
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _detections_dir_temporal(tmp_path_factory, monkeypatch):
+    from lpr.settings import settings
+    monkeypatch.setattr(settings, 'LPR_DETECTIONS_DIR', str(tmp_path_factory.mktemp('detecciones')))
