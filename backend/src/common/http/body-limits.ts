@@ -18,7 +18,11 @@ import {
  *  - 100 kb para todo (JSON y `urlencoded`); más grande responde 413;
  *  - 10 MB SOLO en la ingesta del LPR, que trae fotos en base64
  *    (`POST /api/v1/detections/plates` y `POST /api/v1/anomalies`), y solo
- *    con una API key de servicio VERIFICADA.
+ *    con una API key de servicio VERIFICADA;
+ *  - 1 MB en la ingesta de la bitácora peatonal
+ *    (`POST /api/v1/pedestrian-passages`): trae UNA foto, acotada a 600.000
+ *    caracteres de base64 por el DTO, así que 10 MB sería holgura inútil.
+ *    Mismo tratamiento que las otras (solo con key VERIFICADA; sin key, 100 kb).
  *
  * Fase 4 · P9 (corrección cyber BAJO): antes bastaba con que la request
  * trajera cualquier `x-api-key` no vacía (`x-api-key: a`) para que un
@@ -46,10 +50,15 @@ export const DEFAULT_BODY_LIMIT = '100kb';
 /** Límite de la ingesta del LPR (snapshot y frame en base64). */
 export const INGESTION_BODY_LIMIT = '10mb';
 
+/** Límite de la ingesta de la bitácora peatonal (una foto de hasta ~450 KB). */
+export const PEDESTRIAN_PASSAGE_BODY_LIMIT = '1mb';
+
 /** Ruta con el límite grande: método y path completo (con el prefijo global). */
 export interface LargeBodyRoute {
   method: 'POST';
   path: string;
+  /** Límite de la ruta; por defecto `INGESTION_BODY_LIMIT`. */
+  limit?: string;
 }
 
 /**
@@ -59,6 +68,11 @@ export interface LargeBodyRoute {
 export const LARGE_BODY_ROUTES: readonly LargeBodyRoute[] = Object.freeze([
   { method: 'POST', path: '/api/v1/detections/plates' },
   { method: 'POST', path: '/api/v1/anomalies' },
+  {
+    method: 'POST',
+    path: '/api/v1/pedestrian-passages',
+    limit: PEDESTRIAN_PASSAGE_BODY_LIMIT,
+  },
 ]);
 
 /**
@@ -72,15 +86,22 @@ function routePath(originalUrl: string): string {
   return trimmed.toLowerCase();
 }
 
+/** La ruta de ingesta de la request (método y path), si la hay. */
+export function largeBodyRouteOf(
+  req: Pick<Request, 'method' | 'originalUrl'>,
+): LargeBodyRoute | undefined {
+  const method = req.method.toUpperCase();
+  const path = routePath(req.originalUrl);
+  return LARGE_BODY_ROUTES.find(
+    (route) => route.method === method && route.path === path,
+  );
+}
+
 /** ¿La request va a una ruta de ingesta (método y path)? */
 export function isLargeBodyRoute(
   req: Pick<Request, 'method' | 'originalUrl'>,
 ): boolean {
-  const method = req.method.toUpperCase();
-  const path = routePath(req.originalUrl);
-  return LARGE_BODY_ROUTES.some(
-    (route) => route.method === method && route.path === path,
-  );
+  return largeBodyRouteOf(req) !== undefined;
 }
 
 /**
@@ -236,13 +257,21 @@ export function createBodyParserMiddleware(
   options: BodyParserMiddlewareOptions,
 ): RequestHandler {
   const general = parsersWithLimit(DEFAULT_BODY_LIMIT);
-  const ingestion = parsersWithLimit(INGESTION_BODY_LIMIT);
+  // Un par de parsers por cada límite distinto de las rutas de ingesta.
+  const ingestionByLimit = new Map<string, BodyParsers>();
+  for (const route of LARGE_BODY_ROUTES) {
+    const limit = route.limit ?? INGESTION_BODY_LIMIT;
+    if (!ingestionByLimit.has(limit)) {
+      ingestionByLimit.set(limit, parsersWithLimit(limit));
+    }
+  }
 
   async function parseIngestion(
     req: Request,
     res: Response,
     next: NextFunction,
     apiKey: string,
+    ingestion: BodyParsers,
   ): Promise<void> {
     const verification = await verifyFailClosed(
       options.verifyServiceApiKey,
@@ -264,13 +293,19 @@ export function createBodyParserMiddleware(
       next();
       return;
     }
+    const route = largeBodyRouteOf(req);
     const apiKey = largeBodyApiKey(req);
-    if (apiKey === undefined) {
+    const ingestion = route
+      ? ingestionByLimit.get(route.limit ?? INGESTION_BODY_LIMIT)
+      : undefined;
+    if (apiKey === undefined || ingestion === undefined) {
       parseBody(general, req, res, next);
       return;
     }
-    parseIngestion(req, res, next, apiKey).catch((error: unknown) => {
-      next(error);
-    });
+    parseIngestion(req, res, next, apiKey, ingestion).catch(
+      (error: unknown) => {
+        next(error);
+      },
+    );
   };
 }

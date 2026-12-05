@@ -1,5 +1,6 @@
 import { Role } from 'src/roles/entities/role.entity';
 import type { LprSettings } from '../lpr-settings';
+import type { GuardianPassageLine } from '../guardian-passage-line';
 import {
 	guardianZonesTransformer,
 	type GuardianZoneConfig,
@@ -65,6 +66,13 @@ export class Camera {
 		transformer: guardianZonesTransformer,
 	})
 	guardianZones: GuardianZoneConfig[] | null;
+
+	// Línea de paso de la bitácora peatonal del Guardián (coordenadas
+	// normalizadas 0 a 1). `null` = la cámara no lleva bitácora. La valida
+	// `UpdateGuardianPassageLineDto` y la lee el worker en
+	// `GET /anomalies/cameras/:id/zones` (clave `passageLine`).
+	@Column({ type: 'jsonb', nullable: true })
+	guardianPassageLine: GuardianPassageLine | null;
 
 	// Configuración de visión LPR por cámara (acción, dirección, zona, recorte,
 	// etc.). `null` = defaults del worker. La valida `UpdateLprSettingsDto` y la

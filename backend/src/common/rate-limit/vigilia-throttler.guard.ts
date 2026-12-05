@@ -18,7 +18,9 @@ function readNonEmptyString(obj: unknown, key: string): string | undefined {
  * Identidad que cuenta para el rate limit (Fase 4 · P4.B, D9), en orden:
  *  1. `hub:<hubId>` si la request trae un dispositivo autenticado (`req.hub`).
  *  2. `user:<id>` si trae una sesión humana (`req.user`).
- *  3. `ip:<req.ip>` en cualquier otro caso (rutas públicas). `req.ip` respeta
+ *  3. `key:<keyId>` si trae una API key de servicio verificada
+ *     (`req.serviceKey`, la puebla `ServiceApiKeyGuard`): los workers.
+ *  4. `ip:<req.ip>` en cualquier otro caso (rutas públicas). `req.ip` respeta
  *     `TRUST_PROXY` (main.ts).
  */
 export function rateLimitTracker(req: unknown): string {
@@ -29,6 +31,10 @@ export function rateLimitTracker(req: unknown): string {
   const userId = readNonEmptyString(readProperty(req, 'user'), 'id');
   if (userId) {
     return `user:${userId}`;
+  }
+  const keyId = readNonEmptyString(readProperty(req, 'serviceKey'), 'keyId');
+  if (keyId) {
+    return `key:${keyId}`;
   }
   return `ip:${readNonEmptyString(req, 'ip') ?? 'unknown'}`;
 }

@@ -434,4 +434,35 @@ Las emisiones (texto y dirección) coinciden en los 83 clips de la mañana. Los 
 - ⚠️ El presupuesto vive en memoria: se reinicia con el proceso y no se comparte entre instancias.
 - ⚠️ La foto y el texto de la IA salen a OpenAI: ver [privacidad §9](modulos/privacidad-ley-21719.md).
 
-**Pendiente (fuera de esta decisión).** Horarios por zona, rol de cámara, cascada de IA, bitácora peatonal, correlación con el conserje digital. **Sin interruptor de IA por condominio:** Benjamin decidió (2026-10-28) mantener el análisis encendido como antes; el control es el presupuesto por condominio y el DPA con OpenAI sigue pendiente.
+**Pendiente (fuera de esta decisión).** Horarios por zona, rol de cámara, cascada de IA, correlación con el conserje digital. La bitácora peatonal quedó en [D13](#d13--bitácora-peatonal-línea-de-paso-y-tabla-propia). **Sin interruptor de IA por condominio:** Benjamin decidió (2026-10-28) mantener el análisis encendido como antes; el control es el presupuesto por condominio y el DPA con OpenAI sigue pendiente.
+
+---
+
+## D13 — Bitácora peatonal: línea de paso y tabla propia 🟢 *implementado (2026-12-04, rama `feature/guardian-pedestrian-log`); falta medir con verdad terreno y PR*
+
+**Contexto.** Quien administra el condominio quiere saber cuántas personas entran y salen por una puerta y a qué hora, con una foto de respaldo para auditar. El Guardián ya sigue personas, pero solo emite anomalías (intrusión y merodeo) por `POST /anomalies`: cada una pasa por la IA de visión, consume su presupuesto, se emite por WebSocket y se revisa a mano. Una persona que entra por la puerta de siempre no es una alerta.
+
+**Decisión.**
+- **Línea con sentido, no zona.** La cámara guarda una **línea de paso** (`Camera.guardianPassageLine`, jsonb nullable; `null` = sin bitácora) con la misma forma y validación que `lprSettings.directionLine` (`{from, to, exitSide}`, 0–1, largo ≥ 0,05; `exitSide` = lado que queda afuera). El worker registra un paso cuando el recorrido de una persona cruza el segmento y deduce `entry`/`exit` del lado.
+- **Tabla propia** `pedestrian_passages`, fuera del canal de anomalías: id, `organizationId`, `cameraId`, `direction`, `crossedAt`, `trackId`, `confidence`, `snapshotJpegB64`, `createdAt`. Sin IA, sin WebSocket, sin notificaciones, sin estado de revisión.
+- **`cameraId` = id real (UUID) de la cámara**, con FK `ON DELETE CASCADE`. La ingesta acepta el UUID o el `mountPath` (y el sufijo `_guardia` del worker) pero siempre guarda el UUID: el mountPath cambia al renombrar la cámara y el listado quedaría huérfano. La cámara se resuelve acotada al condominio de la API key; ajena o inexistente = 403, sin guardar.
+- **`timestamptz` en todo** (`crossedAt` y `createdAt`). `anomaly_events.timestamp` es `timestamp` sin zona y desfasa +3 h contra `now()`; no se repite. La ingesta recibe `crossedAt` en milisegundos epoch (entero) y acepta de 24 h atrás a 5 min adelante del reloj del servidor.
+- **Ingesta defensiva.** `POST /pedestrian-passages` con la API key de servicio, DTO estricto (claves desconocidas = 400), snapshot solo JPEG en base64 de hasta 600.000 caracteres, límite de body de **1 MB** (verificado con la key antes de leerlo, como las otras rutas de ingesta) y rate limit **60 pasos por minuto por API key** (`pedestrian-passage-ingest`; el tracker pasó a contar por `key:<keyId>` en las rutas con service key). Un paso pesa hasta ~450 KB y un worker con un bug no debe poder llenar la BD; `/anomalies` y `/detections/plates` no tienen tope propio.
+- **Lectura** con sesión humana, `detections.read` y alcance por condominio (un residente sin `condominium.view-all` no ve nada): `GET /pedestrian-passages` (misma paginación que `/anomalies` y filtros `cameraId`, `direction`, `from`, `to`; sin foto), `GET /pedestrian-passages/stats` y `GET /pedestrian-passages/:id` (con la foto).
+- **Retención** con las variables existentes: la foto a `RETENTION_IMAGES_DAYS` y la fila a `RETENTION_ANOMALIES_DAYS` (ver [privacidad §10](modulos/privacidad-ley-21719.md)).
+- **Despliegue.** Dos migraciones (`AddGuardianPassageLine` y `PedestrianPassages`) que corre `docker-entrypoint.sh` antes de arrancar el servidor. Orden: backend primero, después el worker y el frontend; el worker nuevo contra un backend viejo no manda pasos (no recibe `passageLine`) y el backend nuevo con un worker viejo no recibe ninguno.
+
+**Alternativas descartadas.**
+- **Guardar el paso como anomalía** (`anomalyType: 'passage'`). Reutiliza el endpoint, pero cada paso consumiría el presupuesto de IA y su rate limit, saldría por WebSocket al panel del conserje como si fuera una alerta, entraría al flujo de revisión y a la retención de 90 días, y mandaría la foto de cada persona que entra a OpenAI. Mezclar un registro rutinario con las alertas ensucia las dos cosas.
+- **Zona de entrada y zona de salida** (dos polígonos). Un polígono da presencia, no sentido: el sentido sale de en qué orden se pisan dos zonas, que falla si la persona se detiene o la cámara solo ve una. La línea orientada ya existe para el LPR (D8), tiene su editor y su contrato de geometría.
+- **Contar sin foto.** Más liviano y menos sensible, pero no se puede auditar un conteo dudoso. Se prefirió la foto con retención de 30 días, la misma que las demás imágenes.
+- **Identificar a la persona** (reconocimiento facial, ReID) para no contar dos veces. Descartado como en D11: dato biométrico bajo la Ley 21.719.
+- **`cameraId` varchar sin FK** (como `anomaly_events`). Deja pasos huérfanos al borrar una cámara y obliga a resolver el nombre sin garantía.
+
+**Consecuencias.**
+- ✅ El conteo no depende de OpenAI, no consume presupuesto de IA y no ensucia el feed de alertas.
+- ✅ Una cámara sin línea no cambia de comportamiento.
+- ⚠️ **Es un conteo de cruces, no de personas:** si alguien duda en el umbral puede registrar varios pasos (el worker lo acota con un cooldown por track de 10 s) y dos personas pegadas pueden contar como una. Falta medirlo con verdad terreno.
+- ⚠️ El contador del rate limit vive en la memoria del proceso: se reinicia con él y no se comparte entre instancias.
+- ⚠️ La peor ráfaga que permite el tope (60 pasos/min con fotos de ~450 KB) son unos 27 MB por minuto por condominio; no hay tope diario.
+- ⚠️ La foto de una persona identificable sigue siendo dato personal: ver [privacidad §10](modulos/privacidad-ley-21719.md).

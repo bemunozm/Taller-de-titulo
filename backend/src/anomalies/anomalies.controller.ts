@@ -190,7 +190,7 @@ export class AnomaliesController {
   @ApiOperation({
     summary: 'Zonas del Guardián Visual de una cámara',
     description:
-      'Requiere API key de servicio (header x-api-key); la cámara debe ser del condominio de la key.',
+      'Devuelve { id, enableGuardian, guardianZones, passageLine }; `passageLine` es la línea de paso de la bitácora peatonal (objeto) o null si la cámara no la lleva. Requiere API key de servicio (header x-api-key); la cámara debe ser del condominio de la key.',
   })
   @ApiResponse({ status: 200, description: 'Zonas de la cámara' })
   @ApiUnauthorizedResponse({

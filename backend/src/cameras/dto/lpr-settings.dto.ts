@@ -419,6 +419,22 @@ export class LprSettingsDto {
 export class UpdateLprSettingsDto extends LprSettingsDto {}
 
 /**
+ * Forma persistible de una línea ya validada: JSON plano con solo `x`/`y` y
+ * `exitSide`. La comparten `directionLine` (LPR) y la línea de paso de la
+ * bitácora peatonal (`Camera.guardianPassageLine`).
+ */
+export function toStoredDirectionLine(
+  line: LprDirectionLine,
+): LprDirectionLine {
+  const { from, to, exitSide } = line;
+  return {
+    from: { x: from.x, y: from.y },
+    to: { x: to.x, y: to.y },
+    exitSide,
+  };
+}
+
+/**
  * Forma persistible de un body ya validado: solo las claves presentes, con
  * los puntos reducidos a `{x, y}`. Un body sin ninguna clave (`{}`) devuelve
  * `null` (= defaults del worker). `zone: []` y `crop: {}` se descartan.
@@ -442,12 +458,7 @@ export function toStoredLprSettings(dto: LprSettingsDto): LprSettings | null {
   }
   if (dto.confirmReads !== undefined) out.confirmReads = dto.confirmReads;
   if (dto.directionLine !== undefined) {
-    const { from, to, exitSide } = dto.directionLine;
-    out.directionLine = {
-      from: { x: from.x, y: from.y },
-      to: { x: to.x, y: to.y },
-      exitSide,
-    };
+    out.directionLine = toStoredDirectionLine(dto.directionLine);
   }
   if (dto.plateRotationDeg !== undefined) {
     out.plateRotationDeg = dto.plateRotationDeg;

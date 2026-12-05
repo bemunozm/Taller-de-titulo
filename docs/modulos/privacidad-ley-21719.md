@@ -36,6 +36,8 @@ La ley no fija plazos: son **criterio propio** justificado por la proporcionalid
 | Detecciones e intentos: patente (`plate`/`plate_raw`), vínculo al residente, texto de `reason` | Anonimizar (las métricas del dashboard siguen) | **90 días** | `RETENTION_ACCESS_LOG_DAYS` |
 | Pasadas de vehículos (`vehicle_passages.plate`, D8) | Anonimizar junto con sus detecciones (`anonymizedAt`) | **90 días** | `RETENTION_ACCESS_LOG_DAYS` |
 | Anomalías (fila con `aiReasoning`) | Borrar | **90 días** | `RETENTION_ANOMALIES_DAYS` |
+| Pasos peatonales: foto del cuadro (`pedestrian_passages.snapshotJpegB64`, §10) | Borrar la imagen (la fila sigue) | **30 días** | `RETENTION_IMAGES_DAYS` |
+| Pasos peatonales: la fila (dirección, hora, cámara; §10) | Borrar | **90 días** | `RETENTION_ANOMALIES_DAYS` |
 | Notificaciones (copian los datos del visitante) | Borrar | **90 días** | `RETENTION_NOTIFICATIONS_DAYS` |
 | Acciones pendientes terminales (`input`, `contextSnapshot`, `result`) | Borrar | **90 días** | `RETENTION_PENDING_ACTIONS_DAYS` |
 | Auditoría (`audit_logs`) | Borrar | **365 días** | `RETENTION_AUDIT_DAYS` |
@@ -154,6 +156,7 @@ Para calibrar el LPR de `porton-hd` se grabaron clips reales del portón y se ar
 - Revisión legal de los textos. Audio pregrabado del aviso en el hub, para no depender del modelo (follow-up).
 - Anexo del dataset de entrenamiento (finalidad, plazo, custodia y anonimización para la tesis) y autorización escrita de la administración para el relay (7.1).
 - Borrar los clips y la verdad terreno de la evaluación del LPR del 2026-10-20 al cerrar la calibración (7.2).
+- Bitácora peatonal (§10): la foto del cuadro no se puede buscar por titular (no hay RUT ni patente), así que la supresión y la exportación (§4) no la alcanzan; solo la cubre la retención corta. Revisar con el cartel (§6) que mencione la cuenta de entradas y salidas de personas.
 
 ## 9. Anexo: Guardián visual (2026-10-22)
 
@@ -165,6 +168,18 @@ El Guardián detecta personas (intrusión y merodeo); sus fotos y textos son dat
 - **Frames a OpenAI.** El análisis envía la foto de la anomalía a OpenAI (Vision). Está acotado por un **presupuesto por condominio** (`AI_VISION_RATE_PER_MINUTE`, `AI_VISION_DAILY_CAP`) y sin foto o sin `OPENAI_API_KEY` no se envía nada. Sigue pendiente el DPA de OpenAI (§8) y decidir si cada condominio puede desactivar la IA.
 - **Reconocimiento facial descartado** (dato biométrico, Ley 21.719): el Guardián no identifica personas.
 - **Datos de evaluación.** Los clips para medir el Guardián siguen las mismas reglas que §7.2: fuera del repo, autorización de la administración y borrado al cerrar la calibración.
+
+## 10. Anexo: bitácora peatonal del Guardián (2026-12-04)
+
+Una cámara con Guardián puede tener una **línea de paso** sobre una puerta; cuando el recorrido de una persona la cruza, el sistema registra un **paso** y lo muestra en la pestaña de Trazabilidad. Decisión técnica: [D13](../05-decisiones-tecnicas.md#d13--bitácora-peatonal-línea-de-paso-y-tabla-propia). Contrato: `contracts/pedestrian-passage.json`.
+
+- **Qué se guarda** (tabla `pedestrian_passages`): la **dirección** (`entry` o `exit`), la **hora** del cruce, la cámara, el número de seguimiento del detector (`trackId`, un entero que solo vale dentro de esa pasada), la confianza del detector y la **foto del cuadro** en el que se cruzó (`snapshotJpegB64`). Nada más: ni nombre, ni RUT, ni patente, ni descriptor de la persona.
+- **No identifica personas.** No hay reconocimiento facial ni biométrico (descartado en §9: dato sensible de la Ley 21.719); no se vincula el paso con residentes, visitas ni vehículos, y el `trackId` no se puede cruzar entre pasos ni entre cámaras. Cuenta **recorridos**, no personas: la misma persona que entra y sale produce dos pasos sin relación.
+- **No va a la IA ni a terceros.** A diferencia de las anomalías (§9), la foto del paso **no se envía a OpenAI** ni a ningún otro servicio: el endpoint de ingesta no invoca el análisis de visión, no consume el presupuesto de IA (`AI_VISION_*`), no emite por WebSocket y no genera notificaciones. Solo se lee con sesión humana del propio condominio.
+- **Quién la ve.** Solo quien tiene `detections.read` **y** `condominium.view-all` (Administrador y Conserje) y solo del propio condominio; un residente no ve nada. El listado **no** trae la foto: se pide al abrir un paso concreto.
+- **Retención.** La foto se borra a los **30 días** (`RETENTION_IMAGES_DAYS`) y la fila a los **90 días** (`RETENTION_ANOMALIES_DAYS`), con el mismo `RetentionService` y las mismas variables que las anomalías (§3). Una foto sigue siendo una imagen de una persona: por eso se aplica el plazo de imágenes y no el de la fila. Si se elimina la cámara, sus pasos se borran con ella.
+- **Base de licitud y aviso.** La misma de la videovigilancia del acceso (art. 13 d, §2): el cartel de cámaras (§6) debe poder leerse como que las cámaras también **cuentan entradas y salidas** de personas.
+- **Marcas de tiempo.** Se guardan con zona horaria (`timestamptz`).
 
 ## Fuentes (consultadas el 2026-10-09)
 

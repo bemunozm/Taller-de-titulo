@@ -34,10 +34,12 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       Object.fromEntries(SET_BASED_SWEEPS.map((s) => [s.category, s.period])),
     ).toEqual({
       anomalyImages: 'RETENTION_IMAGES_DAYS',
+      pedestrianPassageImages: 'RETENTION_IMAGES_DAYS',
       visits: 'RETENTION_VISITS_DAYS',
       conciergeSessions: 'RETENTION_VISITS_DAYS',
       visitorVehicles: 'RETENTION_VISITS_DAYS',
       anomalies: 'RETENTION_ANOMALIES_DAYS',
+      pedestrianPassages: 'RETENTION_ANOMALIES_DAYS',
       notifications: 'RETENTION_NOTIFICATIONS_DAYS',
       pendingActions: 'RETENTION_PENDING_ACTIONS_DAYS',
       auditLogs: 'RETENTION_AUDIT_DAYS',
@@ -53,10 +55,12 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       Object.fromEntries(SET_BASED_SWEEPS.map((s) => [s.category, s.action])),
     ).toEqual({
       anomalyImages: 'purge-images',
+      pedestrianPassageImages: 'purge-images',
       visits: 'anonymize',
       conciergeSessions: 'anonymize',
       visitorVehicles: 'delete',
       anomalies: 'delete',
+      pedestrianPassages: 'delete',
       notifications: 'delete',
       pendingActions: 'delete',
       auditLogs: 'delete',
@@ -84,10 +88,12 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       ),
     ).toEqual([
       'anomalyImages',
+      'pedestrianPassageImages',
       'visits',
       'conciergeSessions',
       'visitorVehicles',
       'anomalies',
+      'pedestrianPassages',
       'notifications',
       'pendingActions',
       'auditLogs',
@@ -221,6 +227,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
 
   it.each([
     ['anomalies', 'anomaly_events', '"timestamp"'],
+    ['pedestrianPassages', 'pedestrian_passages', '"crossedAt"'],
     ['notifications', 'notifications', '"createdAt"'],
     ['auditLogs', 'audit_logs', '"createdAt"'],
     ['systemLogs', 'system_logs', '"created_at"'],
@@ -241,6 +248,29 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       'UPDATE "anomaly_events" t SET "snapshotJpegB64" = NULL',
     );
     expect(sql).toContain('"snapshotJpegB64" IS NOT NULL');
+  });
+
+  it('bitácora peatonal: la foto se vacía a RETENTION_IMAGES_DAYS y la fila sigue (por crossedAt)', () => {
+    const { sql, params } = batchStatement(
+      sweep('pedestrianPassageImages'),
+      30,
+      500,
+    );
+    expect(sql).toContain(
+      'UPDATE "pedestrian_passages" t SET "snapshotJpegB64" = NULL',
+    );
+    expect(sql).toContain(
+      'FROM "pedestrian_passages" WHERE "snapshotJpegB64" IS NOT NULL AND "crossedAt" < now() - make_interval(days => $1::int)',
+    );
+    expect(sql).toContain('ORDER BY "crossedAt" LIMIT $2');
+    expect(params).toEqual([30, 500]);
+  });
+
+  it('las imágenes de la bitácora peatonal corren antes que el borrado de sus filas', () => {
+    const order = SET_BASED_SWEEPS.map((s) => s.category);
+    expect(order.indexOf('pedestrianPassageImages')).toBeLessThan(
+      order.indexOf('pedestrianPassages'),
+    );
   });
 
   it('better-auth: sesiones y verificaciones vencidas; rateLimit de más de 1 día (ms)', () => {

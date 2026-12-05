@@ -1,0 +1,167 @@
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
+import {
+  ApiBadRequestResponse,
+  ApiBearerAuth,
+  ApiForbiddenResponse,
+  ApiNotFoundResponse,
+  ApiOperation,
+  ApiResponse,
+  ApiTags,
+  ApiTooManyRequestsResponse,
+  ApiUnauthorizedResponse,
+} from '@nestjs/swagger';
+import { AuthGuard } from '../auth/auth.guard';
+import { RequirePermissions } from '../auth/decorators/permissions.decorator';
+import { AuthorizationGuard } from '../auth/guards/authorization.guard';
+import {
+  ServiceApiKeyGuard,
+  requireServiceKeyOrganizationId,
+  type ServiceKeyRequest,
+} from '../auth/guards/service-api-key.guard';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
+import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
+import { CreatePedestrianPassageDto } from './dto/create-pedestrian-passage.dto';
+import {
+  ListPedestrianPassagesQueryDto,
+  PedestrianPassageStatsQueryDto,
+} from './dto/list-pedestrian-passages-query.dto';
+import { PedestrianPassagesService } from './pedestrian-passages.service';
+
+/**
+ * Bitácora peatonal del Guardián (contrato: `contracts/pedestrian-passage.json`).
+ *
+ *  - `POST /pedestrian-passages`: lo llama el worker Guardián con la API key
+ *    de servicio (header x-api-key), acotado al condominio de la key.
+ *  - `GET` (listado, stats y detalle): sesión humana, `detections.read` y
+ *    alcance por condominio, igual que `GET /anomalies`.
+ *
+ * Orden de rutas: `stats` va ANTES de `:id`.
+ */
+@ApiTags('Bitácora peatonal')
+@Controller('pedestrian-passages')
+export class PedestrianPassagesController {
+  constructor(private readonly passagesService: PedestrianPassagesService) {}
+
+  @Post()
+  @HttpCode(HttpStatus.CREATED)
+  // `@RateLimit` ARRIBA de `@UseGuards`: el throttler corre DESPUÉS de
+  // `ServiceApiKeyGuard` y cuenta por API key (no por IP).
+  @RateLimit('pedestrian-passage-ingest')
+  @UseGuards(ServiceApiKeyGuard)
+  @ApiOperation({
+    summary: 'Registrar un paso peatonal',
+    description:
+      'Lo llama el worker Guardián cuando una persona cruza la línea de paso de una cámara. Guarda dirección (entry|exit), hora y la foto del cuadro; NO pasa por la IA, no emite por WebSocket ni notifica, y no identifica personas. Requiere API key de servicio (header x-api-key). `cameraId` puede ser el UUID o el mountPath de la cámara. Responde { id }.',
+  })
+  @ApiResponse({ status: 201, description: 'Paso registrado: { id }' })
+  @ApiBadRequestResponse({
+    description:
+      'Clave desconocida, dirección inválida, crossedAt fuera de ventana (24 h atrás a 5 min adelante), confidence fuera de 0..1 o snapshot que no es un JPEG en base64 / supera el tope',
+  })
+  @ApiUnauthorizedResponse({
+    description: 'API key de servicio inválida, expirada o ausente',
+  })
+  @ApiForbiddenResponse({
+    description:
+      'La cámara no existe o no pertenece al condominio de la API key (no se guarda nada)',
+  })
+  @ApiTooManyRequestsResponse({
+    description: 'Demasiados pasos por minuto para esta API key',
+  })
+  async createPassage(
+    @Req() req: ServiceKeyRequest,
+    @Body() dto: CreatePedestrianPassageDto,
+  ): Promise<{ id: string }> {
+    return await this.passagesService.createPassage(
+      dto,
+      requireServiceKeyOrganizationId(req),
+    );
+  }
+
+  @Get()
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('detections.read')
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Listar pasos peatonales',
+    description:
+      'Página de pasos del condominio del usuario (super-admin: de todos), del más nuevo al más antiguo, SIN foto. Filtros opcionales: cameraId (UUID), direction (entry|exit), from y to (ISO 8601 con hora y zona, inclusive); paginación limit (50 por defecto, máx. 100) y offset. Devuelve { items, total }. Requiere "detections.read"; sin "condominium.view-all" la lista va vacía.',
+  })
+  @ApiResponse({ status: 200, description: 'Página { items, total } de pasos' })
+  @ApiBadRequestResponse({ description: 'Filtro o paginación inválidos' })
+  @ApiUnauthorizedResponse({ description: 'Sesión inválida o ausente' })
+  @ApiForbiddenResponse({
+    description:
+      'No tiene permiso para ver detecciones (requiere detections.read)',
+  })
+  async getPassages(
+    @CurrentActor() actor: TenantActor,
+    @Query() query: ListPedestrianPassagesQueryDto,
+  ) {
+    return await this.passagesService.findAllForActor(actor, query);
+  }
+
+  // Antes de `:id`: si no, `stats` se leería como un id.
+  @Get('stats')
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('detections.read')
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Conteo de entradas y salidas',
+    description:
+      'Devuelve { entries, exits } entre from y to (ISO 8601 con hora y zona, ambos obligatorios e inclusive), opcionalmente de una cámara (cameraId, UUID). Mismo alcance que el listado: sin "condominium.view-all", ceros.',
+  })
+  @ApiResponse({ status: 200, description: '{ entries, exits }' })
+  @ApiBadRequestResponse({
+    description: 'from/to ausentes o inválidos, o from posterior a to',
+  })
+  @ApiUnauthorizedResponse({ description: 'Sesión inválida o ausente' })
+  @ApiForbiddenResponse({
+    description:
+      'No tiene permiso para ver detecciones (requiere detections.read)',
+  })
+  async getStats(
+    @CurrentActor() actor: TenantActor,
+    @Query() query: PedestrianPassageStatsQueryDto,
+  ) {
+    return await this.passagesService.statsForActor(actor, query);
+  }
+
+  @Get(':id')
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('detections.read')
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Obtener un paso peatonal (con su foto)',
+    description:
+      'Paso del condominio del usuario (super-admin: de cualquiera) con `snapshotJpegB64` (string o null). Requiere "detections.read" y "condominium.view-all"; ajeno, inexistente o sin "condominium.view-all": 404.',
+  })
+  @ApiResponse({ status: 200, description: 'Paso con su foto' })
+  @ApiUnauthorizedResponse({ description: 'Sesión inválida o ausente' })
+  @ApiForbiddenResponse({
+    description:
+      'No tiene permiso para ver detecciones (requiere detections.read)',
+  })
+  @ApiNotFoundResponse({
+    description:
+      'El paso no existe, es de otro condominio o el usuario no ve el condominio completo',
+  })
+  async getPassage(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return await this.passagesService.findOneForActor(id, actor);
+  }
+}

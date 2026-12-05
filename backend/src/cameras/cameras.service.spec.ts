@@ -118,6 +118,7 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
       enableLpr: false,
       enableGuardian: false,
       guardianZones: [],
+      guardianPassageLine: null,
       lprSettings: null,
       active: true,
       roles: [],
@@ -518,6 +519,89 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
         type: 'intrusion',
       },
     ]);
+  });
+
+  describe('guardianPassageLine (bitácora peatonal)', () => {
+    const LINE = {
+      from: { x: 0.3, y: 0.6 },
+      to: { x: 0.7, y: 0.6 },
+      exitSide: 'left',
+    } as const;
+
+    it('guarda la línea en SU cámara como JSON plano y devuelve lo guardado', async () => {
+      // Puntos con prototipo ajeno (como las instancias del DTO).
+      const point = Object.create({ heredado: 1 }) as { x: number; y: number };
+      point.x = 0.3;
+      point.y = 0.6;
+
+      const result = await service.updateGuardianPassageLine(CAM_A, {
+        ...LINE,
+        from: point,
+      });
+
+      const saved = (repo.save.mock.calls[0] as [Camera])[0];
+      expect(saved.id).toBe(CAM_A);
+      expect(saved.guardianPassageLine).toEqual(LINE);
+      expect(Object.getPrototypeOf(saved.guardianPassageLine?.from)).toBe(
+        Object.prototype,
+      );
+      expect(result).toEqual({
+        id: CAM_A,
+        name: 'Cámara',
+        guardianPassageLine: LINE,
+      });
+    });
+
+    it('null la quita (la cámara deja de llevar bitácora)', async () => {
+      rows[0].guardianPassageLine = { ...LINE };
+
+      const result = await service.updateGuardianPassageLine(CAM_A, null);
+
+      expect(
+        (repo.save.mock.calls[0] as [Camera])[0].guardianPassageLine,
+      ).toBeNull();
+      expect(result.guardianPassageLine).toBeNull();
+    });
+
+    it('no toca al worker manager ni a MediaMTX (el worker la recoge por pull)', async () => {
+      await service.updateGuardianPassageLine(CAM_A, { ...LINE });
+
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+      expect(workerNotifier.unregisterCamera).not.toHaveBeenCalled();
+      expect(mediamtx.registerSource).not.toHaveBeenCalled();
+    });
+
+    it('cámara de otro condominio o inexistente -> 404 sin guardar', async () => {
+      await expect(
+        service.updateGuardianPassageLine(CAM_B, { ...LINE }),
+      ).rejects.toThrow(NotFoundException);
+      await expect(
+        service.updateGuardianPassageLine('no-existe', null),
+      ).rejects.toThrow(NotFoundException);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('un fallo de la BD no filtra el detalle: 500 genérico', async () => {
+      const error = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      repo.save.mockRejectedValueOnce(new Error('conexión caída: secreto'));
+
+      await expect(
+        service.updateGuardianPassageLine(CAM_A, { ...LINE }),
+      ).rejects.toMatchObject({
+        message: 'Error al guardar la línea de paso',
+      });
+      error.mockRestore();
+    });
+
+    it('las lecturas de cámara incluyen guardianPassageLine (la entidad completa)', async () => {
+      rows[0].guardianPassageLine = { ...LINE };
+
+      const one = await service.findOne(CAM_A);
+
+      expect(one.guardianPassageLine).toEqual(LINE);
+    });
   });
 
   describe('lprSettings (plan LPR por cámara, F2)', () => {

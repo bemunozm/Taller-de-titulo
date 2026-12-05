@@ -100,10 +100,12 @@ function cutoff(param: string): string {
 
 export type SetBasedCategory =
   | 'anomalyImages'
+  | 'pedestrianPassageImages'
   | 'visits'
   | 'conciergeSessions'
   | 'visitorVehicles'
   | 'anomalies'
+  | 'pedestrianPassages'
   | 'notifications'
   | 'pendingActions'
   | 'auditLogs'
@@ -160,6 +162,19 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     set: '"snapshotJpegB64" = NULL',
   },
   {
+    // Bitácora peatonal: la foto del cuadro vence junto con las demás
+    // imágenes (la fila sigue hasta RETENTION_ANOMALIES_DAYS).
+    category: 'pedestrianPassageImages',
+    kind: 'personal',
+    action: 'purge-images',
+    period: 'RETENTION_IMAGES_DAYS',
+    table: 'pedestrian_passages',
+    where: `"snapshotJpegB64" IS NOT NULL AND "crossedAt" < ${cutoff('$1')}`,
+    params: DAYS_PARAM,
+    orderBy: '"crossedAt"',
+    set: '"snapshotJpegB64" = NULL',
+  },
+  {
     category: 'visits',
     kind: 'personal',
     action: 'anonymize',
@@ -205,6 +220,18 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     where: `"timestamp" < ${cutoff('$1')}`,
     params: DAYS_PARAM,
     orderBy: '"timestamp"',
+  },
+  {
+    // Bitácora peatonal: la fila (sin foto desde RETENTION_IMAGES_DAYS) se
+    // borra con el mismo plazo que las anomalías.
+    category: 'pedestrianPassages',
+    kind: 'personal',
+    action: 'delete',
+    period: 'RETENTION_ANOMALIES_DAYS',
+    table: 'pedestrian_passages',
+    where: `"crossedAt" < ${cutoff('$1')}`,
+    params: DAYS_PARAM,
+    orderBy: '"crossedAt"',
   },
   {
     category: 'notifications',

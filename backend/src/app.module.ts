@@ -35,6 +35,7 @@ import { LogsModule } from './logs/logs.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { HubModule } from './hub/hub.module';
 import { AnomaliesModule } from './anomalies/anomalies.module';
+import { PedestrianPassagesModule } from './pedestrian-passages/pedestrian-passages.module';
 import { TenantModule } from './common/tenant/tenant.module';
 import { OnboardingModule } from './onboarding/onboarding.module';
 import { AgentModule } from './agent/agent.module';
@@ -102,6 +103,8 @@ import { PrivacyModule } from './privacy/privacy.module';
     DashboardModule,
     HubModule,
     AnomaliesModule,
+    // Bitácora peatonal del Guardián: tabla propia, fuera del canal de anomalías.
+    PedestrianPassagesModule,
     OnboardingModule,
     AgentModule,
     // Fase 4 · P7.R: retención diaria y supresión (Ley 21.719).

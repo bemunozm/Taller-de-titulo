@@ -14,6 +14,7 @@ import { CreateCameraDto } from './dto/create-camera.dto';
 import { UpdateCameraDto } from './dto/update-camera.dto';
 import { UpdateGuardianZonesDto } from './dto/update-guardian-zones.dto';
 import { UpdateLprSettingsDto } from './dto/lpr-settings.dto';
+import { UpdateGuardianPassageLineDto } from './dto/update-guardian-passage-line.dto';
 import {
   ApiTags,
   ApiBearerAuth,
@@ -355,6 +356,39 @@ export class CamerasController {
     @Body() dto: UpdateGuardianZonesDto,
   ) {
     return this.camerasService.updateGuardianZones(id, dto.zones);
+  }
+
+  // Bitácora peatonal del Guardián: línea de paso sobre la puerta (contrato
+  // `contracts/pedestrian-passage.json`). Misma política que las zonas
+  // (`cameras.update`, auditado, acotado al condominio).
+  @Patch(':id/guardian-passage-line')
+  @RequirePermissions('cameras.update')
+  @Auditable({
+    module: AuditModule.CAMERAS,
+    action: AuditAction.UPDATE,
+    entityType: 'Camera',
+    description: 'Línea de paso de la bitácora peatonal actualizada',
+    captureResponse: true,
+  })
+  @ApiOperation({
+    summary: 'Fijar o quitar la línea de paso de la bitácora peatonal',
+    description:
+      'Reemplaza la línea de paso (coordenadas normalizadas 0..1, largo mínimo 0.05, exitSide = lado que queda AFUERA del condominio); `{ "passageLine": null }` la quita y la cámara deja de llevar bitácora. El worker Guardián la recoge por pull, sin reiniciar. Requiere "cameras.update".',
+  })
+  @ApiParam({ name: 'id', description: 'ID único de la cámara' })
+  @ApiBody({ type: UpdateGuardianPassageLineDto })
+  @ApiBadRequestResponse({
+    description:
+      'passageLine ausente, línea mal formada (coordenadas fuera de 0..1, largo < 0.05, exitSide inválido), propiedad desconocida o id no UUID',
+  })
+  @ApiNotFoundResponse({
+    description: 'Cámara inexistente o de otro condominio',
+  })
+  async updateGuardianPassageLine(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateGuardianPassageLineDto,
+  ) {
+    return this.camerasService.updateGuardianPassageLine(id, dto.passageLine);
   }
 
   @Get(':id/lpr-settings')

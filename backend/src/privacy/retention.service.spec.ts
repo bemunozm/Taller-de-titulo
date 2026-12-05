@@ -140,11 +140,13 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
     expect(Object.keys(summary.categories)).toEqual([
       'detectionImages',
       'anomalyImages',
+      'pedestrianPassageImages',
       'visits',
       'conciergeSessions',
       'visitorVehicles',
       'detections',
       'anomalies',
+      'pedestrianPassages',
       'notifications',
       'pendingActions',
       'auditLogs',
@@ -171,6 +173,9 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
     expect(daysOf('anomalyImages')).toBe(15);
     expect(daysOf('auditLogs')).toBe(730);
     expect(daysOf('anomalies')).toBe(90);
+    // Bitácora peatonal: reutiliza los plazos de imágenes y de anomalías.
+    expect(daysOf('pedestrianPassageImages')).toBe(15);
+    expect(daysOf('pedestrianPassages')).toBe(90);
     expect(daysOf('notifications')).toBe(90);
     expect(daysOf('pendingActions')).toBe(90);
     expect(daysOf('systemLogs')).toBe(30);

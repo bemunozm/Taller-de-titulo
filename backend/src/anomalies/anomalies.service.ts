@@ -669,6 +669,9 @@ export class AnomaliesService
         id: camera.id,
         enableGuardian: camera.enableGuardian,
         guardianZones: camera.guardianZones || [],
+        // Bitácora peatonal (contracts/pedestrian-passage.json): la línea de
+        // paso o null = la cámara no lleva bitácora.
+        passageLine: camera.guardianPassageLine ?? null,
       };
     } catch (error) {
       if (error instanceof HttpException) throw error;

@@ -11,11 +11,11 @@ Diseño y plazos: `docs/modulos/privacidad-ley-21719.md` §3 (retención) y §4 
 
 | Categoría | Acción | Plazo |
 |---|---|---|
-| `detectionImages`, `anomalyImages` | Borra la imagen; la fila sigue. El frame de nuestro Cloudinary también se borra. | `RETENTION_IMAGES_DAYS`, o de inmediato si la detección ya está anonimizada |
+| `detectionImages`, `anomalyImages`, `pedestrianPassageImages` | Borra la imagen; la fila sigue. El frame de nuestro Cloudinary también se borra. | `RETENTION_IMAGES_DAYS`, o de inmediato si la detección ya está anonimizada |
 | `visits`, `conciergeSessions` | Anonimiza. La visita suelta su vehículo (`vehicleId = NULL`). | `RETENTION_VISITS_DAYS` desde el cierre: `COALESCE(exitTime, LEAST(validUntil, updatedAt))` |
 | `visitorVehicles` | Borra los vehículos de visita sin dueño que ninguna visita usa. | `RETENTION_VISITS_DAYS` desde `updatedAt` |
 | `detections` | Anonimiza la patente, el residente y el motivo de sus intentos. | `RETENTION_ACCESS_LOG_DAYS` |
-| `anomalies`, `notifications`, `pendingActions` (todas), `auditLogs` | Borra. | Su `RETENTION_*_DAYS` |
+| `anomalies`, `pedestrianPassages` (bitácora peatonal), `notifications`, `pendingActions` (todas), `auditLogs` | Borra. | Su `RETENTION_*_DAYS` (los pasos peatonales usan `RETENTION_ANOMALIES_DAYS`) |
 | `disabledUsers` | Anonimiza la cuenta, borra sus vehículos y la foto de Cloudinary. | `RETENTION_DISABLED_USERS_DAYS` desde la baja |
 | `systemLogs`, `authSessions`, `authVerifications`, `authRateLimits` | Borra (limpieza técnica). | `RETENTION_SYSTEM_LOGS_DAYS`, vencimiento propio y 1 día |
 

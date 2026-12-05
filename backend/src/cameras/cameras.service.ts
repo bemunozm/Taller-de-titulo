@@ -11,10 +11,15 @@ import { In, Repository } from 'typeorm';
 import { CreateCameraDto } from './dto/create-camera.dto';
 import { UpdateCameraDto } from './dto/update-camera.dto';
 import {
+  toStoredDirectionLine,
   toStoredLprSettings,
   type LprSettingsDto,
 } from './dto/lpr-settings.dto';
-import type { LprSettings, WorkerLprSettingsView } from './lpr-settings';
+import type {
+  LprDirectionLine,
+  LprSettings,
+  WorkerLprSettingsView,
+} from './lpr-settings';
 import { Camera } from './entities/camera.entity';
 import {
   normalizeGuardianZones,
@@ -1049,6 +1054,42 @@ export class CamerasService {
       );
       throw new InternalServerErrorException(
         'Error al guardar las zonas de intrusión',
+      );
+    }
+  }
+
+  /**
+   * Fija (o quita, con `null`) la línea de paso de la bitácora peatonal del
+   * Guardián en una cámara del condominio del actor (otra o inexistente: 404).
+   * `passageLine` llega validado por `UpdateGuardianPassageLineDto` (misma
+   * validación que `directionLine`); se guarda como JSON plano. NO notifica
+   * al worker manager: el worker Guardián recoge la línea por pull en
+   * `GET /anomalies/cameras/:id/zones`.
+   */
+  async updateGuardianPassageLine(
+    cameraId: string,
+    passageLine: LprDirectionLine | null,
+  ) {
+    const camera = await this.loadScopedOrFail(cameraId);
+    camera.guardianPassageLine = passageLine
+      ? toStoredDirectionLine(passageLine)
+      : null;
+    try {
+      const updated = await this.cameraRepository.save(camera);
+      this.logger.log(
+        `Línea de paso de la bitácora peatonal ${updated.guardianPassageLine ? 'actualizada' : 'quitada'} en la cámara ${camera.name} (${camera.id})`,
+      );
+      return {
+        id: updated.id,
+        name: updated.name,
+        guardianPassageLine: updated.guardianPassageLine,
+      };
+    } catch (error) {
+      this.logger.error(
+        `Error al guardar la línea de paso de la cámara ${cameraId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw new InternalServerErrorException(
+        'Error al guardar la línea de paso',
       );
     }
   }

@@ -1,0 +1,42 @@
+{
+  "description": "Bitácora peatonal del Guardián. Contrato compartido por el worker (lpr/), el backend y el frontend; cada lado lo prueba contra este archivo. Un paso = una persona seguida cuyo recorrido (pies) cruza la línea de paso de la cámara. No identifica personas y no pasa por la IA.",
+  "passageLine": {
+    "description": "Camera.guardianPassageLine (jsonb, null = sin bitácora). Misma forma y reglas que lprSettings.directionLine (contracts/direction-line.cases.json): coordenadas normalizadas 0-1, largo mínimo 0.05, exitSide = lado de la línea (mirando de `from` a `to`) que queda AFUERA del condominio: cruzar HACIA ese lado es `exit`, cruzar desde él es `entry`.",
+    "example": { "from": { "x": 0.30, "y": 0.60 }, "to": { "x": 0.70, "y": 0.60 }, "exitSide": "left" }
+  },
+  "workerConfig": {
+    "description": "GET /anomalies/cameras/:id/zones (API key de servicio) suma la clave `passageLine` (objeto o null) a su respuesta actual.",
+    "example": { "id": "cam-uuid", "enableGuardian": true, "guardianZones": [], "passageLine": null }
+  },
+  "ingest": {
+    "description": "POST /pedestrian-passages (API key de servicio, header x-api-key). Responde 201 { id }. Rechaza con 400 claves desconocidas (forbidNonWhitelisted) y con 403 una cámara ajena al condominio de la key.",
+    "keys": ["cameraId", "direction", "crossedAt", "trackId", "confidence", "snapshot_jpeg_b64"],
+    "required": ["cameraId", "direction", "crossedAt"],
+    "directions": ["entry", "exit"],
+    "example": {
+      "cameraId": "cam-uuid",
+      "direction": "entry",
+      "crossedAt": 1796420000000,
+      "trackId": 12,
+      "confidence": 0.87,
+      "snapshot_jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q=="
+    },
+    "rules": {
+      "crossedAt": "milisegundos desde epoch (entero)",
+      "trackId": "entero 0..2147483647, opcional",
+      "confidence": "número 0..1, opcional",
+      "snapshot_jpeg_b64": "JPEG en base64 sin prefijo data:, opcional"
+    }
+  },
+  "read": {
+    "description": "Sesión humana, mismos permisos y alcance por condominio que GET /anomalies. La foto viaja SOLO en el detalle.",
+    "list": "GET /pedestrian-passages — misma paginación y nombres de query que GET /anomalies, más los filtros cameraId, direction, from, to (ISO 8601)",
+    "listItem": { "id": "uuid", "cameraId": "cam-uuid", "cameraName": "Acceso HD", "direction": "entry", "crossedAt": "2026-12-04T23:40:00.000Z" },
+    "detail": "GET /pedestrian-passages/:id — listItem + snapshotJpegB64 (string o null)",
+    "stats": "GET /pedestrian-passages/stats?from=ISO&to=ISO[&cameraId=] -> { entries: number, exits: number }"
+  },
+  "configWrite": {
+    "description": "PATCH /cameras/:id/guardian-passage-line, permiso cameras.update, auditado. Las lecturas de cámara incluyen guardianPassageLine.",
+    "body": { "passageLine": "objeto passageLine o null" }
+  }
+}

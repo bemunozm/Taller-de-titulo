@@ -38,12 +38,14 @@ import {
   verifyServiceApiKey,
 } from '../../auth/service-api-key.verification';
 import { DetectionsController } from '../../detections/detections.controller';
+import { PedestrianPassagesController } from '../../pedestrian-passages/pedestrian-passages.controller';
 import {
   bodyErrorResponse,
   createBodyParserMiddleware,
   isLargeBodyRoute,
   LARGE_BODY_ROUTES,
   largeBodyApiKey,
+  PEDESTRIAN_PASSAGE_BODY_LIMIT,
 } from './body-limits';
 
 // `DetectionsController` arrastra el AI SDK (ESM-only) por sus imports: no
@@ -134,6 +136,15 @@ class FakeRoutesController {
   @Post('anomalies')
   @UseGuards(ServiceApiKeyGuard)
   ingestAnomaly(
+    @Body() body: Record<string, unknown>,
+    @Req() req: ServiceKeyRequest,
+  ) {
+    return ingestionResponse(body, req);
+  }
+
+  @Post('pedestrian-passages')
+  @UseGuards(ServiceApiKeyGuard)
+  ingestPedestrianPassage(
     @Body() body: Record<string, unknown>,
     @Req() req: ServiceKeyRequest,
   ) {
@@ -380,6 +391,61 @@ describe('Límites del body (Fase 4 · P7 / P9)', () => {
     });
   });
 
+  describe('bitácora peatonal: 1 MB con API key VERIFICADA', () => {
+    const PATH = '/api/v1/pedestrian-passages';
+
+    it('el límite de la ruta es 1 MB (mucho menor que el de la ingesta del LPR)', () => {
+      expect(PEDESTRIAN_PASSAGE_BODY_LIMIT).toBe('1mb');
+    });
+
+    it('acepta ~800 KB (foto en base64) y verifica la key UNA vez', async () => {
+      const response = await post(PATH)
+        .set('x-api-key', VALID_KEY)
+        .send({ cameraId: 'cam-1', snapshot_jpeg_b64: 'A'.repeat(800 * KB) });
+
+      expect(response.status).toBe(201);
+      expect(response.body).toEqual({ keys: 2, organizationId: ORG_A });
+      expect(verifyApiKey).toHaveBeenCalledTimes(1);
+    });
+
+    it('con 2 MB (cabe en la ingesta del LPR, no acá): 413', async () => {
+      const response = await post(PATH)
+        .set('x-api-key', VALID_KEY)
+        .send({ snapshot_jpeg_b64: 'A'.repeat(2 * MB) });
+
+      expect(response.status).toBe(413);
+      expect(response.body).toMatchObject({ statusCode: 413 });
+      expect(verifyApiKey).toHaveBeenCalledTimes(1);
+    });
+
+    it('sin x-api-key usa los 100 kb generales (sin verificar nada)', async () => {
+      const response = await post(PATH).send(bodyOf(150 * KB));
+
+      expect(response.status).toBe(413);
+      expect(verifyApiKey).not.toHaveBeenCalled();
+    });
+
+    it('x-api-key inválida con 800 KB: 401 sin parsear el body', async () => {
+      const response = await post(PATH)
+        .set('x-api-key', 'a')
+        .send({ snapshot_jpeg_b64: 'A'.repeat(800 * KB) });
+
+      expect(response.status).toBe(401);
+      expect(lastBodyParsed).toBe(false);
+      expect(verifyApiKey).toHaveBeenCalledTimes(1);
+    });
+
+    it('dueño sin membresía: el guard sigue mandando (403)', async () => {
+      query.mockResolvedValue([]);
+
+      const response = await post(PATH)
+        .set('x-api-key', VALID_KEY)
+        .send({ snapshot_jpeg_b64: 'A'.repeat(500 * KB) });
+
+      expect(response.status).toBe(403);
+    });
+  });
+
   describe('key inválida o error al verificar: 401 SIN parsear el body', () => {
     it.each(['/api/v1/detections/plates', '/api/v1/anomalies'])(
       '%s con x-api-key inválida y 2 MB: 401, body sin leer, una verificación',
@@ -530,6 +596,10 @@ describe('isLargeBodyRoute / largeBodyApiKey', () => {
     ['POST', '/api/v1/detections/plates', true],
     ['POST', '/api/v1/anomalies', true],
     ['POST', '/api/v1/anomalies/', true],
+    ['POST', '/api/v1/pedestrian-passages', true],
+    ['POST', '/api/v1/Pedestrian-Passages/?x=1', true],
+    ['GET', '/api/v1/pedestrian-passages', false],
+    ['POST', '/api/v1/pedestrian-passages/stats', false],
     ['POST', '/api/v1/Anomalies?x=1', true],
     ['post', '/api/v1/detections/plates', true],
     ['PUT', '/api/v1/detections/plates', false],
@@ -572,6 +642,7 @@ describe('isLargeBodyRoute / largeBodyApiKey', () => {
     const handlers: Array<[object, string, string]> = [
       [DetectionsController, 'detections', 'createDetection'],
       [AnomaliesController, 'anomalies', 'handleAnomaly'],
+      [PedestrianPassagesController, 'pedestrian-passages', 'createPassage'],
     ];
     const found = handlers.map(([controller, prefix, method]) => {
       const handler = Object.getOwnPropertyDescriptor(

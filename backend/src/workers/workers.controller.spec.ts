@@ -38,6 +38,7 @@ function camera(overrides: Partial<Camera>): Camera {
     enableLpr: true,
     enableGuardian: false,
     guardianZones: [],
+    guardianPassageLine: null,
     lprSettings: null,
     active: true,
     roles: [],

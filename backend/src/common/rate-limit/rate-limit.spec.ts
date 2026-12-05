@@ -9,6 +9,8 @@ import { DigitalConciergeController } from '../../digital-concierge/digital-conc
 import { MediamtxAuthController } from '../../mediamtx/auth/mediamtx-auth.controller';
 import { AccessControlController } from '../../hub/access-control.controller';
 import { PrivacyController } from '../../privacy/privacy.controller';
+import { PedestrianPassagesController } from '../../pedestrian-passages/pedestrian-passages.controller';
+import { ServiceApiKeyGuard } from '../../auth/guards/service-api-key.guard';
 import {
   DEFAULT_THROTTLER_NAME,
   RATE_LIMIT_POLICIES,
@@ -174,6 +176,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'manualOpen',
       'access-manual-open',
     ],
+    [
+      'POST /pedestrian-passages',
+      PedestrianPassagesController,
+      'createPassage',
+      'pedestrian-passage-ingest',
+    ],
   ];
 
   /** Controllers con rutas limitadas (y donde se buscan rutas sin declarar). */
@@ -187,9 +195,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     MediamtxAuthController,
     PrivacyController,
     AccessControlController,
+    PedestrianPassagesController,
   ];
 
-  it('exactamente estas 22 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 23 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -208,7 +217,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(22);
+    expect(limited).toHaveLength(23);
   });
 
   it.each(ROUTES)(
@@ -255,7 +264,16 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'privacy-data-export': { limit: 5, ttl: 60 * minute },
       'privacy-erasure': { limit: 20, ttl: 60 * minute },
       'access-manual-open': { limit: 6, ttl: minute },
+      'pedestrian-passage-ingest': { limit: 60, ttl: minute },
     });
+  });
+
+  it('POST /pedestrian-passages: ServiceApiKeyGuard corre ANTES del throttler (cuenta por API key)', () => {
+    const guards = methodGuards(
+      handlerOf(PedestrianPassagesController, 'createPassage'),
+    );
+
+    expect(guards).toEqual([ServiceApiKeyGuard, VigiliaThrottlerGuard]);
   });
 
   it('un solo throttler registrado (default): no se apilan límites', () => {
@@ -279,6 +297,24 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       expect(rateLimitTracker({ user: { id: 'user-1' }, ip: '10.0.0.1' })).toBe(
         'user:user-1',
       );
+    });
+
+    it('API key de servicio verificada -> key:<keyId> (gana sobre la IP; el usuario y el hub, sobre la key)', () => {
+      expect(
+        rateLimitTracker({
+          serviceKey: { keyId: 'key-1', organizationId: 'o', ownerUserId: 'u' },
+          ip: '10.0.0.1',
+        }),
+      ).toBe('key:key-1');
+      expect(
+        rateLimitTracker({
+          serviceKey: { keyId: 'key-1' },
+          user: { id: 'user-1' },
+        }),
+      ).toBe('user:user-1');
+      expect(
+        rateLimitTracker({ serviceKey: { keyId: '' }, ip: '10.0.0.1' }),
+      ).toBe('ip:10.0.0.1');
     });
 
     it('sin identidad -> ip:<req.ip>', () => {

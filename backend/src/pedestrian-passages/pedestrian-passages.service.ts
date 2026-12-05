@@ -1,0 +1,276 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import {
+  Between,
+  In,
+  LessThanOrEqual,
+  MoreThanOrEqual,
+  Repository,
+  type FindOperator,
+  type FindOptionsSelect,
+  type FindOptionsWhere,
+} from 'typeorm';
+import { Camera } from '../cameras/entities/camera.entity';
+import {
+  canViewWholeCondominium,
+  type TenantActor,
+} from '../common/tenant/tenant-actor';
+import { scopeWhere } from '../common/tenant/tenant-context.util';
+import type { CreatePedestrianPassageDto } from './dto/create-pedestrian-passage.dto';
+import {
+  DEFAULT_PASSAGES_LIMIT,
+  MAX_PASSAGES_LIMIT,
+  type ListPedestrianPassagesQueryDto,
+  type PedestrianPassageStatsQueryDto,
+} from './dto/list-pedestrian-passages-query.dto';
+import { PedestrianPassage } from './entities/pedestrian-passage.entity';
+import type {
+  PedestrianPassageDetail,
+  PedestrianPassageListItem,
+  PedestrianPassagePage,
+  PedestrianPassageStats,
+} from './pedestrian-passage.types';
+
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/** Sufijo con el que el worker manager distingue el worker Guardián de una cámara. */
+const GUARDIAN_WORKER_SUFFIX = /_guardia$/;
+
+/** Columnas de un paso SIN la foto (listados). */
+const PASSAGE_SUMMARY_SELECT: FindOptionsSelect<PedestrianPassage> = {
+  id: true,
+  organizationId: true,
+  cameraId: true,
+  direction: true,
+  crossedAt: true,
+};
+
+/**
+ * Bitácora peatonal del Guardián: ingesta del worker (API key de servicio) y
+ * lectura de la UI (sesión humana).
+ *
+ * Esto NO es el canal de anomalías, y por eso el servicio no inyecta
+ * `VisionAnalysisService` ni `NotificationsGateway`: un paso no pasa por la
+ * IA (no consume el presupuesto de visión), no se emite por WebSocket y no
+ * genera notificaciones. Tampoco identifica personas.
+ */
+@Injectable()
+export class PedestrianPassagesService {
+  private readonly logger = new Logger(PedestrianPassagesService.name);
+
+  constructor(
+    @InjectRepository(PedestrianPassage)
+    private readonly passagesRepository: Repository<PedestrianPassage>,
+    @InjectRepository(Camera)
+    private readonly cameraRepository: Repository<Camera>,
+  ) {}
+
+  /**
+   * Resuelve la cámara del paso (UUID o mountPath, con o sin `_guardia`)
+   * ACOTADA al condominio de la API key: la cámara de otro condominio, la
+   * inexistente y la legacy sin condominio responden igual (403, sin revelar
+   * qué cámaras existen en otros condominios). Devuelve solo el id real.
+   */
+  private async resolveCameraId(
+    rawCameraId: string,
+    keyOrganizationId: string,
+  ): Promise<string> {
+    const cleanId = rawCameraId.replace(GUARDIAN_WORKER_SUFFIX, '');
+    const where: FindOptionsWhere<Camera>[] = [];
+    if (UUID_PATTERN.test(cleanId)) {
+      where.push({ id: cleanId, organizationId: keyOrganizationId });
+    }
+    where.push({ mountPath: cleanId, organizationId: keyOrganizationId });
+
+    // Solo el id: la entidad Camera trae la URL RTSP cifrada.
+    const camera = await this.cameraRepository.findOne({
+      where,
+      select: { id: true, organizationId: true },
+    });
+    if (!camera || camera.organizationId !== keyOrganizationId) {
+      this.logger.warn(
+        `Paso peatonal rechazado: la cámara ${rawCameraId} no pertenece al condominio de la API key`,
+      );
+      throw new ForbiddenException(
+        'La cámara no pertenece al condominio de la API key de servicio',
+      );
+    }
+    return camera.id;
+  }
+
+  /**
+   * `POST /pedestrian-passages`: guarda un paso. `cameraId` llega como UUID o
+   * como mountPath y se guarda SIEMPRE el id real de la cámara. La cámara debe
+   * ser del condominio de la key (si no, 403 y no se guarda nada). `crossedAt`
+   * (ms epoch, ya validado por el DTO) se guarda como `timestamptz`.
+   */
+  async createPassage(
+    dto: CreatePedestrianPassageDto,
+    keyOrganizationId: string,
+  ): Promise<{ id: string }> {
+    const cameraId = await this.resolveCameraId(
+      dto.cameraId,
+      keyOrganizationId,
+    );
+
+    const passage = this.passagesRepository.create({
+      organizationId: keyOrganizationId,
+      cameraId,
+      direction: dto.direction,
+      crossedAt: new Date(dto.crossedAt),
+      trackId: dto.trackId ?? null,
+      confidence: dto.confidence ?? null,
+      snapshotJpegB64: dto.snapshot_jpeg_b64 ?? null,
+    });
+    const saved = await this.passagesRepository.save(passage);
+    this.logger.debug(
+      `Paso peatonal ${saved.direction} registrado en la cámara ${cameraId}`,
+    );
+    return { id: saved.id };
+  }
+
+  /**
+   * `GET /pedestrian-passages` (sesión humana): una página de pasos del
+   * condominio del actor (super-admin: de todos), del más nuevo al más
+   * antiguo, SIN foto. Misma paginación que `GET /anomalies`. Es la bitácora
+   * de TODO el condominio: un actor sin `condominium.view-all` (el Residente)
+   * o sin condominio recibe una página vacía.
+   */
+  async findAllForActor(
+    actor: TenantActor,
+    query: ListPedestrianPassagesQueryDto = {},
+  ): Promise<PedestrianPassagePage> {
+    if (!canViewWholeCondominium(actor)) {
+      return { items: [], total: 0 };
+    }
+    const filters: FindOptionsWhere<PedestrianPassage> = {};
+    if (query.cameraId) filters.cameraId = query.cameraId;
+    if (query.direction) filters.direction = query.direction;
+    const crossedAt = crossedAtFilter(query.from, query.to);
+    if (crossedAt) filters.crossedAt = crossedAt;
+
+    const [rows, total] = await this.passagesRepository.findAndCount({
+      select: PASSAGE_SUMMARY_SELECT,
+      where: scopeWhere(filters, actor),
+      order: { crossedAt: 'DESC', id: 'DESC' },
+      take: Math.min(query.limit ?? DEFAULT_PASSAGES_LIMIT, MAX_PASSAGES_LIMIT),
+      skip: query.offset ?? 0,
+    });
+    const names = await this.cameraNames(rows.map((row) => row.cameraId));
+    return {
+      items: rows.map((row) => toListItem(row, names)),
+      total,
+    };
+  }
+
+  /**
+   * `GET /pedestrian-passages/:id`: un paso CON su foto (`snapshotJpegB64`).
+   * Misma política que el listado: del condominio del actor (super-admin: de
+   * cualquiera) y solo para quien ve el condominio completo. Ajeno,
+   * inexistente o sin ese permiso: 404 (no revela qué ids existen).
+   */
+  async findOneForActor(
+    id: string,
+    actor: TenantActor,
+  ): Promise<PedestrianPassageDetail> {
+    if (!canViewWholeCondominium(actor)) {
+      throw new NotFoundException('Paso peatonal no encontrado');
+    }
+    const passage = await this.passagesRepository.findOne({
+      where: scopeWhere<FindOptionsWhere<PedestrianPassage>>({ id }, actor),
+    });
+    if (!passage) {
+      throw new NotFoundException('Paso peatonal no encontrado');
+    }
+    const names = await this.cameraNames([passage.cameraId]);
+    return {
+      ...toListItem(passage, names),
+      snapshotJpegB64: passage.snapshotJpegB64 ?? null,
+    };
+  }
+
+  /**
+   * `GET /pedestrian-passages/stats`: cuántas entradas y salidas hubo entre
+   * `from` y `to` (ambos inclusive), opcionalmente de una cámara. Mismo alcance
+   * que el listado (sin `condominium.view-all`: ceros).
+   */
+  async statsForActor(
+    actor: TenantActor,
+    query: PedestrianPassageStatsQueryDto,
+  ): Promise<PedestrianPassageStats> {
+    if (!canViewWholeCondominium(actor)) {
+      return { entries: 0, exits: 0 };
+    }
+    const crossedAt = crossedAtFilter(query.from, query.to);
+    const base: FindOptionsWhere<PedestrianPassage> = {};
+    if (crossedAt) base.crossedAt = crossedAt;
+    if (query.cameraId) base.cameraId = query.cameraId;
+
+    const [entries, exits] = await Promise.all([
+      this.passagesRepository.count({
+        where: scopeWhere({ ...base, direction: 'entry' as const }, actor),
+      }),
+      this.passagesRepository.count({
+        where: scopeWhere({ ...base, direction: 'exit' as const }, actor),
+      }),
+    ]);
+    return { entries, exits };
+  }
+
+  /** Nombres actuales de las cámaras (id -> nombre), en una sola consulta. */
+  private async cameraNames(
+    cameraIds: readonly string[],
+  ): Promise<Map<string, string>> {
+    const unique = [...new Set(cameraIds)];
+    if (unique.length === 0) return new Map();
+    const cameras = await this.cameraRepository.find({
+      where: { id: In(unique) },
+      select: { id: true, name: true },
+    });
+    return new Map(cameras.map((camera) => [camera.id, camera.name]));
+  }
+}
+
+function toListItem(
+  passage: Pick<
+    PedestrianPassage,
+    'id' | 'cameraId' | 'direction' | 'crossedAt'
+  >,
+  names: ReadonlyMap<string, string>,
+): PedestrianPassageListItem {
+  return {
+    id: passage.id,
+    cameraId: passage.cameraId,
+    cameraName: names.get(passage.cameraId) ?? null,
+    direction: passage.direction,
+    crossedAt: new Date(passage.crossedAt).toISOString(),
+  };
+}
+
+/**
+ * Filtro de `crossedAt` desde `from`/`to` (ISO ya validados por el DTO; ambos
+ * extremos inclusive). `from` mayor que `to` -> 400.
+ */
+function crossedAtFilter(
+  from: string | undefined,
+  to: string | undefined,
+): FindOperator<Date> | undefined {
+  const fromDate = from ? new Date(from) : undefined;
+  const toDate = to ? new Date(to) : undefined;
+  if (fromDate && toDate) {
+    if (fromDate.getTime() > toDate.getTime()) {
+      throw new BadRequestException('from no puede ser posterior a to');
+    }
+    return Between(fromDate, toDate);
+  }
+  if (fromDate) return MoreThanOrEqual(fromDate);
+  if (toDate) return LessThanOrEqual(toDate);
+  return undefined;
+}
