@@ -112,12 +112,18 @@ import { PrivacyPolicyView } from "./views/PrivacyPolicyView";
 import ShareFeedbackView from "./views/ShareFeedbackView";
 import LandingPage from "./views/LandingPage";
 import { PRIVACY_POLICY_ROUTE } from "@/helpers/privacyPolicy";
+import { homePathFor } from "@/helpers/homePath";
+import { HomeRedirect } from "@/components/auth/HomeRedirect";
 
 export default function Router() {
+  // Destino de "Inicio" y del logo: el panel del usuario (landing si no hay sesión).
+  const { data: user } = useAuth()
+  const homePath = homePathFor(user)
+
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/" element={<LandingPage />} />
+        <Route path="/" element={<HomeRedirect><LandingPage /></HomeRedirect>} />
 
         {/*
           Política de privacidad: PÚBLICA (art. 14 ter, Ley 21.719). Va fuera
@@ -137,7 +143,7 @@ export default function Router() {
                     />
                   </div>
                   <NavbarSection className="max-lg:hidden">
-                    <NavbarItem href="/">Inicio</NavbarItem>
+                    <NavbarItem href={homePath}>Inicio</NavbarItem>
                   
                     
                     <Protected permission="vehicles.read">
@@ -198,7 +204,7 @@ export default function Router() {
                 <Sidebar>
                   <SidebarHeader>
                     <div className="flex justify-center lg:justify-start">
-                      <SidebarItem href="/" className="lg:mb-2.5">
+                      <SidebarItem href={homePath} className="lg:mb-2.5">
                         <img 
                           src="/logo-fondo-oscuro.png" 
                           alt="Logo" 
@@ -209,7 +215,7 @@ export default function Router() {
                   </SidebarHeader>
                   <SidebarBody>
                     <SidebarSection>
-                      <SidebarItem href="/">Inicio</SidebarItem>
+                      <SidebarItem href={homePath}>Inicio</SidebarItem>
                       
                       <Protected permission="admin.dashboard">
                         <SidebarItem href="/dashboard">Dashboard Admin</SidebarItem>
