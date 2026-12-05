@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { ReactElement } from 'react'
+import clsx from 'clsx'
 import { BellIcon } from '@heroicons/react/20/solid'
 import { 
   UserIcon, 
@@ -16,7 +17,6 @@ import {
   DropdownButton, 
   DropdownMenu,
 } from '@/components/ui/Dropdown'
-import { NavbarItem } from '@/components/ui/Navbar'
 import { NotificationDetailModal } from '@/components/NotificationDetailModal'
 import type { AppNotification } from '@/types/index'
 
@@ -126,10 +126,23 @@ export function NotificationBell() {
   return (
     <>
       <Dropdown>
-        <DropdownButton as={NavbarItem} aria-label="Notificaciones">
-          <BellIcon data-slot="icon" />
+        <DropdownButton
+          as="button"
+          type="button"
+          aria-label={unreadCount > 0 ? `Notificaciones, ${unreadCount} sin leer` : 'Notificaciones'}
+          className={clsx(
+            'relative inline-flex size-11 items-center justify-center rounded-lg text-fg-muted sm:size-10',
+            'transition-[background-color,color,scale] duration-150 ease-(--ease-out) active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100',
+            'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+            'pointer-fine:hover:bg-surface-2 pointer-fine:hover:text-fg data-open:bg-surface-2 data-open:text-fg',
+          )}
+        >
+          <BellIcon aria-hidden="true" className="size-5" />
           {unreadCount > 0 && (
-            <span className="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-[11px] font-semibold text-white ring-2 ring-white dark:ring-zinc-900">
+            <span
+              aria-hidden="true"
+              className="absolute top-0.5 right-0.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-danger px-1 text-[11px] font-semibold text-bg ring-2 ring-surface"
+            >
               {unreadCount > 9 ? '9+' : unreadCount}
             </span>
           )}

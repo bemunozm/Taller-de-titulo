@@ -2,25 +2,137 @@
 @import url("https://fonts.googleapis.com/css2?family=Outfit:wght@100..900&family=Geist+Mono:wght@100..900&display=swap");
 
 /*
- * `dark:` sigue al tema del sistema, salvo en el kiosko: `useKioskDocumentMode`
- * le pone `kiosk-dark` al <html> (también cubre los diálogos, que se montan
- * fuera del árbol de la vista) y ahí el tema oscuro queda forzado.
+ * `dark:` depende de una clase en <html>, no de `prefers-color-scheme`:
+ * - `.dark`: tema oscuro resuelto por `useTheme` (preferencia del usuario o,
+ *   en modo "sistema", la del dispositivo). El script de `index.html` la pone
+ *   antes del primer render.
+ * - `.kiosk-dark`: `useKioskDocumentMode` la pone en <html> mientras el kiosko
+ *   está montado y fuerza el oscuro sin leer la preferencia del usuario.
+ * Ambas van en <html>, así que también cubren los diálogos, que se montan
+ * fuera del árbol de la vista.
  */
-@custom-variant dark {
-  @media (prefers-color-scheme: dark) {
-    @slot;
-  }
-  &:where(.kiosk-dark, .kiosk-dark *) {
-    @slot;
-  }
+@custom-variant dark (&:where(.dark, .dark *, .kiosk-dark, .kiosk-dark *));
+
+/*
+ * Tokens de color semánticos. Los valores viven en variables `--c-*` (claro en
+ * :root, oscuro en `.dark` y `.kiosk-dark`) y `@theme inline` las expone como
+ * utilidades: `bg-surface`, `text-fg-muted`, `border-border`, `bg-brand`, etc.
+ * Con `inline`, la utilidad apunta a la variable `--c-*`, por lo que cambia
+ * con la clase de <html> sin necesidad del prefijo `dark:`.
+ */
+:root {
+  --c-bg: #f4f7fa;
+  --c-surface: #ffffff;
+  --c-surface-2: #e6edf3;
+  --c-border: #d5dee7;
+  --c-fg: #0b1f33;
+  --c-fg-muted: #4a5b6e;
+  --c-brand: #1fb6f2;
+  --c-brand-hover: #45c4f6;
+  --c-brand-active: #129fd8;
+  --c-brand-fg: #06223b;
+  --c-accent: #0a6bae;
+  --c-selected: #e1f3fd;
+  --c-success: #1a8a4e;
+  --c-danger: #b4232c;
+  --c-warning: #8a5a00;
+  --c-video: #070d15;
+}
+
+.dark,
+.kiosk-dark {
+  --c-bg: #07121e;
+  --c-surface: #0e1c2b;
+  --c-surface-2: #182b3e;
+  --c-border: #243a50;
+  --c-fg: #eaf2f8;
+  --c-fg-muted: #9db0c2;
+  --c-accent: #4cc7f8;
+  --c-selected: #103450;
+  --c-success: #35d07f;
+  --c-danger: #f58a90;
+  --c-warning: #f2b84b;
+}
+
+@theme inline {
+  --color-bg: var(--c-bg);
+  --color-surface: var(--c-surface);
+  --color-surface-2: var(--c-surface-2);
+  --color-border: var(--c-border);
+  --color-fg: var(--c-fg);
+  --color-fg-muted: var(--c-fg-muted);
+  --color-brand: var(--c-brand);
+  --color-brand-hover: var(--c-brand-hover);
+  --color-brand-active: var(--c-brand-active);
+  --color-brand-fg: var(--c-brand-fg);
+  --color-accent: var(--c-accent);
+  --color-selected: var(--c-selected);
+  --color-success: var(--c-success);
+  --color-danger: var(--c-danger);
+  --color-warning: var(--c-warning);
+  --color-video: var(--c-video);
 }
 
 @theme {
   --font-sans: 'Inter', sans-serif;
   --font-mono: 'Geist Mono', monospace;
+  /* Curvas de movimiento: salida rápida para entradas y respuesta a toques. */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  /* Fundido corto al cambiar de cámara con el puntero (vista de cámaras). */
+  --animate-camera-fade: camera-fade-in 150ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes camera-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+}
+
+/*
+ * Contenedor único de página (ver `PageContainer`): ancho máximo y márgenes
+ * laterales compartidos por el contenido, la barra superior y la cabecera móvil.
+ */
+:root {
+  --layout-max: 1680px;
+  --layout-gutter: 16px;
+}
+
+@media (min-width: 1024px) {
+  :root {
+    --layout-gutter: 24px;
+  }
+}
+
+@media (min-width: 1280px) {
+  :root {
+    --layout-gutter: 32px;
+  }
+}
+
+@utility page-container {
+  margin-inline: auto;
+  width: 100%;
+  max-width: var(--layout-max);
+  padding-inline: var(--layout-gutter);
 }
 
 @layer base {
+  /* Pinta también el rebote de scroll y las zonas fuera de #root con el fondo del tema. */
+  html {
+    background-color: var(--c-bg);
+    /* Reserva el carril del scrollbar clásico: su aparición no cambia el ancho útil ni las columnas del mosaico. */
+    scrollbar-gutter: stable;
+  }
+
+  /* El kiosko no muestra scrollbar: sin gutter para no dejar una franja vacía. */
+  html.kiosk-mode {
+    scrollbar-gutter: auto;
+  }
+
   .noise-bg {
     background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)'/%3E%3C/svg%3E");
     opacity: 0.05;

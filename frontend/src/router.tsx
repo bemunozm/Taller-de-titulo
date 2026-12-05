@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+import { BrowserRouter, Navigate, Routes, Route } from "react-router-dom";
 import LoginView from "@/views/auth/LoginView";
 import ForgotPasswordView from "@/views/auth/ForgotPasswordView";
 import ConfirmAccountView from "@/views/auth/ConfirmAccountView";
@@ -6,7 +6,6 @@ import NewPasswordView from "@/views/auth/NewPasswordView";
 import { AuthLayout } from "@/layouts/AuthLayout";
 import RequestCodeView from "./views/auth/RequestCodeView";
 import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
-import { Protected } from "@/components/auth/Protected";
 import { ForbiddenView } from "@/views/errors/ForbiddenView";
 import { NotFoundView } from "@/views/errors/NotFoundView";
 import TraceabilityView from "./views/TraceabilityView";
@@ -14,72 +13,8 @@ import TraceabilityDetailView from "./views/TraceabilityDetailView";
 import AnomalyDetailView from "./views/AnomalyDetailView";
 import { PedestrianPassageDetailView } from "./views/PedestrianPassageDetailView";
 import { StackedLayout } from "./layouts/StackedLayout";
-import { Avatar } from "@/components/ui/Avatar";
-import { ProfileAvatar } from "@/components/profile/ProfileAvatar";
-import {
-  Dropdown,
-  DropdownButton,
-  DropdownDivider,
-  DropdownItem,
-  DropdownLabel,
-  DropdownMenu,
-} from "@/components/ui/Dropdown";
-import {
-  ArrowRightStartOnRectangleIcon,
-  Cog8ToothIcon,
-  ShieldCheckIcon,
-  UserIcon,
-  LightBulbIcon,
-} from "@heroicons/react/16/solid";
-import { useNavigate } from 'react-router-dom'
-import { toast } from 'react-toastify'
-import { useAuth } from './hooks/useAuth'
-import { NotificationBell } from './components/NotificationBell'
 import { GlobalApprovalDialogs } from './components/GlobalApprovalDialogs'
 import { RealtimeConnection } from './components/RealtimeConnection'
-
-function UserAvatar() {
-  const { data: user } = useAuth()
-  
-  if (!user) {
-    return <Avatar src="/profile-photo.jpg" />
-  }
-  
-  return <ProfileAvatar user={user} />
-}
-
-function LogoutItem() {
-  const navigate = useNavigate()
-  const { logout } = useAuth()
-  const handle = async () => {
-    try {
-      await logout()
-    } catch {
-      // ignore
-    }
-    toast.success('Cerraste sesión correctamente')
-    navigate('/auth/login')
-  }
-  return (
-    <DropdownItem onClick={handle}>
-      <ArrowRightStartOnRectangleIcon />
-      <DropdownLabel>Cerrar sesión</DropdownLabel>
-    </DropdownItem>
-  )
-}
-import {
-  Navbar,
-  NavbarItem,
-  NavbarSection,
-  NavbarSpacer,
-} from "@/components/ui/Navbar";
-import {
-  Sidebar,
-  SidebarBody,
-  SidebarHeader,
-  SidebarItem,
-  SidebarSection,
-} from "@/components/ui/Sidebar";
 import DashboardView from "./views/DashboardView";
 import ResidentDashboardView from "./views/ResidentDashboardView";
 import SettingsView from "./views/SettingsView";
@@ -102,16 +37,12 @@ import UnitsView from "./views/UnitsView";
 import CamerasView from "./views/CamerasView";
 import { PrivacyPolicyView } from "./views/PrivacyPolicyView";
 import ShareFeedbackView from "./views/ShareFeedbackView";
+import { MoreView } from "./views/MoreView";
 import LandingPage from "./views/LandingPage";
 import { PRIVACY_POLICY_ROUTE } from "@/helpers/privacyPolicy";
-import { homePathFor } from "@/helpers/homePath";
 import { HomeRedirect } from "@/components/auth/HomeRedirect";
 
 export default function Router() {
-  // Destino de "Inicio" y del logo: el panel del usuario (landing si no hay sesión).
-  const { data: user } = useAuth()
-  const homePath = homePathFor(user)
-
   return (
     <BrowserRouter>
       <Routes>
@@ -124,123 +55,7 @@ export default function Router() {
         <Route path={PRIVACY_POLICY_ROUTE} element={<PrivacyPolicyView />} />
         <Route
           element={
-            <StackedLayout
-              navbar={
-                <Navbar>
-                  <div className="max-lg:hidden px-4 py-2.5">
-                    <img 
-                      src="/logo-fondo-oscuro.png" 
-                      alt="Logo" 
-                      className="h-24 w-auto"
-                    />
-                  </div>
-                  <NavbarSection className="max-lg:hidden">
-                    <NavbarItem href={homePath}>Inicio</NavbarItem>
-                  
-                    
-                    <Protected permission="vehicles.read">
-                      <NavbarItem href="/vehicles">Mis Vehículos</NavbarItem>
-                    </Protected>
-                    
-                    <Protected permission="visits.read">
-                      <NavbarItem href="/visits">Mis Visitas</NavbarItem>
-                    </Protected>
-                    
-                    <Protected permission="visits.validate-qr">
-                      <NavbarItem href="/qr-scanner">Escanear QR</NavbarItem>
-                    </Protected>
-                    
-                    <Protected anyPermission={['cameras.read', 'cameras.view-stream', 'streams.read']}>
-                      <NavbarItem href="/cameras">Cámaras</NavbarItem>
-                    </Protected>
-                    
-                    <Protected anyRole={['Administrador', 'Super Administrador']}>
-                      <NavbarItem href="/settings">Configuraciones</NavbarItem>
-                    </Protected>
-                  </NavbarSection>
-                  <NavbarSpacer />
-                  <NavbarSection>
-                    <NotificationBell />
-                    <Dropdown>
-                      <DropdownButton as={NavbarItem}>
-                        <UserAvatar />
-                      </DropdownButton>
-                      <DropdownMenu className="min-w-64" anchor="bottom end">
-                        <DropdownItem href="/my-profile">
-                          <UserIcon />
-                          <DropdownLabel>Mi perfil</DropdownLabel>
-                        </DropdownItem>
-                        <Protected anyRole={['Administrador', 'Super Administrador']}>
-                          <DropdownItem href="/settings">
-                            <Cog8ToothIcon />
-                            <DropdownLabel>Configuraciones</DropdownLabel>
-                          </DropdownItem>
-                        </Protected>
-                        <DropdownDivider />
-                        <DropdownItem href={PRIVACY_POLICY_ROUTE}>
-                          <ShieldCheckIcon />
-                          <DropdownLabel>Política de privacidad</DropdownLabel>
-                        </DropdownItem>
-                        <DropdownItem href="/share-feedback">
-                          <LightBulbIcon />
-                          <DropdownLabel>Enviar comentarios</DropdownLabel>
-                        </DropdownItem>
-                        <DropdownDivider />
-                        <LogoutItem />
-                      </DropdownMenu>
-                    </Dropdown>
-                  </NavbarSection>
-                </Navbar>
-              }
-              sidebar={
-                <Sidebar>
-                  <SidebarHeader>
-                    <div className="flex justify-center lg:justify-start">
-                      <SidebarItem href={homePath} className="lg:mb-2.5">
-                        <img 
-                          src="/logo-fondo-oscuro.png" 
-                          alt="Logo" 
-                          className="h-32 w-auto"
-                        />
-                      </SidebarItem>
-                    </div>
-                  </SidebarHeader>
-                  <SidebarBody>
-                    <SidebarSection>
-                      <SidebarItem href={homePath}>Inicio</SidebarItem>
-                      
-                      <Protected permission="admin.dashboard">
-                        <SidebarItem href="/dashboard">Dashboard Admin</SidebarItem>
-                      </Protected>
-                      
-                      <Protected permission="admin.dashboard" anyRole={['Administrador', 'Super Administrador']}>
-                        <SidebarItem href="/metrics">Métricas</SidebarItem>
-                      </Protected>
-                      
-                      <Protected permission="vehicles.read">
-                        <SidebarItem href="/vehicles">Mis Vehículos</SidebarItem>
-                      </Protected>
-                      
-                      <Protected permission="visits.read">
-                        <SidebarItem href="/visits">Mis Visitas</SidebarItem>
-                      </Protected>
-                      
-                      <Protected permission="visits.validate-qr">
-                        <SidebarItem href="/qr-scanner">Escanear QR</SidebarItem>
-                      </Protected>
-                      
-                      <Protected anyPermission={['cameras.read', 'cameras.view-stream', 'streams.read']}>
-                        <SidebarItem href="/cameras">Cámaras</SidebarItem>
-                      </Protected>
-                      
-                      <Protected anyRole={['Administrador', 'Super Administrador']}>
-                        <SidebarItem href="/settings">Configuraciones</SidebarItem>
-                      </Protected>
-                    </SidebarSection>
-                  </SidebarBody>
-                </Sidebar>
-              }
-            />
+            <StackedLayout />
           }
         >
           {/* Rutas protegidas por permisos */}
@@ -398,9 +213,9 @@ export default function Router() {
             } 
           />
           
-          {/* Redirects de rutas antiguas de cámaras */}
-          <Route path="/conserje" element={<CamerasView />} />
-          <Route path="/residente" element={<CamerasView />} />
+          {/* Rutas antiguas de cámaras (nada las referencia): ahora redirigen a la vista protegida */}
+          <Route path="/conserje" element={<Navigate to="/cameras" replace />} />
+          <Route path="/residente" element={<Navigate to="/cameras" replace />} />
           
           {/* Configuraciones - Solo Administradores */}
           <Route 
@@ -416,7 +231,7 @@ export default function Router() {
           <Route 
             path="/settings/cameras" 
             element={
-              <ProtectedRoute permission="cameras.read">
+              <ProtectedRoute permission="cameras.update">
                 <CamerasSettingsView />
               </ProtectedRoute>
             } 
@@ -501,6 +316,16 @@ export default function Router() {
           {/* Testing (sin protección) */}
           <Route path="/notifications-test" element={<NotificationTestView />} />
           
+          {/* Menú "Más" del celular - Accesible para todos los usuarios autenticados */}
+          <Route
+            path="/more"
+            element={
+              <ProtectedRoute>
+                <MoreView />
+              </ProtectedRoute>
+            }
+          />
+
           {/* Enviar Comentarios - Accesible para todos */}
           <Route 
             path="/share-feedback" 

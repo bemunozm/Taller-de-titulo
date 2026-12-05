@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { createTestQueryClient } from '@/test/renderWithProviders'
+import { ThemeProvider } from '@/components/ThemeProvider'
 import Router from './router'
 
 // Mismo permiso y roles que el detalle de anomalía (y que la lista de Trazabilidad):
@@ -71,9 +72,11 @@ function renderAt(path: string, user: TestUser) {
   session.user = user
   window.history.pushState({}, '', path)
   render(
-    <QueryClientProvider client={createTestQueryClient()}>
-      <Router />
-    </QueryClientProvider>,
+    <ThemeProvider>
+      <QueryClientProvider client={createTestQueryClient()}>
+        <Router />
+      </QueryClientProvider>
+    </ThemeProvider>,
   )
 }
 

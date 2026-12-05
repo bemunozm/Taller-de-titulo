@@ -29,7 +29,7 @@ export function CreateRoleView() {
   }
 
   return (
-    <div className="max-w-4xl mx-auto">
+    <div className="max-w-4xl">
       {/* Header */}
       <header className="mb-8">
         <div className="flex items-center gap-4 mb-4">

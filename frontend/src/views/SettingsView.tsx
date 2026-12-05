@@ -109,7 +109,7 @@ export default function SettingsView() {
   )
 
   return (
-    <div className="max-w-7xl mx-auto">
+    <div>
       <header className="mb-8">
         <Heading className="text-gray-900 dark:text-white">Configuraciones</Heading>
         <Subheading className="text-gray-600 dark:text-gray-400">
