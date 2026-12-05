@@ -48,6 +48,10 @@ RUNTIME_NCNN = 'ncnn'
 RUNTIME_MODES = (RUNTIME_AUTO, RUNTIME_TORCH, RUNTIME_NCNN)
 
 STRIDE = 32
+# Redes NCNN que conserva en memoria un modelo SIN estado que se llama con varias formas (la
+# busqueda de patentes por vehiculo, `LPR_PLATE_SEARCH`): sin esto cada cambio de forma cargaba
+# la red de nuevo. Tope: la zona + los lienzos de `plate_buckets` caben de sobra.
+MAX_SHAPE_CACHE = 8
 # Lado mayor por defecto cuando el llamador no pide `imgsz` (el de ultralytics).
 DEFAULT_IMGSZ = 640
 # Un fallo de NCNN (export, carga o primera inferencia) puede ser transitorio (p. ej. un OOM
@@ -346,9 +350,42 @@ class ModelRuntime:
         with self._lock:
             return dict(self._usage)
 
+    def prefetch(self, pt_path: Path, shapes: List[Shape]) -> None:
+        """Deja listos los exports de `shapes` en segundo plano (UN hilo, de a uno: no compiten
+        entre ellos ni con la inferencia). Sin NCNN utilizable no hace nada. Un fallo lo anota
+        `mark_failed` (WARNING una vez por forma) y esa forma queda en torch."""
+        if not shapes or not self.wants_ncnn(None):
+            return
+        pt_path = Path(pt_path)
+
+        def work() -> None:
+            for shape in shapes:
+                directory = self._paths.get((pt_path, shape))
+                if directory is None:
+                    directory = self._paths[(pt_path, shape)] = self.cache.path_for(pt_path, shape)
+                with self._lock:
+                    if directory in self._inflight:
+                        continue  # ya se exporta (otro prefetch o `shape_ready`): no se duplica
+                    self._inflight.add(directory)  # y `shape_ready` no programa otro mientras este corre
+                try:
+                    self.ncnn_dir(pt_path, shape, blocking=True)
+                except ExportError:
+                    pass  # ya anotado; el reintento acotado lo maneja `ncnn_dir`
+                except Exception:
+                    logging.warning('No se pudo preparar la forma NCNN %dx%d', shape[0], shape[1], exc_info=True)
+                finally:
+                    with self._lock:
+                        self._inflight.discard(directory)
+
+        if not self._background:
+            work()
+            return
+        threading.Thread(target=work, name='ncnn-prefetch', daemon=True).start()
+
     def open(self, pt_path: Path, *, multiple: int = STRIDE, threads: int = 1,
-             stateful: bool = False) -> 'RuntimeModel':
-        model = RuntimeModel(self, Path(pt_path), multiple=multiple, threads=threads, stateful=stateful)
+             stateful: bool = False, shape_cache: int = 0) -> 'RuntimeModel':
+        model = RuntimeModel(self, Path(pt_path), multiple=multiple, threads=threads, stateful=stateful,
+                             shape_cache=shape_cache)
         if self.wants_ncnn(None):
             # La red NCNN depende de la forma del primer cuadro (no hay nada que cargar ya),
             # pero unos pesos inexistentes/truncados deben fallar AL ARMAR la camara, no en
@@ -367,7 +404,7 @@ class RuntimeModel:
     reutiliza un tracker viejo). Un modelo sin estado conserva su instancia torch."""
 
     def __init__(self, runtime: ModelRuntime, pt_path: Path, *, multiple: int = STRIDE,
-                 threads: int = 1, stateful: bool = False) -> None:
+                 threads: int = 1, stateful: bool = False, shape_cache: int = 0) -> None:
         self._runtime = runtime
         self.pt_path = Path(pt_path)
         self.label = self.pt_path.stem
@@ -376,6 +413,10 @@ class RuntimeModel:
         self.stateful = bool(stateful)
         self._lock = threading.RLock()
         self._active: Optional[_Slot] = None
+        # Solo modelos sin estado y con `shape_cache` > 0: redes NCNN YA verificadas por forma.
+        self._shape_cache = 0 if stateful else min(max(0, int(shape_cache)), MAX_SHAPE_CACHE)
+        self._ncnn_slots: Dict[Shape, _Slot] = {}
+        self._logged_backends: Set[str] = set()  # con `shape_cache`: cambios de backend ya anotados en INFO
         self._torch_slot: Optional[_Slot] = None
         self._generation = 0
         self._guard: Callable[[], bool] = lambda: True
@@ -415,6 +456,27 @@ class RuntimeModel:
         with self._lock:
             self._use_torch(strict=True)
 
+    def prefetch(self, shapes: List[Shape]) -> None:
+        """Prepara (exporta en segundo plano) las formas que se van a pedir, para que la primera
+        llamada no corra en torch mientras se exporta."""
+        self._runtime.prefetch(self.pt_path, shapes)
+
+    def shape_ready(self, shape: Shape, device: Optional[str] = None) -> bool:
+        """True si una llamada con la red de forma `shape` NO cargaria torch: ya hay una red NCNN
+        verificada para esa forma o su export esta listo. Sin bloquear (si falta, el export se
+        programa en segundo plano). Sin NCNN utilizable (torch, GPU, sin paquete) torch ES el
+        backend y sirve cualquier forma: True. Lo usa la busqueda de patentes por vehiculo para
+        no llamar al detector con un lienzo cuya red aun no existe (cargaria torch, ~1 GB)."""
+        if not self._runtime.wants_ncnn(device):
+            return True
+        shape = (int(shape[0]), int(shape[1]))
+        with self._lock:
+            active = self._active
+            if shape in self._ncnn_slots or (active is not None and active.kind == RUNTIME_NCNN
+                                              and active.shape == shape):
+                return True
+        return self._runtime.ncnn_dir(self.pt_path, shape, blocking=False) is not None
+
     def set_switch_guard(self, guard: Callable[[], bool]) -> None:
         """`guard()` -> True si es seguro cambiar de torch a NCNN (sin objetos seguidos vivos)."""
         self._guard = guard
@@ -450,6 +512,7 @@ class RuntimeModel:
                 self._runtime.mark_failed(slot.directory, f'fallo su primera inferencia: {type(exc).__name__}: {exc}')
                 return self._call(self._use_torch(), method, image, self._torch_kwargs(kwargs, imgsz))
             slot.verified = True
+            self._remember(slot)
             self._apply_threads(slot.model)
             return result
 
@@ -480,7 +543,23 @@ class RuntimeModel:
             return active
         if active is not None and active.kind == RUNTIME_TORCH and not self._guard():
             return active  # mejora torch -> NCNN: solo sin seguimientos vivos
+        cached = self._ncnn_slots.get(shape)
+        if cached is not None:  # red ya cargada y verificada para esta forma: no se vuelve a cargar
+            self._activate(cached, quiet=True)
+            return cached
         return self._use_ncnn(shape, directory, forced)
+
+    def _remember(self, slot: _Slot) -> None:
+        """Guarda una red NCNN que ya hizo su primera inferencia (la mas vieja sale al pasar el tope)."""
+        if not self._shape_cache or slot.kind != RUNTIME_NCNN or slot.shape is None:
+            return
+        self._ncnn_slots.pop(slot.shape, None)
+        self._ncnn_slots[slot.shape] = slot
+        while len(self._ncnn_slots) > self._shape_cache:
+            oldest = next(iter(self._ncnn_slots))
+            if self._ncnn_slots[oldest] is slot:
+                break
+            del self._ncnn_slots[oldest]
 
     def _use_torch(self, strict: bool = False) -> _Slot:
         active = self._active
@@ -520,10 +599,21 @@ class RuntimeModel:
         self._activate(slot)
         return slot
 
-    def _activate(self, slot: _Slot) -> None:
+    def _activate(self, slot: _Slot, quiet: bool = False) -> None:
         previous = self._active
         self._active = slot
         self._generation += 1
+        if self._shape_cache and not quiet:
+            # Con varias formas el modelo alterna backends/formas todo el tiempo: INFO solo la
+            # primera vez de cada (forma, backend); las demas, DEBUG.
+            key = self._slot_name(slot)
+            if key in self._logged_backends:
+                quiet = True
+            else:
+                self._logged_backends.add(key)
+        if quiet:  # cambio de forma entre redes ya cargadas: normal con varias formas, sin ruido
+            logging.debug('Backend de %s: %s', self.label, self._slot_name(slot))
+            return
         # La instancia anterior se suelta aqui (su estado de ByteTrack con ella); solo una
         # torch SIN estado se conserva en `_torch_slot` para reusarla.
         if previous is not None:
@@ -587,8 +677,10 @@ def configure_runtime(runtime: Optional[ModelRuntime]) -> None:
         _runtime = runtime
 
 
-def open_model(pt_path: Any, *, multiple: int = STRIDE, threads: int = 1, stateful: bool = False) -> RuntimeModel:
-    return get_runtime().open(Path(pt_path), multiple=multiple, threads=threads, stateful=stateful)
+def open_model(pt_path: Any, *, multiple: int = STRIDE, threads: int = 1, stateful: bool = False,
+               shape_cache: int = 0) -> RuntimeModel:
+    return get_runtime().open(Path(pt_path), multiple=multiple, threads=threads, stateful=stateful,
+                              shape_cache=shape_cache)
 
 
 def add_runtime_argument(parser: Any) -> None:

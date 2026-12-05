@@ -178,6 +178,16 @@ services:
       # common ones; do NOT mount a volume there) and built in the background while torch runs.
       LPR_RUNTIME: ${LPR_RUNTIME:-auto}
       LPR_MODEL_CACHE: ${LPR_MODEL_CACHE:-}
+      # Plate search: zone = whole detection-zone rectangle (as always); vehicle = only inside the
+      # vehicle boxes (+ margin), ~5x fewer pixels, falls back to the zone when it cannot help;
+      # shadow = publishes the zone result and compares the vehicle search (one INFO line per
+      # camera / 60 s). Each new NCNN canvas shape is a ~10 s background export (torch meanwhile).
+      LPR_PLATE_SEARCH: ${LPR_PLATE_SEARCH:-zone}
+      LPR_PLATE_SEARCH_MARGIN: ${LPR_PLATE_SEARCH_MARGIN:-0.15}
+      LPR_PLATE_SEARCH_FALLBACK_FRAMES: ${LPR_PLATE_SEARCH_FALLBACK_FRAMES:-3}
+      # vehicle: safety net, one full-zone frame every N seconds (frame time) even while the ROIs
+      # find plates (vehicles the vehicle model does not see); range (0, 5], it cannot be disabled.
+      LPR_PLATE_SEARCH_FULL_EVERY_SECONDS: ${LPR_PLATE_SEARCH_FULL_EVERY_SECONDS:-1.0}
       # Guardian YOLO input (longest side). 960 = what ran before; lowering it is faster but
       # misses far-away people.
       LPR_GUARDIAN_IMGSZ: ${LPR_GUARDIAN_IMGSZ:-960}

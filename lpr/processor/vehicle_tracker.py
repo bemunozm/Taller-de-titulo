@@ -201,6 +201,10 @@ class VehicleTracker:
         self._model: Any = model
         self._generation: Optional[int] = None  # `RuntimeModel.generation` visto en el ultimo cuadro
         self.available = model is not None
+        # Todas las cajas de vehiculo del ultimo `update` (cuadro completo), con o sin id de
+        # seguimiento: ByteTrack solo confirma ids para algunas; la busqueda de patentes por
+        # vehiculo (`LPR_PLATE_SEARCH`) las quiere todas. No altera el seguimiento.
+        self.last_boxes: List[Box] = []
         if model is None:
             ref = model_ref or default_model_ref()
             # Pesos SOLO desde un archivo local: pasarle a ultralytics un nombre que
@@ -241,6 +245,7 @@ class VehicleTracker:
         CUADRO COMPLETO, con ids CANONICOS, y agrega el punto a la trayectoria."""
         t = self._clock() if now is None else float(now)
         self._expire(t)
+        self.last_boxes = []
         if not self.available:
             return []
         kwargs: Dict[str, Any] = dict(classes=self.classes, persist=True, tracker=self.tracker_config(),
@@ -264,7 +269,12 @@ class VehicleTracker:
         ox, oy = offset
         for box in results[0].boxes:
             if getattr(box, 'id', None) is None:
-                continue  # ByteTrack aun no confirma este objeto
+                try:  # sin id (ByteTrack aun no lo confirma): no se sigue, pero es un vehiculo
+                    ux1, uy1, ux2, uy2 = (float(v) for v in box.xyxy[0].tolist())
+                    self.last_boxes.append((ux1 + ox, uy1 + oy, ux2 + ox, uy2 + oy))
+                except Exception:
+                    logging.debug('Caja de vehiculo sin id ilegible', exc_info=True)
+                continue
             raw_id = int(box.id.item())
             x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
             cls = getattr(box, 'cls', None)
@@ -273,6 +283,7 @@ class VehicleTracker:
             except (TypeError, ValueError):
                 cls_id = None
             detections.append((raw_id, (x1 + ox, y1 + oy, x2 + ox, y2 + oy), cls_id))
+            self.last_boxes.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy))
         found: List[Tuple[int, Box]] = []
         for canonical, raw_id, frame_box, cls_id in self._canonicalize(detections, t):
             track = self._tracks.get(canonical)

@@ -1,6 +1,6 @@
 import logging
 from .settings import build_worker_config as load_from_env_or_args, settings
-from .detector.yolo_detector import load_detector, detect
+from .detector.yolo_detector import attach_shape_ready, load_detector, detect
 from .ocr.fast_ocr_adapter import FastPlateOCR
 from .processor.worker import LprWorker
 from .processor.guardian_worker import GuardianWorker
@@ -37,6 +37,8 @@ def build_worker(cfg):
         detector_inst, frame, min_conf,
         imgsz=imgsz or worker.cfg.detector_imgsz, device=worker.cfg.device,
     )
+    # La busqueda de patentes por vehiculo pregunta si la red de un lienzo ya existe (no carga torch por el).
+    attach_shape_ready(worker.detector, detector_inst, lambda: worker.cfg.device)
     return worker
 
 

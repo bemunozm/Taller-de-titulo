@@ -16,6 +16,7 @@ from lpr.utils.capture import reconnect_capture
 from lpr.ocr.fast_ocr_adapter import FastPlateOCR
 from lpr.processor.pipeline import STATUS_SHAPE_REJECTED, make_tracker, process_frame, wants_vehicle_tracking
 from lpr.processor.plate_tracker import PlateEmission
+from lpr.processor.plate_search import make_plate_search
 from lpr.processor.vehicle_tracker import VehicleTracker
 from lpr.api.client import consumes_dedupe, fetch_camera_json, is_success, post_event
 from lpr.processor.rules import analyze_char_confidences
@@ -134,6 +135,8 @@ class LprWorker:
         self._rest_lock = threading.RLock()
         # Telemetría de fps efectivos (contadores baratos; un log cada 60 s).
         self._throughput = ThroughputMeter()
+        # Busqueda de patentes por vehiculo (`LPR_PLATE_SEARCH`): None = zona completa, como siempre.
+        self.plate_search = make_plate_search(settings)
 
     # ------------------------------------------------------------------
     # Config por cámara (lprSettings) con refetch en caliente
@@ -705,7 +708,17 @@ class LprWorker:
         if report is not None:
             self._log_throughput(report)
 
+    def _log_plate_search(self) -> None:
+        """Resumen de la busqueda de patentes por vehiculo/shadow de la ventana (solo si hubo datos)."""
+        search = getattr(self, 'plate_search', None)
+        if search is None:
+            return
+        line = search.summary(str(getattr(self.cfg, 'camera_id', '?')))
+        if line:
+            logging.info('%s', line)
+
     def _log_throughput(self, report, quiet: bool = False) -> None:
+        self._log_plate_search()
         if report.low:
             logging.warning('%s - BAJO el 80%% de lo configurado: el voto pierde lecturas '
                             '(contención de GPU/CPU)', format_report(report))
@@ -832,6 +845,7 @@ class LprWorker:
             frame, self.detector, self.fast_ocr, cfg, tracker, clock_now,
             save_only_on_plate=bool(settings.LPR_SAVE_ONLY_ON_PLATE),
             vehicle_tracker=vehicle_tracker,
+            plate_search=self.plate_search,
         )
         if getattr(self, '_rest', None) is not None:
             self._rest_hd_motion(vehicle_tracker, frame, clock_now, tracker)
