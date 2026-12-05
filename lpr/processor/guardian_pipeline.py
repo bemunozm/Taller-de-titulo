@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 
 from lpr.detector.runtime import ModelUnavailable
-from lpr.processor.guardian_rules import AnomalyDecision, Detection, PassageDecision
+from lpr.processor.guardian_rules import AnomalyDecision, Detection, PassageDecision, PassageEvent
 
 PERSON_CLASS = 0
 # Lado mayor de entrada de YOLO por defecto; el worker lo toma de `LPR_GUARDIAN_IMGSZ`.
@@ -145,6 +145,7 @@ class MotionGate:
 @dataclass
 class FrameResult:
     decisions: List[AnomalyDecision] = field(default_factory=list)
+    passage_events: List[PassageEvent] = field(default_factory=list)   # fotos de pasos: candidato / listo
     passages: List[PassageDecision] = field(default_factory=list)   # bitácora peatonal (no son anomalías)
     ran_inference: bool = False
     motion: bool = False
@@ -199,7 +200,8 @@ class GuardianPipeline:
         if not gate.run:
             # Sin YOLO no hay evidencia de ausencia, pero la memoria igual se acota.
             self.rules.purge(now)
-            return FrameResult(motion=gate.motion, retained=gate.retained)
+            return FrameResult(motion=gate.motion, retained=gate.retained,
+                               passage_events=self.rules.take_passage_events())
 
         started = time.perf_counter()
         # classes=[0] (solo personas), persist=True (ids entre frames); imgsz=960 es un
@@ -210,12 +212,14 @@ class GuardianPipeline:
         except ModelUnavailable:
             # Modelo inutilizable (el runtime ya registro el error UNA vez): sin inferencia, sin traza por cuadro.
             self.rules.purge(now)
-            return FrameResult(motion=gate.motion, retained=gate.retained)
+            return FrameResult(motion=gate.motion, retained=gate.retained,
+                               passage_events=self.rules.take_passage_events())
         ms = (time.perf_counter() - started) * 1000.0
         people = count_people(results)
         if people:
             self.gate.note_people(now)
         decisions = self.rules.update(now, extract_detections(results), (w, h))
         return FrameResult(decisions=decisions, passages=self.rules.take_passages(),
+                           passage_events=self.rules.take_passage_events(),
                            ran_inference=True, motion=gate.motion,
                            retained=gate.retained, people=people, inference_ms=ms)

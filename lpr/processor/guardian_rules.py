@@ -29,6 +29,10 @@ Reglas:
   los pies de un track cruzan la línea de paso se emite un `PassageDecision` con la
   dirección (`entry`/`exit`); NO es una anomalía y no pasa por `update()`'s retorno
   (se retira con `take_passages()`). Ver `_update_passage` para la regla exacta.
+  El paso NO se entrega al instante: queda pendiente una ventana corta
+  (`pass_photo_window_seconds`) en la que se sigue a esa persona y el motor avisa
+  (`take_passage_events()`) cuál es el mejor cuadro para la foto; al cerrar la ventana
+  emite `ready`. El motor es puro: no ve píxeles, solo cajas.
 """
 import math
 import threading
@@ -157,6 +161,10 @@ class GuardianConfig:
     # (base + velocidad * segundos). Una caja que "teletransporta" no cruzó.
     pass_jump_base: float = 1.0
     pass_jump_speed: float = 3.0
+    # Ventana tras el cruce en la que se busca el mejor cuadro para la foto, y tope de
+    # pasos pendientes a la vez (si se supera, el más antiguo se cierra ya).
+    pass_photo_window_seconds: float = 1.5
+    pass_max_pending: int = 4
 
     @property
     def required_hits(self) -> int:
@@ -186,6 +194,66 @@ class PassageDecision:
     bbox: BBox
     conf: float
     crossed_at: float         # `now` del cuadro del cruce (mismo reloj que `update`)
+    passage_id: int = 0       # correlaciona los eventos de foto de este paso
+
+
+@dataclass(frozen=True)
+class PassageEvent:
+    """Aviso del motor sobre la foto de un paso pendiente.
+
+    * `candidate`: este cuadro es (hasta ahora) el mejor de la ventana; el llamador guarda
+      una copia del cuadro con `bbox`/`conf` de la persona y descarta la anterior.
+    * `ready`: la ventana cerró (o se vació por tope / apagado): enviar el paso con la
+      mejor foto guardada."""
+    kind: str                 # 'candidate' | 'ready'
+    decision: PassageDecision
+    bbox: BBox = (0.0, 0.0, 0.0, 0.0)
+    conf: float = 0.0
+
+
+@dataclass
+class _PendingPassage:
+    decision: PassageDecision
+    track_id: int             # id ACTUAL del track (el re-enlace lo cambia)
+    deadline: float
+    best: Optional[Tuple[int, float]] = None   # (tier, tamaño*confianza) del mejor cuadro
+
+
+# Una caja con más de esta fracción de su área tapada por OTRA persona cuenta como tapada.
+PHOTO_OCCLUSION_FRACTION = 0.30
+# El borde del cuadro: una caja a <= esto de él se considera cortada.
+PHOTO_EDGE_PX = 2.0
+# Un candidato reemplaza al mejor solo si lo supera por este factor (evita copiar cuadros por ruido).
+PHOTO_IMPROVEMENT = 1.05
+MAX_PENDING_EVENTS = 256
+
+
+def photo_quality(bbox: BBox, conf: float, others: Sequence[BBox], frame_wh: FrameWH) -> Tuple[int, float]:
+    """Calidad de un cuadro para la foto de un paso: `(nivel, tamaño*confianza)`.
+
+    nivel = 2 si la caja está completa (no toca el borde del cuadro) y no la tapa otra
+    persona (> 30 % de su área bajo otra caja); 1 si falla una de las dos; 0 si fallan ambas.
+    Dentro del mismo nivel manda alto de caja * confianza: la persona más cerca de la cámara
+    (más píxeles) y de la que el detector está más seguro (una persona tapada por la reja
+    o una puerta baja su confianza). El nivel gana siempre: una caja enorme pero cortada o
+    tapada no supera a una completa y libre."""
+    w, h = frame_wh
+    x1, y1, x2, y2 = bbox
+    complete = x1 > PHOTO_EDGE_PX and y1 > PHOTO_EDGE_PX and x2 < w - PHOTO_EDGE_PX and y2 < h - PHOTO_EDGE_PX
+    area = max(1.0, (x2 - x1) * (y2 - y1))
+    covered = False
+    for ox1, oy1, ox2, oy2 in others:
+        inter = max(0.0, min(x2, ox2) - max(x1, ox1)) * max(0.0, min(y2, oy2) - max(y1, oy1))
+        if inter / area > PHOTO_OCCLUSION_FRACTION:
+            covered = True
+            break
+    return int(complete) + int(not covered), max(0.0, y2 - y1) * max(0.0, conf)
+
+
+def _photo_improves(new: Tuple[int, float], old: Tuple[int, float]) -> bool:
+    if new[0] != old[0]:
+        return new[0] > old[0]
+    return new[1] > old[1] * PHOTO_IMPROVEMENT
 
 
 @dataclass(frozen=True)
@@ -277,6 +345,9 @@ class GuardianRules:
         self._zone_alerts: Dict[Tuple[int, str], _ZoneAlert] = {}
         self._passage_line: Optional[DirectionLine] = None
         self._passages: List[PassageDecision] = []
+        self._pending: Dict[int, _PendingPassage] = {}      # passage_id -> ventana de foto abierta
+        self._events: List[PassageEvent] = []
+        self._next_passage_id = 1
 
     # -- línea de paso y muestreo --------------------------------------
     @property
@@ -312,16 +383,79 @@ class GuardianRules:
             out, self._passages = self._passages, []
             return out
 
+    def take_passage_events(self) -> List[PassageEvent]:
+        """Eventos de foto desde la última lectura (se vacía al leer)."""
+        with self._lock:
+            out, self._events = self._events, []
+            return out
+
+    def flush_passages(self) -> None:
+        """Cierra YA todas las ventanas abiertas (apagado, cámara deshabilitada): cada paso
+        pendiente queda como evento `ready` para enviarse con su mejor foto hasta ahora."""
+        with self._lock:
+            for pid in list(self._pending):
+                self._close_pending(pid)
+
+    @property
+    def pending_passages(self) -> int:
+        return len(self._pending)
+
     def forget_passage(self, decision: PassageDecision) -> None:
         """El paso NO llegó al backend: devuelve el cooldown del track y su ancla previa
-        al cruce, para que el siguiente cuadro (si la persona sigue a la vista) lo
-        vuelva a detectar. Solo si sigue siendo el último paso de ese track."""
+        al cruce, para que (si la persona sigue a la vista y a <= `pass_max_gap_seconds` de
+        esa ancla) un cuadro posterior lo vuelva a detectar. Es un reintento por
+        RE-DETECCIÓN, no una reenvío: el `crossedAt` del reintento es el instante de la
+        nueva detección, y si la persona ya no está el paso se pierde. Se busca el track por
+        el instante del cruce (su id pudo cambiar por re-enlace durante la ventana de foto)."""
         with self._lock:
-            tr = self._tracks.get(decision.track_id)
-            if tr is not None and tr.last_pass == decision.crossed_at:
-                tr.last_pass = -math.inf
-                tr.anchor = tr.pass_prev_anchor
-                tr.pass_prev_anchor = None
+            for tr in self._tracks.values():
+                if tr.last_pass == decision.crossed_at:
+                    tr.last_pass = -math.inf
+                    tr.anchor = tr.pass_prev_anchor
+                    tr.pass_prev_anchor = None
+                    return
+
+    # -- ventana de foto de los pasos ----------------------------------
+    def _open_pending(self, decision: PassageDecision) -> None:
+        cfg = self.config
+        while self._pending and len(self._pending) >= max(1, cfg.pass_max_pending):
+            self._close_pending(next(iter(self._pending)))   # el más antiguo, ya
+        self._pending[decision.passage_id] = _PendingPassage(
+            decision=decision, track_id=decision.track_id,
+            deadline=decision.crossed_at + max(0.0, cfg.pass_photo_window_seconds))
+
+    def _close_pending(self, passage_id: int) -> None:
+        pending = self._pending.pop(passage_id, None)
+        if pending is not None:
+            self._emit(PassageEvent('ready', pending.decision))
+
+    def _emit(self, event: PassageEvent) -> None:
+        self._events.append(event)
+        if len(self._events) > MAX_PENDING_EVENTS:   # nadie los lee: no crecer sin límite
+            del self._events[: len(self._events) - MAX_PENDING_EVENTS]
+
+    def _follow_relink(self, old_id: int, new_id: int) -> None:
+        """El re-enlace hereda el estado de `old_id` en `new_id`: la ventana sigue a la misma persona."""
+        for pending in self._pending.values():
+            if pending.track_id == old_id:
+                pending.track_id = new_id
+
+    def _update_photo_candidates(self, now: float, dets: List[Detection], frame_wh: FrameWH) -> None:
+        for pending in self._pending.values():
+            if now > pending.deadline:
+                continue
+            det = next((d for d in dets if d[0] == pending.track_id), None)
+            if det is None:
+                continue
+            others = [d[1] for d in dets if d[0] != det[0]]
+            quality = photo_quality(det[1], det[2], others, frame_wh)
+            if pending.best is None or _photo_improves(quality, pending.best):
+                pending.best = quality
+                self._emit(PassageEvent('candidate', pending.decision, bbox=det[1], conf=det[2]))
+
+    def _close_due_passages(self, now: float) -> None:
+        for pid in [p for p, pend in self._pending.items() if now >= pend.deadline]:
+            self._close_pending(pid)
 
     # -- zonas ---------------------------------------------------------
     @property
@@ -364,6 +498,7 @@ class GuardianRules:
             self._tracks = dict(keep)
         for key in [k for k, za in self._zone_alerts.items() if now - za.ts > cfg.zone_cooldown_for(k[1])]:
             del self._zone_alerts[key]
+        self._close_due_passages(now)
 
     def forget_emission(self, decision: AnomalyDecision) -> None:
         """El aviso NO llegó al backend: borra el cooldown del track y la supresión
@@ -389,6 +524,7 @@ class GuardianRules:
             for tid, bbox, conf in dets:
                 decision = self._evaluate(now, tid, bbox, conf, frame_wh)
                 decisions.extend(decision)
+            self._update_photo_candidates(now, dets, frame_wh)
             self._purge(now)
             return decisions
 
@@ -413,6 +549,7 @@ class GuardianRules:
                     best, best_dist = old, dist
             if best is not None:
                 self._tracks[tid] = self._tracks.pop(best)  # hereda todo (first_seen, hits, cooldowns)
+                self._follow_relink(best, tid)
                 lost.remove(best)
                 if not lost:
                     return
@@ -512,8 +649,11 @@ class GuardianRules:
             return
         tr.last_pass = now
         tr.pass_prev_anchor = prev
-        self._passages.append(PassageDecision(direction=direction, track_id=tid, bbox=bbox,
-                                              conf=conf, crossed_at=now))
+        decision = PassageDecision(direction=direction, track_id=tid, bbox=bbox, conf=conf,
+                                   crossed_at=now, passage_id=self._next_passage_id)
+        self._next_passage_id += 1
+        self._passages.append(decision)
+        self._open_pending(decision)   # el cuadro del cruce es el primer candidato (ver update)
 
     def _accumulate(self, now: float, tr: _Track, inside: List[int]) -> None:
         """Suma el tiempo entre frames consecutivos dentro de cada zona. Un hueco
@@ -594,6 +734,12 @@ class LegacyRules:
 
     def take_passages(self) -> List[PassageDecision]:
         return []
+
+    def take_passage_events(self) -> List[PassageEvent]:
+        return []
+
+    def flush_passages(self) -> None:
+        return None
 
     def forget_passage(self, decision: PassageDecision) -> None:
         return None

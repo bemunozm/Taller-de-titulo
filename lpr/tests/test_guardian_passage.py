@@ -5,6 +5,7 @@ y=0.5 con `exitSide='left'`: mirando de `from` (0.2) a `to` (0.8) la izquierda e
 ARRIBA, así que cruzar de abajo hacia arriba es `exit` y de arriba hacia abajo,
 `entry`. El margen anti-ruido es 2 % de la diagonal = ~28 px.
 """
+import concurrent.futures
 import importlib
 import json
 import sys
@@ -417,18 +418,41 @@ def passage_worker(gw, monkeypatch, statuses, snapshot=False, dry_run=False):
     monkeypatch.setattr(gw, 'post_anomaly', no_anomaly)
     worker = make_worker(gw, monkeypatch, {'enableGuardian': True, 'guardianZones': [], 'passageLine': RAW_LINE},
                          include_snapshot=snapshot, dry_run=dry_run)
+    worker._passage_executor = _InlineExecutor()   # el envío real va en su hilo; aquí, síncrono
     return worker, post
 
 
-def drive(worker, ys, t0=None, tid=1):
-    """Cuadros por `rules.update` + `_trigger_passage`, como `_process_frame` pero sin YOLO.
-    El reloj de las reglas es `time.monotonic()` (como en el worker)."""
+class _InlineExecutor:
+    """Ejecuta el envío en el acto (los tests no esperan hilos)."""
+
+    def submit(self, fn, *args):
+        fut = concurrent.futures.Future()
+        try:
+            fut.set_result(fn(*args))
+        except Exception as exc:  # pragma: no cover
+            fut.set_exception(exc)
+        return fut
+
+    def shutdown(self, wait=True):
+        return None
+
+
+def feed(worker, t, dets, frame=FRAME):
+    """Un cuadro: `rules.update` y los eventos de foto al worker, como `_process_frame` sin YOLO."""
+    worker.rules.update(t, dets, WH)
+    for event in worker.rules.take_passage_events():
+        worker._on_passage_event(frame, event)
+
+
+def drive(worker, ys, t0=None, tid=1, flush=True):
+    """Cuadros por `feed`, como `_process_frame` pero sin YOLO. El reloj de las reglas es
+    `time.monotonic()` (como en el worker). Al final `flush` cierra las ventanas abiertas
+    (equivale a esperar el 1,5 s de la ventana)."""
     t0 = time.monotonic() if t0 is None else t0
     for i, y in enumerate(ys):
-        t = t0 + i * STEP
-        worker.rules.update(t, [(tid, person(y), 0.9)], WH)
-        for p in worker.rules.take_passages():
-            worker._trigger_passage(FRAME, p)
+        feed(worker, t0 + i * STEP, [(tid, person(y), 0.9)])
+    if flush:
+        worker._flush_passages()
 
 
 def test_payload_matches_the_shared_contract(gw, monkeypatch):
@@ -471,26 +495,49 @@ def test_dry_run_sends_nothing_and_keeps_the_cooldown(gw, monkeypatch, caplog):
 def test_a_429_is_settled_and_the_photo_is_not_resent_every_frame(gw, monkeypatch):
     """429 = tope de ingesta del backend: reenviar la foto 5 veces por segundo lo agravaria."""
     worker, post = passage_worker(gw, monkeypatch, [429, 201])
-    now = time.monotonic()
-    worker.rules.update(now, [(1, person(440), 0.9)], WH)
-    worker.rules.update(now + 0.2, [(1, person(560), 0.9)], WH)
-    for p in worker.rules.take_passages():
-        worker._trigger_passage(FRAME, p)
-    drive(worker, [570, 580, 590, 600], t0=now + 0.4)
+    drive(worker, [440, 560] + [570 + 2 * i for i in range(20)])
     assert len(post.calls) == 1
 
 
-def test_an_hd_frame_is_downscaled_for_the_passage_photo(gw, monkeypatch):
+def _decode(b64):
     import base64
     import cv2
+    return cv2.imdecode(np.frombuffer(base64.b64decode(b64), dtype=np.uint8), cv2.IMREAD_COLOR)
+
+
+def _gradient_hd():
+    """1080p suave (se comprime bien, y a 1280 px pesa claramente menos)."""
+    xs = np.linspace(0, 255, 1920, dtype=np.uint8)
+    return np.repeat(np.tile(xs, (1080, 1))[:, :, None], 3, axis=2)
+
+
+def _photo(gw, frame):
+    decision = SimpleNamespace(track_id=3, direction='entry', conf=0.9, crossed_at=time.monotonic(), passage_id=1)
+    return gw._PendingPhoto(decision, frame, (900.0, 400.0, 1000.0, 700.0), 0.9)
+
+
+def test_the_passage_photo_is_sent_at_native_resolution_when_it_fits(gw, monkeypatch):
     worker, post = passage_worker(gw, monkeypatch, [201], snapshot=True)
-    hd = np.zeros((1080, 1920, 3), dtype=np.uint8)
-    decision = SimpleNamespace(track_id=3, direction='entry', bbox=(900.0, 400.0, 1000.0, 700.0),
-                               conf=0.9, crossed_at=time.monotonic())
-    worker._trigger_passage(hd, decision)
-    raw = base64.b64decode(post.calls[0]['json']['snapshot_jpeg_b64'])
-    photo = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
-    assert photo.shape[:2] == (720, 1280)
+    worker._send_passage(_photo(gw, _gradient_hd()))
+    assert _decode(post.calls[0]['json']['snapshot_jpeg_b64']).shape[:2] == (1080, 1920)
+
+
+def test_the_passage_photo_is_downscaled_to_1280_only_if_native_does_not_fit(gw, monkeypatch):
+    worker, post = passage_worker(gw, monkeypatch, [201], snapshot=True)
+    hd = _gradient_hd()
+    native = worker._snapshot_b64(hd, (900.0, 400.0, 1000.0, 700.0), 'x', 'test')
+    monkeypatch.setattr(gw, 'PASSAGE_SNAPSHOT_MAX_CHARS', len(native) - 1)
+    worker._send_passage(_photo(gw, hd))
+    assert _decode(post.calls[0]['json']['snapshot_jpeg_b64']).shape[:2] == (720, 1280)
+
+
+def test_the_passage_photo_is_dropped_only_if_not_even_the_reduced_one_fits(gw, monkeypatch, caplog):
+    worker, post = passage_worker(gw, monkeypatch, [201], snapshot=True)
+    monkeypatch.setattr(gw, 'PASSAGE_SNAPSHOT_MAX_CHARS', 10)
+    with caplog.at_level('WARNING'):
+        worker._send_passage(_photo(gw, _gradient_hd()))
+    assert len(post.calls) == 1 and 'snapshot_jpeg_b64' not in post.calls[0]['json']
+    assert any('sin foto' in r.getMessage() for r in caplog.records)
 
 
 def test_a_photo_over_the_backend_cap_is_dropped_but_the_passage_is_still_sent(gw, monkeypatch, caplog):
@@ -526,16 +573,21 @@ def test_with_a_passage_line_the_motion_gate_looks_at_the_whole_frame(gw, monkey
 
 
 @pytest.mark.parametrize('status', [-1, 500, 503])
-def test_not_delivered_returns_the_cooldown_so_the_next_frame_retries(gw, monkeypatch, status):
+def test_not_delivered_is_redetected_while_the_person_is_still_in_view(gw, monkeypatch, status):
+    """El envio ocurre ~1,5 s despues del cruce: no hay reenvio, el cooldown y el ancla vuelven y
+    un cuadro posterior VUELVE A DETECTAR el cruce (con el instante de esa re-deteccion)."""
     worker, post = passage_worker(gw, monkeypatch, [status, 201])
-    now = time.monotonic()
-    worker.rules.update(now, [(1, person(440), 0.9)], WH)
-    worker.rules.update(now + 0.2, [(1, person(560), 0.9)], WH)
-    for p in worker.rules.take_passages():
-        worker._trigger_passage(FRAME, p)
+    drive(worker, [440, 560] + [570 + i for i in range(20)])   # 4,4 s con la persona a la vista
+    assert len(post.calls) == 2
+    assert post.calls[1]['json']['crossedAt'] > post.calls[0]['json']['crossedAt']
+
+
+def test_not_delivered_is_lost_if_the_person_is_gone(gw, monkeypatch):
+    worker, post = passage_worker(gw, monkeypatch, [503])
+    drive(worker, [440, 560])             # flush: se envia (falla) y la persona ya no esta
     assert len(post.calls) == 1
-    drive(worker, [570, 580, 590, 600], t0=now + 0.4)
-    assert len(post.calls) == 2   # reintento entregado; después manda el cooldown
+    feed(worker, time.monotonic() + 30.0, [])
+    assert len(post.calls) == 1           # nada que re-detectar: el paso se pierde (documentado)
 
 
 @pytest.mark.parametrize('status', [200, 201, -2])
@@ -620,14 +672,299 @@ def test_end_to_end_through_process_frame_the_passage_goes_to_its_endpoint_only(
     monkeypatch.setattr(client.settings, 'LPR_SERVICE_API_KEY', 'svc_key')
     monkeypatch.setattr(gw, 'fetch_camera_json', lambda *a, **k: {
         'enableGuardian': True, 'guardianZones': [], 'passageLine': RAW_LINE})
-    worker = gw.GuardianWorker(make_cfg(dry_run=False), model=_WalkingModel([400, 450, 480, 540, 600, 620]),
+    worker = gw.GuardianWorker(make_cfg(dry_run=False), model=_WalkingModel([400, 450, 480, 540] + [600] * 9),
                                start_zones_thread=False)
     monkeypatch.setattr(worker.pipeline.gate, 'check',
                         lambda *a, **k: SimpleNamespace(run=True, motion=True, retained=False))
     base = time.monotonic()
     clock = iter([base + 0.2 * i for i in range(100)])  # 5 fps (el reloj real de Windows es grueso)
     monkeypatch.setattr(time, 'monotonic', lambda: next(clock))
-    for _ in range(6):
+    for _ in range(13):
         worker._process_frame(FRAME)
+    worker._passage_executor.shutdown(wait=True)   # el envio va en su hilo
     assert [c['url'].rsplit('/', 1)[1] for c in post.calls] == ['pedestrian-passages']
     assert post.calls[0]['json']['direction'] == 'entry' and post.calls[0]['json']['trackId'] == 4
+
+
+# ---------------------------------------------------------------------------
+# Ventana de "mejor cuadro" para la foto del paso
+# ---------------------------------------------------------------------------
+from lpr.processor.guardian_rules import photo_quality  # noqa: E402
+
+
+def crossing_then(rules, later, t0=100.0, step=STEP):
+    """Cruce hacia abajo en t0+0,2 (id 1, caja de 160 px, conf 0,5) y luego `later`:
+    lista de (dt desde t0, [(id, caja, conf)])."""
+    events = []
+
+    def push(t, dets):
+        rules.update(t, dets, WH)
+        events.extend(rules.take_passage_events())
+
+    push(t0, [(1, person(440), 0.5)])
+    push(t0 + step, [(1, person(560), 0.5)])
+    for dt, dets in later:
+        push(t0 + dt, dets)
+    return events
+
+
+def kinds(events):
+    return [(e.kind, e.decision.passage_id) for e in events]
+
+
+def test_photo_window_defaults():
+    cfg = GuardianConfig()
+    assert (cfg.pass_photo_window_seconds, cfg.pass_max_pending) == (1.5, 4)
+
+
+def test_the_crossing_frame_is_the_first_candidate_and_a_clearly_better_one_replaces_it():
+    rules = make()
+    better = person(640, height=260.0)   # mas alto (mas cerca) y mas seguro
+    events = crossing_then(rules, [(0.6, [(1, better, 0.9)]), (1.0, [(1, person(645, height=262.0), 0.9)]),
+                                   (1.8, [(1, person(700), 0.99)])])
+    assert kinds(events) == [('candidate', 1), ('candidate', 1), ('ready', 1)]
+    assert events[0].bbox == person(560) and events[1].bbox == better    # 2 -> el mas alto
+    # +1 % de altura no es "mejor" (5 % de histeresis); y despues de cerrar no hay candidatos
+    assert rules.pending_passages == 0
+
+
+def test_without_a_better_candidate_the_crossing_frame_is_used_and_the_passage_is_never_lost():
+    rules = make()
+    events = crossing_then(rules, [(0.6, [(1, person(570), 0.5)]), (1.8, [(1, person(600), 0.5)])])
+    assert kinds(events) == [('candidate', 1), ('ready', 1)]
+    assert events[0].bbox == person(560)
+
+
+def test_the_passage_is_not_ready_before_the_window_closes_and_is_ready_once():
+    rules = make()
+    events = crossing_then(rules, [(1.6, [(1, person(570), 0.5)])])   # t0+0,2+1,5 = 1,7 s: aun abierta
+    assert not any(e.kind == 'ready' for e in events) and rules.pending_passages == 1
+    rules.update(101.8, [(1, person(570), 0.5)], WH)
+    rules.update(102.5, [(1, person(570), 0.5)], WH)
+    assert [e.kind for e in rules.take_passage_events()].count('ready') == 1
+
+
+def test_a_lost_track_still_sends_the_passage_when_the_window_closes():
+    rules = make()
+    events = crossing_then(rules, [(0.6, []), (1.0, []), (2.0, [])])   # nadie a la vista
+    assert kinds(events) == [('candidate', 1), ('ready', 1)]
+
+
+def test_idle_frames_without_inference_close_the_window_too():
+    rules = make()
+    crossing_then(rules, [])
+    rules.purge(103.0)                       # el pipeline solo purga cuando la compuerta no corre YOLO
+    assert [e.kind for e in rules.take_passage_events()] == ['ready']
+
+
+def test_flush_closes_every_open_window():
+    rules = make()
+    crossing_then(rules, [])
+    rules.flush_passages()
+    assert [e.kind for e in rules.take_passage_events()] == ['ready'] and rules.pending_passages == 0
+
+
+def test_zero_window_sends_at_the_crossing_frame():
+    rules = make(pass_photo_window_seconds=0.0)
+    assert kinds(crossing_then(rules, [])) == [('candidate', 1), ('ready', 1)]
+
+
+def test_the_window_follows_the_same_person_through_a_relink():
+    def run(relink_seconds):
+        rules = make(relink_seconds=relink_seconds)
+        better = person(640, height=260.0)
+        # el id 1 se pierde y reaparece como id 2 pegado a donde estaba, mas grande
+        return crossing_then(rules, [(0.4, []), (0.8, [(2, better, 0.9)]), (1.8, [(2, better, 0.9)])])
+
+    events = run(5.0)
+    assert kinds(events) == [('candidate', 1), ('candidate', 1), ('ready', 1)]
+    assert events[1].bbox == person(640, height=260.0)
+    assert kinds(run(0.0)) == [('candidate', 1), ('ready', 1)]   # control: sin re-enlace es otro track
+
+
+def test_pending_passages_are_capped_and_the_oldest_is_closed_first():
+    rules = make(pass_max_pending=2)
+    events = []
+    for k, cx in enumerate((300.0, 500.0, 700.0)):
+        t = 100.0 + k * 0.4
+        rules.update(t, [(k + 1, person(440, cx), 0.9)], WH)
+        rules.update(t + 0.2, [(k + 1, person(560, cx), 0.9)], WH)
+        events += rules.take_passage_events()
+    assert rules.pending_passages == 2
+    assert [(e.kind, e.decision.passage_id) for e in events if e.kind == 'ready'] == [('ready', 1)]
+
+
+def test_photo_quality_prefers_complete_and_unoccluded_then_size_times_confidence():
+    full = photo_quality((400, 300, 440, 460), 0.9, [], WH)
+    edge = photo_quality((400, 300, 440, 999), 0.9, [], WH)                    # toca el borde inferior
+    covered = photo_quality((400, 300, 440, 460), 0.9, [(390, 300, 450, 460)], WH)
+    both = photo_quality((0, 300, 40, 460), 0.9, [(0, 300, 60, 460)], WH)
+    assert full[0] == 2 and edge[0] == 1 and covered[0] == 1 and both[0] == 0
+    assert full > edge and full > covered      # una caja enorme pero cortada no gana a una completa
+    assert photo_quality((400, 300, 440, 460), 0.9, [], WH)[1] > photo_quality((400, 300, 440, 460), 0.5, [], WH)[1]
+    assert photo_quality((400, 200, 440, 460), 0.5, [], WH)[1] > photo_quality((400, 300, 440, 460), 0.5, [], WH)[1]
+
+
+def test_a_better_but_occluded_frame_does_not_replace_a_clean_crossing_frame():
+    rules = make()
+    covered = person(640, height=260.0)
+    other = (covered[0] - 5, covered[1], covered[2] + 5, covered[3])     # otra persona encima
+    events = crossing_then(rules, [(0.6, [(1, covered, 0.95), (2, other, 0.9)])])
+    assert [e.kind for e in events] == ['candidate']
+
+
+def test_the_cooldown_still_counts_from_the_crossing_not_from_the_photo():
+    rules = make()
+    events = crossing_then(rules, [(1.8, [(1, person(570), 0.5)])])      # ventana cerrada a t0+1,7
+    assert 'ready' in [e.kind for e in events]
+    rules.update(104.0, [(1, person(300), 0.9)], WH)                      # vuelve a cruzar 3,8 s despues
+    rules.update(104.2, [(1, person(300), 0.9)], WH)
+    assert rules.take_passages() == []                                    # sigue en cooldown (10 s)
+
+
+# -- worker -----------------------------------------------------------------
+def marked(value):
+    frame = np.zeros((1000, 1000, 3), dtype=np.uint8)
+    frame[0, 0, 0] = value
+    return frame
+
+
+class _Recorder:
+    """Sustituye `_passage_snapshot` para ver con que cuadro y caja se armo la foto."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, frame, bbox, label):
+        self.calls.append((int(frame[0, 0, 0]), tuple(bbox), label))
+        return 'FOTO'
+
+
+def photo_worker(gw, monkeypatch, statuses=(201,)):
+    worker, post = passage_worker(gw, monkeypatch, list(statuses), snapshot=True)
+    rec = _Recorder()
+    monkeypatch.setattr(worker, '_passage_snapshot', rec)
+    return worker, post, rec
+
+
+def test_the_photo_is_the_best_frame_of_the_window_with_its_own_box(gw, monkeypatch):
+    worker, post, rec = photo_worker(gw, monkeypatch)
+    t0 = time.monotonic()
+    better = person(640, height=260.0)
+    feed(worker, t0, [(1, person(440), 0.5)], marked(10))
+    feed(worker, t0 + 0.2, [(1, person(560), 0.5)], marked(20))      # cuadro del cruce
+    assert post.calls == [] and worker.rules.pending_passages == 1    # no se envia al cruzar
+    feed(worker, t0 + 0.6, [(1, better, 0.9)], marked(30))            # mejor cuadro
+    feed(worker, t0 + 1.0, [(1, person(600), 0.4)], marked(40))       # peor
+    assert post.calls == []
+    feed(worker, t0 + 1.8, [(1, person(610), 0.4)], marked(50))       # cierra la ventana
+    assert len(post.calls) == 1
+    assert rec.calls == [(30, tuple(better), 'P-1 entry')]            # cuadro y caja del elegido
+    assert worker._photos == {}
+
+
+def test_without_a_better_frame_the_photo_is_the_crossing_one(gw, monkeypatch):
+    worker, post, rec = photo_worker(gw, monkeypatch)
+    t0 = time.monotonic()
+    feed(worker, t0, [(1, person(440), 0.5)], marked(10))
+    feed(worker, t0 + 0.2, [(1, person(560), 0.5)], marked(20))
+    feed(worker, t0 + 2.0, [(1, person(570), 0.5)], marked(30))
+    assert len(post.calls) == 1 and rec.calls[0][0] == 20 and rec.calls[0][1] == person(560)
+
+
+def test_crossed_at_is_the_crossing_instant_not_the_photo_instant(gw, monkeypatch):
+    worker, post, rec = photo_worker(gw, monkeypatch)
+    t0 = time.monotonic()
+    cross_t = t0 + 0.2
+
+    def wall(mono):
+        return (time.time() - (time.monotonic() - mono)) * 1000
+
+    feed(worker, t0, [(1, person(440), 0.5)])
+    feed(worker, cross_t, [(1, person(560), 0.5)])
+    feed(worker, t0 + 0.8, [(1, person(640, height=260.0), 0.9)])   # la foto es de t0+0,8
+    feed(worker, t0 + 2.0, [])
+    sent = post.calls[0]['json']['crossedAt']
+    assert abs(sent - wall(cross_t)) < 50
+    assert abs(sent - wall(t0 + 0.8)) > 500
+
+
+def test_a_lost_track_sends_the_passage_with_the_best_frame_so_far(gw, monkeypatch):
+    worker, post, rec = photo_worker(gw, monkeypatch)
+    t0 = time.monotonic()
+    feed(worker, t0, [(1, person(440), 0.5)], marked(10))
+    feed(worker, t0 + 0.2, [(1, person(560), 0.5)], marked(20))
+    feed(worker, t0 + 0.6, [(1, person(640, height=260.0), 0.9)], marked(30))
+    feed(worker, t0 + 0.8, [], marked(40))        # se pierde
+    assert post.calls == []
+    feed(worker, t0 + 2.0, [], marked(50))
+    assert len(post.calls) == 1 and rec.calls[0][0] == 30
+
+
+def test_shutdown_with_pending_passages_sends_them(gw, monkeypatch):
+    worker, post, rec = photo_worker(gw, monkeypatch)
+    t0 = time.monotonic()
+    feed(worker, t0, [(1, person(440), 0.5)])
+    feed(worker, t0 + 0.2, [(1, person(560), 0.5)])
+    assert post.calls == []
+    worker._flush_passages(wait=True)
+    assert len(post.calls) == 1 and post.calls[0]['json']['direction'] == 'entry'
+    assert worker.rules.pending_passages == 0
+
+
+def test_a_disabled_guardian_flushes_pending_passages(gw, monkeypatch):
+    worker, post, rec = photo_worker(gw, monkeypatch)
+    t0 = time.monotonic()
+    feed(worker, t0, [(1, person(440), 0.5)])
+    feed(worker, t0 + 0.2, [(1, person(560), 0.5)])
+    worker.guardian_enabled = False
+    worker._process_frame(FRAME)
+    assert len(post.calls) == 1
+
+
+def test_one_frame_copy_per_pending_passage_and_the_copy_is_independent(gw, monkeypatch):
+    worker, post, rec = photo_worker(gw, monkeypatch)
+    t0 = time.monotonic()
+    frame = marked(10)
+    feed(worker, t0, [(1, person(440), 0.5)], frame)
+    feed(worker, t0 + 0.2, [(1, person(560), 0.5)], frame)
+    frame[0, 0, 0] = 99                                     # el captor reutiliza el buffer
+    (photo,) = worker._photos.values()
+    assert int(photo.frame[0, 0, 0]) == 10 and photo.frame is not frame
+    for k in range(6):                                      # mejoras sucesivas reemplazan, no acumulan
+        feed(worker, t0 + 0.4 + 0.1 * k, [(1, person(600 + 40 * k, height=200.0 + 40 * k), 0.9)], marked(k))
+    assert len(worker._photos) == 1
+
+
+def test_passage_sending_does_not_block_frame_processing(gw, monkeypatch):
+    """El POST va en su propio hilo: un backend lento no frena los cuadros ni las anomalias."""
+    import threading
+    started, release = threading.Event(), threading.Event()
+
+    def slow_post(url, payload, dry_run=True):
+        started.set()
+        release.wait(5.0)
+        return 201
+
+    monkeypatch.setattr(gw, 'post_pedestrian_passage', slow_post)
+    monkeypatch.setattr(gw, 'fetch_camera_json', lambda *a, **k: {
+        'enableGuardian': True, 'guardianZones': [], 'passageLine': RAW_LINE})
+    worker = gw.GuardianWorker(make_cfg(), model=_WalkingModel([]), start_zones_thread=False)
+    t0 = time.monotonic()
+    feed(worker, t0, [(1, person(440), 0.5)])
+    feed(worker, t0 + 0.2, [(1, person(560), 0.5)])
+    t_close = time.monotonic()
+    started_at = time.perf_counter()
+    feed(worker, t_close + 5.0, [])                        # cierra la ventana: el envio queda en su hilo
+    assert time.perf_counter() - started_at < 1.0          # no esperó al POST bloqueado
+    assert started.wait(2.0)
+    release.set()
+    worker._passage_executor.shutdown(wait=True)
+
+
+def test_a_frame_arriving_after_the_deadline_cannot_become_the_photo():
+    rules = make()
+    # el primer cuadro tras la ventana llega tarde (YOLO no corrio): ya no es "dentro de la ventana"
+    events = crossing_then(rules, [(3.0, [(1, person(640, height=260.0), 0.9)])])
+    assert kinds(events) == [('candidate', 1), ('ready', 1)]
+    assert events[0].bbox == person(560)

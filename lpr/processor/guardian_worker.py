@@ -16,8 +16,9 @@ import logging
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -41,6 +42,7 @@ from lpr.processor.guardian_rules import (
     GuardianConfig,
     GuardianRules,
     PassageDecision,
+    PassageEvent,
     max_gap_for_poll_interval,
     parse_guardian_zones,
 )
@@ -56,10 +58,19 @@ MIN_ZONES_REFETCH_SECONDS = 5.0
 # Tras un fallo el hilo reintenta a 2, 4, 8 s... hasta el intervalo normal.
 ZONES_BACKOFF_BASE_SECONDS = 2.0
 # Foto de un paso de la bitacora peatonal. El backend acepta hasta 600.000 caracteres de
-# base64 (`create-pedestrian-passage.dto.ts`): se deja margen. Un cuadro 1080p se reduce
-# a este ancho antes de codificar.
+# base64 (`create-pedestrian-passage.dto.ts`): se deja margen. Se intenta a resolución
+# nativa; solo si no cabe se reduce a este ancho, y si aun así no cabe va sin foto.
 PASSAGE_SNAPSHOT_MAX_WIDTH = 1280
 PASSAGE_SNAPSHOT_MAX_CHARS = 590_000
+
+
+@dataclass
+class _PendingPhoto:
+    """Mejor cuadro visto hasta ahora para un paso pendiente (una copia por paso)."""
+    decision: PassageDecision
+    frame: Optional[np.ndarray] = None
+    bbox: Optional[Tuple[float, float, float, float]] = None
+    conf: float = 0.0
 
 
 class GuardianWorker:
@@ -96,6 +107,13 @@ class GuardianWorker:
         except Exception:
             self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.processing_future = None
+        # Pasos pendientes de foto (passage_id -> mejor cuadro) y su hilo de envío: la
+        # codificación JPEG y el POST de un paso no frenan el procesado de cuadros ni las
+        # anomalías.
+        self._photos: Dict[int, _PendingPhoto] = {}
+        self._photos_lock = threading.Lock()
+        self._passage_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f'passage-{thread_prefix}')
 
         # Métricas del heartbeat. La captura y el hilo de proceso las tocan a la vez.
         self._stats_lock = threading.Lock()
@@ -307,6 +325,7 @@ class GuardianWorker:
                 self.executor.shutdown(wait=False)
             except Exception:
                 pass
+            self._flush_passages(wait=True)
 
     def _maybe_heartbeat(self, now: float) -> None:
         elapsed = now - self.last_heartbeat
@@ -347,6 +366,7 @@ class GuardianWorker:
         # Respetar el toggle del backend: si el Guardián está deshabilitado
         # para esta cámara, no se procesa nada.
         if not self.guardian_enabled:
+            self._flush_passages()   # nada se procesará más: que los pasos pendientes no se pierdan
             return
         result = self.pipeline.process(frame, time.monotonic())
         if result.ran_inference:
@@ -358,8 +378,8 @@ class GuardianWorker:
                           result.motion, result.retained)
         for decision in result.decisions:
             self._trigger_anomaly(frame, decision)
-        for passage in result.passages:
-            self._trigger_passage(frame, passage)
+        for event in result.passage_events:
+            self._on_passage_event(frame, event)
 
     def _snapshot_b64(self, frame: np.ndarray, bbox, label: str, what: str) -> Optional[str]:
         """Contexto visual: el frame completo con la caja dibujada (JPEG q70, base64), para
@@ -384,31 +404,84 @@ class GuardianWorker:
                 logging.exception('Error convirtiendo el recorte a B64')
         return None
 
-    def _passage_snapshot(self, frame: np.ndarray, decision: PassageDecision) -> Optional[str]:
+    def _passage_snapshot(self, frame: np.ndarray, bbox, label: str) -> Optional[str]:
         """Foto del paso, dentro del tope del backend (`PASSAGE_SNAPSHOT_MAX_CHARS`).
 
-        El backend rechaza con 400 una foto mas larga y un 400 no se reintenta: el paso se
-        perderia entero. Un cuadro HD se reduce a `PASSAGE_SNAPSHOT_MAX_WIDTH` antes de
-        codificar (la bitacora necesita contexto, no resolucion completa) y, si aun asi no
-        cabe, el paso se envia SIN foto: vale mas el registro que la imagen."""
+        Se intenta a resolución nativa. El backend rechaza con 400 una foto más larga y un
+        400 no se reintenta (el paso se perdería entero), así que solo si no cabe se reduce
+        a `PASSAGE_SNAPSHOT_MAX_WIDTH`, y si aun así no cabe el paso se envía SIN foto: vale
+        más el registro que la imagen."""
+        snapshot = self._snapshot_b64(frame, bbox, label, 'el paso')
+        if snapshot is None or len(snapshot) <= PASSAGE_SNAPSHOT_MAX_CHARS:
+            return snapshot
         h, w = frame.shape[:2]
-        bbox = decision.bbox
         if w > PASSAGE_SNAPSHOT_MAX_WIDTH:
             scale = PASSAGE_SNAPSHOT_MAX_WIDTH / float(w)
-            frame = cv2.resize(frame, (PASSAGE_SNAPSHOT_MAX_WIDTH, max(1, int(round(h * scale)))),
+            small = cv2.resize(frame, (PASSAGE_SNAPSHOT_MAX_WIDTH, max(1, int(round(h * scale)))),
                                interpolation=cv2.INTER_AREA)
-            bbox = tuple(float(v) * scale for v in bbox)
-        snapshot = self._snapshot_b64(frame, bbox, f'P-{decision.track_id} {decision.direction}', 'el paso')
-        if snapshot is not None and len(snapshot) > PASSAGE_SNAPSHOT_MAX_CHARS:
-            logging.warning('La foto del paso de %s pesa %d caracteres (tope %d): se envia el paso sin foto',
-                            self.cfg.camera_id, len(snapshot), PASSAGE_SNAPSHOT_MAX_CHARS)
-            return None
-        return snapshot
+            reduced = self._snapshot_b64(small, tuple(float(v) * scale for v in bbox), label, 'el paso')
+            if reduced is not None and len(reduced) <= PASSAGE_SNAPSHOT_MAX_CHARS:
+                logging.info('La foto del paso de %s pesaba %d caracteres a resolución nativa: se envía a %d px',
+                             self.cfg.camera_id, len(snapshot), PASSAGE_SNAPSHOT_MAX_WIDTH)
+                return reduced
+        logging.warning('La foto del paso de %s supera el tope (%d caracteres): se envía el paso sin foto',
+                        self.cfg.camera_id, PASSAGE_SNAPSHOT_MAX_CHARS)
+        return None
 
-    def _trigger_passage(self, frame: np.ndarray, decision: PassageDecision):
+    # -- bitácora peatonal: mejor cuadro de la ventana --------------------
+    def _on_passage_event(self, frame: Optional[np.ndarray], event: PassageEvent) -> None:
+        """`candidate`: este cuadro es el mejor visto hasta ahora para el paso -> se guarda
+        UNA copia (reemplaza a la anterior; el tope de pendientes lo pone el motor).
+        `ready`: la ventana cerró -> se envía UNA vez con el mejor cuadro."""
+        pid = event.decision.passage_id
+        if event.kind == 'candidate':
+            keep = frame.copy() if frame is not None and getattr(self.cfg, 'include_snapshot', True) else None
+            with self._photos_lock:
+                self._photos[pid] = _PendingPhoto(event.decision, keep, event.bbox, event.conf)
+            return
+        with self._photos_lock:
+            photo = self._photos.pop(pid, None) or _PendingPhoto(event.decision)
+        try:
+            fut = self._passage_executor.submit(self._send_passage, photo)
+        except RuntimeError:
+            # Ya se está apagando: el hilo de envío no acepta más; se envía aquí mismo.
+            self._send_passage(photo)
+            return
+        fut.add_done_callback(self._on_passage_sent)
+
+    @staticmethod
+    def _on_passage_sent(fut) -> None:
+        try:
+            fut.result()
+        except Exception:
+            logging.exception('Error enviando un paso de la bitácora peatonal')
+
+    def _flush_passages(self, wait: bool = False) -> None:
+        """Cierra las ventanas abiertas y envía los pasos pendientes (apagado / deshabilitado)."""
+        self.rules.flush_passages()
+        for event in self.rules.take_passage_events():
+            self._on_passage_event(None, event)
+        if wait:
+            try:
+                self._passage_executor.shutdown(wait=True)
+            except Exception:
+                logging.exception('Error esperando el envío de los pasos pendientes')
+
+    def _send_passage(self, photo: _PendingPhoto) -> None:
         """Bitácora peatonal: un paso por la línea -> `POST /pedestrian-passages`. NUNCA por
-        `post_anomaly` (sin IA, sin notificación, sin identificar a la persona)."""
-        snapshot_b64 = self._passage_snapshot(frame, decision)
+        `post_anomaly` (sin IA, sin notificación, sin identificar a la persona). `crossedAt` es
+        el instante del CRUCE; la foto es la del mejor cuadro de la ventana (su caja, no la
+        del cruce)."""
+        decision = photo.decision
+        try:
+            snapshot_b64 = None
+            if photo.frame is not None and photo.bbox is not None:
+                snapshot_b64 = self._passage_snapshot(
+                    photo.frame, photo.bbox, f'P-{decision.track_id} {decision.direction}')
+            photo.frame = None  # suelta la copia del cuadro cuanto antes
+        except Exception:
+            logging.exception('Error preparando la foto del paso: se envía sin foto')
+            snapshot_b64 = None
         # El reloj de las reglas es monotónico: se traduce a hora real con el desfase actual.
         crossed_at_ms = int((time.time() - (time.monotonic() - decision.crossed_at)) * 1000)
         payload = {
@@ -431,10 +504,14 @@ class GuardianWorker:
             return
         self._passage_404_warned = False
         if not passage_delivery_settled(status):
-            # No llegó y puede resolverse solo (red, 5xx, 408): se devuelve el cooldown.
+            # No llegó y puede resolverse solo (red, 5xx, 408): se devuelve el cooldown y el ancla
+            # previa. NO es un reenvío (el envío ocurre ~1,5 s después del cruce y ya no hay
+            # cuerpo que reenviar): si la persona sigue a la vista (<= 6 s del ancla) un cuadro
+            # posterior vuelve a detectar el cruce, con el instante de esa re-detección. Si ya
+            # no está, el paso se pierde.
             self.rules.forget_passage(decision)
-            logging.warning('Paso %s de %s no entregado (estado %s): se reintentará si la persona sigue a la vista',
-                            decision.direction, self.cfg.camera_id, status)
+            logging.warning('Paso %s de %s no entregado (estado %s): se re-detectará solo si la persona '
+                            'sigue a la vista; si no, se pierde', decision.direction, self.cfg.camera_id, status)
         elif not (200 <= status < 300 or status == -2):
             logging.warning('Paso %s de %s rechazado por el backend (estado %s): no se reintenta',
                             decision.direction, self.cfg.camera_id, status)
