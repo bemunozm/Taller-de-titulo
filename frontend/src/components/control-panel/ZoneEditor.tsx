@@ -50,11 +50,73 @@ import {
   type CameraRole,
   type TravelMeaning,
 } from '@/helpers/directionLine'
+import { PASSAGE_LINE_DIRECTIONS, PASSAGE_LINE_HELP, describePassageLine } from '@/helpers/pedestrianPassage'
 
 type Point = ZonePoint
 
-/** Herramienta activa del lienzo: dibujar zonas o la línea de dirección (solo LPR). */
+/**
+ * Herramienta activa del lienzo: dibujar zonas o la línea (la de dirección en
+ * LPR, la de paso en el Guardián).
+ */
 export type ZoneEditorTool = 'zone' | 'line'
+
+/** Qué representa la línea del lienzo: dirección del auto (LPR) o línea de paso de personas (Guardián). */
+type LineKind = 'direction' | 'passage'
+
+interface LineStyle {
+  /** Prefijo de los `data-testid` del lienzo. */
+  testId: string
+  toolLabel: string
+  heading: string
+  flipLabel: string
+  deleteLabel: string
+  tooShortMessage: string
+  line: string
+  arrow: string
+  arrowHead: string
+  start: string
+  handle: string
+  label: string
+  toolActive: string
+  status: string
+}
+
+// Clases literales (no interpoladas) para que Tailwind las detecte. La línea de paso
+// es celeste: distinta del rojo (intrusión), el ámbar (merodeo/dirección) y el verde (LPR).
+const LINE_STYLES: Record<LineKind, LineStyle> = {
+  direction: {
+    testId: 'direction',
+    toolLabel: 'Línea de dirección',
+    heading: 'Línea de dirección',
+    flipLabel: 'Invertir sentido',
+    deleteLabel: 'Borrar línea',
+    tooShortMessage: 'La línea de dirección es demasiado corta: alárgala o bórrala',
+    line: 'stroke-amber-400',
+    arrow: 'stroke-amber-300',
+    arrowHead: 'fill-amber-300 stroke-amber-300',
+    start: 'fill-amber-400',
+    handle: 'stroke-amber-500',
+    label: 'bg-amber-400 text-zinc-950',
+    toolActive: 'border-amber-400/60 bg-amber-400/15 text-amber-300',
+    status: 'text-amber-300',
+  },
+  passage: {
+    testId: 'passage',
+    toolLabel: 'Línea de paso',
+    heading: 'Registro de personas',
+    flipLabel: 'Invertir lado de afuera',
+    deleteLabel: 'Borrar línea de paso',
+    tooShortMessage: 'La línea de paso es demasiado corta: alárgala o bórrala',
+    line: 'stroke-cyan-400',
+    arrow: 'stroke-cyan-300',
+    arrowHead: 'fill-cyan-300 stroke-cyan-300',
+    start: 'fill-cyan-400',
+    handle: 'stroke-cyan-500',
+    label: 'bg-cyan-400 text-zinc-950',
+    toolActive: 'border-cyan-400/60 bg-cyan-400/15 text-cyan-300',
+    status: 'text-cyan-300',
+  },
+}
 
 // Índices reservados de `zoneIndex` para los puntos en edición.
 const CURRENT_ZONE_INDEX = -1
@@ -134,6 +196,15 @@ export interface ZoneEditorBaseProps {
   initialTool?: ZoneEditorTool
   /** Rol de la cámara ("Dirección" del diálogo LPR): fija qué representa la flecha. Con "Ambas" o sin definir se elige en el editor. */
   cameraRole?: CameraRole
+  /**
+   * Habilita la herramienta "Línea de paso" (solo `guardian`): el registro de personas
+   * que cruzan una puerta. Requiere `onSavePassageLine`. Se guarda aparte de las zonas.
+   */
+  enablePassageLine?: boolean
+  /** Línea de paso con la que arranca el lienzo (solo con `enablePassageLine`). */
+  initialPassageLine?: DirectionLine | null
+  /** El Guardián está apagado en la cámara: se avisa que la línea no registrará pasos hasta activarlo. */
+  guardianDisabled?: boolean
   onClose: () => void
 }
 
@@ -149,15 +220,40 @@ export interface ZoneEditorSavePlain {
    */
   onSave: (zones: Point[][], directionLine?: DirectionLine | null) => Promise<void>
   onSaveZones?: never
+  onSavePassageLine?: never
 }
 
 export interface ZoneEditorSaveTyped {
   /** Solo `guardian`: recibe cada zona con su tipo (`intrusion` | `loitering`) y los segundos de merodeo. */
   onSaveZones: (zones: GuardianZone[]) => Promise<void>
+  /**
+   * Con `enablePassageLine`: persiste la línea de paso (`null` = sin registro de
+   * personas). Zonas y línea se guardan por separado y SOLO lo que cambió; si una
+   * falla, el editor sigue abierto, lo dice y reintenta solo esa parte.
+   */
+  onSavePassageLine?: (line: DirectionLine | null) => Promise<void>
   onSave?: never
 }
 
 export type ZoneEditorProps = ZoneEditorBaseProps & (ZoneEditorSavePlain | ZoneEditorSaveTyped)
+
+/** Zonas del lienzo en el formato que se guarda (merodeo con sus segundos acotados). */
+function toGuardianZones(zones: ReadonlyArray<EditorZone>): GuardianZone[] {
+  return zones.map((zone): GuardianZone =>
+    zone.type === 'loitering'
+      ? { points: zone.points, type: 'loitering', loiterSeconds: clampLoiterSeconds(zone.loiterSeconds) }
+      : { points: zone.points, type: 'intrusion' },
+  )
+}
+
+/** Huella de las zonas para saber si cambiaron respecto de lo guardado. */
+function zonesKey(zones: ReadonlyArray<EditorZone>): string {
+  return JSON.stringify(toGuardianZones(zones))
+}
+
+function lineKey(line: DirectionLine | null): string {
+  return JSON.stringify(line)
+}
 
 function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value))
@@ -225,9 +321,13 @@ export function ZoneEditor({
   enableDirectionLine = false,
   initialDirectionLine = null,
   cameraRole,
+  enablePassageLine = false,
+  initialPassageLine = null,
+  guardianDisabled = false,
   initialTool = 'zone',
   onSave,
   onSaveZones,
+  onSavePassageLine,
   onClose,
 }: ZoneEditorProps) {
   const isGuardian = tone === 'guardian'
@@ -245,21 +345,29 @@ export function ZoneEditor({
     }),
   )
   const [currentZone, setCurrentZone] = useState<Point[]>([])
-  const [tool, setTool] = useState<ZoneEditorTool>(enableDirectionLine ? initialTool : 'zone')
-  const [directionLine, setDirectionLine] = useState<DirectionLine | null>(
-    enableDirectionLine ? initialDirectionLine : null,
-  )
+  // La línea del lienzo es la de dirección (LPR) o la de paso (Guardián); nunca las dos a la vez.
+  const lineKind: LineKind | null = enableDirectionLine ? 'direction' : isGuardian && enablePassageLine ? 'passage' : null
+  const enableLine = lineKind !== null
+  const lineStyle = LINE_STYLES[lineKind ?? 'direction']
+  const isPassage = lineKind === 'passage'
+  const [tool, setTool] = useState<ZoneEditorTool>(enableLine ? initialTool : 'zone')
+  const firstLine = isPassage ? initialPassageLine : enableDirectionLine ? initialDirectionLine : null
+  const [directionLine, setDirectionLine] = useState<DirectionLine | null>(firstLine)
   // La flecha muestra hacia dónde se mueve el auto en el evento del rol de la cámara
   // (entrada o salida). Lo que se guarda sigue siendo `exitSide`, derivado del lado de
   // la flecha y de ese significado. Con rol "Ambas" el significado lo elige la persona.
   const [chosenMeaning, setChosenMeaning] = useState<TravelMeaning>('exiting')
-  const meaning: TravelMeaning = meaningForRole(cameraRole) ?? chosenMeaning
-  const [arrowSide, setArrowSide] = useState<LprExitSide>(
-    initialDirectionLine ? arrowSideFor(initialDirectionLine.exitSide, meaning) : 'left',
-  )
+  // En la línea de paso la flecha apunta siempre hacia AFUERA: es el propio `exitSide`.
+  const meaning: TravelMeaning = isPassage ? 'exiting' : meaningForRole(cameraRole) ?? chosenMeaning
+  const [arrowSide, setArrowSide] = useState<LprExitSide>(firstLine ? arrowSideFor(firstLine.exitSide, meaning) : 'left')
   // Primer clic de la línea, a la espera del segundo.
   const [lineStart, setLineStart] = useState<Point | null>(null)
   const [isSaving, setIsSaving] = useState(false)
+  // Lo ya guardado en el servidor: guardar envía solo lo que cambió y un fallo parcial no se repite entero.
+  const [savedZonesKey, setSavedZonesKey] = useState(() => zonesKey(zones))
+  const [savedLineKey, setSavedLineKey] = useState(() => lineKey(firstLine))
+  // Aviso persistente (un toast se va solo) cuando el guardado quedó incompleto.
+  const [saveIssue, setSaveIssue] = useState<string | null>(null)
   const [hoveredPoint, setHoveredPoint] = useState<{ zoneIndex: number, pointIndex: number } | null>(null)
   const [draggingPoint, setDraggingPoint] = useState<{ zoneIndex: number, pointIndex: number } | null>(null)
   
@@ -533,21 +641,67 @@ export function ZoneEditor({
     setZones(prev => prev.filter((_, i) => i !== index))
   }
 
-  const handleSave = async () => {
-    if (enableDirectionLine && directionLine && directionLineLength(directionLine) < DIRECTION_LINE_MIN_LENGTH) {
-      toast.error('La línea de dirección es demasiado corta: alárgala o bórrala')
+  // Zonas y línea de paso son dos llamadas: se guarda SOLO lo que cambió, cada parte por separado,
+  // y si una falla el editor sigue abierto con un aviso que dice qué quedó guardado y qué no.
+  const saveZonesAndPassageLine = async () => {
+    const zonesDirty = zonesKey(zones) !== savedZonesKey
+    const lineDirty = lineKey(directionLine) !== savedLineKey
+    if (!zonesDirty && !lineDirty) {
+      toast.info('No hay cambios para guardar')
+      onClose()
       return
     }
+    if (!onSaveZones || !onSavePassageLine) throw new Error('El editor no tiene cómo guardar la línea de paso')
+
+    const failures: { part: string; message: string }[] = []
+    const saved: string[] = []
+    if (zonesDirty) {
+      try {
+        await onSaveZones(toGuardianZones(zones))
+        setSavedZonesKey(zonesKey(zones))
+        saved.push('las zonas')
+      } catch (err) {
+        failures.push({ part: 'las zonas', message: getUserFacingErrorMessage(err, 'Error al guardar las zonas') })
+      }
+    }
+    if (lineDirty) {
+      try {
+        await onSavePassageLine(directionLine)
+        setSavedLineKey(lineKey(directionLine))
+        saved.push('la línea de paso')
+      } catch (err) {
+        failures.push({ part: 'la línea de paso', message: getUserFacingErrorMessage(err, 'Error al guardar la línea de paso') })
+      }
+    }
+
+    if (failures.length === 0) {
+      toast.success(successMessage)
+      onClose()
+      return
+    }
+    const failed = failures.map(failure => failure.part).join(' y ')
+    const detail = failures.map(failure => failure.message).join(' ')
+    const issue = saved.length > 0
+      ? `Se guardó ${saved.join(' y ')}, pero NO se guardó ${failed}. ${detail} Presiona Guardar para reintentar solo eso.`
+      : `No se guardó ${failed}. ${detail}`
+    setSaveIssue(issue)
+    toast.error(issue)
+  }
+
+  const handleSave = async () => {
+    if (enableLine && directionLine && directionLineLength(directionLine) < DIRECTION_LINE_MIN_LENGTH) {
+      toast.error(lineStyle.tooShortMessage)
+      return
+    }
+    setSaveIssue(null)
     setIsSaving(true)
     try {
+      if (isPassage) {
+        await saveZonesAndPassageLine()
+        return
+      }
       if (onSaveZones) {
-        await onSaveZones(
-          zones.map((zone): GuardianZone =>
-            zone.type === 'loitering'
-              ? { points: zone.points, type: 'loitering', loiterSeconds: clampLoiterSeconds(zone.loiterSeconds) }
-              : { points: zone.points, type: 'intrusion' },
-          ),
-        )
+        await onSaveZones(toGuardianZones(zones))
       } else if (onSave && enableDirectionLine) await onSave(zones.map(zone => zone.points), directionLine)
       else if (onSave) await onSave(zones.map(zone => zone.points))
       else throw new Error('El editor no tiene cómo guardar las zonas')
@@ -721,40 +875,40 @@ export function ZoneEditor({
                   </g>
                 )}
 
-                {/* Direction line (solo LPR) */}
-                {enableDirectionLine && lineStart && (
+                {/* Línea del lienzo: de dirección (LPR) o de paso (Guardián) */}
+                {enableLine && lineStart && (
                   <circle
-                    data-testid="direction-line-start"
+                    data-testid={`${lineStyle.testId}-line-start`}
                     cx={lineStart.x * vw}
                     cy={lineStart.y * vh}
                     r="9"
-                    className="fill-amber-400 stroke-white stroke-[3] animate-pulse"
+                    className={`${lineStyle.start} stroke-white stroke-[3] animate-pulse`}
                   />
                 )}
-                {enableDirectionLine && directionLine && arrow && (
-                  <g data-testid="direction-line" data-exit-side={directionLine.exitSide} data-arrow-side={arrowSide}>
+                {enableLine && directionLine && arrow && (
+                  <g data-testid={`${lineStyle.testId}-line`} data-exit-side={directionLine.exitSide} data-arrow-side={arrowSide}>
                     <line
                       x1={directionLine.from.x * vw}
                       y1={directionLine.from.y * vh}
                       x2={directionLine.to.x * vw}
                       y2={directionLine.to.y * vh}
-                      className="stroke-amber-400"
+                      className={lineStyle.line}
                       strokeWidth="4"
                       strokeLinecap="round"
                     />
                     <line
-                      data-testid="direction-arrow"
+                      data-testid={`${lineStyle.testId}-arrow`}
                       x1={arrow.base.x * vw}
                       y1={arrow.base.y * vh}
                       x2={arrow.tip.x * vw}
                       y2={arrow.tip.y * vh}
-                      className="stroke-amber-300"
+                      className={lineStyle.arrow}
                       strokeWidth="5"
                       strokeLinecap="round"
                     />
                     <polygon
                       points={[arrow.tip, ...arrow.barbs].map(p => `${p.x * vw},${p.y * vh}`).join(' ')}
-                      className="fill-amber-300 stroke-amber-300"
+                      className={lineStyle.arrowHead}
                       strokeWidth="3"
                       strokeLinejoin="round"
                     />
@@ -774,7 +928,7 @@ export function ZoneEditor({
                             cx={p.x * vw}
                             cy={p.y * vh}
                             r={isDragging ? '10' : isHovered ? '9' : '7'}
-                            className="fill-white stroke-amber-500 stroke-[3] transition-all"
+                            className={`fill-white ${lineStyle.handle} stroke-[3] transition-all`}
                           />
                         </g>
                       )
@@ -785,21 +939,34 @@ export function ZoneEditor({
             )}
 
             {/* Etiqueta de la flecha: HTML sobre el video para que el texto no se estire con el lienzo */}
-            {videoRect && enableDirectionLine && directionLine && arrow && (
+            {videoRect && enableLine && directionLine && arrow && (
               <div
                 className="pointer-events-none absolute z-20"
                 style={{ left: videoRect.left, top: videoRect.top, width: videoRect.width, height: videoRect.height }}
               >
                 <span
-                  data-testid="direction-arrow-label"
-                  className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md bg-amber-400 px-2 py-0.5 text-[11px] font-bold text-zinc-950 shadow-lg"
+                  data-testid={`${lineStyle.testId}-arrow-label`}
+                  className={`absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-bold shadow-lg ${lineStyle.label}`}
                   style={{
                     left: `${clamp01(arrow.tip.x + (arrow.tip.x - arrow.base.x) * 0.5) * 100}%`,
                     top: `${clamp01(arrow.tip.y + (arrow.tip.y - arrow.base.y) * 0.5) * 100}%`,
                   }}
                 >
-                  {TRAVEL_MEANING_LABELS[meaning]} →
+                  {isPassage ? 'Afuera →' : `${TRAVEL_MEANING_LABELS[meaning]} →`}
                 </span>
+                {isPassage && (
+                  // El otro lado de la línea: así se ve cuál es "adentro" sin tener que deducirlo.
+                  <span
+                    data-testid="passage-inside-label"
+                    className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-md border border-white/20 bg-zinc-900/90 px-2 py-0.5 text-[11px] font-bold text-white shadow-lg"
+                    style={{
+                      left: `${clamp01(arrow.base.x - (arrow.tip.x - arrow.base.x) * 0.5) * 100}%`,
+                      top: `${clamp01(arrow.base.y - (arrow.tip.y - arrow.base.y) * 0.5) * 100}%`,
+                    }}
+                  >
+                    Adentro
+                  </span>
+                )}
               </div>
             )}
 
@@ -856,13 +1023,13 @@ export function ZoneEditor({
               </div>
             </div>
 
-            {enableDirectionLine && (
+            {enableLine && (
               <section aria-labelledby="direction-line-heading" className="p-6 border-b border-white/5 space-y-4">
                 <h3 id="direction-line-heading" className="text-[10px] font-black uppercase tracking-[0.3em] text-zinc-500">
-                  Línea de dirección
+                  {lineStyle.heading}
                 </h3>
                 <div role="group" aria-label="Herramienta del lienzo" className="grid grid-cols-2 gap-2">
-                  {([['zone', 'Zona'], ['line', 'Línea de dirección']] as const).map(([value, label]) => (
+                  {([['zone', 'Zona'], ['line', lineStyle.toolLabel]] as const).map(([value, label]) => (
                     <button
                       key={value}
                       type="button"
@@ -870,7 +1037,7 @@ export function ZoneEditor({
                       onClick={() => selectTool(value)}
                       className={`rounded-xl border px-2 py-2 text-[10px] font-black uppercase tracking-wider transition-all ${
                         tool === value
-                          ? 'border-amber-400/60 bg-amber-400/15 text-amber-300'
+                          ? lineStyle.toolActive
                           : 'border-white/10 bg-white/5 text-zinc-400 hover:bg-white/10'
                       }`}
                     >
@@ -880,15 +1047,37 @@ export function ZoneEditor({
                 </div>
                 <Field>
                   <Description className="!text-xs !text-zinc-400">
-El cruce de la línea manda sobre la dirección fija de la cámara. {DIRECTION_ARROW_HELP}
+                    {isPassage
+                      ? PASSAGE_LINE_HELP
+                      : `El cruce de la línea manda sobre la dirección fija de la cámara. ${DIRECTION_ARROW_HELP}`}
                   </Description>
                 </Field>
-                <p role="status" className="text-xs font-semibold text-amber-300">
+                {isPassage && (
+                  <ul className="space-y-1.5 rounded-xl border border-cyan-400/20 bg-cyan-400/5 p-3 text-xs text-zinc-300">
+                    <li className="font-semibold text-cyan-200">La flecha celeste apunta hacia afuera del condominio:</li>
+                    {PASSAGE_LINE_DIRECTIONS.map(item => (
+                      <li key={item.meaning} className="flex items-baseline justify-between gap-3">
+                        <span>{item.label}</span>
+                        <span className="shrink-0 font-bold text-white">{item.meaning}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {isPassage && guardianDisabled && (
+                  <p role="note" className="rounded-xl border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-200">
+                    El Guardián está apagado en esta cámara. La línea se guarda, pero no registrará personas hasta que lo actives.
+                  </p>
+                )}
+                <p role="status" className={`text-xs font-semibold ${lineStyle.status}`}>
                   {directionLine
-                    ? describeDirectionLine(directionLine, meaning)
+                    ? isPassage
+                      ? describePassageLine(directionLine)
+                      : describeDirectionLine(directionLine, meaning)
                     : lineStart
                       ? 'Marca el segundo punto de la línea (clic derecho cancela).'
-                      : describeDirectionLine(null)}
+                      : isPassage
+                        ? describePassageLine(null)
+                        : describeDirectionLine(null)}
                 </p>
                 <div className="grid grid-cols-2 gap-2">
                   <Button
@@ -898,7 +1087,7 @@ El cruce de la línea manda sobre la dirección fija de la cámara. {DIRECTION_A
                     onClick={flipArrow}
                   >
                     <ArrowsRightLeftIcon className="h-4 w-4" />
-                    Invertir sentido
+                    {lineStyle.flipLabel}
                   </Button>
                   <Button
                     outline
@@ -910,10 +1099,10 @@ El cruce de la línea manda sobre la dirección fija de la cámara. {DIRECTION_A
                     }}
                   >
                     <TrashIcon className="h-4 w-4" />
-                    Borrar línea
+                    {lineStyle.deleteLabel}
                   </Button>
                 </div>
-                {directionLine && meaningForRole(cameraRole) === null && (
+                {directionLine && !isPassage && meaningForRole(cameraRole) === null && (
                   <RadioGroup
                     aria-label="El sentido de la flecha es"
                     value={meaning}
@@ -1028,7 +1217,12 @@ El cruce de la línea manda sobre la dirección fija de la cámara. {DIRECTION_A
               </div>
 
               <div className="mt-8 space-y-3">
-                <Button 
+                {saveIssue && (
+                  <p role="alert" className="rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-200">
+                    {saveIssue}
+                  </p>
+                )}
+                <Button
                   outline 
                   className="w-full !border-zinc-900 text-zinc-700 hover:text-white rounded-[20px] py-4 text-[10px] font-black uppercase tracking-widest transition-all"
                   onClick={() => { saveToHistory(); setZones([]); setCurrentZone([]); setDirectionLine(null); setLineStart(null) }}

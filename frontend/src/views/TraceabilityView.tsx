@@ -12,8 +12,13 @@ import {
 } from '@heroicons/react/24/outline'
 import { listAccessAttempts } from '@/api/DetectionsAPI'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { useId, useMemo, useState } from 'react'
+import { Suspense, lazy, useId, useMemo, useState } from 'react'
 import AnomalyTable from '@/components/traceability/AnomalyTable'
+
+// La pestaña "Personas" se descarga al abrirla: es la menos usada y trae su propia API y filtros.
+const PedestrianPassageTable = lazy(() =>
+  import('@/components/traceability/PedestrianPassageTable').then((module) => ({ default: module.PedestrianPassageTable })),
+)
 import { listAnomalies } from '@/api/DetectionsAPI'
 import { ShieldExclamationIcon } from '@heroicons/react/24/outline'
 import { countAccessDecisions } from '@/helpers/accessDecision'
@@ -47,6 +52,18 @@ function StatCard({ icon: Icon, iconClassName, label, value, valueClassName, foo
   )
 }
 
+type TraceabilityTab = 'access' | 'anomalies' | 'people'
+
+const TABS: ReadonlyArray<{ id: TraceabilityTab; label: string }> = [
+  { id: 'access', label: 'Trazabilidad de Accesos (LPR)' },
+  { id: 'anomalies', label: 'Anomalías de Seguridad (IA)' },
+  { id: 'people', label: 'Personas' },
+]
+
+function parseTab(value: string | null): TraceabilityTab {
+  return TABS.find((tab) => tab.id === value)?.id ?? 'access'
+}
+
 function shareOfTotal(count: number, total: number): string {
   return `${total > 0 ? ((count / total) * 100).toFixed(1) : 0}% del total`
 }
@@ -63,11 +80,9 @@ export default function TraceabilityView() {
     queryFn: () => listAnomalies({ limit: 1 }),
   })
 
-  // `?tab=anomalies` permite volver desde el detalle de una anomalía a su pestaña.
+  // `?tab=anomalies` / `?tab=people` permiten volver desde un detalle a su pestaña.
   const [searchParams] = useSearchParams()
-  const [activeTab, setActiveTab] = useState<'access' | 'anomalies'>(
-    searchParams.get('tab') === 'anomalies' ? 'anomalies' : 'access',
-  )
+  const [activeTab, setActiveTab] = useState<TraceabilityTab>(parseTab(searchParams.get('tab')))
 
   const handleRefresh = () => {
     queryClient.invalidateQueries({ queryKey: ['detections', 'attempts'] })
@@ -154,31 +169,38 @@ export default function TraceabilityView() {
       </div>
 
       {/* Tabs */}
-      <div className="flex border-b border-zinc-200 dark:border-zinc-800 mb-6">
-        <button
-          onClick={() => setActiveTab('access')}
-          className={`px-4 py-2 text-sm font-medium transition-colors border-b-2 ${
-            activeTab === 'access' 
-              ? 'border-teal-500 text-teal-600 dark:text-teal-400' 
-              : 'border-transparent text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
-          }`}
-        >
-          Trazabilidad de Accesos (LPR)
-        </button>
-        <button
-          onClick={() => setActiveTab('anomalies')}
-          className={`px-4 py-2 text-sm font-medium transition-colors border-b-2 ${
-            activeTab === 'anomalies' 
-              ? 'border-teal-500 text-teal-600 dark:text-teal-400' 
-              : 'border-transparent text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
-          }`}
-        >
-          Anomalías de Seguridad (IA)
-        </button>
+      <div className="mb-6 flex overflow-x-auto border-b border-zinc-200 dark:border-zinc-800">
+        {TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            aria-pressed={activeTab === tab.id}
+            onClick={() => setActiveTab(tab.id)}
+            className={`whitespace-nowrap px-4 py-2 text-sm font-medium transition-colors border-b-2 ${
+              activeTab === tab.id
+                ? 'border-teal-500 text-teal-600 dark:text-teal-400'
+                : 'border-transparent text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
       </div>
 
       {/* Table Selection */}
-      {activeTab === 'access' ? <TraceabilityTable /> : <AnomalyTable />}
+      {activeTab === 'access' && <TraceabilityTable />}
+      {activeTab === 'anomalies' && <AnomalyTable />}
+      {activeTab === 'people' && (
+        <Suspense
+          fallback={
+            <p role="status" className="py-10 text-center text-sm text-zinc-500">
+              Cargando registro de personas...
+            </p>
+          }
+        >
+          <PedestrianPassageTable />
+        </Suspense>
+      )}
     </div>
   )
 }

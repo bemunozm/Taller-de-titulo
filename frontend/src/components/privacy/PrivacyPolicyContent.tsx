@@ -108,7 +108,8 @@ const DATA_CATEGORIES: readonly { title: string; detail: string }[] = [
   { title: 'Residencia', detail: 'Unidad, grupo familiar y vehículos (patente, marca, modelo y color).' },
   {
     title: 'Imagen',
-    detail: 'Video de las cámaras del acceso y los espacios comunes, recortes de patentes y, si la subes, tu foto de perfil.',
+    detail:
+      'Video de las cámaras del acceso y los espacios comunes, recortes de patentes, la foto de quien cruza una puerta con registro de personas y, si la subes, tu foto de perfil.',
   },
   {
     title: 'Voz y transcripción',
@@ -145,6 +146,11 @@ const PURPOSES: readonly { purpose: string; basis: string }[] = [
   {
     purpose: 'Videovigilancia de espacios comunes y detección de situaciones de riesgo',
     basis: 'Interés legítimo en la seguridad del condominio, con una ponderación documentada (art. 13 d).',
+  },
+  {
+    purpose: 'Registrar cuántas personas entran y salen por una puerta (registro de personas, solo si la administración lo activa en la cámara)',
+    basis:
+      'Interés legítimo en la seguridad y el control de acceso, con aviso visible. Se guarda una foto, la dirección y la hora de cada paso (art. 13 d).',
   },
   {
     purpose: 'Avisar al residente que llegó una visita (aplicación o correo)',
@@ -529,6 +535,12 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
           Vigilia <Strong>no identifica a las personas por su rostro ni por su voz</Strong>. Las cámaras ayudan a detectar
           situaciones de riesgo sin reconocer quién aparece en ellas, y la voz se usa solo para conversar contigo durante la
           llamada. El audio no se guarda.
+        </p>
+        <p>
+          <Strong>Registro de personas en la puerta.</Strong> Si la administración lo activa en una cámara, se guarda una
+          foto, la dirección (entró o salió) y la hora de quien cruza la puerta. No se identifica a las personas ni se usa
+          reconocimiento facial, y este registro no se envía a terceros. La foto se elimina a los {RETENTION_DAYS.images}{' '}
+          días y el registro, a los {RETENTION_DAYS.pedestrianLog} días.
         </p>
       </PolicySection>
 

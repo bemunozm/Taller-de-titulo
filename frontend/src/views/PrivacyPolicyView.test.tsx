@@ -235,3 +235,33 @@ describe('PrivacyPolicyView: responsable y contacto configurables', () => {
     expect(screen.queryByText('no-es-un-correo')).not.toBeInTheDocument()
   })
 })
+
+describe('PrivacyPolicyView: registro de personas en la puerta (bitácora peatonal)', () => {
+  it('explica qué se guarda, que no se identifica a nadie ni va a terceros, y los plazos 30/90', () => {
+    renderPolicy()
+
+    const section = document.getElementById('biometria')
+    expect(section).not.toBeNull()
+    expect(section).toHaveTextContent('Registro de personas en la puerta')
+    expect(section).toHaveTextContent('una foto, la dirección (entró o salió) y la hora de quien cruza la puerta')
+    expect(section).toHaveTextContent('No se identifica a las personas ni se usa reconocimiento facial')
+    expect(section).toHaveTextContent('no se envía a terceros')
+    expect(section).toHaveTextContent('La foto se elimina a los 30 días y el registro, a los 90 días')
+  })
+
+  it('la tabla de conservación incluye el registro (90 días) y la foto cae con las imágenes (30 días)', () => {
+    renderPolicy()
+
+    const table = screen.getByRole('table', { name: 'Plazos de conservación de los datos' })
+    expect(within(table).getByRole('row', { name: startsWith('Registro de personas') })).toHaveTextContent('90 días')
+    expect(within(table).getByRole('row', { name: startsWith('Imágenes') })).toHaveTextContent('registro de personas')
+  })
+
+  it('figura entre las finalidades, condicionada a que la administración lo active', () => {
+    renderPolicy()
+
+    expect(document.getElementById('finalidades')).toHaveTextContent(
+      'registro de personas, solo si la administración lo activa',
+    )
+  })
+})

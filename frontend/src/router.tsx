@@ -12,6 +12,7 @@ import { NotFoundView } from "@/views/errors/NotFoundView";
 import TraceabilityView from "./views/TraceabilityView";
 import TraceabilityDetailView from "./views/TraceabilityDetailView";
 import AnomalyDetailView from "./views/AnomalyDetailView";
+import { PedestrianPassageDetailView } from "./views/PedestrianPassageDetailView";
 import { StackedLayout } from "./layouts/StackedLayout";
 import { Avatar } from "@/components/ui/Avatar";
 import {
@@ -476,6 +477,15 @@ export default function Router() {
             element={
               <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
                 <AnomalyDetailView />
+              </ProtectedRoute>
+            }
+          />
+          {/* Detalle de un paso peatonal: mismo permiso que la lista (GET /pedestrian-passages/:id exige detections.read) */}
+          <Route
+            path="/traceability/people/:id"
+            element={
+              <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
+                <PedestrianPassageDetailView />
               </ProtectedRoute>
             }
           />

@@ -3,13 +3,13 @@ import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { Dialog, DialogTitle, DialogDescription, DialogActions, DialogBody } from '@/components/ui/Dialog'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { listCameras, createCamera, updateCamera, deleteCamera, registerCamera, getCameraSourceUrl, getCameraHasSource, getIAHealth, getMediamtxHealth, enableCameraLpr, enableCameraGuardian, updateCameraGuardianZones } from '@/api/CameraAPI'
+import { listCameras, createCamera, updateCamera, deleteCamera, registerCamera, getCameraSourceUrl, getCameraHasSource, getIAHealth, getMediamtxHealth, enableCameraLpr, enableCameraGuardian, updateCameraGuardianZones, updateCameraGuardianPassageLine } from '@/api/CameraAPI'
 import { listRoles } from '@/api/RoleAPI'
 import type { Role } from '@/types/index'
 import MultiSelectCombobox from '@/components/ui/MultiSelectCombobox'
 import { useForm, Controller } from 'react-hook-form'
 import type { CreateCameraFormData, CreateCameraPayload, UpdateCameraFormData, Camera, OrganizationScoped } from '@/types/index'
-import { parseGuardianZones } from '@/types/index'
+import { parseGuardianZones, passageLineReadSchema } from '@/types/index'
 import { CONDOMINIUM_REQUIRED_MESSAGE, scopeCreatePayload, withoutOrganizationId } from '@/helpers/condominium'
 import { useCondominiumScope } from '@/hooks/useCondominiumScope'
 import { CondominiumSelect } from '@/components/condominiums/CondominiumSelect'
@@ -27,7 +27,7 @@ import {
   BoltIcon,
   ServerIcon
 } from '@heroicons/react/24/outline'
-import { ZoneEditor } from './ZoneEditor'
+import { ZoneEditor, type ZoneEditorTool } from './ZoneEditor'
 import { LprSettingsDialog } from './LprSettingsDialog'
 
 type CameraFormValues = CreateCameraFormData & OrganizationScoped
@@ -45,6 +45,8 @@ export default function CamerasPanel({ triggerNew }: CamerasPanelProps) {
   const [showForm, setShowForm] = useState(false)
   const [showDelete, setShowDelete] = useState<Camera | null>(null)
   const [showZoneEditor, setShowZoneEditor] = useState<Camera | null>(null)
+  // Herramienta con la que abre el editor: zonas de alarma o línea de paso (registro de personas).
+  const [zoneEditorTool, setZoneEditorTool] = useState<ZoneEditorTool>('zone')
   const [showLprSettings, setShowLprSettings] = useState<Camera | null>(null)
 
   // Responder al trigger para abrir formulario de nueva cámara
@@ -314,7 +316,8 @@ export default function CamerasPanel({ triggerNew }: CamerasPanelProps) {
                   {canConfigureLpr ? 'Configurar LPR' : 'Ver configuración LPR'}
                 </DropdownItem>
               )}
-              <DropdownItem onClick={() => setShowZoneEditor(cam)}>Configurar Zonas Alarmas</DropdownItem>
+              <DropdownItem onClick={() => { setZoneEditorTool('zone'); setShowZoneEditor(cam) }}>Configurar Zonas Alarmas</DropdownItem>
+              <DropdownItem onClick={() => { setZoneEditorTool('line'); setShowZoneEditor(cam) }}>Registro de personas (línea de paso)</DropdownItem>
               <DropdownItem onClick={() => setShowDelete(cam)}>Eliminar</DropdownItem>
             </DropdownMenu>
           </Dropdown>
@@ -661,6 +664,10 @@ export default function CamerasPanel({ triggerNew }: CamerasPanelProps) {
           initialZones={parseGuardianZones(showZoneEditor.guardianZones).map((zone) => zone.points)}
           initialZoneSettings={parseGuardianZones(showZoneEditor.guardianZones)}
           tone="guardian"
+          enablePassageLine
+          initialTool={zoneEditorTool}
+          initialPassageLine={passageLineReadSchema.nullable().catch(null).parse(showZoneEditor.guardianPassageLine ?? null)}
+          guardianDisabled={showZoneEditor.enableGuardian !== true}
           title={
             <>
               Perímetro de Seguridad <span className="text-indigo-500 ml-2 font-black">AI</span>
@@ -668,11 +675,15 @@ export default function CamerasPanel({ triggerNew }: CamerasPanelProps) {
           }
           description={
             <>
-              Ajustando precisión visual para <span className="text-indigo-400 font-bold">{showZoneEditor.name}</span>
+              Zonas de alarma y registro de personas de <span className="text-indigo-400 font-bold">{showZoneEditor.name}</span>
             </>
           }
           onSaveZones={async (zones) => {
             await updateCameraGuardianZones(showZoneEditor.id, zones)
+            await queryClient.invalidateQueries({ queryKey: ['cameras'] })
+          }}
+          onSavePassageLine={async (line) => {
+            await updateCameraGuardianPassageLine(showZoneEditor.id, line)
             await queryClient.invalidateQueries({ queryKey: ['cameras'] })
           }}
           onClose={() => setShowZoneEditor(null)}

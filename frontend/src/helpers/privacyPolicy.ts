@@ -36,6 +36,8 @@ export const RETENTION_DAYS = {
   accessLogs: 90,
   /** Anomalías (`RETENTION_ANOMALIES_DAYS`). */
   anomalies: 90,
+  /** Registro de personas que cruzan la puerta (bitácora peatonal): el registro; su foto cae con `images`. */
+  pedestrianLog: 90,
   /** Notificaciones (`RETENTION_NOTIFICATIONS_DAYS`). */
   notifications: 90,
   /** Acciones pendientes terminales (`RETENTION_PENDING_ACTIONS_DAYS`). */
@@ -72,7 +74,7 @@ export const RETENTION_RULES: readonly RetentionRule[] = [
   {
     key: 'images',
     data: 'Imágenes',
-    detail: 'Recortes y fotogramas del lector de patentes, y fotos de eventos de seguridad',
+    detail: 'Recortes y fotogramas del lector de patentes, y fotos de eventos de seguridad y del registro de personas',
     action: 'Se borra la imagen; el registro queda sin foto',
     days: RETENTION_DAYS.images,
     from: 'desde la captura',
@@ -116,6 +118,14 @@ export const RETENTION_RULES: readonly RetentionRule[] = [
     action: 'Se borran',
     days: RETENTION_DAYS.anomalies,
     from: 'desde el evento',
+  },
+  {
+    key: 'pedestrianLog',
+    data: 'Registro de personas que cruzan la puerta',
+    detail: 'Hora, dirección (entró o salió) y cámara de cada paso. No incluye nombres ni identifica a la persona',
+    action: 'Se borra',
+    days: RETENTION_DAYS.pedestrianLog,
+    from: 'desde el paso',
   },
   {
     key: 'notifications',

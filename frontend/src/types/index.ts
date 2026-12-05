@@ -335,6 +335,10 @@ export const directionLineSchema = z
         message: 'La línea de dirección es demasiado corta',
     })
 
+/** Línea de paso de la bitácora peatonal (`Camera.guardianPassageLine`): misma forma y reglas que la línea de dirección; `exitSide` = lado que queda AFUERA. */
+export const passageLineSchema = directionLineSchema
+export const passageLineReadSchema = directionLineReadSchema
+
 export type DirectionLine = z.infer<typeof directionLineReadSchema>
 export type LprExitSide = (typeof LPR_EXIT_SIDES)[number]
 
@@ -445,6 +449,8 @@ export const cameraSchema = z.object({
     // roles may be present in populated responses
     roles: z.array(roleSchema).optional(),
     guardianZones: z.array(guardianZoneReadSchema).optional(),
+    // Línea de la bitácora peatonal; null/ausente = sin bitácora.
+    guardianPassageLine: directionLineReadSchema.nullish(),
 })
 
 export type Camera = z.infer<typeof cameraSchema>
