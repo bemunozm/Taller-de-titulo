@@ -5,186 +5,92 @@ import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
 import { UserIcon, HomeIcon, TruckIcon, ClockIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline'
 import { useNotifications } from '@/hooks/useNotifications'
-import { ConciergeAPI } from '@/api/ConciergeAPI'
-import {
-  parseVisitorArrivalData,
-  readVisitId,
-  submitVisitorResponse,
-  type VisitorArrivalData,
-} from '@/services/visitorResponse'
-import type { AppNotification } from '@/types/index'
+import { findPendingArrival, useArrivalRequest, type PendingArrival } from '@/hooks/useArrivalRequest'
 
-interface PendingVisitor extends VisitorArrivalData {
-  notificationId: string
-  timestamp: Date
-}
-
-interface SessionStatus {
-  active: boolean
-  reason?: string
-}
-
-function findPendingVisitor(
-  notifications: AppNotification[],
-  dismissedIds: ReadonlySet<string>,
-): PendingVisitor | null {
-  const now = Date.now()
-
-  for (const notification of notifications) {
-    if (
-      notification.payload.type !== 'VISITOR_ARRIVAL' ||
-      !notification.payload.requiresAction ||
-      notification.read ||
-      dismissedIds.has(notification.id)
-    ) {
-      continue
-    }
-
-    const data = parseVisitorArrivalData(notification.payload.data)
-    // Solo solicitudes no expiradas
-    if (!data?.expiresAt || data.expiresAt.getTime() <= now) {
-      continue
-    }
-
-    return {
-      ...data,
-      notificationId: notification.id,
-      timestamp: notification.payload.timestamp ?? new Date(),
-    }
-  }
-
-  return null
-}
-
+/**
+ * Diálogo global de aprobación: abre la primera solicitud pendiente y se
+ * descarta por notificación. La validación de sesión y la respuesta viven en
+ * `useArrivalRequest`, compartido con la tarjeta de la vista de visitas.
+ */
 export function VisitorApprovalDialog() {
   const [isOpen, setIsOpen] = useState(false)
-  const [visitorData, setVisitorData] = useState<PendingVisitor | null>(null)
-  const [isProcessing, setIsProcessing] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [sessionStatus, setSessionStatus] = useState<SessionStatus | null>(null)
-  // Aprobada sin apertura automática: se muestra en el diálogo, no como un "éxito" plano.
-  const [notOpenedNotice, setNotOpenedNotice] = useState<string | null>(null)
-  // La solicitud ya no admite respuesta (409/403 o aviso mostrado): solo queda cerrar.
-  const [isResolved, setIsResolved] = useState(false)
+  const [arrival, setArrival] = useState<PendingArrival | null>(null)
   // Notificaciones cerradas en esta pantalla: no se vuelven a abrir solas.
   const dismissedIdsRef = useRef(new Set<string>())
 
-  const { notifications, markAsRead } = useNotifications()
+  const { notifications } = useNotifications()
 
   useEffect(() => {
     if (isOpen) {
       return
     }
 
-    const pending = findPendingVisitor(notifications, dismissedIdsRef.current)
+    const pending = findPendingArrival(notifications, dismissedIdsRef.current)
     if (!pending) {
       return
     }
 
-    setVisitorData(pending)
-    setSessionStatus(null)
-    setError(null)
-    setNotOpenedNotice(null)
-    setIsResolved(false)
+    setArrival(pending)
     setIsOpen(true)
-
-    // Validar que la sesión siga activa (y obtener el visitId si la notificación no lo trae)
-    const validateSession = async () => {
-      try {
-        const status = await ConciergeAPI.checkSessionStatus(pending.sessionId)
-        const active = status.active === true
-        setSessionStatus({ active, reason: status.reason })
-
-        const statusVisitId = readVisitId(status.visitId)
-        if (!pending.visitId && statusVisitId) {
-          setVisitorData((current) =>
-            current?.notificationId === pending.notificationId ? { ...current, visitId: statusVisitId } : current,
-          )
-        }
-
-        if (!active) {
-          setError(status.reason || 'La sesión ya no está activa')
-        }
-      } catch {
-        setError('No se pudo validar el estado de la sesión')
-        setSessionStatus({ active: false, reason: 'Error de conexión' })
-      }
-    }
-    void validateSession()
   }, [notifications, isOpen])
 
   const closeDialog = () => {
-    if (visitorData) {
-      dismissedIdsRef.current.add(visitorData.notificationId)
+    if (arrival) {
+      dismissedIdsRef.current.add(arrival.notificationId)
     }
     setIsOpen(false)
   }
 
+  if (!arrival) return null
+
+  // Una instancia por solicitud: cada una parte con su propio estado.
+  return <ArrivalApprovalDialog key={arrival.notificationId} arrival={arrival} open={isOpen} onClose={closeDialog} />
+}
+
+interface ArrivalApprovalDialogProps {
+  arrival: PendingArrival
+  open: boolean
+  onClose: () => void
+}
+
+function ArrivalApprovalDialog({ arrival, open, onClose }: ArrivalApprovalDialogProps) {
+  const request = useArrivalRequest(arrival)
+  const { sessionStatus, error, notOpenedNotice, isResolved, isProcessing, pendingAnswer } = request
+
   const handleRespond = async (approved: boolean) => {
-    if (!visitorData) return
-
-    // Verificar que la sesión esté activa
-    if (!sessionStatus?.active) {
-      setError(sessionStatus?.reason || 'La sesión no está activa')
-      return
-    }
-
-    setIsProcessing(true)
-    setError(null)
-
-    const result = await submitVisitorResponse({
-      sessionId: visitorData.sessionId,
-      visitId: visitorData.visitId,
-      approved,
-    })
-
-    setIsProcessing(false)
+    const result = await request.respond(approved)
+    if (!result) return
 
     switch (result.status) {
       case 'approved':
-        markAsRead(visitorData.notificationId)
         toast.success(result.message)
-        closeDialog()
+        onClose()
         break
       case 'denied':
-        markAsRead(visitorData.notificationId)
         toast.info(result.message)
-        closeDialog()
+        onClose()
         break
       case 'approved-not-opened':
-        markAsRead(visitorData.notificationId)
-        setNotOpenedNotice(result.message)
-        setIsResolved(true)
-        break
       case 'error':
-        // 409/404: otra respuesta la resolvió, expiró o ya no existe; no requiere acción.
-        if (result.reason === 'conflict' || result.reason === 'not-found') {
-          markAsRead(visitorData.notificationId)
-        }
-        setError(result.message)
-        if (result.terminal) {
-          setIsResolved(true)
-        }
+        // El aviso o el error se muestran en el diálogo.
         break
     }
   }
 
   const handleClose = () => {
     if (!isProcessing) {
-      closeDialog()
+      onClose()
     }
   }
 
-  if (!visitorData) return null
-
-  const timeAgo = Math.floor((Date.now() - visitorData.timestamp.getTime()) / 1000)
+  const timeAgo = Math.floor((Date.now() - arrival.timestamp.getTime()) / 1000)
   const timeText = timeAgo < 60
     ? `Hace ${timeAgo} segundos`
     : `Hace ${Math.floor(timeAgo / 60)} minuto${Math.floor(timeAgo / 60) !== 1 ? 's' : ''}`
 
   // Calcular tiempo restante hasta la expiración
-  const expiresIn = visitorData.expiresAt
-    ? Math.floor((visitorData.expiresAt.getTime() - Date.now()) / 1000)
+  const expiresIn = arrival.expiresAt
+    ? Math.floor((arrival.expiresAt.getTime() - Date.now()) / 1000)
     : 0
   const expiresText = expiresIn > 60
     ? `${Math.floor(expiresIn / 60)} minuto${Math.floor(expiresIn / 60) !== 1 ? 's' : ''}`
@@ -194,7 +100,7 @@ export function VisitorApprovalDialog() {
   const actionsDisabled = isProcessing || !sessionStatus?.active
 
   return (
-    <Dialog open={isOpen} onClose={handleClose}>
+    <Dialog open={open} onClose={handleClose}>
       <DialogTitle className="flex items-center gap-3">
         <div className="flex items-center justify-center w-12 h-12 rounded-full bg-amber-100 dark:bg-amber-900/30">
           <UserIcon className="w-6 h-6 text-amber-600 dark:text-amber-400" />
@@ -271,13 +177,13 @@ export function VisitorApprovalDialog() {
                 Nombre del Visitante
               </div>
               <div className="text-sm font-semibold text-zinc-900 dark:text-white mt-1">
-                {visitorData.visitor.name}
+                {arrival.visitor.name}
               </div>
             </div>
           </div>
 
           {/* Patente del vehículo (si existe) */}
-          {visitorData.visitor.plate && (
+          {arrival.visitor.plate && (
             <div className="flex items-start gap-3 p-3 rounded-lg bg-zinc-50 dark:bg-zinc-800/50">
               <TruckIcon className="w-5 h-5 text-zinc-600 dark:text-zinc-400 mt-0.5 flex-shrink-0" />
               <div className="flex-1 min-w-0">
@@ -286,7 +192,7 @@ export function VisitorApprovalDialog() {
                 </div>
                 <div className="flex items-center gap-2 mt-1">
                   <Badge color="zinc" className="font-mono font-bold">
-                    {visitorData.visitor.plate}
+                    {arrival.visitor.plate}
                   </Badge>
                 </div>
               </div>
@@ -294,7 +200,7 @@ export function VisitorApprovalDialog() {
           )}
 
           {/* Motivo de la visita (si existe) */}
-          {visitorData.visitor.reason && (
+          {arrival.visitor.reason && (
             <div className="flex items-start gap-3 p-3 rounded-lg bg-zinc-50 dark:bg-zinc-800/50">
               <HomeIcon className="w-5 h-5 text-zinc-600 dark:text-zinc-400 mt-0.5 flex-shrink-0" />
               <div className="flex-1 min-w-0">
@@ -302,7 +208,7 @@ export function VisitorApprovalDialog() {
                   Motivo de la Visita
                 </div>
                 <div className="text-sm text-zinc-900 dark:text-white mt-1">
-                  {visitorData.visitor.reason}
+                  {arrival.visitor.reason}
                 </div>
               </div>
             </div>
@@ -338,14 +244,14 @@ export function VisitorApprovalDialog() {
               onClick={() => void handleRespond(false)}
               disabled={actionsDisabled}
             >
-              {isProcessing ? 'Rechazando...' : 'Rechazar'}
+              {pendingAnswer === false ? 'Rechazando...' : 'Rechazar'}
             </Button>
             <Button
               color="lime"
               onClick={() => void handleRespond(true)}
               disabled={actionsDisabled}
             >
-              {isProcessing ? 'Aprobando...' : 'Aprobar Acceso'}
+              {pendingAnswer === true ? 'Aprobando...' : 'Aprobar Acceso'}
             </Button>
           </>
         )}

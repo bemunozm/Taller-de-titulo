@@ -27,16 +27,30 @@
   --c-border: #d5dee7;
   --c-fg: #0b1f33;
   --c-fg-muted: #4a5b6e;
-  --c-brand: #1fb6f2;
-  --c-brand-hover: #45c4f6;
-  --c-brand-active: #129fd8;
-  --c-brand-fg: #06223b;
+  /* Relleno de acción primaria (blanco encima ≈4.8:1). El celeste del logo es `brand-light`, solo decorativo. */
+  --c-brand: #0a78ba;
+  --c-brand-hover: #0c86cf;
+  --c-brand-active: #086aa5;
+  --c-brand-fg: #ffffff;
+  --c-brand-light: #1fb6f2;
   --c-accent: #0a6bae;
   --c-selected: #e1f3fd;
   --c-success: #1a8a4e;
   --c-danger: #b4232c;
   --c-warning: #8a5a00;
   --c-video: #070d15;
+  /* Pase de visita: tarjeta oscura en ambos temas. */
+  --c-pass: #0a2540;
+  --c-pass-border: transparent;
+  /* Puntos de estado sobre el pase: el pase es oscuro en AMBOS temas, así que usan los tonos claros del tema oscuro
+     también en el claro. Fijos a propósito (no cambian con la clase de <html>): VisitStatusBadge es su único consumidor. */
+  --c-pass-tone-accent: #4cc7f8;
+  --c-pass-tone-success: #35d07f;
+  --c-pass-tone-warning: #f2b84b;
+  --c-pass-tone-danger: #f58a90;
+  --c-pass-tone-muted: #9db0c2;
+  --c-hairline: #e9eef3;
+  --c-shadow-card: 0 1px 2px rgba(11, 31, 51, 0.05), 0 10px 30px rgba(11, 31, 51, 0.07);
 }
 
 .dark,
@@ -52,6 +66,10 @@
   --c-success: #35d07f;
   --c-danger: #f58a90;
   --c-warning: #f2b84b;
+  --c-pass: #102f50;
+  --c-pass-border: rgba(255, 255, 255, 0.09);
+  --c-hairline: #182b3e;
+  --c-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px rgba(0, 0, 0, 0.25);
 }
 
 @theme inline {
@@ -65,12 +83,22 @@
   --color-brand-hover: var(--c-brand-hover);
   --color-brand-active: var(--c-brand-active);
   --color-brand-fg: var(--c-brand-fg);
+  --color-brand-light: var(--c-brand-light);
   --color-accent: var(--c-accent);
   --color-selected: var(--c-selected);
   --color-success: var(--c-success);
   --color-danger: var(--c-danger);
   --color-warning: var(--c-warning);
   --color-video: var(--c-video);
+  --color-pass: var(--c-pass);
+  --color-pass-border: var(--c-pass-border);
+  --color-pass-tone-accent: var(--c-pass-tone-accent);
+  --color-pass-tone-success: var(--c-pass-tone-success);
+  --color-pass-tone-warning: var(--c-pass-tone-warning);
+  --color-pass-tone-danger: var(--c-pass-tone-danger);
+  --color-pass-tone-muted: var(--c-pass-tone-muted);
+  --color-hairline: var(--c-hairline);
+  --shadow-card: var(--c-shadow-card);
 }
 
 @theme {

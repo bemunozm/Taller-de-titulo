@@ -126,3 +126,85 @@ export function assertTransition(from: VisitStatus, to: VisitStatus): void {
     );
   }
 }
+
+/**
+ * Estados que, pasada la ventana de validez sin que el visitante esté
+ * adentro, el barrido de expiración (`ExpirationService`) cierra solo: la
+ * visita ya no admite ingreso. `ACTIVE` no está: el visitante sigue dentro
+ * hasta que se registre su salida.
+ */
+export const CLOSES_WITH_WINDOW: readonly VisitStatus[] = Object.freeze([
+  VisitStatus.AWAITING_APPROVAL,
+  VisitStatus.PENDING,
+  VisitStatus.READY_FOR_REENTRY,
+]);
+
+/**
+ * Estado final de una visita cuya ventana terminó: `COMPLETED` si ya se usó
+ * (`READY_FOR_REENTRY`), `EXPIRED` si nunca ingresó.
+ */
+export function statusAfterWindowEnded(status: VisitStatus): VisitStatus {
+  return status === VisitStatus.READY_FOR_REENTRY
+    ? VisitStatus.COMPLETED
+    : VisitStatus.EXPIRED;
+}
+
+/**
+ * Estado terminal efectivo: el real si ya es terminal o, si es uno de
+ * `CLOSES_WITH_WINDOW` con la ventana vencida, el que el barrido le dará.
+ * Es el mismo criterio con que la UI decide si una visita es historial.
+ * `null` = la visita sigue vigente.
+ */
+export function effectiveTerminalStatus(
+  status: VisitStatus,
+  validUntil: Date,
+  now: Date = new Date(),
+): VisitStatus | null {
+  if (isTerminalVisitStatus(status)) {
+    return status;
+  }
+  if (CLOSES_WITH_WINDOW.includes(status) && now > validUntil) {
+    return statusAfterWindowEnded(status);
+  }
+  return null;
+}
+
+/** La visita registró al menos un ingreso (por QR, LPR, kiosco o a mano). */
+export function visitHadEntries(visit: {
+  usedCount: number;
+  entryTime: Date | null;
+}): boolean {
+  return visit.usedCount > 0 || visit.entryTime != null;
+}
+
+/**
+ * Una visita se puede eliminar solo si su estado efectivo es terminal y nunca
+ * registró un ingreso. Las entradas y salidas no dejan otro registro visible
+ * que la propia visita: eliminarla ocultaría ese acceso a conserjería. Por eso
+ * una `COMPLETED` (siempre tuvo ingreso) tampoco se elimina.
+ */
+export function isVisitDeletable(
+  visit: {
+    status: VisitStatus;
+    validUntil: Date;
+    usedCount: number;
+    entryTime: Date | null;
+    requestedFromConcierge?: boolean;
+  },
+  now: Date = new Date(),
+): boolean {
+  // Una solicitud del citófono es registro de un intento de ingreso.
+  if (visit.requestedFromConcierge || visit.status === VisitStatus.DENIED) {
+    return false;
+  }
+  const finalStatus = effectiveTerminalStatus(
+    visit.status,
+    visit.validUntil,
+    now,
+  );
+  return (
+    finalStatus !== null &&
+    finalStatus !== VisitStatus.COMPLETED &&
+    !visitHadEntries(visit)
+  );
+}

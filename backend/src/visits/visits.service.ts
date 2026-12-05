@@ -9,6 +9,8 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import {
   Repository,
+  IsNull,
+  LessThan,
   MoreThan,
   FindOptionsWhere,
   type QueryDeepPartialEntity,
@@ -49,7 +51,11 @@ import {
   assertTransition,
   canTransition,
   describeVisitStatus,
+  effectiveTerminalStatus,
+  isTerminalVisitStatus,
+  isVisitDeletable,
 } from './visit-state-machine';
+import { MAX_VISIT_WINDOW_MS } from './visits.constants';
 import { VisitEntryAlreadyRegisteredException } from './visit-entry-already-registered.exception';
 import { VisitExitAlreadyRegisteredException } from './visit-exit-already-registered.exception';
 import { errorMessage } from '../common/utils/error-message.util';
@@ -252,13 +258,19 @@ export class VisitsService {
       // findByPlate/findByQRCode previamente scopeado, se re-verifica el
       // organizationId al cargar por id (p.ej. checkIn/checkOut del camino
       // LPR, ver DetectionsService).
-      return { id, organizationId: options.organizationId };
+      return {
+        id,
+        organizationId: options.organizationId,
+        deletedAt: IsNull(),
+      };
     }
     if (options?.skipTenantScope) {
-      return { id };
+      return { id, deletedAt: IsNull() };
     }
+    // `deletedAt: IsNull()` también en el `where` de las escrituras: `update`
+    // no aplica solo el filtro de borrado lógico.
     return scopeWhere<FindOptionsWhere<Visit>>(
-      { id },
+      { id, deletedAt: IsNull() },
       await this.tenantContext.getContext(),
     ) as FindOptionsWhere<Visit>;
   }
@@ -274,7 +286,7 @@ export class VisitsService {
     tenantScope: TenantScope,
   ): FindOptionsWhere<Visit> {
     return scopeWhere<FindOptionsWhere<Visit>>(
-      { id },
+      { id, deletedAt: IsNull() },
       {
         organizationId: tenantScope.tenantId,
         isSuperAdmin: tenantScope.isSuperAdmin,
@@ -537,11 +549,7 @@ export class VisitsService {
     const from = new Date(validFrom);
     const until = new Date(validUntil);
 
-    if (from >= until) {
-      throw new BadRequestException(
-        'La fecha de inicio debe ser anterior a la fecha de fin',
-      );
-    }
+    this.assertValidWindow(from, until);
 
     // Condominio de la escritura ANTES de tocar nada (403 sin condominio).
     const scope = await this.resolveWriteScope(options?.organizationId);
@@ -577,6 +585,7 @@ export class VisitsService {
       maxUses:
         createVisitDto.maxUses !== undefined ? createVisitDto.maxUses : null,
       usedCount: 0,
+      requestedFromConcierge: awaitingApproval,
     });
 
     // El condominio de la visita es el de la escritura (explícito o del
@@ -1140,7 +1149,7 @@ export class VisitsService {
   /** `DELETE /visits/:id`. */
   async removeForActor(id: string, actor: TenantActor): Promise<void> {
     await this.loadVisitForActor(id, actor);
-    await this.remove(id);
+    await this.remove(id, actor.userId);
   }
 
   /** `POST /visits/validate` (la visita va sin `qrCode` si no es de su familia). */
@@ -1401,11 +1410,7 @@ export class VisitsService {
       dto.validUntil !== undefined
         ? new Date(dto.validUntil)
         : visit.validUntil;
-    if (validFrom >= validUntil) {
-      throw new BadRequestException(
-        'La fecha de inicio debe ser anterior a la fecha de fin',
-      );
-    }
+    this.assertValidWindow(validFrom, validUntil);
     if (dto.validFrom !== undefined) patch.validFrom = validFrom;
     if (dto.validUntil !== undefined) patch.validUntil = validUntil;
 
@@ -1455,6 +1460,24 @@ export class VisitsService {
     }
 
     return patch;
+  }
+
+  /**
+   * Ventana de validez: inicio anterior al fin y no más de un año
+   * (`MAX_VISIT_WINDOW_MS`). Vale para el camino HTTP y para el del conserje
+   * digital (su ventana es de horas).
+   */
+  private assertValidWindow(from: Date, until: Date): void {
+    if (from >= until) {
+      throw new BadRequestException(
+        'La fecha de inicio debe ser anterior a la fecha de fin',
+      );
+    }
+    if (until.getTime() - from.getTime() > MAX_VISIT_WINDOW_MS) {
+      throw new BadRequestException(
+        'Una visita puede durar como máximo un año.',
+      );
+    }
   }
 
   /**
@@ -1532,7 +1555,12 @@ export class VisitsService {
 
     const usedCount = visit.usedCount + 1;
     const claimed = await this.visitRepository.update(
-      { id: visit.id, status: visit.status, usedCount: visit.usedCount },
+      {
+        id: visit.id,
+        status: visit.status,
+        usedCount: visit.usedCount,
+        deletedAt: IsNull(),
+      },
       {
         status: VisitStatus.ACTIVE,
         usedCount,
@@ -1617,7 +1645,7 @@ export class VisitsService {
 
     const exitTime = new Date();
     const claimed = await this.visitRepository.update(
-      { id: visit.id, status: VisitStatus.ACTIVE },
+      { id: visit.id, status: VisitStatus.ACTIVE, deletedAt: IsNull() },
       { status: nextStatus, exitTime },
     );
     if (!claimed.affected) {
@@ -1682,7 +1710,7 @@ export class VisitsService {
     }
 
     const claimed = await this.visitRepository.update(
-      { id: visit.id, status: visit.status },
+      { id: visit.id, status: visit.status, deletedAt: IsNull() },
       { status: VisitStatus.CANCELLED },
     );
     if (!claimed.affected) {
@@ -1696,11 +1724,79 @@ export class VisitsService {
   }
 
   /**
-   * Eliminar una visita
+   * Eliminar una visita (borrado lógico): la fila se conserva con `deletedAt`
+   * y `deletedById` (`null` si lo hace un proceso sin actor), y deja de
+   * aparecer en listados, búsquedas y validaciones de acceso.
+   *
+   * Solo una visita en estado terminal EFECTIVO (`effectiveTerminalStatus`,
+   * la misma regla que la UI): una vigente o `ACTIVE` responde 409 (se
+   * cancela, no se elimina). Si el estado aún no es terminal pero su ventana
+   * ya venció, se escribe en el mismo `UPDATE` el estado final que le daría el
+   * barrido de expiración: ese barrido no vuelve a tocar filas eliminadas, y
+   * la retención solo anonimiza visitas terminales.
+   *
+   * Una visita que tuvo al menos un ingreso (`usedCount > 0` o `entryTime`)
+   * tampoco se elimina (409): las entradas y salidas no dejan otro registro
+   * visible que la propia visita. La condición va también en el `UPDATE`
+   * (`usedCount = 0` y `entryTime IS NULL`), así un check-in concurrente no se
+   * oculta.
+   *
+   * `updatedAt` se conserva: la fecha de cierre de la retención
+   * (`VISIT_CLOSED_AT_SQL`) la usa y eliminar no debe alargar el plazo.
+   * Escritura condicionada al estado leído y a no estar eliminada: una
+   * segunda eliminación responde 404.
    */
-  async remove(id: string): Promise<void> {
-    const visit = await this.loadVisitEntity(id);
-    await this.visitRepository.remove(visit);
+  async remove(id: string, deletedById: string | null = null): Promise<void> {
+    const where = await this.visitWhere(id);
+    const visit = await this.findVisitOrFail(id, where);
+
+    const now = new Date();
+    const finalStatus = effectiveTerminalStatus(
+      visit.status,
+      visit.validUntil,
+      now,
+    );
+    if (!finalStatus) {
+      throw new ConflictException(
+        'Solo se pueden eliminar visitas terminadas. Para una visita vigente, cancélala.',
+      );
+    }
+    if (!isVisitDeletable(visit, now)) {
+      throw new ConflictException(
+        visit.requestedFromConcierge
+          ? 'Las solicitudes hechas desde el citófono se conservan en el historial.'
+          : 'Las visitas con ingresos registrados no se pueden eliminar. Se conservan en el historial.',
+      );
+    }
+
+    const result = await this.visitRepository.update(
+      {
+        ...where,
+        status: visit.status,
+        usedCount: 0,
+        entryTime: IsNull(),
+        // Misma lectura que `finalStatus`: si la visita estaba terminal solo
+        // por ventana vencida, una edición concurrente que la extendió
+        // (la reactivó) hace que este UPDATE no afecte filas.
+        ...(isTerminalVisitStatus(visit.status)
+          ? {}
+          : { validUntil: LessThan(now) }),
+      },
+      {
+        status: finalStatus,
+        deletedAt: now,
+        deletedById,
+        updatedAt: () => '"updatedAt"',
+      },
+    );
+    if (!result.affected) {
+      // Otra request la eliminó o la movió de estado entre la lectura y la
+      // escritura: se distingue releyendo (la eliminada ya no se ve).
+      await this.findVisitOrFail(id, where);
+      throw new ConflictException(
+        'La visita cambió mientras se eliminaba; vuelve a intentarlo',
+      );
+    }
   }
 
   /**
@@ -1787,7 +1883,7 @@ export class VisitsService {
     }
 
     const result = await this.visitRepository.update(
-      { id: visit.id, status: visit.status },
+      { id: visit.id, status: visit.status, deletedAt: IsNull() },
       { status: VisitStatus.EXPIRED },
     );
     if (!result.affected) {

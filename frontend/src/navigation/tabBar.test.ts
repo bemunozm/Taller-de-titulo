@@ -39,7 +39,7 @@ describe('selectTabBar', () => {
 
     expect(bar.home).toMatchObject({ label: 'Inicio', to: '/resident' })
     expect(labels(bar.sides)).toEqual(['Visitas', 'Vehículos'])
-    expect(bar.center).toEqual({ kind: 'new-visit', to: '/visits' })
+    expect(bar.center).toEqual({ kind: 'new-visit', to: '/visits?new=1' })
     expect(bar.more).toEqual([])
   })
 
@@ -55,7 +55,7 @@ describe('selectTabBar', () => {
     expect(bar.home).toBeNull()
     expect(bar.sides).toEqual([null, null])
     expect(bar.more).toEqual([])
-    expect(bar.center).toEqual({ kind: 'new-visit', to: '/visits' })
+    expect(bar.center).toEqual({ kind: 'new-visit', to: '/visits?new=1' })
   })
 
   it('ninguna entrada visible se pierde: o está en la barra o en Más', () => {

@@ -4,11 +4,16 @@ import {
   IsEnum,
   IsDateString,
   IsUUID,
+  IsInt,
+  Matches,
+  Max,
   MaxLength,
+  Min,
   ValidateIf,
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { VisitType } from '../entities/visit.entity';
+import { MAX_VISIT_USES } from '../visits.constants';
 
 /**
  * Sin `status` (Fase 4 · P3, D3): el estado inicial lo decide el servidor
@@ -44,6 +49,7 @@ export class CreateVisitDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(32)
   visitorRut?: string;
 
   @ApiPropertyOptional({
@@ -52,6 +58,7 @@ export class CreateVisitDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(15)
   visitorPhone?: string;
 
   @ApiPropertyOptional({
@@ -60,6 +67,7 @@ export class CreateVisitDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(256)
   reason?: string;
 
   @ApiProperty({
@@ -81,8 +89,13 @@ export class CreateVisitDto {
       'Cantidad máxima de usos (check-ins) permitidos. null = ilimitado',
     example: 5,
     nullable: true,
+    minimum: 1,
+    maximum: MAX_VISIT_USES,
   })
   @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(MAX_VISIT_USES)
   maxUses?: number | null;
 
   @ApiProperty({
@@ -100,6 +113,10 @@ export class CreateVisitDto {
   })
   @ValidateIf((o: CreateVisitDto) => o.type === VisitType.VEHICULAR)
   @IsString()
+  @MaxLength(16)
+  @Matches(/^[A-Za-z0-9]+$/, {
+    message: 'vehiclePlate solo puede tener letras y números',
+  })
   vehiclePlate?: string;
 
   @ApiPropertyOptional({
@@ -108,6 +125,7 @@ export class CreateVisitDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(128)
   vehicleBrand?: string;
 
   @ApiPropertyOptional({
@@ -116,6 +134,7 @@ export class CreateVisitDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(64)
   vehicleModel?: string;
 
   @ApiPropertyOptional({
@@ -124,5 +143,6 @@ export class CreateVisitDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(32)
   vehicleColor?: string;
 }

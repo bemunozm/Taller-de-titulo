@@ -4,6 +4,7 @@ import {
   DataSource,
   FindOperator,
   type Repository,
+  SelectQueryBuilder,
   UpdateQueryBuilder,
 } from 'typeorm';
 import { EXPIRATION_CRON_JOBS, ExpirationService } from './expiration.service';
@@ -73,6 +74,9 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
     const record = row as Record<string, unknown>;
     return Object.entries(criteria).every(([key, expected]) => {
       if (expected instanceof FindOperator) {
+        if (expected.type === 'isNull') {
+          return record[key] === undefined || record[key] === null;
+        }
         if (expected.type === 'lessThan') {
           return (
             (record[key] as Date).getTime() < (expected.value as Date).getTime()
@@ -222,6 +226,21 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
       ];
       expect(criteria.status).toBe(VisitStatus.AWAITING_APPROVAL);
       expect(patch).toEqual({ status: VisitStatus.EXPIRED });
+    });
+
+    it('no toca una solicitud eliminada (borrado lógico), aunque ya pasó el TTL', async () => {
+      seed(
+        makeVisit('deleted', {
+          status: VisitStatus.AWAITING_APPROVAL,
+          createdAt: new Date(NOW.getTime() - 120 * MINUTE),
+          deletedAt: new Date(NOW.getTime() - MINUTE),
+        }),
+      );
+
+      const expired = await buildService().expireAwaitingApprovalVisits();
+
+      expect(expired).toBe(0);
+      expect(statusOf('deleted')).toBe(VisitStatus.AWAITING_APPROVAL);
     });
 
     it('respeta VISIT_APPROVAL_TTL_MINUTES', async () => {
@@ -375,6 +394,21 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
       expect(patch).toEqual({ status: VisitStatus.EXPIRED });
     });
 
+    it('no toca una visita ACTIVE eliminada (borrado lógico)', async () => {
+      seed(
+        makeVisit('deleted', {
+          status: VisitStatus.ACTIVE,
+          validUntil: new Date(NOW.getTime() - 48 * HOUR),
+          deletedAt: new Date(NOW.getTime() - HOUR),
+        }),
+      );
+
+      await expect(buildService().expireAbandonedActiveVisits()).resolves.toBe(
+        0,
+      );
+      expect(statusOf('deleted')).toBe(VisitStatus.ACTIVE);
+    });
+
     it('respeta VISIT_ACTIVE_GRACE_HOURS', async () => {
       seed(
         makeVisit('a', {
@@ -411,6 +445,90 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
 
       expect(notificationsService.create).not.toHaveBeenCalled();
     });
+  });
+});
+
+/**
+ * Borrado lógico de visitas: los barridos por QueryBuilder (ventana de
+ * validez y aviso de "próxima a expirar") dependen de que TypeORM agregue
+ * `deletedAt IS NULL` a los SELECT. El SQL es el que arma TypeORM de verdad
+ * (metadata de todas las entidades, sin conectarse).
+ */
+describe('ExpirationService — visitas eliminadas (borrado lógico)', () => {
+  let dataSource: DataSource;
+
+  beforeAll(async () => {
+    dataSource = new DataSource({
+      type: 'postgres',
+      entities: [join(__dirname, '..', '..', '**', '*.entity.ts')],
+    });
+    await (
+      dataSource as unknown as { buildMetadatas(): Promise<void> }
+    ).buildMetadatas();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function build(): ExpirationService {
+    return new ExpirationService(
+      {} as TokensService,
+      {} as NotificationsService,
+      {} as Repository<AccessAttempt>,
+      {} as Repository<Notification>,
+      dataSource.getRepository(Visit),
+      {} as Repository<ConciergeSession>,
+      { get: () => undefined } as unknown as ConfigService,
+    );
+  }
+
+  function captureSelects(): string[] {
+    const queries: string[] = [];
+    jest
+      .spyOn(SelectQueryBuilder.prototype, 'getMany')
+      .mockImplementation(function (this: SelectQueryBuilder<Visit>) {
+        queries.push(this.getQuery());
+        return Promise.resolve([]);
+      });
+    return queries;
+  }
+
+  it('el barrido por fin de ventana excluye las eliminadas', async () => {
+    const queries = captureSelects();
+
+    await build().expireVisits();
+
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain('"visit"."deletedAt" IS NULL');
+  });
+
+  it('el aviso de "próxima a expirar" excluye las eliminadas', async () => {
+    const queries = captureSelects();
+
+    await build().notifyExpiringSoonVisits();
+
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain('"visit"."deletedAt" IS NULL');
+  });
+
+  it('los UPDATE masivos agregan deletedAt IS NULL (update no filtra solo)', async () => {
+    const sqls: string[] = [];
+    jest
+      .spyOn(UpdateQueryBuilder.prototype, 'execute')
+      .mockImplementation(function (this: UpdateQueryBuilder<Visit>) {
+        sqls.push(this.getQuery());
+        return Promise.resolve({ raw: [], affected: 0, generatedMaps: [] });
+      });
+    const service = build();
+
+    await service.expireAwaitingApprovalVisits();
+    await service.expireAbandonedActiveVisits();
+
+    expect(sqls).toHaveLength(2);
+    for (const sql of sqls) {
+      expect(sql).toContain('"deletedAt" IS NULL');
+    }
   });
 });
 

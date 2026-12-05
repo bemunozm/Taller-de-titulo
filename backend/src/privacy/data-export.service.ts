@@ -206,6 +206,10 @@ export class DataExportService {
       where: { host: { id: userId } },
       order: { createdAt: 'DESC' },
       loadEagerRelations: false,
+      // Borrado lógico: el titular puede haber "eliminado" la visita de su
+      // historial, pero el dato sigue almacenado hasta la retención y su
+      // derecho de acceso lo cubre.
+      withDeleted: true,
     });
     return visits.map((visit) => ({
       id: visit.id,

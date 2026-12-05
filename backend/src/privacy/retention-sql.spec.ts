@@ -135,6 +135,13 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       expect(params).toEqual([90, [...TERMINAL_VISIT_STATUSES]]);
     });
 
+    it('borrado lógico: el barrido NO filtra por deletedAt (una visita eliminada igual se anonimiza al vencer el plazo)', () => {
+      const count = countStatement(sweep('visits'), 90);
+      const batch = batchStatement(sweep('visits'), 90, 500);
+      expect(count.sql).not.toContain('deletedAt');
+      expect(batch.sql).not.toContain('deletedAt');
+    });
+
     it('el lote anonimiza con el marcador y fija anonymizedAt', () => {
       const { sql, params } = batchStatement(sweep('visits'), 90, 500);
       expect(sql).toContain('FOR UPDATE SKIP LOCKED');

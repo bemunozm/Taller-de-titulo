@@ -19,7 +19,7 @@ export function Wordmark({ to, className }: WordmarkProps) {
         className,
       )}
     >
-      Vigil<span className="text-brand">IA+</span>
+      Vigil<span className="text-brand-light">IA+</span>
     </Link>
   )
 }

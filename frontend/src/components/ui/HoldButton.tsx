@@ -135,7 +135,7 @@ export function HoldButton({
       className={clsx(
         'relative isolate flex min-h-[68px] w-full select-none items-center gap-3.5 overflow-hidden rounded-[14px] border border-border bg-surface px-[18px] text-left text-base font-semibold text-fg',
         '[-webkit-touch-callout:none] [-webkit-tap-highlight-color:transparent]',
-        'transition-[border-color,scale] duration-150 ease-(--ease-out) data-[holding=true]:scale-[0.97] data-[holding=true]:border-brand',
+        'transition-[border-color,scale] duration-150 ease-(--ease-out) data-[holding=true]:scale-[0.97] data-[holding=true]:border-brand-light',
         'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
         'disabled:opacity-60 motion-reduce:transition-none motion-reduce:data-[holding=true]:scale-100',
         className,
