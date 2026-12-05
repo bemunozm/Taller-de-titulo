@@ -91,10 +91,11 @@ const styles = {
       'text-white [--btn-hover-overlay:var(--color-white)]/10 [--btn-bg:var(--color-indigo-500)] [--btn-border:var(--color-indigo-600)]/90',
       '[--btn-icon:var(--color-indigo-300)] data-active:[--btn-icon:var(--color-indigo-200)] data-hover:[--btn-icon:var(--color-indigo-200)]',
     ],
-    // Celeste de marca (tokens de index.css). Hover/active cambian `--btn-bg`; el overlay se anula.
+    // Azul de marca (tokens de index.css). Hover/active cambian `--btn-bg` y el borde lo sigue (sin contorno
+    // visible); el overlay y el brillo superior del estilo Catalyst se anulan.
     brand: [
-      'text-brand-fg [--btn-bg:var(--c-brand)] [--btn-border:var(--c-brand-active)] [--btn-hover-overlay:transparent]',
-      'data-hover:[--btn-bg:var(--c-brand-hover)] data-active:[--btn-bg:var(--c-brand-active)]',
+      'text-brand-fg [--btn-bg:var(--c-brand)] [--btn-border:var(--c-brand)] [--btn-hover-overlay:transparent] after:shadow-none dark:border-transparent!',
+      'data-hover:[--btn-bg:var(--c-brand-hover)] data-hover:[--btn-border:var(--c-brand-hover)] data-active:[--btn-bg:var(--c-brand-active)] data-active:[--btn-border:var(--c-brand-active)]',
       '[--btn-focus:var(--c-accent)] [--btn-icon:var(--c-brand-fg)] data-active:[--btn-icon:var(--c-brand-fg)] data-hover:[--btn-icon:var(--c-brand-fg)]',
       'transition-transform duration-150 ease-(--ease-out) data-active:scale-[0.97] motion-reduce:transition-none motion-reduce:data-active:scale-100',
     ],
