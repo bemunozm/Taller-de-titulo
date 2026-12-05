@@ -8,8 +8,10 @@ import {
   Delete,
   UseGuards,
   ParseUUIDPipe,
+  Req,
 } from '@nestjs/common';
 import { CamerasService } from './cameras.service';
+import type { CameraActor } from './camera-visibility';
 import { CreateCameraDto } from './dto/create-camera.dto';
 import { UpdateCameraDto } from './dto/update-camera.dto';
 import { UpdateGuardianZonesDto } from './dto/update-guardian-zones.dto';
@@ -32,6 +34,11 @@ import { AuthorizationGuard } from 'src/auth/guards/authorization.guard';
 import { RequirePermissions } from 'src/auth/decorators/permissions.decorator';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
+
+/** Lo que el controller lee de la request (`AuthGuard` puebla `user`). */
+interface CamerasRequest {
+  user?: CameraActor | null;
+}
 
 // Fase 4 · P5.B (D12): toda ruta por `:id` (o mountPath) se acota al
 // condominio del actor dentro de `CamerasService`; una cámara de otro
@@ -73,9 +80,9 @@ export class CamerasController {
   @Get()
   @RequirePermissions('cameras.read')
   @ApiOperation({
-    summary: 'Listar todas las cámaras',
+    summary: 'Listar cámaras',
     description:
-      'Retorna la lista completa de cámaras registradas en el sistema con su información y roles asignados. Requiere permiso "cameras.read".',
+      'Con "cameras.update" (o super-admin): la lista completa del condominio con su configuración y roles. Sin él (p. ej. Residente): solo las cámaras asignadas a alguno de sus roles, en vista reducida (id, name, location, mountPath, active, registeredInMediamtx). Requiere permiso "cameras.read".',
   })
   @ApiResponse({
     status: 200,
@@ -97,8 +104,8 @@ export class CamerasController {
       },
     },
   })
-  findAll() {
-    return this.camerasService.findAll();
+  findAll(@Req() req: CamerasRequest) {
+    return this.camerasService.findAllForActor(req.user ?? {});
   }
 
   @Get(':id')
@@ -106,13 +113,13 @@ export class CamerasController {
   @ApiOperation({
     summary: 'Obtener cámara por ID',
     description:
-      'Retorna la información detallada de una cámara específica. Requiere permiso "cameras.read".',
+      'Información de una cámara. Sin "cameras.update" solo si está asignada a un rol del usuario (si no, 404) y en vista reducida. Requiere permiso "cameras.read".',
   })
   @ApiParam({ name: 'id', description: 'ID único de la cámara', type: String })
   @ApiResponse({ status: 200, description: 'Cámara encontrada exitosamente' })
   @ApiNotFoundResponse({ description: 'Cámara no encontrada' })
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.camerasService.findOne(id);
+  findOne(@Param('id', ParseUUIDPipe) id: string, @Req() req: CamerasRequest) {
+    return this.camerasService.findOneForActor(id, req.user ?? {});
   }
 
   @Patch(':id')
@@ -225,11 +232,11 @@ export class CamerasController {
   }
 
   @Get(':id/has-source')
-  @RequirePermissions('cameras.read')
+  @RequirePermissions('cameras.update')
   @ApiOperation({
     summary: 'Verificar si la cámara tiene URL de origen',
     description:
-      'Indica si la cámara tiene una URL de origen almacenada sin exponerla. Requiere permiso "cameras.read".',
+      'Indica si la cámara tiene una URL de origen almacenada sin exponerla. Es dato de administración: requiere "cameras.update".',
   })
   @ApiParam({ name: 'id', description: 'ID único de la cámara', type: String })
   @ApiResponse({
@@ -392,11 +399,11 @@ export class CamerasController {
   }
 
   @Get(':id/lpr-settings')
-  @RequirePermissions('cameras.read')
+  @RequirePermissions('cameras.update')
   @ApiOperation({
     summary: 'Configuración de visión LPR de la cámara',
     description:
-      'Devuelve action, direction, zone, detectorImgsz, sampleFps, crop y confirmReads (o null = defaults del worker). No incluye la URL de origen. Lectura: igual que el resto de las lecturas de cámara ("cameras.read").',
+      'Devuelve action, direction, zone, detectorImgsz, sampleFps, crop y confirmReads (o null = defaults del worker). No incluye la URL de origen. Es configuración de vigilancia: requiere "cameras.update" (administración).',
   })
   @ApiParam({ name: 'id', description: 'ID único de la cámara' })
   @ApiNotFoundResponse({

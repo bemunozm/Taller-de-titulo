@@ -3,10 +3,13 @@ import { AgentController } from '../../agent/agent.controller';
 import { PendingActionsController } from '../../agent/pending-actions.controller';
 import { AuthController } from '../../auth/auth.controller';
 import { AuthGuard } from '../../auth/auth.guard';
+import { AuthorizationGuard } from '../../auth/guards/authorization.guard';
+import { CameraViewGuard } from '../../cameras/guards/camera-view.guard';
 import { ConciergeDeviceController } from '../../digital-concierge/concierge-device.controller';
 import { ConciergeResponseController } from '../../digital-concierge/concierge-response.controller';
 import { DigitalConciergeController } from '../../digital-concierge/digital-concierge.controller';
 import { MediamtxAuthController } from '../../mediamtx/auth/mediamtx-auth.controller';
+import { StreamsController } from '../../streams/streams.controller';
 import { AccessControlController } from '../../hub/access-control.controller';
 import { PrivacyController } from '../../privacy/privacy.controller';
 import { PedestrianPassagesController } from '../../pedestrian-passages/pedestrian-passages.controller';
@@ -176,6 +179,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'manualOpen',
       'access-manual-open',
     ],
+    ['POST /streams/whep', StreamsController, 'whep', 'streams-whep'],
     [
       'POST /pedestrian-passages',
       PedestrianPassagesController,
@@ -196,9 +200,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     PrivacyController,
     AccessControlController,
     PedestrianPassagesController,
+    StreamsController,
   ];
 
-  it('exactamente estas 23 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 24 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -217,7 +222,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(23);
+    expect(limited).toHaveLength(24);
   });
 
   it.each(ROUTES)(
@@ -260,12 +265,38 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'auth-password': { limit: 5, ttl: 15 * minute },
       'auth-public': { limit: 5, ttl: 15 * minute },
       'auth-token-validate': { limit: 20, ttl: 15 * minute },
-      'mediamtx-auth': { limit: 300, ttl: minute },
+      'mediamtx-auth': { limit: 3000, ttl: minute },
+      'streams-whep': { limit: 120, ttl: minute },
       'privacy-data-export': { limit: 5, ttl: 60 * minute },
       'privacy-erasure': { limit: 20, ttl: 60 * minute },
       'access-manual-open': { limit: 6, ttl: minute },
       'pedestrian-passage-ingest': { limit: 60, ttl: minute },
     });
+  });
+
+  it('POST /streams/whep: AuthGuard, AuthorizationGuard (clase) y CameraViewGuard corren ANTES del throttler (cuenta por usuario)', () => {
+    const classGuards =
+      (Reflect.getMetadata(GUARDS_METADATA, StreamsController) as unknown[]) ??
+      [];
+
+    expect(classGuards).toEqual([AuthGuard, AuthorizationGuard]);
+    expect(methodGuards(handlerOf(StreamsController, 'whep'))).toEqual([
+      CameraViewGuard,
+      VigiliaThrottlerGuard,
+    ]);
+    expect(RATE_LIMIT_POLICIES['streams-whep']).toEqual({
+      limit: 120,
+      ttl: 60_000,
+    });
+    expect(rateLimitTracker({ user: { id: 'u1' }, ip: '10.0.0.1' })).toBe(
+      'user:u1',
+    );
+  });
+
+  it('mediamtx-auth queda muy por encima de streams-whep (un usuario no agota el contador compartido)', () => {
+    expect(RATE_LIMIT_POLICIES['mediamtx-auth'].limit).toBeGreaterThanOrEqual(
+      RATE_LIMIT_POLICIES['streams-whep'].limit * 10,
+    );
   });
 
   it('POST /pedestrian-passages: ServiceApiKeyGuard corre ANTES del throttler (cuenta por API key)', () => {

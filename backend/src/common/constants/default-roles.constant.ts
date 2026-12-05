@@ -222,8 +222,20 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
   // ============================================
   {
     name: 'Residente',
-    description: 'Gestión de visitas propias, vehículos y perfil familiar',
+    description:
+      'Gestión de visitas propias, vehículos y perfil familiar; ve las cámaras y abre el portón y la puerta',
     permissions: [
+      // Apertura manual del portón/puerta (decisión de producto: el residente
+      // abre desde la app; auditada y limitada a 6/min por usuario)
+      MANUAL_OPEN_PERMISSION,
+
+      // Cámaras del condominio: lectura y visualización en vivo. Además de
+      // estos permisos, CameraViewGuard exige que el rol esté asignado a la
+      // cámara (camera_roles).
+      'cameras.read',
+      'cameras.view-stream',
+      'streams.read',
+
       // Perfil
       'users.profile',
       'users.update-profile',

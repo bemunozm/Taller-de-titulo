@@ -60,7 +60,7 @@ export function EditRoleView() {
 
   if (!role) {
     return (
-      <div className="max-w-4xl mx-auto">
+      <div className="max-w-4xl">
         <div className="bg-white dark:bg-zinc-900 rounded-lg border border-zinc-200 dark:border-zinc-800 p-6 text-center">
           <p className="text-zinc-600 dark:text-zinc-400">Rol no encontrado</p>
           <Button className="mt-4" onClick={() => navigate('/settings/roles')}>
@@ -74,7 +74,7 @@ export function EditRoleView() {
   // Un rol de sistema es inmutable por la API (403): ni el super-admin lo edita.
   if (role.isSystem) {
     return (
-      <div className="max-w-4xl mx-auto">
+      <div className="max-w-4xl">
         <div className="bg-white dark:bg-zinc-900 rounded-lg border border-zinc-200 dark:border-zinc-800 p-6 text-center">
           <p className="font-medium text-zinc-900 dark:text-zinc-100">
             "{role.name}" es un rol de sistema
@@ -91,7 +91,7 @@ export function EditRoleView() {
   }
 
   return (
-    <div className="max-w-4xl mx-auto">
+    <div className="max-w-4xl">
       {/* Header */}
       <header className="mb-8">
         <div className="flex items-center gap-4 mb-4">

@@ -12,6 +12,7 @@
       "@/components/*": ["components/*"],
       "@/views/*": ["views/*"],
       "@/layouts/*": ["layouts/*"],
+      "@/navigation/*": ["navigation/*"],
       "@/hooks/*": ["hooks/*"],
       "@/context/*": ["context/*"],
       "@/utils/*": ["utils/*"],

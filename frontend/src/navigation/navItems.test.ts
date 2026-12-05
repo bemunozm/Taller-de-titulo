@@ -1,0 +1,78 @@
+import { describe, expect, it } from 'vitest'
+import { accessUser, ADMIN_PERMISSIONS, CONCIERGE_PERMISSIONS } from '@/test/accessUsers'
+import { isNavItemActive, visibleNavItems } from './navItems'
+
+const ids = (items: ReadonlyArray<{ id: string }>) => items.map((item) => item.id)
+
+describe('visibleNavItems', () => {
+  it('sin sesión no hay entradas', () => {
+    expect(visibleNavItems(null)).toEqual([])
+    expect(visibleNavItems(undefined)).toEqual([])
+  })
+
+  it('administrador: Inicio apunta al panel y ve todas las secciones de gestión', () => {
+    const items = visibleNavItems(accessUser('Administrador', ADMIN_PERMISSIONS))
+
+    expect(items[0]).toMatchObject({ id: 'home', label: 'Inicio', to: '/dashboard' })
+    expect(ids(items)).toEqual([
+      'home',
+      'cameras',
+      'visits',
+      'vehicles',
+      'qr',
+      'traceability',
+      'families',
+      'metrics',
+      'settings',
+    ])
+    expect(items.find((item) => item.id === 'settings')?.to).toBe('/settings')
+  })
+
+  it('conserje: el inicio es Cámaras (sin repetirla), sin métricas ni configuración', () => {
+    const items = visibleNavItems(accessUser('Conserje', CONCIERGE_PERMISSIONS))
+
+    expect(items[0]).toMatchObject({ id: 'home', label: 'Cámaras', to: '/cameras' })
+    expect(items.filter((item) => item.to === '/cameras')).toHaveLength(1)
+    expect(ids(items)).toEqual(['home', 'visits', 'qr', 'traceability', 'families'])
+  })
+
+  it('residente: Inicio a /resident y solo lo que sus permisos habilitan', () => {
+    const items = visibleNavItems(accessUser('Residente', ['visits.read', 'vehicles.read']))
+
+    expect(items[0]).toMatchObject({ label: 'Inicio', to: '/resident' })
+    expect(ids(items)).toEqual(['home', 'visits', 'vehicles'])
+  })
+
+  it('Trazabilidad y Familias exigen permiso Y rol, como su ProtectedRoute', () => {
+    expect(ids(visibleNavItems(accessUser('Residente', ['visits.read', 'detections.read', 'families.read'])))).toEqual([
+      'home',
+      'visits',
+    ])
+    expect(ids(visibleNavItems(accessUser('Conserje', ['visits.read', 'detections.read'])))).toEqual([
+      'home',
+      'visits',
+      'traceability',
+    ])
+  })
+
+  it('Métricas exige admin.dashboard y rol administrador; Configuración solo el rol', () => {
+    expect(ids(visibleNavItems(accessUser('Desarrollador', ['admin.dashboard'])))).toEqual(['home'])
+    expect(ids(visibleNavItems(accessUser('Super Administrador', [])))).toEqual(['home', 'settings'])
+  })
+
+  it('marca Trazabilidad, Familias y Métricas como secundarias', () => {
+    const secondary = visibleNavItems(accessUser('Administrador', ADMIN_PERMISSIONS))
+      .filter((item) => item.placement === 'secondary')
+      .map((item) => item.id)
+    expect(secondary).toEqual(['traceability', 'families', 'metrics'])
+  })
+})
+
+describe('isNavItemActive', () => {
+  it('coincide por ruta exacta o por sección, no por prefijo de texto', () => {
+    expect(isNavItemActive('/settings', '/settings')).toBe(true)
+    expect(isNavItemActive('/settings', '/settings/users')).toBe(true)
+    expect(isNavItemActive('/visits', '/visits-archive')).toBe(false)
+    expect(isNavItemActive('/cameras', '/more')).toBe(false)
+  })
+})

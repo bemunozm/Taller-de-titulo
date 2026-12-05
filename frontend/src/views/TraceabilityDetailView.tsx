@@ -170,7 +170,7 @@ export default function TraceabilityDetailView() {
   // Skeleton Loading
   if (isLoading) {
     return (
-      <div className="max-w-7xl mx-auto p-6">
+      <div>
         <div className="mb-4 h-10 w-48 bg-zinc-200 dark:bg-zinc-800 rounded animate-pulse"></div>
         
         {/* Header Skeleton */}
@@ -225,7 +225,7 @@ export default function TraceabilityDetailView() {
 
   if (!attempt) {
     return (
-      <div className="max-w-7xl mx-auto p-6">
+      <div>
         <Button plain onClick={() => navigate('/traceability')} className="mb-4 text-zinc-400 hover:text-white">
           <ChevronLeftIcon className="h-5 w-5" />
           Volver a Trazabilidad
@@ -258,7 +258,7 @@ export default function TraceabilityDetailView() {
   })()
 
   return (
-    <div className="max-w-7xl mx-auto p-6">
+    <div>
       {/* Breadcrumb / Back Button */}
       <nav className="mb-6">
         <ol className="flex items-center gap-2 text-sm text-zinc-600 dark:text-zinc-400">

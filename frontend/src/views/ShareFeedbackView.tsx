@@ -35,7 +35,7 @@ export default function ShareFeedbackView() {
         subject: '',
         message: '',
       })
-    } catch (error) {
+    } catch {
       toast.error('Error al enviar el mensaje. Por favor, intenta nuevamente.')
     } finally {
       setIsSubmitting(false)
@@ -50,7 +50,7 @@ export default function ShareFeedbackView() {
   }
 
   return (
-    <div className="max-w-3xl mx-auto">
+    <div className="max-w-3xl">
       <Heading>Enviar Comentarios</Heading>
       <Divider className="my-6" />
       

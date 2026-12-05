@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { isAxiosError } from 'axios'
 import { useQuery } from '@tanstack/react-query'
 import { Heading, Subheading } from '@/components/ui/Heading'
 import { Text } from '@/components/ui/Text'
@@ -14,6 +15,26 @@ import {
   ChartBarIcon,
   ArrowDownTrayIcon
 } from '@heroicons/react/24/outline'
+
+interface ResponseTimeRow {
+  detectionId: string | number
+  plate?: string | null
+  cameraId?: string | null
+  detectionCreatedAt: string
+  decision?: string | null
+  method?: string | null
+  attemptCreatedAt?: string | null
+  responseTimeMs?: number | null
+  detConfidence?: number | null
+  ocrConfidence?: number | null
+}
+
+type CsvRow = Record<string, string | number>
+
+function exportErrorMessage(error: unknown): string {
+  if (isAxiosError<{ message?: string }>(error)) return error.response?.data?.message || error.message
+  return error instanceof Error ? error.message : String(error)
+}
 
 export default function MetricsView() {
   const [period, setPeriod] = useState<'today' | 'week' | 'month'>('today')
@@ -44,14 +65,14 @@ export default function MetricsView() {
   const exportDetailedMetrics = async () => {
     try {
       const params = new URLSearchParams({ period })
-      const { data } = await api.get(`/dashboard/metrics/response-time/detailed?${params}`)
+      const { data } = await api.get<ResponseTimeRow[]>(`/dashboard/metrics/response-time/detailed?${params}`)
       
       if (!data || data.length === 0) {
         toast.error('No hay datos para exportar')
         return
       }
 
-      const csvData = data.map((row: any) => ({
+      const csvData = data.map((row): CsvRow => ({
         'ID Detección': row.detectionId,
         'Patente': row.plate || '',
         'Cámara': row.cameraId || '',
@@ -69,7 +90,7 @@ export default function MetricsView() {
       const headers = Object.keys(csvData[0])
       const csv = [
         headers.join(','),
-        ...csvData.map((row: any) =>
+        ...csvData.map((row) =>
           headers.map((header) => `"${row[header]}"`).join(',')
         )
       ].join('\n')
@@ -80,15 +101,15 @@ export default function MetricsView() {
       link.download = `metricas_respuesta_${period}_${new Date().toISOString().slice(0, 10)}.csv`
       link.click()
       toast.success(`CSV exportado exitosamente (${data.length} registros)`)
-    } catch (error: any) {
+    } catch (error: unknown) {
       console.error('Error al exportar métricas:', error)
-      toast.error('Error al exportar los datos: ' + (error.response?.data?.message || error.message))
+      toast.error('Error al exportar los datos: ' + exportErrorMessage(error))
     }
   }
 
   if (isLoading) {
     return (
-      <div className="max-w-6xl mx-auto p-6">
+      <div>
         <div className="animate-pulse space-y-4">
           <div className="h-8 bg-zinc-800 rounded w-1/3"></div>
           <div className="h-4 bg-zinc-800 rounded w-1/2"></div>
@@ -104,7 +125,7 @@ export default function MetricsView() {
 
   if (error) {
     return (
-      <div className="max-w-6xl mx-auto p-6">
+      <div>
         <div className="rounded-lg bg-red-900/20 border border-red-900 p-4">
           <Text className="text-red-400">Error al cargar métricas: {(error as Error).message}</Text>
           <Button onClick={() => refetch()} className="mt-4">Reintentar</Button>
@@ -116,7 +137,7 @@ export default function MetricsView() {
   if (!metrics) return null
 
   return (
-    <div className="max-w-7xl mx-auto p-4 sm:p-6">
+    <div>
       {/* Header */}
       <header className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>

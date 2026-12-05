@@ -49,7 +49,7 @@ interface ManualOpenRequest {
 /**
  * Apertura manual del portón o la puerta peatonal desde la web. ACCIONA UN
  * RELÉ FÍSICO: solo sesión humana con `access.manual-open` (Super
- * Administrador, Administrador y Conserje), auditada y acotada por usuario.
+ * Administrador, Administrador, Conserje y Residente), auditada y acotada por usuario.
  * El condominio sale de la sesión; el super-admin (sin condominio propio) lo
  * indica en `organizationId` (debe existir). Un usuario normal que envíe otro
  * condominio recibe 403: no se ignora en silencio.

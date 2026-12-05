@@ -30,9 +30,16 @@ export interface RateLimitPolicy {
  *    IP). Los tokens son de alta entropía: el límite es más holgado para que
  *    recargar la página no bloquee.
  *  - `mediamtx-auth` (Fase 4 · P6.M): autorización interna que pide MediaMTX
- *    (por IP: todas sus llamadas salen de su host). Una por cada stream que
- *    se abre (WHEP); holgado para un panel con varias cámaras y usuarios. El
- *    secreto se valida antes de tocar la BD.
+ *    (por IP: todas sus llamadas salen de su host, así que es UN contador
+ *    compartido por todo el despliegue). Una por cada stream que se abre
+ *    (WHEP). El límite NO es el control real: lo son la restricción de origen
+ *    (`MediamtxCallerGuard`), el secreto del callback (validado antes de tocar
+ *    la BD) y el límite por usuario de `streams-whep`. Va holgado (3000/min)
+ *    para que un usuario no pueda agotarlo y dejar sin video a los demás.
+ *  - `streams-whep`: negociación WHEP desde la web (`POST /streams/whep`, por
+ *    usuario; cada una dispara un callback de `mediamtx-auth`). 120 por minuto
+ *    cubre un panel de ~15 cámaras que se pausan, reanudan y reintentan (3
+ *    reintentos por cámara) y frena a un usuario que abusa.
  *  - `privacy-data-export` (Fase 4 · P7.R): el titular descarga TODOS sus
  *    datos (`GET /auth/me/data-export`, por usuario). Consulta varias tablas
  *    y entrega datos personales: bajo.
@@ -61,7 +68,8 @@ export const RATE_LIMIT_POLICIES = {
   'auth-password': { limit: 5, ttl: 15 * MINUTE_MS },
   'auth-public': { limit: 5, ttl: 15 * MINUTE_MS },
   'auth-token-validate': { limit: 20, ttl: 15 * MINUTE_MS },
-  'mediamtx-auth': { limit: 300, ttl: MINUTE_MS },
+  'mediamtx-auth': { limit: 3000, ttl: MINUTE_MS },
+  'streams-whep': { limit: 120, ttl: MINUTE_MS },
   'privacy-data-export': { limit: 5, ttl: 60 * MINUTE_MS },
   'privacy-erasure': { limit: 20, ttl: 60 * MINUTE_MS },
   'access-manual-open': { limit: 6, ttl: MINUTE_MS },
