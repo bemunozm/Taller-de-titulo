@@ -282,7 +282,11 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
       expect.objectContaining({ where: { ownerId: USER_ID } }),
     );
     expect(visits.find).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { host: { id: USER_ID } } }),
+      expect.objectContaining({
+        where: { host: { id: USER_ID } },
+        // Las visitas eliminadas del historial siguen almacenadas.
+        withDeleted: true,
+      }),
     );
     expect(notifications.find).toHaveBeenCalledWith(
       expect.objectContaining({

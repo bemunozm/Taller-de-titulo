@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
@@ -8,6 +9,7 @@ import {
   DataSource,
   FindOperator,
   SelectQueryBuilder,
+  UpdateQueryBuilder,
   type Repository,
 } from 'typeorm';
 import { VisitsService } from './visits.service';
@@ -102,7 +104,6 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
     update: jest.Mock;
     create: jest.Mock;
     save: jest.Mock;
-    remove: jest.Mock;
   };
   let usersService: {
     findOne: jest.Mock;
@@ -123,6 +124,9 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
     const record = row as Record<string, unknown>;
     return Object.entries(criteria).every(([key, expected]) => {
       if (expected instanceof FindOperator) {
+        if (expected.type === 'isNull') {
+          return record[key] === undefined || record[key] === null;
+        }
         if (expected.type === 'in') {
           return (expected.value as unknown[]).includes(record[key]);
         }
@@ -189,7 +193,6 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
       save: jest.fn((visit: Visit) =>
         Promise.resolve({ ...visit, id: visit.id ?? 'visit-new' }),
       ),
-      remove: jest.fn().mockResolvedValue(undefined),
     };
     usersService = {
       findOne: jest.fn((id: string) => Promise.resolve(users[id] ?? null)),
@@ -323,7 +326,167 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
       await expect(
         service.removeForActor('neighbor', RESIDENT),
       ).rejects.toThrow(NotFoundException);
-      expect(visitRepository.remove).not.toHaveBeenCalled();
+      expect(visitRepository.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('DELETE /visits/:id (borrado lógico)', () => {
+    const MINUTE = 60_000;
+
+    function seedVisit(id: string, overrides: Partial<Visit>): void {
+      rows.set(id, makeVisit(id, users['res-1'], overrides));
+    }
+
+    it.each([
+      VisitStatus.COMPLETED,
+      VisitStatus.EXPIRED,
+      VisitStatus.CANCELLED,
+      VisitStatus.DENIED,
+    ])(
+      '%s: marca deletedAt y deletedById y conserva la fila',
+      async (status) => {
+        seedVisit('done', { status });
+
+        await expect(
+          service.removeForActor('done', RESIDENT),
+        ).resolves.toBeUndefined();
+
+        const row = rows.get('done');
+        expect(row).toBeDefined();
+        expect(row?.deletedAt).toBeInstanceOf(Date);
+        expect(row?.deletedById).toBe('res-1');
+        expect(row?.status).toBe(status);
+        // Datos de la visita intactos (trazabilidad).
+        expect(row?.visitorName).toBe('Visita done');
+        expect(row?.qrCode).toBe('qr-done');
+      },
+    );
+
+    it('escribe un UPDATE condicionado (no borra la fila) que conserva updatedAt', async () => {
+      seedVisit('done', { status: VisitStatus.COMPLETED });
+
+      await service.removeForActor('done', RESIDENT);
+
+      const [criteria, patch] = visitRepository.update.mock.calls[0] as [
+        Record<string, unknown>,
+        Record<string, unknown>,
+      ];
+      expect(criteria).toEqual(
+        expect.objectContaining({
+          id: 'done',
+          status: VisitStatus.COMPLETED,
+          deletedAt: expect.any(FindOperator) as FindOperator<unknown>,
+        }),
+      );
+      // Eliminar no debe correr la fecha de cierre de la retención.
+      expect((patch.updatedAt as () => string)()).toBe('"updatedAt"');
+    });
+
+    it('un segundo DELETE sobre la ya eliminada -> 404', async () => {
+      seedVisit('done', { status: VisitStatus.COMPLETED });
+      await service.removeForActor('done', RESIDENT);
+
+      await expect(service.removeForActor('done', RESIDENT)).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+
+    it('la eliminada no se lee, ni se puede check-in, check-out, editar ni cancelar (404)', async () => {
+      seedVisit('done', { status: VisitStatus.COMPLETED });
+      await service.removeForActor('done', RESIDENT);
+      visitRepository.update.mockClear();
+
+      await expect(service.findOneForActor('done', RESIDENT)).rejects.toThrow(
+        NotFoundException,
+      );
+      await expect(service.checkInForActor('done', RESIDENT)).rejects.toThrow(
+        NotFoundException,
+      );
+      await expect(service.checkOutForActor('done', RESIDENT)).rejects.toThrow(
+        NotFoundException,
+      );
+      await expect(
+        service.updateForActor('done', { visitorName: 'X' }, RESIDENT),
+      ).rejects.toThrow(NotFoundException);
+      await expect(service.cancelForActor('done', RESIDENT)).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(visitRepository.update).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['pending', VisitStatus.PENDING],
+      ['ready', VisitStatus.READY_FOR_REENTRY],
+      ['awaiting_approval', VisitStatus.AWAITING_APPROVAL],
+      ['active', VisitStatus.ACTIVE],
+    ])('%s vigente -> 409 y no se toca', async (_label, status) => {
+      seedVisit('live', { status });
+
+      const attempt = service.removeForActor('live', RESIDENT);
+
+      await expect(attempt).rejects.toThrow(ConflictException);
+      await expect(attempt).rejects.toThrow(
+        'Solo se pueden eliminar visitas terminadas. Para una visita vigente, cancélala.',
+      );
+      expect(rows.get('live')?.deletedAt).toBeUndefined();
+      expect(visitRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('active con la ventana vencida sigue adentro: 409', async () => {
+      seedVisit('inside', {
+        status: VisitStatus.ACTIVE,
+        validUntil: new Date(Date.now() - 5 * MINUTE),
+      });
+
+      await expect(service.removeForActor('inside', RESIDENT)).rejects.toThrow(
+        ConflictException,
+      );
+    });
+
+    it.each([
+      ['pending', VisitStatus.PENDING, VisitStatus.EXPIRED],
+      ['awaiting_approval', VisitStatus.AWAITING_APPROVAL, VisitStatus.EXPIRED],
+      ['ready', VisitStatus.READY_FOR_REENTRY, VisitStatus.COMPLETED],
+    ])(
+      '%s con la ventana vencida se puede eliminar y queda en el estado final del barrido',
+      async (_label, status, settled) => {
+        seedVisit('lapsed', {
+          status,
+          validFrom: new Date(Date.now() - 120 * MINUTE),
+          validUntil: new Date(Date.now() - 5 * MINUTE),
+        });
+
+        await service.removeForActor('lapsed', RESIDENT);
+
+        const row = rows.get('lapsed');
+        expect(row?.deletedAt).toBeInstanceOf(Date);
+        // La retención solo anonimiza visitas terminales y el barrido de
+        // expiración ya no toca las eliminadas: se cierra en el mismo UPDATE.
+        expect(row?.status).toBe(settled);
+      },
+    );
+
+    it('el alcance por familia sigue vigente: la de un vecino -> 404 sin tocarla', async () => {
+      seedVisit('theirs', { status: VisitStatus.COMPLETED });
+      rows.set(
+        'neighbors',
+        makeVisit('neighbors', users.neighbor, {
+          status: VisitStatus.COMPLETED,
+        }),
+      );
+
+      await expect(
+        service.removeForActor('neighbors', RESIDENT),
+      ).rejects.toThrow(NotFoundException);
+      expect(rows.get('neighbors')?.deletedAt).toBeUndefined();
+    });
+
+    it('un caller interno sin actor deja deletedById en null', async () => {
+      seedVisit('done', { status: VisitStatus.COMPLETED });
+
+      await service.remove('done');
+
+      expect(rows.get('done')?.deletedById).toBeNull();
     });
   });
 
@@ -752,5 +915,151 @@ describe('VisitsService — SQL del alcance por familia (P5.C)', () => {
     expect(sql[0]).toContain(
       '("visit"."familyId" = :scopeFamilyId OR "visit"."hostId" = :scopeUserId)',
     );
+  });
+});
+
+/**
+ * Borrado lógico, con el SQL REAL de TypeORM (sin BD): las lecturas excluyen
+ * las visitas eliminadas (QR, patente del LPR, listados, panel) y las
+ * escrituras condicionadas también (`update` no aplica el filtro solo).
+ */
+describe('VisitsService — SQL del borrado lógico', () => {
+  let dataSource: DataSource;
+  let service: VisitsService;
+  let selects: string[];
+  let updates: string[];
+  let found: Visit | null;
+
+  beforeAll(async () => {
+    dataSource = new DataSource({
+      type: 'postgres',
+      entities: [join(__dirname, '..', '**', '*.entity.ts')],
+    });
+    await (
+      dataSource as unknown as { buildMetadatas(): Promise<void> }
+    ).buildMetadatas();
+  });
+
+  beforeEach(() => {
+    selects = [];
+    updates = [];
+    found = null;
+    jest
+      .spyOn(SelectQueryBuilder.prototype, 'getMany')
+      .mockImplementation(function (this: SelectQueryBuilder<Visit>) {
+        selects.push(this.getQuery());
+        return Promise.resolve([]);
+      });
+    jest
+      .spyOn(SelectQueryBuilder.prototype, 'getOne')
+      .mockImplementation(function (this: SelectQueryBuilder<Visit>) {
+        selects.push(this.getQuery());
+        return Promise.resolve(found);
+      });
+    jest
+      .spyOn(UpdateQueryBuilder.prototype, 'execute')
+      .mockImplementation(function (this: UpdateQueryBuilder<Visit>) {
+        updates.push(this.getQuery());
+        return Promise.resolve({ raw: [], affected: 1, generatedMaps: [] });
+      });
+    service = new VisitsService(
+      dataSource.getRepository(Visit),
+      {} as Repository<Vehicle>,
+      {} as UsersService,
+      {} as FamiliesService,
+      {} as VehiclesService,
+      {
+        create: jest.fn().mockResolvedValue({}),
+      } as unknown as NotificationsService,
+      {
+        getContext: () => Promise.resolve(CTX),
+      } as unknown as TenantContextService,
+    );
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  // find* (alias "Visit") y query builders (alias "visit").
+  const NOT_DELETED = /"[Vv]isit"."deletedAt" IS NULL/;
+
+  it('GET /visits, /active, /pending, /:id, /qr/:qr y /plate/:plate excluyen las eliminadas', async () => {
+    await service.findAllForActor({}, CONCIERGE);
+    await service.findActiveForActor(CONCIERGE);
+    await service.findPendingForActor(CONCIERGE);
+    await expect(service.findOneForActor('x', CONCIERGE)).rejects.toThrow(
+      NotFoundException,
+    );
+    await expect(service.findByQRCodeForActor('qr', CONCIERGE)).rejects.toThrow(
+      NotFoundException,
+    );
+    await expect(
+      service.findByPlateForActor('ABCD12', CONCIERGE),
+    ).rejects.toThrow(NotFoundException);
+
+    expect(selects).toHaveLength(6);
+    for (const query of selects) {
+      expect(query).toMatch(NOT_DELETED);
+    }
+  });
+
+  it('validar por QR o por patente (kiosco, LPR): una eliminada no valida', async () => {
+    await expect(service.validateAccess('qr', 'qr')).resolves.toEqual({
+      valid: false,
+      message: 'Código QR no válido',
+    });
+    await expect(service.validateAccess('ABCD12', 'plate')).resolves.toEqual({
+      valid: false,
+      message: 'Patente no autorizada',
+    });
+
+    expect(selects).toHaveLength(2);
+    for (const query of selects) {
+      expect(query).toMatch(NOT_DELETED);
+    }
+  });
+
+  it('check-in, check-out y cancelar condicionan el UPDATE a no estar eliminada', async () => {
+    // `checkIn` muta la entidad leída: una copia nueva por llamada.
+    const visitIn = (status: VisitStatus): Visit =>
+      ({
+        id: 'v1',
+        organizationId: ORG,
+        type: VisitType.PEDESTRIAN,
+        maxUses: null,
+        usedCount: 0,
+        validFrom: new Date(Date.now() - 60_000),
+        validUntil: new Date(Date.now() + 3_600_000),
+        host: { id: 'res-1' },
+        status,
+      }) as unknown as Visit;
+    found = visitIn(VisitStatus.PENDING);
+    await service.checkIn('v1');
+    found = visitIn(VisitStatus.PENDING);
+    await service.cancel('v1');
+    found = visitIn(VisitStatus.ACTIVE);
+    await service.checkOut('v1');
+
+    expect(updates).toHaveLength(3);
+    for (const sql of updates) {
+      expect(sql).toContain('"deletedAt" IS NULL');
+    }
+  });
+
+  it('DELETE: UPDATE con deletedAt/deletedById, updatedAt intacto y sin borrar la fila', async () => {
+    found = {
+      id: 'v1',
+      organizationId: ORG,
+      status: VisitStatus.COMPLETED,
+      validUntil: new Date(Date.now() - 3_600_000),
+    } as unknown as Visit;
+
+    await service.remove('v1', 'res-1');
+
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatch(/^UPDATE "visits" SET /);
+    expect(updates[0]).toContain('"deletedAt" = :');
+    expect(updates[0]).toContain('"deletedById" = :');
+    expect(updates[0]).toContain('"updatedAt" = "updatedAt"');
+    expect(updates[0]).toContain('"deletedAt" IS NULL');
   });
 });

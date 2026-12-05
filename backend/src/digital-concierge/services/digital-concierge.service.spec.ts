@@ -1886,6 +1886,22 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
     });
   });
 
+  describe('findSessionById (borrado lógico de visitas)', () => {
+    it('carga createdVisit withDeleted: la sesión conserva su visita aunque se haya eliminado', async () => {
+      useSession(makeSession());
+
+      await service.findSessionById(SESSION_ID);
+
+      expect(sessionRepository.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { sessionId: SESSION_ID },
+          relations: ['createdVisit'],
+          withDeleted: true,
+        }),
+      );
+    });
+  });
+
   describe('notifyResident: una sola solicitud en espera por sesión (seguridad M2)', () => {
     it('con una solicitud AWAITING_APPROVAL vigente: rechaza para el agente, sin crear otra ni tocar la sesión', async () => {
       const session = makeSession({

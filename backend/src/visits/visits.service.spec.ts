@@ -10,6 +10,7 @@ import {
 import type { PersistenceRepositoryMock } from '../test-utils/mock-repository';
 import {
   FindOperator,
+  IsNull,
   QueryFailedError,
   type DataSource,
   type Repository,
@@ -264,6 +265,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
           organizationId: 'org-A',
           status: VisitStatus.PENDING,
           usedCount: 0,
+          deletedAt: IsNull(),
         },
         { host: { id: 'host-1' }, family: { id: 'family-1' } },
       );
@@ -687,6 +689,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         {
           status: VisitStatus.PENDING,
@@ -841,6 +844,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         {
           status: VisitStatus.DENIED,
@@ -897,7 +901,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         expect(statusOf('visit-1')).toBe(VisitStatus.ACTIVE);
         expect(rows.get('visit-1')?.usedCount).toBe(usedBefore + 1);
         expect(visitRepository.update).toHaveBeenCalledWith(
-          { id: 'visit-1', status, usedCount: usedBefore },
+          { id: 'visit-1', status, usedCount: usedBefore, deletedAt: IsNull() },
           expect.objectContaining({
             status: VisitStatus.ACTIVE,
             usedCount: usedBefore + 1,
@@ -1020,7 +1024,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         expect.objectContaining({ valid: false, message: 'Visita expirada' }),
       );
       expect(visitRepository.update).toHaveBeenCalledWith(
-        { id: 'visit-1', status: VisitStatus.PENDING },
+        { id: 'visit-1', status: VisitStatus.PENDING, deletedAt: IsNull() },
         { status: VisitStatus.EXPIRED },
       );
       expect(statusOf('visit-1')).toBe(VisitStatus.EXPIRED);
@@ -1155,7 +1159,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
 
       expect(visit.status).toBe(VisitStatus.READY_FOR_REENTRY);
       expect(visitRepository.update).toHaveBeenCalledWith(
-        { id: 'visit-1', status: VisitStatus.ACTIVE },
+        { id: 'visit-1', status: VisitStatus.ACTIVE, deletedAt: IsNull() },
         expect.objectContaining({ status: VisitStatus.READY_FOR_REENTRY }),
       );
     });
@@ -1298,6 +1302,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           organizationId: ORG,
           status,
           usedCount,
+          deletedAt: IsNull(),
         });
         expect(patch).toEqual({
           visitorName: 'Nombre Nuevo',
@@ -1734,6 +1739,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         expect.objectContaining({
           status: VisitStatus.PENDING,
@@ -1808,6 +1814,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         {
           status: VisitStatus.DENIED,
@@ -1910,6 +1917,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         { status: VisitStatus.EXPIRED },
       );

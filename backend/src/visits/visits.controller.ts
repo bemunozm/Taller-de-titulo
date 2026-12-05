@@ -25,6 +25,7 @@ import {
   ApiForbiddenResponse,
   ApiNotFoundResponse,
   ApiBadRequestResponse,
+  ApiConflictResponse,
 } from '@nestjs/swagger';
 import { VisitsService } from './visits.service';
 import { CreateVisitDto } from './dto/create-visit.dto';
@@ -650,7 +651,7 @@ export class VisitsController {
   @ApiOperation({
     summary: 'Eliminar visita',
     description:
-      'Elimina permanentemente un registro de visita del sistema. Puede ser eliminación física o soft delete según configuración.',
+      'Borrado lógico: la visita deja de aparecer en el historial y de servir para ingresar, pero la fila se conserva para la trazabilidad. Solo se pueden eliminar visitas terminadas (completada, expirada, cancelada, rechazada, o con la ventana ya vencida); una vigente o en curso responde 409.',
   })
   @ApiParam({
     name: 'id',
@@ -667,7 +668,13 @@ export class VisitsController {
       },
     },
   })
-  @ApiNotFoundResponse({ description: '❌ Visita no encontrada' })
+  @ApiNotFoundResponse({
+    description: '❌ Visita no encontrada (o ya eliminada)',
+  })
+  @ApiConflictResponse({
+    description:
+      '❌ La visita está vigente o en curso: se cancela, no se elimina',
+  })
   @ApiForbiddenResponse({
     description:
       '❌ No tiene permiso para eliminar visitas (requiere visits.delete)',

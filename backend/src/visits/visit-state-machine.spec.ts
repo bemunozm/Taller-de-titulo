@@ -7,8 +7,11 @@ import {
   QR_VALID,
   VISIT_TRANSITIONS,
   assertTransition,
+  CLOSES_WITH_WINDOW,
   canTransition,
+  effectiveTerminalStatus,
   isTerminalVisitStatus,
+  statusAfterWindowEnded,
 } from './visit-state-machine';
 import { NON_TERMINAL_VISIT_STATUSES } from './visits.constants';
 
@@ -138,6 +141,53 @@ describe('visit-state-machine', () => {
       expect(Object.isFrozen(CHECKIN_FROM)).toBe(true);
       expect(Object.isFrozen(EDITABLE_FROM)).toBe(true);
       expect(Object.isFrozen(VISIT_TRANSITIONS)).toBe(true);
+    });
+  });
+
+  describe('estado terminal efectivo (eliminar una visita)', () => {
+    const NOW = new Date('2026-12-05T12:00:00.000Z');
+    const PAST = new Date('2026-12-05T11:00:00.000Z');
+    const FUTURE = new Date('2026-12-05T13:00:00.000Z');
+
+    it.each([COMPLETED, CANCELLED, EXPIRED, DENIED])(
+      '%s ya es terminal: se elimina con cualquier ventana',
+      (status) => {
+        expect(effectiveTerminalStatus(status, FUTURE, NOW)).toBe(status);
+        expect(effectiveTerminalStatus(status, PAST, NOW)).toBe(status);
+      },
+    );
+
+    it.each([PENDING, READY_FOR_REENTRY, AWAITING_APPROVAL])(
+      '%s vigente no es terminal; con la ventana vencida sí',
+      (status) => {
+        expect(effectiveTerminalStatus(status, FUTURE, NOW)).toBeNull();
+        expect(effectiveTerminalStatus(status, PAST, NOW)).toBe(
+          statusAfterWindowEnded(status),
+        );
+      },
+    );
+
+    it('ACTIVE nunca es terminal efectivo: el visitante sigue adentro', () => {
+      expect(effectiveTerminalStatus(ACTIVE, FUTURE, NOW)).toBeNull();
+      expect(effectiveTerminalStatus(ACTIVE, PAST, NOW)).toBeNull();
+    });
+
+    it('CLOSES_WITH_WINDOW son estados con transición a EXPIRED, sin ACTIVE ni terminales', () => {
+      for (const status of CLOSES_WITH_WINDOW) {
+        expect(canTransition(status, EXPIRED)).toBe(true);
+      }
+      expect(CLOSES_WITH_WINDOW).not.toContain(ACTIVE);
+      expect(CLOSES_WITH_WINDOW.some(isTerminalVisitStatus)).toBe(false);
+    });
+
+    it('el estado final tras la ventana es una transición permitida', () => {
+      for (const status of CLOSES_WITH_WINDOW) {
+        expect(canTransition(status, statusAfterWindowEnded(status))).toBe(
+          true,
+        );
+      }
+      expect(statusAfterWindowEnded(READY_FOR_REENTRY)).toBe(COMPLETED);
+      expect(statusAfterWindowEnded(PENDING)).toBe(EXPIRED);
     });
   });
 });

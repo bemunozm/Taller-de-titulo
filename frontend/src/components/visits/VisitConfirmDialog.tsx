@@ -34,7 +34,7 @@ const COPY = {
   },
   delete: {
     title: (name: string) => `¿Eliminar la visita de ${name}?`,
-    description: 'Se borra del historial y no se puede deshacer.',
+    description: 'Se quita del historial de visitas. El registro de accesos se conserva.',
     confirm: 'Eliminar',
     pending: 'Eliminando…',
     success: 'Visita eliminada',

@@ -393,7 +393,7 @@ describe('VisitsView: cancelar y eliminar', () => {
     await user.click(await screen.findByRole('menuitem', { name: 'Eliminar' }))
 
     const dialog = await screen.findByRole('dialog', { name: '¿Eliminar la visita de María González?' })
-    expect(within(dialog).getByText('Se borra del historial y no se puede deshacer.')).toBeInTheDocument()
+    expect(within(dialog).getByText('Se quita del historial de visitas. El registro de accesos se conserva.')).toBeInTheDocument()
     await user.click(within(dialog).getByRole('button', { name: 'Eliminar' }))
 
     await waitFor(() => expect(visitApi.deleteVisit).toHaveBeenCalledWith(VISIT_ID))

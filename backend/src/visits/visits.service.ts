@@ -9,6 +9,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import {
   Repository,
+  IsNull,
   MoreThan,
   FindOptionsWhere,
   type QueryDeepPartialEntity,
@@ -49,6 +50,7 @@ import {
   assertTransition,
   canTransition,
   describeVisitStatus,
+  effectiveTerminalStatus,
 } from './visit-state-machine';
 import { VisitEntryAlreadyRegisteredException } from './visit-entry-already-registered.exception';
 import { VisitExitAlreadyRegisteredException } from './visit-exit-already-registered.exception';
@@ -252,13 +254,19 @@ export class VisitsService {
       // findByPlate/findByQRCode previamente scopeado, se re-verifica el
       // organizationId al cargar por id (p.ej. checkIn/checkOut del camino
       // LPR, ver DetectionsService).
-      return { id, organizationId: options.organizationId };
+      return {
+        id,
+        organizationId: options.organizationId,
+        deletedAt: IsNull(),
+      };
     }
     if (options?.skipTenantScope) {
-      return { id };
+      return { id, deletedAt: IsNull() };
     }
+    // `deletedAt: IsNull()` también en el `where` de las escrituras: `update`
+    // no aplica solo el filtro de borrado lógico.
     return scopeWhere<FindOptionsWhere<Visit>>(
-      { id },
+      { id, deletedAt: IsNull() },
       await this.tenantContext.getContext(),
     ) as FindOptionsWhere<Visit>;
   }
@@ -274,7 +282,7 @@ export class VisitsService {
     tenantScope: TenantScope,
   ): FindOptionsWhere<Visit> {
     return scopeWhere<FindOptionsWhere<Visit>>(
-      { id },
+      { id, deletedAt: IsNull() },
       {
         organizationId: tenantScope.tenantId,
         isSuperAdmin: tenantScope.isSuperAdmin,
@@ -1140,7 +1148,7 @@ export class VisitsService {
   /** `DELETE /visits/:id`. */
   async removeForActor(id: string, actor: TenantActor): Promise<void> {
     await this.loadVisitForActor(id, actor);
-    await this.remove(id);
+    await this.remove(id, actor.userId);
   }
 
   /** `POST /visits/validate` (la visita va sin `qrCode` si no es de su familia). */
@@ -1532,7 +1540,12 @@ export class VisitsService {
 
     const usedCount = visit.usedCount + 1;
     const claimed = await this.visitRepository.update(
-      { id: visit.id, status: visit.status, usedCount: visit.usedCount },
+      {
+        id: visit.id,
+        status: visit.status,
+        usedCount: visit.usedCount,
+        deletedAt: IsNull(),
+      },
       {
         status: VisitStatus.ACTIVE,
         usedCount,
@@ -1617,7 +1630,7 @@ export class VisitsService {
 
     const exitTime = new Date();
     const claimed = await this.visitRepository.update(
-      { id: visit.id, status: VisitStatus.ACTIVE },
+      { id: visit.id, status: VisitStatus.ACTIVE, deletedAt: IsNull() },
       { status: nextStatus, exitTime },
     );
     if (!claimed.affected) {
@@ -1682,7 +1695,7 @@ export class VisitsService {
     }
 
     const claimed = await this.visitRepository.update(
-      { id: visit.id, status: visit.status },
+      { id: visit.id, status: visit.status, deletedAt: IsNull() },
       { status: VisitStatus.CANCELLED },
     );
     if (!claimed.affected) {
@@ -1696,11 +1709,55 @@ export class VisitsService {
   }
 
   /**
-   * Eliminar una visita
+   * Eliminar una visita (borrado lógico): la fila se conserva con `deletedAt`
+   * y `deletedById` (`null` si lo hace un proceso sin actor), y deja de
+   * aparecer en listados, búsquedas y validaciones de acceso.
+   *
+   * Solo una visita en estado terminal EFECTIVO (`effectiveTerminalStatus`,
+   * la misma regla que la UI): una vigente o `ACTIVE` responde 409 (se
+   * cancela, no se elimina). Si el estado aún no es terminal pero su ventana
+   * ya venció, se escribe en el mismo `UPDATE` el estado final que le daría el
+   * barrido de expiración: ese barrido no vuelve a tocar filas eliminadas, y
+   * la retención solo anonimiza visitas terminales.
+   *
+   * `updatedAt` se conserva: la fecha de cierre de la retención
+   * (`VISIT_CLOSED_AT_SQL`) la usa y eliminar no debe alargar el plazo.
+   * Escritura condicionada al estado leído y a no estar eliminada: una
+   * segunda eliminación responde 404.
    */
-  async remove(id: string): Promise<void> {
-    const visit = await this.loadVisitEntity(id);
-    await this.visitRepository.remove(visit);
+  async remove(id: string, deletedById: string | null = null): Promise<void> {
+    const where = await this.visitWhere(id);
+    const visit = await this.findVisitOrFail(id, where);
+
+    const now = new Date();
+    const finalStatus = effectiveTerminalStatus(
+      visit.status,
+      visit.validUntil,
+      now,
+    );
+    if (!finalStatus) {
+      throw new ConflictException(
+        'Solo se pueden eliminar visitas terminadas. Para una visita vigente, cancélala.',
+      );
+    }
+
+    const result = await this.visitRepository.update(
+      { ...where, status: visit.status },
+      {
+        status: finalStatus,
+        deletedAt: now,
+        deletedById,
+        updatedAt: () => '"updatedAt"',
+      },
+    );
+    if (!result.affected) {
+      // Otra request la eliminó o la movió de estado entre la lectura y la
+      // escritura: se distingue releyendo (la eliminada ya no se ve).
+      await this.findVisitOrFail(id, where);
+      throw new ConflictException(
+        'La visita cambió mientras se eliminaba; vuelve a intentarlo',
+      );
+    }
   }
 
   /**
@@ -1787,7 +1844,7 @@ export class VisitsService {
     }
 
     const result = await this.visitRepository.update(
-      { id: visit.id, status: visit.status },
+      { id: visit.id, status: visit.status, deletedAt: IsNull() },
       { status: VisitStatus.EXPIRED },
     );
     if (!result.affected) {

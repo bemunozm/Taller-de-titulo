@@ -126,3 +126,45 @@ export function assertTransition(from: VisitStatus, to: VisitStatus): void {
     );
   }
 }
+
+/**
+ * Estados que, pasada la ventana de validez sin que el visitante esté
+ * adentro, el barrido de expiración (`ExpirationService`) cierra solo: la
+ * visita ya no admite ingreso. `ACTIVE` no está: el visitante sigue dentro
+ * hasta que se registre su salida.
+ */
+export const CLOSES_WITH_WINDOW: readonly VisitStatus[] = Object.freeze([
+  VisitStatus.AWAITING_APPROVAL,
+  VisitStatus.PENDING,
+  VisitStatus.READY_FOR_REENTRY,
+]);
+
+/**
+ * Estado final de una visita cuya ventana terminó: `COMPLETED` si ya se usó
+ * (`READY_FOR_REENTRY`), `EXPIRED` si nunca ingresó.
+ */
+export function statusAfterWindowEnded(status: VisitStatus): VisitStatus {
+  return status === VisitStatus.READY_FOR_REENTRY
+    ? VisitStatus.COMPLETED
+    : VisitStatus.EXPIRED;
+}
+
+/**
+ * Estado terminal efectivo: el real si ya es terminal o, si es uno de
+ * `CLOSES_WITH_WINDOW` con la ventana vencida, el que el barrido le dará.
+ * Es el mismo criterio con que la UI decide si una visita es historial.
+ * `null` = la visita sigue vigente.
+ */
+export function effectiveTerminalStatus(
+  status: VisitStatus,
+  validUntil: Date,
+  now: Date = new Date(),
+): VisitStatus | null {
+  if (isTerminalVisitStatus(status)) {
+    return status;
+  }
+  if (CLOSES_WITH_WINDOW.includes(status) && now > validUntil) {
+    return statusAfterWindowEnded(status);
+  }
+  return null;
+}

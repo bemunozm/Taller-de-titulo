@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { LessThan, Repository } from 'typeorm';
+import { IsNull, LessThan, Repository } from 'typeorm';
 import { TokensService } from '../../tokens/tokens.service';
 import { AccessAttempt } from '../../detections/entities/access-attempt.entity';
 import { Notification } from '../../notifications/entities/notification.entity';
@@ -13,7 +13,11 @@ import {
 } from '../../digital-concierge/entities/concierge-session.entity';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { NotificationType } from '../../notifications/entities/notification.entity';
-import { canTransition } from '../../visits/visit-state-machine';
+import {
+  CLOSES_WITH_WINDOW,
+  canTransition,
+  statusAfterWindowEnded,
+} from '../../visits/visit-state-machine';
 import {
   parseVisitActiveGraceHours,
   parseVisitApprovalTtlMinutes,
@@ -26,11 +30,7 @@ import { errorMessage } from '../utils/error-message.util';
  * (`COMPLETED`, `CANCELLED`, `EXPIRED`, `DENIED`): un rechazo ya no se
  * convierte en "expirada".
  */
-const VALIDITY_SWEEP_STATUSES: readonly VisitStatus[] = Object.freeze([
-  VisitStatus.AWAITING_APPROVAL,
-  VisitStatus.PENDING,
-  VisitStatus.READY_FOR_REENTRY,
-]);
+const VALIDITY_SWEEP_STATUSES: readonly VisitStatus[] = CLOSES_WITH_WINDOW;
 
 /** Estados que reciben el aviso de "próxima a expirar". */
 const EXPIRING_SOON_STATUSES: readonly VisitStatus[] = Object.freeze([
@@ -213,6 +213,9 @@ export class ExpirationService {
         {
           status: VisitStatus.AWAITING_APPROVAL,
           createdAt: LessThan(cutoff),
+          // `update` no aplica el filtro de borrado lógico: una visita
+          // eliminada no se modifica.
+          deletedAt: IsNull(),
         },
         { status: VisitStatus.EXPIRED },
       );
@@ -304,7 +307,11 @@ export class ExpirationService {
         Date.now() - this.activeGraceHours * 60 * 60 * 1000,
       );
       const result = await this.visitRepo.update(
-        { status: VisitStatus.ACTIVE, validUntil: LessThan(cutoff) },
+        {
+          status: VisitStatus.ACTIVE,
+          validUntil: LessThan(cutoff),
+          deletedAt: IsNull(),
+        },
         { status: VisitStatus.EXPIRED },
       );
       const closed = result.affected ?? 0;
@@ -542,9 +549,7 @@ export class ExpirationService {
    * (READY_FOR_REENTRY), `EXPIRED` si nunca entró.
    */
   private closeValidityStatus(visit: Visit): VisitStatus {
-    return visit.status === VisitStatus.READY_FOR_REENTRY
-      ? VisitStatus.COMPLETED
-      : VisitStatus.EXPIRED;
+    return statusAfterWindowEnded(visit.status);
   }
 
   /**
@@ -560,7 +565,7 @@ export class ExpirationService {
       return false;
     }
     const result = await this.visitRepo.update(
-      { id: visit.id, status: visit.status },
+      { id: visit.id, status: visit.status, deletedAt: IsNull() },
       { status: next },
     );
     if (!result.affected) {
