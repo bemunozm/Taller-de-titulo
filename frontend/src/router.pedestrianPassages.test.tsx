@@ -55,7 +55,7 @@ const axiosMock = vi.hoisted(() => {
           cameraName: 'Acceso HD',
           direction: 'entry',
           crossedAt: '2026-12-04T23:40:00.000Z',
-          snapshotJpegB64: null,
+          hasSnapshot: false,
         },
       }
     }

@@ -14,16 +14,17 @@ const baseShape = {
   // Un sentido desconocido no se inventa: la fila se descarta (ver `parse*`).
   direction: z.enum(PASSAGE_ENTRY_EXIT),
   crossedAt: z.string().catch(''),
+  // La foto no viaja en el JSON: el flag dice si existe `GET /pedestrian-passages/:id/snapshot`
+  // (contracts/media-storage.json). Sin flag o con la foto ya eliminada es `false`; el campo
+  // antiguo con la foto en base64 se ignora.
+  hasSnapshot: z.boolean().catch(false),
 }
 
-/** Fila del listado (`GET /pedestrian-passages`): nunca trae la foto. */
+/** Fila del listado (`GET /pedestrian-passages`): nunca trae la foto, solo el flag. */
 const pedestrianPassageListItemSchema = z.object(baseShape)
 
-/** Detalle (`GET /pedestrian-passages/:id`): suma la foto (`null` si ya se eliminó o no hubo). */
-const pedestrianPassageSchema = z.object({
-  ...baseShape,
-  snapshotJpegB64: z.string().nullish(),
-})
+/** Detalle (`GET /pedestrian-passages/:id`). */
+const pedestrianPassageSchema = z.object(baseShape)
 
 export type PedestrianPassageListItem = z.infer<typeof pedestrianPassageListItemSchema>
 export type PedestrianPassage = z.infer<typeof pedestrianPassageSchema>

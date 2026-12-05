@@ -12,7 +12,7 @@ import { AccessDecisionBadge } from '@/components/traceability/AccessDecisionBad
 import { DetectionImages } from '@/components/traceability/DetectionImages'
 import { PassageDirection, PassageSightings } from '@/components/traceability/PassageSightings'
 import { getAttemptDirectionLabel } from '@/helpers/accessDecision'
-import { hasDetectionImage, resolveDetectionImage } from '@/helpers/detectionImage'
+import { hasPlateImage } from '@/helpers/mediaPaths'
 import { MISSING_VALUE, visibleUserEmail } from '@/helpers/userDisplay'
 import { useState, useMemo, type ComponentProps } from 'react'
 import { 
@@ -142,7 +142,7 @@ export default function TraceabilityDetailView() {
     return {
       avgConfidence,
       processingTime,
-      hasImage: hasDetectionImage(det),
+      hasImage: hasPlateImage(det),
       method: attempt.method || 'No especificado'
     }
   }, [attempt])
@@ -248,7 +248,6 @@ export default function TraceabilityDetailView() {
 
   const det = attempt.detection
   const meta = det?.meta || {}
-  const imageSources = resolveDetectionImage(det)
 
   const methodBadge = (() => {
     const method = attempt.method
@@ -742,16 +741,8 @@ export default function TraceabilityDetailView() {
                           Imagen Capturada
                         </span>
                       </div>
-                      {imageSources.fullFrameUrl && (
-                        <a
-                          href={imageSources.fullFrameUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
-                        >
-                          <EyeIcon className="w-4 h-4" />
-                          Abrir original
-                        </a>
+                      {det?.hasFrame && (
+                        <span className="text-xs text-zinc-500 dark:text-zinc-400">Haz clic en el cuadro para ampliarlo o descargarlo</span>
                       )}
                     </div>
                     <DetectionImages detection={det} capturedAt={det?.createdAt} />

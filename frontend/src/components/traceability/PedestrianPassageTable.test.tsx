@@ -22,6 +22,9 @@ vi.mock('@/api/PedestrianPassagesAPI', () => passagesApi)
 const cameraApi = vi.hoisted(() => ({ listCameras: vi.fn() }))
 vi.mock('@/api/CameraAPI', () => cameraApi)
 
+const mediaApi = vi.hoisted(() => ({ fetchImageBlob: vi.fn<(path: string) => Promise<Blob>>() }))
+vi.mock('@/api/MediaAPI', () => mediaApi)
+
 const CAMERAS = [
   { id: 'cam-acceso', name: 'Acceso HD', location: 'Norte' },
   { id: 'cam-peatonal', name: 'Puerta peatonal', location: 'Sur' },
@@ -34,6 +37,7 @@ function item(overrides: Partial<PedestrianPassageListItem> = {}): PedestrianPas
     cameraName: 'Acceso HD',
     direction: 'entry',
     crossedAt: '2026-12-04T23:40:00.000Z',
+    hasSnapshot: true,
     ...overrides,
   }
 }
@@ -62,6 +66,17 @@ beforeEach(() => {
 })
 
 describe('PedestrianPassageTable', () => {
+  it('el listado no descarga fotos aunque las filas tengan hasSnapshot', async () => {
+    passagesApi.listPedestrianPassages.mockResolvedValue(
+      page([item(), item({ id: '22222222-2222-4222-8222-222222222222', direction: 'exit' })]),
+    )
+    renderWithProviders(<PedestrianPassageTable />)
+
+    await findTableText('Salió')
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    expect(mediaApi.fetchImageBlob).not.toHaveBeenCalled()
+  })
+
   it('lista los pasos con hora, cámara y dirección en texto además del color', async () => {
     passagesApi.listPedestrianPassages.mockResolvedValue(
       page([item(), item({ id: '22222222-2222-4222-8222-222222222222', direction: 'exit', cameraName: 'Puerta peatonal' })]),

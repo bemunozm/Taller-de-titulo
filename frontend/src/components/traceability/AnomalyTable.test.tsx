@@ -12,6 +12,9 @@ const detectionsApi = vi.hoisted(() => ({
 }))
 vi.mock('@/api/DetectionsAPI', () => detectionsApi)
 
+const mediaApi = vi.hoisted(() => ({ fetchImageBlob: vi.fn<(path: string) => Promise<Blob>>() }))
+vi.mock('@/api/MediaAPI', () => mediaApi)
+
 beforeEach(() => {
   vi.clearAllMocks()
 })
@@ -25,6 +28,7 @@ const ANOMALY: AnomalyListItem = {
   aiReasoning: null,
   timestamp: '2026-10-08T12:00:00.000Z',
   status: 'open',
+  hasSnapshot: true,
 }
 
 function page(items: AnomalyListItem[], total = items.length): AnomalyListPage {
@@ -39,6 +43,15 @@ describe('AnomalyTable (GET /anomalies con la sesión)', () => {
     expect(await screen.findByText('cam-porton')).toBeInTheDocument()
     expect(screen.getByText('Sin evaluar')).toBeInTheDocument()
     expect(screen.getByText('Sin evaluación disponible')).toBeInTheDocument()
+  })
+
+  it('el listado no descarga fotos aunque las filas tengan hasSnapshot (solo se piden al abrir el detalle)', async () => {
+    detectionsApi.listAnomalies.mockResolvedValue(page([ANOMALY, { ...ANOMALY, id: 'otra' }]))
+    renderWithProviders(<AnomalyTable />)
+
+    expect(await screen.findAllByText('cam-porton')).toHaveLength(2)
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    expect(mediaApi.fetchImageBlob).not.toHaveBeenCalled()
   })
 
   it('vacío: lo dice explícitamente', async () => {

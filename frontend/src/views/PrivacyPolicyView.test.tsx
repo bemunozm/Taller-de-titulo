@@ -62,7 +62,8 @@ describe('PrivacyPolicyView: contenido alineado con el sistema', () => {
     const section = within(processors as HTMLElement)
     expect(section.getByText('OpenAI')).toBeInTheDocument()
     expect(section.getByText('Proveedor de correo (SMTP)')).toBeInTheDocument()
-    expect(section.getByText('Cloudinary')).toBeInTheDocument()
+    expect(section.getByText('Cloudflare')).toBeInTheDocument()
+    expect(section.queryByText('Cloudinary')).not.toBeInTheDocument()
     expect(section.getByText('Proveedor de hosting')).toBeInTheDocument()
     expect(processors).toHaveTextContent(/voz/)
     expect(processors).toHaveTextContent(/transcripción/)
@@ -70,6 +71,29 @@ describe('PrivacyPolicyView: contenido alineado con el sistema', () => {
     expect(processors).toHaveTextContent(/agente de texto/)
     expect(processors).toHaveTextContent('Estados Unidos')
     expect(processors).toHaveTextContent('hasta 30 días')
+  })
+
+  it('Cloudflare guarda las imágenes (alertas, personas, patentes y perfil) y Cloudinary ya no figura', () => {
+    renderPolicy()
+
+    const processors = document.getElementById('encargados') as HTMLElement
+    const cloudflare = within(processors).getByText('Cloudflare').closest('li') as HTMLElement
+    expect(cloudflare).toHaveTextContent('fotos de las alertas de seguridad')
+    expect(cloudflare).toHaveTextContent('personas que cruzan una puerta')
+    expect(cloudflare).toHaveTextContent('patentes')
+    expect(cloudflare).toHaveTextContent('fotos de perfil')
+    expect(cloudflare).toHaveTextContent('No tienen enlaces públicos')
+    expect(document.getElementById('datos')).toHaveTextContent('fotos de las alertas de seguridad')
+    expect(document.body.textContent).not.toMatch(/cloudinary/i)
+  })
+
+  it('la transferencia internacional nombra a Cloudflare, no a Cloudinary', () => {
+    renderPolicy()
+
+    const transfers = document.getElementById('transferencias') as HTMLElement
+    expect(transfers).toHaveTextContent('Cloudflare')
+    expect(transfers).toHaveTextContent('pueden estar fuera de Chile')
+    expect(transfers).not.toHaveTextContent(/cloudinary/i)
   })
 
   it('la tabla de plazos muestra cada dato con el plazo configurado', () => {
@@ -237,7 +261,7 @@ describe('PrivacyPolicyView: responsable y contacto configurables', () => {
 })
 
 describe('PrivacyPolicyView: registro de personas en la puerta (bitácora peatonal)', () => {
-  it('explica qué se guarda, que no se identifica a nadie ni va a terceros, y los plazos 30/90', () => {
+  it('explica qué se guarda, que no se identifica a nadie, dónde se almacena y que no va a la IA, y los plazos 30/90', () => {
     renderPolicy()
 
     const section = document.getElementById('biometria')
@@ -245,7 +269,9 @@ describe('PrivacyPolicyView: registro de personas en la puerta (bitácora peaton
     expect(section).toHaveTextContent('Registro de personas en la puerta')
     expect(section).toHaveTextContent('una foto, la dirección (entró o salió) y la hora de quien cruza la puerta')
     expect(section).toHaveTextContent('No se identifica a las personas ni se usa reconocimiento facial')
-    expect(section).toHaveTextContent('no se envía a terceros')
+    expect(section).toHaveTextContent('se guardan en Cloudflare')
+    expect(section).toHaveTextContent('no se envían a la inteligencia artificial ni se usan para otros fines')
+    expect(section).not.toHaveTextContent('no se envía a terceros')
     expect(section).toHaveTextContent('La foto se elimina a los 30 días y el registro, a los 90 días')
   })
 

@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { Route, Routes } from 'react-router-dom'
 import type { AnomalyEvent } from '@/api/DetectionsAPI'
 import { ApiError } from '@/helpers/httpErrors'
+import { imageBlob } from '@/test/imageBlob'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import AnomalyDetailView from './AnomalyDetailView'
 
@@ -27,7 +28,9 @@ vi.mock('@/hooks/usePermissions', () => ({
 const toastMock = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 vi.mock('react-toastify', () => ({ toast: toastMock }))
 
-const SNAPSHOT_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/'
+const mediaApi = vi.hoisted(() => ({ fetchImageBlob: vi.fn<(path: string) => Promise<Blob>>() }))
+vi.mock('@/api/MediaAPI', () => mediaApi)
+
 const ID = '11111111-1111-4111-8111-111111111111'
 const RESOLVE = 'anomalies.resolve'
 
@@ -36,7 +39,7 @@ const FULL: AnomalyEvent = {
   cameraId: 'cam-uuid-1',
   anomalyType: 'intrusion',
   confidence: 0.92,
-  snapshotJpegB64: SNAPSHOT_B64,
+  hasSnapshot: true,
   durationSeconds: 65,
   trackId: 7,
   suspicionLevel: 'HIGH',
@@ -58,6 +61,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   permissionsState.permissions = []
   cameraApi.listCameras.mockResolvedValue([{ id: 'cam-uuid-1', name: 'Portón principal' }])
+  mediaApi.fetchImageBlob.mockResolvedValue(imageBlob())
 })
 
 describe('AnomalyDetailView: estado de revisión', () => {
@@ -95,9 +99,10 @@ describe('AnomalyDetailView: estado de revisión', () => {
   it('"Marcar revisada" pide nota opcional, llama al PATCH y actualiza la vista conservando la foto', async () => {
     permissionsState.permissions = [RESOLVE]
     detectionsApi.getAnomaly.mockResolvedValue(FULL)
-    const withoutPhoto: AnomalyEvent = { ...FULL, snapshotJpegB64: undefined }
+    // La respuesta del PATCH puede no traer el flag (queda en `false`): la foto del detalle se conserva.
+    const withoutFlag: AnomalyEvent = { ...FULL, hasSnapshot: false }
     detectionsApi.updateAnomalyStatus.mockResolvedValue({
-      ...withoutPhoto,
+      ...withoutFlag,
       status: 'reviewed',
       resolvedById: 'user-9',
       resolvedByName: 'Ana Pérez',
@@ -116,7 +121,9 @@ describe('AnomalyDetailView: estado de revisión', () => {
     await waitFor(() => expect(detectionsApi.updateAnomalyStatus).toHaveBeenCalledWith(ID, 'reviewed', 'Era un vecino'))
     expect(toastMock.success).toHaveBeenCalledWith('Anomalía marcada como revisada')
     expect(await screen.findByText('Estado: Revisada')).toBeInTheDocument()
-    expect(screen.getByRole('img')).toHaveAttribute('src', `data:image/jpeg;base64,${SNAPSHOT_B64}`)
+    expect(screen.getByRole('img')).toHaveAttribute('src', expect.stringMatching(/^blob:/))
+    // Cambiar el estado no vuelve a descargar la foto.
+    expect(mediaApi.fetchImageBlob).toHaveBeenCalledTimes(1)
     // Una vez resuelta solo se puede reabrir, y la resolución queda a la vista.
     expect(screen.getByRole('button', { name: 'Reabrir' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Descartar' })).not.toBeInTheDocument()

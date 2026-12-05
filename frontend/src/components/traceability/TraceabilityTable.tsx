@@ -12,6 +12,7 @@ import {
   type SortingState,
 } from '@tanstack/react-table'
 import { Button } from '@/components/ui/Button'
+import { hasPlateImage } from '@/helpers/mediaPaths'
 import { toast } from 'react-toastify'
 import { Input, InputGroup } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
@@ -273,7 +274,7 @@ export default function TraceabilityTable() {
         'Confianza Promedio': avgConfidence,
         'Confianza Detección (YOLO)': detConf ? (detConf * 100).toFixed(2) + '%' : '',
         'Confianza OCR': ocrConf ? (ocrConf * 100).toFixed(2) + '%' : '',
-        'URL Imagen': original.detection?.full_frame_path || ''
+        'Tiene imagen': hasPlateImage(original.detection) ? 'Sí' : 'No'
       }
     })
 

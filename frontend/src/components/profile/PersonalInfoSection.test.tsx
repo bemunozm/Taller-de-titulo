@@ -12,6 +12,7 @@ const authApi = vi.hoisted(() => ({
   deleteProfilePicture: vi.fn(),
 }))
 vi.mock('@/api/AuthAPI', () => authApi)
+vi.mock('@/api/MediaAPI', () => ({ fetchImageBlob: vi.fn() }))
 
 const toastMock = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 vi.mock('react-toastify', () => ({ toast: toastMock }))

@@ -18,7 +18,14 @@ function httpError(status: number, data: unknown): AxiosError {
 }
 
 const ID = '11111111-1111-4111-8111-111111111111'
-const ITEM = { id: ID, cameraId: 'cam-uuid', cameraName: 'Acceso HD', direction: 'entry', crossedAt: '2026-12-04T23:40:00.000Z' }
+const ITEM = {
+  id: ID,
+  cameraId: 'cam-uuid',
+  cameraName: 'Acceso HD',
+  direction: 'entry',
+  crossedAt: '2026-12-04T23:40:00.000Z',
+  hasSnapshot: true,
+}
 
 describe('listPedestrianPassages', () => {
   it('envía solo los filtros presentes (offset 0 incluido) y valida la respuesta', async () => {
@@ -59,13 +66,22 @@ describe('listPedestrianPassages', () => {
 })
 
 describe('getPedestrianPassage', () => {
-  it('pide el detalle por id escapado y devuelve la foto', async () => {
-    apiMock.get.mockResolvedValue({ data: { ...ITEM, snapshotJpegB64: '/9j/4AAQ' } })
+  it('pide el detalle por id escapado y devuelve el flag de la foto', async () => {
+    apiMock.get.mockResolvedValue({ data: ITEM })
 
     const passage = await getPedestrianPassage(ID)
 
     expect(apiMock.get).toHaveBeenCalledWith(`/pedestrian-passages/${ID}`)
-    expect(passage.snapshotJpegB64).toBe('/9j/4AAQ')
+    expect(passage.hasSnapshot).toBe(true)
+  })
+
+  it('ignora la foto en base64 de un backend aún sin actualizar', async () => {
+    apiMock.get.mockResolvedValue({ data: { ...ITEM, hasSnapshot: undefined, snapshotJpegB64: '/9j/4AAQ' } })
+
+    const passage = await getPedestrianPassage(ID)
+
+    expect(passage.hasSnapshot).toBe(false)
+    expect(passage).not.toHaveProperty('snapshotJpegB64')
   })
 
   it('una respuesta sin forma de paso es un error, no un registro vacío', async () => {

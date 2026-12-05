@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { Route, Routes, useLocation } from 'react-router-dom'
 import type { AnomalyEvent } from '@/api/DetectionsAPI'
 import { ApiError } from '@/helpers/httpErrors'
+import { imageBlob } from '@/test/imageBlob'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import AnomalyDetailView from './AnomalyDetailView'
 
@@ -30,7 +31,9 @@ vi.mock('@/api/CameraAPI', () => cameraApi)
 const downloadHelper = vi.hoisted(() => ({ saveBlobAsFile: vi.fn() }))
 vi.mock('@/helpers/download', () => downloadHelper)
 
-const SNAPSHOT_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/'
+const mediaApi = vi.hoisted(() => ({ fetchImageBlob: vi.fn<(path: string) => Promise<Blob>>() }))
+vi.mock('@/api/MediaAPI', () => mediaApi)
+
 const ID = '11111111-1111-4111-8111-111111111111'
 
 const FULL: AnomalyEvent = {
@@ -38,7 +41,7 @@ const FULL: AnomalyEvent = {
   cameraId: 'cam-uuid-1',
   anomalyType: 'intrusion',
   confidence: 0.92,
-  snapshotJpegB64: SNAPSHOT_B64,
+  hasSnapshot: true,
   durationSeconds: 65,
   trackId: 7,
   suspicionLevel: 'HIGH',
@@ -69,6 +72,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   permissionsState.permissions = []
   cameraApi.listCameras.mockResolvedValue([{ id: 'cam-uuid-1', name: 'Portón principal' }])
+  mediaApi.fetchImageBlob.mockResolvedValue(imageBlob())
 })
 
 describe('AnomalyDetailView', () => {
@@ -79,7 +83,11 @@ describe('AnomalyDetailView', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'Intrusión en zona prohibida' })).toBeInTheDocument()
     expect(detectionsApi.getAnomaly).toHaveBeenCalledWith(ID)
 
-    expect(screen.getByRole('img')).toHaveAttribute('src', `data:image/jpeg;base64,${SNAPSHOT_B64}`)
+    // La foto se pide a su endpoint (no viene en el JSON) y se muestra desde un object URL.
+    const image = await screen.findByRole('img')
+    expect(image).toHaveAttribute('src', expect.stringMatching(/^blob:/))
+    expect(mediaApi.fetchImageBlob).toHaveBeenCalledTimes(1)
+    expect(mediaApi.fetchImageBlob.mock.calls[0]?.[0]).toBe(`/anomalies/${ID}/snapshot`)
     await waitFor(() =>
       expect(screen.getByRole('img')).toHaveAccessibleName('Captura de la anomalía en Portón principal'),
     )
@@ -95,7 +103,7 @@ describe('AnomalyDetailView', () => {
   it('sin imagen ni evaluación: lo dice y no rompe', async () => {
     detectionsApi.getAnomaly.mockResolvedValue({
       ...FULL,
-      snapshotJpegB64: null,
+      hasSnapshot: false,
       suspicionLevel: null,
       aiReasoning: null,
       durationSeconds: null,
@@ -103,8 +111,10 @@ describe('AnomalyDetailView', () => {
     })
     renderDetail()
 
-    expect(await screen.findByText('No hay imagen disponible')).toBeInTheDocument()
+    expect(await screen.findByText(/No hay imagen disponible/)).toBeInTheDocument()
     expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    // El flag dice que no hay foto: no se pide.
+    expect(mediaApi.fetchImageBlob).not.toHaveBeenCalled()
     expect(screen.getByText('Sin evaluación disponible')).toBeInTheDocument()
     expect(screen.getAllByText('Sin evaluar').length).toBeGreaterThan(0)
   })
@@ -159,7 +169,20 @@ describe('AnomalyDetailView', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'Intrusión en zona prohibida' })).toBeInTheDocument()
   })
 
-  it('"Descargar JSON" guarda los metadatos sin la foto', async () => {
+  it('si la foto no se puede cargar, lo dice y permite reintentar sin romper el detalle', async () => {
+    mediaApi.fetchImageBlob.mockRejectedValueOnce(new ApiError('No se pudo cargar la imagen', 500))
+    detectionsApi.getAnomaly.mockResolvedValue(FULL)
+    const user = userEvent.setup()
+    renderDetail()
+
+    expect(await screen.findByText('No se pudo cargar la imagen.')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1, name: 'Intrusión en zona prohibida' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Reintentar' }))
+    expect(await screen.findByRole('img')).toHaveAttribute('src', expect.stringMatching(/^blob:/))
+  })
+
+  it('"Descargar JSON" guarda los metadatos (la foto no viaja en el JSON)', async () => {
     detectionsApi.getAnomaly.mockResolvedValue(FULL)
     const user = userEvent.setup()
     renderDetail()
@@ -171,6 +194,6 @@ describe('AnomalyDetailView', () => {
     expect(filename).toBe(`anomaly-${ID}-meta.json`)
     const text = await blob.text()
     expect(text).toContain(ID)
-    expect(text).not.toContain(SNAPSHOT_B64)
+    expect(text).not.toContain('base64')
   })
 })

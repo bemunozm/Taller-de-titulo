@@ -48,19 +48,17 @@ describe('anomaly helpers', () => {
     expect(formatAnomalyDuration(-1)).toBeNull()
   })
 
-  it('anomalyMetadata omite la foto', () => {
+  it('anomalyMetadata exporta los datos de la anomalía (la foto no viaja en el JSON, solo su flag)', () => {
     const anomaly: AnomalyEvent = {
       id: 'a',
       cameraId: 'c',
       anomalyType: 'intrusion',
       confidence: 0.5,
       status: 'open',
-      snapshotJpegB64: '/9j/4AAQ',
+      hasSnapshot: true,
       timestamp: '2026-10-08T12:00:00.000Z',
     }
-    const meta = anomalyMetadata(anomaly)
-    expect(meta).not.toHaveProperty('snapshotJpegB64')
-    expect(meta).toMatchObject({ id: 'a', cameraId: 'c' })
+    expect(anomalyMetadata(anomaly)).toEqual(anomaly)
   })
 
   it('anomalyStatusMeta da etiqueta y color a cada estado', () => {

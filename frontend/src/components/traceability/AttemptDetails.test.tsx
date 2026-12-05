@@ -3,6 +3,9 @@ import { render, screen, within } from '@testing-library/react'
 import type { AccessAttempt, AttemptPassage } from '@/api/DetectionsAPI'
 import AttemptDetails from './AttemptDetails'
 
+const mediaApi = vi.hoisted(() => ({ fetchImageBlob: vi.fn<(path: string) => Promise<Blob>>() }))
+vi.mock('@/api/MediaAPI', () => mediaApi)
+
 const PASSAGE: AttemptPassage = {
   id: 'pas-1',
   direction: 'entry',
@@ -17,8 +20,8 @@ const PASSAGE: AttemptPassage = {
       at: '2026-10-21T12:00:00.000Z',
       direction: 'entry',
       directionSource: 'camera',
-      full_frame_path: null,
-      snapshot_jpeg_b64: null,
+      hasCrop: false,
+      hasFrame: false,
     },
     {
       detectionId: 'det-2',
@@ -26,8 +29,8 @@ const PASSAGE: AttemptPassage = {
       at: '2026-10-21T12:00:03.000Z',
       direction: 'unknown',
       directionSource: 'none',
-      full_frame_path: null,
-      snapshot_jpeg_b64: null,
+      hasCrop: false,
+      hasFrame: false,
     },
   ],
 }

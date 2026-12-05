@@ -12,10 +12,16 @@ export const PRIVACY_POLICY_ROUTE = '/privacy-policy'
 export const PROFILE_PRIVACY_HASH = '#privacidad'
 export const PROFILE_PRIVACY_PATH = `/my-profile${PROFILE_PRIVACY_HASH}`
 
-export const PRIVACY_POLICY_VERSION = '2.0'
+/**
+ * Versión 3.0 (2026-12-05): se agrega el registro de personas en la puerta
+ * (bitácora peatonal) y Cloudflare reemplaza a Cloudinary como encargado que
+ * almacena las imágenes. Un tratamiento nuevo o un encargado nuevo es un
+ * cambio de versión mayor.
+ */
+export const PRIVACY_POLICY_VERSION = '3.0'
 /** Fecha de vigencia de esta versión, para `<time dateTime>`. */
-export const PRIVACY_POLICY_EFFECTIVE_DATE = '2026-10-09'
-export const PRIVACY_POLICY_EFFECTIVE_DATE_LABEL = '9 de octubre de 2026'
+export const PRIVACY_POLICY_EFFECTIVE_DATE = '2026-12-05'
+export const PRIVACY_POLICY_EFFECTIVE_DATE_LABEL = '5 de diciembre de 2026'
 
 /**
  * Plazos de conservación por defecto del backend (`RetentionService`, P7 ·

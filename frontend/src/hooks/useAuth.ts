@@ -2,6 +2,7 @@ import {useQuery, useQueryClient} from '@tanstack/react-query'
 import { getUser, signOutUser } from "@/api/AuthAPI";
 import { useCallback } from 'react'
 import { ApiError } from "@/helpers/httpErrors";
+import { MEDIA_QUERY_KEY } from "@/helpers/mediaPaths";
 import { webSocketService } from '@/services/WebSocketService'
 
 function isAuthRejection(error: unknown): boolean {
@@ -28,6 +29,8 @@ export const useAuth = () => {
         await signOutUser()
         try {
             queryClient.removeQueries({ queryKey: ['user'] })
+            // Las imágenes en caché son de esta sesión: no deben sobrevivir al cierre.
+            queryClient.removeQueries({ queryKey: [MEDIA_QUERY_KEY] })
             // optionally clear all queries: queryClient.clear()
         } catch {
             // ignore

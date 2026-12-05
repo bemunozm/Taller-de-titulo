@@ -21,7 +21,8 @@ import {
   formatCrossedAt,
   pedestrianDirectionMeta,
 } from '@/helpers/pedestrianPassage'
-import { toJpegDataUrl } from '@/helpers/securityAlerts'
+import { pedestrianPassageSnapshotPath } from '@/helpers/mediaPaths'
+import { AuthenticatedImage } from '@/components/media/AuthenticatedImage'
 import { RETENTION_DAYS } from '@/helpers/privacyPolicy'
 
 const CARD = 'rounded-lg border border-zinc-200 bg-white shadow dark:border-zinc-800 dark:bg-zinc-900'
@@ -105,7 +106,7 @@ export function PedestrianPassageDetailView() {
   }
 
   const meta = pedestrianDirectionMeta(passage.direction)
-  const imageSrc = toJpegDataUrl(passage.snapshotJpegB64)
+  const snapshotPath = pedestrianPassageSnapshotPath(passage)
   const when = formatCrossedAt(passage.crossedAt)
   const cameraName = passage.cameraName || passage.cameraId || null
 
@@ -165,20 +166,13 @@ export function PedestrianPassageDetailView() {
             <Subheading id="passage-photo">Foto</Subheading>
           </div>
           <div className="p-6">
-            {imageSrc ? (
-              <img
-                src={imageSrc}
-                alt={`${meta.sentence} por ${cameraName ?? 'la cámara'}`}
-                className="h-auto w-full rounded-lg border border-zinc-200 bg-zinc-950 object-contain dark:border-zinc-700"
-              />
-            ) : (
-              <div className="rounded-lg border-2 border-dashed border-zinc-300 bg-zinc-100 p-12 text-center dark:border-zinc-700 dark:bg-zinc-800">
-                <p className="text-sm font-medium text-zinc-600 dark:text-zinc-400">No hay foto disponible</p>
-                <p className="text-xs text-zinc-500">
-                  La foto se elimina a los {RETENTION_DAYS.images} días, o este paso se registró sin captura.
-                </p>
-              </div>
-            )}
+            <AuthenticatedImage
+              path={snapshotPath}
+              alt={`${meta.sentence} por ${cameraName ?? 'la cámara'}`}
+              className="h-auto w-full rounded-lg border border-zinc-200 bg-zinc-950 object-contain dark:border-zinc-700"
+              placeholderClassName="p-12"
+              emptyMessage={`No hay foto disponible. La foto se elimina a los ${RETENTION_DAYS.images} días, o este paso se registró sin captura.`}
+            />
           </div>
         </section>
 

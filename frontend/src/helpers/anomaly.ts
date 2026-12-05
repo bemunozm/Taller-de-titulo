@@ -53,9 +53,9 @@ export function formatAnomalyDuration(seconds: number | null | undefined): strin
   return minutes > 0 ? `${minutes} min ${rest} s` : `${rest} s`
 }
 
-/** Metadatos descargables: todo menos la foto (base64 pesado, ya visible en pantalla). */
+/** Metadatos descargables de la anomalía (la foto no viaja en el JSON: solo el flag `hasSnapshot`). */
 export function anomalyMetadata(anomaly: AnomalyEvent): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(anomaly).filter(([key]) => key !== 'snapshotJpegB64'))
+  return { ...anomaly }
 }
 
 export type AnomalyBadgeColor = 'amber' | 'green' | 'zinc' | 'sky'

@@ -115,7 +115,9 @@ export const userSchema = z.object({
     phone: z.string().max(15).nullable(),
     password: z.string().optional(), // Opcional porque no siempre se incluye en las respuestas
     age: z.number().int().positive().nullable().optional(),
-    profilePicture: z.string().nullable().optional(),
+    // La foto se pide a `GET /users/:id/profile-picture` solo si este flag es `true`
+    // (contracts/media-storage.json); el campo antiguo `profilePicture` (URL) se ignora.
+    hasProfilePicture: z.boolean().optional().catch(undefined),
     confirmed: z.boolean().default(false),
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),

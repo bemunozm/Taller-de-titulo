@@ -9,6 +9,8 @@ const detectionsApi = vi.hoisted(() => ({
 }))
 vi.mock('@/api/DetectionsAPI', () => detectionsApi)
 vi.mock('react-toastify', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+const mediaApi = vi.hoisted(() => ({ fetchImageBlob: vi.fn<(path: string) => Promise<Blob>>() }))
+vi.mock('@/api/MediaAPI', () => mediaApi)
 
 function passage(cameraIds: string[]): AttemptPassage {
   return {
@@ -24,6 +26,8 @@ function passage(cameraIds: string[]): AttemptPassage {
       at: '2026-10-21T12:00:00.000Z',
       direction: 'exit' as const,
       directionSource: 'line' as const,
+      hasCrop: false,
+      hasFrame: false,
     })),
   }
 }
@@ -45,6 +49,28 @@ function rowOf(text: string): HTMLElement {
   if (!row) throw new Error(`No hay fila para ${text}`)
   return row
 }
+
+describe('TraceabilityTable: imágenes', () => {
+  it('el listado de intentos no descarga imágenes aunque las detecciones tengan recorte y cuadro', async () => {
+    detectionsApi.listAccessAttempts.mockResolvedValue([
+      makeAttempt('11111111-aaaa', 'AAAA11', {
+        detection: {
+          id: 'det-1',
+          cameraId: 'cam-a',
+          plate: 'AAAA11',
+          createdAt: '2026-10-21T12:00:00.000Z',
+          hasCrop: true,
+          hasFrame: true,
+        },
+      }),
+    ])
+    renderWithProviders(<TraceabilityTable />)
+    await screen.findByText('AAAA11', undefined, { timeout: 5_000 })
+
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    expect(mediaApi.fetchImageBlob).not.toHaveBeenCalled()
+  })
+})
 
 describe('TraceabilityTable: pasadas multicámara', () => {
   it('muestra "×N cámaras" solo si varias cámaras distintas vieron el paso', async () => {

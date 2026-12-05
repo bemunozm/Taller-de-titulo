@@ -15,6 +15,7 @@ import AnomalyDetailView from "./views/AnomalyDetailView";
 import { PedestrianPassageDetailView } from "./views/PedestrianPassageDetailView";
 import { StackedLayout } from "./layouts/StackedLayout";
 import { Avatar } from "@/components/ui/Avatar";
+import { ProfileAvatar } from "@/components/profile/ProfileAvatar";
 import {
   Dropdown,
   DropdownButton,
@@ -44,16 +45,7 @@ function UserAvatar() {
     return <Avatar src="/profile-photo.jpg" />
   }
   
-  if (user.profilePicture) {
-    return <Avatar src={user.profilePicture} alt={user.name} />
-  }
-  
-  return (
-    <Avatar 
-      initials={user.name.charAt(0).toUpperCase()} 
-      alt={user.name}
-    />
-  )
+  return <ProfileAvatar user={user} />
 }
 
 function LogoutItem() {

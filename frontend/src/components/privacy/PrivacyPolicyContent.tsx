@@ -109,7 +109,7 @@ const DATA_CATEGORIES: readonly { title: string; detail: string }[] = [
   {
     title: 'Imagen',
     detail:
-      'Video de las cámaras del acceso y los espacios comunes, recortes de patentes, la foto de quien cruza una puerta con registro de personas y, si la subes, tu foto de perfil.',
+      'Video de las cámaras del acceso y los espacios comunes, fotos de las alertas de seguridad, recortes y fotos completas de las patentes, la foto de quien cruza una puerta con registro de personas y, si la subes, tu foto de perfil.',
   },
   {
     title: 'Voz y transcripción',
@@ -187,10 +187,11 @@ const PROCESSORS: readonly Processor[] = [
     note: 'El envío del código QR al visitante por SMS no está activo.',
   },
   {
-    name: 'Cloudinary',
+    name: 'Cloudflare',
     location: 'Servicio en la nube, puede estar fuera de Chile',
-    service: 'Almacena las fotos de perfil y, si la administración lo activa, las imágenes del lector de patentes.',
-    data: 'Fotos de perfil e imágenes de vehículos en el acceso.',
+    service:
+      'Guarda las imágenes del sistema en un almacenamiento privado: las fotos de las alertas de seguridad, las de las personas que cruzan una puerta con registro de personas, las de las patentes (recorte y foto completa) y las fotos de perfil. No tienen enlaces públicos: solo se ven dentro de la aplicación, con tu sesión y según tu rol.',
+    data: 'Fotos de alertas, de personas en la puerta, de patentes y de perfil.',
   },
   {
     name: 'Proveedor de hosting',
@@ -401,9 +402,9 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
       <PolicySection id="transferencias" headingTag={headingTag}>
         <p>
           Algunos datos salen de Chile. La voz, la transcripción y las imágenes que procesa <Strong>OpenAI</Strong> se
-          tratan en <Strong>Estados Unidos</Strong>, bajo su acuerdo de tratamiento de datos (DPA). Las fotos que guarda
-          Cloudinary y el hosting también pueden estar fuera de Chile, igual que los servidores de las fuentes
-          tipográficas, que reciben tu dirección IP.
+          tratan en <Strong>Estados Unidos</Strong>, bajo su acuerdo de tratamiento de datos (DPA). Las imágenes que
+          guarda <Strong>Cloudflare</Strong> y el hosting también pueden estar fuera de Chile, igual que los servidores
+          de las fuentes tipográficas, que reciben tu dirección IP.
         </p>
         <p>
           La Agencia de Protección de Datos Personales aún no publica la lista de países con un nivel de protección
@@ -539,8 +540,9 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
         <p>
           <Strong>Registro de personas en la puerta.</Strong> Si la administración lo activa en una cámara, se guarda una
           foto, la dirección (entró o salió) y la hora de quien cruza la puerta. No se identifica a las personas ni se usa
-          reconocimiento facial, y este registro no se envía a terceros. La foto se elimina a los {RETENTION_DAYS.images}{' '}
-          días y el registro, a los {RETENTION_DAYS.pedestrianLog} días.
+          reconocimiento facial. La foto y el registro se guardan en Cloudflare, el proveedor de almacenamiento de la
+          aplicación; no se envían a la inteligencia artificial ni se usan para otros fines. La foto se elimina a los{' '}
+          {RETENTION_DAYS.images} días y el registro, a los {RETENTION_DAYS.pedestrianLog} días.
         </p>
       </PolicySection>
 

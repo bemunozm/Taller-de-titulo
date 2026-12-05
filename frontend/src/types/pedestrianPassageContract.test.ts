@@ -26,21 +26,25 @@ if (!contractPath) throw new Error('No se encontró contracts/pedestrian-passage
 const contract = JSON.parse(readFileSync(contractPath, 'utf8')) as Contract
 
 describe('contrato de la bitácora peatonal (zod del frontend)', () => {
-  it('read.listItem se lee completo, sin perder ni inventar campos', () => {
+  it('read.listItem se lee completo, sin perder campos', () => {
     const item = parsePedestrianPassageListItem(contract.read.listItem)
 
-    expect(item).toEqual(contract.read.listItem)
+    // `hasSnapshot` lo define contracts/media-storage.json; este contrato aún no lo lista.
+    expect(item).toMatchObject(contract.read.listItem)
+    expect(typeof item?.hasSnapshot).toBe('boolean')
   })
 
   it('read.listItem entra al listado paginado y al detalle (con foto o sin ella)', () => {
     const page = parsePedestrianPassagePage({ items: [contract.read.listItem], total: 1 })
-    expect(page).toEqual({ items: [contract.read.listItem], total: 1 })
+    expect(page.total).toBe(1)
+    expect(page.items[0]).toMatchObject(contract.read.listItem)
 
+    expect(parsePedestrianPassage({ ...contract.read.listItem, hasSnapshot: true })?.hasSnapshot).toBe(true)
+    expect(parsePedestrianPassage({ ...contract.read.listItem, hasSnapshot: false })?.hasSnapshot).toBe(false)
+    // Sin flag (backend aún sin actualizar) o con la foto antigua en base64: sin foto.
     expect(parsePedestrianPassage({ ...contract.read.listItem, snapshotJpegB64: '/9j/4AAQ' })).toMatchObject({
-      ...contract.read.listItem,
-      snapshotJpegB64: '/9j/4AAQ',
+      hasSnapshot: false,
     })
-    expect(parsePedestrianPassage({ ...contract.read.listItem, snapshotJpegB64: null })?.snapshotJpegB64).toBeNull()
   })
 
   it('las direcciones del frontend son exactamente las del contrato', () => {
@@ -94,7 +98,9 @@ describe('lectura tolerante de la bitácora peatonal', () => {
   it('un total ausente o menor que las filas se reemplaza por la cantidad de filas; un arreglo suelto es una página', () => {
     expect(parsePedestrianPassagePage({ items: [contract.read.listItem] }).total).toBe(1)
     expect(parsePedestrianPassagePage({ items: [contract.read.listItem], total: 0 }).total).toBe(1)
-    expect(parsePedestrianPassagePage([contract.read.listItem])).toEqual({ items: [contract.read.listItem], total: 1 })
+    const loose = parsePedestrianPassagePage([contract.read.listItem])
+    expect(loose.total).toBe(1)
+    expect(loose.items).toHaveLength(1)
     expect(parsePedestrianPassagePage(null)).toEqual({ items: [], total: 0 })
   })
 

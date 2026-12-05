@@ -150,7 +150,9 @@ export const plateDetectionSchema = z.object({
   plate_raw: z.string().nullable(),
   det_confidence: z.number().nullable(),
   ocr_confidence: z.number().nullable(),
-  full_frame_path: z.string().nullable(),
+  // Imágenes: flags del contrato de medios; `full_frame_path` ya no viaja y se ignora.
+  hasCrop: z.boolean().catch(false),
+  hasFrame: z.boolean().catch(false),
   meta: z.record(z.any()).nullable(),
   createdAt: z.string().transform((val) => new Date(val)),
 });

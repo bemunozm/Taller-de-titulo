@@ -58,7 +58,7 @@ export async function listPedestrianPassages(filters: PedestrianPassageFilters =
   }
 }
 
-/** Un paso con su foto (`snapshotJpegB64`, `null` si ya se eliminó o no se tomó). */
+/** Un paso con el flag `hasSnapshot` (`false` si ya se eliminó la foto o no se tomó). */
 export async function getPedestrianPassage(id: string): Promise<PedestrianPassage> {
   try {
     const { data } = await api.get<unknown>(`/pedestrian-passages/${encodeURIComponent(id)}`)
