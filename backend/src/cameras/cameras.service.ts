@@ -35,6 +35,18 @@ import { v4 as uuidv4 } from 'uuid';
 import { MediaService } from '../storage/media.service';
 import { TenantContextService } from 'src/common/tenant/tenant-context.service';
 import { scopeWhere } from 'src/common/tenant/tenant-context.util';
+import {
+  getUserPermissionNames,
+  type UserWithPermissions,
+} from 'src/auth/utils/permissions.util';
+import {
+  CAMERA_ADMIN_PERMISSION,
+  isCameraAssignedToRoles,
+  roleIdsOf,
+  toCameraSummary,
+  type CameraActor,
+  type CameraSummary,
+} from './camera-visibility';
 
 /**
  * Fase 4 · P5.B (D12): todo método que atiende una request HTTP resuelve la
@@ -386,6 +398,50 @@ export class CamerasService {
     }
   }
 
+  /**
+   * `true` si el actor recibe la entidad completa: super-admin o permiso
+   * `cameras.update` (el panel de administración la necesita, con `roles`).
+   */
+  private async hasFullCameraView(actor: CameraActor): Promise<boolean> {
+    const ctx = await this.tenantContext.getContext();
+    return (
+      ctx.isSuperAdmin ||
+      getUserPermissionNames(actor as UserWithPermissions).includes(
+        CAMERA_ADMIN_PERMISSION,
+      )
+    );
+  }
+
+  /**
+   * `GET /cameras`. Con `cameras.update` (o super-admin): la entidad completa de
+   * las cámaras del condominio. Sin él: solo las cámaras asignadas a algún rol
+   * del actor (mismo criterio que `CameraViewGuard`), en vista reducida.
+   */
+  async findAllForActor(actor: CameraActor): Promise<Camera[] | CameraSummary[]> {
+    const cameras = await this.findAll();
+    if (await this.hasFullCameraView(actor)) return cameras;
+    const roleIds = roleIdsOf(actor);
+    return cameras
+      .filter((camera) => isCameraAssignedToRoles(camera, roleIds))
+      .map(toCameraSummary);
+  }
+
+  /**
+   * `GET /cameras/:id`. Misma regla que `findAllForActor`; una cámara no
+   * asignada a los roles del actor responde 404 igual que una inexistente.
+   */
+  async findOneForActor(
+    id: string,
+    actor: CameraActor,
+  ): Promise<Camera | CameraSummary> {
+    const camera = await this.findOne(id);
+    if (await this.hasFullCameraView(actor)) return camera;
+    if (!isCameraAssignedToRoles(camera, roleIdsOf(actor))) {
+      throw new NotFoundException(`Cámara con ID ${id} no encontrada`);
+    }
+    return toCameraSummary(camera);
+  }
+
   async update(id: string, updateCameraDto: UpdateCameraDto) {
     try {
       const ctx = await this.tenantContext.getContext();
@@ -411,7 +467,12 @@ export class CamerasService {
         delete data.mountPath;
       }
 
-      Object.assign(camera, data);
+      // `sourceUrl` (texto plano del DTO) NO es una columna: copiarlo a la
+      // entidad lo devolvería en la respuesta del PATCH. Solo se guarda cifrado
+      // en `encryptedSourceUrl` (más abajo).
+      const { sourceUrl: plainSourceUrl, ...entityFields } = data;
+      void plainSourceUrl;
+      Object.assign(camera, entityFields);
 
       // Si el nombre cambió y mountPath no está bloqueado explícitamente, regenerar mountPath
       if (data.name && !data.mountPath) {

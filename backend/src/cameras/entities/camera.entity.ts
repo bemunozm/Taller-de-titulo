@@ -87,3 +87,27 @@ export class Camera {
 	@JoinTable({ name: 'camera_roles' })
 	roles: Role[];
 }
+
+/**
+ * `encryptedSourceUrl` es una credencial (RTSP con usuario y contraseña del
+ * NVR, cifrada) y NUNCA debe salir hacia un cliente. Toda serialización JSON de
+ * una `Camera` (respuestas HTTP, WebSocket, relaciones anidadas como
+ * `Role.cameras` o `PedestrianPassage.camera`, captura de auditoría) pasa por
+ * este `toJSON` y la omite. Las lecturas internas (`camera.encryptedSourceUrl`:
+ * descifrado para MediaMTX, workers, `source`, `has-source`) no cambian porque
+ * es una propiedad normal de la instancia. Las rutas que SI exponen la URL
+ * descifrada (`GET /cameras/:id/source`, workers) arman su propio objeto.
+ *
+ * Se instala en el prototipo y no como método de la clase para no cambiar el
+ * tipo `Camera` (los literales parciales de los specs seguirían compilando).
+ */
+Object.defineProperty(Camera.prototype, 'toJSON', {
+	value: function toJSON(this: Camera): Omit<Camera, 'encryptedSourceUrl'> {
+		const { encryptedSourceUrl, ...safe } = this;
+		void encryptedSourceUrl;
+		return safe;
+	},
+	enumerable: false,
+	writable: true,
+	configurable: true,
+});

@@ -167,7 +167,7 @@ export function QRScannerView() {
   const isPending = checkInMutation.isPending || checkOutMutation.isPending
 
   return (
-    <div className="max-w-4xl mx-auto">
+    <div>
       {/* Header */}
       <header className="mb-8">
         <div className="flex items-center gap-3 mb-2">

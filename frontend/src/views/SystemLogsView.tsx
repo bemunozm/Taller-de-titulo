@@ -54,7 +54,7 @@ export default function SystemLogsView() {
     : 0;
 
   return (
-    <div className="max-w-7xl mx-auto">
+    <div>
       <Button plain onClick={() => navigate('/settings')} className="mb-4 text-zinc-400 hover:text-white">
         <ChevronLeftIcon className="h-5 w-5" />
         Volver a Configuraciones

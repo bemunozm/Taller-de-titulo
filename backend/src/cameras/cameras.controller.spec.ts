@@ -47,9 +47,18 @@ describe('CamerasController', () => {
     ).toEqual(['cameras.update']);
   });
 
-  it('GET /cameras/:id/has-source sigue con cameras.read (no expone la URL)', () => {
+  it('GET /cameras/:id/has-source es de administración: exige cameras.update', () => {
     expect(
       handlerMetadata(CamerasController, 'hasSource', PERMISSIONS_KEY),
+    ).toEqual(['cameras.update']);
+  });
+
+  it('GET /cameras y /cameras/:id siguen con cameras.read (el servicio reduce la vista)', () => {
+    expect(
+      handlerMetadata(CamerasController, 'findAll', PERMISSIONS_KEY),
+    ).toEqual(['cameras.read']);
+    expect(
+      handlerMetadata(CamerasController, 'findOne', PERMISSIONS_KEY),
     ).toEqual(['cameras.read']);
   });
 
@@ -254,10 +263,10 @@ describe('CamerasController', () => {
       );
     });
 
-    it('GET es una lectura: cameras.read', () => {
+    it('GET es configuración de vigilancia: cameras.update', () => {
       expect(
         handlerMetadata(CamerasController, 'getLprSettings', PERMISSIONS_KEY),
-      ).toEqual(['cameras.read']);
+      ).toEqual(['cameras.update']);
     });
 
     it('delegan en el servicio (acotado al tenant) y no registran la cámara en el worker', async () => {

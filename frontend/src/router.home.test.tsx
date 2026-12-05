@@ -3,6 +3,7 @@ import { act, render, screen, waitFor } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { createTestQueryClient } from '@/test/renderWithProviders'
+import { ThemeProvider } from '@/components/ThemeProvider'
 import Router from './router'
 
 function httpError(status: number): AxiosError {
@@ -70,9 +71,11 @@ function renderAt(path: string) {
   window.history.pushState({}, '', path)
   const queryClient = createTestQueryClient()
   render(
-    <QueryClientProvider client={queryClient}>
-      <Router />
-    </QueryClientProvider>,
+    <ThemeProvider>
+      <QueryClientProvider client={queryClient}>
+        <Router />
+      </QueryClientProvider>
+    </ThemeProvider>,
   )
   return { queryClient }
 }
@@ -135,9 +138,8 @@ describe('Router: Inicio / logo / raíz llevan al panel del usuario', () => {
       expect(links.length).toBeGreaterThan(0)
       for (const link of links) expect(link).toHaveAttribute('href', '/dashboard')
     })
-    for (const logo of screen.getAllByAltText('Logo')) {
-      const link = logo.closest('a')
-      if (link) expect(link).toHaveAttribute('href', '/dashboard')
+    for (const logo of screen.getAllByRole('link', { name: /VigilIA\+/ })) {
+      expect(logo).toHaveAttribute('href', '/dashboard')
     }
     expect(document.querySelector('a[href="/"]')).toBeNull()
   })
@@ -151,5 +153,38 @@ describe('Router: Inicio / logo / raíz llevan al panel del usuario', () => {
         expect(link).toHaveAttribute('href', '/resident')
       }
     })
+  })
+})
+
+describe('Router: shell y rutas nuevas', () => {
+  it('/more abre el menú Más para cualquier persona con sesión', async () => {
+    signIn('visits.read')
+    renderAt('/more')
+
+    expect(await screen.findByRole('region', { name: 'Cuenta' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Cerrar sesión' })).toBeInTheDocument()
+  })
+
+  it('las rutas antiguas /conserje y /residente redirigen a /cameras (protegida)', async () => {
+    signIn('cameras.read')
+    renderAt('/conserje')
+
+    expect(await screen.findByRole('heading', { name: 'Cámaras' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/cameras')
+  })
+
+  it('/settings/cameras exige cameras.update: con solo cameras.read (Residente) termina en 403', async () => {
+    signIn('cameras.read', 'access.manual-open')
+    renderAt('/settings/cameras')
+
+    await waitFor(() => expect(window.location.pathname).toBe('/403'))
+  })
+
+  it('/residente sin permiso de cámaras termina en 403, ya no muestra las cámaras', async () => {
+    signIn('visits.read')
+    renderAt('/residente')
+
+    await waitFor(() => expect(window.location.pathname).toBe('/403'))
+    expect(screen.queryByRole('heading', { name: 'Cámaras' })).not.toBeInTheDocument()
   })
 })

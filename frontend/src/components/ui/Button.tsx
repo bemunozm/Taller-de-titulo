@@ -10,7 +10,7 @@ const styles = {
     // Sizing
     'px-[calc(--spacing(3.5)-1px)] py-[calc(--spacing(2.5)-1px)] sm:px-[calc(--spacing(3)-1px)] sm:py-[calc(--spacing(1.5)-1px)] sm:text-sm/6',
     // Focus
-    'focus:not-data-focus:outline-hidden data-focus:outline-2 data-focus:outline-offset-2 data-focus:outline-blue-500',
+    'focus:not-data-focus:outline-hidden data-focus:outline-2 data-focus:outline-offset-2 data-focus:outline-[color:var(--btn-focus,var(--color-blue-500))]',
     // Disabled
     'data-disabled:opacity-50',
     // Icon
@@ -90,6 +90,13 @@ const styles = {
     indigo: [
       'text-white [--btn-hover-overlay:var(--color-white)]/10 [--btn-bg:var(--color-indigo-500)] [--btn-border:var(--color-indigo-600)]/90',
       '[--btn-icon:var(--color-indigo-300)] data-active:[--btn-icon:var(--color-indigo-200)] data-hover:[--btn-icon:var(--color-indigo-200)]',
+    ],
+    // Celeste de marca (tokens de index.css). Hover/active cambian `--btn-bg`; el overlay se anula.
+    brand: [
+      'text-brand-fg [--btn-bg:var(--c-brand)] [--btn-border:var(--c-brand-active)] [--btn-hover-overlay:transparent]',
+      'data-hover:[--btn-bg:var(--c-brand-hover)] data-active:[--btn-bg:var(--c-brand-active)]',
+      '[--btn-focus:var(--c-accent)] [--btn-icon:var(--c-brand-fg)] data-active:[--btn-icon:var(--c-brand-fg)] data-hover:[--btn-icon:var(--c-brand-fg)]',
+      'transition-transform duration-150 ease-(--ease-out) data-active:scale-[0.97] motion-reduce:transition-none motion-reduce:data-active:scale-100',
     ],
     cyan: [
       'text-cyan-950 [--btn-bg:var(--color-cyan-300)] [--btn-border:var(--color-cyan-400)]/80 [--btn-hover-overlay:var(--color-white)]/25',
@@ -171,7 +178,7 @@ export const Button = forwardRef(function Button(
   { color, outline, plain, className, children, ...props }: ButtonProps,
   ref: React.ForwardedRef<HTMLElement>
 ) {
-  let classes = clsx(
+  const classes = clsx(
     className,
     styles.base,
     outline ? styles.outline : plain ? styles.plain : clsx(styles.solid, styles.colors[color ?? 'dark/zinc'])

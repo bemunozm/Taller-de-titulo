@@ -1,9 +1,10 @@
 import { AxiosError, type AxiosResponse } from 'axios'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { screen, waitFor } from '@testing-library/react'
+import { fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ManualOpenResult, ManualOpenType } from '@/api/AccessAPI'
 import type { CondominiumOption } from '@/types/index'
+import { holdPointer } from '@/test/holdPress'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { ManualOpenCard } from './ManualOpenCard'
 
@@ -32,6 +33,9 @@ function httpError(status: number): AxiosError {
   return new AxiosError('fail', 'ERR_BAD_REQUEST', undefined, undefined, { status } as AxiosResponse)
 }
 
+const gate = () => screen.getByRole('button', { name: /Abrir portón/ })
+const door = () => screen.getByRole('button', { name: /Abrir puerta peatonal/ })
+
 beforeEach(() => {
   vi.clearAllMocks()
   permissionsState.permissions = ['access.manual-open']
@@ -44,48 +48,66 @@ describe('ManualOpenCard', () => {
     permissionsState.permissions = ['admin.dashboard']
     renderWithProviders(<ManualOpenCard />)
     expect(screen.queryByText('Apertura manual')).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Abrir portón' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Abrir portón/ })).toBeNull()
   })
 
-  it('confirma y abre la puerta peatonal con type pedestrian', async () => {
-    accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
+  it('un toque corto no abre y ya no hay diálogo de confirmación', async () => {
     const user = userEvent.setup()
     renderWithProviders(<ManualOpenCard />)
 
-    await user.click(screen.getByRole('button', { name: 'Abrir puerta peatonal' }))
-    expect(await screen.findByText('¿Abrir la puerta peatonal ahora?')).toBeTruthy()
-    expect(accessApi.manualOpen).not.toHaveBeenCalled()
+    await user.click(door())
 
-    await user.click(screen.getByRole('button', { name: 'Abrir ahora' }))
+    expect(screen.queryByText('¿Abrir la puerta peatonal ahora?')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(accessApi.manualOpen).not.toHaveBeenCalled()
+    expect(door()).toHaveTextContent('Mantén presionado para abrir')
+  })
+
+  it('al mantener presionado abre la puerta peatonal con type pedestrian', async () => {
+    accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
+    renderWithProviders(<ManualOpenCard />)
+
+    holdPointer(door())
 
     await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Orden enviada a la puerta'))
     expect(accessApi.manualOpen.mock.calls[0][0]).toBe('pedestrian')
     // Cooldown tras el éxito: ambos botones deshabilitados.
-    expect((screen.getByRole('button', { name: 'Abrir portón' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((gate() as HTMLButtonElement).disabled).toBe(true)
+    expect((door() as HTMLButtonElement).disabled).toBe(true)
   })
 
-  it('abre el portón con type vehicular y cancelar no llama a la API', async () => {
+  it('soltar antes de tiempo no llama a la API; mantener el portón usa type vehicular', async () => {
     accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
-    const user = userEvent.setup()
     renderWithProviders(<ManualOpenCard />)
 
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Cancelar' }))
+    holdPointer(gate(), 600)
     expect(accessApi.manualOpen).not.toHaveBeenCalled()
 
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    holdPointer(gate())
     await waitFor(() => expect(accessApi.manualOpen).toHaveBeenCalledTimes(1))
     expect(accessApi.manualOpen.mock.calls[0][0]).toBe('vehicular')
   })
 
-  it('avisa con warning si delivered es false', async () => {
-    accessApi.manualOpen.mockResolvedValue({ delivered: false, modules: 0 })
-    const user = userEvent.setup()
+  it('con el teclado se abre manteniendo Enter', async () => {
+    accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
     renderWithProviders(<ManualOpenCard />)
 
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    vi.useFakeTimers()
+    try {
+      fireEvent.keyDown(gate(), { key: 'Enter' })
+      vi.advanceTimersByTime(1000)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    await waitFor(() => expect(accessApi.manualOpen).toHaveBeenCalledTimes(1))
+  })
+
+  it('avisa con warning si delivered es false', async () => {
+    accessApi.manualOpen.mockResolvedValue({ delivered: false, modules: 0 })
+    renderWithProviders(<ManualOpenCard />)
+
+    holdPointer(gate())
 
     await waitFor(() =>
       expect(toastMock.warning).toHaveBeenCalledWith(
@@ -97,26 +119,22 @@ describe('ManualOpenCard', () => {
 
   it('muestra el mensaje de espera ante un 429', async () => {
     accessApi.manualOpen.mockRejectedValue(httpError(429))
-    const user = userEvent.setup()
     renderWithProviders(<ManualOpenCard />)
 
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    holdPointer(gate())
 
     await waitFor(() =>
       expect(toastMock.error).toHaveBeenCalledWith('Espera un momento antes de volver a abrir'),
     )
     // Sin éxito no hay cooldown: se puede reintentar.
-    expect((screen.getByRole('button', { name: 'Abrir portón' }) as HTMLButtonElement).disabled).toBe(false)
+    await waitFor(() => expect((gate() as HTMLButtonElement).disabled).toBe(false))
   })
 
   it('muestra un error genérico ante otros fallos', async () => {
     accessApi.manualOpen.mockRejectedValue(httpError(500))
-    const user = userEvent.setup()
     renderWithProviders(<ManualOpenCard />)
 
-    await user.click(screen.getByRole('button', { name: 'Abrir puerta peatonal' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    holdPointer(door())
 
     await waitFor(() =>
       expect(toastMock.error).toHaveBeenCalledWith('No se pudo enviar la orden de apertura'),
@@ -130,12 +148,10 @@ const SAN_LORENZO: CondominiumOption = { id: 'org-2', name: 'San Lorenzo', slug:
 describe('ManualOpenCard: usuario normal', () => {
   it('no muestra el selector, no pide la lista y no envía organizationId', async () => {
     accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
-    const user = userEvent.setup()
     renderWithProviders(<ManualOpenCard />)
 
     expect(screen.queryByLabelText('Condominio')).toBeNull()
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    holdPointer(gate())
 
     await waitFor(() => expect(accessApi.manualOpen).toHaveBeenCalledTimes(1))
     expect(accessApi.manualOpen.mock.calls[0]).toEqual(['vehicular', undefined])
@@ -155,14 +171,12 @@ describe('ManualOpenCard: super-admin', () => {
     const select = await screen.findByLabelText('Condominio')
     expect(select).toHaveValue('')
     expect(await screen.findByText('Elige un condominio para habilitar la apertura.')).toBeTruthy()
-    const vehicular = screen.getByRole('button', { name: 'Abrir portón' })
-    const pedestrian = screen.getByRole('button', { name: 'Abrir puerta peatonal' })
-    expect((vehicular as HTMLButtonElement).disabled).toBe(true)
-    expect((pedestrian as HTMLButtonElement).disabled).toBe(true)
-    expect(vehicular.getAttribute('aria-describedby')).toBe('manual-open-condominium-hint')
+    expect((gate() as HTMLButtonElement).disabled).toBe(true)
+    expect((door() as HTMLButtonElement).disabled).toBe(true)
+    expect(gate().getAttribute('aria-describedby')).toBe('manual-open-condominium-hint')
   })
 
-  it('con un condominio elegido envía organizationId y lo muestra al confirmar', async () => {
+  it('con un condominio elegido envía organizationId', async () => {
     onboardingApi.listCondominiums.mockResolvedValue([LOS_ALAMOS, SAN_LORENZO])
     accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
     const user = userEvent.setup()
@@ -170,9 +184,7 @@ describe('ManualOpenCard: super-admin', () => {
 
     await screen.findByRole('option', { name: 'San Lorenzo' })
     await user.selectOptions(screen.getByLabelText('Condominio'), 'org-2')
-    await user.click(screen.getByRole('button', { name: 'Abrir puerta peatonal' }))
-    expect(await screen.findByText('San Lorenzo', { selector: 'strong' })).toBeTruthy()
-    await user.click(screen.getByRole('button', { name: 'Abrir ahora' }))
+    holdPointer(door())
 
     await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Orden enviada a la puerta'))
     expect(accessApi.manualOpen.mock.calls[0]).toEqual(['pedestrian', 'org-2'])
@@ -181,12 +193,10 @@ describe('ManualOpenCard: super-admin', () => {
   it('con un solo condominio lo preselecciona y habilita los botones', async () => {
     onboardingApi.listCondominiums.mockResolvedValue([LOS_ALAMOS])
     accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
-    const user = userEvent.setup()
     renderWithProviders(<ManualOpenCard />)
 
     await waitFor(() => expect(screen.getByLabelText('Condominio')).toHaveValue('org-1'))
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    holdPointer(gate())
 
     await waitFor(() => expect(accessApi.manualOpen).toHaveBeenCalledTimes(1))
     expect(accessApi.manualOpen.mock.calls[0]).toEqual(['vehicular', 'org-1'])
@@ -197,7 +207,7 @@ describe('ManualOpenCard: super-admin', () => {
     renderWithProviders(<ManualOpenCard />)
 
     expect(await screen.findByText(/No hay condominios registrados/)).toBeTruthy()
-    expect((screen.getByRole('button', { name: 'Abrir portón' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((gate() as HTMLButtonElement).disabled).toBe(true)
   })
 
   it('si la lista falla muestra el error, deshabilita los botones y permite reintentar', async () => {
@@ -206,7 +216,7 @@ describe('ManualOpenCard: super-admin', () => {
     renderWithProviders(<ManualOpenCard />)
 
     expect(await screen.findByRole('alert')).toHaveTextContent('No se pudieron cargar los condominios')
-    expect((screen.getByRole('button', { name: 'Abrir portón' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((gate() as HTMLButtonElement).disabled).toBe(true)
 
     onboardingApi.listCondominiums.mockResolvedValue([LOS_ALAMOS, SAN_LORENZO])
     await user.click(screen.getByRole('button', { name: 'Reintentar' }))
@@ -216,12 +226,10 @@ describe('ManualOpenCard: super-admin', () => {
   it('un 403 muestra el mensaje de permisos', async () => {
     onboardingApi.listCondominiums.mockResolvedValue([LOS_ALAMOS])
     accessApi.manualOpen.mockRejectedValue(httpError(403))
-    const user = userEvent.setup()
     renderWithProviders(<ManualOpenCard />)
 
     await waitFor(() => expect(screen.getByLabelText('Condominio')).toHaveValue('org-1'))
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    holdPointer(gate())
 
     await waitFor(() =>
       expect(toastMock.error).toHaveBeenCalledWith('No tienes permiso para abrir las puertas de este condominio'),
@@ -236,8 +244,7 @@ describe('ManualOpenCard: super-admin', () => {
 
     await screen.findByRole('option', { name: 'San Lorenzo' })
     await user.selectOptions(screen.getByLabelText('Condominio'), 'org-2')
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    holdPointer(gate())
 
     await waitFor(() =>
       expect(toastMock.error).toHaveBeenCalledWith('El condominio seleccionado no existe. Elige otro de la lista'),
@@ -249,18 +256,16 @@ describe('ManualOpenCard: super-admin', () => {
   it('mantiene el mensaje del 429 y el error genérico', async () => {
     onboardingApi.listCondominiums.mockResolvedValue([LOS_ALAMOS])
     accessApi.manualOpen.mockRejectedValueOnce(httpError(429)).mockRejectedValueOnce(httpError(500))
-    const user = userEvent.setup()
     renderWithProviders(<ManualOpenCard />)
 
     await waitFor(() => expect(screen.getByLabelText('Condominio')).toHaveValue('org-1'))
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    holdPointer(gate())
     await waitFor(() =>
       expect(toastMock.error).toHaveBeenCalledWith('Espera un momento antes de volver a abrir'),
     )
 
-    await user.click(screen.getByRole('button', { name: 'Abrir portón' }))
-    await user.click(await screen.findByRole('button', { name: 'Abrir ahora' }))
+    await waitFor(() => expect((gate() as HTMLButtonElement).disabled).toBe(false))
+    holdPointer(gate())
     await waitFor(() =>
       expect(toastMock.error).toHaveBeenCalledWith('No se pudo enviar la orden de apertura'),
     )

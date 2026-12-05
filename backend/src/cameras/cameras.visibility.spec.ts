@@ -1,0 +1,219 @@
+import 'reflect-metadata';
+import { NotFoundException } from '@nestjs/common';
+import type { Repository } from 'typeorm';
+import { CamerasService } from './cameras.service';
+import { Camera } from './entities/camera.entity';
+import { Role } from '../roles/entities/role.entity';
+import type { CameraActor } from './camera-visibility';
+import type { TenantContextService } from '../common/tenant/tenant-context.service';
+import { createMockRepository } from '../test-utils/mock-repository';
+import { createTenantContextDouble } from '../test-utils/tenant-context.double';
+
+const ORG_A = '11111111-1111-4111-8111-111111111111';
+const CAM_ASSIGNED = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const CAM_OTHER_ROLE = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const CAM_NO_ROLES = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+const RESIDENT_ROLE = 'rrrrrrrr-0000-4000-8000-000000000001';
+const GUARD_ROLE = 'rrrrrrrr-0000-4000-8000-000000000002';
+const ADMIN_ROLE = 'rrrrrrrr-0000-4000-8000-000000000003';
+
+const SUMMARY_KEYS = [
+  'active',
+  'id',
+  'location',
+  'mountPath',
+  'name',
+  'registeredInMediamtx',
+];
+
+function role(id: string): Role {
+  return Object.assign(new Role(), { id, name: id });
+}
+
+function camera(id: string, roles: Role[], name = id): Camera {
+  return Object.assign(new Camera(), {
+    id,
+    organizationId: ORG_A,
+    name,
+    location: 'Portón',
+    mountPath: `mount-${name}`,
+    registeredInMediamtx: true,
+    enableLpr: true,
+    enableGuardian: true,
+    guardianZones: [
+      {
+        points: [
+          { x: 0.1, y: 0.1 },
+          { x: 0.9, y: 0.1 },
+          { x: 0.5, y: 0.9 },
+        ],
+        type: 'intrusion',
+      },
+    ],
+    guardianPassageLine: {
+      from: { x: 0, y: 0 },
+      to: { x: 1, y: 1 },
+      exitSide: 'left',
+    },
+    lprSettings: { action: 'register' },
+    active: true,
+    roles,
+  });
+}
+
+function actorWith(roleId: string, permissions: string[] = []): CameraActor {
+  return {
+    roles: [
+      { id: roleId, permissions: permissions.map((name) => ({ name })) },
+    ],
+  };
+}
+
+describe('CamerasService: vista de GET /cameras según quién llama (H2)', () => {
+  let stored: Camera[];
+  let isSuperAdmin: boolean;
+  let service: CamerasService;
+
+  beforeEach(() => {
+    isSuperAdmin = false;
+    stored = [
+      camera(CAM_ASSIGNED, [role(RESIDENT_ROLE), role(ADMIN_ROLE)], 'Acceso'),
+      camera(CAM_OTHER_ROLE, [role(GUARD_ROLE), role(ADMIN_ROLE)], 'Bodega'),
+      camera(CAM_NO_ROLES, [], 'Sin roles'),
+    ];
+    const repo = createMockRepository<Camera>();
+    (repo.find as jest.Mock).mockImplementation(() => Promise.resolve(stored));
+    (repo.findOne as jest.Mock).mockImplementation(
+      (options: { where: { id?: string } }) =>
+        Promise.resolve(stored.find((c) => c.id === options.where.id) ?? null),
+    );
+    const tenant = createTenantContextDouble(
+      { organizationId: ORG_A, isSuperAdmin: false },
+      [ORG_A],
+    );
+    tenant.getContext.mockImplementation(() =>
+      Promise.resolve({
+        organizationId: isSuperAdmin ? null : ORG_A,
+        isSuperAdmin,
+      }),
+    );
+    service = new CamerasService(
+      repo as unknown as Repository<Camera>,
+      createMockRepository<Role>() as unknown as Repository<Role>,
+      tenant as unknown as TenantContextService,
+    );
+  });
+
+  describe('sin cameras.update (Residente)', () => {
+    const resident = (): CameraActor =>
+      actorWith(RESIDENT_ROLE, ['cameras.read', 'streams.read']);
+
+    it('lista solo las cámaras asignadas a alguno de sus roles', async () => {
+      const list = await service.findAllForActor(resident());
+
+      expect(list.map((c) => c.id)).toEqual([CAM_ASSIGNED]);
+    });
+
+    it('cada cámara es una vista reducida con solo los 6 campos permitidos', async () => {
+      const [only] = await service.findAllForActor(resident());
+
+      expect(Object.keys(only).sort()).toEqual(SUMMARY_KEYS);
+      expect(only).toEqual({
+        id: CAM_ASSIGNED,
+        name: 'Acceso',
+        location: 'Portón',
+        mountPath: 'mount-Acceso',
+        active: true,
+        registeredInMediamtx: true,
+      });
+      const wire = JSON.stringify(only);
+      for (const leaked of [
+        'guardianZones',
+        'guardianPassageLine',
+        'lprSettings',
+        'enableLpr',
+        'enableGuardian',
+        'roles',
+        'organizationId',
+      ]) {
+        expect(wire).not.toContain(leaked);
+      }
+    });
+
+    it('sin roles en la sesión no ve ninguna cámara', async () => {
+      await expect(service.findAllForActor({ roles: [] })).resolves.toEqual([]);
+      await expect(service.findAllForActor({})).resolves.toEqual([]);
+    });
+
+    it('GET /:id de una cámara asignada devuelve la vista reducida', async () => {
+      const found = await service.findOneForActor(CAM_ASSIGNED, resident());
+
+      expect(Object.keys(found).sort()).toEqual(SUMMARY_KEYS);
+    });
+
+    it.each([CAM_OTHER_ROLE, CAM_NO_ROLES])(
+      'GET /:id de una cámara NO asignada a sus roles (%s) -> 404',
+      async (id) => {
+        await expect(
+          service.findOneForActor(id, resident()),
+        ).rejects.toBeInstanceOf(NotFoundException);
+      },
+    );
+  });
+
+  describe('con cameras.update', () => {
+    const admin = (): CameraActor =>
+      actorWith(ADMIN_ROLE, ['cameras.read', 'cameras.update']);
+
+    it('lista completa: entidad entera, con zonas, LPR y roles', async () => {
+      const list = (await service.findAllForActor(admin())) as Camera[];
+
+      expect(list).toBe(stored);
+      expect(list).toHaveLength(3);
+      expect(list[0].guardianZones).toHaveLength(1);
+      expect(list[0].lprSettings).toEqual({ action: 'register' });
+      expect(list[0].roles.map((r) => r.id)).toContain(RESIDENT_ROLE);
+    });
+
+    it('lista completa aunque no tenga ningún rol asignado a las cámaras', async () => {
+      const list = await service.findAllForActor(
+        actorWith('otro-rol', ['cameras.update']),
+      );
+
+      expect(list).toHaveLength(3);
+    });
+
+    it('GET /:id devuelve la entidad completa (también una no asignada a sus roles)', async () => {
+      const found = (await service.findOneForActor(
+        CAM_NO_ROLES,
+        admin(),
+      )) as Camera;
+
+      expect(found.id).toBe(CAM_NO_ROLES);
+      expect(found).toHaveProperty('roles');
+      expect(found).toHaveProperty('guardianZones');
+    });
+  });
+
+  describe('super-admin', () => {
+    it('sin cameras.update explícito recibe exactamente lo de siempre', async () => {
+      isSuperAdmin = true;
+      const actor = actorWith('super-rol', []);
+
+      await expect(service.findAllForActor(actor)).resolves.toBe(stored);
+      await expect(
+        service.findOneForActor(CAM_NO_ROLES, actor),
+      ).resolves.toBe(stored[2]);
+    });
+  });
+
+  it('GET /:id inexistente sigue siendo 404 para cualquiera', async () => {
+    await expect(
+      service.findOneForActor(
+        'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        actorWith(ADMIN_ROLE, ['cameras.update']),
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+});

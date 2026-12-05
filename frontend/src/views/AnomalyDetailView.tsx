@@ -67,7 +67,7 @@ function BackToList() {
 
 function DetailSkeleton() {
   return (
-    <div className="mx-auto max-w-7xl p-6" role="status" aria-label="Cargando anomalía">
+    <div role="status" aria-label="Cargando anomalía">
       <div className="mb-4 h-10 w-48 animate-pulse rounded bg-zinc-200 dark:bg-zinc-800" />
       <div className={`${CARD} mb-6 p-6`}>
         <div className="mb-2 h-8 w-64 animate-pulse rounded bg-zinc-200 dark:bg-zinc-800" />
@@ -96,7 +96,7 @@ function DetailError({ error, onRetry, retrying }: DetailErrorProps) {
     error instanceof Error && error.message ? error.message : 'Ocurrió un error inesperado. Intenta de nuevo.'
 
   return (
-    <div className="mx-auto max-w-7xl p-6">
+    <div>
       <BackToList />
       <div role="alert" className={`${CARD} p-12 text-center`}>
         <ExclamationTriangleIcon className="mx-auto mb-4 h-16 w-16 text-red-500" aria-hidden="true" />
@@ -246,7 +246,7 @@ export default function AnomalyDetailView() {
   }
 
   return (
-    <div className="mx-auto max-w-7xl p-6">
+    <div>
       <nav aria-label="Ruta de navegación" className="mb-6">
         <ol className="flex items-center gap-2 text-sm text-zinc-600 dark:text-zinc-400">
           <li>
