@@ -25,6 +25,8 @@ import threading
 import time
 from typing import Dict, List
 
+from lpr.detector.runtime import add_runtime_argument, apply_runtime_argument, usage_summary
+
 
 def _install_timers(durations: Dict[str, List[float]], lock: threading.Lock) -> None:
     """Envuelve `_process_frame` de ambos workers para cronometrar cada cuadro."""
@@ -64,15 +66,18 @@ def main(argv=None) -> int:
              '(usar fuentes distintas con el relay, que limita lectores por path)')
     parser.add_argument('--warmup', type=float, default=30.0, help='segundos antes de medir')
     parser.add_argument('--seconds', type=float, default=120.0, help='ventana de medicion')
+    add_runtime_argument(parser)
     args = parser.parse_args(argv)
 
     from lpr.mode_host import (
-        CameraHost, CameraSpec, RestartPolicy, apply_thread_limits, default_session_factory, process_rss_mb,
+        CameraHost, CameraSpec, RestartPolicy, apply_thread_limits, default_session_factory,
+        inference_threads_for, process_rss_mb,
     )
     from lpr.settings import settings
 
     settings.LPR_DRY_RUN = True  # lo lee `build_worker_config` al armar cada camara
-    apply_thread_limits(int(settings.LPR_INFERENCE_THREADS))
+    apply_runtime_argument(args.runtime)
+    apply_thread_limits(inference_threads_for(args.mode))
     durations: Dict[str, List[float]] = {}
     lock = threading.Lock()
     _install_timers(durations, lock)
@@ -118,7 +123,10 @@ def main(argv=None) -> int:
     result = {
         'mode': args.mode,
         'cameras': args.cameras,
-        'threads_setting': int(settings.LPR_INFERENCE_THREADS),
+        'threads_setting': inference_threads_for(args.mode),
+        # Que backend sirvio de verdad cada llamada (con `auto`, los cuadros previos a un
+        # export en cache van por torch): comparar torch vs NCNN con el mismo clip.
+        'runtime': usage_summary(),
         'rss_mb_before_cameras': rss_after_import,
         'rss_mb_avg': round(statistics.fmean(rss_samples), 1) if rss_samples else None,
         'rss_mb_max': max(rss_samples) if rss_samples else None,

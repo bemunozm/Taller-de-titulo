@@ -15,6 +15,7 @@ import { Camera } from '../cameras/entities/camera.entity';
 import { VisionAnalysisService } from './services/vision-analysis.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { User } from '../users/entities/user.entity';
+import type { MediaService } from '../storage/media.service';
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const CAM_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -47,6 +48,7 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
       { findOne } as unknown as Repository<Camera>,
       {} as VisionAnalysisService,
       { sendToOrganizationSecurity } as unknown as NotificationsGateway,
+      {} as MediaService,
       { findOne: userFindOne } as unknown as Repository<User>,
     );
   });
@@ -366,9 +368,44 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
       id: CAM_A,
       enableGuardian: true,
       guardianZones: zones,
+      passageLine: null,
     });
     expect(findOne).toHaveBeenCalledWith({
       where: [{ mountPath: 'patio', organizationId: ORG_A }],
+    });
+  });
+
+  it('zonas: suma passageLine (la línea de paso de la bitácora peatonal) o null (contrato pedestrian-passage.json)', async () => {
+    const passageLine = {
+      from: { x: 0.3, y: 0.6 },
+      to: { x: 0.7, y: 0.6 },
+      exitSide: 'left',
+    };
+    findOne.mockResolvedValue({
+      id: CAM_A,
+      enableGuardian: true,
+      guardianZones: [],
+      guardianPassageLine: passageLine,
+    });
+
+    await expect(service.getCameraZones(CAM_A, ORG_A)).resolves.toEqual({
+      id: CAM_A,
+      enableGuardian: true,
+      guardianZones: [],
+      passageLine,
+    });
+
+    // Fila legacy sin la columna (undefined) y fila con null: ambas null.
+    findOne.mockResolvedValue({
+      id: CAM_A,
+      enableGuardian: false,
+      guardianZones: null,
+    });
+    await expect(service.getCameraZones(CAM_A, ORG_A)).resolves.toEqual({
+      id: CAM_A,
+      enableGuardian: false,
+      guardianZones: [],
+      passageLine: null,
     });
   });
 });

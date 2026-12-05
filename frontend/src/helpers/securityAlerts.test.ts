@@ -3,7 +3,6 @@ import {
   anomalyTypeLabel,
   canReceiveSecurityAlerts,
   parseAnomalyHighlight,
-  toJpegDataUrl,
 } from './securityAlerts'
 
 describe('canReceiveSecurityAlerts', () => {
@@ -90,19 +89,5 @@ describe('anomalyTypeLabel', () => {
     [null, 'Actividad anómala'],
   ])('%s → %s', (type, label) => {
     expect(anomalyTypeLabel(type)).toBe(label)
-  })
-})
-
-describe('toJpegDataUrl', () => {
-  it('arma la data URL de un base64 válido', () => {
-    expect(toJpegDataUrl('/9j/4AAQ\nSkZJRg==')).toBe('data:image/jpeg;base64,/9j/4AAQSkZJRg==')
-  })
-
-  it('acepta una data URL ya armada', () => {
-    expect(toJpegDataUrl('data:image/jpeg;base64,/9j/4AAQ')).toBe('data:image/jpeg;base64,/9j/4AAQ')
-  })
-
-  it.each([null, undefined, '', '   ', 'javascript:alert(1)', '"><script>'])('rechaza %j', (value) => {
-    expect(toJpegDataUrl(value)).toBeNull()
   })
 })

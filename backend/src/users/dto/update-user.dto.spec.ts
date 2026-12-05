@@ -28,6 +28,14 @@ describe('UpdateUserDto (Fase 4 · P7)', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
+  it('profilePictureKey / hasProfilePicture tampoco se aceptan (400)', async () => {
+    for (const field of ['profilePictureKey', 'hasProfilePicture', 'image']) {
+      await expect(
+        validate({ name: 'Ana', [field]: 'users/otro/profile/x.jpg' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    }
+  });
+
   it('el resto del DTO sigue igual', async () => {
     await expect(validate({ name: 'Ana', age: 30 })).resolves.toMatchObject({
       name: 'Ana',

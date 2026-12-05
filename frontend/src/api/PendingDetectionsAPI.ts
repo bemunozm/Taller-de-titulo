@@ -20,7 +20,8 @@ export type PendingAttempt = {
     plate_raw?: string | null
     det_confidence?: number | null
     ocr_confidence?: number | null
-    full_frame_path?: string | null
+    hasCrop?: boolean
+    hasFrame?: boolean
     createdAt: string
   }
 }

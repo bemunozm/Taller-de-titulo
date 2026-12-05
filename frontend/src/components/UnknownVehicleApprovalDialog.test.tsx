@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import type { AppNotification } from '@/types/index'
 import { PENDING_ALREADY_RESPONDED_MESSAGE } from '@/api/PendingDetectionsAPI'
+import { imageBlob } from '@/test/imageBlob'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { UnknownVehicleApprovalDialog } from './UnknownVehicleApprovalDialog'
 
@@ -31,7 +32,7 @@ function httpError(status: number, data: unknown): AxiosError {
 const ATTEMPT_ID = '11111111-1111-4111-8111-111111111111'
 const NOTIFICATION_ID = 'notif-1'
 
-function unknownVehicleNotification(): AppNotification {
+function unknownVehicleNotification(extraData: Record<string, unknown> = {}): AppNotification {
   return {
     id: NOTIFICATION_ID,
     read: false,
@@ -48,15 +49,61 @@ function unknownVehicleNotification(): AppNotification {
         plate: 'ABCD12',
         reason: 'Patente sin registro',
         expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        ...extraData,
       },
     },
   }
+}
+
+function frameRequests(): string[] {
+  return apiMock.get.mock.calls.map(([path]) => String(path)).filter((path) => path.endsWith('/frame'))
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
   notificationsState.notifications = [unknownVehicleNotification()]
   apiMock.get.mockResolvedValue({ data: { active: true } })
+})
+
+describe('UnknownVehicleApprovalDialog: cuadro completo del vehículo', () => {
+  beforeEach(() => {
+    apiMock.get.mockImplementation(async (path: string) =>
+      path.endsWith('/frame') ? { data: imageBlob() } : { data: { active: true } },
+    )
+  })
+
+  it('con hasFrame pide el cuadro por el id de la detección y permite ampliarlo', async () => {
+    notificationsState.notifications = [unknownVehicleNotification({ hasFrame: true })]
+    const user = userEvent.setup()
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    const frame = await screen.findByAltText('Vehículo detectado')
+    expect(frame).toHaveAttribute('src', expect.stringMatching(/^blob:/))
+    expect(frameRequests()).toEqual(['/detections/plates/det-1/frame'])
+
+    await user.click(screen.getByRole('button', { name: 'Ampliar imagen: Vehículo detectado' }))
+    expect(await screen.findByRole('button', { name: /Descargar/ })).toBeInTheDocument()
+    // Ampliar no vuelve a pedir la imagen.
+    expect(frameRequests()).toHaveLength(1)
+  })
+
+  it('sin hasFrame no muestra ni pide imagen', async () => {
+    notificationsState.notifications = [unknownVehicleNotification({ hasFrame: false })]
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    await screen.findByRole('button', { name: 'Aprobar Acceso' })
+    expect(screen.queryByAltText('Vehículo detectado')).not.toBeInTheDocument()
+    expect(frameRequests()).toEqual([])
+  })
+
+  it('una notificación antigua con fullFramePath (sin hasFrame) no usa esa ruta como imagen', async () => {
+    notificationsState.notifications = [unknownVehicleNotification({ fullFramePath: 'https://cdn.example.cl/f.jpg' })]
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    await screen.findByRole('button', { name: 'Aprobar Acceso' })
+    expect(screen.queryByRole('img')).not.toBeInTheDocument()
+    expect(frameRequests()).toEqual([])
+  })
 })
 
 describe('UnknownVehicleApprovalDialog: detección ya respondida (409)', () => {

@@ -10,7 +10,8 @@ import { updateProfile, uploadProfilePicture, deleteProfilePicture } from '@/api
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Field, Label } from '@/components/ui/Fieldset';
-import { Avatar } from '@/components/ui/Avatar';
+import { ProfileAvatar } from '@/components/profile/ProfileAvatar';
+import { mediaQueryKey, profilePicturePath } from '@/helpers/mediaPaths';
 import { CameraIcon, TrashIcon } from '@heroicons/react/24/outline';
 import type { User } from '@/types/index';
 import { getDuplicateUserFieldsFromError } from '@/helpers/userDisplay';
@@ -31,7 +32,6 @@ export function PersonalInfoSection({ user }: PersonalInfoSectionProps) {
   const queryClient = useQueryClient();
   const [isEditing, setIsEditing] = useState(false);
   const [phoneValue, setPhoneValue] = useState(user.phone || '');
-  const [imagePreview, setImagePreview] = useState(user.profilePicture || '');
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [showCamera, setShowCamera] = useState(false);
@@ -68,11 +68,21 @@ export function PersonalInfoSection({ user }: PersonalInfoSectionProps) {
     },
   });
 
+  // La URL de la foto es la misma aunque cambie su contenido: se invalida la imagen
+  // en caché y se recarga la sesión (el flag `hasProfilePicture` y el avatar del menú).
+  const refreshProfilePicture = () => {
+    const path = profilePicturePath({ id: user.id, hasProfilePicture: true });
+    if (path) {
+      void queryClient.invalidateQueries({ queryKey: mediaQueryKey(path) });
+    }
+    void queryClient.invalidateQueries({ queryKey: ['currentUser'] });
+    void queryClient.invalidateQueries({ queryKey: ['user'] });
+  };
+
   const uploadMutation = useMutation({
     mutationFn: uploadProfilePicture,
-    onSuccess: (data) => {
-      setImagePreview(data.url);
-      queryClient.invalidateQueries({ queryKey: ['currentUser'] });
+    onSuccess: () => {
+      refreshProfilePicture();
       toast.success('Foto de perfil actualizada exitosamente');
     },
     onError: (error: Error) => {
@@ -83,8 +93,10 @@ export function PersonalInfoSection({ user }: PersonalInfoSectionProps) {
   const deleteMutation = useMutation({
     mutationFn: deleteProfilePicture,
     onSuccess: () => {
-      setImagePreview('');
-      queryClient.invalidateQueries({ queryKey: ['currentUser'] });
+      // Al volver `hasProfilePicture` a `false` el avatar deja de pedir la imagen (no se
+      // invalida la copia en caché: refrescarla daría un 404). Una foto nueva la invalida.
+      void queryClient.invalidateQueries({ queryKey: ['currentUser'] });
+      void queryClient.invalidateQueries({ queryKey: ['user'] });
       toast.success('Foto de perfil eliminada exitosamente');
     },
     onError: (error: Error) => {
@@ -206,9 +218,8 @@ export function PersonalInfoSection({ user }: PersonalInfoSectionProps) {
       {/* Foto de Perfil */}
       <div className="flex items-center gap-6 pb-6 border-b border-zinc-200 dark:border-zinc-700">
         <div className="relative">
-          <Avatar 
-            src={imagePreview}
-            initials={user.name.charAt(0).toUpperCase()}
+          <ProfileAvatar
+            user={user}
             alt="Foto de perfil"
             className="size-24 bg-zinc-100 text-zinc-400 dark:bg-zinc-800 ring-4 ring-zinc-100 dark:ring-zinc-800"
           />
@@ -283,7 +294,7 @@ export function PersonalInfoSection({ user }: PersonalInfoSectionProps) {
               <CameraIcon className="w-4 h-4 mr-1" />
               Capturar Foto
             </Button>
-            {imagePreview && (
+            {user.hasProfilePicture === true && (
               <Button 
                 type="button" 
                 color="red"

@@ -23,16 +23,24 @@ IN_ZONE = (480.0, 420.0, 520.0, 580.0)
 
 
 class FakeSubtractor:
-    """Devuelve una máscara con `motion_pixels` píxeles en blanco dentro de la zona del cuadro."""
+    """Devuelve una máscara con `motion_pixels` píxeles en blanco dentro de la zona del cuadro.
+
+    Las coordenadas y el tamaño son los de un cuadro de 1000 px de ancho, escalados al ancho
+    real del cuadro que recibe: la compuerta reduce los cuadros de más de 640 px antes de
+    pasárselo (y escala el umbral con el área), y el movimiento debe cruzarlo igual."""
 
     def __init__(self):
         self.motion_pixels = 0
+        self.seen_shapes = []
 
     def apply(self, frame):
+        self.seen_shapes.append(frame.shape[:2])
         mask = np.zeros(frame.shape[:2], dtype=np.uint8)
         if self.motion_pixels:
-            side = int(self.motion_pixels ** 0.5) + 1
-            mask[450:450 + side, 450:450 + side] = 255
+            scale = frame.shape[1] / 1000.0
+            side = max(1, int(round((int(self.motion_pixels ** 0.5) + 1) * scale)))
+            start = int(round(450 * scale))
+            mask[start:start + side, start:start + side] = 255
         return mask
 
 

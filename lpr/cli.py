@@ -31,6 +31,8 @@ def build_worker(cfg):
     # `worker.cfg` en CADA llamada (no de la `cfg` capturada) para que un
     # cambio de config por cámara se aplique sin recrear el detector.
     # Con zona de detección el pipeline pasa un `imgsz` ya escalado al recorte.
+    # `detector_inst` es un `RuntimeModel` (NCNN o torch según LPR_RUNTIME): con NCNN la
+    # forma (h, w) de la red sale del cuadro/recorte y `imgsz` (ver detector/runtime.py).
     worker.detector = lambda frame, min_conf=cfg.min_det_conf, imgsz=None: detect(
         detector_inst, frame, min_conf,
         imgsz=imgsz or worker.cfg.detector_imgsz, device=worker.cfg.device,

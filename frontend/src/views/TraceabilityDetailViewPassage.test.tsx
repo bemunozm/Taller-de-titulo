@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { screen, within } from '@testing-library/react'
 import { Route, Routes } from 'react-router-dom'
 import type { AccessAttempt, AttemptPassage } from '@/api/DetectionsAPI'
+import { imageBlob } from '@/test/imageBlob'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import TraceabilityDetailView from './TraceabilityDetailView'
 
@@ -15,8 +16,8 @@ vi.mock('@/api/PendingDetectionsAPI', () => ({
 }))
 vi.mock('react-toastify', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }))
 
-const SNAPSHOT_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/'
-const FRAME_URL = 'https://cdn.example.cl/frames/001.jpg'
+const mediaApi = vi.hoisted(() => ({ fetchImageBlob: vi.fn<(path: string) => Promise<Blob>>() }))
+vi.mock('@/api/MediaAPI', () => mediaApi)
 
 const PASSAGE: AttemptPassage = {
   id: 'pas-1',
@@ -32,8 +33,8 @@ const PASSAGE: AttemptPassage = {
       at: '2026-10-21T12:00:07.000Z',
       direction: 'unknown',
       directionSource: 'none',
-      full_frame_path: null,
-      snapshot_jpeg_b64: SNAPSHOT_B64,
+      hasCrop: true,
+      hasFrame: false,
     },
     {
       detectionId: 'det-1',
@@ -41,8 +42,8 @@ const PASSAGE: AttemptPassage = {
       at: '2026-10-21T12:00:00.000Z',
       direction: 'exit',
       directionSource: 'line',
-      full_frame_path: FRAME_URL,
-      snapshot_jpeg_b64: null,
+      hasCrop: false,
+      hasFrame: true,
     },
   ],
 }
@@ -70,6 +71,7 @@ function renderDetail(attempt: AccessAttempt) {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mediaApi.fetchImageBlob.mockResolvedValue(imageBlob())
   cameraApi.listCameras.mockResolvedValue([
     { id: 'cam-a', name: 'Portón HD' },
     { id: 'cam-b', name: 'Estacionamiento 03' },
@@ -107,24 +109,32 @@ describe('TraceabilityDetailView: pasada', () => {
     expect(items[0]).toHaveTextContent('Portón HD')
     expect(items[0]).toHaveTextContent('Salida')
     expect(items[0]).toHaveTextContent('cruce de línea')
-    expect(within(items[0]!).getByAltText('Frame capturado')).toHaveAttribute('src', FRAME_URL)
-    expect(items[1]).toHaveTextContent('Estacionamiento 03')
-    expect(within(items[1]!).getByAltText('Recorte de la patente')).toHaveAttribute(
+    expect(await within(items[0]!).findByAltText('Cuadro completo capturado por la cámara')).toHaveAttribute(
       'src',
-      `data:image/jpeg;base64,${SNAPSHOT_B64}`,
+      expect.stringMatching(/^blob:/),
     )
+    expect(items[1]).toHaveTextContent('Estacionamiento 03')
+    expect(await within(items[1]!).findByAltText('Recorte de la patente')).toHaveAttribute(
+      'src',
+      expect.stringMatching(/^blob:/),
+    )
+    // Cada avistamiento pide solo la imagen que su flag declara, por el id de SU detección.
+    expect(mediaApi.fetchImageBlob.mock.calls.map(([path]) => path).sort()).toEqual([
+      '/detections/plates/det-1/frame',
+      '/detections/plates/det-2/crop',
+    ])
   })
 
-  it('un avistamiento sin imagen válida muestra el mensaje vacío, no una ruta', async () => {
+  it('un avistamiento sin imágenes muestra el mensaje vacío y no pide nada', async () => {
     const passage: AttemptPassage = {
       ...PASSAGE,
-      sightings: [{ ...PASSAGE.sightings[0]!, full_frame_path: String.raw`C:\lpr\frame.jpg`, snapshot_jpeg_b64: '<x>' }],
+      sightings: [{ ...PASSAGE.sightings[0]!, hasCrop: false, hasFrame: false }],
     }
     renderDetail(makeAttempt(passage))
 
     const section = await screen.findByRole('region', { name: 'Cámaras que vieron este paso' })
     expect(within(section).getByText('Sin imagen de esta cámara')).toBeInTheDocument()
-    expect(document.body.textContent).not.toContain('frame.jpg')
+    expect(mediaApi.fetchImageBlob).not.toHaveBeenCalled()
   })
 
   it('si la cámara no está en la lista muestra su id', async () => {

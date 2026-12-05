@@ -1,21 +1,21 @@
-import { useState } from 'react'
-import { resolveDetectionImage, type DetectionImageSource } from '@/helpers/detectionImage'
+import { AuthenticatedImage } from '@/components/media/AuthenticatedImage'
+import { hasPlateImage, plateCropPath, plateFramePath, type DetectionImageSource } from '@/helpers/mediaPaths'
 
 interface DetectionImagesProps {
   detection: DetectionImageSource | null | undefined
-  /** Hora de captura, para la etiqueta sobre el cuadro completo. */
+  /** Hora de captura, para la leyenda del cuadro completo. */
   capturedAt?: string
   /** Mensaje cuando no hay ninguna imagen. */
   emptyMessage?: string
 }
 
-/** Cuadro completo (solo si es una URL segura) y/o recorte de la patente. */
+/**
+ * Cuadro completo (ampliable y descargable) y recorte de la patente. Solo pide
+ * la imagen cuya bandera (`hasFrame`/`hasCrop`) está activa, y solo mientras
+ * este componente está montado (detalle abierto), nunca en un listado.
+ */
 export function DetectionImages({ detection, capturedAt, emptyMessage = 'No hay imagen disponible' }: DetectionImagesProps) {
-  const { fullFrameUrl, snapshotDataUrl } = resolveDetectionImage(detection)
-  const [loadedUrl, setLoadedUrl] = useState<string | null>(null)
-  const loaded = fullFrameUrl !== null && loadedUrl === fullFrameUrl
-
-  if (!fullFrameUrl && !snapshotDataUrl) {
+  if (!detection || !hasPlateImage(detection)) {
     return (
       <div className="rounded-lg border-2 border-dashed border-zinc-300 bg-zinc-100 p-12 text-center dark:border-zinc-700 dark:bg-zinc-800">
         <p className="text-sm font-medium text-zinc-600 dark:text-zinc-400">{emptyMessage}</p>
@@ -24,30 +24,36 @@ export function DetectionImages({ detection, capturedAt, emptyMessage = 'No hay 
     )
   }
 
+  const framePath = plateFramePath(detection)
+  const cropPath = plateCropPath(detection)
+  const captured = capturedAt ? new Date(capturedAt) : null
+  const capturedLabel = captured && !Number.isNaN(captured.getTime()) ? captured.toLocaleTimeString('es-CL') : null
+
   return (
     <div className="space-y-3">
-      {fullFrameUrl && (
-        <figure className="relative overflow-hidden rounded-lg border-2 border-zinc-200 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800">
-          <img
-            src={fullFrameUrl}
-            alt="Frame capturado"
-            className={`h-auto w-full transition-opacity duration-300 ${loaded ? 'opacity-100' : 'opacity-0'}`}
-            onLoad={() => setLoadedUrl(fullFrameUrl)}
-          />
-          {!loaded && <figcaption className="absolute inset-0 flex items-center justify-center text-xs text-zinc-500">Cargando imagen...</figcaption>}
-          {loaded && capturedAt && (
-            <figcaption className="absolute right-2 top-2 rounded bg-black/50 px-2 py-1 text-xs text-white">
-              {new Date(capturedAt).toLocaleTimeString('es-CL')}
-            </figcaption>
+      {framePath && (
+        <figure className="space-y-1">
+          <div className="overflow-hidden rounded-lg border-2 border-zinc-200 bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800">
+            <AuthenticatedImage
+              path={framePath}
+              alt="Cuadro completo capturado por la cámara"
+              className="h-auto w-full"
+              expandable
+              downloadName={`patente-${detection.id}-cuadro`}
+            />
+          </div>
+          {capturedLabel && (
+            <figcaption className="text-xs text-zinc-500 dark:text-zinc-400">Capturado a las {capturedLabel}</figcaption>
           )}
         </figure>
       )}
-      {snapshotDataUrl && (
+      {cropPath && (
         <figure className="space-y-1">
-          <img
-            src={snapshotDataUrl}
+          <AuthenticatedImage
+            path={cropPath}
             alt="Recorte de la patente"
             className="max-h-40 w-auto rounded border border-zinc-200 dark:border-zinc-700"
+            downloadName={`patente-${detection.id}-recorte`}
           />
           <figcaption className="text-xs text-zinc-500 dark:text-zinc-400">Recorte de la patente</figcaption>
         </figure>

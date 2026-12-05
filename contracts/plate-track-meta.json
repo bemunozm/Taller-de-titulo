@@ -1,0 +1,15 @@
+{
+  "description": "Forma de meta.track en POST /api/v1/detections/plates. El backend valida con forbidNonWhitelisted: una clave que el worker LPR emita y no esté acá se rechaza con 400 y la patente se pierde. Ambos lados prueban contra este archivo.",
+  "keys": ["id", "reads", "votes", "winner_share", "settled", "vehicle_id", "vehicle_uid", "vehicle_ids"],
+  "vehicleIdsMax": 64,
+  "example": {
+    "id": 6,
+    "reads": 3,
+    "votes": 3,
+    "winner_share": 1.0,
+    "settled": false,
+    "vehicle_id": 15,
+    "vehicle_uid": 15,
+    "vehicle_ids": [27]
+  }
+}

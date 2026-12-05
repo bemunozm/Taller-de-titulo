@@ -35,6 +35,7 @@ import {
 } from '../anomalies/anomalies.service';
 import type { AnomalyEvent } from '../anomalies/entities/anomaly-event.entity';
 import type { Camera } from '../cameras/entities/camera.entity';
+import { createMediaServiceKit } from '../test-utils/media-service.fake';
 import type { VisionAnalysisService } from '../anomalies/services/vision-analysis.service';
 import {
   RawSocketIoClient,
@@ -46,7 +47,10 @@ const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
 const CAM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const COOKIE_NAME = 'vigilia_test_session';
-const SNAPSHOT_B64 = 'aGVsbG8tZm90by1kZWwtcGF0aW8=';
+// JPEG mínimo válido para el contrato (empieza con FFD8FF -> `/9j/`).
+const SNAPSHOT_B64 = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+]).toString('base64');
 
 const SECURITY_PERMISSIONS = ['detections.read', 'condominium.view-all'];
 
@@ -386,6 +390,7 @@ describe('NotificationsGateway — namespace / autenticado (servidor real)', () 
             }),
         } as unknown as VisionAnalysisService,
         gateway,
+        createMediaServiceKit().media,
       );
     }
 
@@ -422,7 +427,9 @@ describe('NotificationsGateway — namespace / autenticado (servidor real)', () 
       expect(JSON.stringify(highlight)).not.toContain(SNAPSHOT_B64);
 
       // El resultado de la IA llega después, por el mismo feed y sin foto.
-      const updated = await conserjeA.client.waitForEvent(ANOMALY_UPDATED_EVENT);
+      const updated = await conserjeA.client.waitForEvent(
+        ANOMALY_UPDATED_EVENT,
+      );
       expect(updated).toEqual({
         anomalyId: 'anomaly-1',
         aiStatus: 'done',

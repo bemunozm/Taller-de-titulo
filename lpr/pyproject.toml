@@ -26,6 +26,8 @@ dependencies = [
   "av==18.1.1; python_version < '3.12'",
   "fast-plate-ocr[onnx]==1.1.0",
   "onnxruntime==1.26.0",
+  "ncnn==1.0.20261020",
+  "pnnx==20261020",
   "huggingface-hub==0.35.3",
   "numpy==1.26.4",
   "Pillow==12.3.0",
@@ -65,7 +67,6 @@ packages = [
   "lpr.api",
   "lpr.detector",
   "lpr.ocr",
-  "lpr.storage",
   "lpr.utils",
   "lpr.processor",
 ]

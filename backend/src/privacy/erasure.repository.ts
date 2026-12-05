@@ -10,6 +10,7 @@ import {
   anonymizeDetectionsWith,
   DETECTION_HAS_PENDING_ATTEMPT_SQL,
   type AnonymizedDetections,
+  type ClearedDetectionKeys,
   type SqlExecutor,
 } from './retention.repository';
 import {
@@ -44,7 +45,9 @@ export interface MatchedSession extends MatchedRecord {
 
 /** Detección que coincide con la patente. */
 export interface MatchedDetection extends MatchedRecord {
-  fullFramePath: string | null;
+  /** Claves de las imágenes en R2 (la supresión las borra por clave). */
+  plateCropKey: string | null;
+  fullFrameKey: string | null;
 }
 
 /** Vínculos de una notificación con registros (en `data`). */
@@ -76,7 +79,7 @@ export interface ErasureTransaction {
   ) => Promise<MatchedDetection[]>;
   anonymizeDetections: (
     ids: readonly string[],
-    clearedFrameIds: readonly string[],
+    cleared: ClearedDetectionKeys,
   ) => Promise<AnonymizedDetections>;
   /**
    * Enmascara SIEMPRE (sin la excepción de ventana de la retención) las
@@ -252,7 +255,7 @@ export function createErasureTransaction(
       }
       const rows = rowsOf(
         await execute(
-          `SELECT d."id", d."full_frame_path" AS "fullFramePath"
+          `SELECT d."id", d."plateCropKey", d."fullFrameKey"
            FROM "plate_detections" d
            WHERE d."organizationId" = $1 AND d."anonymizedAt" IS NULL
              AND (${plateKeySql('d."plate"')} = $2 OR ${plateKeySql('d."plate_raw"')} = $2
@@ -267,17 +270,18 @@ export function createErasureTransaction(
       );
       return rows.map((row) => ({
         id: requiredString(row.id, 'id'),
-        fullFramePath: stringOrNull(row.fullFramePath),
+        plateCropKey: stringOrNull(row.plateCropKey),
+        fullFrameKey: stringOrNull(row.fullFrameKey),
       }));
     },
 
-    async anonymizeDetections(detectionIds, clearedFrameIds) {
+    async anonymizeDetections(detectionIds, cleared) {
       if (detectionIds.length === 0) {
         return { detections: 0, accessAttempts: 0 };
       }
       // Supresión: las pasadas de las detecciones se enmascaran aunque estén
       // dentro de su ventana (el derecho del titular no espera).
-      return anonymizeDetectionsWith(execute, detectionIds, clearedFrameIds, {
+      return anonymizeDetectionsWith(execute, detectionIds, cleared, {
         ignorePassageWindow: true,
       });
     },

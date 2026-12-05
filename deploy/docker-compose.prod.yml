@@ -71,10 +71,15 @@ services:
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
-      # Profile photos / privacy purge (optional)
-      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME:-}
-      CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
-      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
+      # Cloudflare R2 (private bucket): ALL images the system generates
+      # (evidence photos, profile pictures). Required: the backend does not start
+      # without them (see contracts/media-storage.json).
+      R2_ENDPOINT: ${R2_ENDPOINT:?R2_ENDPOINT is required}
+      R2_BUCKET: ${R2_BUCKET:?R2_BUCKET is required}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:?R2_ACCESS_KEY_ID is required}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:?R2_SECRET_ACCESS_KEY is required}
+      # One-off move of legacy images (DB base64 / Cloudinary) to R2; idempotent.
+      MEDIA_BACKFILL_ENABLED: ${MEDIA_BACKFILL_ENABLED:-true}
       # MediaMTX: the backend registers cameras via the Control API and proxies
       # WHEP; MediaMTX calls back the backend auth hook from a fixed IP.
       MEDIAMTX_URL: http://mediamtx:8889
@@ -157,22 +162,60 @@ services:
       WORKER_MANAGER_PORT: "8000"
       LPR_SERVICE_API_KEY: ${LPR_SERVICE_API_KEY:?LPR_SERVICE_API_KEY is required (issue it after the first admin exists, see README)}
       # Counts CAMERAS (all modes), not processes, since one process hosts a mode.
-      LPR_MAX_PROCS: ${LPR_MAX_PROCS:-8}
+      LPR_MAX_PROCS: ${LPR_MAX_PROCS:-14}
       LPR_MAX_WORKERS: ${LPR_MAX_WORKERS:-1}
-      # Torch/OpenCV/ONNX threads per process; 1 measured best with several cameras.
-      LPR_INFERENCE_THREADS: ${LPR_INFERENCE_THREADS:-1}
+      # Compute threads per inference in the PLATE process (NCNN/torch/OpenCV/ONNX OCR). 2 because
+      # that process hosts few cameras and, in rest mode, only the ones with motion infer: on the
+      # 4-vCPU Neoverse-N1 NCNN cuts the 1920 px plate detector from 450 ms (1 thread) to 285 ms
+      # (2) and the zone crop from 166 to 113 ms, which is what keeps the HD sampling rate up.
+      # The Guardian process hosts up to ~10 cameras inferring at once, so it keeps 1 thread
+      # (LPR_GUARDIAN_INFERENCE_THREADS): more only oversubscribes the CPU there.
+      LPR_INFERENCE_THREADS: ${LPR_INFERENCE_THREADS:-2}
+      LPR_GUARDIAN_INFERENCE_THREADS: ${LPR_GUARDIAN_INFERENCE_THREADS:-1}
+      # YOLO runtime: auto = NCNN when available (3-4x faster on CPU ARM, same boxes), torch if
+      # not; torch = the old behaviour; ncnn = fail loudly if it cannot be used. Exports of new
+      # input shapes are cached under /opt/vigilia/cache (pre-exported in the image for the
+      # common ones; do NOT mount a volume there) and built in the background while torch runs.
+      LPR_RUNTIME: ${LPR_RUNTIME:-auto}
+      LPR_MODEL_CACHE: ${LPR_MODEL_CACHE:-}
+      # Guardian YOLO input (longest side). 960 = what ran before; lowering it is faster but
+      # misses far-away people.
+      LPR_GUARDIAN_IMGSZ: ${LPR_GUARDIAN_IMGSZ:-960}
+      # Guardian sampling rate (fps) for a camera with a pedestrian "passage line" (pedestrian
+      # log): a person crosses the line in a few frames, 1 fps is not enough. Cameras without a
+      # line keep sampling as before. Raising it costs CPU only on those cameras.
+      LPR_GUARDIAN_PASSAGE_FPS: ${LPR_GUARDIAN_PASSAGE_FPS:-5}
       # Rest mode: watch the substream and only decode the HD stream on motion.
       # Required on a CPU-only host (continuous 1920 px LPR does not fit).
       LPR_REST_MODE: ${LPR_REST_MODE:-true}
+      # HD packet ring. The catch-up at activation is budgeted against it (never
+      # falls behind live): 8 s with a ~2 s GOP leaves room for several frames.
+      LPR_REST_RING_SECONDS: ${LPR_REST_RING_SECONDS:-8}
+      # A vehicle standing in the zone keeps the camera active up to this long
+      # after its last movement (a parked car must not hold the HD forever).
+      LPR_REST_MAX_ACTIVE_SECONDS: ${LPR_REST_MAX_ACTIVE_SECONDS:-90}
+      # HD decode threads per active camera (uncapped they fight the inference).
+      LPR_REST_HD_DECODE_THREADS: ${LPR_REST_HD_DECODE_THREADS:-2}
       LPR_OCR_DEVICE: ${LPR_OCR_DEVICE:-cpu}
       LPR_DETECTOR_IMGSZ: ${LPR_DETECTOR_IMGSZ:-640}
       LPR_DRY_RUN: ${LPR_DRY_RUN:-false}
-      LPR_RETENTION_DAYS: ${LPR_RETENTION_DAYS:-7}
-      LPR_RETENTION_MAX_MB: ${LPR_RETENTION_MAX_MB:-2000}
+      # Evidence photos go to the backend in the ingest POST (the backend stores
+      # them in R2): native resolution, this JPEG quality. The worker writes no
+      # evidence to disk and holds no storage credentials.
+      LPR_EVIDENCE_JPEG_QUALITY: ${LPR_EVIDENCE_JPEG_QUALITY:-90}
       LOG_LEVEL: ${LPR_LOG_LEVEL:-INFO}
     volumes:
+      # Legacy evidence volume: nothing is written here anymore. It stays mounted
+      # so the worker can delete the old files (plates in clear text) at startup;
+      # it can be removed in a later release.
       - lpr-detections:/app/lpr/detecciones
       - lpr-logs:/app/lpr/logs
+      # NCNN exports. A zone-specific shape is exported at runtime (~15 s, torch
+      # meanwhile): without this volume every redeploy would read its first
+      # vehicle slowly again. Docker seeds a new named volume with the shapes
+      # pre-exported in the image; entries are keyed by weights hash + shape, so
+      # an image with new weights simply exports what is missing.
+      - lpr-model-cache:/opt/vigilia/cache/vigilia-lpr/models
     networks:
       - vigilia
     logging: *default-logging
@@ -189,3 +232,4 @@ volumes:
   hub-firmware:
   lpr-detections:
   lpr-logs:
+  lpr-model-cache:

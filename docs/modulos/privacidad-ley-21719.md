@@ -30,19 +30,22 @@ La ley no fija plazos: son **criterio propio** justificado por la proporcionalid
 
 | Dato | Acción | Plazo por defecto | Env |
 |---|---|---|---|
-| Imágenes: recorte de patente (`plate_detections.meta.snapshot_jpeg_b64`), frame completo (`full_frame_path` y su archivo en Cloudinary), foto de anomalía (`anomaly_events.snapshotJpegB64`) | Borrar la imagen (la fila sigue) | **30 días** | `RETENTION_IMAGES_DAYS` |
+| Imágenes (objetos en Cloudflare R2, D14): recorte de patente (`plate_detections.plateCropKey`), frame completo (`fullFrameKey`), foto de anomalía (`anomaly_events.snapshotKey`) | Borrar el objeto en R2 y limpiar la clave (la fila sigue; si el borrado remoto falla se conserva la clave para reintentar) | **30 días** | `RETENTION_IMAGES_DAYS` |
 | Visita terminal: nombre, RUT, teléfono, patente solicitada, motivo y QR del visitante | Anonimizar (`visitorName` = "[anonimizado]", el resto a null) | **90 días** desde el cierre | `RETENTION_VISITS_DAYS` |
 | Sesión del conserje terminal: datos del visitante, nombres en `residentsNotified` (se conservan los ids), `transcript` y `functionCalls` | Anonimizar | **90 días** | `RETENTION_VISITS_DAYS` |
 | Detecciones e intentos: patente (`plate`/`plate_raw`), vínculo al residente, texto de `reason` | Anonimizar (las métricas del dashboard siguen) | **90 días** | `RETENTION_ACCESS_LOG_DAYS` |
 | Pasadas de vehículos (`vehicle_passages.plate`, D8) | Anonimizar junto con sus detecciones (`anonymizedAt`) | **90 días** | `RETENTION_ACCESS_LOG_DAYS` |
 | Anomalías (fila con `aiReasoning`) | Borrar | **90 días** | `RETENTION_ANOMALIES_DAYS` |
+| Pasos peatonales: foto del cuadro (`pedestrian_passages.snapshotKey`, objeto en R2, §10) | Borrar el objeto y limpiar la clave (la fila sigue) | **30 días** | `RETENTION_IMAGES_DAYS` |
+| Pasos peatonales: la fila (dirección, hora, cámara; §10) | Borrar | **90 días** | `RETENTION_ANOMALIES_DAYS` |
 | Notificaciones (copian los datos del visitante) | Borrar | **90 días** | `RETENTION_NOTIFICATIONS_DAYS` |
 | Acciones pendientes terminales (`input`, `contextSnapshot`, `result`) | Borrar | **90 días** | `RETENTION_PENDING_ACTIONS_DAYS` |
 | Auditoría (`audit_logs`) | Borrar | **365 días** | `RETENTION_AUDIT_DAYS` |
 | Logs del sistema (`system_logs`) | Borrar | **30 días** (hoy está fijo en el código) | `RETENTION_SYSTEM_LOGS_DAYS` |
-| Usuario deshabilitado | Anonimizar: nombre "Usuario eliminado", email no entregable y único, RUT, teléfono y foto a null; borrar la foto en Cloudinary | **30 días** desde la baja | `RETENTION_DISABLED_USERS_DAYS` |
+| Usuario deshabilitado | Anonimizar: nombre "Usuario eliminado", email no entregable y único, RUT, teléfono y foto a null; borrar la foto en R2 (`user.profilePictureKey`) | **30 días** desde la baja | `RETENTION_DISABLED_USERS_DAYS` |
 | better-auth: `session` y `verification` vencidas; `rateLimit` antiguo | Borrar | al vencer / 1 día | — |
-| Disco del LPR (frames) | Ya existe | 7 días | `LPR_RETENTION_DAYS` |
+| Disco del LPR (frames) | Ya existe: el worker ya no escribe imágenes en disco para la evidencia (viajan al backend y van a R2); solo aplica a archivos locales de depuración | 7 días | `LPR_RETENTION_DAYS` |
+| Red de seguridad del bucket (lifecycle de R2) | Borra los objetos bajo `org/` con más de 120 días. **No es la retención** (esa la aplica el backend a 30 días): solo limpia huérfanos si un borrado remoto falló | **120 días** | configuración del bucket |
 
 - **Pasadas multicámara (2026-10-21, D8).** Una pasada agrupa las lecturas de una misma patente vistas por varias cámaras, y copia la patente en `vehicle_passages.plate`. La retención y la supresión por patente la enmascaran en la misma operación que anonimiza sus detecciones (`anonymizeDetectionsWith`). Dos registros vigentes **no** se tocan antes de tiempo:
   - **Pasadas abiertas.** Una pasada que sigue dentro de su ventana (`LPR_PASSAGE_WINDOW_SECONDS`, 60 s) todavía puede recibir lecturas, así que no se enmascara.
@@ -87,7 +90,7 @@ Es una ruta **pública**, enlazada desde la landing, el login y el kiosko. Secci
 1. Responsable (la administración del condominio) y contacto, configurables. Vigilia actúa como encargado.
 2. Categorías de datos: identificación, contacto, imagen, patente, voz y transcripción, registros de acceso.
 3. Finalidades y base de licitud de cada una (§2).
-4. Encargados: OpenAI (voz, transcripción, visión de anomalías, agente de texto), proveedor de correo SMTP (notificaciones y el "SMS" con el QR, que hoy es un email), Cloudinary (fotos de perfil y, si se activa, frames del LPR) y hosting.
+4. Encargados: OpenAI (voz, transcripción, visión de anomalías, agente de texto), proveedor de correo SMTP (notificaciones y el "SMS" con el QR, que hoy es un email), **Cloudflare R2** (almacenamiento privado de TODAS las imágenes: evidencia de CCTV, recortes y frames de patentes, bitácora peatonal y fotos de perfil) y hosting.
 5. Transferencias internacionales a EE.UU. (OpenAI, bajo su DPA) y su sustento. Está pendiente la lista de países adecuados de la Agencia.
 6. Plazos de conservación, la tabla del §3. **Deben coincidir con los valores configurados.**
 7. Medidas de seguridad **reales**: control de acceso por rol y condominio, cifrado de las credenciales de cámaras, auditoría y TLS. Se quitan las afirmaciones falsas (2FA y "cifrado de datos sensibles").
@@ -111,7 +114,7 @@ El art. 15 ter probablemente no la exige a un condominio, porque no es gran esca
 | Riesgo | Medida | Riesgo residual |
 |---|---|---|
 | Acceso indebido entre condominios | Aislamiento por condominio (P5), jerarquía de roles y auditoría | Bajo |
-| Exposición de imágenes con personas | Retención de 30 días, foto por HTTP acotada y fuera del socket (P6), sin reconocimiento facial | Medio: viajan a OpenAI para el análisis de anomalías |
+| Exposición de imágenes con personas | Retención de 30 días (el backend borra el objeto en R2), bucket privado sin URLs públicas ni presignadas (se sirven por el backend con sesión, permiso y alcance por condominio), claves opacas, foto fuera del socket (P6), sin reconocimiento facial | Medio: viajan a OpenAI para el análisis de anomalías y se almacenan en un tercero (Cloudflare R2)
 | Transferencia de voz a EE.UU. | Aviso previo, minimización y DPA de OpenAI | Medio: Realtime sin ZDR y retención de 30 días del proveedor |
 | Decisión automatizada que niega el acceso | El LPR o la IA nunca niegan de forma definitiva; escala a una persona; el citófono siempre está disponible | Bajo |
 | Perfilado de visitantes | Se eliminan los "frecuentes" del contexto (P6) y se anonimiza a los 90 días | Bajo |
@@ -150,21 +153,34 @@ Para calibrar el LPR de `porton-hd` se grabaron clips reales del portón y se ar
 ## 8. Incierto o pendiente
 
 - Prórroga de la vigencia, normativa de la Agencia (videovigilancia, LPR, formato de reporte de brechas) y lista de países adecuados.
-- Firmar o aceptar el DPA de OpenAI y revisar el del proveedor SMTP y el de Cloudinary.
+- Firmar o aceptar el DPA de OpenAI y revisar el del proveedor SMTP y el de **Cloudflare** (R2). Definir la **jurisdicción/región del bucket** de R2 (ubicación de los datos) y, si queda fuera de Chile, incluirlo en las transferencias internacionales de la política (sección 5 del §6). Las imágenes que ya estaban en Cloudinary quedan para **limpieza manual** (D14).
 - Revisión legal de los textos. Audio pregrabado del aviso en el hub, para no depender del modelo (follow-up).
 - Anexo del dataset de entrenamiento (finalidad, plazo, custodia y anonimización para la tesis) y autorización escrita de la administración para el relay (7.1).
 - Borrar los clips y la verdad terreno de la evaluación del LPR del 2026-10-20 al cerrar la calibración (7.2).
+- Bitácora peatonal (§10): la foto del cuadro no se puede buscar por titular (no hay RUT ni patente), así que la supresión y la exportación (§4) no la alcanzan; solo la cubre la retención corta. Revisar con el cartel (§6) que mencione la cuenta de entradas y salidas de personas.
 
 ## 9. Anexo: Guardián visual (2026-10-22)
 
 El Guardián detecta personas (intrusión y merodeo); sus fotos y textos son datos personales. Qué cambió y qué falta:
 
-- **Sin JPG en disco.** El worker ya no escribe imágenes: el frame viaja en el POST y la foto vive solo en `anomaly_events.snapshotJpegB64`, sujeta a la retención de imágenes de 30 días (§3, `RETENTION_IMAGES_DAYS`). La fila se borra a los 90 días (`RETENTION_ANOMALIES_DAYS`).
+- **Sin JPG en disco ni en la BD.** El worker no escribe imágenes: el frame viaja en el POST, el backend lo sube a **Cloudflare R2** (bucket privado) y la BD guarda solo la clave (`anomaly_events.snapshotKey`); la foto se sirve por `GET /anomalies/:id/snapshot` con sesión y alcance por condominio. Sujeta a la retención de imágenes de 30 días (§3, `RETENTION_IMAGES_DAYS`): el backend borra el objeto. La fila se borra a los 90 días (`RETENTION_ANOMALIES_DAYS`).
 - **Texto libre con posible dato personal.** `resolutionNote` (nota del revisor, hasta 500 caracteres) y `aiReasoning` (descripción de lo que la IA "ve") pueden nombrar o describir personas. Hoy se conservan los 90 días de la fila. La auditoría del cambio de estado guarda solo `{status, previousStatus}`, sin la nota.
 - **Pendiente:** limpiar `resolutionNote` y `aiReasoning` junto con la imagen (a los 30 días) y cubrirlos en la supresión y la exportación de datos de un titular (§4); hoy el barrido de imágenes no los toca.
 - **Frames a OpenAI.** El análisis envía la foto de la anomalía a OpenAI (Vision). Está acotado por un **presupuesto por condominio** (`AI_VISION_RATE_PER_MINUTE`, `AI_VISION_DAILY_CAP`) y sin foto o sin `OPENAI_API_KEY` no se envía nada. Sigue pendiente el DPA de OpenAI (§8) y decidir si cada condominio puede desactivar la IA.
 - **Reconocimiento facial descartado** (dato biométrico, Ley 21.719): el Guardián no identifica personas.
 - **Datos de evaluación.** Los clips para medir el Guardián siguen las mismas reglas que §7.2: fuera del repo, autorización de la administración y borrado al cerrar la calibración.
+
+## 10. Anexo: bitácora peatonal del Guardián (2026-12-04)
+
+Una cámara con Guardián puede tener una **línea de paso** sobre una puerta; cuando el recorrido de una persona la cruza, el sistema registra un **paso** y lo muestra en la pestaña de Trazabilidad. Decisión técnica: [D13](../05-decisiones-tecnicas.md#d13--bitácora-peatonal-línea-de-paso-y-tabla-propia). Contrato: `contracts/pedestrian-passage.json`.
+
+- **Qué se guarda** (tabla `pedestrian_passages`): la **dirección** (`entry` o `exit`), la **hora** del cruce, la cámara, el número de seguimiento del detector (`trackId`, un entero que solo vale dentro de esa pasada), la confianza del detector y la **foto del cuadro** en el que se cruzó (un objeto en R2, referenciado por `snapshotKey`). Nada más: ni nombre, ni RUT, ni patente, ni descriptor de la persona.
+- **No identifica personas.** No hay reconocimiento facial ni biométrico (descartado en §9: dato sensible de la Ley 21.719); no se vincula el paso con residentes, visitas ni vehículos, y el `trackId` no se puede cruzar entre pasos ni entre cámaras. Cuenta **recorridos**, no personas: la misma persona que entra y sale produce dos pasos sin relación.
+- **No va a la IA, pero sí se almacena en un tercero.** A diferencia de las anomalías (§9), la foto del paso **no se envía a OpenAI**; **sí se guarda en Cloudflare R2** (encargado de almacenamiento, bucket privado; ver §8 y D14), que antes no era el caso: el endpoint de ingesta no invoca el análisis de visión, no consume el presupuesto de IA (`AI_VISION_*`), no emite por WebSocket y no genera notificaciones. Solo se lee con sesión humana del propio condominio.
+- **Quién la ve.** Solo quien tiene `detections.read` **y** `condominium.view-all` (Administrador y Conserje) y solo del propio condominio; un residente no ve nada. El listado **no** trae la foto: trae `hasSnapshot` y la imagen se pide a `GET /pedestrian-passages/:id/snapshot` con el mismo permiso.
+- **Retención.** La foto (el objeto en R2) se borra a los **30 días** (`RETENTION_IMAGES_DAYS`) y la fila a los **90 días** (`RETENTION_ANOMALIES_DAYS`), con el mismo `RetentionService` y las mismas variables que las anomalías (§3). Una foto sigue siendo una imagen de una persona: por eso se aplica el plazo de imágenes y no el de la fila. Si se elimina la cámara, sus pasos se borran con ella y también sus objetos en R2 (se borran antes de la fila: no quedan huérfanos).
+- **Base de licitud y aviso.** La misma de la videovigilancia del acceso (art. 13 d, §2): el cartel de cámaras (§6) debe poder leerse como que las cámaras también **cuentan entradas y salidas** de personas.
+- **Marcas de tiempo.** Se guardan con zona horaria (`timestamptz`).
 
 ## Fuentes (consultadas el 2026-10-09)
 

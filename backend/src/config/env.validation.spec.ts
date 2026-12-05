@@ -33,10 +33,19 @@ import { LOG_LEVEL_THRESHOLDS } from '../common/logging/log-levels';
 const validKey = Buffer.alloc(32, 7).toString('base64');
 const STRONG_WORKER_SECRET = 'Wm7Qz2Lp9Xv4Rt8Ks1Nc6Hd3Jf5Gb0YaUe';
 
+const R2_ENV = {
+  R2_ENDPOINT: 'https://0123456789abcdef.r2.cloudflarestorage.com',
+  R2_BUCKET: 'vigilia-media',
+  R2_ACCESS_KEY_ID: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+  R2_SECRET_ACCESS_KEY: 'k9Zq3Lw7Xp2Rt6Yb1Nc5Hd8Jf4Gs0AeUi7Vm3Qx',
+};
+
+/** R2 es obligatoria en producción y con URLs https: el env válido la trae. */
 function validEnv(
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
   return {
+    ...R2_ENV,
     DB_HOST: 'localhost',
     DB_PORT: '5455',
     DB_USER: 'vigilia',
@@ -1103,5 +1112,103 @@ describe('HUB_FIRMWARE_PUBLIC_KEYS en producción (S4)', () => {
     expect(() =>
       validateEnv(validEnv({ HUB_FIRMWARE_DIR: '/fw' })),
     ).not.toThrow();
+  });
+});
+
+describe('Cloudflare R2 (contracts/media-storage.json -> config)', () => {
+  const prodWithout = (...names: string[]) => {
+    const env = validEnv({ NODE_ENV: 'production' });
+    names.forEach((name) => delete env[name]);
+    return env;
+  };
+
+  it('en producción, sin ninguna R2_* el backend no arranca y nombra las cuatro', () => {
+    expect(() => validateEnv(prodWithout(...Object.keys(R2_ENV)))).toThrow(
+      /R2_ENDPOINT[\s\S]*R2_BUCKET[\s\S]*R2_ACCESS_KEY_ID[\s\S]*R2_SECRET_ACCESS_KEY/,
+    );
+  });
+
+  it.each(Object.keys(R2_ENV))('todas o ninguna: falta solo %s', (name) => {
+    expect(() => validateEnv(prodWithout(name))).toThrow(
+      new RegExp(`${name}: es obligatoria`),
+    );
+    const dev = validEnv({ ...R2_ENV });
+    delete dev[name];
+    expect(() => validateEnv(dev)).toThrow(
+      new RegExp(`${name}: es obligatoria`),
+    );
+  });
+
+  const localOnly = (overrides: Record<string, unknown> = {}) => {
+    const env = validEnv({
+      FRONTEND_URL: 'http://localhost:5173',
+      BETTER_AUTH_URL: 'http://localhost:3000',
+      ...overrides,
+    });
+    Object.keys(R2_ENV).forEach((name) => delete env[name]);
+    return env;
+  };
+
+  it('fuera de producción y con URLs http, sin ninguna R2_* es válido (almacenamiento local)', () => {
+    expect(() => validateEnv(localOnly())).not.toThrow();
+    expect(() =>
+      validateEnv(localOnly({ NODE_ENV: 'development' })),
+    ).not.toThrow();
+  });
+
+  it('sin NODE_ENV=production pero con FRONTEND_URL o BETTER_AUTH_URL https, sin R2_* no arranca (parece un servidor real)', () => {
+    expect(() =>
+      validateEnv(localOnly({ FRONTEND_URL: 'https://app.vigilia.test' })),
+    ).toThrow(/R2_ENDPOINT: es obligatoria/);
+    expect(() =>
+      validateEnv(localOnly({ BETTER_AUTH_URL: 'https://api.vigilia.test' })),
+    ).toThrow(/R2_BUCKET: es obligatoria/);
+  });
+
+  it('con las cuatro es válido, también en producción', () => {
+    expect(() => validateEnv(validEnv({ ...R2_ENV }))).not.toThrow();
+    expect(() =>
+      validateEnv(validEnv({ NODE_ENV: 'production' })),
+    ).not.toThrow();
+  });
+
+  it('en producción el endpoint debe ser https', () => {
+    expect(() =>
+      validateEnv(
+        validEnv({ NODE_ENV: 'production', R2_ENDPOINT: 'http://r2.interno' }),
+      ),
+    ).toThrow(/R2_ENDPOINT: debe ser https:\/\/ en producción/);
+  });
+
+  it('un valor vacío cuenta como ausente y los placeholders se rechazan', () => {
+    expect(() =>
+      validateEnv(validEnv({ NODE_ENV: 'production', R2_BUCKET: '  ' })),
+    ).toThrow(/R2_BUCKET: es obligatoria/);
+    expect(() =>
+      validateEnv(
+        validEnv({ NODE_ENV: 'production', R2_SECRET_ACCESS_KEY: 'changeme' }),
+      ),
+    ).toThrow(/R2_SECRET_ACCESS_KEY/);
+  });
+
+  it('el mensaje de error no repite los secretos', () => {
+    try {
+      validateEnv(
+        validEnv({ NODE_ENV: 'production', R2_ENDPOINT: 'http://r2.interno' }),
+      );
+      throw new Error('debía fallar');
+    } catch (error) {
+      expect(String(error)).not.toContain(R2_ENV.R2_SECRET_ACCESS_KEY);
+      expect(String(error)).not.toContain(R2_ENV.R2_ACCESS_KEY_ID);
+    }
+  });
+
+  it('MEDIA_BACKFILL_ENABLED acepta true/false y rechaza otro valor', () => {
+    expect(() =>
+      validateEnv(validEnv({ MEDIA_BACKFILL_ENABLED: 'false' })),
+    ).not.toThrow();
+    expect(() =>
+      validateEnv(validEnv({ MEDIA_BACKFILL_ENABLED: 'quizas' })),
+    ).toThrow(/MEDIA_BACKFILL_ENABLED/);
   });
 });

@@ -115,7 +115,9 @@ export const userSchema = z.object({
     phone: z.string().max(15).nullable(),
     password: z.string().optional(), // Opcional porque no siempre se incluye en las respuestas
     age: z.number().int().positive().nullable().optional(),
-    profilePicture: z.string().nullable().optional(),
+    // La foto se pide a `GET /users/:id/profile-picture` solo si este flag es `true`
+    // (contracts/media-storage.json); el campo antiguo `profilePicture` (URL) se ignora.
+    hasProfilePicture: z.boolean().optional().catch(undefined),
     confirmed: z.boolean().default(false),
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),
@@ -335,6 +337,10 @@ export const directionLineSchema = z
         message: 'La línea de dirección es demasiado corta',
     })
 
+/** Línea de paso de la bitácora peatonal (`Camera.guardianPassageLine`): misma forma y reglas que la línea de dirección; `exitSide` = lado que queda AFUERA. */
+export const passageLineSchema = directionLineSchema
+export const passageLineReadSchema = directionLineReadSchema
+
 export type DirectionLine = z.infer<typeof directionLineReadSchema>
 export type LprExitSide = (typeof LPR_EXIT_SIDES)[number]
 
@@ -445,6 +451,8 @@ export const cameraSchema = z.object({
     // roles may be present in populated responses
     roles: z.array(roleSchema).optional(),
     guardianZones: z.array(guardianZoneReadSchema).optional(),
+    // Línea de la bitácora peatonal; null/ausente = sin bitácora.
+    guardianPassageLine: directionLineReadSchema.nullish(),
 })
 
 export type Camera = z.infer<typeof cameraSchema>

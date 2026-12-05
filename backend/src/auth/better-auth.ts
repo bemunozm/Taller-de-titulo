@@ -39,6 +39,7 @@ import {
   buildPasswordResetEmailHtml,
   buildWelcomeAfterVerificationEmailHtml,
 } from './templates/better-auth-email.templates';
+import { publicSessionUser } from './session-user';
 
 /**
  * Auth — Fase 0 "Auth robusta + Multi-tenant" (docs/modulos/auth-multitenant.md).
@@ -304,7 +305,15 @@ export const auth = betterAuth({
       rut: { type: 'string', required: true, unique: true },
       phone: { type: 'string', required: true, unique: true },
       age: { type: 'number', required: false },
-      profilePicture: { type: 'string', required: false },
+      // LEGACY (URL de Cloudinary): oculta en la sesión y no editable por el
+      // cliente. La foto vive en R2 (`profilePictureKey`) y se pide a
+      // `GET /users/:id/profile-picture`.
+      profilePicture: {
+        type: 'string',
+        required: false,
+        input: false,
+        returned: false,
+      },
     },
   },
   emailAndPassword: {
@@ -476,8 +485,19 @@ export const auth = betterAuth({
         new Set(roles.flatMap((r) => r.permissions)),
       );
 
+      // La foto de perfil vive en R2: ni la clave ni la URL legacy (Cloudinary)
+      // salen en la sesión; solo el flag `hasProfilePicture` (la imagen se pide
+      // a `GET /users/:id/profile-picture`).
+      const { rows: pictureRows } = await pool.query<{ has: boolean }>(
+        'SELECT ("profilePictureKey" IS NOT NULL) AS has FROM "user" WHERE id = $1',
+        [user.id],
+      );
       return {
-        user: { ...user, roles, permissions },
+        user: {
+          ...publicSessionUser(user, pictureRows[0]?.has === true),
+          roles,
+          permissions,
+        },
         session,
       };
     }),

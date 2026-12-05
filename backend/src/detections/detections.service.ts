@@ -7,12 +7,17 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  type OnModuleDestroy,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import { hasActiveVisitHost } from '../visits/visit-host';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, type SelectQueryBuilder } from 'typeorm';
+import { MediaService, type MediaImage } from '../storage/media.service';
+import { decodeOptionalJpegBase64 } from '../storage/jpeg-image';
+import { plateCropKey, plateFrameKey } from '../storage/object-keys';
+import { toDetectionView, withDetectionView } from './detection-view';
 import { PlateDetection } from './entities/plate-detection.entity';
 import { AccessAttempt } from './entities/access-attempt.entity';
 import { Camera } from '../cameras/entities/camera.entity';
@@ -88,9 +93,19 @@ interface AccessOutcome {
   isExit: boolean;
 }
 
+/** Resultado de la subida de las dos imágenes de una detección. */
+type ImageUploads = Promise<{
+  cropKey: string | null;
+  frameKey: string | null;
+  cropOk: boolean;
+  frameOk: boolean;
+}>;
+
 @Injectable()
-export class DetectionsService {
+export class DetectionsService implements OnModuleDestroy {
   private readonly logger = new Logger(DetectionsService.name);
+  /** Subidas de imágenes en vuelo (no bloquean la decisión de acceso). */
+  private readonly inFlightUploads = new Set<Promise<void>>();
   /**
    * Espera tras el ingreso (o la salida) de una visita en la que el LPR no
    * registra el paso contrario (ms, VISIT_EXIT_COOLDOWN_MINUTES).
@@ -111,6 +126,7 @@ export class DetectionsService {
     private readonly doorOpenAuditor: DoorOpenAuditor,
     @Inject(forwardRef(() => VisitsService))
     private readonly visitsService: VisitsService,
+    private readonly media: MediaService,
     configService: ConfigService,
     private readonly passages: VehiclePassagesService,
   ) {
@@ -251,7 +267,163 @@ export class DetectionsService {
     };
   }
 
+  /**
+   * `POST /detections/plates`. La respuesta sale SIN imágenes, rutas ni claves
+   * (`toDetectionView`): el worker solo mira el código HTTP y la detección
+   * embebida en el intento no debe arrastrar nada de R2.
+   */
   async createDetection(
+    input: CreatePlateDetectionDto,
+    keyOrganizationId: string,
+  ) {
+    const result = await this.ingestDetection(input, keyOrganizationId);
+    return {
+      ...result,
+      detection: toDetectionView(result.detection),
+      attempt: result.attempt ? withDetectionView(result.attempt) : null,
+    };
+  }
+
+  /**
+   * Valida las imágenes del worker (400 si no son JPEG base64 dentro del tope)
+   * y devuelve el DTO LIMPIO: sin `meta.snapshot_jpeg_b64`, sin
+   * `meta.full_frame_jpeg_b64` y sin `full_frame_path` (deprecado, ignorado
+   * a propósito: un worker anterior que aún lo manda no debe recibir 400).
+   */
+  private extractImages(dto: CreatePlateDetectionDto): {
+    clean: CreatePlateDetectionDto;
+    crop: Buffer | undefined;
+    frame: Buffer | undefined;
+  } {
+    const crop = decodeOptionalJpegBase64(
+      dto.meta?.snapshot_jpeg_b64,
+      'meta.snapshot_jpeg_b64',
+    );
+    const frame = decodeOptionalJpegBase64(
+      dto.meta?.full_frame_jpeg_b64,
+      'meta.full_frame_jpeg_b64',
+    );
+    const { full_frame_path: _ignoredLegacyPath, meta, ...rest } = dto;
+    void _ignoredLegacyPath;
+    if (!meta) {
+      return { clean: rest, crop, frame };
+    }
+    const {
+      snapshot_jpeg_b64: _crop,
+      full_frame_jpeg_b64: _frame,
+      ...cleanMeta
+    } = meta;
+    void _crop;
+    void _frame;
+    return { clean: { ...rest, meta: cleanMeta }, crop, frame };
+  }
+
+  /**
+   * Asigna AHORA las claves de R2 del recorte y del cuadro (quedan en la fila
+   * que `claim` persiste) y lanza la subida SIN esperarla: abrir el portón no
+   * puede depender de la latencia de R2 (la velocidad del LPR es prioridad).
+   * Si R2 falla o tarda, `MediaService.storeImage` deja la imagen en la cola de
+   * respaldo y la clave sigue valiendo. Solo si ni la cola la recibe
+   * (`dropped`) `settleImages` vacía esa clave de la fila. La promesa devuelta
+   * nunca rechaza.
+   */
+  private startImageUploads(
+    ent: PlateDetection,
+    crop: Buffer | undefined,
+    frame: Buffer | undefined,
+    organizationId: string,
+  ): ImageUploads {
+    const now = new Date();
+    ent.plateCropKey = crop ? plateCropKey(organizationId, now) : null;
+    ent.fullFrameKey = frame ? plateFrameKey(organizationId, now) : null;
+    const upload = async (
+      body: Buffer | undefined,
+      key: string | null,
+    ): Promise<boolean> => {
+      if (!body || !key) return true;
+      try {
+        return (await this.media.storeImage(key, body)) !== 'dropped';
+      } catch (error) {
+        this.logger.error(
+          `Falló la subida de una imagen: ${errorMessage(error)}`,
+        );
+        return false;
+      }
+    };
+    const done = Promise.all([
+      upload(crop, ent.plateCropKey),
+      upload(frame, ent.fullFrameKey),
+    ]).then(([cropOk, frameOk]) => ({
+      cropKey: ent.plateCropKey,
+      frameKey: ent.fullFrameKey,
+      cropOk,
+      frameOk,
+    }));
+    this.track(done.then(() => undefined));
+    return done;
+  }
+
+  /**
+   * Cuando la subida termina: si la cola tampoco aceptó una imagen, vacía su
+   * clave en la fila (condicionado a que siga siendo esa) para no prometer una
+   * imagen que no existe. En segundo plano; nunca rechaza.
+   */
+  private settleImages(uploads: ImageUploads, detectionId: string): void {
+    this.track(
+      uploads
+        .then(async (result) => {
+          if (!result.cropOk && result.cropKey) {
+            await this.detectionsRepo.update(
+              { id: detectionId, plateCropKey: result.cropKey },
+              { plateCropKey: null },
+            );
+          }
+          if (!result.frameOk && result.frameKey) {
+            await this.detectionsRepo.update(
+              { id: detectionId, fullFrameKey: result.frameKey },
+              { fullFrameKey: null },
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          this.logger.error(
+            `No se pudo reconciliar las imágenes de la detección ${detectionId}: ${errorMessage(error)}`,
+          );
+        }),
+    );
+  }
+
+  /** Si la ingesta falla tras lanzar la subida, no deja los objetos huérfanos. */
+  private discardImages(uploads: ImageUploads): void {
+    this.track(
+      uploads
+        .then(async (result) => {
+          const keys = [result.cropKey, result.frameKey].filter(
+            (key): key is string => typeof key === 'string',
+          );
+          await this.media.deleteImages(keys);
+        })
+        .catch(() => undefined),
+    );
+  }
+
+  private track(promise: Promise<void>): void {
+    this.inFlightUploads.add(promise);
+    void promise.finally(() => this.inFlightUploads.delete(promise));
+  }
+
+  /** Espera las subidas en vuelo (cierre ordenado y tests). */
+  async flushImageUploads(): Promise<void> {
+    while (this.inFlightUploads.size > 0) {
+      await Promise.all([...this.inFlightUploads]);
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.flushImageUploads();
+  }
+
+  private async ingestDetection(
     input: CreatePlateDetectionDto,
     keyOrganizationId: string,
   ) {
@@ -259,14 +431,18 @@ export class DetectionsService {
       input.cameraId,
       keyOrganizationId,
     );
-    const dto = this.normalizeIncomingPlate(input);
+    const normalized = this.normalizeIncomingPlate(input);
+    const { clean: dto, crop, frame } = this.extractImages(normalized);
 
-    // Mapear DTO a la entidad PlateDetection. Usamos el campo `meta` como JSONB
-    // para guardar bbox, snapshot y estadísticas de caracteres.
+    // Mapear DTO (ya sin imágenes) a la entidad PlateDetection. `meta` es JSONB
+    // y guarda bbox y estadísticas de caracteres; las imágenes viven en R2.
     const ent = this.detectionsRepo.create(dto);
     // Tarea #19 + A2: el condominio es el de la cámara, que ya se verificó
     // igual al de la API key.
     ent.organizationId = camera.organizationId;
+    // Las claves se asignan antes de `claim` (quedan en la fila que persiste) y
+    // la subida corre en paralelo: NO se espera antes de decidir el acceso.
+    const uploads = this.startImageUploads(ent, crop, frame, keyOrganizationId);
 
     // Pasadas (E6): ANTES de cualquier efecto, bajo el advisory lock de
     // (condominio, patente), se guarda la detección y se decide si es una
@@ -302,9 +478,16 @@ export class DetectionsService {
           : {}),
       };
     }
-    const claim = await this.passages.claim(ent, reading, {
-      decidesAccess: !isRegisterOnly(camera.lprSettings),
-    });
+    let claim: Awaited<ReturnType<VehiclePassagesService['claim']>>;
+    try {
+      claim = await this.passages.claim(ent, reading, {
+        decidesAccess: !isRegisterOnly(camera.lprSettings),
+      });
+    } catch (error) {
+      this.discardImages(uploads);
+      throw error;
+    }
+    this.settleImages(uploads, claim.detection.id);
     if (claim.kind === 'sighting') {
       this.logger.log(
         `Detección ${claim.detection.id} (${maskPlate(dto.plate)}) agregada como evidencia de la pasada ${claim.passage.id}`,
@@ -875,7 +1058,7 @@ export class DetectionsService {
       return [];
     }
 
-    return query.getMany();
+    return (await query.getMany()).map(toDetectionView);
   }
 
   /**
@@ -904,7 +1087,8 @@ export class DetectionsService {
       // Referencia por id: TypeORM solo necesita la clave foránea.
       att.residente = { id: dto.residenteId } as User;
     }
-    return this.attemptsRepo.save(att);
+    // La detección cargada trae base64, claves de R2 y rutas: sale su vista pública.
+    return withDetectionView(await this.attemptsRepo.save(att));
   }
 
   /**
@@ -944,11 +1128,16 @@ export class DetectionsService {
     // Sin pasadas (p. ej. la tool del agente, que solo lee la decisión): se
     // evitan las dos consultas extra y `passage` va en `null`.
     if (options.withPassages === false) {
-      return attempts.map((attempt) => ({ ...attempt, passage: null }));
+      return attempts.map((attempt) => ({
+        ...withDetectionView(attempt),
+        passage: null,
+      }));
     }
     // Cada intento expone su pasada (dirección, fuente y últimas lecturas de
     // todas las cámaras); `passage: null` si es anterior a las pasadas.
-    return this.passages.attachPassages(attempts);
+    return (await this.passages.attachPassages(attempts)).map((attempt) =>
+      withDetectionView(attempt),
+    );
   }
 
   /**
@@ -1123,7 +1312,9 @@ export class DetectionsService {
             plate: detection.plate,
             reason,
             expiresAt: expiresAt.toISOString(),
-            fullFramePath: detection.full_frame_path,
+            // Sin ruta ni clave: el cuadro se pide con `detectionId` a
+            // `GET /detections/plates/:id/frame` solo si `hasFrame`.
+            hasFrame: Boolean(detection.fullFrameKey),
             requiresAction: true,
           },
         },
@@ -1218,7 +1409,7 @@ export class DetectionsService {
     );
 
     return {
-      attempt,
+      attempt: withDetectionView(attempt),
       decision: dto.decision,
     };
   }
@@ -1328,7 +1519,43 @@ export class DetectionsService {
 
     applyTenantFilter(query, 'attempt', tenantScope);
 
-    return query.getMany();
+    return (await query.getMany()).map((attempt) => withDetectionView(attempt));
+  }
+
+  /**
+   * Imagen de una detección (`crop` = recorte de la patente, `frame` =
+   * cuadro completo). MISMO alcance que `listDetections`: condominio del
+   * actor (super-admin: todos) y, sin `condominium.view-all`, solo las
+   * patentes de los vehículos de su familia posteriores a su registro. Ajena,
+   * de otra familia, anonimizada, inexistente o sin imagen: `null` (el
+   * controller responde el mismo 404 en todos los casos).
+   */
+  async findDetectionImage(
+    id: string,
+    kind: 'crop' | 'frame',
+    tenantScope: TenantContext,
+    familyScope: FamilyScope | null,
+  ): Promise<MediaImage | null> {
+    const query = this.detectionsRepo
+      .createQueryBuilder('detection')
+      .where('detection.id = :detectionId', { detectionId: id })
+      .andWhere('detection.anonymizedAt IS NULL');
+    applyTenantFilter(query, 'detection', tenantScope);
+    if (!(await this.restrictToFamilyPlates(query, familyScope))) {
+      return null;
+    }
+    const detection = await query.getOne();
+    if (!detection) return null;
+    if (kind === 'frame') {
+      return detection.fullFrameKey
+        ? await this.media.readImage(detection.fullFrameKey)
+        : null;
+    }
+    // El recorte legacy (base64 en `meta`) se sirve hasta que el traspaso lo mueva.
+    return await this.media.resolveImage({
+      key: detection.plateCropKey,
+      legacyBase64: detection.meta?.snapshot_jpeg_b64 ?? null,
+    });
   }
 
   /**

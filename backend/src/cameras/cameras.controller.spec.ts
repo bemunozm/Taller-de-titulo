@@ -9,6 +9,7 @@ import { ParseUUIDPipe } from '@nestjs/common';
 import { classMetadata, handlerMetadata } from '../test-utils/handler-metadata';
 import { UpdateGuardianZonesDto } from './dto/update-guardian-zones.dto';
 import { UpdateLprSettingsDto } from './dto/lpr-settings.dto';
+import { UpdateGuardianPassageLineDto } from './dto/update-guardian-passage-line.dto';
 import { AUDITABLE_KEY } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 
@@ -127,6 +128,94 @@ describe('CamerasController', () => {
       await zonesController.updateZones(CAMERA_ID, dto);
 
       expect(updateGuardianZones).toHaveBeenCalledWith(CAMERA_ID, dto.zones);
+    });
+  });
+
+  describe('PATCH /cameras/:id/guardian-passage-line (bitácora peatonal)', () => {
+    it('exige cameras.update, valida el id (UUID) y el body (UpdateGuardianPassageLineDto)', () => {
+      expect(
+        handlerMetadata(
+          CamerasController,
+          'updateGuardianPassageLine',
+          PERMISSIONS_KEY,
+        ),
+      ).toEqual(['cameras.update']);
+      const args = Reflect.getMetadata(
+        ROUTE_ARGS_METADATA,
+        CamerasController,
+        'updateGuardianPassageLine',
+      ) as Record<string, { index: number; data?: string; pipes?: unknown[] }>;
+      const idArg = Object.values(args).find((arg) => arg.data === 'id');
+      expect(idArg?.pipes).toEqual([ParseUUIDPipe]);
+      const paramTypes = Reflect.getMetadata(
+        'design:paramtypes',
+        CamerasController.prototype,
+        'updateGuardianPassageLine',
+      ) as unknown[];
+      expect(paramTypes[1]).toBe(UpdateGuardianPassageLineDto);
+    });
+
+    it('está auditado (módulo cámaras, UPDATE) igual que las zonas', () => {
+      expect(
+        handlerMetadata(
+          CamerasController,
+          'updateGuardianPassageLine',
+          AUDITABLE_KEY,
+        ),
+      ).toEqual(
+        expect.objectContaining({
+          module: AuditModule.CAMERAS,
+          action: AuditAction.UPDATE,
+          entityType: 'Camera',
+          captureResponse: true,
+        }),
+      );
+      expect(
+        handlerMetadata(CamerasController, 'updateZones', AUDITABLE_KEY),
+      ).toEqual(
+        expect.objectContaining({
+          module: AuditModule.CAMERAS,
+          action: AuditAction.UPDATE,
+        }),
+      );
+    });
+
+    it('delega en el servicio (acotado al tenant) con la línea o null', async () => {
+      const updateGuardianPassageLine = jest
+        .fn()
+        .mockResolvedValue({ id: CAMERA_ID });
+      const passageController = new CamerasController({
+        updateGuardianPassageLine,
+      } as unknown as CamerasService);
+      const line = {
+        from: { x: 0.3, y: 0.6 },
+        to: { x: 0.7, y: 0.6 },
+        exitSide: 'left',
+      } as const;
+
+      await passageController.updateGuardianPassageLine(
+        CAMERA_ID,
+        Object.assign(new UpdateGuardianPassageLineDto(), {
+          passageLine: line,
+        }),
+      );
+      await passageController.updateGuardianPassageLine(
+        CAMERA_ID,
+        Object.assign(new UpdateGuardianPassageLineDto(), {
+          passageLine: null,
+        }),
+      );
+
+      expect(updateGuardianPassageLine).toHaveBeenNthCalledWith(
+        1,
+        CAMERA_ID,
+        line,
+      );
+      expect(updateGuardianPassageLine).toHaveBeenNthCalledWith(
+        2,
+        CAMERA_ID,
+        null,
+      );
     });
   });
 

@@ -16,8 +16,11 @@ const passageSightingSchema = z.object({
   at: z.string(),
   direction: passageDirectionSchema,
   directionSource: passageDirectionSourceSchema,
-  full_frame_path: z.string().nullish(),
-  snapshot_jpeg_b64: z.string().nullish(),
+  // Imágenes de la detección: se piden a `/detections/plates/:detectionId/crop|frame`
+  // solo si el flag lo dice (contracts/media-storage.json). Los campos antiguos
+  // (`full_frame_path`, `snapshot_jpeg_b64`) se ignoran.
+  hasCrop: z.boolean().catch(false),
+  hasFrame: z.boolean().catch(false),
 })
 
 const attemptPassageSchema = z.object({

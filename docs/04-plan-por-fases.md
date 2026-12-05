@@ -118,8 +118,8 @@ Dejar el pipeline de visión **correcto, desplegable y operable** antes de medir
 - **4.D — Privacidad mínima, Ley 21.719 (1 día; vigente desde el 1-dic-2026)**
   - Aviso al visitante de que atiende una IA y qué datos se procesan, en el citófono y en la web del kiosko.
   - Job de **retención/anonimización** de datos de visitantes, sesiones del conserje e imágenes (30–90 días).
-  - Sacar la imagen base64 de la tabla de anomalías.
-  - Inventario de encargados (OpenAI, Cloudinary, proveedor SMS) y procedimiento para los derechos de los titulares.
+  - Sacar la imagen base64 de la tabla de anomalías. *(Hecho en D14: todas las imágenes van a Cloudflare R2; ver [05](05-decisiones-tecnicas.md).)*
+  - Inventario de encargados (OpenAI, Cloudflare R2 —antes Cloudinary—, proveedor SMS) y procedimiento para los derechos de los titulares.
   - La voz **no** se usa para identificar; si algún día se usa, pasa a ser dato biométrico y requiere consentimiento expreso.
 - **Entregable:** sistema **apto para piloto**: sin caminos de apertura no autorizados, aislado por condominio, desplegable desde migraciones, con CI en verde y mínimos de privacidad cumplidos.
 

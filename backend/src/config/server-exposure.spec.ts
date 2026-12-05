@@ -24,6 +24,11 @@ function validEnv(
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
   return {
+    // R2 es obligatoria en producción y con URLs https (contracts/media-storage.json).
+    R2_ENDPOINT: 'https://0123456789abcdef.r2.cloudflarestorage.com',
+    R2_BUCKET: 'vigilia-media',
+    R2_ACCESS_KEY_ID: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+    R2_SECRET_ACCESS_KEY: 'k9Zq3Lw7Xp2Rt6Yb1Nc5Hd8Jf4Gs0AeUi7Vm3Qx',
     DB_HOST: 'localhost',
     DB_PORT: '5455',
     DB_USER: 'vigilia',
@@ -273,9 +278,12 @@ describe('backend/.env.example', () => {
     'MEDIAMTX_BACKOFF_BASE_MS',
     'CAMERAS_STRICT_REGISTRATION',
     'WORKER_MANAGER_TIMEOUT',
-    'CLOUDINARY_CLOUD_NAME',
-    'CLOUDINARY_API_KEY',
-    'CLOUDINARY_API_SECRET',
+    'R2_ENDPOINT',
+    'R2_BUCKET',
+    'R2_ACCESS_KEY_ID',
+    'R2_SECRET_ACCESS_KEY',
+    'STORAGE_LOCAL_DIR',
+    'MEDIA_BACKFILL_ENABLED',
   ])('documenta %s', (name) => {
     expect(example).toMatch(new RegExp(`^#? ?${name}=`, 'm'));
   });

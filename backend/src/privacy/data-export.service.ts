@@ -8,7 +8,7 @@ import { Visit } from '../visits/entities/visit.entity';
 import { requiredString, rowsOf } from './sql-rows';
 
 /** Versión del formato del archivo (cambia si cambia la forma). */
-export const DATA_EXPORT_FORMAT_VERSION = 1;
+export const DATA_EXPORT_FORMAT_VERSION = 2;
 
 /**
  * Archivo que entrega `GET /auth/me/data-export` (Fase 4 · P7.R, Ley 21.719
@@ -34,7 +34,12 @@ export interface ExportedProfile {
   rut: string | null;
   phone: string | null;
   age: number | null;
-  profilePicture: string | null;
+  /**
+   * Si el titular tiene foto de perfil. NO se exporta la clave del objeto ni
+   * una URL (la foto vive en un bucket privado y se pide con sesión a
+   * `GET /users/:id/profile-picture`).
+   */
+  hasProfilePicture: boolean;
   roles: string[];
   condominium: { id: string; name: string } | null;
   createdAt: string;
@@ -253,7 +258,7 @@ function toProfile(
     rut: user.rut,
     phone: user.phone,
     age: user.age ?? null,
-    profilePicture: user.profilePicture,
+    hasProfilePicture: Boolean(user.profilePictureKey || user.profilePicture),
     roles: (user.roles ?? []).map((role) => role.name).sort(),
     condominium,
     createdAt: isoRequired(user.createdAt),

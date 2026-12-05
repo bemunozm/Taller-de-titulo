@@ -4,6 +4,8 @@ import {
   BadRequestException,
   InternalServerErrorException,
   Logger,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -11,10 +13,15 @@ import { In, Repository } from 'typeorm';
 import { CreateCameraDto } from './dto/create-camera.dto';
 import { UpdateCameraDto } from './dto/update-camera.dto';
 import {
+  toStoredDirectionLine,
   toStoredLprSettings,
   type LprSettingsDto,
 } from './dto/lpr-settings.dto';
-import type { LprSettings, WorkerLprSettingsView } from './lpr-settings';
+import type {
+  LprDirectionLine,
+  LprSettings,
+  WorkerLprSettingsView,
+} from './lpr-settings';
 import { Camera } from './entities/camera.entity';
 import {
   normalizeGuardianZones,
@@ -25,6 +32,7 @@ import { encryptString, decryptString } from 'src/utils/crypto.util';
 import { MediamtxService } from 'src/mediamtx/mediamtx.service';
 import { WorkerNotifierService } from 'src/workers/worker-notifier.service';
 import { v4 as uuidv4 } from 'uuid';
+import { MediaService } from '../storage/media.service';
 import { TenantContextService } from 'src/common/tenant/tenant-context.service';
 import { scopeWhere } from 'src/common/tenant/tenant-context.util';
 
@@ -55,6 +63,9 @@ export class CamerasService {
     private readonly mediamtxService?: MediamtxService,
     private readonly dataSource?: DataSource,
     private readonly workerNotifier?: WorkerNotifierService,
+    // Cloudflare R2: la FK `pedestrian_passages.cameraId` es ON DELETE CASCADE,
+    // así que las fotos de sus pasos se borran ANTES de la cámara.
+    @Optional() private readonly media?: MediaService,
   ) {}
 
   // Ayudante: comprobación rápida tipo UUID v4 para evitar consultar la columna UUID con cadenas no UUID
@@ -635,6 +646,41 @@ export class CamerasService {
     }
   }
 
+  /**
+   * `pedestrian_passages` cascadea al borrar la cámara (FK ON DELETE CASCADE):
+   * sin esto los objetos de sus fotos quedarían huérfanos en R2, sin ninguna
+   * fila que los referencie. Se borran los objetos ANTES de la cámara. Si R2
+   * falla para alguno NO se borra la cámara (503 reintentable): borrarla
+   * perdería las claves y dejaría esas fotos sin forma de encontrarlas.
+   * Antes de abortar se vacían las claves ya borradas, así el reintento solo
+   * repite lo pendiente.
+   */
+  private async purgePassageSnapshots(cameraId: string): Promise<void> {
+    if (!this.media) return;
+    const rows: unknown = await this.cameraRepository.query(
+      'SELECT "snapshotKey" FROM "pedestrian_passages" WHERE "cameraId" = $1 AND "snapshotKey" IS NOT NULL',
+      [cameraId],
+    );
+    const keys = (Array.isArray(rows) ? rows : [])
+      .map((row: { snapshotKey?: unknown }) => row.snapshotKey)
+      .filter((key): key is string => typeof key === 'string');
+    if (keys.length === 0) return;
+    const { deleted, failed } = await this.media.deleteImages(keys);
+    if (failed.length === 0) return;
+    if (deleted.length > 0) {
+      await this.cameraRepository.query(
+        'UPDATE "pedestrian_passages" SET "snapshotKey" = NULL WHERE "cameraId" = $1 AND "snapshotKey" = ANY($2::text[])',
+        [cameraId, deleted],
+      );
+    }
+    this.logger.warn(
+      `No se pudieron borrar ${failed.length} foto(s) de pasos peatonales de la cámara ${cameraId}: la cámara no se eliminó`,
+    );
+    throw new ServiceUnavailableException(
+      'No fue posible eliminar las fotos de la bitácora peatonal de la cámara; la cámara no se eliminó. Vuelve a intentarlo.',
+    );
+  }
+
   async remove(id: string) {
     try {
       // P5.B: acotada al condominio del actor. El DELETE de abajo usa el id
@@ -645,6 +691,8 @@ export class CamerasService {
       });
       if (!camera)
         throw new NotFoundException(`Cámara con ID ${id} no encontrada`);
+
+      await this.purgePassageSnapshots(camera.id);
 
       const registerEnabled =
         (process.env.CAMERAS_REGISTER_IN_MEDIAMTX || '').toLowerCase() ===
@@ -709,7 +757,12 @@ export class CamerasService {
       await this.unregisterWorkersOf(id, 'tras delete');
       return { message: 'Cámara eliminada' };
     } catch (error) {
-      if (error instanceof NotFoundException) throw error;
+      if (
+        error instanceof NotFoundException ||
+        error instanceof ServiceUnavailableException
+      ) {
+        throw error;
+      }
       throw new InternalServerErrorException('Error al eliminar la cámara');
     }
   }
@@ -1049,6 +1102,42 @@ export class CamerasService {
       );
       throw new InternalServerErrorException(
         'Error al guardar las zonas de intrusión',
+      );
+    }
+  }
+
+  /**
+   * Fija (o quita, con `null`) la línea de paso de la bitácora peatonal del
+   * Guardián en una cámara del condominio del actor (otra o inexistente: 404).
+   * `passageLine` llega validado por `UpdateGuardianPassageLineDto` (misma
+   * validación que `directionLine`); se guarda como JSON plano. NO notifica
+   * al worker manager: el worker Guardián recoge la línea por pull en
+   * `GET /anomalies/cameras/:id/zones`.
+   */
+  async updateGuardianPassageLine(
+    cameraId: string,
+    passageLine: LprDirectionLine | null,
+  ) {
+    const camera = await this.loadScopedOrFail(cameraId);
+    camera.guardianPassageLine = passageLine
+      ? toStoredDirectionLine(passageLine)
+      : null;
+    try {
+      const updated = await this.cameraRepository.save(camera);
+      this.logger.log(
+        `Línea de paso de la bitácora peatonal ${updated.guardianPassageLine ? 'actualizada' : 'quitada'} en la cámara ${camera.name} (${camera.id})`,
+      );
+      return {
+        id: updated.id,
+        name: updated.name,
+        guardianPassageLine: updated.guardianPassageLine,
+      };
+    } catch (error) {
+      this.logger.error(
+        `Error al guardar la línea de paso de la cámara ${cameraId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw new InternalServerErrorException(
+        'Error al guardar la línea de paso',
       );
     }
   }

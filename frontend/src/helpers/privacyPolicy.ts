@@ -12,10 +12,16 @@ export const PRIVACY_POLICY_ROUTE = '/privacy-policy'
 export const PROFILE_PRIVACY_HASH = '#privacidad'
 export const PROFILE_PRIVACY_PATH = `/my-profile${PROFILE_PRIVACY_HASH}`
 
-export const PRIVACY_POLICY_VERSION = '2.0'
+/**
+ * Versión 3.0 (2026-12-05): se agrega el registro de personas en la puerta
+ * (bitácora peatonal) y Cloudflare reemplaza a Cloudinary como encargado que
+ * almacena las imágenes. Un tratamiento nuevo o un encargado nuevo es un
+ * cambio de versión mayor.
+ */
+export const PRIVACY_POLICY_VERSION = '3.0'
 /** Fecha de vigencia de esta versión, para `<time dateTime>`. */
-export const PRIVACY_POLICY_EFFECTIVE_DATE = '2026-10-09'
-export const PRIVACY_POLICY_EFFECTIVE_DATE_LABEL = '9 de octubre de 2026'
+export const PRIVACY_POLICY_EFFECTIVE_DATE = '2026-12-05'
+export const PRIVACY_POLICY_EFFECTIVE_DATE_LABEL = '5 de diciembre de 2026'
 
 /**
  * Plazos de conservación por defecto del backend (`RetentionService`, P7 ·
@@ -36,6 +42,8 @@ export const RETENTION_DAYS = {
   accessLogs: 90,
   /** Anomalías (`RETENTION_ANOMALIES_DAYS`). */
   anomalies: 90,
+  /** Registro de personas que cruzan la puerta (bitácora peatonal): el registro; su foto cae con `images`. */
+  pedestrianLog: 90,
   /** Notificaciones (`RETENTION_NOTIFICATIONS_DAYS`). */
   notifications: 90,
   /** Acciones pendientes terminales (`RETENTION_PENDING_ACTIONS_DAYS`). */
@@ -72,7 +80,7 @@ export const RETENTION_RULES: readonly RetentionRule[] = [
   {
     key: 'images',
     data: 'Imágenes',
-    detail: 'Recortes y fotogramas del lector de patentes, y fotos de eventos de seguridad',
+    detail: 'Recortes y fotogramas del lector de patentes, y fotos de eventos de seguridad y del registro de personas',
     action: 'Se borra la imagen; el registro queda sin foto',
     days: RETENTION_DAYS.images,
     from: 'desde la captura',
@@ -116,6 +124,14 @@ export const RETENTION_RULES: readonly RetentionRule[] = [
     action: 'Se borran',
     days: RETENTION_DAYS.anomalies,
     from: 'desde el evento',
+  },
+  {
+    key: 'pedestrianLog',
+    data: 'Registro de personas que cruzan la puerta',
+    detail: 'Hora, dirección (entró o salió) y cámara de cada paso. No incluye nombres ni identifica a la persona',
+    action: 'Se borra',
+    days: RETENTION_DAYS.pedestrianLog,
+    from: 'desde el paso',
   },
   {
     key: 'notifications',

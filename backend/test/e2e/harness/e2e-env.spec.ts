@@ -65,7 +65,7 @@ describe('buildE2eEnv (harness e2e)', () => {
       'MEDIAMTX_AUTH_SECRET',
       'WORKER_MANAGER_URL',
       'WORKER_MANAGER_SECRET',
-      'CLOUDINARY_API_KEY',
+      'R2_ACCESS_KEY_ID',
       'SMTP_USER',
       'SMTP_PASS',
     ]) {

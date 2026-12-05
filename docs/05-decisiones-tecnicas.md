@@ -434,4 +434,74 @@ Las emisiones (texto y dirección) coinciden en los 83 clips de la mañana. Los 
 - ⚠️ El presupuesto vive en memoria: se reinicia con el proceso y no se comparte entre instancias.
 - ⚠️ La foto y el texto de la IA salen a OpenAI: ver [privacidad §9](modulos/privacidad-ley-21719.md).
 
-**Pendiente (fuera de esta decisión).** Horarios por zona, rol de cámara, cascada de IA, bitácora peatonal, correlación con el conserje digital. **Sin interruptor de IA por condominio:** Benjamin decidió (2026-10-28) mantener el análisis encendido como antes; el control es el presupuesto por condominio y el DPA con OpenAI sigue pendiente.
+**Pendiente (fuera de esta decisión).** Horarios por zona, rol de cámara, cascada de IA, correlación con el conserje digital. La bitácora peatonal quedó en [D13](#d13--bitácora-peatonal-línea-de-paso-y-tabla-propia). **Sin interruptor de IA por condominio:** Benjamin decidió (2026-10-28) mantener el análisis encendido como antes; el control es el presupuesto por condominio y el DPA con OpenAI sigue pendiente.
+
+---
+
+## D13 — Bitácora peatonal: línea de paso y tabla propia 🟢 *implementado (2026-12-04, rama `feature/guardian-pedestrian-log`); falta medir con verdad terreno y PR*
+
+**Contexto.** Quien administra el condominio quiere saber cuántas personas entran y salen por una puerta y a qué hora, con una foto de respaldo para auditar. El Guardián ya sigue personas, pero solo emite anomalías (intrusión y merodeo) por `POST /anomalies`: cada una pasa por la IA de visión, consume su presupuesto, se emite por WebSocket y se revisa a mano. Una persona que entra por la puerta de siempre no es una alerta.
+
+**Decisión.**
+- **Línea con sentido, no zona.** La cámara guarda una **línea de paso** (`Camera.guardianPassageLine`, jsonb nullable; `null` = sin bitácora) con la misma forma y validación que `lprSettings.directionLine` (`{from, to, exitSide}`, 0–1, largo ≥ 0,05; `exitSide` = lado que queda afuera). El worker registra un paso cuando el recorrido de una persona cruza el segmento y deduce `entry`/`exit` del lado.
+- **Tabla propia** `pedestrian_passages`, fuera del canal de anomalías: id, `organizationId`, `cameraId`, `direction`, `crossedAt`, `trackId`, `confidence`, `snapshotJpegB64`, `createdAt`. Sin IA, sin WebSocket, sin notificaciones, sin estado de revisión.
+- **`cameraId` = id real (UUID) de la cámara**, con FK `ON DELETE CASCADE`. La ingesta acepta el UUID o el `mountPath` (y el sufijo `_guardia` del worker) pero siempre guarda el UUID: el mountPath cambia al renombrar la cámara y el listado quedaría huérfano. La cámara se resuelve acotada al condominio de la API key; ajena o inexistente = 403, sin guardar.
+- **`timestamptz` en todo** (`crossedAt` y `createdAt`). `anomaly_events.timestamp` es `timestamp` sin zona y desfasa +3 h contra `now()`; no se repite. La ingesta recibe `crossedAt` en milisegundos epoch (entero) y acepta de 24 h atrás a 5 min adelante del reloj del servidor.
+- **Ingesta defensiva.** `POST /pedestrian-passages` con la API key de servicio, DTO estricto (claves desconocidas = 400), snapshot solo JPEG en base64 de hasta 600.000 caracteres, límite de body de **1 MB** (verificado con la key antes de leerlo, como las otras rutas de ingesta) y rate limit **60 pasos por minuto por API key** (`pedestrian-passage-ingest`; el tracker pasó a contar por `key:<keyId>` en las rutas con service key). Un paso pesa hasta ~450 KB y un worker con un bug no debe poder llenar la BD; `/anomalies` y `/detections/plates` no tienen tope propio.
+- **Lectura** con sesión humana, `detections.read` y alcance por condominio (un residente sin `condominium.view-all` no ve nada): `GET /pedestrian-passages` (misma paginación que `/anomalies` y filtros `cameraId`, `direction`, `from`, `to`; sin foto), `GET /pedestrian-passages/stats` y `GET /pedestrian-passages/:id` (con la foto).
+- **Retención** con las variables existentes: la foto a `RETENTION_IMAGES_DAYS` y la fila a `RETENTION_ANOMALIES_DAYS` (ver [privacidad §10](modulos/privacidad-ley-21719.md)).
+- **Despliegue.** Dos migraciones (`AddGuardianPassageLine` y `PedestrianPassages`) que corre `docker-entrypoint.sh` antes de arrancar el servidor. Orden: backend primero, después el worker y el frontend; el worker nuevo contra un backend viejo no manda pasos (no recibe `passageLine`) y el backend nuevo con un worker viejo no recibe ninguno.
+
+**Alternativas descartadas.**
+- **Guardar el paso como anomalía** (`anomalyType: 'passage'`). Reutiliza el endpoint, pero cada paso consumiría el presupuesto de IA y su rate limit, saldría por WebSocket al panel del conserje como si fuera una alerta, entraría al flujo de revisión y a la retención de 90 días, y mandaría la foto de cada persona que entra a OpenAI. Mezclar un registro rutinario con las alertas ensucia las dos cosas.
+- **Zona de entrada y zona de salida** (dos polígonos). Un polígono da presencia, no sentido: el sentido sale de en qué orden se pisan dos zonas, que falla si la persona se detiene o la cámara solo ve una. La línea orientada ya existe para el LPR (D8), tiene su editor y su contrato de geometría.
+- **Contar sin foto.** Más liviano y menos sensible, pero no se puede auditar un conteo dudoso. Se prefirió la foto con retención de 30 días, la misma que las demás imágenes.
+- **Identificar a la persona** (reconocimiento facial, ReID) para no contar dos veces. Descartado como en D11: dato biométrico bajo la Ley 21.719.
+- **`cameraId` varchar sin FK** (como `anomaly_events`). Deja pasos huérfanos al borrar una cámara y obliga a resolver el nombre sin garantía.
+
+**Consecuencias.**
+- ✅ El conteo no depende de OpenAI, no consume presupuesto de IA y no ensucia el feed de alertas.
+- ✅ Una cámara sin línea no cambia de comportamiento.
+- ⚠️ **Es un conteo de cruces, no de personas:** si alguien duda en el umbral puede registrar varios pasos (el worker lo acota con un cooldown por track de 10 s) y dos personas pegadas pueden contar como una. Falta medirlo con verdad terreno.
+- ⚠️ El contador del rate limit vive en la memoria del proceso: se reinicia con él y no se comparte entre instancias.
+- ⚠️ La peor ráfaga que permite el tope (60 pasos/min con fotos de ~450 KB) son unos 27 MB por minuto por condominio; no hay tope diario.
+- ⚠️ La foto de una persona identificable sigue siendo dato personal: ver [privacidad §10](modulos/privacidad-ley-21719.md).
+
+> **Actualización (D14, 2026-12-05):** la foto del paso ya no vive en `pedestrian_passages.snapshotJpegB64` (base64 en la BD) sino en Cloudflare R2 (`snapshotKey`); el tope de la ingesta pasó a 3.000.000 caracteres de base64 y el body de la ruta a 4 MB, y la foto se pide a `GET /pedestrian-passages/:id/snapshot`. Las menciones de arriba a `snapshotJpegB64` y a 600.000 caracteres describen el estado de D13.
+
+---
+
+## D14 — Imágenes y archivos en Cloudflare R2 (bucket privado) 🟢 *implementado (2026-12-05, rama `feature/media-on-r2`); falta PR y el PR posterior que elimina las columnas legacy*
+
+**Contexto.** Las imágenes vivían en cuatro lugares: base64 dentro de la BD (`anomaly_events.snapshotJpegB64`, `pedestrian_passages.snapshotJpegB64`, `plate_detections.meta.snapshot_jpeg_b64`), rutas en el disco del worker (`full_frame_path`), Cloudinary (frames del LPR y fotos de perfil) y reducidas por calidad/tamaño para ahorrar espacio. Eso infla la BD y sus respaldos, deja evidencia en discos sin control de retención y reparte datos personales entre dos terceros.
+
+**Decisión del dueño (no negociable).** *Absolutamente todas* las imágenes o archivos que genere el sistema van a **un bucket privado de Cloudflare R2**. Nada de base64 en la BD, nada en disco, nada en Cloudinary. Toda foto de evidencia se guarda en **HD** (resolución nativa del cuadro, JPEG calidad 90). Contrato compartido por backend, worker y frontend: `contracts/media-storage.json`.
+
+**Decisión de diseño.**
+- **El backend es el único que habla con R2.** El worker sigue enviando las fotos en base64 dentro del POST de ingesta; el backend las valida (JPEG, ≤ 3.000.000 caracteres, si no 400) y las sube. Las credenciales `R2_*` viven solo en el backend.
+- **La BD guarda solo la clave** (`snapshotKey`, `plateCropKey`, `fullFrameKey`, `profilePictureKey`). **La clave nunca sale** en una respuesta HTTP ni en un log; las respuestas traen un booleano (`hasSnapshot`, `hasCrop`, `hasFrame`, `hasProfilePicture`).
+- **Claves opacas, generadas en un único lugar** (`storage/object-keys.ts`): `org/{organizationId}/…/{yyyy}/{mm}/{dd}/{uuid}.jpg` y `users/{userId}/profile/{uuid}.{ext}`. Sin patente ni nombre.
+- **Se sirve por el backend, sin URLs públicas ni presignadas.** Un endpoint por imagen, con la misma autorización y alcance por condominio que el recurso dueño, `Cache-Control: private, no-store` y `nosniff`; un recurso ajeno o sin imagen responde 404. Así el permiso se evalúa en cada lectura y una URL filtrada no da acceso.
+- **Cola de respaldo `media_outbox`.** Si subir a R2 falla o tarda más de 4 s en la ingesta, el registro se guarda igual con su clave y la imagen queda en la tabla (clave, content-type, bytes); un job con backoff la sube y la lectura de esa clave se sirve desde la cola mientras tanto. Una caída de R2 no pierde ni el registro ni la foto. Tope defensivo (2.000 filas / 512 MB): llena, se guarda el registro sin foto y se loguea el error. Es temporal por diseño.
+- **Dos drivers** detrás de `StorageService`: R2 (API S3, `region: 'auto'`, `forcePathStyle`, timeouts y reintentos acotados) y uno local de desarrollo/tests. Las cuatro `R2_*` van todas o ninguna y son obligatorias en producción (el backend no arranca sin ellas).
+- **Retención:** la aplica el backend (borra el objeto y luego limpia la clave; si el borrado remoto falla conserva la clave para reintentar). El **lifecycle del bucket** (borrar bajo `org/` a los 120 días) es solo una red de seguridad para huérfanos, no la política.
+- **Traspaso idempotente** (`media-backfill`): al arrancar, en lotes chicos y sin bloquear, mueve a R2 lo existente (base64 de anomalías, pasos y recortes de patente; fotos de perfil descargándolas de Cloudinary por HTTPS) y deja el origen en null; limpia `full_frame_path` (ruta local sin archivo accesible). Es seguro correrlo dos veces y con varias instancias (UPDATE condicionado; el que pierde borra su objeto). Durante la transición las lecturas siguen sirviendo lo que aún esté en la columna legacy.
+- **Sin caché de navegador (`Cache-Control: private, no-store`).** Con `max-age` el navegador serviría una foto a OTRO usuario que inicie sesión en el mismo equipo (PC de conserjería compartido) o tras una revocación/supresión, sin consultar al backend. El frontend guarda el Blob en memoria. Si el cliente corta la descarga, el stream de R2 se destruye (no deja sockets del pool ocupados).
+- **La subida a R2 no retrasa la apertura del portón.** La ingesta asigna las claves, persiste y decide el acceso SIN esperar a R2; la subida corre en paralelo/segundo plano (si falla o tarda, a la cola de respaldo; si ni la cola la acepta, la fila suelta la clave). En anomalías y pasos, la subida arranca tras guardar la fila. Un reinicio del proceso con una subida en vuelo puede dejar una clave sin objeto (404; el lifecycle del bucket cubre huérfanos).
+- **Borrados condicionados a la clave leída (sin huérfanos por carreras).** Todo UPDATE/DELETE que vacía o elimina una clave exige `IS NOT DISTINCT FROM <clave leída>` por fila (retención, supresión, anonimización de detecciones, baja de usuario bajo el lock de la fila, subida/borrado de foto de perfil); si la fila cambió entretanto no se da por limpia y se relee (rondas acotadas) o queda para el siguiente barrido. La supresión anula la imagen legacy en el MISMO UPDATE que da la fila por suprimida, y el traspaso solo actúa sobre filas "vivas" (no anonimizadas) y, si pierde, borra el objeto recién subido. El drenador de la cola confirma con `DELETE` que su fila seguía en la cola; si no, borra el objeto que acaba de subir.
+- **Cloudinary se retira del backend** (módulo, dependencia y variables `CLOUDINARY_*`). Solo queda la descarga HTTPS de fotos de perfil viejas en el traspaso, limitada a `res.cloudinary.com`.
+
+**Alternativas descartadas.**
+- **URLs presignadas o bucket público.** Evitan pasar los bytes por el backend, pero sacan la autorización del sistema (una URL filtrada sigue valiendo) y obligarían a exponer claves.
+- **Que el worker suba directo a R2.** Repartiría las credenciales por los equipos del condominio y duplicaría validación y manejo de fallos. El backend ya es el punto con la API key de servicio, el condominio verificado y la retención.
+- **Dejar base64 en la BD y solo mover lo "pesado".** Contradice la decisión del dueño y deja datos personales en los respaldos de la BD.
+- **Reducir calidad/tamaño para ahorrar espacio.** Descartado: la evidencia es HD, JPEG calidad 90.
+
+**Consecuencias.**
+- ✅ La BD vuelve a ser liviana; el borrado de imágenes es borrar objetos, verificable.
+- ✅ Una caída de R2 degrada (cola) pero no pierde datos.
+- ⚠️ **Hay un tercero más con datos personales:** Cloudflare es ahora encargado de almacenamiento de las imágenes de CCTV, patentes, bitácora peatonal (que antes no salía del backend) y fotos de perfil. Falta que el dueño defina la **jurisdicción/región del bucket** y revise el DPA de Cloudflare (ver [privacidad §8](modulos/privacidad-ley-21719.md)).
+- ⚠️ Cada lectura de imagen pasa por el backend (ancho de banda y CPU del VPS); el caché privado de 5 min lo mitiga.
+- ⚠️ La bitácora peatonal y las imágenes de patentes ahora quedan en el bucket hasta que el backend las borre (30 días) o venza el lifecycle (120 días).
+- 🧹 **Pendiente (PR posterior):** eliminar las columnas legacy (`snapshotJpegB64`, `meta.snapshot_jpeg_b64`, `full_frame_path`, `user.profilePicture`) y el módulo de traspaso cuando no quede trabajo en producción.
+- 🧹 **Limpieza manual:** las imágenes que ya estaban en Cloudinary (frames del LPR y fotos de perfil) **no se borran automáticamente**; hay que eliminarlas desde la consola de Cloudinary una vez confirmado el traspaso, y revocar la API key.

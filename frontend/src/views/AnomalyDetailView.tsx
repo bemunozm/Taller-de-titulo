@@ -40,7 +40,9 @@ import {
 } from '@/helpers/anomaly'
 import { saveBlobAsFile } from '@/helpers/download'
 import { ApiError } from '@/helpers/httpErrors'
-import { anomalyTypeLabel, toJpegDataUrl } from '@/helpers/securityAlerts'
+import { anomalySnapshotPath } from '@/helpers/mediaPaths'
+import { anomalyTypeLabel } from '@/helpers/securityAlerts'
+import { AuthenticatedImage } from '@/components/media/AuthenticatedImage'
 import { usePermissions } from '@/hooks/usePermissions'
 import { ANOMALY_NOTE_MAX_LENGTH, type AnomalyEvent } from '@/types/anomaly'
 
@@ -199,9 +201,10 @@ export default function AnomalyDetailView() {
     mutationFn: ({ action, note }: { action: AnomalyStatusAction; note: string }) =>
       updateAnomalyStatus(id, action.target, note),
     onSuccess: (updated, { action }) => {
-      // La respuesta no trae la foto: se conserva la del detalle ya cargado.
+      // Cambiar el estado no agrega ni quita la foto: se conserva el flag del detalle ya
+      // cargado (la respuesta del PATCH podría no traerlo y quedaría en `false`).
       queryClient.setQueryData<AnomalyEvent>(['anomalies', 'detail', id], (previous) =>
-        previous ? { ...previous, ...updated, snapshotJpegB64: previous.snapshotJpegB64 } : updated,
+        previous ? { ...previous, ...updated, hasSnapshot: previous.hasSnapshot } : updated,
       )
       void queryClient.invalidateQueries({ queryKey: ['anomalies', 'list'] })
       toast.success(action.toastMessage)
@@ -227,7 +230,7 @@ export default function AnomalyDetailView() {
   }
 
   const severity = anomalySeverity(anomaly.suspicionLevel)
-  const imageSrc = toJpegDataUrl(anomaly.snapshotJpegB64)
+  const snapshotPath = anomalySnapshotPath(anomaly)
   const when = formatTimestamp(anomaly.timestamp)
   const duration = formatAnomalyDuration(anomaly.durationSeconds)
   const typeLabel = anomalyTypeLabel(anomaly.anomalyType)
@@ -330,18 +333,13 @@ export default function AnomalyDetailView() {
               <Subheading id="anomaly-evidence">Evidencia</Subheading>
             </div>
             <div className="p-6">
-              {imageSrc ? (
-                <img
-                  src={imageSrc}
-                  alt={`Captura de la anomalía en ${cameraName || 'la cámara'}`}
-                  className="h-auto w-full rounded-lg border border-zinc-200 bg-zinc-950 object-contain dark:border-zinc-700"
-                />
-              ) : (
-                <div className="rounded-lg border-2 border-dashed border-zinc-300 bg-zinc-100 p-12 text-center dark:border-zinc-700 dark:bg-zinc-800">
-                  <p className="text-sm font-medium text-zinc-600 dark:text-zinc-400">No hay imagen disponible</p>
-                  <p className="text-xs text-zinc-500">Este evento se registró sin captura</p>
-                </div>
-              )}
+              <AuthenticatedImage
+                path={snapshotPath}
+                alt={`Captura de la anomalía en ${cameraName || 'la cámara'}`}
+                className="h-auto w-full rounded-lg border border-zinc-200 bg-zinc-950 object-contain dark:border-zinc-700"
+                placeholderClassName="p-12"
+                emptyMessage="No hay imagen disponible. Este evento se registró sin captura."
+              />
             </div>
           </section>
 

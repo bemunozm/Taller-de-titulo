@@ -8,6 +8,8 @@ import {
 import type { AnomalyAiStatus, AnomalyStatus } from '../anomaly-status';
 
 @Entity('anomaly_events')
+// Índice parcial del barrido de imágenes (migración MediaRetentionIndexes).
+@Index('IDX_anomaly_events_with_snapshot', { synchronize: false })
 @Index('IDX_anomaly_events_org_status_timestamp', [
   'organizationId',
   'status',
@@ -34,8 +36,19 @@ export class AnomalyEvent {
   @Column({ type: 'float' })
   confidence: number;
 
+  // Clave del cuadro completo anotado en Cloudflare R2 (contracts/media-storage.json).
+  // La clave NUNCA sale en una respuesta HTTP: la imagen se pide a
+  // `GET /anomalies/:id/snapshot`.
+  @Column({ type: 'varchar', length: 512, nullable: true })
+  snapshotKey: string | null;
+
+  /**
+   * @deprecated LEGACY: ya no se escribe. El traspaso (media-backfill) mueve su
+   * contenido a R2 y la deja en null; mientras tanto las lecturas la siguen
+   * sirviendo. Se elimina en un PR posterior.
+   */
   @Column({ type: 'text', nullable: true })
-  snapshotJpegB64: string;
+  snapshotJpegB64: string | null;
 
   @Column({ type: 'int', nullable: true })
   durationSeconds: number;

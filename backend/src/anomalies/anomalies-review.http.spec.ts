@@ -16,6 +16,7 @@ import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { ServiceApiKeyGuard } from '../auth/guards/service-api-key.guard';
 import { TenantInterceptor } from '../common/tenant/tenant.interceptor';
 import { User } from '../users/entities/user.entity';
+import type { MediaService } from '../storage/media.service';
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
@@ -70,6 +71,7 @@ function makeRows(): AnomalyEvent[] {
     suspicionLevel: 'MEDIUM',
     aiReasoning: 'Sin evaluación de IA',
     snapshotJpegB64: SNAPSHOT,
+    snapshotKey: null,
     status: 'open',
     resolvedById: null,
     resolvedAt: null,
@@ -184,6 +186,7 @@ describe('GET /anomalies y PATCH /anomalies/:id/status (HTTP)', () => {
       {} as Repository<Camera>,
       {} as VisionAnalysisService,
       { sendToOrganizationSecurity } as unknown as NotificationsGateway,
+      {} as MediaService,
       {
         findOne: ({ where }: { where: { id: string } }) =>
           Promise.resolve({ id: where.id, name: `Nombre de ${where.id}` }),
@@ -283,6 +286,7 @@ describe('GET /anomalies y PATCH /anomalies/:id/status (HTTP)', () => {
       ]);
       for (const item of result.items) {
         expect(item).not.toHaveProperty('snapshotJpegB64');
+        expect(item).not.toHaveProperty('snapshotKey');
         expect(item).toEqual(
           expect.objectContaining({ status: 'open', aiStatus: 'done' }),
         );
@@ -365,6 +369,7 @@ describe('GET /anomalies y PATCH /anomalies/:id/status (HTTP)', () => {
         expect.any(String),
       );
       expect(body).not.toHaveProperty('snapshotJpegB64');
+      expect(body).not.toHaveProperty('snapshotKey');
     });
 
     it('volver a open limpia resolvedAt/resolvedById', async () => {
@@ -432,16 +437,16 @@ describe('GET /anomalies y PATCH /anomalies/:id/status (HTTP)', () => {
       await patch('no-es-uuid', { status: 'reviewed' }, 'admin-a').expect(400);
     });
 
-    it('no choca con GET /anomalies/:id (el detalle sigue devolviendo la foto)', async () => {
+    it('no choca con GET /anomalies/:id (el detalle responde hasSnapshot, sin la imagen)', async () => {
       const body: unknown = (
         await request(httpServer())
           .get(`/api/v1/anomalies/${ANOMALY_A1}`)
           .set('Cookie', 'session=admin-a')
           .expect(200)
       ).body;
-      expect(body).toEqual(
-        expect.objectContaining({ snapshotJpegB64: SNAPSHOT }),
-      );
+      expect(body).toEqual(expect.objectContaining({ hasSnapshot: true }));
+      expect(body).not.toHaveProperty('snapshotJpegB64');
+      expect(body).not.toHaveProperty('snapshotKey');
     });
   });
 });

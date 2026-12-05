@@ -25,15 +25,29 @@ Reglas:
   perdió otro hace <= 5 s hereda su `first_seen`, su tiempo acumulado en zona,
   sus aciertos y sus cooldowns (el merodeo no vuelve a cero con el cambio de id).
 * Toda la memoria (tracks, cooldowns por zona) se purga junta y acotada por TTL.
+* Bitácora peatonal (opcional, `set_passage_line`): independiente de las zonas. Cuando
+  los pies de un track cruzan la línea de paso se emite un `PassageDecision` con la
+  dirección (`entry`/`exit`); NO es una anomalía y no pasa por `update()`'s retorno
+  (se retira con `take_passages()`). Ver `_update_passage` para la regla exacta.
+  El paso NO se entrega al instante: queda pendiente una ventana corta
+  (`pass_photo_window_seconds`) en la que se sigue a esa persona y el motor avisa
+  (`take_passage_events()`) cuál es el mejor cuadro para la foto; al cerrar la ventana
+  emite `ready`. El motor es puro: no ve píxeles, solo cajas.
 """
 import math
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from lpr.utils.direction import (
+    DirectionLine,
+    detect_line_crossing,
+    margin_pixels,
+    signed_exit_distance,
+)
 from lpr.utils.zones import point_in_polygon, polygon_to_pixels, valid_polygons
 
 ANOMALY_INTRUSION = 'intrusion'
@@ -133,6 +147,29 @@ class GuardianConfig:
     relink_factor: float = 1.0              # en altos de caja
     track_ttl: float = 30.0                 # un track no visto se olvida
     max_tracks: int = 256                   # tope duro de memoria
+    # Escala de `min_hits` cuando se muestrea más rápido que la base (cámara con línea de
+    # paso a 5 fps): `min_hits` está pensado en cuadros a la cadencia base y N aciertos abarcan
+    # N-1 intervalos, así que a 5x se piden (min_hits-1)*5+1 cuadros: el mismo tiempo de
+    # estabilidad (3 aciertos a 1 fps = 2 s; 11 aciertos a 5 fps = 2 s).
+    hits_scale: float = 1.0
+    # --- Bitácora peatonal (línea de paso)
+    pass_cooldown: float = 10.0             # s entre pasos de UN mismo track (persona parada/oscilando)
+    pass_min_hits: int = 2                  # un cruce necesita al menos un punto confiable a cada lado
+    pass_min_conf: float = 0.30             # cajas más inciertas no cuentan como punto confiable
+    pass_max_gap_seconds: float = 6.0       # sin ver al track más que esto, el cruce no es continuo
+    # Salto máximo plausible del pie entre dos puntos confiables: altos de caja por
+    # (base + velocidad * segundos). Una caja que "teletransporta" no cruzó.
+    pass_jump_base: float = 1.0
+    pass_jump_speed: float = 3.0
+    # Ventana tras el cruce en la que se busca el mejor cuadro para la foto, y tope de
+    # pasos pendientes a la vez (si se supera, el más antiguo se cierra ya).
+    pass_photo_window_seconds: float = 1.5
+    pass_max_pending: int = 4
+
+    @property
+    def required_hits(self) -> int:
+        """Aciertos para confiar en un track (anomalías), ya escalados al muestreo."""
+        return max(self.min_hits, int(round((self.min_hits - 1) * max(1.0, self.hits_scale))) + 1)
 
     def zone_cooldown_for(self, kind: str) -> float:
         return self.loitering_zone_cooldown if kind == ANOMALY_LOITERING else self.intrusion_zone_cooldown
@@ -149,6 +186,85 @@ class AnomalyDecision:
     emitted_at: float = 0.0   # `now` de la emisión (lo usa `forget_emission`)
 
 
+@dataclass(frozen=True)
+class PassageDecision:
+    """Un paso por la línea de la bitácora peatonal (no es una anomalía)."""
+    direction: str            # 'entry' | 'exit'
+    track_id: int
+    bbox: BBox
+    conf: float
+    crossed_at: float         # `now` del cuadro del cruce (mismo reloj que `update`)
+    passage_id: int = 0       # correlaciona los eventos de foto de este paso
+
+
+@dataclass(frozen=True)
+class PassageEvent:
+    """Aviso del motor sobre la foto de un paso pendiente.
+
+    * `candidate`: este cuadro es (hasta ahora) el mejor de la ventana; el llamador guarda
+      una copia del cuadro con `bbox`/`conf` de la persona y descarta la anterior.
+    * `ready`: la ventana cerró (o se vació por tope / apagado): enviar el paso con la
+      mejor foto guardada."""
+    kind: str                 # 'candidate' | 'ready'
+    decision: PassageDecision
+    bbox: BBox = (0.0, 0.0, 0.0, 0.0)
+    conf: float = 0.0
+
+
+@dataclass
+class _PendingPassage:
+    decision: PassageDecision
+    track_id: int             # id ACTUAL del track (el re-enlace lo cambia)
+    deadline: float
+    best: Optional[Tuple[int, float]] = None   # (tier, tamaño*confianza) del mejor cuadro
+
+
+# Una caja con más de esta fracción de su área tapada por OTRA persona cuenta como tapada.
+PHOTO_OCCLUSION_FRACTION = 0.30
+# El borde del cuadro: una caja a <= esto de él se considera cortada.
+PHOTO_EDGE_PX = 2.0
+# Un candidato reemplaza al mejor solo si lo supera por este factor (evita copiar cuadros por ruido).
+PHOTO_IMPROVEMENT = 1.05
+MAX_PENDING_EVENTS = 256
+
+
+def photo_quality(bbox: BBox, conf: float, others: Sequence[BBox], frame_wh: FrameWH) -> Tuple[int, float]:
+    """Calidad de un cuadro para la foto de un paso: `(nivel, tamaño*confianza)`.
+
+    nivel = 2 si la caja está completa (no toca el borde del cuadro) y no la tapa otra
+    persona (> 30 % de su área bajo otra caja); 1 si falla una de las dos; 0 si fallan ambas.
+    Dentro del mismo nivel manda alto de caja * confianza: la persona más cerca de la cámara
+    (más píxeles) y de la que el detector está más seguro (una persona tapada por la reja
+    o una puerta baja su confianza). El nivel gana siempre: una caja enorme pero cortada o
+    tapada no supera a una completa y libre."""
+    w, h = frame_wh
+    x1, y1, x2, y2 = bbox
+    complete = x1 > PHOTO_EDGE_PX and y1 > PHOTO_EDGE_PX and x2 < w - PHOTO_EDGE_PX and y2 < h - PHOTO_EDGE_PX
+    area = max(1.0, (x2 - x1) * (y2 - y1))
+    covered = False
+    for ox1, oy1, ox2, oy2 in others:
+        inter = max(0.0, min(x2, ox2) - max(x1, ox1)) * max(0.0, min(y2, oy2) - max(y1, oy1))
+        if inter / area > PHOTO_OCCLUSION_FRACTION:
+            covered = True
+            break
+    return int(complete) + int(not covered), max(0.0, y2 - y1) * max(0.0, conf)
+
+
+def _photo_improves(new: Tuple[int, float], old: Tuple[int, float]) -> bool:
+    if new[0] != old[0]:
+        return new[0] > old[0]
+    return new[1] > old[1] * PHOTO_IMPROVEMENT
+
+
+@dataclass(frozen=True)
+class _PassPoint:
+    """Último punto confiable de los pies de un track (para el cruce incremental)."""
+    t: float
+    x: float
+    y: float
+    h: float                  # alto de la caja en ese cuadro (escala de la persona)
+
+
 @dataclass
 class _Track:
     first_seen: float
@@ -158,6 +274,9 @@ class _Track:
     in_zone: Dict[int, float] = field(default_factory=dict)         # zona -> segundos acumulados
     last_in_zone: Dict[int, float] = field(default_factory=dict)    # zona -> último instante dentro
     emitted: Dict[str, float] = field(default_factory=dict)         # tipo -> último aviso
+    anchor: Optional[_PassPoint] = None      # último pie confiable (bitácora peatonal)
+    last_pass: float = -math.inf             # instante del último paso emitido
+    pass_prev_anchor: Optional[_PassPoint] = None   # ancla previa al último paso (para `forget_passage`)
 
 
 @dataclass
@@ -224,6 +343,119 @@ class GuardianRules:
         self._zoneset = _ZoneSet(())
         self._tracks: Dict[int, _Track] = {}
         self._zone_alerts: Dict[Tuple[int, str], _ZoneAlert] = {}
+        self._passage_line: Optional[DirectionLine] = None
+        self._passages: List[PassageDecision] = []
+        self._pending: Dict[int, _PendingPassage] = {}      # passage_id -> ventana de foto abierta
+        self._events: List[PassageEvent] = []
+        self._next_passage_id = 1
+
+    # -- línea de paso y muestreo --------------------------------------
+    @property
+    def passage_line(self) -> Optional[DirectionLine]:
+        return self._passage_line
+
+    def set_passage_line(self, line: Optional[DirectionLine]) -> bool:
+        """Fija (o quita con None) la línea de paso. Idéntica = no-op (el refetch no
+        debe reiniciar el estado); si cambia, las anclas se descartan porque el "lado"
+        ya no significa lo mismo. Devuelve True si hubo cambio."""
+        with self._lock:
+            if line == self._passage_line:
+                return False
+            self._passage_line = line
+            for tr in self._tracks.values():
+                tr.anchor = None
+                tr.pass_prev_anchor = None
+            return True
+
+    def set_sampling_scale(self, scale: float) -> bool:
+        """Cuánto más rápido que la cadencia base se muestrea (>= 1). Solo escala
+        `min_hits`; todo lo demás ya está en segundos. True si hubo cambio."""
+        scale = max(1.0, float(scale)) if math.isfinite(scale) else 1.0
+        with self._lock:
+            if scale == self.config.hits_scale:
+                return False
+            self.config = replace(self.config, hits_scale=scale)
+            return True
+
+    def take_passages(self) -> List[PassageDecision]:
+        """Pasos emitidos por el último `update` (se vacía al leer)."""
+        with self._lock:
+            out, self._passages = self._passages, []
+            return out
+
+    def take_passage_events(self) -> List[PassageEvent]:
+        """Eventos de foto desde la última lectura (se vacía al leer)."""
+        with self._lock:
+            out, self._events = self._events, []
+            return out
+
+    def flush_passages(self) -> None:
+        """Cierra YA todas las ventanas abiertas (apagado, cámara deshabilitada): cada paso
+        pendiente queda como evento `ready` para enviarse con su mejor foto hasta ahora."""
+        with self._lock:
+            for pid in list(self._pending):
+                self._close_pending(pid)
+
+    @property
+    def pending_passages(self) -> int:
+        return len(self._pending)
+
+    def forget_passage(self, decision: PassageDecision) -> None:
+        """El paso NO llegó al backend: devuelve el cooldown del track y su ancla previa
+        al cruce, para que (si la persona sigue a la vista y a <= `pass_max_gap_seconds` de
+        esa ancla) un cuadro posterior lo vuelva a detectar. Es un reintento por
+        RE-DETECCIÓN, no una reenvío: el `crossedAt` del reintento es el instante de la
+        nueva detección, y si la persona ya no está el paso se pierde. Se busca el track por
+        el instante del cruce (su id pudo cambiar por re-enlace durante la ventana de foto)."""
+        with self._lock:
+            for tr in self._tracks.values():
+                if tr.last_pass == decision.crossed_at:
+                    tr.last_pass = -math.inf
+                    tr.anchor = tr.pass_prev_anchor
+                    tr.pass_prev_anchor = None
+                    return
+
+    # -- ventana de foto de los pasos ----------------------------------
+    def _open_pending(self, decision: PassageDecision) -> None:
+        cfg = self.config
+        while self._pending and len(self._pending) >= max(1, cfg.pass_max_pending):
+            self._close_pending(next(iter(self._pending)))   # el más antiguo, ya
+        self._pending[decision.passage_id] = _PendingPassage(
+            decision=decision, track_id=decision.track_id,
+            deadline=decision.crossed_at + max(0.0, cfg.pass_photo_window_seconds))
+
+    def _close_pending(self, passage_id: int) -> None:
+        pending = self._pending.pop(passage_id, None)
+        if pending is not None:
+            self._emit(PassageEvent('ready', pending.decision))
+
+    def _emit(self, event: PassageEvent) -> None:
+        self._events.append(event)
+        if len(self._events) > MAX_PENDING_EVENTS:   # nadie los lee: no crecer sin límite
+            del self._events[: len(self._events) - MAX_PENDING_EVENTS]
+
+    def _follow_relink(self, old_id: int, new_id: int) -> None:
+        """El re-enlace hereda el estado de `old_id` en `new_id`: la ventana sigue a la misma persona."""
+        for pending in self._pending.values():
+            if pending.track_id == old_id:
+                pending.track_id = new_id
+
+    def _update_photo_candidates(self, now: float, dets: List[Detection], frame_wh: FrameWH) -> None:
+        for pending in self._pending.values():
+            if now > pending.deadline:
+                continue
+            det = next((d for d in dets if d[0] == pending.track_id), None)
+            if det is None:
+                continue
+            others = [d[1] for d in dets if d[0] != det[0]]
+            quality = photo_quality(det[1], det[2], others, frame_wh)
+            if pending.best is None or _photo_improves(quality, pending.best):
+                pending.best = quality
+                self._emit(PassageEvent('candidate', pending.decision, bbox=det[1], conf=det[2]))
+
+    def _close_due_passages(self, now: float) -> None:
+        for pid in [p for p, pend in self._pending.items() if now >= pend.deadline]:
+            self._close_pending(pid)
 
     # -- zonas ---------------------------------------------------------
     @property
@@ -266,6 +498,7 @@ class GuardianRules:
             self._tracks = dict(keep)
         for key in [k for k, za in self._zone_alerts.items() if now - za.ts > cfg.zone_cooldown_for(k[1])]:
             del self._zone_alerts[key]
+        self._close_due_passages(now)
 
     def forget_emission(self, decision: AnomalyDecision) -> None:
         """El aviso NO llegó al backend: borra el cooldown del track y la supresión
@@ -284,12 +517,14 @@ class GuardianRules:
     # -- núcleo --------------------------------------------------------
     def update(self, now: float, detections: Iterable[Detection], frame_wh: FrameWH) -> List[AnomalyDecision]:
         with self._lock:
+            self._passages = []
             dets = _normalize_detections(detections)
             self._relink(now, dets)
             decisions: List[AnomalyDecision] = []
             for tid, bbox, conf in dets:
                 decision = self._evaluate(now, tid, bbox, conf, frame_wh)
                 decisions.extend(decision)
+            self._update_photo_candidates(now, dets, frame_wh)
             self._purge(now)
             return decisions
 
@@ -314,6 +549,7 @@ class GuardianRules:
                     best, best_dist = old, dist
             if best is not None:
                 self._tracks[tid] = self._tracks.pop(best)  # hereda todo (first_seen, hits, cooldowns)
+                self._follow_relink(best, tid)
                 lost.remove(best)
                 if not lost:
                     return
@@ -328,7 +564,9 @@ class GuardianRules:
         tr.last_seen = now
         tr.hits += 1
         tr.bbox = bbox
-        stable = tr.hits >= cfg.min_hits
+        stable = tr.hits >= cfg.required_hits
+        if self._passage_line is not None:
+            self._update_passage(now, tid, tr, bbox, conf, frame_wh)
 
         zoneset = self._zoneset
         zones = zoneset.zones
@@ -350,8 +588,11 @@ class GuardianRules:
         # -- merodeo
         if stable:
             if not zones:
+                # Sin zonas, "mucho tiempo en el cuadro" es merodeo SOLO si la cámara no es
+                # de bitácora: en una cámara de puerta con línea de paso cualquiera que
+                # espere o entre/salga lo dispararía.
                 elapsed = now - tr.first_seen
-                if elapsed > cfg.default_loiter_seconds:
+                if self._passage_line is None and elapsed > cfg.default_loiter_seconds:
                     d = self._try_emit(now, tid, tr, bbox, conf, ANOMALY_LOITERING, -1, elapsed,
                                        cfg.loitering_track_cooldown)
                     if d:
@@ -366,6 +607,53 @@ class GuardianRules:
                             out.append(d)
                         break
         return out
+
+    def _update_passage(self, now: float, tid: int, tr: _Track, bbox: BBox, conf: float,
+                        frame_wh: FrameWH) -> None:
+        """Regla de cruce de la bitácora (incremental, un punto por cuadro).
+
+        Punto = pies (centro del borde inferior de la caja). Solo cuenta como "confiable" si
+        la caja tiene confianza >= `pass_min_conf` y el punto queda a >= 2 % de la diagonal de
+        la recta (margen de `direction.py`): la banda de ruido nunca cambia de lado. Cada
+        punto confiable reemplaza al ancla del track; hay PASO cuando el tramo ancla -> punto
+        nuevo cruza el SEGMENTO (`detect_line_crossing` con 2 puntos: lado opuesto, dentro de
+        los extremos + tolerancia) y además:
+          * hay continuidad: el ancla tiene <= `pass_max_gap_seconds`;
+          * el salto es plausible: <= alto de caja * (base + velocidad * dt);
+          * el track tiene >= `pass_min_hits` aciertos;
+          * pasó el cooldown del track (`pass_cooldown`).
+        El ancla se actualiza siempre, también durante el cooldown: así quien vuelve a cruzar
+        pasado el cooldown se mide desde el lado donde realmente está. Quien aparece ya del
+        otro lado (o en la banda de ruido) no tiene ancla previa: no hay paso."""
+        cfg = self.config
+        if conf < cfg.pass_min_conf:
+            return
+        w, h = frame_wh
+        x, y = (bbox[0] + bbox[2]) / 2.0, bbox[3]
+        if abs(signed_exit_distance(self._passage_line, x, y, w, h)) < margin_pixels(w, h):
+            return
+        point = _PassPoint(t=now, x=x, y=y, h=_height(bbox))
+        prev, tr.anchor = tr.anchor, point
+        if prev is None or tr.hits < cfg.pass_min_hits:
+            return
+        gap = now - prev.t
+        if not 0.0 < gap <= cfg.pass_max_gap_seconds:
+            return
+        direction = detect_line_crossing([(prev.t, prev.x, prev.y), (now, x, y)],
+                                         self._passage_line, w, h)
+        if direction is None:
+            return
+        if _distance((prev.x, prev.y), (x, y)) > max(point.h, prev.h) * (cfg.pass_jump_base + cfg.pass_jump_speed * gap):
+            return  # la caja saltó (cambio de id, ruido): no es una persona caminando
+        if now - tr.last_pass < cfg.pass_cooldown:
+            return
+        tr.last_pass = now
+        tr.pass_prev_anchor = prev
+        decision = PassageDecision(direction=direction, track_id=tid, bbox=bbox, conf=conf,
+                                   crossed_at=now, passage_id=self._next_passage_id)
+        self._next_passage_id += 1
+        self._passages.append(decision)
+        self._open_pending(decision)   # el cuadro del cruce es el primer candidato (ver update)
 
     def _accumulate(self, now: float, tr: _Track, inside: List[int]) -> None:
         """Suma el tiempo entre frames consecutivos dentro de cada zona. Un hueco
@@ -436,6 +724,25 @@ class LegacyRules:
 
     def forget_emission(self, decision: AnomalyDecision) -> None:
         self._emitted.pop(f'{decision.type}_{decision.track_id}', None)
+
+    # La bitácora peatonal no existe en las reglas anteriores (mismo API, sin efecto).
+    def set_passage_line(self, line: Optional[DirectionLine]) -> bool:
+        return False
+
+    def set_sampling_scale(self, scale: float) -> bool:
+        return False
+
+    def take_passages(self) -> List[PassageDecision]:
+        return []
+
+    def take_passage_events(self) -> List[PassageEvent]:
+        return []
+
+    def flush_passages(self) -> None:
+        return None
+
+    def forget_passage(self, decision: PassageDecision) -> None:
+        return None
 
     def purge(self, now: float) -> None:
         for tid in [t for t, s in self._sightings.items() if now - s['last_seen'] > self.SIGHTING_TTL]:

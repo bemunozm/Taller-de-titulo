@@ -149,9 +149,10 @@ def _unregister(client, camera_id):
 
 def test_start_host_process_builds_expected_entry(tmp_path, monkeypatch):
     monkeypatch.setattr(mgr, 'LOG_DIR', tmp_path)
-    monkeypatch.setattr(mgr.settings, 'LPR_INFERENCE_THREADS', 3)
+    monkeypatch.setattr(mgr.settings, 'LPR_INFERENCE_THREADS', 2)
+    monkeypatch.setattr(mgr.settings, 'LPR_GUARDIAN_INFERENCE_THREADS', 3)
     monkeypatch.setattr(mgr.settings, 'LPR_HOST_CONTROL_PORT_BASE', 8100)
-    for var in mgr.THREAD_ENV_VARS:
+    for var in (*mgr.THREAD_ENV_VARS, *mgr.OMP_ENV_DEFAULTS):
         monkeypatch.delenv(var, raising=False)
     captured = {}
 
@@ -167,7 +168,9 @@ def test_start_host_process_builds_expected_entry(tmp_path, monkeypatch):
         # el token viaja por el entorno (no por argv, que `ps` muestra) y es efimero
         assert captured['env'][mgr.CONTROL_TOKEN_ENV] == info['token'] and len(info['token']) >= 32
         assert all(info['token'] not in part for part in captured['cmd'])
+        # El Guardian toma sus propios hilos (aloja hasta ~10 camaras), no los del modo patente.
         assert all(captured['env'][var] == '3' for var in mgr.THREAD_ENV_VARS)
+        assert captured['env']['OMP_WAIT_POLICY'] == 'passive'
         assert info['status'] == 'running' and info['restarts'] == 0 and info['mode'] == 'guardia'
         assert info['synced'] is False
         assert (tmp_path / 'worker_host_guardia.bootstrap.log').exists()

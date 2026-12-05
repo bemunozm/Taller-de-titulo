@@ -1,10 +1,8 @@
 import logging
 import signal
 import time
-import os
 import re
 import sys
-import json
 import cv2
 from typing import Optional
 import concurrent.futures
@@ -13,18 +11,20 @@ import numpy as np
 from pathlib import Path
 
 from lpr.detector.yolo_detector import Detection
-from lpr.utils.images import frame_to_pil, pil_to_base64
+from lpr.utils.images import encode_evidence_b64, frame_to_pil
 from lpr.utils.capture import reconnect_capture
 from lpr.ocr.fast_ocr_adapter import FastPlateOCR
 from lpr.processor.pipeline import STATUS_SHAPE_REJECTED, make_tracker, process_frame, wants_vehicle_tracking
 from lpr.processor.plate_tracker import PlateEmission
 from lpr.processor.vehicle_tracker import VehicleTracker
-from lpr.storage.fs_storage import save_image_pil
 from lpr.api.client import consumes_dedupe, fetch_camera_json, is_success, post_event
 from lpr.processor.rules import analyze_char_confidences
 from lpr.settings import apply_camera_settings, settings
 from lpr.utils.pii import mask_plate
-from lpr.utils.rest_mode import ChangeDetector, MotionGate, RestController, derive_substream_url, format_rest_report
+from lpr.utils.rest_mode import (
+    ChangeDetector, LatencyEstimator, MotionGate, RestController, catchup_frame_count, catchup_wait_budget,
+    derive_substream_url, format_rest_report,
+)
 from lpr.utils.sampling import FrameScheduler
 from lpr.utils.throughput import ThroughputMeter, format_report
 
@@ -46,8 +46,16 @@ _TRACKER_FIELDS = ('confirm_reads', 'direction', 'track_max_gap_seconds')
 # Modo reposo: un hueco de reposo mayor se comprime a esto en el reloj del pipeline
 # (los vehiculos estacionados en la zona conservan su id y no se vuelven a emitir).
 REST_CLOCK_BRIDGE_SECONDS = 1.0
-# Espera maxima por el cuadro en curso al volcar cuadros del anillo (catch-up).
-REST_CATCHUP_WAIT_SECONDS = 10.0
+# Tope duro de la espera por el cuadro en curso al volcar cuadros del anillo (catch-up).
+# La espera real la acota ademas el atraso del cursor respecto del anillo
+# (`catchup_wait_budget`): nunca se bloquea a costa de quedarse atras del vivo.
+REST_CATCHUP_WAIT_SECONDS = 3.0
+# Latencia supuesta del pipeline mientras no hay ninguna medida (primer cuadro tras arrancar).
+REST_CATCHUP_DEFAULT_LATENCY = 0.5
+# La ventana idle no baja de este multiplo de (latencia del pipeline + intervalo de muestreo):
+# la evidencia del HD llega una vez por cuadro procesado; con 2 se tolera un cuadro perdido.
+REST_IDLE_LATENCY_FACTOR = 2.0
+REST_IDLE_FLOOR_MAX_SECONDS = 60.0
 
 
 class _RestRuntime:
@@ -105,20 +113,27 @@ class LprWorker:
             # fallback a un executor simple si ocurre algo
             self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.processing_future = None
+        # Exclusion mutua entre procesar un cuadro (`_process_frame`) y liberar los
+        # pendientes (`flush_pending`): ambos mutan el `PlateTracker`. Orden de locks:
+        # `_pipeline_lock` -> `_runtime_lock`; nunca se espera un future teniendolo.
+        self._pipeline_lock = threading.Lock()
+        # Latencia medida por cuadro (catch-up y piso de la ventana idle del modo reposo).
+        # El primer cuadro paga la carga de modelos/redes: no entra a la media (el cuadro en
+        # curso si cuenta en `effective()`, asi que un pipeline atascado sigue subiendo el piso).
+        self._latency = LatencyEstimator(warmup_samples=1)
+        # activacion del HD -> (tracker, `next_track_id` justo antes de su primer cuadro).
+        # Solo se toca bajo `_pipeline_lock`.
+        self._activation_first_id: dict = {}
+        # Un solo hilo para liberar pendientes al volver a reposo SIN frenar el bucle
+        # del sub-stream (`_rest_deactivate`); serializa los vaciados.
+        self._flush_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"flush-{getattr(cfg, 'camera_id', 'cam')}")
+        self._flush_future: Optional[concurrent.futures.Future] = None
         # Modo reposo (None = bucle de captura normal).
         self._rest: Optional[_RestRuntime] = None
         self._rest_lock = threading.RLock()
         # Telemetría de fps efectivos (contadores baratos; un log cada 60 s).
         self._throughput = ThroughputMeter()
-        # directorio donde se guardan las detecciones completas (frames anotados)
-        # usar la ruta ya normalizada por cfg (config.py se encarga de resolver relativas)
-        self.detections_dir = getattr(self.cfg, 'detections_dir', 'detecciones')
-
-        try:
-            os.makedirs(self.detections_dir, exist_ok=True)
-        except Exception:
-            logging.exception('No se pudo crear detections_dir %s', self.detections_dir)
-        logging.info('LPR detections_dir set to %s', self.detections_dir)
 
     # ------------------------------------------------------------------
     # Config por cámara (lprSettings) con refetch en caliente
@@ -200,29 +215,46 @@ class LprWorker:
         self._settings_thread = threading.Thread(target=_loop, name='lpr-settings-sync', daemon=True)
         self._settings_thread.start()
 
-    def flush_pending(self) -> int:
+    def flush_pending(self, ended_activation: Optional[int] = None) -> int:
         """Emite las patentes ya CONFIRMADAS que esperaban su direccion. Al detener
         el worker no hay mas cuadros que las cierren: sin esto se perderian.
-        Devuelve cuantas emitio."""
+        Devuelve cuantas emitio.
+
+        `ended_activation` (modo reposo): numero de la activacion del HD que termino. El
+        vaciado corre en otro hilo y puede llegar DESPUES de que la camara se reactivo;
+        solo cierra las pistas nacidas antes del primer cuadro de la activacion siguiente
+        (`_activation_first_id`). Las pistas de esa activacion siguen esperando su
+        direccion/asentamiento: cerrarlas aqui las emitiria con direccion de respaldo."""
         future = self.processing_future
         if future is not None:
             try:
                 future.result(timeout=10)  # que termine el cuadro en curso
             except Exception:
                 logging.exception('El cuadro en curso fallo antes de liberar los pendientes')
-        with self._runtime_lock:
-            tracker = self.tracker
-        pending = tracker.flush()
-        frame = self._last_frame
-        if pending and frame is None:
-            logging.warning('Hay %d patentes pendientes pero ningun cuadro de evidencia', len(pending))
-            return 0
-        for emission in pending:
-            try:
-                self._handle_emission(frame, emission, time.time())
-            except Exception:
-                logging.exception('No se pudo emitir una patente pendiente al detener')
-        return len(pending)
+        # El lock deja a un cuadro que ya estaba en la cola del executor terminar de
+        # tocar el tracker antes del vaciado (y viceversa); `flush()` es idempotente
+        # (`_finalize` marca la pista), asi que dos vaciados no emiten dos veces.
+        with self._pipeline_lock:
+            with self._runtime_lock:
+                tracker = self.tracker
+            before_id = None
+            if ended_activation is not None:
+                boundary = self._activation_first_id.get(ended_activation + 1)
+                if boundary is not None:
+                    if boundary[0] is not tracker:
+                        return 0   # el tracker se rehizo desde entonces: las pistas viejas ya no existen
+                    before_id = boundary[1]
+            pending = tracker.flush(before_id) if before_id is not None else tracker.flush()
+            frame = self._last_frame
+            if pending and frame is None:
+                logging.warning('Hay %d patentes pendientes pero ningun cuadro de evidencia', len(pending))
+                return 0
+            for emission in pending:
+                try:
+                    self._handle_emission(frame, emission, time.time())
+                except Exception:
+                    logging.exception('No se pudo emitir una patente pendiente al detener')
+            return len(pending)
 
     def request_stop(self) -> None:
         """Pide que `start_capture_loop` termine (liberando pendientes). Seguro desde
@@ -372,7 +404,8 @@ class LprWorker:
             cap.release()  # el relay limita lectores por ruta: se libera el cv2 antes de abrir PyAV
         except Exception:
             pass
-        hd = StreamReader('hd', cfg.rtsp_url, ring_seconds=float(settings.LPR_REST_RING_SECONDS), **common)
+        hd = StreamReader('hd', cfg.rtsp_url, ring_seconds=float(settings.LPR_REST_RING_SECONDS),
+                          decode_threads=int(settings.LPR_REST_HD_DECODE_THREADS), **common)
         hd.start()
         if not hd.wait_first_packet(first_open_wait):
             hd.stop()
@@ -387,12 +420,15 @@ class LprWorker:
                 sys.exit(1)
             return False, new_cap
         controller = RestController(float(settings.LPR_REST_IDLE_SECONDS), self._rest_activate,
-                                    self._rest_deactivate)
+                                    self._rest_deactivate,
+                                    max_hold_seconds=float(settings.LPR_REST_MAX_ACTIVE_SECONDS))
         rt = _RestRuntime(hd, sub, presence, controller, MotionGate(getattr(cfg, 'zone', None)),
                           MotionGate(getattr(cfg, 'zone', None)), ChangeDetector(getattr(cfg, 'zone', None)))
         self._rest = rt
-        logging.info('Modo reposo activo para %s (sub-stream derivado, idle=%.1fs, anillo=%.1fs)',
-                     cfg.camera_id, settings.LPR_REST_IDLE_SECONDS, settings.LPR_REST_RING_SECONDS)
+        logging.info('Modo reposo activo para %s (sub-stream derivado, idle=%.1fs, tope de presencia=%.0fs, '
+                     'anillo=%.1fs, hilos decode HD=%d)', cfg.camera_id, settings.LPR_REST_IDLE_SECONDS,
+                     settings.LPR_REST_MAX_ACTIVE_SECONDS, settings.LPR_REST_RING_SECONDS,
+                     settings.LPR_REST_HD_DECODE_THREADS)
         sub.activate()
         hd_thread = threading.Thread(target=self._rest_hd_loop, args=(rt,), name='lpr-rest-hd', daemon=True)
         hd_thread.start()
@@ -405,6 +441,9 @@ class LprWorker:
             hd_thread.join(timeout=REST_CATCHUP_WAIT_SECONDS + 2.0)
             hd.stop()
             sub.stop()
+            # Un vaciado en segundo plano (`_rest_deactivate`) puede estar en curso: se espera
+            # antes del vaciado final para no pisarlo (de todos modos es idempotente).
+            self._flush_executor.shutdown(wait=True)
             try:
                 self.flush_pending()
             except Exception:
@@ -421,19 +460,46 @@ class LprWorker:
         logging.info('Reposo -> ACTIVO (%s): vehiculo en movimiento en la zona', self.cfg.camera_id)
 
     def _rest_deactivate(self) -> None:
+        """Vuelta a reposo. Corre en el hilo del sub-stream (callback de `tick`), asi que
+        NO debe bloquear: solo detiene el decode del HD (instantaneo) y deja la
+        liberacion de pendientes a un hilo aparte. `flush_pending` espera al cuadro en
+        curso (hasta 10 s) y emite por HTTP: hacerlo aqui congelaba la deteccion de
+        movimiento y, via `_rest_lock`, tambien el HD."""
+        rt = self._rest
         with self._rest_lock:
-            self._rest.hd.deactivate()
-            try:
-                emitted = self.flush_pending()
-            except Exception:
-                logging.exception('Error liberando las patentes pendientes al volver a reposo')
-                emitted = 0
-        logging.info('ACTIVO -> reposo (%s): %d patentes pendientes liberadas', self.cfg.camera_id, emitted)
+            ended = getattr(rt.hd, 'activation', None)   # la activacion que termina
+            rt.hd.deactivate()
+        reason = getattr(getattr(rt, 'controller', None), 'last_reason', None)
+        logging.info('ACTIVO -> reposo (%s%s): liberando patentes pendientes en segundo plano',
+                     self.cfg.camera_id, f', {reason}' if reason else '')
+        self._flush_future = self._flush_executor.submit(self._flush_after_deactivate, ended)
+
+    def _flush_after_deactivate(self, ended_activation: Optional[int] = None) -> None:
+        try:
+            emitted = self.flush_pending(ended_activation)
+        except Exception:
+            logging.exception('Error liberando las patentes pendientes al volver a reposo')
+            return
+        logging.info('Reposo (%s): %d patentes pendientes liberadas', self.cfg.camera_id, emitted)
+
+    def _rest_idle_floor(self) -> float:
+        """Piso de la ventana idle: `REST_IDLE_LATENCY_FACTOR` x (latencia del pipeline +
+        intervalo de muestreo). La evidencia del HD (`touch`/`hold`) solo llega cuando un
+        cuadro TERMINA de procesarse, o sea cada ~latencia + intervalo; una ventana mas
+        corta duerme la camara entre dos cuadros con el auto aun en la zona."""
+        latency = self._latency.effective()
+        if latency is None:
+            return 0.0
+        poll = float(getattr(self.cfg, 'poll_interval', 0.0) or 0.0)
+        return min(REST_IDLE_FLOOR_MAX_SECONDS, REST_IDLE_LATENCY_FACTOR * (latency + poll))
 
     def _report_rest(self, rt: _RestRuntime) -> None:
-        report = self._throughput.poll(0.0)
+        # Fps efectivo contra el `sample_fps` real, medido solo sobre el tiempo ACTIVO:
+        # en reposo no se ofrecen cuadros y eso no es un deficit.
+        report = self._throughput.poll(getattr(self.cfg, 'sample_fps', 0.0),
+                                       active_total=rt.controller.active_seconds())
         if report is not None:
-            logging.info('%s', format_report(report))
+            self._log_throughput(report, quiet=(report.offered == 0 and not report.active_seconds))
         window = rt.controller.poll_window()
         if window is not None:
             logging.info('%s', format_rest_report(window))
@@ -454,6 +520,7 @@ class LprWorker:
                               'HD' if rt.hd.failed else 'sub-stream')
                 sys.exit(1)
             frames = rt.sub.next_frames(0.5)
+            rt.controller.set_idle_floor(self._rest_idle_floor())
             rt.controller.tick()
             self._report_rest(rt)
             for fr in frames:
@@ -501,6 +568,7 @@ class LprWorker:
         activation = 0
         last_ts: Optional[float] = None
         skipped = 0.0
+        cut_ts: Optional[float] = None    # catch-up: los cuadros anteriores a esta hora no se procesan
         while not rt.stop.is_set():
             try:
                 frames = rt.hd.next_frames(0.5)
@@ -509,44 +577,113 @@ class LprWorker:
                         break
                     rt.controller.hd_decoded += 1
                     # H6: el lock solo cubre chequeo/estado; el submit (que puede
-                    # esperar hasta 10 s en el catch-up) va FUERA para no frenar a
+                    # esperar en el catch-up) va FUERA para no frenar a
                     # `_rest_deactivate` ni a la activacion.
                     with self._rest_lock:
                         if not rt.hd.active:
                             break
+                        poll = float(self.cfg.poll_interval)
                         if fr.activation != activation:
                             activation = fr.activation
                             sched = FrameScheduler(1.0)
+                            cut_ts = self._plan_catchup(rt, fr, poll) if fr.catchup else None
                         if last_ts is not None and fr.ts <= last_ts:
                             continue  # ya analizado en la activacion anterior
-                        poll = float(self.cfg.poll_interval)
                         if not sched.due(fr.ts, poll):
                             continue
+                        if fr.catchup and cut_ts is not None and fr.ts < cut_ts:
+                            continue  # no alcanza el presupuesto: se priorizan los mas recientes
                         bridge = max(REST_CLOCK_BRIDGE_SECONDS, 2.0 * poll)   # H8
                         if last_ts is not None and fr.ts - last_ts > bridge:
                             skipped += fr.ts - last_ts - bridge
                         last_ts = fr.ts
                         track_now = fr.ts - skipped
-                    image = fr.bgr()
-                    if not rt.hd.active:
-                        continue  # se desactivo mientras se convertia: no procesar tras `flush_pending`
-                    self.submit_frame(image, now_ts=fr.ts, track_now=track_now, block=fr.catchup)
+                    wait = self._catchup_wait(rt, fr) if fr.catchup else None
+                    # La conversion YUV->BGR (1080p) la hace `submit_frame` solo si el
+                    # cuadro se va a procesar (no si se descarta por ocupado).
+                    self.submit_frame(self._lazy_image(rt, fr), now_ts=fr.ts, track_now=track_now,
+                                      block=bool(wait), max_wait=wait, activation=fr.activation)
             except Exception:
                 logging.exception('Error en el hilo HD del modo reposo')
                 time.sleep(0.5)
 
-    def _rest_hd_motion(self, vehicle_tracker, frame: np.ndarray, track_now: float) -> None:
-        """Evidencia de movimiento del HD: prolonga el periodo activo mientras el
-        seguimiento de vehiculos vea uno moviendose dentro de la zona."""
+    def _plan_catchup(self, rt: _RestRuntime, fr, poll: float) -> Optional[float]:
+        """Plan del catch-up de una activacion (primer cuadro del anillo): hora desde la
+        que se procesan los cuadros previos a la activacion. El objetivo es no perder los
+        primeros cuadros del vehiculo, pero nunca a costa de quedarse atras del vivo:
+        cada cuadro del catch-up tras el primero espera una latencia del pipeline, y el
+        presupuesto total de espera es lo que le queda al anillo antes de recortar el GOP
+        del cursor (`catchup_wait_budget`). Si no alcanza para todos, se procesan los MAS
+        RECIENTES (la patente se lee mejor cerca de la camara). Devuelve None = todos."""
+        head_ts = getattr(rt.hd, 'activation_head_ts', None)
+        if head_ts is None:
+            return None
+        ring_s = float(getattr(rt.hd, 'ring_seconds', None) or settings.LPR_REST_RING_SECONDS)
+        budget = catchup_wait_budget(head_ts - fr.ts, ring_s, float('inf'))
+        latency = self._latency.ema
+        count = catchup_frame_count(budget, latency, REST_CATCHUP_DEFAULT_LATENCY)
+        cut_ts = head_ts - count * poll
+        if cut_ts > fr.ts:
+            logging.info('Catch-up acotado (%s): se procesan los ultimos %d cuadros (%.1fs de %.1fs del '
+                         'anillo); presupuesto de espera %.1fs, latencia del pipeline %s',
+                         self.cfg.camera_id, count, head_ts - cut_ts, head_ts - fr.ts, budget,
+                         'sin medir' if latency is None else f'{latency:.2f}s')
+        return cut_ts
+
+    def _catchup_wait(self, rt: _RestRuntime, fr) -> float:
+        """Espera maxima por el cuadro en curso para enviar un cuadro del catch-up. Se
+        recalcula con el atraso REAL del cursor (borde vivo del anillo menos la hora del
+        cuadro): cada segundo bloqueado aumenta el atraso, asi que la suma de esperas
+        no puede llevar al cursor al borde del anillo (`RingOverrun`). 0 = no bloquear."""
+        newest = getattr(rt.hd, 'newest_ts', None)
+        if not callable(newest):
+            return REST_CATCHUP_WAIT_SECONDS
+        newest_ts = newest()
+        lag = 0.0 if newest_ts is None else max(0.0, newest_ts - fr.ts)
+        ring_s = float(getattr(rt.hd, 'ring_seconds', None) or settings.LPR_REST_RING_SECONDS)
+        return catchup_wait_budget(lag, ring_s, REST_CATCHUP_WAIT_SECONDS)
+
+    @staticmethod
+    def _lazy_image(rt: _RestRuntime, fr):
+        """Conversion perezosa del cuadro para `submit_frame`. Devuelve None (cancela) si
+        el HD se desactivo, o paso a otra activacion, mientras se convertia: ese cuadro
+        ya no debe procesarse (el vaciado de pendientes ya corrio o va a correr)."""
+        activation = fr.activation
+
+        def convert():
+            image = fr.bgr()
+            hd = rt.hd
+            if not hd.active or getattr(hd, 'activation', activation) != activation:
+                return None
+            return image
+
+        return convert
+
+    def _rest_hd_motion(self, vehicle_tracker, frame: np.ndarray, track_now: float,
+                        plate_tracker=None) -> None:
+        """Evidencia del HD para el modo reposo. MOVIMIENTO (`touch`): el seguimiento de
+        vehiculos ve uno moviendose dentro de la zona. PRESENCIA (`hold`): hay un vehiculo
+        en la zona aunque este quieto, o pistas de patente abiertas; prolonga el periodo
+        activo hasta `LPR_REST_MAX_ACTIVE_SECONDS` desde el ultimo movimiento."""
         rt = getattr(self, '_rest', None)
-        if rt is None or vehicle_tracker is None or not getattr(vehicle_tracker, 'available', False):
+        if rt is None:
             return
-        cfg = self.cfg
-        h, w = frame.shape[:2]
-        rt.hd_gate.set_zone(getattr(cfg, 'zone', None))
-        boxes = [box for _tid, box in vehicle_tracker.current(track_now)]
-        if rt.hd_gate.update(boxes, w, h, track_now):
-            rt.controller.touch()
+        present = False
+        if vehicle_tracker is not None and getattr(vehicle_tracker, 'available', False):
+            h, w = frame.shape[:2]
+            rt.hd_gate.set_zone(getattr(self.cfg, 'zone', None))
+            boxes = [box for _tid, box in vehicle_tracker.current(track_now)]
+            if rt.hd_gate.update(boxes, w, h, track_now):
+                rt.controller.touch()
+            # Presencia (aunque este QUIETO): un auto esperando que abra el porton ya no
+            # se mueve, pero su patente puede no estar confirmada todavia.
+            present = rt.hd_gate.present(boxes, w, h)
+        if not present and plate_tracker is not None and getattr(plate_tracker, 'unresolved_tracks', 0) > 0:
+            # Pistas de patente SIN emitir (lecturas sin confirmar, o confirmadas esperando
+            # la direccion): las ya emitidas no cuentan aunque su vehiculo siga vivo.
+            present = True
+        if present:
+            rt.controller.hold()
 
     def _on_frame_done(self, fut):
         """Hace visible cualquier excepción del pipeline.
@@ -565,36 +702,57 @@ class LprWorker:
         """Una línea cada 60 s: cuadros ofrecidos / procesados / descartados por
         ocupado y fps efectivo vs `sample_fps` (WARNING bajo el 80 %)."""
         report = self._throughput.poll(getattr(self.cfg, 'sample_fps', 0.0))
-        if report is None:
-            return
+        if report is not None:
+            self._log_throughput(report)
+
+    def _log_throughput(self, report, quiet: bool = False) -> None:
         if report.low:
             logging.warning('%s - BAJO el 80%% de lo configurado: el voto pierde lecturas '
                             '(contención de GPU/CPU)', format_report(report))
+        elif quiet:
+            logging.debug('%s', format_report(report))   # reposo sin actividad: nada que informar
         else:
             logging.info('%s', format_report(report))
 
-    def submit_frame(self, frame: np.ndarray, now_ts: Optional[float] = None,
-                     track_now: Optional[float] = None, block: bool = False):
+    def submit_frame(self, frame, now_ts: Optional[float] = None,
+                     track_now: Optional[float] = None, block: bool = False,
+                     max_wait: Optional[float] = None, activation: Optional[int] = None):
         """`now_ts`/`track_now` (modo reposo): hora del cuadro y hora del reloj del
         pipeline. `block`: cuadros del anillo (catch-up) esperan al anterior en vez
-        de descartarse, para no perder el inicio del paso."""
-        self._throughput.offered()
-        # descartar el frame si el executor sigue ocupado con el anterior
-        if self.processing_future is not None and not self.processing_future.done():
+        de descartarse, para no perder el inicio del paso; la espera esta acotada por
+        `max_wait` (por defecto `REST_CATCHUP_WAIT_SECONDS`).
+
+        `frame` puede ser un callable que devuelve el ndarray (o None para cancelar): se
+        invoca SOLO cuando el cuadro se va a procesar, para no pagar la conversion
+        YUV->BGR 1080p de un cuadro que se descartaria por ocupado. Solo el hilo de
+        captura/HD llama a este metodo, asi que `processing_future` no puede pasar de
+        libre a ocupado entre la decision y el `submit`."""
+        busy = self.processing_future is not None and not self.processing_future.done()
+        if busy:
             if not block:
+                self._throughput.offered()
                 self._throughput.dropped()
                 return
+            wait = REST_CATCHUP_WAIT_SECONDS if max_wait is None else max(0.0, float(max_wait))
             try:
-                self.processing_future.result(timeout=REST_CATCHUP_WAIT_SECONDS)
+                self.processing_future.result(timeout=wait)
             except concurrent.futures.TimeoutError:
+                self._throughput.offered()
                 self._throughput.dropped()
                 return
             except Exception:
                 pass  # el callback `_on_frame_done` ya lo registra
+        if callable(frame):
+            frame = frame()
+            if frame is None:
+                return  # cancelado al convertir (se desactivo el HD): no se ofrecio
+        self._throughput.offered()
         if now_ts is None and track_now is None:
             fut = self.executor.submit(self._process_frame, frame)
-        else:
+        elif activation is None:
             fut = self.executor.submit(self._process_frame, frame, now_ts, track_now)
+        else:
+            fut = self.executor.submit(self._process_frame, frame, now_ts, track_now, activation=activation)
         fut.add_done_callback(self._on_frame_done)
         self.processing_future = fut
 
@@ -634,7 +792,20 @@ class LprWorker:
         return self.vehicle_tracker
 
     def _process_frame(self, frame: np.ndarray, now_ts: Optional[float] = None,
-                       track_now: Optional[float] = None):
+                       track_now: Optional[float] = None, activation: Optional[int] = None):
+        """Procesa un cuadro en exclusion mutua con `flush_pending` (ambos mutan el
+        `PlateTracker`; el vaciado de `_rest_deactivate` corre en otro hilo). La latencia
+        medida es solo la del trabajo del cuadro: empieza al tomar el lock, para que la
+        espera por un vaciado (POST largo) no infle el piso de la ventana idle."""
+        with self._pipeline_lock:
+            self._latency.start()
+            try:
+                self._process_frame_locked(frame, now_ts, track_now, activation)
+            finally:
+                self._latency.finish()
+
+    def _process_frame_locked(self, frame: np.ndarray, now_ts: Optional[float] = None,
+                              track_now: Optional[float] = None, activation: Optional[int] = None):
         """Detecta (con zona) -> lee -> formato -> seguimiento + voto -> emite.
 
         La parte pura (hasta el tracker) es `pipeline.process_frame`, la misma
@@ -651,6 +822,11 @@ class LprWorker:
         # mezcla la config nueva con el tracker viejo.
         with self._runtime_lock:
             cfg, tracker = self.cfg, self.tracker
+        if activation is not None and activation not in self._activation_first_id:
+            # Primer cuadro de esta activacion: las pistas que nazcan de aqui en adelante son suyas.
+            self._activation_first_id[activation] = (tracker, tracker.next_track_id)
+            for old in [k for k in self._activation_first_id if k < activation - 3]:
+                del self._activation_first_id[old]
         vehicle_tracker = self._ensure_vehicle_tracker(cfg)
         reads, emissions = process_frame(
             frame, self.detector, self.fast_ocr, cfg, tracker, clock_now,
@@ -658,7 +834,7 @@ class LprWorker:
             vehicle_tracker=vehicle_tracker,
         )
         if getattr(self, '_rest', None) is not None:
-            self._rest_hd_motion(vehicle_tracker, frame, clock_now)
+            self._rest_hd_motion(vehicle_tracker, frame, clock_now, tracker)
         for read in reads:
             if read.status == STATUS_SHAPE_REJECTED:
                 logging.debug('Crop descartado por tamaño/forma (w=%d h=%d ratio=%.2f)',
@@ -670,9 +846,38 @@ class LprWorker:
         for emission in emissions:
             self._handle_emission(frame, emission, now_ts)
 
+    @staticmethod
+    def _encode_evidence(image, what: str) -> Optional[str]:
+        """JPEG HD en base64 dentro del tope del backend; si falla la codificación la patente
+        se envía igual, sin esa foto (el registro no depende de la imagen)."""
+        try:
+            return encode_evidence_b64(image, what)
+        except Exception:
+            logging.exception('No se pudo codificar %s; la detección se envía sin esa foto', what)
+            return None
+
+    def _annotated_frame_b64(self, frame: np.ndarray, emission: PlateEmission) -> Optional[str]:
+        """El cuadro COMPLETO de la mejor lectura, a resolución nativa, con la caja y la
+        etiqueta de la lectura dibujadas. Una sola copia del cuadro (el original puede estar
+        retenido por el seguimiento) y una sola codificación JPEG por emisión."""
+        try:
+            annotated = frame.copy()
+        except Exception:
+            logging.exception('No se pudo copiar el cuadro de la detección; se envía sin esa foto')
+            return None
+        try:
+            # La caja de la mejor lectura, sobre el cuadro en que se leyo.
+            fx1, fy1, fx2, fy2 = (int(v) for v in emission.box)
+            cv2.rectangle(annotated, (fx1, fy1), (fx2, fy2), (0, 255, 255), 3)
+            label = f'{emission.text} det:{emission.det_conf:.2f} ocr:{emission.ocr_conf:.2f}'
+            cv2.putText(annotated, label, (fx1, max(20, fy1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+        except Exception:
+            logging.exception('Error anotando el cuadro de la detección; se envía sin anotar')
+        return self._encode_evidence(annotated, 'el cuadro de la detección')
+
     def _handle_emission(self, frame: np.ndarray, emission: PlateEmission, now_ts: float):
-        """Una emisión por vehículo (seguimiento) ya votada: dedupe, guardado
-        best-effort y POST. El dedupe solo se consume si el backend aceptó."""
+        """Una emisión por vehículo (seguimiento) ya votada: dedupe, imágenes de
+        evidencia en memoria y POST. El dedupe solo se consume si el backend aceptó."""
         plate_clean = emission.text
         # dedupe DESLIZANTE: una emisión descartada refresca la marca, así que
         # la ventana corre desde la ÚLTIMA vez que se vio la patente y no desde
@@ -697,9 +902,17 @@ class LprWorker:
         # construir payload en forma del DTO: campos principales + meta
         meta: dict = {}
         meta['bbox'] = [x1c, y1c, x2c, y2c]
-        # incluir snapshot en base64 solo si está habilitado por env
-        if bool(settings.LPR_INCLUDE_SNAPSHOT) and best is not None and best.pil_crop is not None:
-            meta['snapshot_jpeg_b64'] = pil_to_base64(best.pil_crop)
+        # Imágenes de evidencia (JPEG HD en base64, solo en memoria: NADA se escribe a disco ni
+        # se sube desde aquí; el backend las guarda en R2). Sin `LPR_INCLUDE_SNAPSHOT` no hay
+        # ninguna: ni el recorte ni el cuadro completo.
+        if bool(settings.LPR_INCLUDE_SNAPSHOT):
+            if best is not None and best.pil_crop is not None:
+                crop_b64 = self._encode_evidence(best.pil_crop, 'el recorte de la patente')
+                if crop_b64 is not None:
+                    meta['snapshot_jpeg_b64'] = crop_b64
+            frame_b64 = self._annotated_frame_b64(frame, emission)
+            if frame_b64 is not None:
+                meta['full_frame_jpeg_b64'] = frame_b64
         meta['char_confidences'] = char_conf
         meta['char_conf_min'] = char_stats['min']
         meta['char_conf_mean'] = char_stats['mean']
@@ -719,62 +932,6 @@ class LprWorker:
             # el backend identifica la cámara por `cameraId`, no por mountPath.
             'detectionTimestamp': int(now_ts * 1000),  # Timestamp en milisegundos desde epoch
         }
-
-        # El guardado de imagen/JSON/Cloudinary es best-effort: si falla,
-        # igual se emite (el registro no debe depender de escribir a disco).
-        try:
-            stamp = int(time.time())
-            det_fname = f'{self.cfg.camera_id}_det_{stamp}.jpg'
-            det_path = os.path.join(self.detections_dir, det_fname)
-            frame_det = frame.copy()
-            try:
-                # La caja de la mejor lectura, sobre el cuadro en que se leyo.
-                fx1, fy1, fx2, fy2 = (int(v) for v in emission.box)
-                cv2.rectangle(frame_det, (fx1, fy1), (fx2, fy2), (0, 255, 255), 3)
-                label = f'{plate_clean} det:{emission.det_conf:.2f} ocr:{emission.ocr_conf:.2f}'
-                cv2.putText(frame_det, label, (fx1, max(20, fy1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
-            except Exception:
-                logging.exception('Error anotando frame de detección')
-            cv2.imwrite(det_path, frame_det)
-            logging.info('Guardada detección en %s', det_path)
-            # publicar la ruta de la detección (esta es la imagen que debe enviarse al backend)
-            payload['detection_path'] = det_path
-            payload['full_frame_path'] = det_path
-            # subir la detección a Cloudinary si está configurado
-            if bool(settings.CLOUDINARY_UPLOAD):
-                try:
-                    from lpr.storage.fs_storage import (
-                        CLOUDINARY_FRAMES_FOLDER,
-                        upload_to_cloudinary,
-                    )
-                    public_id = f"{CLOUDINARY_FRAMES_FOLDER}/{self.cfg.camera_id}_det_{stamp}"
-                    try:
-                        remote_url = upload_to_cloudinary(det_path, public_id=public_id)
-                        # update payload to point to remote detection image
-                        payload['detection_path'] = remote_url
-                        payload['full_frame_path'] = remote_url
-                        logging.info('Uploaded det image to Cloudinary: %s', remote_url)
-                        if bool(settings.CLOUDINARY_DELETE_LOCAL):
-                            try:
-                                os.remove(det_path)
-                            except Exception:
-                                logging.exception('No se pudo eliminar archivo local %s', det_path)
-                    except Exception:
-                        logging.exception('Error subiendo det image a Cloudinary, manteniendo local path')
-                except Exception:
-                    logging.exception('Error manejando Cloudinary upload')
-            try:
-                with open(det_path + '.json', 'w', encoding='utf-8') as mf:
-                    json.dump(payload.copy(), mf, ensure_ascii=False, indent=2)
-            except Exception:
-                logging.exception('No se pudo guardar metadata JSON')
-            if self.cfg.save_crops_dir and best is not None and best.pil_crop is not None:
-                try:
-                    save_image_pil(self.cfg.save_crops_dir, f'{self.cfg.camera_id}_crop_high_{stamp}.jpg', best.pil_crop)
-                except Exception:
-                    logging.exception('No se pudo guardar crop high')
-        except Exception:
-            logging.exception('Error guardando la detección')
 
         # Solo logs enmascarados: el payload enviado lleva la patente real, el log no.
         logging.info('Evento: placa=%s cámara=%s dirección=%s (%s) track=%s', mask_plate(plate_clean),

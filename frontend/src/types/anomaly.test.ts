@@ -7,7 +7,7 @@ const FULL = {
   cameraId: 'cam-1',
   anomalyType: 'intrusion',
   confidence: 0.9,
-  snapshotJpegB64: '/9j/4AAQ',
+  hasSnapshot: true,
   durationSeconds: 12,
   trackId: 3,
   suspicionLevel: 'HIGH',
@@ -31,8 +31,20 @@ describe('parseAnomalyEvent', () => {
   })
 
   it('acepta columnas nulas', () => {
-    const parsed = parseAnomalyEvent({ ...FULL, snapshotJpegB64: null, suspicionLevel: null, aiReasoning: null, trackId: null })
-    expect(parsed).toMatchObject({ snapshotJpegB64: null, suspicionLevel: null, aiReasoning: null, trackId: null })
+    const parsed = parseAnomalyEvent({ ...FULL, hasSnapshot: false, suspicionLevel: null, aiReasoning: null, trackId: null })
+    expect(parsed).toMatchObject({ hasSnapshot: false, suspicionLevel: null, aiReasoning: null, trackId: null })
+  })
+
+  it('ignora la foto en base64 de un backend sin actualizar: sin flag no hay foto', () => {
+    const legacy = { ...without(FULL, 'hasSnapshot'), snapshotJpegB64: '/9j/4AAQ' }
+    const parsed = parseAnomalyEvent(legacy)
+
+    expect(parsed?.hasSnapshot).toBe(false)
+    expect(parsed).not.toHaveProperty('snapshotJpegB64')
+  })
+
+  it('un flag que no es booleano cuenta como sin foto', () => {
+    expect(parseAnomalyEvent({ ...FULL, hasSnapshot: 'si' })?.hasSnapshot).toBe(false)
   })
 
   it('un campo defectuoso cae a un valor neutro sin tirar el resto', () => {
@@ -88,13 +100,15 @@ describe('parseAnomalyEvent', () => {
 })
 
 describe('parseAnomalyListItem / parseAnomalyListPage', () => {
-  it('una fila del listado no inventa foto', () => {
-    const row = without(FULL, 'snapshotJpegB64')
-    expect(parseAnomalyListItem(row)).not.toHaveProperty('snapshotJpegB64')
+  it('una fila del listado trae solo el flag de la foto, nunca la imagen', () => {
+    const row = { ...FULL, snapshotJpegB64: '/9j/4AAQ' }
+    const item = parseAnomalyListItem(row)
+    expect(item?.hasSnapshot).toBe(true)
+    expect(item).not.toHaveProperty('snapshotJpegB64')
   })
 
   it('lee { items, total }', () => {
-    const row = without(FULL, 'snapshotJpegB64')
+    const row = { ...FULL }
     const page = parseAnomalyListPage({ items: [row, { ...row, id: 'otra' }], total: 57 })
     expect(page.items.map((item) => item.id)).toEqual([FULL.id, 'otra'])
     expect(page.total).toBe(57)

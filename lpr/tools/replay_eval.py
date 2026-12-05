@@ -56,6 +56,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from lpr.detector.runtime import add_runtime_argument, apply_runtime_argument, usage_summary
 from lpr.utils.pii import mask_plate
 
 REAL_CERTAINTIES = ('alta', 'media')
@@ -605,7 +606,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help='--rest-mode: seconds without a moving vehicle in the zone to go back to rest (default 4)')
     ap.add_argument('--show-plates', action='store_true',
                     help='print real plates in the report (default: masked)')
+    add_runtime_argument(ap)
     args = ap.parse_args(argv)
+    apply_runtime_argument(args.runtime)
 
     logging.basicConfig(level=logging.WARNING)
     from lpr.detector.yolo_detector import detect, load_detector
@@ -680,6 +683,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rest_stats.activations, rest_stats.hd_frames_decoded))
     print(format_report(args.label, cfg, sc, statistics.mean(timings) if timings else 0.0,
                         len(timings), len(emissions)))
+    print(usage_summary())  # which backend really served the frames (torch vs NCNN)
     tracking: Optional[TrackReport] = None
     if args.track_report:
         tracking = track_quality(read_log, emissions, clip_gt, args.margin,

@@ -14,11 +14,8 @@ export { parseAttemptPassage, PASSAGE_DIRECTIONS, PASSAGE_DIRECTION_SOURCES } fr
 export type { AttemptPassage, PassageSighting } from '@/types/passage'
 export type { AnomalyEvent, AnomalyListItem, AnomalyListPage, AnomalyStatus } from '@/types/anomaly'
 
-/** Metadatos libres del worker LPR; solo se lee el snapshot. */
-export type PlateDetectionMeta = {
-  snapshot_jpeg_b64?: string | null
-  [key: string]: unknown
-}
+/** Metadatos libres del worker LPR (las imágenes ya no viajan aquí: ver `hasCrop`/`hasFrame`). */
+export type PlateDetectionMeta = Record<string, unknown>
 
 export type PlateDetection = {
   id: string
@@ -27,7 +24,10 @@ export type PlateDetection = {
   plate_raw?: string | null
   det_confidence?: number | null
   ocr_confidence?: number | null
-  full_frame_path?: string | null
+  /** Existe `GET /detections/plates/:id/crop` (recorte de la patente). */
+  hasCrop?: boolean
+  /** Existe `GET /detections/plates/:id/frame` (cuadro completo anotado). */
+  hasFrame?: boolean
   meta?: PlateDetectionMeta | null
   createdAt: string
 }
@@ -119,9 +119,10 @@ export async function listAnomalies(filters: AnomalyListFilters = {}): Promise<A
 }
 
 /**
- * Una anomalía con su foto (`snapshotJpegB64`), acotada al condominio de la
- * sesión y con `detections.read` (P6). El aviso por WebSocket no trae la
- * imagen: se pide aquí por id. También alimenta la vista de detalle.
+ * Una anomalía con el flag `hasSnapshot`, acotada al condominio de la sesión y
+ * con `detections.read` (P6). El aviso por WebSocket no trae el flag: se pide
+ * aquí por id (la foto va aparte, `GET /anomalies/:id/snapshot`). También
+ * alimenta la vista de detalle.
  */
 export async function getAnomaly(id: string): Promise<AnomalyEvent> {
   try {

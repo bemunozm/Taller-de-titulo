@@ -46,6 +46,20 @@ export class PlateDetection {
   @Column({ type: 'float', nullable: true })
   ocr_confidence: number | null;
 
+  // Claves en Cloudflare R2 (contracts/media-storage.json): recorte de la patente
+  // y cuadro completo anotado. NUNCA salen en una respuesta HTTP (flags
+  // `hasCrop`/`hasFrame`; las imágenes, en `GET /detections/plates/:id/crop|frame`).
+  @Column({ type: 'varchar', length: 512, nullable: true })
+  plateCropKey: string | null;
+
+  @Column({ type: 'varchar', length: 512, nullable: true })
+  fullFrameKey: string | null;
+
+  /**
+   * @deprecated LEGACY: ruta local del worker o URL de Cloudinary. Ya no se
+   * acepta ni se escribe; el traspaso la limpia (sin archivo accesible). Se
+   * elimina en un PR posterior.
+   */
   @Column({ type: 'varchar', length: 1024, nullable: true })
   full_frame_path: string | null;
 
@@ -53,6 +67,10 @@ export class PlateDetection {
   @Column({ type: 'jsonb', nullable: true })
   meta: {
     bbox?: number[];
+    /**
+     * @deprecated LEGACY: el recorte vive en R2 (`plateCropKey`). Ya no se
+     * escribe; el traspaso lo retira de `meta`.
+     */
     snapshot_jpeg_b64?: string;
     char_confidences?: any;
     char_conf_min?: number | null;

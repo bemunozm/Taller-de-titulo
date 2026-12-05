@@ -30,6 +30,7 @@ const cameraApi = vi.hoisted(() => ({
   enableCameraLpr: vi.fn(),
   enableCameraGuardian: vi.fn(),
   updateCameraGuardianZones: vi.fn(),
+  updateCameraGuardianPassageLine: vi.fn(),
 }))
 vi.mock('@/api/CameraAPI', () => cameraApi)
 
@@ -49,8 +50,17 @@ const ZONES = [
   ],
 ]
 const GUARDIAN_ZONES = [{ points: ZONES[0], type: 'loitering' as const, loiterSeconds: 30 }]
+const PASSAGE_LINE = { from: { x: 0.3, y: 0.6 }, to: { x: 0.7, y: 0.6 }, exitSide: 'left' as const }
 const zoneEditorProps = vi.hoisted(() => ({
-  last: null as null | { initialZones: unknown[]; initialZoneSettings?: unknown[]; tone?: string },
+  last: null as null | {
+    initialZones: unknown[]
+    initialZoneSettings?: unknown[]
+    tone?: string
+    enablePassageLine?: boolean
+    initialTool?: string
+    initialPassageLine?: unknown
+    guardianDisabled?: boolean
+  },
 }))
 vi.mock('./ZoneEditor', () => ({
   ZoneEditor: (props: {
@@ -58,18 +68,29 @@ vi.mock('./ZoneEditor', () => ({
     initialZoneSettings?: unknown[]
     tone?: string
     onSaveZones: (zones: unknown[]) => Promise<void>
+    onSavePassageLine?: (line: unknown) => Promise<void>
     onClose: () => void
   }) => {
     zoneEditorProps.last = props
     return (
-      <button
-        type="button"
-        onClick={() => {
-          void props.onSaveZones(GUARDIAN_ZONES).then(props.onClose)
-        }}
-      >
-        Guardar zonas (mock)
-      </button>
+      <>
+        <button
+          type="button"
+          onClick={() => {
+            void props.onSaveZones(GUARDIAN_ZONES).then(props.onClose)
+          }}
+        >
+          Guardar zonas (mock)
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            void props.onSavePassageLine?.(PASSAGE_LINE).then(props.onClose)
+          }}
+        >
+          Guardar línea (mock)
+        </button>
+      </>
     )
   },
 }))
@@ -291,6 +312,87 @@ describe('CamerasPanel: zonas del Guardián', () => {
     await screen.findByRole('button', { name: 'Guardar zonas (mock)' })
 
     expect(zoneEditorProps.last?.initialZones).toEqual([])
+  })
+})
+
+describe('CamerasPanel: registro de personas (línea de paso)', () => {
+  beforeEach(() => {
+    permissionsState.permissions = ['cameras.read', 'cameras.update']
+    cameraApi.updateCameraGuardianZones.mockResolvedValue(undefined)
+    cameraApi.updateCameraGuardianPassageLine.mockResolvedValue(undefined)
+  })
+
+  it('"Configurar Zonas Alarmas" abre el editor en la herramienta de zonas y con la línea habilitada', async () => {
+    cameraApi.listCameras.mockResolvedValue([{ ...CAMERA, enableGuardian: true }])
+    const user = userEvent.setup()
+    await openMenu(user)
+
+    await user.click(await screen.findByRole('menuitem', { name: 'Configurar Zonas Alarmas' }))
+    await screen.findByRole('button', { name: 'Guardar zonas (mock)' })
+
+    expect(zoneEditorProps.last).toMatchObject({
+      tone: 'guardian',
+      enablePassageLine: true,
+      initialTool: 'zone',
+      initialPassageLine: null,
+      guardianDisabled: false,
+    })
+  })
+
+  it('"Registro de personas (línea de paso)" abre el mismo editor ya en la herramienta de línea', async () => {
+    const user = userEvent.setup()
+    await openMenu(user)
+
+    await user.click(await screen.findByRole('menuitem', { name: 'Registro de personas (línea de paso)' }))
+    await screen.findByRole('button', { name: 'Guardar línea (mock)' })
+
+    expect(zoneEditorProps.last).toMatchObject({ enablePassageLine: true, initialTool: 'line' })
+  })
+
+  it('abre con la línea guardada en la cámara (guardianPassageLine)', async () => {
+    cameraApi.listCameras.mockResolvedValue([{ ...CAMERA, guardianPassageLine: PASSAGE_LINE }])
+    const user = userEvent.setup()
+    await openMenu(user)
+
+    await user.click(await screen.findByRole('menuitem', { name: 'Registro de personas (línea de paso)' }))
+    await screen.findByRole('button', { name: 'Guardar línea (mock)' })
+
+    expect(zoneEditorProps.last?.initialPassageLine).toEqual(PASSAGE_LINE)
+  })
+
+  it('una línea guardada con un formato inválido no rompe el panel: el editor abre sin línea', async () => {
+    cameraApi.listCameras.mockResolvedValue([{ ...CAMERA, guardianPassageLine: { from: 1 } }])
+    const user = userEvent.setup()
+    await openMenu(user)
+
+    await user.click(await screen.findByRole('menuitem', { name: 'Registro de personas (línea de paso)' }))
+    await screen.findByRole('button', { name: 'Guardar línea (mock)' })
+
+    expect(zoneEditorProps.last?.initialPassageLine).toBeNull()
+  })
+
+  it('con el Guardián apagado en la cámara se lo avisa al editor', async () => {
+    const user = userEvent.setup()
+    await openMenu(user)
+
+    await user.click(await screen.findByRole('menuitem', { name: 'Registro de personas (línea de paso)' }))
+    await screen.findByRole('button', { name: 'Guardar línea (mock)' })
+
+    expect(zoneEditorProps.last?.guardianDisabled).toBe(true)
+  })
+
+  it('guarda la línea con PATCH /cameras/:id/guardian-passage-line vía CameraAPI y refresca la lista', async () => {
+    const user = userEvent.setup()
+    await openMenu(user)
+
+    await user.click(await screen.findByRole('menuitem', { name: 'Registro de personas (línea de paso)' }))
+    await user.click(await screen.findByRole('button', { name: 'Guardar línea (mock)' }))
+
+    await waitFor(() =>
+      expect(cameraApi.updateCameraGuardianPassageLine).toHaveBeenCalledWith(CAMERA.id, PASSAGE_LINE),
+    )
+    expect(cameraApi.updateCameraGuardianZones).not.toHaveBeenCalled()
+    await waitFor(() => expect(cameraApi.listCameras.mock.calls.length).toBeGreaterThan(1))
   })
 })
 

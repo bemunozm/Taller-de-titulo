@@ -1,0 +1,52 @@
+{
+  "description": "Almacenamiento de imágenes y archivos de Vigilia en Cloudflare R2 (bucket privado). Regla del proyecto: NINGUNA imagen o archivo generado por el sistema queda en la base de datos, en disco ni en Cloudinary. Contrato compartido por el backend, el worker de visión (lpr/) y el frontend.",
+  "principles": [
+    "El backend es el ÚNICO que habla con R2: el worker le envía las fotos en el POST de ingesta y el backend las sube. Las credenciales de R2 viven solo en el backend.",
+    "La base de datos guarda solo la CLAVE del objeto. La clave nunca sale en una respuesta HTTP.",
+    "El bucket es privado: las imágenes se sirven por el backend, con sesión, permisos y alcance por condominio. Sin URLs públicas ni presignadas.",
+    "Toda foto de evidencia se guarda a la resolución nativa del cuadro (HD), JPEG calidad 90. No se reduce para ahorrar espacio."
+  ],
+  "objectKeys": {
+    "description": "Claves opacas: no llevan patente, nombre ni ningún dato personal. yyyy/mm/dd es la fecha UTC del evento.",
+    "anomaly": "org/{organizationId}/anomalies/{yyyy}/{mm}/{dd}/{uuid}.jpg",
+    "pedestrianPassage": "org/{organizationId}/pedestrian-passages/{yyyy}/{mm}/{dd}/{uuid}.jpg",
+    "plateCrop": "org/{organizationId}/plates/{yyyy}/{mm}/{dd}/{uuid}-crop.jpg",
+    "plateFrame": "org/{organizationId}/plates/{yyyy}/{mm}/{dd}/{uuid}-frame.jpg",
+    "profilePicture": "users/{userId}/profile/{uuid}.{ext}",
+    "lifecycle": "El bucket borra solo los objetos bajo org/ con más de 120 días: es una red de seguridad para huérfanos, NO la retención (esa la aplica el backend)."
+  },
+  "columns": {
+    "anomaly_events": ["snapshotKey"],
+    "pedestrian_passages": ["snapshotKey"],
+    "plate_detections": ["plateCropKey", "fullFrameKey"],
+    "user": ["profilePictureKey"],
+    "legacy": "anomaly_events.snapshotJpegB64, pedestrian_passages.snapshotJpegB64, plate_detections.meta.snapshot_jpeg_b64, plate_detections.full_frame_path y user.profilePicture/image dejan de escribirse. Un traspaso idempotente mueve su contenido a R2 y los deja en null; las columnas se eliminan en un PR posterior."
+  },
+  "ingest": {
+    "description": "Lo que el worker envía (API key de servicio). Las fotos siguen viajando en base64 dentro del JSON; cambia lo que el backend hace con ellas.",
+    "anomaly": "POST /anomalies — meta.snapshot_jpeg_b64 (cuadro completo anotado), sin cambios de forma.",
+    "pedestrianPassage": "POST /pedestrian-passages — snapshot_jpeg_b64 (cuadro completo anotado). Tope nuevo: 3.000.000 caracteres de base64; body de la ruta 4 MB.",
+    "plate": "POST /detections/plates — meta.snapshot_jpeg_b64 (recorte de la patente) y, NUEVO, meta.full_frame_jpeg_b64 (cuadro completo anotado). El worker ya NO envía full_frame_path.",
+    "imageRules": "JPEG en base64 sin prefijo data: (empieza con /9j/). Tope por imagen: 3.000.000 caracteres. Una imagen inválida o sobre el tope se rechaza con 400.",
+    "uploadFailure": "Si R2 falla al subir, el registro se guarda igual y la imagen queda en una cola interna (media_outbox) que se reintenta; no se pierde ni el registro ni la foto."
+  },
+  "read": {
+    "description": "Las respuestas JSON ya no traen imágenes en base64 ni rutas. Traen un booleano por imagen y la imagen se pide a su propio endpoint, que responde los bytes (image/jpeg, Cache-Control: private, no-store: el navegador no debe guardar la foto para otro usuario del mismo equipo) con la MISMA autorización y alcance por condominio que el recurso. 404 si el recurso no es visible o no tiene imagen.",
+    "anomaly": { "flag": "hasSnapshot", "endpoint": "GET /anomalies/:id/snapshot" },
+    "pedestrianPassage": { "flag": "hasSnapshot", "endpoint": "GET /pedestrian-passages/:id/snapshot" },
+    "plateDetection": {
+      "flags": ["hasCrop", "hasFrame"],
+      "endpoints": ["GET /detections/plates/:id/crop", "GET /detections/plates/:id/frame"],
+      "note": "Los flags van en cada detección allí donde hoy viaja la detección (listado de placas, intentos, pendientes, sightings de una pasada). meta.snapshot_jpeg_b64, meta.full_frame_jpeg_b64 y full_frame_path NO salen en ninguna respuesta. La notificación de vehículo pendiente lleva detectionId y hasFrame en vez de fullFramePath."
+    },
+    "profilePicture": {
+      "flag": "hasProfilePicture",
+      "endpoint": "GET /users/:id/profile-picture",
+      "note": "Visible para el propio usuario y para quien ya puede ver a ese usuario en su condominio. La subida (POST /auth/upload-profile-picture) y el borrado (DELETE /auth/delete-profile-picture) no cambian de forma."
+    }
+  },
+  "config": {
+    "description": "Variables del backend. Todas o ninguna; obligatorias en producción (sin ellas el backend no arranca). Fuera de producción, sin ellas se usa un almacenamiento local de desarrollo.",
+    "env": ["R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"]
+  }
+}

@@ -92,7 +92,8 @@ describe('ConsultarAccesosRecientesTool', () => {
         residente: null,
         detection: null as unknown as PlateDetection,
       }),
-    ]);
+      // `listAttempts` devuelve la detección como vista pública (sin imágenes).
+    ] as never);
 
     const result = await tool.execute(makeCtx(), {});
 

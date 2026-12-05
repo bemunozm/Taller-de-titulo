@@ -20,6 +20,11 @@ describe('VISITOR_QR_SMS_ENABLED', () => {
       BETTER_AUTH_SECRET: 'pT7vQ2xLm9Zk4Rj8Wc3Yb6Nd1Hs5Fg0AeUi',
       CAMERAS_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString('base64'),
       FRONTEND_URL: 'https://app.vigilia.test',
+      // Con URLs https R2 es obligatoria.
+      R2_ENDPOINT: 'https://0123456789abcdef.r2.cloudflarestorage.com',
+      R2_BUCKET: 'vigilia-media',
+      R2_ACCESS_KEY_ID: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      R2_SECRET_ACCESS_KEY: 'k9Zq3Lw7Xp2Rt6Yb1Nc5Hd8Jf4Gs0AeUi7Vm3Qx',
       ...overrides,
     };
   }

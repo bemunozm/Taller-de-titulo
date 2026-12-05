@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsNumber, IsArray, IsIn, IsInt, IsObject, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsString, IsOptional, IsNumber, IsArray, IsBoolean, IsIn, IsInt, IsObject, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 
@@ -11,6 +11,13 @@ import {
 
 export const PLATE_DIRECTIONS = PASSAGE_DIRECTIONS;
 export type PlateDirection = PassageDirection;
+
+/**
+ * Tope de `meta.track.vehicle_ids`. El worker lo recorta al mismo largo
+ * (`MAX_VEHICLE_RAW_IDS_META` en `lpr/processor/plate_tracker.py`): la
+ * validación rechaza campos desconocidos, así que el contrato va en ambos lados.
+ */
+export const META_TRACK_VEHICLE_IDS_MAX = 64;
 
 /** Resumen del seguimiento + voto que confirmó la lectura (worker LPR). */
 export class MetaTrackDto {
@@ -44,6 +51,33 @@ export class MetaTrackDto {
   @Max(2147483647)
   @ApiPropertyOptional({ description: 'Id del track del vehículo (ByteTrack) en el worker', example: 7 })
   vehicle_id?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  @ApiPropertyOptional({
+    description: 'El texto ganador se asentó por voto del vehículo (sin esperar el plazo)',
+    example: false,
+  })
+  settled?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  @ApiPropertyOptional({ description: 'Id canónico del vehículo en el worker', example: 7 })
+  vehicle_uid?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(META_TRACK_VEHICLE_IDS_MAX)
+  @IsInt({ each: true })
+  @Min(0, { each: true })
+  @Max(2147483647, { each: true })
+  @ApiPropertyOptional({
+    description: 'Ids crudos de ByteTrack que el worker fusionó en este vehículo',
+    example: [7, 12],
+  })
+  vehicle_ids?: number[];
 }
 
 class MetaPlateDto {
@@ -54,8 +88,21 @@ class MetaPlateDto {
 
   @IsOptional()
   @IsString()
-  @ApiPropertyOptional({ description: 'Snapshot en base64 (JPEG)', example: 'data:image/jpeg;base64,/9j/4AAQSk...' })
+  @ApiPropertyOptional({
+    description:
+      'Recorte de la patente: JPEG en base64 SIN prefijo data: (empieza con /9j/, máx. 3.000.000 caracteres; si no, 400). El backend lo sube a R2 y no lo guarda en la BD.',
+    example: '/9j/4AAQSk...',
+  })
   snapshot_jpeg_b64?: string;
+
+  @IsOptional()
+  @IsString()
+  @ApiPropertyOptional({
+    description:
+      'Cuadro completo anotado: JPEG en base64 SIN prefijo data: (máx. 3.000.000 caracteres; si no, 400). El backend lo sube a R2 y no lo guarda en la BD.',
+    example: '/9j/4AAQSk...',
+  })
+  full_frame_jpeg_b64?: string;
 
   @IsOptional()
   @IsArray()
@@ -129,7 +176,11 @@ export class CreatePlateDetectionDto {
 
   @IsOptional()
   @IsString()
-  @ApiPropertyOptional({ description: 'Ruta al frame anotado en disco', example: '/data/lpr/detecciones/cam-frame.jpg' })
+  @ApiPropertyOptional({
+    deprecated: true,
+    description:
+      'DEPRECADO e ignorado: se acepta solo para que un worker anterior no reciba 400 durante el despliegue (un 400 pierde la lectura). No se valida el contenido, no se guarda y no se devuelve. Los cuadros viajan en meta.full_frame_jpeg_b64.',
+  })
   full_frame_path?: string;
 
   @IsOptional()

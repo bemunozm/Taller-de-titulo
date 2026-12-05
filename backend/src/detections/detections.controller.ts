@@ -8,7 +8,11 @@ import {
   Param,
   Patch,
   ParseUUIDPipe,
+  Res,
+  type StreamableFile,
 } from '@nestjs/common';
+import type { Response } from 'express';
+import { imageResponse } from '../storage/send-image';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import {
   ApiTags,
@@ -46,6 +50,9 @@ import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 interface DetectionsHttpRequest {
   user: { id: string; name: string };
 }
+
+/** Mismo mensaje para ajena, de otra familia, anonimizada, inexistente o sin imagen. */
+const IMAGE_NOT_FOUND = 'Imagen no encontrada';
 
 /** Máximo de intentos de acceso por consulta de `GET /plates/attempts`. */
 const LIST_ATTEMPTS_LIMIT = 50;
@@ -179,6 +186,82 @@ export class DetectionsController {
     return this.plates.listDetections(
       await this.tenantContext.getContext(),
       familyScopeOf(actor),
+    );
+  }
+
+  // Imágenes de una detección (contracts/media-storage.json -> read). Son rutas
+  // de TRES segmentos: no chocan con `plates` ni con `plates/attempts`.
+  // Autorización IDÉNTICA a `GET /detections/plates` (permiso, condominio y
+  // alcance por familia del residente).
+  @Get('plates/:id/crop')
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('detections.read')
+  @ApiBearerAuth('JWT-auth')
+  @Auditable({
+    module: AuditModule.DETECTIONS,
+    action: AuditAction.READ,
+    description: 'Consulta del recorte de una patente',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Recorte de la patente de una detección',
+    description:
+      'Bytes del JPEG (Cache-Control private, no-store). Mismo alcance que "GET /detections/plates": condominio del usuario y, sin "condominium.view-all", solo las patentes de los vehículos de su familia. Ajena, de otra familia, anonimizada, inexistente o sin imagen: 404.',
+  })
+  @ApiResponse({ status: 200, description: 'image/jpeg' })
+  @ApiUnauthorizedResponse({ description: 'Sesión inválida o ausente' })
+  @ApiForbiddenResponse({ description: 'Requiere detections.read' })
+  @ApiNotFoundResponse({ description: 'Detección no visible o sin imagen' })
+  async getPlateCrop(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    return imageResponse(
+      res,
+      await this.plates.findDetectionImage(
+        id,
+        'crop',
+        await this.tenantContext.getContext(),
+        familyScopeOf(actor),
+      ),
+      IMAGE_NOT_FOUND,
+    );
+  }
+
+  @Get('plates/:id/frame')
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('detections.read')
+  @ApiBearerAuth('JWT-auth')
+  @Auditable({
+    module: AuditModule.DETECTIONS,
+    action: AuditAction.READ,
+    description: 'Consulta del cuadro completo de una detección',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Cuadro completo de una detección',
+    description:
+      'Bytes del JPEG (Cache-Control private, no-store). Mismo alcance que "GET /detections/plates". Ajena, de otra familia, anonimizada, inexistente o sin imagen: 404.',
+  })
+  @ApiResponse({ status: 200, description: 'image/jpeg' })
+  @ApiUnauthorizedResponse({ description: 'Sesión inválida o ausente' })
+  @ApiForbiddenResponse({ description: 'Requiere detections.read' })
+  @ApiNotFoundResponse({ description: 'Detección no visible o sin imagen' })
+  async getPlateFrame(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    return imageResponse(
+      res,
+      await this.plates.findDetectionImage(
+        id,
+        'frame',
+        await this.tenantContext.getContext(),
+        familyScopeOf(actor),
+      ),
+      IMAGE_NOT_FOUND,
     );
   }
 

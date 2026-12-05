@@ -10,7 +10,7 @@ import {
   DocumentArrowDownIcon,
 } from '@heroicons/react/24/outline';
 import { Heading, Subheading } from '@/components/ui/Heading';
-import { Avatar } from '@/components/ui/Avatar';
+import { ProfileAvatar } from '@/components/profile/ProfileAvatar';
 import { getUser } from '@/api/AuthAPI';
 import { PersonalInfoSection } from '@/components/profile/PersonalInfoSection';
 import { SecuritySection } from '@/components/profile/SecuritySection';
@@ -93,10 +93,8 @@ export default function ProfileView() {
       {/* Header */}
       <header className="mb-8">
         <div className="flex items-center gap-4 mb-3">
-          <Avatar 
-            src={user.profilePicture}
-            initials={user.name.charAt(0).toUpperCase()}
-            alt={user.name}
+          <ProfileAvatar
+            user={user}
             className="size-16 bg-indigo-600 text-white dark:bg-indigo-500 ring-4 ring-indigo-100 dark:ring-indigo-900"
           />
           <div>

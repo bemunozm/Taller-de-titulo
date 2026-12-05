@@ -619,6 +619,17 @@ const envFieldsSchema = z.object({
   WORKER_MANAGER_URL: optionalNonBlank(z.string().trim()),
   WORKER_MANAGER_SECRET: optionalNonBlank(strongSecret),
 
+  // Cloudflare R2 (contracts/media-storage.json -> config): todas o ninguna;
+  // obligatorias en producción (regla cruzada en `envSchema`). Sin ellas, fuera
+  // de producción, un directorio local de desarrollo (`STORAGE_LOCAL_DIR`).
+  R2_ENDPOINT: optionalNonBlank(httpUrl('R2_ENDPOINT')),
+  R2_BUCKET: optionalNonBlank(requiredString),
+  R2_ACCESS_KEY_ID: optionalNonBlank(realSecret),
+  R2_SECRET_ACCESS_KEY: optionalNonBlank(realSecret),
+  STORAGE_LOCAL_DIR: optionalNonBlank(requiredString),
+  // Traspaso temporal de imágenes legacy a R2 (media-backfill); default true.
+  MEDIA_BACKFILL_ENABLED: optionalNonBlank(booleanString),
+
   // Minutos que una solicitud del conserje digital espera aprobación.
   VISIT_APPROVAL_TTL_MINUTES: optionalNonBlank(
     integerDuration(MAX_VISIT_APPROVAL_TTL_MINUTES, 'minutos'),
@@ -762,8 +773,51 @@ function usesMediamtx(env: {
   );
 }
 
+/** Las cuatro variables de R2, en el orden del contrato. */
+const R2_VARIABLES = [
+  'R2_ENDPOINT',
+  'R2_BUCKET',
+  'R2_ACCESS_KEY_ID',
+  'R2_SECRET_ACCESS_KEY',
+] as const;
+
 /** Esquema completo: campos + reglas que cruzan variables. */
 export const envSchema = envFieldsSchema.superRefine((env, ctx) => {
+  // R2: todas o ninguna; en producción, todas (el backend no arranca sin ellas).
+  const missingR2 = R2_VARIABLES.filter((name) => env[name] === undefined);
+  const r2Partial =
+    missingR2.length > 0 && missingR2.length < R2_VARIABLES.length;
+  // Sin NODE_ENV=production pero con URLs https el servidor parece real: el
+  // driver local guardaría en /tmp y perdería las fotos al reiniciar.
+  const looksLikeRealServer =
+    (env.BETTER_AUTH_URL !== undefined && isHttpsUrl(env.BETTER_AUTH_URL)) ||
+    (env.FRONTEND_URL !== undefined && isHttpsUrl(env.FRONTEND_URL));
+  const r2RequiredButAbsent =
+    (env.NODE_ENV === 'production' || looksLikeRealServer) &&
+    missingR2.length === R2_VARIABLES.length;
+  if (r2Partial || r2RequiredButAbsent) {
+    for (const name of missingR2) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [name],
+        message: r2Partial
+          ? 'es obligatoria cuando se define otra variable de Cloudflare R2 (las cuatro R2_* van juntas)'
+          : 'es obligatoria en producción o con BETTER_AUTH_URL/FRONTEND_URL en https (Cloudflare R2: las imágenes no se guardan en otro lado)',
+      });
+    }
+  }
+  if (
+    env.NODE_ENV === 'production' &&
+    env.R2_ENDPOINT !== undefined &&
+    !isHttpsUrl(env.R2_ENDPOINT)
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['R2_ENDPOINT'],
+      message:
+        'debe ser https:// en producción (cada request lleva las credenciales de R2)',
+    });
+  }
   if (env.WORKER_MANAGER_URL && !env.WORKER_MANAGER_SECRET) {
     ctx.addIssue({
       code: 'custom',

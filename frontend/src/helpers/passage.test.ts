@@ -8,9 +8,7 @@ import {
   sightingImageSource,
   sortedSightings,
 } from './passage'
-import { resolveDetectionImage } from './detectionImage'
-
-const SNAPSHOT_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/'
+import { plateCropPath, plateFramePath } from './mediaPaths'
 
 const RAW_PASSAGE = {
   id: 'pas-1',
@@ -26,8 +24,8 @@ const RAW_PASSAGE = {
       at: '2026-10-21T12:00:08.000Z',
       direction: 'unknown',
       directionSource: 'none',
-      full_frame_path: null,
-      snapshot_jpeg_b64: SNAPSHOT_B64,
+      hasCrop: true,
+      hasFrame: false,
     },
     {
       detectionId: 'det-1',
@@ -35,8 +33,8 @@ const RAW_PASSAGE = {
       at: '2026-10-21T12:00:00.000Z',
       direction: 'exit',
       directionSource: 'line',
-      full_frame_path: 'https://cdn.example.cl/frames/1.jpg',
-      snapshot_jpeg_b64: null,
+      hasCrop: false,
+      hasFrame: true,
     },
   ],
 }
@@ -100,17 +98,24 @@ describe('avistamientos', () => {
     expect(passage.sightings.map((s) => s.detectionId)).toEqual(['det-2', 'det-1'])
   })
 
-  it('se adaptan a resolveDetectionImage sin duplicar la validación', () => {
+  it('se adaptan a las rutas de imagen de la detección según sus flags', () => {
     const [first, second] = sortedSightings(passage)
 
-    expect(resolveDetectionImage(sightingImageSource(first!))).toEqual({
-      fullFrameUrl: 'https://cdn.example.cl/frames/1.jpg',
-      snapshotDataUrl: null,
+    expect(plateFramePath(sightingImageSource(first!))).toBe('/detections/plates/det-1/frame')
+    expect(plateCropPath(sightingImageSource(first!))).toBeNull()
+    expect(plateFramePath(sightingImageSource(second!))).toBeNull()
+    expect(plateCropPath(sightingImageSource(second!))).toBe('/detections/plates/det-2/crop')
+  })
+
+  it('un avistamiento de un backend sin flags (ni campos antiguos) no tiene imágenes', () => {
+    const legacy = parseAttemptPassage({
+      ...RAW_PASSAGE,
+      sightings: [{ ...RAW_PASSAGE.sightings[0], hasCrop: undefined, hasFrame: undefined, full_frame_path: 'https://x/y.jpg' }],
     })
-    expect(resolveDetectionImage(sightingImageSource(second!))).toEqual({
-      fullFrameUrl: null,
-      snapshotDataUrl: `data:image/jpeg;base64,${SNAPSHOT_B64}`,
-    })
+    const sighting = legacy?.sightings[0]
+
+    expect(sighting).toMatchObject({ hasCrop: false, hasFrame: false })
+    expect(sighting).not.toHaveProperty('full_frame_path')
   })
 
   it('resuelve el nombre de cámara y cae al id si no está en la lista', () => {

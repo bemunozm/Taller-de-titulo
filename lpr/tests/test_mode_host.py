@@ -339,7 +339,7 @@ def test_default_control_ports_follow_the_mode(monkeypatch):
 
 
 def test_apply_thread_limits_sets_env_without_overriding_the_operator(monkeypatch):
-    for var in mh.THREAD_ENV_VARS:
+    for var in (*mh.THREAD_ENV_VARS, *mh.OMP_ENV_DEFAULTS):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv('OMP_NUM_THREADS', '1')
 
@@ -348,6 +348,22 @@ def test_apply_thread_limits_sets_env_without_overriding_the_operator(monkeypatc
     import os
     assert os.environ['OMP_NUM_THREADS'] == '1'
     assert os.environ['MKL_NUM_THREADS'] == '3' and os.environ['OPENBLAS_NUM_THREADS'] == '3'
+    # Los hilos OpenMP de NCNN duermen entre inferencias en vez de girar en vacio.
+    assert os.environ['OMP_WAIT_POLICY'] == 'passive'
+
+
+def test_apply_thread_limits_respects_an_operator_wait_policy(monkeypatch):
+    monkeypatch.setenv('OMP_WAIT_POLICY', 'active')
+    mh.apply_thread_limits(1)
+    import os
+    assert os.environ['OMP_WAIT_POLICY'] == 'active'
+
+
+def test_each_mode_takes_its_own_inference_threads(monkeypatch):
+    monkeypatch.setattr(mh.settings, 'LPR_INFERENCE_THREADS', 2)
+    monkeypatch.setattr(mh.settings, 'LPR_GUARDIAN_INFERENCE_THREADS', 1)
+    assert mh.inference_threads_for('patente') == 2
+    assert mh.inference_threads_for('guardia') == 1
 
 
 def test_restart_policy_backoff_is_exponential_and_capped():

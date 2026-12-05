@@ -2,6 +2,8 @@ import { useState, useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Dialog, DialogActions, DialogBody, DialogDescription, DialogTitle } from '@/components/ui/Dialog'
 import { Button } from '@/components/ui/Button'
+import { AuthenticatedImage } from '@/components/media/AuthenticatedImage'
+import { plateFramePath } from '@/helpers/mediaPaths'
 import { useNotifications } from '@/hooks/useNotifications'
 import type { AppNotification } from '@/types/index'
 import * as PendingDetectionsAPI from '@/api/PendingDetectionsAPI'
@@ -19,7 +21,8 @@ interface PendingDetectionData {
   detectionId: string
   plate: string
   reason: string
-  fullFramePath?: string
+  /** Hay cuadro completo: `GET /detections/plates/:detectionId/frame`. */
+  hasFrame: boolean
   timestamp: Date
   notificationId: string
   expiresAt: Date
@@ -31,7 +34,6 @@ export function UnknownVehicleApprovalDialog() {
   const [isProcessing, setIsProcessing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [sessionStatus, setSessionStatus] = useState<{ active: boolean; reason?: string } | null>(null)
-  const [imageLoaded, setImageLoaded] = useState(false)
   
   // Usar useRef para trackear notificaciones procesadas sin causar re-renders
   const processedNotificationsRef = useRef<Set<string>>(new Set())
@@ -68,7 +70,7 @@ export function UnknownVehicleApprovalDialog() {
         detectionId: string
         plate: string
         reason: string
-        fullFramePath?: string
+        hasFrame?: boolean
         expiresAt: string
       }
 
@@ -77,7 +79,7 @@ export function UnknownVehicleApprovalDialog() {
         detectionId: data.detectionId,
         plate: data.plate,
         reason: data.reason,
-        fullFramePath: data.fullFramePath,
+        hasFrame: data.hasFrame === true,
         timestamp: notification.payload.timestamp || new Date(),
         notificationId: notification.id,
         expiresAt: new Date(data.expiresAt),
@@ -88,7 +90,6 @@ export function UnknownVehicleApprovalDialog() {
       
       setIsOpen(true)
       setError(null)
-      setImageLoaded(false)
     }
   }, [notifications, isOpen, isProcessing])
 
@@ -159,7 +160,6 @@ export function UnknownVehicleApprovalDialog() {
       setDetectionData(null)
       setSessionStatus(null)
       setError(null)
-      setImageLoaded(false)
     }, 300)
   }
 
@@ -183,6 +183,8 @@ export function UnknownVehicleApprovalDialog() {
     ? `${Math.floor(expiresIn / 60)} minuto${Math.floor(expiresIn / 60) !== 1 ? 's' : ''}` 
     : `${expiresIn} segundos`
   const isExpiringSoon = expiresIn < 300 // Menos de 5 minutos
+  // El cuadro se pide solo si la notificación dice que existe (`hasFrame`).
+  const framePath = plateFramePath({ id: detectionData.detectionId, hasFrame: detectionData.hasFrame })
 
   return (
     <Dialog open={isOpen} onClose={handleClose}>
@@ -266,28 +268,21 @@ export function UnknownVehicleApprovalDialog() {
           </div>
 
           {/* Imagen capturada */}
-          {detectionData.fullFramePath && (
+          {framePath && (
             <div className="flex items-start gap-3 p-3 rounded-lg bg-zinc-50 dark:bg-zinc-800/50">
               <CameraIcon className="w-5 h-5 text-zinc-600 dark:text-zinc-400 mt-0.5 flex-shrink-0" />
               <div className="flex-1 min-w-0">
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 mb-2">
                   Imagen Capturada (click para ampliar)
                 </p>
-                <div className="relative rounded-lg overflow-hidden border-2 border-zinc-200 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 cursor-pointer hover:border-zinc-400 dark:hover:border-zinc-500 transition-colors">
-                  {!imageLoaded && (
-                    <div className="absolute inset-0 flex items-center justify-center min-h-[200px]">
-                      <div className="flex flex-col items-center gap-2">
-                        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-zinc-600"></div>
-                        <p className="text-xs text-zinc-500">Cargando imagen...</p>
-                      </div>
-                    </div>
-                  )}
-                  <img 
-                    src={detectionData.fullFramePath} 
-                    alt="Vehículo detectado" 
-                    className={`w-full h-auto transition-all duration-300 ${imageLoaded ? 'opacity-100' : 'opacity-0'} hover:scale-105`}
-                    onLoad={() => setImageLoaded(true)}
-                    onClick={() => window.open(detectionData.fullFramePath, '_blank')}
+                <div className="relative rounded-lg overflow-hidden border-2 border-zinc-200 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 hover:border-zinc-400 dark:hover:border-zinc-500 transition-colors">
+                  <AuthenticatedImage
+                    path={framePath}
+                    alt="Vehículo detectado"
+                    className="w-full h-auto"
+                    placeholderClassName="min-h-[200px] rounded-none border-0"
+                    expandable
+                    downloadName={`patente-${detectionData.detectionId}-cuadro`}
                   />
                 </div>
               </div>

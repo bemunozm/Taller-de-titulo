@@ -2,7 +2,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 from types import SimpleNamespace
 from pydantic import BaseModel, Field, field_validator
 
@@ -78,12 +78,26 @@ class Settings(BaseSettings):
     # Hilos de cálculo POR INFERENCIA (torch intra-op, OpenCV, BLAS/OpenMP y el
     # intra-op de onnxruntime del OCR). Con varias cámaras infiriendo a la vez en el
     # mismo proceso, dejar que cada llamada use varios núcleos solo sobresuscribe la
-    # CPU: medido en 4 vCPU Neoverse-N1 con 4 cámaras, 1 hilo da +35 % de fps totales
-    # que 2 o 4, y con una sola cámara la latencia por cuadro es la misma. Sube a 2+
+    # CPU: con torch, medido en 4 vCPU Neoverse-N1 con 4 cámaras, 1 hilo da +35 % de fps
+    # totales que 2 o 4 (con NCNN en el proceso de patentes 2 hilos sí ayudan). Sube a 2+
     # solo si hay pocas cámaras y núcleos de sobra. El manager lo exporta como
     # OMP_NUM_THREADS/MKL_NUM_THREADS/OPENBLAS_NUM_THREADS al lanzar el proceso (sin
     # pisar lo que defina el operador) y el proceso lo aplica a torch/OpenCV/ORT.
     LPR_INFERENCE_THREADS: int = Field(1, ge=1, le=64)
+    # Lo mismo para el proceso del GUARDIAN (hasta ~10 camaras infiriendo a la vez en un
+    # proceso: ahi 1 hilo por inferencia es lo que escala). Va aparte de la anterior porque
+    # el modo patente puede usar 2 (pocas camaras, mas nucleos libres) sin afectar al Guardian.
+    LPR_GUARDIAN_INFERENCE_THREADS: int = Field(1, ge=1, le=64)
+    # Runtime de los YOLO (detector de patentes, vehiculos, Guardian):
+    #   auto  = NCNN si el paquete `ncnn` importa (en CPU, 2.5-4x mas rapido que torch con las
+    #           mismas cajas); si no, o con una GPU, torch. Si falta el export de una forma se
+    #           sigue con torch mientras se exporta en segundo plano.
+    #   torch = siempre torch (.pt), como antes.
+    #   ncnn  = siempre NCNN; falla ruidosamente si no esta el paquete o un export no se puede hacer.
+    LPR_RUNTIME: Literal['auto', 'torch', 'ncnn'] = 'auto'
+    # Directorio ESCRIBIBLE de los exports NCNN (clave: hash del .pt + forma). Vacio =
+    # $XDG_CACHE_HOME/vigilia-lpr/models (~/.cache/vigilia-lpr/models sin XDG).
+    LPR_MODEL_CACHE: Optional[str] = None
     # Puerto base (loopback, NO se publica) del canal de control entre el manager y
     # cada proceso por modo: patente = base, guardia = base + 1.
     LPR_HOST_CONTROL_PORT_BASE: int = Field(8100, ge=1024, le=65000)
@@ -110,6 +124,14 @@ class Settings(BaseSettings):
     # ultralytics y lo que corría en producción; el portón 1920x1080 necesita
     # 1920 para ver patentes de ~40-80 px (evaluación 2026-10-20).
     LPR_DETECTOR_IMGSZ: int = Field(640, ge=32, le=4096)
+    # Lado mayor de entrada del YOLO del Guardian (personas). 960 = balance velocidad/alcance
+    # que corria hasta ahora; bajarlo acelera pero pierde personas lejanas.
+    LPR_GUARDIAN_IMGSZ: int = Field(960, ge=32, le=4096)
+    # Cuadros por segundo a los que muestrea el Guardian una camara que tiene "linea de paso"
+    # (bitacora peatonal): a 1 fps una persona cruza una linea en 1-2 cuadros y el cruce no es
+    # fiable. Sin linea la camara muestrea como siempre. Si la camara ya muestrea mas rapido,
+    # se respeta esa cadencia (nunca baja).
+    LPR_GUARDIAN_PASSAGE_FPS: float = Field(5.0, ge=1.0, le=15.0)
     # Dispositivo del detector ("cpu", "cuda:0"...). None = automático de
     # ultralytics. Es del HOST (hardware), por eso es global y no por cámara.
     LPR_DEVICE: Optional[str] = None
@@ -153,9 +175,11 @@ class Settings(BaseSettings):
     LPR_DETECTOR_MODEL: str = 'morsetechlab/yolov11-license-plate-detection'
     LPR_OCR_MODEL: str = 'cct-s-v1-global-model'
     LPR_MIN_DET_CONF: float = 0.3
+    # El worker YA NO escribe evidencia a disco (todas las fotos viajan al backend, que las sube
+    # a R2). Este directorio solo se usa para BORRAR, una vez al arrancar el manager, los
+    # archivos que dejaron las versiones anteriores (JPG de detección, su .json con la patente
+    # en claro y los crops): ver `lpr/utils/retention.py`.
     LPR_DETECTIONS_DIR: str = './lpr/detecciones'
-    LPR_SAVE_CROPS_DIR: str = './lpr/detecciones/crops'
-    LPR_SAVE_FRAMES_DIR: str = './lpr/detecciones/frames'
     # OBSOLETOS desde el seguimiento + voto (sin efecto en el worker): LPR_DET_HIGH_CONF,
     # LPR_OCR_HIGH_CONF, LPR_MIN_CHAR_CONF_RATIO, LPR_DET_CONF_THRESHOLD,
     # LPR_OCR_CONF_THRESHOLD, LPR_CONFIRM_FRAMES, LPR_CONFIRM_SECONDS,
@@ -182,7 +206,13 @@ class Settings(BaseSettings):
     # plate regex may be empty in .env; treat empty as unset/None
     LPR_PLATE_REGEX: Optional[str] = None
     LPR_MIN_CHAR_CONF: float = Field(0.30, ge=0, le=1)
+    # False = el worker no envía ninguna imagen (ni el recorte ni el cuadro completo).
     LPR_INCLUDE_SNAPSHOT: bool = True
+    # Calidad JPEG de TODA la evidencia (cuadro completo y recorte de la patente, anomalías y
+    # pasos peatonales). Siempre a la resolución nativa del cuadro: no se reduce ni recomprime
+    # para ahorrar espacio. Solo baja si una imagen no cabe en el tope del backend
+    # (`lpr/utils/images.py`).
+    LPR_EVIDENCE_JPEG_QUALITY: int = Field(90, ge=50, le=100)
     # ÚNICA credencial del LPR contra el backend (Fase 4 · P2: se retiraron
     # WORKER_BACKEND_TOKEN y LPR_WORKER_TOKEN, que mandaban un Bearer JWT que
     # el backend ya no acepta). API key de servicio (plugin `apiKey` de
@@ -225,17 +255,30 @@ class Settings(BaseSettings):
     LPR_REST_RING_SECONDS: float = Field(5.0, ge=3, le=30)
     # Cuadros por segundo del chequeo de presencia sobre el sub-stream.
     LPR_REST_SUB_FPS: float = Field(2.0, gt=0, le=10)
+    # Tope (s) que un vehiculo QUIETO dentro de la zona (o una patente sin resolver)
+    # puede mantener activo el HD, contado desde el ultimo movimiento. Evita que un auto
+    # estacionado en la zona deje el HD decodificando para siempre. Si es menor que la
+    # ventana idle efectiva, rige esta. El movimiento nuevo siempre reactiva.
+    LPR_REST_MAX_ACTIVE_SECONDS: float = Field(90.0, gt=0, le=3600)
+    # Hilos del decoder del HD en modo reposo (compiten con la inferencia por los nucleos).
+    LPR_REST_HD_DECODE_THREADS: int = Field(2, ge=1, le=16)
 
     # Guardián — refetch periódico de zonas/config (Fase 3.C). Antes
     # `_fetch_zones()` solo corría en `__init__`: editar zonas o el toggle
     # `enableGuardian` en la UI no tenía efecto hasta reiniciar el proceso.
     LPR_ZONES_REFETCH_SECONDS: float = Field(60.0, gt=0)
 
-    # Retención de disco (Fase 3.C). Sin esto, detecciones/crops/frames
-    # crecen sin cota y llenan la SD de la Raspberry Pi.
-    LPR_RETENTION_DAYS: float = Field(7, ge=0)
-    LPR_RETENTION_MAX_MB: float = Field(2000, ge=0)
-    LPR_RETENTION_CHECK_INTERVAL_SECONDS: float = Field(3600.0, gt=0)
+    # OBSOLETOS desde que las fotos van a R2 por el backend (sin efecto en el worker): el worker
+    # ya no escribe evidencia a disco ni sube a Cloudinary, así que no hay retención de disco
+    # que configurar. LPR_SAVE_CROPS_DIR, LPR_SAVE_FRAMES_DIR, LPR_RETENTION_* y CLOUDINARY_*.
+    # Se declaran igual porque Settings rechaza variables extra del .env: quitarlas rompería el
+    # arranque de un .env existente. Se pueden borrar de los .env y de esta lista cuando ya no
+    # queden .env viejos.
+    LPR_SAVE_CROPS_DIR: Optional[str] = None
+    LPR_SAVE_FRAMES_DIR: Optional[str] = None
+    LPR_RETENTION_DAYS: Optional[float] = None
+    LPR_RETENTION_MAX_MB: Optional[float] = None
+    LPR_RETENTION_CHECK_INTERVAL_SECONDS: Optional[float] = None
 
     # Logging
     LOG_LEVEL: str = 'INFO'
@@ -244,14 +287,13 @@ class Settings(BaseSettings):
     LPR_LOG_MAX_BYTES: int = Field(10_000_000, gt=0)
     LPR_LOG_BACKUP_COUNT: int = Field(3, ge=0)
 
-    # Cloudinary
     CLOUDINARY_CLOUD_NAME: Optional[str] = None
     CLOUDINARY_API_KEY: Optional[str] = None
     CLOUDINARY_API_SECRET: Optional[str] = None
-    CLOUDINARY_UPLOAD: bool = False
-    CLOUDINARY_DELETE_LOCAL: bool = False
-    CLOUDINARY_UPLOAD_RETRIES: int = 3
-    CLOUDINARY_RETRY_BACKOFF: float = 1.0
+    CLOUDINARY_UPLOAD: Optional[bool] = None
+    CLOUDINARY_DELETE_LOCAL: Optional[bool] = None
+    CLOUDINARY_UPLOAD_RETRIES: Optional[int] = None
+    CLOUDINARY_RETRY_BACKOFF: Optional[float] = None
 
     class Config:
         # `LPR_ENV_FILE` permite apuntar a otro archivo (los tests lo fijan a uno
@@ -263,13 +305,19 @@ class Settings(BaseSettings):
         # inválido no debe terminar en logs.
         hide_input_in_errors = True
 
-    @field_validator('LPR_SAMPLE_FPS', 'LPR_POLL_INTERVAL', 'LPR_DEVICE', 'LPR_CROP_MAX_W', mode='before')
+    @field_validator('LPR_SAMPLE_FPS', 'LPR_POLL_INTERVAL', 'LPR_DEVICE', 'LPR_CROP_MAX_W', 'LPR_MODEL_CACHE',
+                     mode='before')
     @classmethod
     def _empty_is_unset(cls, value: object) -> object:
         # Un `.env` con `LPR_CROP_MAX_W=` (vacío) significa "sin configurar".
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator('LPR_RUNTIME', mode='before')
+    @classmethod
+    def _runtime_is_case_insensitive(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator('WORKER_MANAGER_SECRET', mode='before')
     @classmethod
@@ -314,8 +362,6 @@ class Settings(BaseSettings):
         # mutate self in-place (acceptable for settings bootstrap)
         try:
             self.LPR_DETECTIONS_DIR = _resolve(self.LPR_DETECTIONS_DIR)
-            self.LPR_SAVE_CROPS_DIR = _resolve(self.LPR_SAVE_CROPS_DIR)
-            self.LPR_SAVE_FRAMES_DIR = _resolve(self.LPR_SAVE_FRAMES_DIR)
         except Exception:
             # non-fatal: leave values as-is
             pass
@@ -348,9 +394,6 @@ class WorkerConfig(BaseModel):
     ocr_model: str = Field('cct-s-v1-global-model', min_length=1)
     min_det_conf: float = Field(0.3, ge=0, le=1)
     dry_run: bool = True
-    save_crops_dir: Optional[str] = Field('', description='path to save crop images')
-    save_frames_dir: Optional[str] = Field('', description='path to save frames')
-    detections_dir: str = Field('detecciones', min_length=1)
     min_crop_w: int = Field(30, ge=0)
     max_crop_w: Optional[int] = Field(None, ge=1)
     min_crop_h: int = Field(10, ge=0)
@@ -434,9 +477,6 @@ def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backe
         ocr_model=(settings.LPR_OCR_MODEL or 'cct-s-v1-global-model'),
         min_det_conf=settings.LPR_MIN_DET_CONF or 0.3,
         dry_run=dry,
-        save_crops_dir=(settings.LPR_SAVE_CROPS_DIR or ''),
-        save_frames_dir=(settings.LPR_SAVE_FRAMES_DIR or ''),
-        detections_dir=(settings.LPR_DETECTIONS_DIR or 'detecciones'),
         min_crop_w=settings.LPR_CROP_MIN_W,
         max_crop_w=settings.LPR_CROP_MAX_W,
         min_crop_h=settings.LPR_CROP_MIN_H,
@@ -445,24 +485,6 @@ def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backe
         max_crop_ratio=settings.LPR_CROP_MAX_RATIO,
     )
 
-    pkg_dir = Path(__file__).parent
-    project_root = pkg_dir.parent
-
-    def _resolve_path(p: Optional[str]) -> Optional[str]:
-        if not p:
-            return p
-        path = Path(p)
-        if path.is_absolute():
-            return str(path)
-        s = str(p).lstrip('./\\')
-        first_part = Path(s).parts[0] if Path(s).parts else ''
-        if first_part == 'lpr':
-            return str((project_root / Path(s)).resolve())
-        return str((pkg_dir / Path(s)).resolve())
-
-    cfg.detections_dir = _resolve_path(settings.LPR_DETECTIONS_DIR or cfg.detections_dir)
-    cfg.save_crops_dir = _resolve_path(settings.LPR_SAVE_CROPS_DIR or cfg.save_crops_dir)
-    cfg.save_frames_dir = _resolve_path(settings.LPR_SAVE_FRAMES_DIR or cfg.save_frames_dir)
     return cfg
 
 

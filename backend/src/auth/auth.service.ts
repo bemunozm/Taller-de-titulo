@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
   InternalServerErrorException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -16,7 +17,14 @@ import { APIError as BetterAuthAPIError } from 'better-auth/api';
 import type { auth } from './better-auth';
 import { UsersService } from 'src/users/users.service';
 import { userFieldConflict } from 'src/users/user-unique-conflict';
-import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
+import { StorageService } from '../storage/storage.service';
+import { MediaService } from '../storage/media.service';
+import { profilePictureKey } from '../storage/object-keys';
+import { describe } from '../storage/storage.types';
+import {
+  declaredMimeMatches,
+  detectImageType,
+} from './utils/image-signature.util';
 import { User } from 'src/users/entities/user.entity';
 import {
   hasPlatformSuperAdminRole,
@@ -71,6 +79,9 @@ const SERVICE_API_KEY_DURATIONS: Record<ServiceApiKeyDuration, number> = {
 };
 
 /** Mismo mensaje para una key inexistente y para una de otro condominio. */
+/** Tope de la foto de perfil (el mismo que el de multer en el controller). */
+export const PROFILE_PICTURE_MAX_BYTES = 5 * 1024 * 1024;
+
 const SERVICE_API_KEY_NOT_FOUND_MESSAGE = 'API key de servicio no encontrada';
 
 /** Resultado de revocar una API key de servicio. */
@@ -132,7 +143,8 @@ export class AuthService {
 
   constructor(
     private readonly usersService: UsersService,
-    private readonly cloudinaryService: CloudinaryService,
+    private readonly storageService: StorageService,
+    private readonly mediaService: MediaService,
     private readonly configService: ConfigService,
     // Tarea #18: llamadas server-side a better-auth (sin `headers`/sesión)
     // para requestPasswordReset/resetPassword/verifyEmail/sendVerificationEmail
@@ -516,70 +528,86 @@ export class AuthService {
     }
   }
 
+  /**
+   * Sube la foto de perfil a Cloudflare R2 (`users/{userId}/profile/{uuid}.{ext}`).
+   * Valida el tipo REAL por firma de bytes (JPEG, PNG o WebP) y que coincida
+   * con el mimetype declarado. Es una acción del usuario: si R2 falla responde
+   * 503 y no cambia nada (no pasa por la cola de respaldo). Al reemplazar,
+   * borra el objeto anterior (best-effort: si falla se loguea y se conserva la
+   * nueva). La respuesta no lleva clave ni URL: solo `hasProfilePicture`.
+   */
   async uploadProfilePicture(userId: string, file: Express.Multer.File) {
-    try {
-      if (!file) {
-        throw new BadRequestException('No se proporcionó un archivo');
-      }
+    if (!file || !file.buffer) {
+      throw new BadRequestException('No se proporcionó un archivo');
+    }
+    if (file.size > PROFILE_PICTURE_MAX_BYTES) {
+      throw new BadRequestException('La imagen no puede exceder los 5MB');
+    }
+    const detected = detectImageType(file.buffer);
+    if (!detected || !declaredMimeMatches(file.mimetype, detected)) {
+      throw new BadRequestException(
+        'Solo se permiten imágenes JPG, PNG o WEBP',
+      );
+    }
 
-      // Validar tipo de archivo
-      const allowedTypes = [
-        'image/jpeg',
-        'image/png',
-        'image/jpg',
-        'image/webp',
-      ];
-      if (!allowedTypes.includes(file.mimetype)) {
-        throw new BadRequestException(
-          'Solo se permiten imágenes JPG, PNG o WEBP',
+    try {
+      const user = await this.usersService.findOne(userId);
+      const previousKey = user.profilePictureKey;
+      const newKey = profilePictureKey(userId, detected.extension);
+
+      try {
+        await this.storageService.put(
+          newKey,
+          file.buffer,
+          detected.contentType,
+        );
+      } catch (error) {
+        this.logger.error(
+          `R2 no disponible al subir una foto de perfil: ${describe(error)}`,
+        );
+        throw new ServiceUnavailableException(
+          'No se pudo guardar la imagen en este momento. Inténtalo de nuevo.',
         );
       }
 
-      // Validar tamaño (5MB máximo)
-      const maxSize = 5 * 1024 * 1024; // 5MB
-      if (file.size > maxSize) {
-        throw new BadRequestException('La imagen no puede exceder los 5MB');
+      let swapped: boolean;
+      try {
+        // UPDATE condicionado a la clave LEÍDA (doble clic: dos subidas leen la
+        // misma clave anterior y solo una gana). La URL legacy (Cloudinary) se
+        // anula en el mismo UPDATE: no hay SDK para borrarla; su archivo queda
+        // para limpieza manual.
+        swapped = await this.usersService.replaceProfilePictureKey(
+          userId,
+          previousKey,
+          newKey,
+        );
+      } catch (error) {
+        await this.mediaService.deleteImage(newKey);
+        throw error;
+      }
+      if (!swapped) {
+        // Otra subida (o un borrado) ganó entretanto: este objeto nunca llegó a
+        // referenciarse. Se borra y se responde con el estado actual.
+        await this.mediaService.deleteImage(newKey);
+        const current = await this.usersService.findOne(userId);
+        return { hasProfilePicture: Boolean(current.profilePictureKey) };
       }
 
-      // Obtener usuario para eliminar imagen anterior si existe
-      const user = await this.usersService.findOne(userId);
-
-      // Subir nueva imagen a Cloudinary
-      const result = await this.cloudinaryService.uploadImage(file);
-
-      // Eliminar imagen anterior de Cloudinary si existe
-      if (user.profilePicture) {
-        // Extraer public_id de la URL de Cloudinary
-        const urlParts = user.profilePicture.split('/');
-        const publicIdWithExtension = urlParts.slice(-2).join('/'); // folder/filename.ext
-        const publicId = publicIdWithExtension.split('.')[0]; // folder/filename
-
-        try {
-          await this.cloudinaryService.deleteImage(publicId);
-        } catch (error) {
-          // Si falla la eliminación, continuar (puede que la imagen ya no exista)
-          this.logger.error(
-            'Error al eliminar imagen anterior',
-            error instanceof Error ? error.stack : String(error),
+      if (previousKey) {
+        const removed = await this.mediaService.deleteImage(previousKey);
+        if (!removed) {
+          this.logger.warn(
+            'No se pudo borrar la foto de perfil anterior en R2 (queda huérfana)',
           );
         }
       }
-
-      // Actualizar usuario con nueva URL
-      await this.usersService.update(userId, {
-        profilePicture: result.secure_url,
-      });
-
-      return { url: result.secure_url };
+      return { hasProfilePicture: true };
     } catch (error) {
-      if (
-        error instanceof BadRequestException ||
-        error instanceof NotFoundException
-      ) {
+      if (error instanceof HttpException) {
         throw error;
       }
       this.logger.error(
-        'Error al subir imagen a Cloudinary',
+        'Error al subir la foto de perfil',
         error instanceof Error ? error.stack : String(error),
       );
       throw new InternalServerErrorException(
@@ -588,41 +616,41 @@ export class AuthService {
     }
   }
 
+  /**
+   * Borra la foto de perfil: el objeto en R2 y luego la referencia. Si el
+   * borrado remoto falla responde 503 y CONSERVA la referencia (para
+   * reintentar). Una foto legacy (URL de Cloudinary) solo se anula.
+   */
   async deleteProfilePicture(userId: string) {
     try {
       const user = await this.usersService.findOne(userId);
 
-      if (!user.profilePicture) {
+      if (!user.profilePictureKey && !user.profilePicture) {
         throw new BadRequestException('No hay foto de perfil para eliminar');
       }
 
-      // Extraer public_id de la URL de Cloudinary
-      const urlParts = user.profilePicture.split('/');
-      const publicIdWithExtension = urlParts.slice(-2).join('/'); // folder/filename.ext
-      const publicId = publicIdWithExtension.split('.')[0]; // folder/filename
-
-      // Eliminar imagen de Cloudinary
-      try {
-        await this.cloudinaryService.deleteImage(publicId);
-      } catch (error) {
-        this.logger.error(
-          'Error al eliminar imagen de Cloudinary',
-          error instanceof Error ? error.stack : String(error),
+      if (user.profilePictureKey) {
+        const removed = await this.mediaService.deleteImage(
+          user.profilePictureKey,
         );
-        // Continuar para eliminar de BD aunque falle en Cloudinary
+        if (!removed) {
+          throw new ServiceUnavailableException(
+            'No se pudo eliminar la imagen en este momento. Inténtalo de nuevo.',
+          );
+        }
       }
 
-      // Actualizar usuario para remover URL
-      await this.usersService.update(userId, {
-        profilePicture: null,
-      });
+      // Solo si la clave sigue siendo la que se borró: si una subida la cambió
+      // mientras tanto, esa foto nueva NO se toca.
+      await this.usersService.replaceProfilePictureKey(
+        userId,
+        user.profilePictureKey,
+        null,
+      );
 
       return 'Foto de perfil eliminada exitosamente';
     } catch (error) {
-      if (
-        error instanceof BadRequestException ||
-        error instanceof NotFoundException
-      ) {
+      if (error instanceof HttpException) {
         throw error;
       }
       this.logger.error(

@@ -19,6 +19,7 @@ import {
   STAFF_ACCOUNT_ANONYMIZATION_FORBIDDEN,
   UsersService,
 } from './users.service';
+import { MediaService } from '../storage/media.service';
 
 const USER_ID = '2d7f8f57-4b8c-4b75-9f38-7dab5a5e2c03';
 const ORG_A = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
@@ -107,6 +108,9 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       {
         isMemberOfOrganization,
       } as unknown as OrganizationMembershipService,
+      {
+        deleteImage: jest.fn().mockResolvedValue(true),
+      } as unknown as MediaService,
     );
   });
 
@@ -116,6 +120,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
         id: USER_ID,
         deletedAt: DISABLED_AT,
         anonymizedAt: null,
+        profilePictureKey: 'users/u/profile/p.jpg',
         profilePicture: 'https://res.cloudinary.com/x/image/upload/v1/p.jpg',
         image: null,
       });
@@ -124,6 +129,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
         id: USER_ID,
         disabled: true,
         anonymizedAt: null,
+        profilePictureKey: 'users/u/profile/p.jpg',
         profilePicture: 'https://res.cloudinary.com/x/image/upload/v1/p.jpg',
         image: null,
       });
@@ -176,6 +182,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
         age: null,
         image: null,
         profilePicture: null,
+        profilePictureKey: null,
       });
       expect(typeof values.anonymizedAt).toBe('function');
       expect((values.anonymizedAt as () => string)()).toBe(
@@ -219,7 +226,45 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       );
     });
 
-    it('keepPictures: la foto se conserva (su archivo sigue en Cloudinary)', async () => {
+    it('con expectedKey: si bajo el lock la clave ya no es la leída, NO anonimiza y devuelve key-changed', async () => {
+      lockedRow = {
+        deletedAt: DISABLED_AT,
+        email: 'ana@example.com',
+        profilePictureKey: 'users/u/profile/nueva.jpg',
+      };
+
+      await expect(
+        service.anonymizeDisabledUser(USER_ID, {
+          keepPictures: false,
+          expectedKey: null,
+        }),
+      ).resolves.toBe('key-changed');
+
+      expect(managerUpdate).not.toHaveBeenCalled();
+      expect(
+        managerQuery.mock.calls.filter(([sql]) =>
+          String(sql).startsWith('DELETE'),
+        ),
+      ).toHaveLength(0);
+    });
+
+    it('con expectedKey igual a la clave bloqueada, anonimiza', async () => {
+      lockedRow = {
+        deletedAt: DISABLED_AT,
+        email: 'ana@example.com',
+        profilePictureKey: 'users/u/profile/k.jpg',
+      };
+
+      await expect(
+        service.anonymizeDisabledUser(USER_ID, {
+          keepPictures: false,
+          expectedKey: 'users/u/profile/k.jpg',
+        }),
+      ).resolves.toBe('anonymized');
+      expect(managerUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    it('keepPictures: la foto se conserva (su objeto sigue en R2)', async () => {
       await service.anonymizeDisabledUser(USER_ID, { keepPictures: true });
 
       const [, , values] = managerUpdate.mock.calls[0] as [
@@ -228,6 +273,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
         Record<string, unknown>,
       ];
       expect(values).not.toHaveProperty('profilePicture');
+      expect(values).not.toHaveProperty('profilePictureKey');
       expect(values).not.toHaveProperty('image');
       expect(values.rut).toBeNull();
     });

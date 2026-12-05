@@ -1,7 +1,7 @@
 import api from '@/lib/axios'
 import { isAxiosError } from 'axios'
-import type { Camera, GuardianZone, CameraLprSettingsResponse, CreateCameraPayload, LprSettings, UpdateCameraFormData } from '@/types/index'
-import { cameraLprSettingsResponseSchema, serializeGuardianZones } from '@/types/index'
+import type { Camera, DirectionLine, GuardianZone, CameraLprSettingsResponse, CreateCameraPayload, LprSettings, UpdateCameraFormData } from '@/types/index'
+import { cameraLprSettingsResponseSchema, passageLineSchema, serializeGuardianZones } from '@/types/index'
 import { toApiError } from '@/helpers/httpErrors'
 
 export async function enableCameraGuardian(id: string, enableGuardian: boolean): Promise<{ id: string; name: string; enableGuardian: boolean }> {
@@ -142,6 +142,22 @@ export async function updateCameraGuardianZones(id: string, zones: GuardianZone[
     await api.patch(`/cameras/${id}/zones`, { zones: serializeGuardianZones(zones) })
   } catch (error) {
     throw toApiError(error, 'Error al guardar las zonas')
+  }
+}
+
+/**
+ * Línea de paso de la bitácora peatonal (`PATCH /cameras/:id/guardian-passage-line`, permiso
+ * `cameras.update`). `null` desactiva el registro de personas en la cámara. Se valida antes
+ * de enviar con las mismas reglas que el backend (largo mínimo, sin claves extra).
+ */
+export async function updateCameraGuardianPassageLine(id: string, passageLine: DirectionLine | null): Promise<void> {
+  if (passageLine !== null && !passageLineSchema.safeParse(passageLine).success) {
+    throw new Error('La línea de paso no es válida: debe tener un largo mínimo y quedar dentro de la imagen')
+  }
+  try {
+    await api.patch(`/cameras/${id}/guardian-passage-line`, { passageLine })
+  } catch (error) {
+    throw toApiError(error, 'Error al guardar la línea de paso')
   }
 }
 

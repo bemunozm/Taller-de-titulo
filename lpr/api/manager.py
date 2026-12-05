@@ -15,10 +15,13 @@ import requests
 
 from fastapi import FastAPI, HTTPException, Request, status, Depends
 from pydantic import BaseModel
-from lpr.mode_host import CONTROL_TOKEN_ENV, CONTROL_TOKEN_HEADER, THREAD_ENV_VARS, MODES as HOST_MODES
+from lpr.mode_host import (
+    CONTROL_TOKEN_ENV, CONTROL_TOKEN_HEADER, OMP_ENV_DEFAULTS, THREAD_ENV_VARS, MODES as HOST_MODES,
+    inference_threads_for,
+)
 from lpr.settings import settings
 from lpr.utils.logging_setup import configure_logging
-from lpr.utils.retention import purge_old_files
+from lpr.utils.legacy_evidence import purge_legacy_evidence
 
 # Logging con rotación acotada (sin esto el log del manager crecía sin cota).
 # Ver utils/logging_setup.py — LPR_LOG_MAX_BYTES / LPR_LOG_BACKUP_COUNT.
@@ -64,7 +67,7 @@ _SHUTDOWN_EVENT = threading.Event()
 # Despierta al supervisor antes de su intervalo (p. ej. tras registrar una cámara).
 _WAKE_EVENT = threading.Event()
 _SUPERVISOR_THREAD: Optional[threading.Thread] = None
-_RETENTION_THREAD: Optional[threading.Thread] = None
+_LEGACY_CLEANUP_THREAD: Optional[threading.Thread] = None
 
 LOG_DIR = Path(__file__).parent.parent / 'logs'
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -178,9 +181,11 @@ def _start_host_process(mode: str) -> Dict:
         # Token efímero del canal de control (loopback); distinto en cada arranque.
         env[CONTROL_TOKEN_ENV] = token
         # Acotar los hilos de cálculo ANTES de que torch/OpenMP se importen en el hijo.
-        threads = str(int(settings.LPR_INFERENCE_THREADS))
+        threads = str(inference_threads_for(mode))
         for var in THREAD_ENV_VARS:
             env.setdefault(var, threads)
+        for var, value in OMP_ENV_DEFAULTS.items():
+            env.setdefault(var, value)
 
         cmd = [sys.executable or 'python', '-m', 'lpr.mode_host', '--mode', mode, '--port', str(port)]
         proc = subprocess.Popen(cmd, stdout=bootstrap_log_file, stderr=subprocess.STDOUT, env=env, cwd=proj_str)
@@ -659,40 +664,24 @@ def _supervisor_loop():
 
 
 # ---------------------------------------------------------------------------
-# Retención de disco (Fase 3.C)
+# Limpieza de la evidencia vieja en disco
 # ---------------------------------------------------------------------------
-# Corre en su propio hilo (no en el hot-path de cada frame, ni acoplado al
-# intervalo — mucho más corto — del supervisor de procesos).
+# El worker ya no escribe evidencia a disco (las fotos viajan al backend, que las sube a R2).
+# Los JPG/.json con patentes en claro que dejaron las versiones anteriores en el volumen
+# `LPR_DETECTIONS_DIR` se borran UNA vez al arrancar, en su propio hilo (no bloquea el arranque).
 
-def _run_retention_pass():
-    dirs = [d for d in (
-        settings.LPR_DETECTIONS_DIR,
-        settings.LPR_SAVE_CROPS_DIR,
-        settings.LPR_SAVE_FRAMES_DIR,
-    ) if d]
-    retention_days = float(settings.LPR_RETENTION_DAYS)
-    max_mb = float(settings.LPR_RETENTION_MAX_MB)
-    for d in dirs:
-        try:
-            result = purge_old_files(d, retention_days=retention_days, max_mb=max_mb)
-            if result['deleted']:
-                logger.info(
-                    'Retención: purgados %d archivos (%.1f MB) en %s',
-                    result['deleted'], result['freed_bytes'] / (1024 * 1024), d,
-                )
-        except Exception:
-            logger.exception('Error purgando %s', d)
-
-
-def _retention_loop():
-    interval = float(settings.LPR_RETENTION_CHECK_INTERVAL_SECONDS)
-    while True:
-        try:
-            _run_retention_pass()
-        except Exception:
-            logger.exception('Error en la pasada de retención')
-        if _SHUTDOWN_EVENT.wait(interval):
-            break
+def _legacy_cleanup():
+    directory = settings.LPR_DETECTIONS_DIR
+    try:
+        result = purge_legacy_evidence(directory)
+    except Exception:
+        logger.exception('Error limpiando la evidencia vieja de %s', directory)
+        return
+    if result['deleted'] or result['failed']:
+        logger.info(
+            'Limpieza de evidencia vieja en %s: %d archivos borrados (%.1f MB), %d sin poder borrar',
+            directory, result['deleted'], result['freed_bytes'] / (1024 * 1024), result['failed'],
+        )
 
 
 def _terminate_all_children():
@@ -733,13 +722,13 @@ def _terminate_all_children():
 
 @APP.on_event('startup')
 def _start_background_threads():
-    global _SUPERVISOR_THREAD, _RETENTION_THREAD
+    global _SUPERVISOR_THREAD, _LEGACY_CLEANUP_THREAD
     _SHUTDOWN_EVENT.clear()
     _WAKE_EVENT.clear()
     _SUPERVISOR_THREAD = threading.Thread(target=_supervisor_loop, name='lpr-supervisor', daemon=True)
     _SUPERVISOR_THREAD.start()
-    _RETENTION_THREAD = threading.Thread(target=_retention_loop, name='lpr-retention', daemon=True)
-    _RETENTION_THREAD.start()
+    _LEGACY_CLEANUP_THREAD = threading.Thread(target=_legacy_cleanup, name='lpr-legacy-cleanup', daemon=True)
+    _LEGACY_CLEANUP_THREAD.start()
 
 
 @APP.on_event('shutdown')
@@ -748,8 +737,8 @@ def _stop_background_threads():
     _WAKE_EVENT.set()
     if _SUPERVISOR_THREAD is not None:
         _SUPERVISOR_THREAD.join(timeout=5)
-    if _RETENTION_THREAD is not None:
-        _RETENTION_THREAD.join(timeout=5)
+    if _LEGACY_CLEANUP_THREAD is not None:
+        _LEGACY_CLEANUP_THREAD.join(timeout=5)
     _terminate_all_children()
 
 

@@ -125,10 +125,17 @@ describe('ErasureRepository — SQL (Fase 4 · P7.R)', () => {
   });
 
   it('detecciones: solo por patente; erasable = sin intento pendiente, kept = con intento pendiente', async () => {
-    const erasable = recorder([{ id: 'd1', fullFramePath: '/f.jpg' }]);
+    const erasable = recorder([
+      { id: 'd1', plateCropKey: 'k/crop.jpg', fullFrameKey: 'k/frame.jpg' },
+    ]);
     await expect(
       erasable.tx.findDetections(BY_PLATE, 'erasable', 501),
-    ).resolves.toEqual([{ id: 'd1', fullFramePath: '/f.jpg' }]);
+    ).resolves.toEqual([
+      { id: 'd1', plateCropKey: 'k/crop.jpg', fullFrameKey: 'k/frame.jpg' },
+    ]);
+    expect(erasable.calls[0].sql).toContain(
+      'SELECT d."id", d."plateCropKey", d."fullFrameKey"',
+    );
     expect(erasable.calls[0].sql).toContain(
       `AND NOT (EXISTS (SELECT 1 FROM "access_attempts" a WHERE a."detectionId" = d."id" AND a."decision" = 'Pendiente')`,
     );
@@ -154,19 +161,46 @@ describe('ErasureRepository — SQL (Fase 4 · P7.R)', () => {
   it('anonimizar detecciones: patente enmascarada, sin intentos pendientes, y sus intentos sin residente ni motivo', async () => {
     const { calls, tx } = recorder([{ detections: 2, accessAttempts: 3 }]);
 
-    await expect(tx.anonymizeDetections(['d1', 'd2'], ['d1'])).resolves.toEqual(
-      { detections: 2, accessAttempts: 3 },
-    );
+    await expect(
+      tx.anonymizeDetections(['d1', 'd2'], {
+        cropIds: ['d1'],
+        frameIds: ['d2'],
+        read: [
+          { id: 'd1', plateCropKey: 'k/d1-crop.jpg', fullFrameKey: null },
+          { id: 'd2', plateCropKey: null, fullFrameKey: 'k/d2-frame.jpg' },
+        ],
+      }),
+    ).resolves.toEqual({ detections: 2, accessAttempts: 3 });
     const [{ sql, params }] = calls;
     expect(sql).toContain('"plate" = $3');
     expect(sql).toContain('"plate_raw" = NULL');
     expect(sql).toContain(`"meta" - 'snapshot_jpeg_b64'`);
+    // Columnas legacy siempre a null; las claves de R2 solo donde el objeto se borró.
+    expect(sql).toContain('"full_frame_path" = NULL');
+    // Condicionado a las claves leídas (carrera con el traspaso).
+    expect(sql).toContain('IS NOT DISTINCT FROM r."rowCrop"');
+    expect(sql).toContain('IS NOT DISTINCT FROM r."rowFrame"');
+    expect(sql).toContain(
+      '"plateCropKey" = CASE WHEN d."id" = ANY($2::uuid[]) THEN NULL ELSE d."plateCropKey" END',
+    );
+    expect(sql).toContain(
+      '"fullFrameKey" = CASE WHEN d."id" = ANY($5::uuid[]) THEN NULL ELSE d."fullFrameKey" END',
+    );
     expect(sql).toContain('SET "reason" = NULL, "residente_id" = NULL');
     // La patente de la pasada (vehicle_passages) también se enmascara.
     expect(sql).toContain('UPDATE "vehicle_passages" p SET "plate" = $3');
     expect(sql).toContain('ap."passageId" = d."passageId"');
     // 0 = sin excepción de ventana: la supresión enmascara la pasada siempre.
-    expect(params).toEqual([['d1', 'd2'], ['d1'], MASKED_PLATE, 0]);
+    expect(params).toEqual([
+      ['d1', 'd2'],
+      ['d1'],
+      MASKED_PLATE,
+      0,
+      ['d2'],
+      ['d1', 'd2'],
+      ['k/d1-crop.jpg', null],
+      [null, 'k/d2-frame.jpg'],
+    ]);
     expect(sql).toContain('$4::int = 0 OR');
     // Una pasada dentro de su ventana deslizante no se enmascara.
     expect(sql).toContain(
@@ -283,7 +317,9 @@ describe('ErasureRepository — SQL (Fase 4 · P7.R)', () => {
 
     await expect(tx.anonymizeVisits([])).resolves.toBe(0);
     await expect(tx.anonymizeSessions([])).resolves.toBe(0);
-    await expect(tx.anonymizeDetections([], [])).resolves.toEqual({
+    await expect(
+      tx.anonymizeDetections([], { cropIds: [], frameIds: [], read: [] }),
+    ).resolves.toEqual({
       detections: 0,
       accessAttempts: 0,
     });

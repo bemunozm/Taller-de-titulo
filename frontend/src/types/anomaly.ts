@@ -37,22 +37,25 @@ const baseShape = {
   resolutionNote: z.string().nullish().catch(null),
   aiStatus: z.enum(ANOMALY_AI_STATUSES).nullish().catch(null),
   aiFalsePositive: z.boolean().nullish().catch(null),
+  // La foto no viaja en el JSON: este flag dice si existe `GET /anomalies/:id/snapshot`
+  // (contracts/media-storage.json). Un backend sin el flag cuenta como "sin foto"; los
+  // campos antiguos con la foto en base64 se ignoran (zod los descarta).
+  hasSnapshot: z.boolean().catch(false),
 }
 
-/** Fila del listado: nunca trae la foto. */
+/** Fila del listado: nunca trae la foto, solo el flag. */
 const anomalyListItemSchema = z.object(baseShape)
 
-/** Detalle (`GET /anomalies/:id`): suma la foto. */
+/** Detalle (`GET /anomalies/:id`). */
 const anomalyEventSchema = z.object({
   ...baseShape,
-  snapshotJpegB64: z.string().nullish(),
   // Solo en el detalle y en la respuesta del PATCH (no en el listado).
   resolvedByName: z.string().nullish().catch(null),
 })
 
 /** Entidad `AnomalyEvent` del backend: las columnas nullable llegan como `null`. */
 export type AnomalyEvent = z.infer<typeof anomalyEventSchema>
-/** Fila de `GET /anomalies`: igual que el detalle, sin `snapshotJpegB64`. */
+/** Fila de `GET /anomalies`: igual que el detalle, sin `resolvedByName`. */
 export type AnomalyListItem = z.infer<typeof anomalyListItemSchema>
 
 export interface AnomalyListPage {

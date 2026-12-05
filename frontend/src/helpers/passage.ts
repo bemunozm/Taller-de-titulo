@@ -1,5 +1,5 @@
+import type { DetectionImageSource } from '@/helpers/mediaPaths'
 import type { AttemptPassage, PassageSighting } from '@/types/passage'
-import type { DetectionImageSource } from '@/helpers/detectionImage'
 
 const DIRECTION_LABELS: Record<AttemptPassage['direction'], string> = {
   entry: 'Entrada',
@@ -24,14 +24,12 @@ export function getDirectionSourceLabel(source: AttemptPassage['directionSource'
   return DIRECTION_SOURCE_LABELS[source]
 }
 
-/**
- * Adapta un avistamiento al formato que entiende `resolveDetectionImage` /
- * `DetectionImages`, para no duplicar la validación de URLs y base64.
- */
+/** Adapta un avistamiento a lo que necesita `DetectionImages`: el id de la detección y sus flags de imagen. */
 export function sightingImageSource(sighting: PassageSighting): DetectionImageSource {
   return {
-    full_frame_path: sighting.full_frame_path ?? null,
-    meta: { snapshot_jpeg_b64: sighting.snapshot_jpeg_b64 ?? null },
+    id: sighting.detectionId,
+    hasCrop: sighting.hasCrop,
+    hasFrame: sighting.hasFrame,
   }
 }
 
