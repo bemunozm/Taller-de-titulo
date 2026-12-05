@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { createTestQueryClient } from '@/test/renderWithProviders'
+import { ApiError } from '@/helpers/httpErrors'
 import { useAuth } from './useAuth'
 
 const authApiMock = vi.hoisted(() => ({
@@ -37,5 +38,27 @@ describe('useAuth: logout', () => {
     expect(webSocketServiceMock.disconnect.mock.invocationCallOrder[0]).toBeLessThan(
       authApiMock.signOutUser.mock.invocationCallOrder[0],
     )
+  })
+})
+
+describe('useAuth: reintentos de la sesión', () => {
+  function wrapperFor(queryClient: ReturnType<typeof createTestQueryClient>) {
+    return ({ children }: { children: ReactNode }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  }
+
+  it('un 401 (visitante sin sesión) no se reintenta: falla de inmediato', async () => {
+    authApiMock.getUser.mockRejectedValue(new ApiError('Unauthorized', 401))
+    const { result } = renderHook(() => useAuth(), { wrapper: wrapperFor(createTestQueryClient()) })
+
+    await waitFor(() => expect(result.current.isError).toBe(true), { timeout: 500 })
+    expect(authApiMock.getUser).toHaveBeenCalledTimes(1)
+  })
+
+  it('un fallo transitorio sí se reintenta una vez', async () => {
+    authApiMock.getUser.mockRejectedValueOnce(new Error('red caída')).mockResolvedValueOnce({ id: 'user-1', name: 'Ana' })
+    const { result } = renderHook(() => useAuth(), { wrapper: wrapperFor(createTestQueryClient()) })
+
+    await waitFor(() => expect(result.current.data).toEqual({ id: 'user-1', name: 'Ana' }), { timeout: 3_000 })
+    expect(authApiMock.getUser).toHaveBeenCalledTimes(2)
   })
 })

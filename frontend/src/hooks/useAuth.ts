@@ -1,14 +1,21 @@
 import {useQuery, useQueryClient} from '@tanstack/react-query'
 import { getUser, signOutUser } from "@/api/AuthAPI";
 import { useCallback } from 'react'
+import { ApiError } from "@/helpers/httpErrors";
 import { webSocketService } from '@/services/WebSocketService'
+
+function isAuthRejection(error: unknown): boolean {
+    return error instanceof ApiError && (error.status === 401 || error.status === 403)
+}
 
 export const useAuth = () => {
     const queryClient = useQueryClient()
     const { data, isError, isLoading } = useQuery({
         queryKey: ['user'],
         queryFn: getUser,
-        retry: 1,
+        // Un reintento ante fallos transitorios, pero no ante un 401/403: sin sesión
+        // reintentar solo retrasa ~1 s la landing y el redirect al login.
+        retry: (failureCount, error) => failureCount < 1 && !isAuthRejection(error),
         refetchOnWindowFocus: false
     });
 
