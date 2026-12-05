@@ -14,6 +14,7 @@ import { AuthorizationGuard } from 'src/auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { CameraViewGuard } from 'src/cameras/guards/camera-view.guard';
 import type { CameraViewRequest } from 'src/cameras/guards/camera-view.guard';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 
@@ -55,6 +56,12 @@ export class StreamsController {
    * 2. Guard específico para validar acceso a la cámara individual
    */
   @Post('whep')
+  // Orden de guards: AuthGuard y AuthorizationGuard (clase) -> CameraViewGuard
+  // -> VigiliaThrottlerGuard. `@RateLimit` va ARRIBA de `@UseGuards` para que el
+  // throttler corra al final: `req.user` ya existe y cuenta por usuario
+  // (`user:<id>`), y solo cuentan las negociaciones autorizadas, que son las que
+  // llegan a MediaMTX.
+  @RateLimit('streams-whep')
   @UseGuards(CameraViewGuard)
   @RequirePermissions('streams.read')
   @Auditable({
