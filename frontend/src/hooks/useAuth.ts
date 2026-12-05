@@ -2,7 +2,6 @@ import {useQuery, useQueryClient} from '@tanstack/react-query'
 import { getUser, signOutUser } from "@/api/AuthAPI";
 import { useCallback } from 'react'
 import { ApiError } from "@/helpers/httpErrors";
-import { MEDIA_QUERY_KEY } from "@/helpers/mediaPaths";
 import { webSocketService } from '@/services/WebSocketService'
 
 function isAuthRejection(error: unknown): boolean {
@@ -28,10 +27,12 @@ export const useAuth = () => {
         // en el servidor) y luego limpia el cache local del usuario.
         await signOutUser()
         try {
-            queryClient.removeQueries({ queryKey: ['user'] })
-            // Las imágenes en caché son de esta sesión: no deben sobrevivir al cierre.
-            queryClient.removeQueries({ queryKey: [MEDIA_QUERY_KEY] })
-            // optionally clear all queries: queryClient.clear()
+            // Toda la caché es de esta sesión (pases, códigos QR, solicitudes,
+            // imágenes): no debe verse un instante en la sesión siguiente del
+            // mismo navegador. Primero se cancelan las consultas en vuelo para que
+            // no vuelvan a poblarla con datos de la sesión que se cierra.
+            await queryClient.cancelQueries()
+            queryClient.clear()
         } catch {
             // ignore
         }

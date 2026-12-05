@@ -32,6 +32,9 @@ export default function LoginView() {
       // La cookie de sesión ya quedó seteada por better-auth. En el login nadie
       // observa ['user'], así que invalidar no recargaría nada: se pide el
       // usuario ya y queda en el cache, para navegar con él (no con uno viejo).
+      // Nada de una sesión anterior (otro usuario en el mismo navegador, o una
+      // sesión vencida sin cierre) debe quedar en la caché de la nueva.
+      queryClient.removeQueries()
       try {
         const user = await queryClient.fetchQuery({ queryKey: ['user'], queryFn: getUser, staleTime: 0 })
         toast.success('¡Bienvenido! Has iniciado sesión correctamente')

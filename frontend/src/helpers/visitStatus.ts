@@ -329,23 +329,33 @@ export function getEffectiveVisitStatus(
   return visit.status
 }
 
-// Visitas terminadas: lo único que se puede borrar del historial.
+// Visitas terminadas que se pueden borrar del historial. `completed` no está:
+// siempre tuvo un ingreso; `denied` tampoco: solo nace de una solicitud del
+// citófono, que se conserva.
 const DELETABLE_STATUSES: ReadonlySet<VisitStatus> = new Set<VisitStatus>([
-  'completed',
   'expired',
   'cancelled',
-  'denied',
 ])
 
 /**
  * "Eliminar" solo existe para el historial: el estado EFECTIVO debe ser
- * terminal. Una visita vigente se termina con "Cancelar visita". El permiso
- * `visits.delete` se comprueba aparte.
+ * terminal y la visita nunca debe haber registrado un ingreso (`usedCount` en
+ * cero y sin `entryTime`): las entradas y salidas no dejan otro registro
+ * visible que la propia visita. Las solicitudes hechas desde el citófono
+ * (`requestedFromConcierge`) tampoco se eliminan: son el registro de un
+ * intento de ingreso que conserjería debe seguir viendo. Una visita vigente se termina con "Cancelar
+ * visita". El permiso `visits.delete` se comprueba aparte. Misma regla que
+ * `isVisitDeletable` del servidor.
  */
 export function canDeleteVisit(
-  visit: Pick<ScannableVisit, 'status' | 'validUntil'>,
+  visit: Pick<ScannableVisit, 'status' | 'validUntil' | 'usedCount'> & {
+    entryTime?: DateLike | null
+    requestedFromConcierge?: boolean | null
+  },
   now: Date = new Date(),
 ): boolean {
+  if (visit.requestedFromConcierge) return false
+  if (visit.usedCount > 0 || visit.entryTime) return false
   const status = getEffectiveVisitStatus(visit, now)
   return isVisitStatus(status) && DELETABLE_STATUSES.has(status)
 }

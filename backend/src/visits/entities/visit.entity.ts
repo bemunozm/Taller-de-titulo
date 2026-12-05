@@ -91,6 +91,15 @@ export class Visit {
   @Column({ type: 'varchar', length: 16, nullable: true })
   requestedPlate: string | null;
 
+  /**
+   * La visita nació como solicitud del conserje digital / citófono (estado
+   * inicial `AWAITING_APPROVAL`), no como invitación de la familia. Es el
+   * registro de un intento de ingreso: la familia no la elimina
+   * (`isVisitDeletable`). Se fija al crear y no cambia.
+   */
+  @Column({ type: 'boolean', default: false })
+  requestedFromConcierge: boolean;
+
   // Código QR único (para TODAS las visitas: peatonales Y vehiculares)
   // Para vehiculares sirve como respaldo si el LPR falla
   @Column({ type: 'varchar', length: 64, nullable: true, unique: true })

@@ -379,8 +379,7 @@ describe('VisitsView: cancelar y eliminar', () => {
   it('eliminar una visita del historial confirma y elimina', async () => {
     visitApi.getVisits.mockResolvedValue([
       makeVisit({
-        status: 'completed',
-        usedCount: 1,
+        status: 'cancelled',
         validFrom: new Date(Date.now() - 6 * HOUR),
         validUntil: new Date(Date.now() - 2 * HOUR),
       }),
@@ -393,7 +392,7 @@ describe('VisitsView: cancelar y eliminar', () => {
     await user.click(await screen.findByRole('menuitem', { name: 'Eliminar' }))
 
     const dialog = await screen.findByRole('dialog', { name: '¿Eliminar la visita de María González?' })
-    expect(within(dialog).getByText('Se quita del historial de visitas. El registro de accesos se conserva.')).toBeInTheDocument()
+    expect(within(dialog).getByText('Se quita del historial de visitas y no se puede recuperar desde la app.')).toBeInTheDocument()
     await user.click(within(dialog).getByRole('button', { name: 'Eliminar' }))
 
     await waitFor(() => expect(visitApi.deleteVisit).toHaveBeenCalledWith(VISIT_ID))
@@ -403,8 +402,7 @@ describe('VisitsView: cancelar y eliminar', () => {
   it('eliminar la visita abierta por ?visit= limpia el parámetro y no avisa que no existe', async () => {
     permissionsState.permissions = ['condominium.view-all', 'visits.delete']
     const finished = makeVisit({
-      status: 'completed',
-      usedCount: 1,
+      status: 'cancelled',
       validFrom: new Date(Date.now() - 6 * HOUR),
       validUntil: new Date(Date.now() - 2 * HOUR),
     })

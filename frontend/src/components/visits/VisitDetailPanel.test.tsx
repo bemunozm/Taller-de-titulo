@@ -149,7 +149,7 @@ describe('VisitDetailPanel', () => {
 
   it('Eliminar solo en el historial, con visits.delete', async () => {
     const user = userEvent.setup()
-    const visit = byName('Vieja Finalizada')
+    const visit = makeAgendaVisit({ status: 'cancelled', validFrom: new Date(2026, 11, 4, 12, 0), validUntil: new Date(2026, 11, 4, 15, 0) })
     const fns = renderPanel(visit)
 
     await user.click(screen.getByRole('button', { name: 'Eliminar' }))
@@ -211,11 +211,11 @@ describe('VisitDetailPanel', () => {
     expect(screen.queryByRole('button', { name: 'Eliminar' })).not.toBeInTheDocument()
   })
 
-  it('un historial finalizado se puede eliminar', () => {
+  it('un historial finalizado (con ingresos) no se puede eliminar', () => {
     renderPanel(byName('Vieja Finalizada'))
 
     expect(within(screen.getByRole('article')).getByText('Finalizada')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Eliminar' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Eliminar' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Editar' })).not.toBeInTheDocument()
   })
 

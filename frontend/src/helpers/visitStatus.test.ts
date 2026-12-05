@@ -406,30 +406,61 @@ describe('canDeleteVisit', () => {
   const past = new Date(2026, 11, 5, 17, 0)
   const future = new Date(2026, 11, 5, 23, 0)
 
-  it.each(['completed', 'expired', 'cancelled', 'denied'])('%s se puede eliminar del historial', (status) => {
-    expect(canDeleteVisit({ status, validUntil: future }, now)).toBe(true)
+  const unused = { usedCount: 0, entryTime: null }
+
+  it.each(['expired', 'cancelled'])('%s sin ingresos se puede eliminar del historial', (status) => {
+    expect(canDeleteVisit({ status, validUntil: future, ...unused }, now)).toBe(true)
+  })
+
+  it('denied no se elimina: solo nace de una solicitud del citófono', () => {
+    expect(canDeleteVisit({ status: 'denied', validUntil: future, ...unused }, now)).toBe(false)
+  })
+
+  it.each(['expired', 'cancelled', 'denied', 'pending', 'awaiting_approval'])(
+    '%s de una solicitud del citófono no se elimina nunca',
+    (status) => {
+      expect(canDeleteVisit({ status, validUntil: past, ...unused, requestedFromConcierge: true }, now)).toBe(false)
+    },
+  )
+
+  it('una invitación (requestedFromConcierge falso o ausente) vencida sin usar sí se elimina', () => {
+    expect(canDeleteVisit({ status: 'pending', validUntil: past, ...unused, requestedFromConcierge: false }, now)).toBe(true)
+  })
+
+  it('completed no se elimina: tuvo ingresos', () => {
+    expect(canDeleteVisit({ status: 'completed', validUntil: past, usedCount: 1, entryTime: new Date(2026, 11, 5, 16, 0) }, now)).toBe(false)
+    expect(canDeleteVisit({ status: 'completed', validUntil: past, ...unused }, now)).toBe(false)
+  })
+
+  it.each([
+    ['usedCount', { usedCount: 1, entryTime: null }],
+    ['entryTime', { usedCount: 0, entryTime: new Date(2026, 11, 5, 16, 0) }],
+    ['entryTime en string ISO', { usedCount: 0, entryTime: '2026-12-05T16:00:00.000Z' }],
+  ])('vencida con ingresos (%s) no se elimina', (_label, entries) => {
+    expect(canDeleteVisit({ status: 'expired', validUntil: past, ...entries }, now)).toBe(false)
+    expect(canDeleteVisit({ status: 'pending', validUntil: past, ...entries }, now)).toBe(false)
   })
 
   it.each(['pending', 'ready', 'active', 'awaiting_approval'])(
     '%s vigente no se elimina: se cancela',
     (status) => {
-      expect(canDeleteVisit({ status, validUntil: future }, now)).toBe(false)
+      expect(canDeleteVisit({ status, validUntil: future, ...unused }, now)).toBe(false)
     },
   )
 
   it('un active fuera de horario sigue adentro: no se elimina', () => {
-    expect(canDeleteVisit({ status: 'active', validUntil: past }, now)).toBe(false)
+    expect(canDeleteVisit({ status: 'active', validUntil: past, ...unused }, now)).toBe(false)
   })
 
   it.each(['pending', 'ready', 'awaiting_approval'])(
     'un %s con la ventana vencida cuenta como vencida y sí se elimina',
     (status) => {
-      expect(canDeleteVisit({ status, validUntil: past }, now)).toBe(true)
+      expect(canDeleteVisit({ status, validUntil: past, ...unused }, now)).toBe(true)
     },
   )
 
   it('un estado desconocido no se elimina', () => {
-    expect(canDeleteVisit({ status: 'algo_nuevo', validUntil: past }, now)).toBe(false)
+    expect(canDeleteVisit({ status: 'algo_nuevo', validUntil: past, ...unused }, now)).toBe(false)
   })
 })
 

@@ -130,6 +130,11 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
         if (expected.type === 'in') {
           return (expected.value as unknown[]).includes(record[key]);
         }
+        if (expected.type === 'lessThan') {
+          return (
+            (record[key] as Date).getTime() < (expected.value as Date).getTime()
+          );
+        }
         throw new Error(`Operador no soportado: ${expected.type}`);
       }
       return record[key] === expected;
@@ -337,12 +342,7 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
       rows.set(id, makeVisit(id, users['res-1'], overrides));
     }
 
-    it.each([
-      VisitStatus.COMPLETED,
-      VisitStatus.EXPIRED,
-      VisitStatus.CANCELLED,
-      VisitStatus.DENIED,
-    ])(
+    it.each([VisitStatus.EXPIRED, VisitStatus.CANCELLED])(
       '%s: marca deletedAt y deletedById y conserva la fila',
       async (status) => {
         seedVisit('done', { status });
@@ -363,7 +363,7 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
     );
 
     it('escribe un UPDATE condicionado (no borra la fila) que conserva updatedAt', async () => {
-      seedVisit('done', { status: VisitStatus.COMPLETED });
+      seedVisit('done', { status: VisitStatus.CANCELLED });
 
       await service.removeForActor('done', RESIDENT);
 
@@ -374,7 +374,9 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
       expect(criteria).toEqual(
         expect.objectContaining({
           id: 'done',
-          status: VisitStatus.COMPLETED,
+          status: VisitStatus.CANCELLED,
+          usedCount: 0,
+          entryTime: expect.any(FindOperator) as FindOperator<unknown>,
           deletedAt: expect.any(FindOperator) as FindOperator<unknown>,
         }),
       );
@@ -383,7 +385,7 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
     });
 
     it('un segundo DELETE sobre la ya eliminada -> 404', async () => {
-      seedVisit('done', { status: VisitStatus.COMPLETED });
+      seedVisit('done', { status: VisitStatus.CANCELLED });
       await service.removeForActor('done', RESIDENT);
 
       await expect(service.removeForActor('done', RESIDENT)).rejects.toThrow(
@@ -392,7 +394,7 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
     });
 
     it('la eliminada no se lee, ni se puede check-in, check-out, editar ni cancelar (404)', async () => {
-      seedVisit('done', { status: VisitStatus.COMPLETED });
+      seedVisit('done', { status: VisitStatus.CANCELLED });
       await service.removeForActor('done', RESIDENT);
       visitRepository.update.mockClear();
 
@@ -443,10 +445,156 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
       );
     });
 
+    it('completed -> 409: tuvo ingresos y se conserva en el historial', async () => {
+      seedVisit('finished', {
+        status: VisitStatus.COMPLETED,
+        usedCount: 1,
+        entryTime: new Date(Date.now() - 30 * MINUTE),
+        exitTime: new Date(Date.now() - 10 * MINUTE),
+      });
+
+      const attempt = service.removeForActor('finished', RESIDENT);
+
+      await expect(attempt).rejects.toThrow(ConflictException);
+      await expect(attempt).rejects.toThrow(
+        'Las visitas con ingresos registrados no se pueden eliminar. Se conservan en el historial.',
+      );
+      expect(rows.get('finished')?.deletedAt).toBeUndefined();
+      expect(visitRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('completed sin contador de ingresos tampoco se elimina', async () => {
+      seedVisit('finished', { status: VisitStatus.COMPLETED });
+
+      await expect(
+        service.removeForActor('finished', RESIDENT),
+      ).rejects.toThrow(ConflictException);
+      expect(rows.get('finished')?.deletedAt).toBeUndefined();
+    });
+
+    it.each([
+      ['usedCount', { usedCount: 1 }],
+      ['entryTime', { entryTime: new Date(Date.now() - 30 * MINUTE) }],
+    ])(
+      'vencida con ingresos (%s) -> 409 y no se toca',
+      async (_label, entries) => {
+        seedVisit('lapsed', {
+          status: VisitStatus.EXPIRED,
+          validFrom: new Date(Date.now() - 120 * MINUTE),
+          validUntil: new Date(Date.now() - 5 * MINUTE),
+          ...entries,
+        });
+
+        await expect(
+          service.removeForActor('lapsed', RESIDENT),
+        ).rejects.toThrow(
+          'Las visitas con ingresos registrados no se pueden eliminar. Se conservan en el historial.',
+        );
+        expect(rows.get('lapsed')?.deletedAt).toBeUndefined();
+        expect(visitRepository.update).not.toHaveBeenCalled();
+      },
+    );
+
+    it('una solicitud del citófono (rechazada, vencida o cancelada) -> 409 y no se toca', async () => {
+      for (const status of [
+        VisitStatus.DENIED,
+        VisitStatus.EXPIRED,
+        VisitStatus.CANCELLED,
+      ]) {
+        seedVisit(`req-${status}`, {
+          status,
+          requestedFromConcierge: true,
+          validUntil: new Date(Date.now() - 5 * MINUTE),
+        });
+        const attempt = service.removeForActor(`req-${status}`, RESIDENT);
+        await expect(attempt).rejects.toThrow(ConflictException);
+        await expect(attempt).rejects.toThrow(
+          'Las solicitudes hechas desde el citófono se conservan en el historial.',
+        );
+      }
+      expect(visitRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('una solicitud rechazada sin marca (dato previo) tampoco se elimina', async () => {
+      seedVisit('legacy', { status: VisitStatus.DENIED });
+      await expect(service.removeForActor('legacy', RESIDENT)).rejects.toThrow(
+        ConflictException,
+      );
+    });
+
+    it('carrera (M1): otro miembro extiende la ventana entre la lectura y el borrado -> 409 y la visita sigue visible', async () => {
+      seedVisit('revived', {
+        status: VisitStatus.PENDING,
+        validFrom: new Date(Date.now() - 120 * MINUTE),
+        validUntil: new Date(Date.now() - 5 * MINUTE),
+      });
+      // La edición concurrente extiende validUntil justo antes del UPDATE del
+      // borrado (después de que la lectura vio la ventana vencida).
+      const originalUpdate = visitRepository.update.getMockImplementation();
+      visitRepository.update.mockImplementationOnce(
+        (criteria: Record<string, unknown>, patch: Partial<Visit>) => {
+          const row = rows.get('revived');
+          if (row) row.validUntil = new Date(Date.now() + 60 * MINUTE);
+          return originalUpdate?.(criteria, patch);
+        },
+      );
+
+      const attempt = service.removeForActor('revived', RESIDENT);
+
+      await expect(attempt).rejects.toThrow(ConflictException);
+      await expect(attempt).rejects.toThrow(
+        'La visita cambió mientras se eliminaba; vuelve a intentarlo',
+      );
+      expect(rows.get('revived')?.deletedAt).toBeUndefined();
+      expect(rows.get('revived')?.status).toBe(VisitStatus.PENDING);
+    });
+
+    it('el UPDATE de una visita vencida solo por ventana lleva validUntil < ahora; una ya terminal no', async () => {
+      seedVisit('lapsed-window', {
+        status: VisitStatus.PENDING,
+        validUntil: new Date(Date.now() - 5 * MINUTE),
+      });
+      seedVisit('cancelled', { status: VisitStatus.CANCELLED });
+
+      await service.removeForActor('lapsed-window', RESIDENT);
+      await service.removeForActor('cancelled', RESIDENT);
+
+      const [first, second] = visitRepository.update.mock.calls.map(
+        (call) => call[0] as Record<string, unknown>,
+      );
+      expect((first.validUntil as FindOperator<Date>).type).toBe('lessThan');
+      expect(second).not.toHaveProperty('validUntil');
+    });
+
+    it('carrera: un ingreso entre la lectura y el borrado -> 409 y la visita sigue visible', async () => {
+      seedVisit('race', {
+        status: VisitStatus.PENDING,
+        validFrom: new Date(Date.now() - 120 * MINUTE),
+        validUntil: new Date(Date.now() - 5 * MINUTE),
+      });
+      // Lectura vieja (sin ingresos); el ingreso se registra antes del UPDATE.
+      const originalFindOne = visitRepository.findOne.getMockImplementation();
+      visitRepository.findOne.mockImplementationOnce(
+        (options: { where: Record<string, unknown> }) => {
+          const snapshot = originalFindOne?.(options);
+          const row = rows.get('race');
+          if (row) {
+            row.usedCount = 1;
+            row.entryTime = new Date();
+          }
+          return snapshot;
+        },
+      );
+
+      await expect(service.removeForActor('race', RESIDENT)).rejects.toThrow(
+        ConflictException,
+      );
+      expect(rows.get('race')?.deletedAt).toBeUndefined();
+    });
+
     it.each([
       ['pending', VisitStatus.PENDING, VisitStatus.EXPIRED],
       ['awaiting_approval', VisitStatus.AWAITING_APPROVAL, VisitStatus.EXPIRED],
-      ['ready', VisitStatus.READY_FOR_REENTRY, VisitStatus.COMPLETED],
     ])(
       '%s con la ventana vencida se puede eliminar y queda en el estado final del barrido',
       async (_label, status, settled) => {
@@ -466,12 +614,27 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
       },
     );
 
+    it('ready con la ventana vencida cierra como completed (tuvo ingresos): 409', async () => {
+      seedVisit('lapsed', {
+        status: VisitStatus.READY_FOR_REENTRY,
+        usedCount: 1,
+        entryTime: new Date(Date.now() - 90 * MINUTE),
+        validFrom: new Date(Date.now() - 120 * MINUTE),
+        validUntil: new Date(Date.now() - 5 * MINUTE),
+      });
+
+      await expect(service.removeForActor('lapsed', RESIDENT)).rejects.toThrow(
+        ConflictException,
+      );
+      expect(rows.get('lapsed')?.deletedAt).toBeUndefined();
+    });
+
     it('el alcance por familia sigue vigente: la de un vecino -> 404 sin tocarla', async () => {
-      seedVisit('theirs', { status: VisitStatus.COMPLETED });
+      seedVisit('theirs', { status: VisitStatus.CANCELLED });
       rows.set(
         'neighbors',
         makeVisit('neighbors', users.neighbor, {
-          status: VisitStatus.COMPLETED,
+          status: VisitStatus.CANCELLED,
         }),
       );
 
@@ -482,7 +645,7 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
     });
 
     it('un caller interno sin actor deja deletedById en null', async () => {
-      seedVisit('done', { status: VisitStatus.COMPLETED });
+      seedVisit('done', { status: VisitStatus.CANCELLED });
 
       await service.remove('done');
 
@@ -1049,7 +1212,9 @@ describe('VisitsService — SQL del borrado lógico', () => {
     found = {
       id: 'v1',
       organizationId: ORG,
-      status: VisitStatus.COMPLETED,
+      status: VisitStatus.CANCELLED,
+      usedCount: 0,
+      entryTime: null,
       validUntil: new Date(Date.now() - 3_600_000),
     } as unknown as Visit;
 

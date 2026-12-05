@@ -651,7 +651,7 @@ export class VisitsController {
   @ApiOperation({
     summary: 'Eliminar visita',
     description:
-      'Borrado lógico: la visita deja de aparecer en el historial y de servir para ingresar, pero la fila se conserva para la trazabilidad. Solo se pueden eliminar visitas terminadas (completada, expirada, cancelada, rechazada, o con la ventana ya vencida); una vigente o en curso responde 409.',
+      'Borrado lógico: la visita deja de aparecer en el historial y de servir para ingresar, pero la fila se conserva para la trazabilidad. Solo se pueden eliminar visitas terminadas (expirada, cancelada, rechazada, o con la ventana ya vencida) que nunca registraron un ingreso: una vigente o en curso, una completada o cualquiera con ingresos registrados responde 409 y se conserva en el historial.',
   })
   @ApiParam({
     name: 'id',
@@ -673,7 +673,7 @@ export class VisitsController {
   })
   @ApiConflictResponse({
     description:
-      '❌ La visita está vigente o en curso: se cancela, no se elimina',
+      '❌ La visita está vigente o en curso (se cancela, no se elimina) o tuvo ingresos registrados (se conserva en el historial)',
   })
   @ApiForbiddenResponse({
     description:

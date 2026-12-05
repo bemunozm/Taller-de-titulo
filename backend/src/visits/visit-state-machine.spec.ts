@@ -11,7 +11,9 @@ import {
   canTransition,
   effectiveTerminalStatus,
   isTerminalVisitStatus,
+  isVisitDeletable,
   statusAfterWindowEnded,
+  visitHadEntries,
 } from './visit-state-machine';
 import { NON_TERMINAL_VISIT_STATUSES } from './visits.constants';
 
@@ -170,6 +172,127 @@ describe('visit-state-machine', () => {
     it('ACTIVE nunca es terminal efectivo: el visitante sigue adentro', () => {
       expect(effectiveTerminalStatus(ACTIVE, FUTURE, NOW)).toBeNull();
       expect(effectiveTerminalStatus(ACTIVE, PAST, NOW)).toBeNull();
+    });
+
+    describe('isVisitDeletable: terminal efectivo y sin ingresos', () => {
+      const unused = { usedCount: 0, entryTime: null };
+      const used = {
+        usedCount: 1,
+        entryTime: new Date('2026-12-05T11:30:00.000Z'),
+      };
+
+      it.each([CANCELLED, EXPIRED])('%s sin ingresos se elimina', (status) => {
+        expect(
+          isVisitDeletable({ status, validUntil: FUTURE, ...unused }, NOW),
+        ).toBe(true);
+      });
+
+      it('DENIED nunca se elimina: solo nace de una solicitud del citófono', () => {
+        expect(
+          isVisitDeletable(
+            { status: DENIED, validUntil: FUTURE, ...unused },
+            NOW,
+          ),
+        ).toBe(false);
+      });
+
+      it.each([CANCELLED, EXPIRED, AWAITING_APPROVAL, PENDING])(
+        '%s de una solicitud del citófono no se elimina nunca',
+        (status) => {
+          expect(
+            isVisitDeletable(
+              {
+                status,
+                validUntil: PAST,
+                ...unused,
+                requestedFromConcierge: true,
+              },
+              NOW,
+            ),
+          ).toBe(false);
+        },
+      );
+
+      it('COMPLETED nunca se elimina, ni siquiera con contador en cero', () => {
+        expect(
+          isVisitDeletable(
+            { status: COMPLETED, validUntil: PAST, ...unused },
+            NOW,
+          ),
+        ).toBe(false);
+        expect(
+          isVisitDeletable(
+            { status: COMPLETED, validUntil: PAST, ...used },
+            NOW,
+          ),
+        ).toBe(false);
+      });
+
+      it('vencida (EXPIRED o por ventana) con ingresos no se elimina', () => {
+        expect(
+          isVisitDeletable({ status: EXPIRED, validUntil: PAST, ...used }, NOW),
+        ).toBe(false);
+        expect(
+          isVisitDeletable(
+            {
+              status: EXPIRED,
+              validUntil: PAST,
+              usedCount: 1,
+              entryTime: null,
+            },
+            NOW,
+          ),
+        ).toBe(false);
+        expect(
+          isVisitDeletable(
+            {
+              status: EXPIRED,
+              validUntil: PAST,
+              usedCount: 0,
+              entryTime: used.entryTime,
+            },
+            NOW,
+          ),
+        ).toBe(false);
+      });
+
+      it.each([PENDING, AWAITING_APPROVAL])(
+        '%s con la ventana vencida y sin uso se elimina; vigente no',
+        (status) => {
+          expect(
+            isVisitDeletable({ status, validUntil: PAST, ...unused }, NOW),
+          ).toBe(true);
+          expect(
+            isVisitDeletable({ status, validUntil: FUTURE, ...unused }, NOW),
+          ).toBe(false);
+        },
+      );
+
+      it('READY_FOR_REENTRY vencida cierra como COMPLETED: no se elimina', () => {
+        expect(
+          isVisitDeletable(
+            { status: READY_FOR_REENTRY, validUntil: PAST, ...used },
+            NOW,
+          ),
+        ).toBe(false);
+      });
+
+      it('ACTIVE no se elimina nunca', () => {
+        expect(
+          isVisitDeletable(
+            { status: ACTIVE, validUntil: PAST, ...unused },
+            NOW,
+          ),
+        ).toBe(false);
+      });
+
+      it('visitHadEntries mira el contador y la hora de entrada', () => {
+        expect(visitHadEntries(unused)).toBe(false);
+        expect(visitHadEntries({ usedCount: 1, entryTime: null })).toBe(true);
+        expect(visitHadEntries({ usedCount: 0, entryTime: new Date() })).toBe(
+          true,
+        );
+      });
     });
 
     it('CLOSES_WITH_WINDOW son estados con transición a EXPIRED, sin ACTIVE ni terminales', () => {

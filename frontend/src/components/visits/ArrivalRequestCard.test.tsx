@@ -87,6 +87,65 @@ afterEach(() => {
 })
 
 describe('ArrivalRequestCard', () => {
+  describe('aviso de una solicitud nueva', () => {
+    const scrollIntoView = vi.fn()
+
+    beforeEach(() => {
+      scrollIntoView.mockClear()
+      Element.prototype.scrollIntoView = scrollIntoView
+    })
+
+    afterEach(() => {
+      Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+      Reflect.deleteProperty(window, 'matchMedia')
+    })
+
+    function stubReducedMotion(matches: boolean) {
+      window.matchMedia = vi.fn().mockReturnValue({ matches }) as unknown as typeof window.matchMedia
+    }
+
+    it('al aparecer una solicitud desplaza la vista hasta la tarjeta, con animación suave', async () => {
+      mockBackend()
+      stubReducedMotion(false)
+      await renderReady()
+
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: 'start', behavior: 'smooth' })
+      expect(scrollIntoView.mock.contexts[0]).toBe(screen.getByRole('region', { name: 'Hay alguien en la entrada' }))
+    })
+
+    it('con prefers-reduced-motion el desplazamiento es instantáneo', async () => {
+      mockBackend()
+      stubReducedMotion(true)
+      await renderReady()
+
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: 'start', behavior: 'auto' })
+    })
+
+    it('no desplaza si no hay solicitudes ni al re-renderizar la misma', async () => {
+      notificationsMock.notifications = []
+      const { rerender } = renderWithProviders(<ArrivalRequestCard />)
+      expect(scrollIntoView).not.toHaveBeenCalled()
+
+      mockBackend()
+      notificationsMock.notifications = [arrivalNotification()]
+      rerender(<ArrivalRequestCard />)
+      await screen.findByRole('button', { name: 'Dejar entrar' })
+      rerender(<ArrivalRequestCard />)
+
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+    })
+
+    it('el título se anuncia como aviso asertivo y no se agrega un toast', async () => {
+      mockBackend()
+      await renderReady()
+
+      expect(screen.getByRole('heading', { name: 'Hay alguien en la entrada' })).toHaveAttribute('aria-live', 'assertive')
+      expect(toastMock.info).not.toHaveBeenCalled()
+      expect(toastMock.success).not.toHaveBeenCalled()
+    })
+  })
+
   it('no muestra nada si no hay solicitudes pendientes', () => {
     notificationsMock.notifications = []
     const { container } = renderWithProviders(<ArrivalRequestCard />)

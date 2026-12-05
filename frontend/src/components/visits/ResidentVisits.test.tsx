@@ -189,9 +189,19 @@ describe('ResidentVisits: menú por permisos y estado', () => {
     expect(screen.queryByRole('menuitem', { name: 'Cancelar visita' })).not.toBeInTheDocument()
   })
 
-  it('visits.delete: Eliminar en el historial', async () => {
+  it('visits.delete: una finalizada (con ingresos) no ofrece Eliminar', async () => {
     permissionsState.permissions = ['visits.delete']
-    const visit = makeVisit({ status: 'completed', usedCount: 1 })
+    renderResident([makeVisit({ status: 'completed', usedCount: 1, entryTime: new Date(Date.now() - 3 * HOUR) })])
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Historial' }))
+
+    expect(screen.queryByRole('button', { name: 'Más acciones de María González' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: 'Eliminar' })).not.toBeInTheDocument()
+  })
+
+  it('visits.delete: Eliminar en el historial (cancelada, sin ingresos)', async () => {
+    permissionsState.permissions = ['visits.delete']
+    const visit = makeVisit({ status: 'cancelled' })
     const fns = renderResident([visit])
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'Historial' }))

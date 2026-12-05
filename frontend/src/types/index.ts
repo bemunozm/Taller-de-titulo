@@ -806,6 +806,8 @@ export const visitSchema = z.object({
     vehicle: vehicleSchema.nullable().optional(),
     // Patente de una solicitud sin `vehicle` aún (el backend lo crea al aprobar).
     requestedPlate: z.string().max(16).nullable().optional(),
+    // La visita nació como solicitud del citófono: la familia no la elimina.
+    requestedFromConcierge: z.boolean().optional(),
 })
 
 export type Visit = z.infer<typeof visitSchema>

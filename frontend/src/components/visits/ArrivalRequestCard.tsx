@@ -1,6 +1,6 @@
 import { CheckCircleIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline'
 import { useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'react-toastify'
 import { Button } from '@/components/ui/Button'
 import { useRegisterArrivalCard } from '@/hooks/arrivalCardPresence'
@@ -19,6 +19,7 @@ import { BRAND_BUTTON_FIT, SECONDARY_BUTTON } from './visitButtonStyles'
 const OUTCOME_VISIBLE_MS = 6000
 const RING_RADIUS = 22
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
 
 type Outcome = 'approved' | 'denied'
 
@@ -77,6 +78,19 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
   const queryClient = useQueryClient()
   const now = useNow(15_000)
   const [outcome, setOutcome] = useState<Outcome | null>(null)
+  const cardRef = useRef<HTMLElement>(null)
+
+  // La tarjeta reemplaza al diálogo global: una solicitud nueva no puede pasar
+  // inadvertida aunque el residente esté mirando más abajo en la lista. Se monta
+  // una vez por solicitud (la `key` es la notificación). Sin animación si el
+  // usuario pidió reducir el movimiento. No se agrega un toast: el título es un
+  // aviso `aria-live` y la propia tarjeta ya es la señal visible.
+  useEffect(() => {
+    const card = cardRef.current
+    if (!card || typeof card.scrollIntoView !== 'function') return
+    const reduceMotion = typeof window.matchMedia === 'function' && window.matchMedia(REDUCED_MOTION_QUERY).matches
+    card.scrollIntoView({ block: 'start', behavior: reduceMotion ? 'auto' : 'smooth' })
+  }, [])
 
   const expiresAt = arrival.expiresAt?.getTime() ?? 0
   const remainingMs = expiresAt - now.getTime()
@@ -117,13 +131,14 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
 
   return (
     <section
+      ref={cardRef}
       aria-labelledby="arrival-request-title"
       className="flex flex-col gap-3.5 rounded-[18px] border border-hairline bg-surface p-3.5 shadow-card lg:flex-row lg:flex-wrap lg:items-center lg:p-[18px]"
     >
       <div className="flex min-w-0 flex-1 items-center gap-3.5">
         <TimeRing fraction={isClosed ? 0 : fraction} minutes={remainingMinutes} />
         <div className="flex min-w-0 flex-col gap-0.5">
-          <h2 id="arrival-request-title" className="text-base font-semibold text-fg">
+          <h2 id="arrival-request-title" aria-live="assertive" className="text-base font-semibold text-fg">
             Hay alguien en la entrada
           </h2>
           <p className="text-sm text-fg-muted">

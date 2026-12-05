@@ -168,3 +168,43 @@ export function effectiveTerminalStatus(
   }
   return null;
 }
+
+/** La visita registró al menos un ingreso (por QR, LPR, kiosco o a mano). */
+export function visitHadEntries(visit: {
+  usedCount: number;
+  entryTime: Date | null;
+}): boolean {
+  return visit.usedCount > 0 || visit.entryTime != null;
+}
+
+/**
+ * Una visita se puede eliminar solo si su estado efectivo es terminal y nunca
+ * registró un ingreso. Las entradas y salidas no dejan otro registro visible
+ * que la propia visita: eliminarla ocultaría ese acceso a conserjería. Por eso
+ * una `COMPLETED` (siempre tuvo ingreso) tampoco se elimina.
+ */
+export function isVisitDeletable(
+  visit: {
+    status: VisitStatus;
+    validUntil: Date;
+    usedCount: number;
+    entryTime: Date | null;
+    requestedFromConcierge?: boolean;
+  },
+  now: Date = new Date(),
+): boolean {
+  // Una solicitud del citófono es registro de un intento de ingreso.
+  if (visit.requestedFromConcierge || visit.status === VisitStatus.DENIED) {
+    return false;
+  }
+  const finalStatus = effectiveTerminalStatus(
+    visit.status,
+    visit.validUntil,
+    now,
+  );
+  return (
+    finalStatus !== null &&
+    finalStatus !== VisitStatus.COMPLETED &&
+    !visitHadEntries(visit)
+  );
+}

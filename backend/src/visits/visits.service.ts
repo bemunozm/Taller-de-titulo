@@ -10,6 +10,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import {
   Repository,
   IsNull,
+  LessThan,
   MoreThan,
   FindOptionsWhere,
   type QueryDeepPartialEntity,
@@ -51,7 +52,10 @@ import {
   canTransition,
   describeVisitStatus,
   effectiveTerminalStatus,
+  isTerminalVisitStatus,
+  isVisitDeletable,
 } from './visit-state-machine';
+import { MAX_VISIT_WINDOW_MS } from './visits.constants';
 import { VisitEntryAlreadyRegisteredException } from './visit-entry-already-registered.exception';
 import { VisitExitAlreadyRegisteredException } from './visit-exit-already-registered.exception';
 import { errorMessage } from '../common/utils/error-message.util';
@@ -545,11 +549,7 @@ export class VisitsService {
     const from = new Date(validFrom);
     const until = new Date(validUntil);
 
-    if (from >= until) {
-      throw new BadRequestException(
-        'La fecha de inicio debe ser anterior a la fecha de fin',
-      );
-    }
+    this.assertValidWindow(from, until);
 
     // Condominio de la escritura ANTES de tocar nada (403 sin condominio).
     const scope = await this.resolveWriteScope(options?.organizationId);
@@ -585,6 +585,7 @@ export class VisitsService {
       maxUses:
         createVisitDto.maxUses !== undefined ? createVisitDto.maxUses : null,
       usedCount: 0,
+      requestedFromConcierge: awaitingApproval,
     });
 
     // El condominio de la visita es el de la escritura (explícito o del
@@ -1409,11 +1410,7 @@ export class VisitsService {
       dto.validUntil !== undefined
         ? new Date(dto.validUntil)
         : visit.validUntil;
-    if (validFrom >= validUntil) {
-      throw new BadRequestException(
-        'La fecha de inicio debe ser anterior a la fecha de fin',
-      );
-    }
+    this.assertValidWindow(validFrom, validUntil);
     if (dto.validFrom !== undefined) patch.validFrom = validFrom;
     if (dto.validUntil !== undefined) patch.validUntil = validUntil;
 
@@ -1463,6 +1460,24 @@ export class VisitsService {
     }
 
     return patch;
+  }
+
+  /**
+   * Ventana de validez: inicio anterior al fin y no más de un año
+   * (`MAX_VISIT_WINDOW_MS`). Vale para el camino HTTP y para el del conserje
+   * digital (su ventana es de horas).
+   */
+  private assertValidWindow(from: Date, until: Date): void {
+    if (from >= until) {
+      throw new BadRequestException(
+        'La fecha de inicio debe ser anterior a la fecha de fin',
+      );
+    }
+    if (until.getTime() - from.getTime() > MAX_VISIT_WINDOW_MS) {
+      throw new BadRequestException(
+        'Una visita puede durar como máximo un año.',
+      );
+    }
   }
 
   /**
@@ -1720,6 +1735,12 @@ export class VisitsService {
    * barrido de expiración: ese barrido no vuelve a tocar filas eliminadas, y
    * la retención solo anonimiza visitas terminales.
    *
+   * Una visita que tuvo al menos un ingreso (`usedCount > 0` o `entryTime`)
+   * tampoco se elimina (409): las entradas y salidas no dejan otro registro
+   * visible que la propia visita. La condición va también en el `UPDATE`
+   * (`usedCount = 0` y `entryTime IS NULL`), así un check-in concurrente no se
+   * oculta.
+   *
    * `updatedAt` se conserva: la fecha de cierre de la retención
    * (`VISIT_CLOSED_AT_SQL`) la usa y eliminar no debe alargar el plazo.
    * Escritura condicionada al estado leído y a no estar eliminada: una
@@ -1740,9 +1761,27 @@ export class VisitsService {
         'Solo se pueden eliminar visitas terminadas. Para una visita vigente, cancélala.',
       );
     }
+    if (!isVisitDeletable(visit, now)) {
+      throw new ConflictException(
+        visit.requestedFromConcierge
+          ? 'Las solicitudes hechas desde el citófono se conservan en el historial.'
+          : 'Las visitas con ingresos registrados no se pueden eliminar. Se conservan en el historial.',
+      );
+    }
 
     const result = await this.visitRepository.update(
-      { ...where, status: visit.status },
+      {
+        ...where,
+        status: visit.status,
+        usedCount: 0,
+        entryTime: IsNull(),
+        // Misma lectura que `finalStatus`: si la visita estaba terminal solo
+        // por ventana vencida, una edición concurrente que la extendió
+        // (la reactivó) hace que este UPDATE no afecte filas.
+        ...(isTerminalVisitStatus(visit.status)
+          ? {}
+          : { validUntil: LessThan(now) }),
+      },
       {
         status: finalStatus,
         deletedAt: now,
