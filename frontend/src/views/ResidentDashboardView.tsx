@@ -125,7 +125,7 @@ export default function ResidentDashboardView() {
                 </Button>
               </Link>
             </Protected>
-            <Link to="/visits" className="w-full sm:w-auto">
+            <Link to="/visits?new=1" className="w-full sm:w-auto">
               <Button color="indigo" className="w-full sm:w-auto">
                 <PlusCircleIcon className="h-5 w-5" />
                 Nueva Visita

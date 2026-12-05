@@ -1733,6 +1733,9 @@ export class DigitalConciergeService {
     const session = await this.sessionRepository.findOne({
       where: { sessionId },
       relations: ['createdVisit'],
+      // Borrado lógico: la sesión conserva su visita aunque se haya eliminado
+      // del historial (sin esto `createdVisit` llegaría en `null`).
+      withDeleted: true,
     });
 
     if (!session) {

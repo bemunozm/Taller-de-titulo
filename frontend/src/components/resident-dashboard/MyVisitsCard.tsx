@@ -53,7 +53,7 @@ function UpcomingVisitItem({ visit }: UpcomingVisitItemProps) {
 
   return (
     <Link
-      to={`/visits`}
+      to={isAwaitingApproval ? '/visits' : `/visits?visit=${visit.id}`}
       className={`block p-4 rounded-lg border border-zinc-200 dark:border-zinc-800 transition-colors ${
         isAwaitingApproval
           ? 'hover:border-orange-300 dark:hover:border-orange-700'
@@ -80,7 +80,7 @@ function UpcomingVisitItem({ visit }: UpcomingVisitItemProps) {
                 {getVisitStatusLabel(visit.status)}
               </Badge>
             ) : (
-              <Badge color="amber">Programada</Badge>
+              <Badge color={getVisitStatusColor('pending')}>{getVisitStatusLabel('pending')}</Badge>
             )}
           </div>
           <p className="text-sm text-zinc-600 dark:text-zinc-400 mt-1">
@@ -189,7 +189,7 @@ export function MyVisitsCard({
             <p className="text-sm text-zinc-600 dark:text-zinc-400">
               No tienes visitas registradas
             </p>
-            <Link to="/visits">
+            <Link to="/visits?new=1">
               <Button color="indigo" className="mt-4">
                 Crear primera visita
               </Button>
@@ -211,7 +211,7 @@ export function MyVisitsCard({
                   activeVisits.slice(0, 5).map(visit => (
                     <Link
                       key={visit.id}
-                      to={`/visits`}
+                      to={`/visits?visit=${visit.id}`}
                       className="block p-4 rounded-lg border border-zinc-200 dark:border-zinc-800 hover:border-blue-300 dark:hover:border-blue-700 transition-colors"
                     >
                       <div className="flex items-start justify-between">
@@ -228,7 +228,7 @@ export function MyVisitsCard({
                               <p className="font-medium text-zinc-900 dark:text-zinc-100">
                                 {visit.visitorName}
                               </p>
-                              <Badge color="lime">Activa</Badge>
+                              <Badge color={getVisitStatusColor(visit.status)}>{getVisitStatusLabel(visit.status)}</Badge>
                             </div>
                             <p className="text-sm text-zinc-600 dark:text-zinc-400 mt-1">
                               <VisitPlate visit={visit} />
@@ -288,7 +288,7 @@ export function MyVisitsCard({
                   recentCompletedVisits.slice(0, 5).map(visit => (
                     <Link
                       key={visit.id}
-                      to={`/visits`}
+                      to={`/visits?visit=${visit.id}`}
                       className="block p-4 rounded-lg border border-zinc-200 dark:border-zinc-800 hover:border-green-300 dark:hover:border-green-700 transition-colors"
                     >
                       <div className="flex items-start gap-3">
@@ -300,7 +300,7 @@ export function MyVisitsCard({
                             <p className="font-medium text-zinc-900 dark:text-zinc-100">
                               {visit.visitorName}
                             </p>
-                            <Badge color="sky">Completada</Badge>
+                            <Badge color={getVisitStatusColor(visit.status)}>{getVisitStatusLabel(visit.status)}</Badge>
                           </div>
                           <p className="text-sm text-zinc-600 dark:text-zinc-400 mt-1">
                             <VisitPlate visit={visit} />

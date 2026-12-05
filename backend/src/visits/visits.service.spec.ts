@@ -10,6 +10,7 @@ import {
 import type { PersistenceRepositoryMock } from '../test-utils/mock-repository';
 import {
   FindOperator,
+  IsNull,
   QueryFailedError,
   type DataSource,
   type Repository,
@@ -29,6 +30,7 @@ import { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { resolveTenantContext } from '../common/tenant/tenant-context.util';
 import type { User } from '../users/entities/user.entity';
+import { MAX_VISIT_WINDOW_MS } from './visits.constants';
 import { VisitEntryAlreadyRegisteredException } from './visit-entry-already-registered.exception';
 import { VisitExitAlreadyRegisteredException } from './visit-exit-already-registered.exception';
 
@@ -264,6 +266,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
           organizationId: 'org-A',
           status: VisitStatus.PENDING,
           usedCount: 0,
+          deletedAt: IsNull(),
         },
         { host: { id: 'host-1' }, family: { id: 'family-1' } },
       );
@@ -672,6 +675,50 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         expect.objectContaining({ type: NotificationType.VISIT_APPROVED }),
       );
     });
+
+    it('marca la solicitud del conserje (requestedFromConcierge) y no la invitación HTTP', async () => {
+      const request = await service.create(
+        { ...vehicularDto, type: VisitType.PEDESTRIAN },
+        { initialStatus: VisitStatus.AWAITING_APPROVAL },
+      );
+      const invitation = await service.create({
+        ...vehicularDto,
+        type: VisitType.PEDESTRIAN,
+      });
+
+      expect(request.requestedFromConcierge).toBe(true);
+      expect(invitation.requestedFromConcierge).toBe(false);
+    });
+
+    describe('ventana de validez (máximo un año)', () => {
+      const from = new Date('2026-12-05T10:00:00.000Z');
+      const dtoWith = (until: Date): CreateVisitDto => ({
+        ...vehicularDto,
+        validFrom: from.toISOString(),
+        validUntil: until.toISOString(),
+      });
+
+      it('acepta exactamente un año', async () => {
+        const until = new Date(from.getTime() + MAX_VISIT_WINDOW_MS);
+        await expect(service.create(dtoWith(until))).resolves.toBeDefined();
+      });
+
+      it('rechaza más de un año con 400', async () => {
+        const until = new Date(from.getTime() + MAX_VISIT_WINDOW_MS + 1);
+        const attempt = service.create(dtoWith(until));
+        await expect(attempt).rejects.toThrow(BadRequestException);
+        await expect(attempt).rejects.toThrow(
+          'Una visita puede durar como máximo un año.',
+        );
+        expect(visitRepository.save).not.toHaveBeenCalled();
+      });
+
+      it('sigue exigiendo inicio anterior al fin', async () => {
+        await expect(service.create(dtoWith(from))).rejects.toThrow(
+          'La fecha de inicio debe ser anterior a la fecha de fin',
+        );
+      });
+    });
   });
 
   describe('approve', () => {
@@ -687,6 +734,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         {
           status: VisitStatus.PENDING,
@@ -841,6 +889,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         {
           status: VisitStatus.DENIED,
@@ -897,7 +946,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         expect(statusOf('visit-1')).toBe(VisitStatus.ACTIVE);
         expect(rows.get('visit-1')?.usedCount).toBe(usedBefore + 1);
         expect(visitRepository.update).toHaveBeenCalledWith(
-          { id: 'visit-1', status, usedCount: usedBefore },
+          { id: 'visit-1', status, usedCount: usedBefore, deletedAt: IsNull() },
           expect.objectContaining({
             status: VisitStatus.ACTIVE,
             usedCount: usedBefore + 1,
@@ -1020,7 +1069,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         expect.objectContaining({ valid: false, message: 'Visita expirada' }),
       );
       expect(visitRepository.update).toHaveBeenCalledWith(
-        { id: 'visit-1', status: VisitStatus.PENDING },
+        { id: 'visit-1', status: VisitStatus.PENDING, deletedAt: IsNull() },
         { status: VisitStatus.EXPIRED },
       );
       expect(statusOf('visit-1')).toBe(VisitStatus.EXPIRED);
@@ -1155,7 +1204,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
 
       expect(visit.status).toBe(VisitStatus.READY_FOR_REENTRY);
       expect(visitRepository.update).toHaveBeenCalledWith(
-        { id: 'visit-1', status: VisitStatus.ACTIVE },
+        { id: 'visit-1', status: VisitStatus.ACTIVE, deletedAt: IsNull() },
         expect.objectContaining({ status: VisitStatus.READY_FOR_REENTRY }),
       );
     });
@@ -1298,6 +1347,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           organizationId: ORG,
           status,
           usedCount,
+          deletedAt: IsNull(),
         });
         expect(patch).toEqual({
           visitorName: 'Nombre Nuevo',
@@ -1484,6 +1534,50 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         await service.update('visit-1', { visitorName: 'Otro' });
 
         expect(rows.get('visit-1')?.vehicle).toEqual(vehicle);
+      });
+    });
+
+    describe('ventana de validez al editar (máximo un año)', () => {
+      it('rechaza extender validUntil a más de un año desde validFrom (400)', async () => {
+        const validFrom = new Date('2026-12-05T10:00:00.000Z');
+        seed(
+          makeVisit({
+            status: VisitStatus.PENDING,
+            validFrom,
+            validUntil: new Date(validFrom.getTime() + 3_600_000),
+          }),
+        );
+
+        const attempt = service.update('visit-1', {
+          validUntil: new Date(
+            validFrom.getTime() + MAX_VISIT_WINDOW_MS + 1,
+          ).toISOString(),
+        });
+
+        await expect(attempt).rejects.toThrow(BadRequestException);
+        await expect(attempt).rejects.toThrow(
+          'Una visita puede durar como máximo un año.',
+        );
+        expect(visitRepository.update).not.toHaveBeenCalled();
+      });
+
+      it('acepta una ventana de exactamente un año', async () => {
+        const validFrom = new Date('2026-12-05T10:00:00.000Z');
+        seed(
+          makeVisit({
+            status: VisitStatus.PENDING,
+            validFrom,
+            validUntil: new Date(validFrom.getTime() + 3_600_000),
+          }),
+        );
+
+        await expect(
+          service.update('visit-1', {
+            validUntil: new Date(
+              validFrom.getTime() + MAX_VISIT_WINDOW_MS,
+            ).toISOString(),
+          }),
+        ).resolves.toBeDefined();
       });
     });
 
@@ -1734,6 +1828,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         expect.objectContaining({
           status: VisitStatus.PENDING,
@@ -1808,6 +1903,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         {
           status: VisitStatus.DENIED,
@@ -1910,6 +2006,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         { status: VisitStatus.EXPIRED },
       );

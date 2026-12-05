@@ -6,6 +6,7 @@ import {
   JoinColumn,
   CreateDateColumn,
   UpdateDateColumn,
+  DeleteDateColumn,
   Index,
 } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
@@ -43,6 +44,10 @@ export enum VisitStatus {
 // parciales ni por expresión: lo crea la migración PrivacyRetention y
 // `synchronize: false` evita que `migration:check` lo reporte o lo borre.
 @Index('IDX_visits_retention_candidates', { synchronize: false })
+// Borrado lógico: índice parcial de las visitas no eliminadas (listados por
+// condominio, la lectura más frecuente). Lo crea la migración VisitSoftDelete;
+// mismo criterio que el índice anterior (TypeORM no expresa índices parciales).
+@Index('IDX_visits_not_deleted_org_created', { synchronize: false })
 export class Visit {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -85,6 +90,15 @@ export class Visit {
    */
   @Column({ type: 'varchar', length: 16, nullable: true })
   requestedPlate: string | null;
+
+  /**
+   * La visita nació como solicitud del conserje digital / citófono (estado
+   * inicial `AWAITING_APPROVAL`), no como invitación de la familia. Es el
+   * registro de un intento de ingreso: la familia no la elimina
+   * (`isVisitDeletable`). Se fija al crear y no cambia.
+   */
+  @Column({ type: 'boolean', default: false })
+  requestedFromConcierge: boolean;
 
   // Código QR único (para TODAS las visitas: peatonales Y vehiculares)
   // Para vehiculares sirve como respaldo si el LPR falla
@@ -146,6 +160,26 @@ export class Visit {
 
   @UpdateDateColumn({ type: 'timestamptz' })
   updatedAt: Date;
+
+  /**
+   * Borrado lógico (`DELETE /visits/:id`). Con la columna presente, TypeORM
+   * excluye las visitas eliminadas de `find*` y de los query builders de
+   * SELECT; los `update`/`delete` masivos y el SQL crudo NO la filtran: cada
+   * uno la agrega (`deletedAt: IsNull()`) o la omite a propósito (retención,
+   * supresión). La fila se conserva para trazabilidad (accesos, pasos,
+   * auditoría y notificaciones siguen apuntando a ella) y la retención la
+   * anonimiza igual que a cualquier visita terminal.
+   */
+  @DeleteDateColumn({ type: 'timestamptz', nullable: true })
+  deletedAt: Date | null;
+
+  /**
+   * Quién eliminó la visita (id del usuario). Sin relación ni FK: es un dato de
+   * trazabilidad que no debe cargarse con la visita ni impedir borrar al
+   * usuario. `null` = sin eliminar, o eliminada por un proceso sin actor.
+   */
+  @Column({ type: 'uuid', nullable: true })
+  deletedById: string | null;
 
   // Relaciones
   @ManyToOne(() => User, { nullable: false })

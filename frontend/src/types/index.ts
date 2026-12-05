@@ -806,13 +806,32 @@ export const visitSchema = z.object({
     vehicle: vehicleSchema.nullable().optional(),
     // Patente de una solicitud sin `vehicle` aún (el backend lo crea al aprobar).
     requestedPlate: z.string().max(16).nullable().optional(),
+    // La visita nació como solicitud del citófono: la familia no la elimina.
+    requestedFromConcierge: z.boolean().optional(),
 })
 
 export type Visit = z.infer<typeof visitSchema>
 
+// Dígitos con un + opcional. El tope real son 15 caracteres CONTANDO el + (columna varchar(15) del backend, que
+// guarda el teléfono tal cual): un E.164 de 15 dígitos con + no cabe y se rechaza con un mensaje claro.
+const PHONE_PATTERN = /^\+?\d{8,15}$/
+
+function isParsableDate(value: string): boolean {
+    return !Number.isNaN(Date.parse(value))
+}
+
+/**
+ * Cuerpo de `POST /visits` y `PATCH /visits/:id`. Es la única fuente de
+ * validación del formulario de visitas (el resolver de react-hook-form ignora
+ * las reglas `validate` inline). `validFrom`/`validUntil` son instantes ISO 8601.
+ */
 export const createVisitSchema = z.object({
     type: visitTypeSchema,
-    visitorName: z.string().min(1, 'El nombre del visitante es requerido').max(128),
+    visitorName: z
+        .string()
+        .trim()
+        .min(1, 'Escribe el nombre de la visita')
+        .max(128, 'El nombre no puede tener más de 128 caracteres'),
     visitorRut: z.string().max(32).optional().refine(
         (val) => {
             // Si está vacío, es válido (campo opcional)
@@ -820,13 +839,25 @@ export const createVisitSchema = z.object({
             // Si tiene valor, debe ser un RUT o pasaporte válido
             return isValidChileanId(val)
         },
-        { message: 'Ingrese un RUT o pasaporte válido' }
+        { message: 'Ingresa un RUT o pasaporte válido' }
     ),
-    visitorPhone: z.string().max(15).optional(),
-    reason: z.string().max(256).optional(),
-    validFrom: z.string().min(1, 'La fecha de inicio es requerida'),
-    validUntil: z.string().min(1, 'La fecha de fin es requerida'),
-    hostId: z.string().uuid('Debe seleccionar un anfitrión'),
+    visitorPhone: z
+        .string()
+        .max(15, 'El teléfono puede tener hasta 15 caracteres, contando el +')
+        .optional()
+        .refine((val) => !val || val.trim() === '' || PHONE_PATTERN.test(val), {
+            message: 'Ingresa un teléfono válido',
+        }),
+    reason: z.string().max(256, 'El motivo no puede tener más de 256 caracteres').optional(),
+    validFrom: z
+        .string()
+        .min(1, 'Indica cuándo empieza la visita')
+        .refine(isParsableDate, { message: 'Indica una fecha de inicio válida' }),
+    validUntil: z
+        .string()
+        .min(1, 'Indica cuándo termina la visita')
+        .refine(isParsableDate, { message: 'Indica una fecha de término válida' }),
+    hostId: z.string().uuid('Elige quién recibe la visita'),
     familyId: z.string().uuid().optional(),
     maxUses: z.preprocess(
         (val) => {
@@ -836,26 +867,66 @@ export const createVisitSchema = z.object({
             }
             return val;
         },
-        z.number().int().min(1, 'Debe ser al menos 1').optional()
+        z
+            .number()
+            .int('Indica cuántas veces puede entrar (de 1 a 1000)')
+            .min(1, 'Indica cuántas veces puede entrar (de 1 a 1000)')
+            .max(1000, 'Indica cuántas veces puede entrar (de 1 a 1000)')
+            .optional()
     ),
     // Para visitas vehiculares
     vehiclePlate: z.string().max(16).optional(),
     vehicleBrand: z.string().max(128).optional(),
     vehicleModel: z.string().max(64).optional(),
     vehicleColor: z.string().max(32).optional(),
-}).refine(
-    (data) => {
-        // Si es visita vehicular, la patente es requerida
-        if (data.type === 'vehicular') {
-            return !!data.vehiclePlate && data.vehiclePlate.length > 0
+}).superRefine((data, ctx) => {
+    if (data.type === 'vehicular') {
+        const plate = (data.vehiclePlate ?? '').trim()
+        if (plate.length === 0) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'Ingresa la patente, por ejemplo KJTR42',
+                path: ['vehiclePlate'],
+            })
+        } else if (plate.length < 4) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'Faltan caracteres, por ejemplo KJTR42',
+                path: ['vehiclePlate'],
+            })
+        } else if (plate.length > 10) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'La patente tiene demasiados caracteres',
+                path: ['vehiclePlate'],
+            })
         }
-        return true
-    },
-    {
-        message: 'La patente es requerida para visitas vehiculares',
-        path: ['vehiclePlate'],
     }
-)
+
+    const start = Date.parse(data.validFrom)
+    const end = Date.parse(data.validUntil)
+    if (Number.isNaN(start) || Number.isNaN(end)) return
+
+    if (end <= start) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'La visita debe terminar después de su inicio',
+            path: ['validUntil'],
+        })
+        return
+    }
+
+    const limit = new Date(start)
+    limit.setFullYear(limit.getFullYear() + 1)
+    if (end > limit.getTime()) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'La visita no puede durar más de un año',
+            path: ['validUntil'],
+        })
+    }
+})
 
 export type CreateVisitFormData = z.infer<typeof createVisitSchema>
-export type UpdateVisitFormData = Partial<CreateVisitFormData>
+/** `maxUses: null` quita el límite de ingresos (el DTO de edición lo acepta como "ilimitado"). */
+export type UpdateVisitFormData = Partial<Omit<CreateVisitFormData, 'maxUses'>> & { maxUses?: number | null }

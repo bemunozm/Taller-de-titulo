@@ -45,6 +45,9 @@ describe('ErasureRepository — SQL (Fase 4 · P7.R)', () => {
     const [{ sql, params }] = calls;
     expect(sql).toContain('v."organizationId" = $1');
     expect(sql).toContain('v."anonymizedAt" IS NULL');
+    // Borrado lógico: una visita eliminada igual se suprime (SQL crudo, sin
+    // el filtro de TypeORM).
+    expect(sql).not.toContain('deletedAt');
     expect(sql).toContain(
       `ltrim(regexp_replace(upper(coalesce(v."visitorRut", '')), '[^0-9A-Z]', '', 'g'), '0') = $2`,
     );
@@ -91,6 +94,7 @@ describe('ErasureRepository — SQL (Fase 4 · P7.R)', () => {
     expect(sql).toContain('t."status"::text = ANY($2::text[])');
     expect(sql).toContain('"visitorName" = $3');
     expect(sql).toContain('"vehicleId" = NULL');
+    expect(sql).not.toContain('deletedAt');
     expect(params).toEqual([
       ['v1'],
       [...TERMINAL_VISIT_STATUSES],
