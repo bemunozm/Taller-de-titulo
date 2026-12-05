@@ -124,6 +124,24 @@ class Settings(BaseSettings):
     # ultralytics y lo que corría en producción; el portón 1920x1080 necesita
     # 1920 para ver patentes de ~40-80 px (evaluación 2026-10-20).
     LPR_DETECTOR_IMGSZ: int = Field(640, ge=32, le=4096)
+    # Donde busca el detector la PATENTE en cada cuadro:
+    #   zone    = en todo el rectangulo de la zona de deteccion (lo de siempre).
+    #   vehicle = solo dentro de las cajas de los vehiculos (+ margen), a la misma escala por
+    #             pixel y con ~5x menos pixeles; sin vehiculos, ROI demasiado grande o varios
+    #             cuadros seguidos sin patente, ese cuadro usa la zona completa.
+    #   shadow  = publica lo de `zone` y ademas corre `vehicle` para comparar (una linea INFO
+    #             por camara cada 60 s; cuesta la suma de ambas busquedas).
+    LPR_PLATE_SEARCH: Literal['zone', 'vehicle', 'shadow'] = 'zone'
+    # Margen que se agrega a cada lado de la caja del vehiculo (fraccion de su ancho/alto, minimo
+    # 32 px) antes de buscar la patente, y cuadros seguidos sin ninguna patente (con vehiculos
+    # presentes) tras los cuales UN cuadro se busca en la zona completa.
+    LPR_PLATE_SEARCH_MARGIN: float = Field(0.15, ge=0, le=1)
+    LPR_PLATE_SEARCH_FALLBACK_FRAMES: int = Field(3, ge=1, le=100)
+    # Red de seguridad de `vehicle`: pasado este tiempo (segundos del cuadro) desde el ultimo
+    # cuadro de zona completa, el cuadro siguiente la usa aunque los ROI "funcionen" (motos o autos
+    # lejanos que el modelo de vehiculos no ve mientras otro vehiculo mantiene los ROI con patentes).
+    # NO se puede desactivar (gt=0): es la red de seguridad de `vehicle`.
+    LPR_PLATE_SEARCH_FULL_EVERY_SECONDS: float = Field(1.0, gt=0, le=5)
     # Lado mayor de entrada del YOLO del Guardian (personas). 960 = balance velocidad/alcance
     # que corria hasta ahora; bajarlo acelera pero pierde personas lejanas.
     LPR_GUARDIAN_IMGSZ: int = Field(960, ge=32, le=4096)
@@ -312,6 +330,14 @@ class Settings(BaseSettings):
         # Un `.env` con `LPR_CROP_MAX_W=` (vacío) significa "sin configurar".
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator('LPR_PLATE_SEARCH', mode='before')
+    @classmethod
+    def _plate_search_default_when_empty(cls, value: object) -> object:
+        # `LPR_PLATE_SEARCH=` (vacio) = sin configurar = `zone`; otro valor desconocido SI falla.
+        if isinstance(value, str):
+            return value.strip().lower() or 'zone'
         return value
 
     @field_validator('LPR_RUNTIME', mode='before')

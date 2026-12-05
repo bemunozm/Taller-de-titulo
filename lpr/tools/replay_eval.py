@@ -434,7 +434,8 @@ def replay_clip(path: Path, cfg: Any, detector: Any, ocr: Any,
                 read_log: Optional[List[ReadRecord]] = None,
                 vehicle_timings: Optional[List[float]] = None,
                 force_vehicle_tracking: bool = False,
-                rest: Any = None
+                rest: Any = None,
+                plate_search: Any = None
                 ) -> Tuple[List[Emission], List[float]]:
     """Run one clip through `pipeline.process_frame`; returns emissions and ms per frame.
 
@@ -502,7 +503,8 @@ def replay_clip(path: Path, cfg: Any, detector: Any, ocr: Any,
         spent[0] = 0.0
         ids: Optional[List[Optional[int]]] = [] if read_log is not None else None
         reads, found = process_frame(frame, detector, ocr, cfg, tracker, track_t, vehicle_tracker=vehicle_tracker,
-                                     force_vehicle_tracking=force_vehicle_tracking, vehicle_ids_out=ids)
+                                     force_vehicle_tracking=force_vehicle_tracking, vehicle_ids_out=ids,
+                                     plate_search=plate_search)
         if rest is not None and vehicle_tracker is not None and getattr(vehicle_tracker, 'available', False):
             rest.hd_motion([box for _tid, box in vehicle_tracker.current(track_t)], frame, track_t)
         timings.append((time.perf_counter() - started) * 1000.0)
@@ -606,14 +608,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help='--rest-mode: seconds without a moving vehicle in the zone to go back to rest (default 4)')
     ap.add_argument('--show-plates', action='store_true',
                     help='print real plates in the report (default: masked)')
+    ap.add_argument('--plate-search', choices=['zone', 'vehicle', 'shadow'], default='zone',
+                    help='where the plate detector looks (LPR_PLATE_SEARCH): zone = whole zone rectangle '
+                         '(default), vehicle = inside the vehicle boxes, shadow = zone + comparison')
     add_runtime_argument(ap)
     args = ap.parse_args(argv)
     apply_runtime_argument(args.runtime)
 
     logging.basicConfig(level=logging.WARNING)
-    from lpr.detector.yolo_detector import detect, load_detector
+    from lpr.detector.yolo_detector import attach_shape_ready, detect, load_detector
     from lpr.ocr.fast_ocr_adapter import FastPlateOCR
     from lpr.settings import settings
+    settings.LPR_PLATE_SEARCH = args.plate_search  # type: ignore[assignment]  # before load_detector (lienzos)
 
     cfg = build_cfg(args)
     gt = load_gt(Path(args.gt))
@@ -627,6 +633,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ocr = FastPlateOCR(device=cfg.ocr_device)
     detector = lambda frame, min_conf=cfg.min_det_conf, imgsz=None: detect(  # noqa: E731
         model, frame, min_conf, imgsz=imgsz or cfg.detector_imgsz, device=cfg.device)
+    attach_shape_ready(detector, model, lambda: cfg.device)
 
     from lpr.processor.pipeline import make_tracker, process_frame, wants_vehicle_tracking
     from lpr.processor.vehicle_tracker import VehicleTracker
@@ -643,6 +650,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     process_frame(warm_frame, detector, ocr, cfg, make_tracker(cfg), warm_t, vehicle_tracker=new_vehicle_tracker(),
                   force_vehicle_tracking=args.always_track)
 
+    plate_search = None
+    if args.plate_search != 'zone':
+        from lpr.processor.plate_search import PlateSearch
+        plate_search = PlateSearch(args.plate_search, margin=float(settings.LPR_PLATE_SEARCH_MARGIN),
+                                   fallback_frames=int(settings.LPR_PLATE_SEARCH_FALLBACK_FRAMES),
+                                   full_every_seconds=float(settings.LPR_PLATE_SEARCH_FULL_EVERY_SECONDS))
     emissions: List[Emission] = []
     timings: List[float] = []
     read_log: List[ReadRecord] = []
@@ -663,6 +676,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             from lpr.tools.rest_replay import RestReplay
             rest = RestReplay(cfg, box_detector.detect, idle_seconds=args.rest_idle_seconds)  # type: ignore[union-attr]
         found, ms = replay_clip(clip, cfg, detector, ocr, vehicle_tracker=new_vehicle_tracker(), rest=rest,
+                                plate_search=plate_search,
                                 evidence_dir=Path(args.save_evidence) if args.save_evidence else None,
                                 read_log=read_log if args.track_report else None,
                                 vehicle_timings=vehicle_timings if args.track_report else None,
@@ -683,6 +697,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rest_stats.activations, rest_stats.hd_frames_decoded))
     print(format_report(args.label, cfg, sc, statistics.mean(timings) if timings else 0.0,
                         len(timings), len(emissions)))
+    if plate_search is not None:
+        summary = plate_search.summary(str(getattr(cfg, 'camera_id', 'replay')))
+        print(summary or 'plate search (%s): no frames to report' % args.plate_search)
     print(usage_summary())  # which backend really served the frames (torch vs NCNN)
     tracking: Optional[TrackReport] = None
     if args.track_report:

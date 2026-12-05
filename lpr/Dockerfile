@@ -136,6 +136,7 @@ PY
 # copia `lpr/detector/` (+ el __init__ del paquete): el resto del codigo va despues y no
 # invalida esta capa. Si LPR_DETECTOR_MODEL cambia, hay que reconstruir.
 #   patentes 1088x1920 (cuadro completo 1920x1080 con detectorImgsz=1920)
+#   patentes: lienzos de LPR_PLATE_SEARCH=vehicle/shadow (`PLATE_ROI_BUCKETS`)
 #   yolo11n  384x640   (vehiculos sobre el sub-stream 640x360 y recortes de zona 16:9)
 #   yolo11n  544x960   (Guardian, cuadro 1920x1080 a imgsz 960)
 COPY --chown=vigilia:vigilia lpr/__init__.py /app/lpr/__init__.py
@@ -149,7 +150,8 @@ from lpr.detector.yolo_detector import resolve_detector_path
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 runtime = ModelRuntime(RUNTIME_NCNN)  # cache: $XDG_CACHE_HOME/vigilia-lpr/models
-warm_cache(Path(resolve_detector_path(os.environ['LPR_DETECTOR_MODEL'])), [(1088, 1920)], runtime)
+from lpr.detector.plate_buckets import PLATE_ROI_BUCKETS
+warm_cache(Path(resolve_detector_path(os.environ['LPR_DETECTOR_MODEL'])), [(1088, 1920), *PLATE_ROI_BUCKETS], runtime)
 warm_cache(Path('/app/lpr/yolo11n.pt'), [(384, 640), (544, 960)], runtime)
 print('cache NCNN:', sorted(p.name for p in runtime.cache.root.iterdir() if not p.name.startswith('.')))
 PY
