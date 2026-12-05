@@ -2,7 +2,7 @@ import { MANUAL_OPEN_PERMISSION, userHasPermission, type AccessUser } from '@/he
 import { visibleNavItems, type NavItem, type NavItemId } from './navItems'
 
 /** Destino del flujo de crear visita (el botón "Nueva Visita" de la vista de visitas). */
-export const NEW_VISIT_PATH = '/visits'
+export const NEW_VISIT_PATH = '/visits?new=1'
 
 /** Prioridad de las posiciones 2 y 4 de la barra inferior. */
 const SIDE_PRIORITY: ReadonlyArray<NavItemId> = ['cameras', 'visits', 'qr', 'vehicles']

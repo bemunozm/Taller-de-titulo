@@ -5,28 +5,33 @@ import {
   canCancelVisit,
   canCheckInVisit,
   canCheckOutVisit,
+  canDeleteVisit,
   canEditVisit,
   canShowVisitQr,
   countVisitsByStatus,
+  getVisitQrAbsence,
   getVisitPlate,
   getVisitScanState,
   getVisitScanValidation,
   getVisitStatusColor,
   getVisitStatusLabel,
   getVisitStatusPluralLabel,
+  getVisitStatusTone,
+  getEffectiveVisitStatus,
+  hasVisitWindowEnded,
   isVisitStatus,
   type ScannableVisit,
 } from './visitStatus'
 
 describe('getVisitStatusLabel / getVisitStatusColor', () => {
   it.each<[VisitStatus, string, string]>([
-    ['awaiting_approval', 'Esperando aprobación', 'orange'],
-    ['pending', 'Pendiente', 'amber'],
-    ['active', 'Activa', 'lime'],
-    ['ready', 'Lista para Reingresar', 'cyan'],
-    ['completed', 'Completada', 'sky'],
+    ['awaiting_approval', 'Por aprobar', 'orange'],
+    ['pending', 'Esperada', 'amber'],
+    ['active', 'En el condominio', 'lime'],
+    ['ready', 'Puede volver a entrar', 'cyan'],
+    ['completed', 'Finalizada', 'sky'],
     ['cancelled', 'Cancelada', 'zinc'],
-    ['expired', 'Expirada', 'rose'],
+    ['expired', 'Vencida', 'rose'],
     ['denied', 'Rechazada', 'red'],
   ])('%s -> "%s" (%s)', (status, label, color) => {
     expect(getVisitStatusLabel(status)).toBe(label)
@@ -48,8 +53,8 @@ describe('getVisitStatusLabel / getVisitStatusColor', () => {
   )
 
   it('tiene etiqueta plural para cada estado (opciones del filtro)', () => {
-    expect(getVisitStatusPluralLabel('awaiting_approval')).toBe('Esperando aprobación')
-    expect(getVisitStatusPluralLabel('pending')).toBe('Pendientes')
+    expect(getVisitStatusPluralLabel('awaiting_approval')).toBe('Por aprobar')
+    expect(getVisitStatusPluralLabel('pending')).toBe('Esperadas')
     for (const status of VISIT_STATUSES) {
       expect(getVisitStatusPluralLabel(status)).not.toBe('Desconocidos')
     }
@@ -337,5 +342,123 @@ describe('getVisitScanState', () => {
   it('active fuera de su ventana: la salida sigue habilitada', () => {
     const visit = makeVisit({ status: 'active', validUntil: new Date('2026-10-08T14:00:00Z') })
     expect(getVisitScanState(visit, NOW).canCheckOut).toBe(true)
+  })
+})
+
+describe('getVisitStatusTone', () => {
+  it.each<[VisitStatus, string]>([
+    ['awaiting_approval', 'warning'],
+    ['pending', 'accent'],
+    ['active', 'success'],
+    ['ready', 'accent'],
+    ['completed', 'muted'],
+    ['cancelled', 'muted'],
+    ['expired', 'muted'],
+    ['denied', 'danger'],
+  ])('%s -> %s', (status, tone) => {
+    expect(getVisitStatusTone(status)).toBe(tone)
+  })
+
+  it('un estado desconocido es neutro', () => {
+    expect(getVisitStatusTone('algo_nuevo')).toBe('muted')
+    expect(getVisitStatusTone(undefined)).toBe('muted')
+  })
+})
+
+describe('getEffectiveVisitStatus / hasVisitWindowEnded', () => {
+  const now = new Date(2026, 11, 5, 18, 0)
+  const past = new Date(2026, 11, 5, 17, 0)
+  const future = new Date(2026, 11, 5, 23, 0)
+
+  it.each(['pending', 'ready'])('un %s con la ventana vencida se muestra "expired"', (status) => {
+    expect(getEffectiveVisitStatus({ status, validUntil: past }, now)).toBe('expired')
+  })
+
+  it.each(['pending', 'ready'])('un %s dentro de su ventana conserva su estado', (status) => {
+    expect(getEffectiveVisitStatus({ status, validUntil: future }, now)).toBe(status)
+  })
+
+  it.each(['active', 'completed', 'cancelled', 'denied'])(
+    '%s no cambia aunque la ventana haya terminado',
+    (status) => {
+      expect(getEffectiveVisitStatus({ status, validUntil: past }, now)).toBe(status)
+    },
+  )
+
+  it('una solicitud por aprobar con la ventana vencida se muestra "expired"', () => {
+    expect(getEffectiveVisitStatus({ status: 'awaiting_approval', validUntil: past }, now)).toBe('expired')
+  })
+
+  it('una solicitud por aprobar dentro de su ventana sigue por aprobar', () => {
+    expect(getEffectiveVisitStatus({ status: 'awaiting_approval', validUntil: future }, now)).toBe(
+      'awaiting_approval',
+    )
+  })
+
+  it('acepta fechas como string ISO', () => {
+    expect(hasVisitWindowEnded({ validUntil: past.toISOString() }, now)).toBe(true)
+    expect(hasVisitWindowEnded({ validUntil: future.toISOString() }, now)).toBe(false)
+  })
+})
+
+describe('canDeleteVisit', () => {
+  const now = new Date(2026, 11, 5, 18, 0)
+  const past = new Date(2026, 11, 5, 17, 0)
+  const future = new Date(2026, 11, 5, 23, 0)
+
+  it.each(['completed', 'expired', 'cancelled', 'denied'])('%s se puede eliminar del historial', (status) => {
+    expect(canDeleteVisit({ status, validUntil: future }, now)).toBe(true)
+  })
+
+  it.each(['pending', 'ready', 'active', 'awaiting_approval'])(
+    '%s vigente no se elimina: se cancela',
+    (status) => {
+      expect(canDeleteVisit({ status, validUntil: future }, now)).toBe(false)
+    },
+  )
+
+  it('un active fuera de horario sigue adentro: no se elimina', () => {
+    expect(canDeleteVisit({ status: 'active', validUntil: past }, now)).toBe(false)
+  })
+
+  it.each(['pending', 'ready', 'awaiting_approval'])(
+    'un %s con la ventana vencida cuenta como vencida y sí se elimina',
+    (status) => {
+      expect(canDeleteVisit({ status, validUntil: past }, now)).toBe(true)
+    },
+  )
+
+  it('un estado desconocido no se elimina', () => {
+    expect(canDeleteVisit({ status: 'algo_nuevo', validUntil: past }, now)).toBe(false)
+  })
+})
+
+describe('getVisitQrAbsence', () => {
+  const now = new Date(2026, 11, 5, 18, 0)
+  const future = new Date(2026, 11, 5, 23, 0)
+  const past = new Date(2026, 11, 5, 17, 0)
+
+  it('con código vigente no hay ausencia', () => {
+    expect(getVisitQrAbsence({ status: 'pending', qrCode: 'qr', validUntil: future }, now)).toBeNull()
+  })
+
+  it('un estado con código que no llegó está reservado a la familia', () => {
+    expect(getVisitQrAbsence({ status: 'pending', qrCode: null, validUntil: future }, now)).toBe('withheld')
+  })
+
+  it('por aprobar: el código se genera al aprobar', () => {
+    expect(getVisitQrAbsence({ status: 'awaiting_approval', qrCode: null, validUntil: future }, now)).toBe(
+      'awaiting-approval',
+    )
+  })
+
+  it.each(['completed', 'expired', 'cancelled', 'denied'])('%s ya no tiene código vigente', (status) => {
+    expect(getVisitQrAbsence({ status, qrCode: null, validUntil: future }, now)).toBe('no-longer-valid')
+  })
+
+  it('una solicitud por aprobar ya vencida ya no tiene código vigente', () => {
+    expect(getVisitQrAbsence({ status: 'awaiting_approval', qrCode: null, validUntil: past }, now)).toBe(
+      'no-longer-valid',
+    )
   })
 })

@@ -51,7 +51,7 @@ describe('MobileTabBar', () => {
     const { nav } = renderBar('/resident')
 
     expect(within(nav).queryByRole('button', { name: 'Abrir' })).toBeNull()
-    expect(within(nav).getByRole('link', { name: 'Nueva visita' })).toHaveAttribute('href', '/visits')
+    expect(within(nav).getByRole('link', { name: 'Nueva visita' })).toHaveAttribute('href', '/visits?new=1')
     expect(within(nav).getByRole('link', { name: 'Vehículos' })).toHaveAttribute('href', '/vehicles')
   })
 

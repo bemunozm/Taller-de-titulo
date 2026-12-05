@@ -1,0 +1,231 @@
+import { CheckCircleIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline'
+import { useQueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useState } from 'react'
+import { toast } from 'react-toastify'
+import { Button } from '@/components/ui/Button'
+import { useRegisterArrivalCard } from '@/hooks/arrivalCardPresence'
+import {
+  countPendingArrivals,
+  findPendingArrival,
+  useArrivalRequest,
+  type PendingArrival,
+} from '@/hooks/useArrivalRequest'
+import { useNotifications } from '@/hooks/useNotifications'
+import { useNow } from '@/hooks/useNow'
+import { formatChileanPlate } from '@/helpers/visitsView'
+import { BRAND_BUTTON_FIT, SECONDARY_BUTTON } from './visitButtonStyles'
+
+/** Cuánto se queda visible el resultado antes de que la tarjeta se retire. */
+const OUTCOME_VISIBLE_MS = 6000
+const RING_RADIUS = 22
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+
+type Outcome = 'approved' | 'denied'
+
+/**
+ * "Hay alguien en la entrada": la solicitud de llegada del citófono, con el
+ * tiempo que queda para responder y los botones Rechazar / Dejar entrar. Se
+ * alimenta de las mismas notificaciones `VISITOR_ARRIVAL` que el diálogo global
+ * (que se aparta mientras esta tarjeta esté en pantalla).
+ */
+export function ArrivalRequestCard() {
+  useRegisterArrivalCard()
+
+  const { notifications } = useNotifications()
+  const [arrival, setArrival] = useState<PendingArrival | null>(null)
+  // Solicitudes ya resueltas o retiradas de esta pantalla: no vuelven a abrirse solas.
+  const [dismissedIds, setDismissedIds] = useState<ReadonlySet<string>>(() => new Set())
+
+  useEffect(() => {
+    if (arrival) return
+    const pending = findPendingArrival(notifications, dismissedIds)
+    if (pending) {
+      setArrival(pending)
+    }
+  }, [notifications, arrival, dismissedIds])
+
+  const handleDismiss = useCallback(() => {
+    if (arrival) setDismissedIds((current) => new Set(current).add(arrival.notificationId))
+    setArrival(null)
+  }, [arrival])
+
+  if (!arrival) return null
+
+  // Las demás solicitudes que esperan su turno (la de la tarjeta no cuenta).
+  const moreWaiting = countPendingArrivals(notifications, new Set([...dismissedIds, arrival.notificationId]))
+
+  return (
+    <ArrivalCard
+      key={arrival.notificationId}
+      arrival={arrival}
+      moreWaiting={moreWaiting}
+      onDismiss={handleDismiss}
+    />
+  )
+}
+
+interface ArrivalCardProps {
+  arrival: PendingArrival
+  /** Otras solicitudes pendientes además de esta. */
+  moreWaiting: number
+  onDismiss: () => void
+}
+
+function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
+  const request = useArrivalRequest(arrival)
+  const { sessionStatus, error, notOpenedNotice, isResolved, isProcessing, pendingAnswer } = request
+  const queryClient = useQueryClient()
+  const now = useNow(15_000)
+  const [outcome, setOutcome] = useState<Outcome | null>(null)
+
+  const expiresAt = arrival.expiresAt?.getTime() ?? 0
+  const remainingMs = expiresAt - now.getTime()
+  const isExpired = remainingMs <= 0
+  const isClosed = outcome !== null || isResolved || (isExpired && !isProcessing)
+  // La advertencia de "no se abrió solo" pide un gesto: no se retira sola.
+  const retiresItself = isClosed && !notOpenedNotice
+
+  useEffect(() => {
+    if (!retiresItself) return
+    const timer = window.setTimeout(onDismiss, OUTCOME_VISIBLE_MS)
+    return () => window.clearTimeout(timer)
+  }, [retiresItself, onDismiss])
+
+  const handleRespond = async (approved: boolean) => {
+    const result = await request.respond(approved)
+    if (!result) return
+
+    if (result.status === 'approved') {
+      setOutcome('approved')
+      toast.success(result.message)
+    } else if (result.status === 'denied') {
+      setOutcome('denied')
+      toast.info(result.message)
+    }
+    // La visita de la solicitud cambia de estado al responder: la lista se actualiza.
+    void queryClient.invalidateQueries({ queryKey: ['visits'] })
+  }
+
+  const totalMs = Math.max(expiresAt - arrival.timestamp.getTime(), remainingMs, 1)
+  const fraction = Math.min(1, Math.max(0, remainingMs / totalMs))
+  const remainingMinutes = Math.max(0, Math.ceil(remainingMs / 60_000))
+  const minutesAgo = Math.max(0, Math.floor((now.getTime() - arrival.timestamp.getTime()) / 60_000))
+  const arrivedText =
+    minutesAgo < 1 ? 'Llegó hace un momento' : `Llegó hace ${minutesAgo} ${minutesAgo === 1 ? 'minuto' : 'minutos'}`
+
+  const actionsDisabled = isProcessing || !sessionStatus?.active || isExpired
+
+  return (
+    <section
+      aria-labelledby="arrival-request-title"
+      className="flex flex-col gap-3.5 rounded-[18px] border border-hairline bg-surface p-3.5 shadow-card lg:flex-row lg:flex-wrap lg:items-center lg:p-[18px]"
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-3.5">
+        <TimeRing fraction={isClosed ? 0 : fraction} minutes={remainingMinutes} />
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <h2 id="arrival-request-title" className="text-base font-semibold text-fg">
+            Hay alguien en la entrada
+          </h2>
+          <p className="text-sm text-fg-muted">
+            <b className="font-semibold text-fg">{arrival.visitor.name}</b>
+            {arrival.visitor.plate ? (
+              <>
+                {' '}
+                en el vehículo <b className="font-semibold text-fg">{formatChileanPlate(arrival.visitor.plate)}</b>
+              </>
+            ) : null}{' '}
+            dice que viene a tu casa.
+            {arrival.visitor.reason ? <> Motivo: {arrival.visitor.reason}.</> : null}
+          </p>
+          {!isClosed ? (
+            <p className="text-xs text-fg-muted">
+              {arrivedText} · quedan {remainingMinutes} min para responder
+            </p>
+          ) : null}
+          {moreWaiting > 0 ? <p className="text-xs font-semibold text-warning">y {moreWaiting} más esperando</p> : null}
+        </div>
+      </div>
+
+      {notOpenedNotice ? (
+        <div className="flex flex-col gap-2.5 lg:w-full">
+          <div role="alert" className="flex items-start gap-2.5 rounded-xl bg-warning/16 p-3 text-sm text-warning">
+            <ExclamationTriangleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+            <span>{notOpenedNotice}</span>
+          </div>
+          <Button color="brand" className={BRAND_BUTTON_FIT} onClick={onDismiss}>
+            Entendido
+          </Button>
+        </div>
+      ) : outcome ? (
+        <p role="status" className="flex items-center gap-2 text-sm font-semibold text-fg">
+          <CheckCircleIcon
+            aria-hidden="true"
+            className={outcome === 'approved' ? 'size-5 text-success' : 'size-5 text-fg-muted'}
+          />
+          {outcome === 'approved' ? 'Listo, la visita puede entrar.' : 'Rechazaste la solicitud.'}
+        </p>
+      ) : isResolved ? (
+        <p role="alert" className="text-sm text-fg-muted">
+          {error ?? 'La solicitud ya fue respondida o venció.'}
+        </p>
+      ) : isExpired && !isProcessing ? (
+        <p role="status" className="text-sm text-fg-muted">
+          La solicitud venció. El visitante ya no está esperando respuesta.
+        </p>
+      ) : (
+        <div className="flex flex-col gap-2 lg:items-end">
+          <div className="flex gap-2.5">
+            <button
+              type="button"
+              className={`${SECONDARY_BUTTON} flex-1 lg:flex-none`}
+              disabled={actionsDisabled}
+              onClick={() => void handleRespond(false)}
+            >
+              {pendingAnswer === false ? 'Rechazando…' : 'Rechazar'}
+            </button>
+            <Button
+              color="brand"
+              className={`${BRAND_BUTTON_FIT} flex-1 lg:flex-none`}
+              disabled={actionsDisabled}
+              onClick={() => void handleRespond(true)}
+            >
+              {pendingAnswer === true ? 'Abriendo…' : 'Dejar entrar'}
+            </Button>
+          </div>
+          {error ? (
+            <p role="alert" className="text-sm text-danger">
+              {error}
+            </p>
+          ) : null}
+        </div>
+      )}
+    </section>
+  )
+}
+
+interface TimeRingProps {
+  fraction: number
+  minutes: number
+}
+
+function TimeRing({ fraction, minutes }: TimeRingProps) {
+  return (
+    <svg aria-hidden="true" width="52" height="52" viewBox="0 0 52 52" className="shrink-0">
+      <circle cx="26" cy="26" r={RING_RADIUS} fill="none" strokeWidth="4" className="stroke-surface-2" />
+      <circle
+        cx="26"
+        cy="26"
+        r={RING_RADIUS}
+        fill="none"
+        strokeWidth="4"
+        strokeLinecap="round"
+        strokeDasharray={`${fraction * RING_CIRCUMFERENCE} ${RING_CIRCUMFERENCE}`}
+        transform="rotate(-90 26 26)"
+        className="stroke-warning"
+      />
+      <text x="26" y="30" textAnchor="middle" fontSize="13" fontWeight="700" className="fill-fg">
+        {minutes}
+      </text>
+    </svg>
+  )
+}
