@@ -14,6 +14,8 @@ const visitApi = vi.hoisted(() => ({
   cancelVisit: vi.fn<(id: string) => Promise<Visit>>(),
   deleteVisit: vi.fn<(id: string) => Promise<void>>(),
 }))
+// The real axios instance reads VITE_API_URL at import time, which CI does not define.
+vi.mock('@/lib/axios', () => ({ default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() } }))
 vi.mock('@/api/VisitAPI', () => visitApi)
 
 const permissionsState = vi.hoisted(() => ({

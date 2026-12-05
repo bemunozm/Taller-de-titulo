@@ -5,6 +5,8 @@ import type { AppNotification, User, Visit } from '@/types/index'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { ResidentVisits, type ResidentVisitsProps } from './ResidentVisits'
 
+// The real axios instance reads VITE_API_URL at import time, which CI does not define.
+vi.mock('@/lib/axios', () => ({ default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() } }))
 vi.mock('./ArrivalRequestCard', () => ({ ArrivalRequestCard: () => null }))
 
 const permissionsState = vi.hoisted(() => ({
