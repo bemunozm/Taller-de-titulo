@@ -1,6 +1,6 @@
 import api, { authApi } from "@/lib/axios";
 import { isAxiosError } from "axios";
-import { RATE_LIMIT_MESSAGE, getUserFacingErrorMessage, isRateLimitError, toApiError } from "@/helpers/httpErrors";
+import { ApiError, RATE_LIMIT_MESSAGE, getUserFacingErrorMessage, isRateLimitError, toApiError } from "@/helpers/httpErrors";
 import { userSchema } from "@/types/index";
 import type { CheckPasswordForm, ConfirmToken, ForgotPasswordForm, NewPasswordForm, RequestConfirmationCodeForm, UserLoginForm } from "@/types/index";
 
@@ -111,7 +111,8 @@ export async function getUser() {
         throw new Error('Error al validar los datos del usuario')
     } catch (error) {
         if(isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
+            // ApiError conserva el status: useAuth no reintenta un 401/403 (visitante sin sesión).
+            throw new ApiError(error.response.data.message, error.response.status)
         }
         throw error
     }
