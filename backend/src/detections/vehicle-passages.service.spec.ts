@@ -666,7 +666,7 @@ describe('VehiclePassagesService', () => {
       expect(dataSource.query).not.toHaveBeenCalled();
     });
 
-    it('arma la vista con las últimas N lecturas, sin recorte duplicado, y el sightingCount real', async () => {
+    it('arma la vista con las últimas N lecturas, con flags de imagen (sin base64 ni rutas), y el sightingCount real', async () => {
       passageRepo.find.mockResolvedValue([passage({ sightingCount: 25 })]);
       dataSource.query.mockResolvedValue([
         {
@@ -674,20 +674,20 @@ describe('VehiclePassagesService', () => {
           passageId: 'passage-1',
           cameraId: 'cam-a',
           createdAt: new Date(NOW - 3_000),
-          full_frame_path: 'https://cdn.example.invalid/f.jpg',
           direction: 'entry',
           source: 'line',
-          snapshot: null,
+          hasCrop: false,
+          hasFrame: true,
         },
         {
           id: 'd2',
           passageId: 'passage-1',
           cameraId: 'cam-b',
           createdAt: new Date(NOW - 1_000),
-          full_frame_path: null,
           direction: null,
           source: null,
-          snapshot: 'data:image/jpeg;base64,AAAA',
+          hasCrop: true,
+          hasFrame: false,
         },
       ]);
 
@@ -706,7 +706,11 @@ describe('VehiclePassagesService', () => {
       ]);
       expect(MAX_SIGHTINGS_PER_PASSAGE).toBe(10);
       expect(sql).toContain('row_number() OVER (PARTITION BY d."passageId"');
-      expect(sql).toContain(`'^https://'`);
+      // Sin base64, rutas ni claves en la consulta: solo flags.
+      expect(sql).toContain('"plateCropKey" IS NOT NULL');
+      expect(sql).toContain('"fullFrameKey" IS NOT NULL');
+      expect(sql).not.toContain('full_frame_path');
+      expect(sql).not.toMatch(/AS "snapshot"/);
       expect(view.passage).toMatchObject({
         id: 'passage-1',
         sightingCount: 25,
@@ -718,8 +722,8 @@ describe('VehiclePassagesService', () => {
           at: new Date(NOW - 3_000).toISOString(),
           direction: 'entry',
           directionSource: 'line',
-          full_frame_path: 'https://cdn.example.invalid/f.jpg',
-          snapshot_jpeg_b64: null,
+          hasCrop: false,
+          hasFrame: true,
         },
         {
           detectionId: 'd2',
@@ -727,8 +731,8 @@ describe('VehiclePassagesService', () => {
           at: new Date(NOW - 1_000).toISOString(),
           direction: 'unknown',
           directionSource: 'none',
-          full_frame_path: null,
-          snapshot_jpeg_b64: 'data:image/jpeg;base64,AAAA',
+          hasCrop: true,
+          hasFrame: false,
         },
       ]);
       expect(none.passage).toBeNull();

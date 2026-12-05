@@ -15,6 +15,7 @@ import { Camera } from '../cameras/entities/camera.entity';
 import { VisionAnalysisService } from './services/vision-analysis.service';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
 import { User } from '../users/entities/user.entity';
+import type { MediaService } from '../storage/media.service';
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const CAM_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -47,6 +48,7 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
       { findOne } as unknown as Repository<Camera>,
       {} as VisionAnalysisService,
       { sendToOrganizationSecurity } as unknown as NotificationsGateway,
+      {} as MediaService,
       { findOne: userFindOne } as unknown as Repository<User>,
     );
   });

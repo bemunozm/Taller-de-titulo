@@ -1,6 +1,7 @@
 import { ConflictException, ForbiddenException } from '@nestjs/common';
 import type { TenantActor } from '../common/tenant/tenant-actor';
 import type { UsersService } from '../users/users.service';
+import { createMediaServiceKit } from '../test-utils/media-service.fake';
 import type { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
 import type {
   ErasureRepository,
@@ -11,6 +12,7 @@ import type {
   MatchScope,
 } from './erasure.repository';
 import type { SubjectErasureRequest } from './erasure-request';
+import type { ClearedDetectionKeys } from './retention.repository';
 import {
   ERASURE_MAX_ROWS_PER_CATEGORY,
   PrivacyErasureService,
@@ -82,7 +84,7 @@ function fakeTransaction(matches: Matches) {
     ),
     anonymizeDetections: jest.fn<
       Promise<{ detections: number; accessAttempts: number }>,
-      [readonly string[], readonly string[]]
+      [readonly string[], ClearedDetectionKeys]
     >((detectionIds) =>
       Promise.resolve({
         detections: detectionIds.length,
@@ -109,8 +111,10 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
   let assertCanAnonymizeForActor: jest.Mock;
   let anonymize: jest.Mock;
   let service: PrivacyErasureService;
+  let kit: ReturnType<typeof createMediaServiceKit>;
 
   beforeEach(() => {
+    kit = createMediaServiceKit();
     matches = noMatches();
     tx = fakeTransaction(matches);
     inTransaction = jest.fn(
@@ -126,6 +130,7 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
       { inTransaction } as unknown as ErasureRepository,
       { assertCanAnonymizeForActor } as unknown as UsersService,
       { anonymize } as unknown as DisabledUserAnonymizer,
+      kit.media,
     );
   });
 
@@ -213,30 +218,37 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
   });
 
   describe('por patente', () => {
-    it('detecciones: anonimiza las que no esperan al conserje; los frames remotos quedan encolados (sin Cloudinary)', async () => {
+    const crop = (n: number) =>
+      `org/${ORG_A}/plates/2026/10/01/00000000-0000-4000-8000-00000000000${n}-crop.jpg`;
+    const frame = (n: number) =>
+      `org/${ORG_A}/plates/2026/10/01/00000000-0000-4000-8000-00000000000${n}-frame.jpg`;
+
+    it('detecciones: borra sus objetos en R2 y limpia las claves de las que no esperan al conserje', async () => {
+      [crop(1), frame(1), crop(2), frame(2), frame(9)].forEach(kit.seed);
       matches.detections.erasable = [
-        {
-          id: 'd-cloud',
-          fullFramePath:
-            'https://res.cloudinary.com/vigilia/image/upload/v1/a.jpg',
-        },
-        { id: 'd-local', fullFramePath: '/var/lpr/frame.jpg' },
-        { id: 'd-none', fullFramePath: null },
+        { id: 'd-1', plateCropKey: crop(1), fullFrameKey: frame(1) },
+        { id: 'd-2', plateCropKey: crop(2), fullFrameKey: frame(2) },
+        { id: 'd-none', plateCropKey: null, fullFrameKey: null },
       ];
-      matches.detections.kept = [{ id: 'd-pending', fullFramePath: null }];
+      matches.detections.kept = [
+        { id: 'd-pending', plateCropKey: null, fullFrameKey: frame(9) },
+      ];
 
       const result = await service.erase({ plate: PLATE }, actor());
 
-      // Se limpian en el acto el recorte de todas y el frame local; el de
-      // Cloudinary queda para la retención.
+      // El objeto de la detección vigente (esperando al conserje) NO se toca.
+      expect([...kit.driver.objects.keys()]).toEqual([frame(9)]);
       expect(tx.anonymizeDetections).toHaveBeenCalledWith(
-        ['d-cloud', 'd-local', 'd-none'],
-        ['d-local', 'd-none'],
+        ['d-1', 'd-2', 'd-none'],
+        expect.objectContaining({
+          cropIds: ['d-1', 'd-2', 'd-none'],
+          frameIds: ['d-1', 'd-2', 'd-none'],
+        }),
       );
       expect(tx.deleteNotifications).toHaveBeenCalledWith(
         expect.objectContaining({ kind: 'plate', key: 'BBCD12' }),
         expect.objectContaining({
-          detectionIds: ['d-cloud', 'd-local', 'd-none'],
+          detectionIds: ['d-1', 'd-2', 'd-none'],
         }),
         expect.objectContaining({ detectionIds: ['d-pending'] }),
         ERASURE_MAX_ROWS_PER_CATEGORY,
@@ -244,8 +256,58 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
       expect(result.anonymized.detections).toBe(3);
       expect(result.anonymized.accessAttempts).toBe(3);
       expect(result.skipped.detections).toBe(1);
-      expect(result.imagesPendingDeletion).toBe(1);
+      expect(result.imagesPendingDeletion).toBe(0);
       expect(JSON.stringify(result)).not.toContain('BBCD12');
+      expect(JSON.stringify(result)).not.toContain('org/');
+    });
+
+    it('carrera con el traspaso: la clave apareció entre la lectura y el UPDATE condicionado -> se relee y se borra ese objeto (no queda huérfano)', async () => {
+      kit.seed(crop(5));
+      // Lectura 1: el recorte solo estaba en la columna legacy (sin clave).
+      matches.detections.erasable = [
+        { id: 'd-1', plateCropKey: null, fullFrameKey: null },
+      ];
+      tx.anonymizeDetections.mockImplementationOnce(() => {
+        // El traspaso subió el objeto y fijó la clave: el UPDATE condicionado a
+        // la clave leída (NULL) no afecta la fila.
+        matches.detections.erasable = [
+          { id: 'd-1', plateCropKey: crop(5), fullFrameKey: null },
+        ];
+        return Promise.resolve({ detections: 0, accessAttempts: 0 });
+      });
+
+      const result = await service.erase({ plate: PLATE }, actor());
+
+      expect(tx.anonymizeDetections).toHaveBeenCalledTimes(2);
+      const [first, second] = tx.anonymizeDetections.mock.calls;
+      expect(first[1].read).toEqual([
+        { id: 'd-1', plateCropKey: null, fullFrameKey: null },
+      ]);
+      expect(second[1].read).toEqual([
+        { id: 'd-1', plateCropKey: crop(5), fullFrameKey: null },
+      ]);
+      // El objeto que apareció a mitad de camino se borró: sin huérfano.
+      expect(kit.driver.objects.has(crop(5))).toBe(false);
+      expect(result.anonymized.detections).toBe(1);
+    });
+
+    it('R2 falla en un objeto: se conserva SOLO esa clave y se informa en imagesPendingDeletion', async () => {
+      [crop(1), frame(1), crop(2), frame(2)].forEach(kit.seed);
+      kit.driver.failDeleteOf.add(frame(2));
+      matches.detections.erasable = [
+        { id: 'd-1', plateCropKey: crop(1), fullFrameKey: frame(1) },
+        { id: 'd-2', plateCropKey: crop(2), fullFrameKey: frame(2) },
+      ];
+
+      const result = await service.erase({ plate: PLATE }, actor());
+
+      expect(tx.anonymizeDetections).toHaveBeenCalledWith(
+        ['d-1', 'd-2'],
+        expect.objectContaining({ cropIds: ['d-1', 'd-2'], frameIds: ['d-1'] }),
+      );
+      expect(kit.driver.objects.has(frame(2))).toBe(true);
+      expect(result.imagesPendingDeletion).toBe(1);
+      expect(result.anonymized.detections).toBe(2);
     });
 
     it('vehículos de visita: borra los huérfanos DESPUÉS de soltar las visitas; los que usa una visita vigente se omiten', async () => {
@@ -341,7 +403,7 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
         USER_ID,
         expect.objectContaining({ userId: 'admin-1' }),
       );
-      expect(anonymize).toHaveBeenCalledWith(USER_ID, { deferPictures: true });
+      expect(anonymize).toHaveBeenCalledWith(USER_ID);
       expect(
         assertCanAnonymizeForActor.mock.invocationCallOrder[0],
       ).toBeLessThan(anonymize.mock.invocationCallOrder[0]);

@@ -160,7 +160,10 @@ describe('CreatePlateDetectionDto (meta.direction_source / track.vehicle_id)', (
   });
 
   it('acepta el meta.track completo que emite el worker (contrato compartido)', async () => {
-    const dto = await validate({ ...BASE, meta: { track: trackContract.example } });
+    const dto = await validate({
+      ...BASE,
+      meta: { track: trackContract.example },
+    });
 
     expect(dto.meta?.track).toEqual(trackContract.example);
     expect(Object.keys(trackContract.example).sort()).toEqual(
@@ -200,6 +203,32 @@ describe('CreatePlateDetectionDto (meta.direction_source / track.vehicle_id)', (
         ...BASE,
         meta: { track: { ...TRACK, vehicle_id: 1, extra: 1 } },
       }),
+    ).rejects.toThrow(BadRequestException);
+  });
+});
+
+describe('CreatePlateDetectionDto (imágenes: contracts/media-storage.json)', () => {
+  it('acepta meta.snapshot_jpeg_b64 y el NUEVO meta.full_frame_jpeg_b64', async () => {
+    const dto = await validate({
+      ...BASE,
+      meta: { snapshot_jpeg_b64: '/9j/AAAA', full_frame_jpeg_b64: '/9j/BBBB' },
+    });
+
+    expect(dto.meta?.full_frame_jpeg_b64).toBe('/9j/BBBB');
+  });
+
+  it('un worker anterior que aún manda full_frame_path NO recibe 400 (se ignora en el servicio)', async () => {
+    const dto = await validate({
+      ...BASE,
+      full_frame_path: '/data/lpr/detecciones/cam-frame.jpg',
+    });
+
+    expect(dto.plate).toBe('ABCD12');
+  });
+
+  it('las imágenes deben ser texto', async () => {
+    await expect(
+      validate({ ...BASE, meta: { full_frame_jpeg_b64: 123 } }),
     ).rejects.toThrow(BadRequestException);
   });
 });

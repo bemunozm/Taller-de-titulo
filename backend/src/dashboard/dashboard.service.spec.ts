@@ -1,5 +1,6 @@
 import type { Repository } from 'typeorm';
 import { DashboardService } from './dashboard.service';
+import { expectNoMediaLeak } from '../test-utils/no-media-leak';
 import type { PlateDetection } from '../detections/entities/plate-detection.entity';
 import type { Visit } from '../visits/entities/visit.entity';
 import type { Camera } from '../cameras/entities/camera.entity';
@@ -292,6 +293,31 @@ describe('DashboardService — acotado al condominio del actor (P5.B)', () => {
     >;
     expect(options.where.organizationId.type).toBe('in');
     expect(options.where.organizationId.value).toEqual([]);
+  });
+
+  it('últimas detecciones: sin claves de R2, rutas ni base64; con flags hasCrop/hasFrame', async () => {
+    detections.find.mockResolvedValue([
+      {
+        id: 'd1',
+        plate: 'ABCD12',
+        createdAt: new Date(),
+        plateCropKey:
+          'org/0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01/plates/2026/12/04/a-crop.jpg',
+        fullFrameKey:
+          'org/0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01/plates/2026/12/04/a-frame.jpg',
+        full_frame_path: '/data/lpr/frame.jpg',
+        meta: { snapshot_jpeg_b64: '/9j/AAAAAAAA', direction: 'entry' },
+      },
+    ]);
+
+    const result = await service.getLatestDetections({ limit: 5 }, CTX_A);
+
+    expectNoMediaLeak(result);
+    expect(result[0]).toMatchObject({
+      id: 'd1',
+      hasCrop: true,
+      hasFrame: true,
+    });
   });
 
   it('actividad reciente: el super-admin ve errores y la auditoría de toda la plataforma', async () => {

@@ -456,7 +456,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Subir foto de perfil',
     description:
-      'Permite al usuario subir o actualizar su foto de perfil. La imagen se optimiza y almacena en Cloudinary.',
+      'Permite al usuario subir o actualizar su foto de perfil (JPG, PNG o WEBP; el tipo real se valida por firma de bytes). La imagen se guarda en un bucket privado de Cloudflare R2 y se sirve por GET /users/:id/profile-picture. Reemplazar borra la anterior.',
   })
   @ApiConsumes('multipart/form-data')
   @ApiBody({
@@ -477,7 +477,7 @@ export class AuthController {
     schema: {
       type: 'object',
       properties: {
-        url: { type: 'string', example: 'https://res.cloudinary.com/...' },
+        hasProfilePicture: { type: 'boolean', example: true },
       },
     },
   })
@@ -507,7 +507,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Eliminar foto de perfil',
     description:
-      'Elimina la foto de perfil del usuario de Cloudinary y la base de datos.',
+      'Elimina la foto de perfil del usuario (objeto en R2 y referencia). Si el borrado remoto falla responde 503 y conserva la referencia.',
   })
   @ApiResponse({
     status: 200,

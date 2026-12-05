@@ -88,8 +88,21 @@ class MetaPlateDto {
 
   @IsOptional()
   @IsString()
-  @ApiPropertyOptional({ description: 'Snapshot en base64 (JPEG)', example: 'data:image/jpeg;base64,/9j/4AAQSk...' })
+  @ApiPropertyOptional({
+    description:
+      'Recorte de la patente: JPEG en base64 SIN prefijo data: (empieza con /9j/, máx. 3.000.000 caracteres; si no, 400). El backend lo sube a R2 y no lo guarda en la BD.',
+    example: '/9j/4AAQSk...',
+  })
   snapshot_jpeg_b64?: string;
+
+  @IsOptional()
+  @IsString()
+  @ApiPropertyOptional({
+    description:
+      'Cuadro completo anotado: JPEG en base64 SIN prefijo data: (máx. 3.000.000 caracteres; si no, 400). El backend lo sube a R2 y no lo guarda en la BD.',
+    example: '/9j/4AAQSk...',
+  })
+  full_frame_jpeg_b64?: string;
 
   @IsOptional()
   @IsArray()
@@ -163,7 +176,11 @@ export class CreatePlateDetectionDto {
 
   @IsOptional()
   @IsString()
-  @ApiPropertyOptional({ description: 'Ruta al frame anotado en disco', example: '/data/lpr/detecciones/cam-frame.jpg' })
+  @ApiPropertyOptional({
+    deprecated: true,
+    description:
+      'DEPRECADO e ignorado: se acepta solo para que un worker anterior no reciba 400 durante el despliegue (un 400 pierde la lectura). No se valida el contenido, no se guarda y no se devuelve. Los cuadros viajan en meta.full_frame_jpeg_b64.',
+  })
   full_frame_path?: string;
 
   @IsOptional()

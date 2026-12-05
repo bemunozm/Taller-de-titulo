@@ -7,6 +7,7 @@ import {
   readerFromEnv,
 } from '../database/typeorm-options';
 import { DetectionsService } from './detections.service';
+import { asMediaService, createMediaDouble } from './media.double';
 import { VehiclePassagesService } from './vehicle-passages.service';
 import { PlateDetection } from './entities/plate-detection.entity';
 import { AccessAttempt } from './entities/access-attempt.entity';
@@ -30,6 +31,15 @@ import {
 import { createErasureTransaction } from '../privacy/erasure.repository';
 import { plateKey } from '../privacy/privacy-identifiers';
 
+/** Detecciones de estos tests no tienen claves de R2: se leyeron como NULL. */
+function noKeys(ids: readonly string[]) {
+  return {
+    cropIds: [] as string[],
+    frameIds: [] as string[],
+    read: ids.map((id) => ({ id, plateCropKey: null, fullFrameKey: null })),
+  };
+}
+
 /**
  * Pasadas contra un Postgres REAL (advisory lock, índice único parcial,
  * FKs, SQL de retención). Se salta sin `PASSAGES_IT_DB`: apunta a una BD
@@ -50,6 +60,10 @@ import { plateKey } from '../privacy/privacy-identifiers';
 const databaseName = process.env.PASSAGES_IT_DB;
 const suite = databaseName ? describe : describe.skip;
 
+/** JPEG mínimo válido para las reglas de ingesta (empieza con /9j/). */
+const TINY_JPEG_B64 = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10,
+]).toString('base64');
 const noConfig = { get: () => undefined } as unknown as ConfigService;
 
 const LINE = {
@@ -155,6 +169,7 @@ suite('Pasadas de vehículos (Postgres real)', () => {
       { sendDoorOpen } as unknown as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
       { validateAccess, checkOut } as unknown as VisitsService,
+      asMediaService(createMediaDouble()),
       noConfig,
       passages,
     );
@@ -927,16 +942,17 @@ suite('Pasadas de vehículos (Postgres real)', () => {
   });
 
   describe('exposición', () => {
-    it('attachPassages: pasada con sus lecturas ordenadas; frame https sin recorte duplicado; intento sin pasada -> null', async () => {
+    it('attachPassages: pasada con sus lecturas ordenadas; flags hasCrop/hasFrame sin base64; intento sin pasada -> null', async () => {
       await service.createDetection(
         {
           cameraId: 'cam-a',
           plate,
-          full_frame_path: 'https://example.invalid/frame.jpg',
+          // Worker anterior: la ruta se ignora (no 400, no se guarda).
+          full_frame_path: '/data/lpr/frame.jpg',
           meta: {
             direction: 'entry',
             direction_source: 'line',
-            snapshot_jpeg_b64: 'data:image/jpeg;base64,DUPLICADO',
+            full_frame_jpeg_b64: TINY_JPEG_B64,
           },
         },
         orgId,
@@ -947,7 +963,7 @@ suite('Pasadas de vehículos (Postgres real)', () => {
           plate,
           meta: {
             direction: 'unknown',
-            snapshot_jpeg_b64: 'data:image/jpeg;base64,AAAA',
+            snapshot_jpeg_b64: TINY_JPEG_B64,
           },
         },
         orgId,
@@ -983,15 +999,23 @@ suite('Pasadas de vehículos (Postgres real)', () => {
       expect(sightings[0]).toMatchObject({
         direction: 'entry',
         directionSource: 'line',
-        full_frame_path: 'https://example.invalid/frame.jpg',
-        snapshot_jpeg_b64: null,
+        hasCrop: false,
+        hasFrame: true,
       });
       expect(sightings[1]).toMatchObject({
         direction: 'unknown',
         directionSource: 'none',
-        full_frame_path: null,
-        snapshot_jpeg_b64: 'data:image/jpeg;base64,AAAA',
+        hasCrop: true,
+        hasFrame: false,
       });
+      // Nada de imágenes ni rutas persistidas en `meta` / columnas legacy.
+      const stored = await detections.find({
+        where: { organizationId: orgId },
+      });
+      for (const row of stored) {
+        expect(row.full_frame_path).toBeNull();
+        expect(JSON.stringify(row.meta)).not.toContain('/9j/');
+      }
       expect(new Date(sightings[0].at).getTime()).toBeLessThanOrEqual(
         new Date(sightings[1].at).getTime(),
       );
@@ -1018,7 +1042,7 @@ suite('Pasadas de vehículos (Postgres real)', () => {
       return anonymizeDetectionsWith(
         (statement, params) => dataSource.query(statement, params),
         ids,
-        [],
+        noKeys(ids),
       );
     }
 
@@ -1090,7 +1114,7 @@ suite('Pasadas de vehículos (Postgres real)', () => {
 
         const result = await tx.anonymizeDetections(
           found.map((d) => d.id),
-          [],
+          noKeys(found.map((d) => d.id)),
         );
 
         expect(result.detections).toBe(2);
@@ -1164,7 +1188,7 @@ suite('Pasadas de vehículos (Postgres real)', () => {
         expect(found).toHaveLength(2);
         await tx.anonymizeDetections(
           found.map((d) => d.id),
-          [],
+          noKeys(found.map((d) => d.id)),
         );
 
         const rows = await detections.find({
@@ -1206,7 +1230,7 @@ suite('Pasadas de vehículos (Postgres real)', () => {
           expect(found).toHaveLength(1);
           await tx.anonymizeDetections(
             found.map((d) => d.id),
-            [],
+            noKeys(found.map((d) => d.id)),
           );
           await tx.anonymizePassages(request());
           const remaining = await unanonymized();
@@ -1270,7 +1294,7 @@ suite('Pasadas de vehículos (Postgres real)', () => {
         expect(found).toHaveLength(1);
         await tx.anonymizeDetections(
           found.map((d) => d.id),
-          [],
+          noKeys(found.map((d) => d.id)),
         );
         await expect(tx.anonymizePassages(holder)).resolves.toBe(0);
 

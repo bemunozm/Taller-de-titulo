@@ -99,6 +99,16 @@ export function createPassagesRepositoryDouble(initial: PedestrianPassage[]) {
       rows.push(saved);
       return Promise.resolve(saved);
     }),
+    update: jest.fn(
+      (criteria: Partial<PedestrianPassage>, patch: Partial<PedestrianPassage>) => {
+        for (const row of rows) {
+          if (row.snapshotKey && row.snapshotKey === criteria.snapshotKey) {
+            Object.assign(row, patch);
+          }
+        }
+        return Promise.resolve({ affected: 1 });
+      },
+    ),
     findAndCount: jest.fn((options: FindOptions) => {
       const filtered = rows.filter((row) =>
         matchesWhere(row as unknown as Row, options.where),

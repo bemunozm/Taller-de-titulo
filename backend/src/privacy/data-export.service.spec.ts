@@ -41,8 +41,9 @@ function user(): User {
     rut: '12.345.678-5',
     phone: '+56911111111',
     age: 34,
-    profilePicture:
-      'https://res.cloudinary.com/demo/image/upload/v1/profile-pictures/ana.jpg',
+    profilePictureKey:
+      'users/00000000-0000-4000-8000-000000000001/profile/00000000-0000-4000-8000-0000000000aa.jpg',
+    profilePicture: null,
     deletedAt: null as unknown as Date,
     anonymizedAt: null,
     roles: [
@@ -166,6 +167,17 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
     );
   });
 
+  it('no expone la clave del objeto ni URLs de la foto: solo el indicador hasProfilePicture', async () => {
+    const exported = await service.exportForUser(USER_ID, NOW);
+
+    const serialized = JSON.stringify(exported);
+    expect(exported.user.hasProfilePicture).toBe(true);
+    expect(serialized).not.toContain('profilePictureKey');
+    expect(serialized).not.toContain('/profile/');
+    expect(serialized).not.toContain('cloudinary');
+    expect(exported.user).not.toHaveProperty('profilePicture');
+  });
+
   it('forma exacta del archivo', async () => {
     await expect(service.exportForUser(USER_ID, NOW)).resolves.toEqual({
       formatVersion: DATA_EXPORT_FORMAT_VERSION,
@@ -178,8 +190,7 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
         rut: '12.345.678-5',
         phone: '+56911111111',
         age: 34,
-        profilePicture:
-          'https://res.cloudinary.com/demo/image/upload/v1/profile-pictures/ana.jpg',
+        hasProfilePicture: true,
         roles: ['Conserje', 'Residente'],
         condominium: { id: ORG_A, name: 'San Lorenzo' },
         createdAt: T0.toISOString(),

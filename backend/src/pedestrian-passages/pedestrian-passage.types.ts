@@ -7,13 +7,14 @@
 export const PASSAGE_DIRECTIONS = ['entry', 'exit'] as const;
 export type PassageDirection = (typeof PASSAGE_DIRECTIONS)[number];
 
+import { MAX_IMAGE_B64_LENGTH } from '../storage/jpeg-image';
+
 /**
- * Tope del snapshot en base64 (caracteres, ~450 KB de JPEG). Los snapshots de
- * anomalías pesan 80-400 KB en base64: este tope deja holgura y corta a un
- * worker con un bug que mande cuadros enormes (el límite del body de la ruta
- * es de 10 MB, ver `common/http/body-limits.ts`).
+ * Tope del snapshot en base64 (caracteres): el de TODAS las imágenes de
+ * ingesta (`contracts/media-storage.json` -> `ingest.imageRules`, 3.000.000,
+ * cuadro HD). El body de la ruta es de 4 MB (`common/http/body-limits.ts`).
  */
-export const MAX_PASSAGE_SNAPSHOT_B64_LENGTH = 600_000;
+export const MAX_PASSAGE_SNAPSHOT_B64_LENGTH = MAX_IMAGE_B64_LENGTH;
 
 /**
  * Tolerancia de `crossedAt` contra el reloj del servidor: hasta 5 minutos en
@@ -38,9 +39,13 @@ export interface PedestrianPassageListItem {
   crossedAt: string;
 }
 
-/** `GET /pedestrian-passages/:id`: el item más la foto del cuadro. */
+/**
+ * `GET /pedestrian-passages/:id`: el item más `hasSnapshot`. La imagen NO viaja
+ * acá (ni base64 ni la clave de R2): se pide a
+ * `GET /pedestrian-passages/:id/snapshot`.
+ */
 export interface PedestrianPassageDetail extends PedestrianPassageListItem {
-  snapshotJpegB64: string | null;
+  hasSnapshot: boolean;
 }
 
 /** Resultado de `GET /pedestrian-passages`: página y total filtrado. */

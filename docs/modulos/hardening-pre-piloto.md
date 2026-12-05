@@ -44,7 +44,7 @@ Vigilia abre puertas físicas y guarda datos personales. La auditoría lo declar
 | D12 | **Aislamiento** con `scopeWhere` / `applyTenantFilter` / `TenantScope` pasado desde el controller, y variantes `*ForActor`. | No volver request-scoped a `UsersService`. |
 | D13 | **Realtime:** `IoAdapter` con lista de orígenes, handshake con sesión better-auth, salas asignadas por el servidor (`user:<id>`, `org:<id>:conserje`), anomalías por condominio, sin `broadcastAlert` ni componentes huérfanos. | Hoy hay CORS `*` efectivo, sockets anónimos y broadcast global. |
 | D14 | **MediaMTX:** control de red (WHEP solo en la interfaz interna; `rtsp/rtmp/hls/srt` desactivados) + `authMethod: http` contra el backend con secreto compartido. | v1.15.2 lo soporta; `lpr/` no lee de MediaMTX. |
-| D15 | **Privacidad:** aviso de IA (prompt + kiosko antes de `getUserMedia`), `RetentionService` (lotes, solo estados terminales, `anonymizedAt`, dry-run), cron de `AuditService.cleanup`, redacción en `auditToolCall`, snapshots de detecciones con retención de 7 días y `PrivacyPolicyView` alineada con el código. | Mínimos de la Ley 21.719. |
+| D15 | **Privacidad:** aviso de IA (prompt + kiosko antes de `getUserMedia`), `RetentionService` (lotes, solo estados terminales, `anonymizedAt`, dry-run), cron de `AuditService.cleanup`, redacción en `auditToolCall`, snapshots de detecciones con retención (hoy 30 días, `RETENTION_IMAGES_DAYS`, sobre objetos en R2: D14) y `PrivacyPolicyView` alineada con el código. | Mínimos de la Ley 21.719. |
 | D16 | **Unificar `/respond` con `PendingAction` se difiere;** solo se copia su patrón de claim. | `PendingAction` no tiene UI. |
 
 **Decisiones de Benjamin (2026-10-08):**
@@ -138,7 +138,7 @@ Vigilia abre puertas físicas y guarda datos personales. La auditoría lo declar
   - `org:<id>:security`, para quien tiene `detections.read` + `condominium.view-all`.
   - Se eliminan `register`, `join_room`/`leave_room`, el Map `userSockets`, `broadcastAlert`/`broadcast` y el evento `security:anomaly_detected`, que no tenía lector legítimo.
   - Un socket se corta al expirar su sesión y al hacer logout o revocarse la sesión, con revalidación periódica y el hook de borrado de sesión si dispara.
-- **Anomalías por WebSocket:** `security:anomaly_highlight` va solo a `org:<condominio de la cámara>:security`, **sin la imagen**. El payload es `{ anomalyId, cameraId, cameraName, type, severity, reasoning, timestamp }`. La foto se pide con `GET /anomalies/:id`, acotado y con `detections.read`.
+- **Anomalías por WebSocket:** `security:anomaly_highlight` va solo a `org:<condominio de la cámara>:security`, **sin la imagen**. El payload es `{ anomalyId, cameraId, cameraName, type, severity, reasoning, timestamp }`. La foto se pide con `GET /anomalies/:id/snapshot` (antes viajaba como base64 en `GET /anomalies/:id`; desde D14 vive en Cloudflare R2 y el detalle solo trae `hasSnapshot`), acotado al condominio y con `detections.read`.
 - **Caché de credenciales de hub:** el heartbeat WS lo renueva (`touch`) y la edad máxima sube a 24 h. La revocación ya la invalida vía `disconnectHub`.
 - **Contexto de la casa:**
   - `getHouseContext` devuelve datos estructurados: `{ expectedVisitors: string[] }`, con nombre + inicial del apellido, solo letras y espacios, ≤ 40 caracteres y máximo 5;
@@ -166,7 +166,7 @@ Vigilia abre puertas físicas y guarda datos personales. La auditoría lo declar
 **Detalle de la P7 (Nova, 2026-10-09):** el diseño completo está en [privacidad-ley-21719.md](privacidad-ley-21719.md): bases de licitud, tabla de retención, derechos, textos de aviso, cartel y EIPD.
 - **P7.R (backend: retención y derechos):**
   - `RetentionService`: diario, por lotes, con dry-run e idempotente con `anonymizedAt`; plazos `RETENTION_*_DAYS` validados en el env;
-  - anonimización de visitas, sesiones, detecciones y usuarios deshabilitados; borrado de imágenes (también en Cloudinary), anomalías, notificaciones, acciones pendientes, auditoría y logs;
+  - anonimización de visitas, sesiones, detecciones y usuarios deshabilitados; borrado de imágenes (objetos en Cloudflare R2; antes también en Cloudinary, retirado en D14), anomalías, notificaciones, acciones pendientes, auditoría y logs;
   - `GET /auth/me/data-export`;
   - `POST /privacy/erasure` por RUT, patente o usuario, con el permiso nuevo `privacy.manage`.
 - **P7.L (backend: logs, redacción y prompt):**

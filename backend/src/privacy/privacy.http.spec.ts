@@ -20,6 +20,7 @@ import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.polici
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
 import { User } from '../users/entities/user.entity';
+import { MediaService } from '../storage/media.service';
 import { UsersService } from '../users/users.service';
 import { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
 import {
@@ -151,6 +152,14 @@ describe('POST /privacy/erasure (Fase 4 · P7.R)', () => {
           provide: DisabledUserAnonymizer,
           useValue: { anonymize: anonymizeUser },
         },
+        {
+          provide: MediaService,
+          useValue: {
+            deleteImages: jest
+              .fn()
+              .mockResolvedValue({ deleted: [], failed: [] }),
+          },
+        },
         // AuthorizationGuard real (lee `request.user`).
         { provide: getRepositoryToken(User), useValue: {} },
         // Auditoría real, con el servicio de escritura reemplazado.
@@ -251,9 +260,7 @@ describe('POST /privacy/erasure (Fase 4 · P7.R)', () => {
       id: USER_ID,
       anonymized: { users: 1 },
     });
-    expect(anonymizeUser).toHaveBeenCalledWith(USER_ID, {
-      deferPictures: true,
-    });
+    expect(anonymizeUser).toHaveBeenCalledWith(USER_ID);
     const entries = await auditEntries();
     expect(entries[0]).toMatchObject({
       action: AuditAction.DATA_ERASURE,

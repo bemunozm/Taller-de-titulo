@@ -13,6 +13,8 @@ import {
   type SetBasedSweep,
   TERMINAL_SESSION_STATUSES,
   TERMINAL_VISIT_STATUSES,
+  mediaApplyStatement,
+  mediaBatchStatement,
 } from './retention-sql';
 
 function sweep(category: SetBasedCategory): SetBasedSweep {
@@ -242,12 +244,14 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
     },
   );
 
-  it('imágenes de anomalías: vacía la foto, la fila sigue', () => {
+  it('imágenes de anomalías: vacía la clave de R2 y la columna legacy, la fila sigue', () => {
     const { sql } = batchStatement(sweep('anomalyImages'), 30, 500);
     expect(sql).toContain(
-      'UPDATE "anomaly_events" t SET "snapshotJpegB64" = NULL',
+      'UPDATE "anomaly_events" t SET "snapshotKey" = NULL, "snapshotJpegB64" = NULL',
     );
-    expect(sql).toContain('"snapshotJpegB64" IS NOT NULL');
+    expect(sql).toContain(
+      '("snapshotKey" IS NOT NULL OR "snapshotJpegB64" IS NOT NULL)',
+    );
   });
 
   it('bitácora peatonal: la foto se vacía a RETENTION_IMAGES_DAYS y la fila sigue (por crossedAt)', () => {
@@ -257,13 +261,71 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       500,
     );
     expect(sql).toContain(
-      'UPDATE "pedestrian_passages" t SET "snapshotJpegB64" = NULL',
+      'UPDATE "pedestrian_passages" t SET "snapshotKey" = NULL, "snapshotJpegB64" = NULL',
     );
     expect(sql).toContain(
-      'FROM "pedestrian_passages" WHERE "snapshotJpegB64" IS NOT NULL AND "crossedAt" < now() - make_interval(days => $1::int)',
+      'FROM "pedestrian_passages" WHERE ("snapshotKey" IS NOT NULL OR "snapshotJpegB64" IS NOT NULL) AND "crossedAt" < now() - make_interval(days => $1::int)',
     );
     expect(sql).toContain('ORDER BY "crossedAt" LIMIT $2');
     expect(params).toEqual([30, 500]);
+  });
+
+  describe('categorías con imagen en R2 (mediaKeyColumn)', () => {
+    it('solo anomalías y pasos (imágenes y filas) llevan la columna de la clave', () => {
+      expect(
+        SET_BASED_SWEEPS.filter((s) => s.mediaKeyColumn).map((s) => s.category),
+      ).toEqual([
+        'anomalyImages',
+        'pedestrianPassageImages',
+        'anomalies',
+        'pedestrianPassages',
+      ]);
+    });
+
+    it('el lote lee id + clave, excluye lo que falló y respeta el orden y el LIMIT', () => {
+      const { sql, params } = mediaBatchStatement(sweep('anomalies'), 90, 500, [
+        'x1',
+      ]);
+      expect(sql).toBe(
+        'SELECT "id", "snapshotKey" AS "mediaKey" FROM "anomaly_events" WHERE "timestamp" < now() - make_interval(days => $1::int) AND NOT ("id" = ANY($2::uuid[])) ORDER BY "timestamp" LIMIT $3',
+      );
+      expect(params).toEqual([90, ['x1'], 500]);
+    });
+
+    it('imágenes: vacía clave y legacy de las filas con el objeto borrado', () => {
+      const { sql, params } = mediaApplyStatement(
+        sweep('pedestrianPassageImages'),
+        [{ id: 'p1', mediaKey: 'k/p1.jpg' }],
+      );
+      expect(sql).toContain(
+        'UPDATE "pedestrian_passages" t SET "snapshotKey" = NULL, "snapshotJpegB64" = NULL FROM unnest($1::uuid[], $2::text[]) AS k("rowId", "rowKey") WHERE t."id" = k."rowId" AND t."snapshotKey" IS NOT DISTINCT FROM k."rowKey"',
+      );
+      expect(
+        sql.endsWith('SELECT count(*)::int AS "affected" FROM affected'),
+      ).toBe(true);
+      expect(params).toEqual([['p1'], ['k/p1.jpg']]);
+    });
+
+    it('filas: borra la fila SOLO si su clave sigue siendo la leída (sin clave = NULL)', () => {
+      const { sql, params } = mediaApplyStatement(sweep('anomalies'), [
+        { id: 'a1', mediaKey: null },
+      ]);
+      expect(sql).toContain(
+        'DELETE FROM "anomaly_events" t USING unnest($1::uuid[], $2::text[]) AS k("rowId", "rowKey") WHERE t."id" = k."rowId" AND t."snapshotKey" IS NOT DISTINCT FROM k."rowKey"',
+      );
+      expect(params).toEqual([['a1'], [null]]);
+    });
+
+    it('una categoría sin mediaKeyColumn no admite estos lotes', () => {
+      expect(() =>
+        mediaBatchStatement(sweep('notifications'), 90, 500, []),
+      ).toThrow('mediaKeyColumn');
+      expect(() =>
+        mediaApplyStatement(sweep('notifications'), [
+          { id: 'n', mediaKey: null },
+        ]),
+      ).toThrow('mediaKeyColumn');
+    });
   });
 
   it('las imágenes de la bitácora peatonal corren antes que el borrado de sus filas', () => {

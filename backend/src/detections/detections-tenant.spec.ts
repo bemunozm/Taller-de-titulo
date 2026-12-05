@@ -13,6 +13,7 @@ import {
   type Repository,
 } from 'typeorm';
 import { DetectionsService } from './detections.service';
+import { asMediaService, createMediaDouble } from './media.double';
 import {
   asPassagesService,
   createPassagesDouble,
@@ -135,6 +136,7 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
       {} as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
       {} as VisitsService,
+      asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(createPassagesDouble()),
     );
@@ -591,6 +593,7 @@ describe('DetectionsService — SQL del claim de respond (P5.C)', () => {
       {} as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
       {} as VisitsService,
+      asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(createPassagesDouble()),
     );

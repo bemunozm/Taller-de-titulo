@@ -20,6 +20,8 @@ import type { PassageDirection } from '../pedestrian-passage.types';
  * timestamp` es `timestamp` sin zona y desfasa horas contra `now()`).
  */
 @Entity('pedestrian_passages')
+// Índice parcial del barrido de imágenes (migración MediaRetentionIndexes).
+@Index('IDX_pedestrian_passages_with_snapshot', { synchronize: false })
 // Listado por condominio, del más nuevo al más viejo (Postgres recorre el
 // índice hacia atrás).
 @Index('IDX_pedestrian_passages_org_crossed_at', [
@@ -65,8 +67,17 @@ export class PedestrianPassage {
   @Column({ type: 'float', nullable: true })
   confidence: number | null;
 
-  // JPEG en base64 sin prefijo `data:`. La retención lo vacía a
-  // RETENTION_IMAGES_DAYS (la fila sigue hasta RETENTION_ANOMALIES_DAYS).
+  // Clave del cuadro completo anotado en Cloudflare R2 (contracts/media-storage.json).
+  // Nunca sale en una respuesta HTTP. La retención borra el objeto y vacía la
+  // clave a RETENTION_IMAGES_DAYS (la fila sigue hasta RETENTION_ANOMALIES_DAYS).
+  @Column({ type: 'varchar', length: 512, nullable: true })
+  snapshotKey: string | null;
+
+  /**
+   * @deprecated LEGACY: JPEG en base64 sin prefijo `data:`. Ya no se escribe: el
+   * traspaso (media-backfill) lo mueve a R2 y lo deja en null; las lecturas lo
+   * siguen sirviendo mientras tanto. Se elimina en un PR posterior.
+   */
   @Column({ type: 'text', nullable: true })
   snapshotJpegB64: string | null;
 

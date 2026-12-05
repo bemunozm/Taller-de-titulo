@@ -85,6 +85,15 @@ export class User {
   @Column({ type: 'int', nullable: true })
   age: number | null;
 
+  // Clave de la foto de perfil en Cloudflare R2 (`users/{userId}/profile/...`).
+  // Nunca sale en una respuesta: la foto se pide a `GET /users/:id/profile-picture`.
+  @Column({ type: 'varchar', length: 512, nullable: true })
+  profilePictureKey: string | null;
+
+  /**
+   * @deprecated LEGACY: URL de Cloudinary. Ya no se escribe; el traspaso la
+   * descarga, la sube a R2 y la deja en null. Se elimina en un PR posterior.
+   */
   @Column({ type: 'varchar', length: 512, nullable: true })
   profilePicture: string | null;
 
@@ -109,4 +118,24 @@ export class User {
 
   @ManyToOne(() => Family, (family) => family.members, { nullable: true })
   family: Family | null;
+
+  /**
+   * Serialización HTTP/JSON (contracts/media-storage.json -> read.profilePicture):
+   * la clave de R2 y la URL legacy de la foto NUNCA salen. En su lugar va
+   * `hasProfilePicture` (true solo con `profilePictureKey`: la foto se pide a
+   * `GET /users/:id/profile-picture`, que solo sirve objetos de R2).
+   */
+  toJSON(): Record<string, unknown> {
+    const { profilePictureKey, ...rest } = { ...(this as User) } as Record<
+      string,
+      unknown
+    > & { profilePictureKey: string | null };
+    delete rest.profilePicture;
+    delete rest.image;
+    return {
+      ...rest,
+      hasProfilePicture:
+        typeof profilePictureKey === 'string' && profilePictureKey.length > 0,
+    };
+  }
 }

@@ -8,7 +8,10 @@ import {
   Delete,
   UseGuards,
   ParseUUIDPipe,
+  Res,
+  StreamableFile,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import {
   ApiTags,
   ApiOperation,
@@ -22,6 +25,8 @@ import {
   ApiBadRequestResponse,
 } from '@nestjs/swagger';
 import { UsersService } from './users.service';
+import { MediaService } from '../storage/media.service';
+import { imageResponse } from '../storage/send-image';
 import { CreateAccountByAdminDto } from './dto/create-account-by-admin.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { AuthGuard } from '../auth/auth.guard';
@@ -50,7 +55,10 @@ import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
   description: 'No tiene permisos suficientes para esta operación',
 })
 export class UsersController {
-  constructor(private readonly usersService: UsersService) {}
+  constructor(
+    private readonly usersService: UsersService,
+    private readonly mediaService: MediaService,
+  ) {}
 
   @Post('create-by-admin')
   @RequirePermissions('users.create')
@@ -162,6 +170,39 @@ export class UsersController {
   })
   findAll(@CurrentActor() actor: TenantActor) {
     return this.usersService.findAllForActor(actor);
+  }
+
+  // Sin `@RequirePermissions`: el propio usuario ve su foto aunque no tenga
+  // `users.read`; el alcance sobre otros lo decide `assertVisibleToActor`.
+  @Get(':id/profile-picture')
+  @ApiOperation({
+    summary: 'Foto de perfil de un usuario',
+    description:
+      'Bytes de la foto (Cloudflare R2) con Cache-Control: private, no-store. Visible para el propio usuario y para quien ya puede ver a ese usuario en su condominio (mismo alcance que GET /users/:id). Ajeno, inexistente o sin foto: 404.',
+  })
+  @ApiParam({
+    name: 'id',
+    type: 'string',
+    description: 'ID del usuario (UUID)',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Imagen (image/jpeg, image/png o image/webp)',
+  })
+  @ApiNotFoundResponse({
+    description: 'Usuario no visible, inexistente o sin foto',
+  })
+  async getProfilePicture(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const key = await this.usersService.findProfilePictureKeyForActor(
+      id,
+      actor,
+    );
+    const image = await this.mediaService.readImage(key);
+    return imageResponse(res, image, `Usuario con ID ${id} no encontrado`);
   }
 
   @Get(':id')

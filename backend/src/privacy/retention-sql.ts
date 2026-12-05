@@ -9,7 +9,9 @@ import type { SqlStatement } from './sql-rows';
 /**
  * Fase 4 · P7.R (docs/modulos/privacidad-ley-21719.md §3): SQL de las
  * categorías de retención que se resuelven en la BD sin pasos externos (las
- * que borran archivos en Cloudinary viven en `RetentionRepository`).
+ * que borran objetos en Cloudflare R2 viven en `RetentionRepository`; las
+ * categorías con `mediaKeyColumn` también pasan por el borrado remoto, ver
+ * `mediaBatchStatement`).
  *
  * Reglas comunes:
  *  - El corte se calcula en Postgres (`now() - make_interval(days => $1)`),
@@ -140,6 +142,12 @@ export interface SetBasedSweep {
   readonly set?: string;
   /** Parámetros extra del SET, a continuación de los del `WHERE`. */
   readonly setParams?: readonly unknown[];
+  /**
+   * Columna con la CLAVE del objeto en R2 de las filas de la categoría. Si
+   * existe, el servicio borra primero los objetos y solo limpia/borra las
+   * filas cuyo borrado remoto tuvo éxito (ver `RetentionService`).
+   */
+  readonly mediaKeyColumn?: string;
 }
 
 const DAYS_PARAM = (days: number): unknown[] => [days];
@@ -156,10 +164,12 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     action: 'purge-images',
     period: 'RETENTION_IMAGES_DAYS',
     table: 'anomaly_events',
-    where: `"snapshotJpegB64" IS NOT NULL AND "timestamp" < ${cutoff('$1')}`,
+    // Con clave de R2 o con la columna legacy (mientras el traspaso no la vacíe).
+    where: `("snapshotKey" IS NOT NULL OR "snapshotJpegB64" IS NOT NULL) AND "timestamp" < ${cutoff('$1')}`,
     params: DAYS_PARAM,
     orderBy: '"timestamp"',
-    set: '"snapshotJpegB64" = NULL',
+    set: '"snapshotKey" = NULL, "snapshotJpegB64" = NULL',
+    mediaKeyColumn: 'snapshotKey',
   },
   {
     // Bitácora peatonal: la foto del cuadro vence junto con las demás
@@ -169,10 +179,11 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     action: 'purge-images',
     period: 'RETENTION_IMAGES_DAYS',
     table: 'pedestrian_passages',
-    where: `"snapshotJpegB64" IS NOT NULL AND "crossedAt" < ${cutoff('$1')}`,
+    where: `("snapshotKey" IS NOT NULL OR "snapshotJpegB64" IS NOT NULL) AND "crossedAt" < ${cutoff('$1')}`,
     params: DAYS_PARAM,
     orderBy: '"crossedAt"',
-    set: '"snapshotJpegB64" = NULL',
+    set: '"snapshotKey" = NULL, "snapshotJpegB64" = NULL',
+    mediaKeyColumn: 'snapshotKey',
   },
   {
     category: 'visits',
@@ -220,6 +231,9 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     where: `"timestamp" < ${cutoff('$1')}`,
     params: DAYS_PARAM,
     orderBy: '"timestamp"',
+    // Borra el objeto de R2 ANTES de la fila; si el borrado remoto falla, la
+    // fila (y su clave) se conservan y se reintentan en la próxima corrida.
+    mediaKeyColumn: 'snapshotKey',
   },
   {
     // Bitácora peatonal: la fila (sin foto desde RETENTION_IMAGES_DAYS) se
@@ -232,6 +246,7 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     where: `"crossedAt" < ${cutoff('$1')}`,
     params: DAYS_PARAM,
     orderBy: '"crossedAt"',
+    mediaKeyColumn: 'snapshotKey',
   },
   {
     category: 'notifications',
@@ -342,4 +357,66 @@ function requireSet(sweep: SetBasedSweep): string {
     throw new Error(`La categoría ${sweep.category} no define su SET`);
   }
   return sweep.set;
+}
+
+/**
+ * Lote de una categoría con `mediaKeyColumn`: hasta `limit` filas que
+ * cumplen el `WHERE` con su clave de R2 (`mediaKey`, null si solo tenían la
+ * columna legacy o ninguna imagen), sin las `excludeIds` (las que en esta
+ * corrida no se pudieron borrar en R2). No bloquea: la escritura posterior
+ * revalida por id.
+ */
+export function mediaBatchStatement(
+  sweep: SetBasedSweep,
+  days: number,
+  limit: number,
+  excludeIds: readonly string[],
+): SqlStatement {
+  const column = requireMediaKeyColumn(sweep);
+  const params = sweep.params(days);
+  const excludeParam = `$${params.length + 1}`;
+  const limitParam = `$${params.length + 2}`;
+  return {
+    sql: `SELECT "id", "${column}" AS "mediaKey" FROM "${sweep.table}" WHERE ${sweep.where} AND NOT ("id" = ANY(${excludeParam}::uuid[])) ORDER BY ${sweep.orderBy} LIMIT ${limitParam}`,
+    params: [...params, [...excludeIds], limit],
+  };
+}
+
+/** Fila de un lote con la clave de R2 que se LEYÓ (null: sin clave). */
+export interface MediaRowKey {
+  readonly id: string;
+  readonly mediaKey: string | null;
+}
+
+/**
+ * Aplica el resultado del borrado remoto a `rows` (las filas cuyos objetos ya
+ * no existen): `purge-images` vacía clave y columna legacy (`set`); `delete`
+ * borra la fila. Devuelve `affected`.
+ *
+ * CONDICIONADO a la clave leída, por fila (`IS NOT DISTINCT FROM`): si entre la
+ * lectura y esta sentencia el traspaso (o cualquiera) cambió la clave, la fila
+ * NO se toca —vaciarla o borrarla dejaría huérfano el objeto nuevo— y la
+ * próxima corrida la vuelve a procesar con su clave actual.
+ */
+export function mediaApplyStatement(
+  sweep: SetBasedSweep,
+  rows: readonly MediaRowKey[],
+): SqlStatement {
+  const column = requireMediaKeyColumn(sweep);
+  const target = `unnest($1::uuid[], $2::text[]) AS k("rowId", "rowKey") WHERE t."id" = k."rowId" AND t."${column}" IS NOT DISTINCT FROM k."rowKey" RETURNING 1`;
+  const mutation =
+    sweep.action === 'delete'
+      ? `DELETE FROM "${sweep.table}" t USING ${target}`
+      : `UPDATE "${sweep.table}" t SET ${requireSet(sweep)} FROM ${target}`;
+  return {
+    sql: `WITH affected AS (${mutation}) SELECT count(*)::int AS "affected" FROM affected`,
+    params: [rows.map((row) => row.id), rows.map((row) => row.mediaKey)],
+  };
+}
+
+function requireMediaKeyColumn(sweep: SetBasedSweep): string {
+  if (!sweep.mediaKeyColumn) {
+    throw new Error(`La categoría ${sweep.category} no define mediaKeyColumn`);
+  }
+  return sweep.mediaKeyColumn;
 }

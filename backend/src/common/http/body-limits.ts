@@ -19,9 +19,10 @@ import {
  *  - 10 MB SOLO en la ingesta del LPR, que trae fotos en base64
  *    (`POST /api/v1/detections/plates` y `POST /api/v1/anomalies`), y solo
  *    con una API key de servicio VERIFICADA;
- *  - 1 MB en la ingesta de la bitácora peatonal
- *    (`POST /api/v1/pedestrian-passages`): trae UNA foto, acotada a 600.000
- *    caracteres de base64 por el DTO, así que 10 MB sería holgura inútil.
+ *  - 4 MB en la ingesta de la bitácora peatonal
+ *    (`POST /api/v1/pedestrian-passages`): trae UNA foto HD, acotada a 3.000.000
+ *    caracteres de base64 por el DTO (contracts/media-storage.json), así que
+ *    10 MB sería holgura inútil.
  *    Mismo tratamiento que las otras (solo con key VERIFICADA; sin key, 100 kb).
  *
  * Fase 4 · P9 (corrección cyber BAJO): antes bastaba con que la request
@@ -50,8 +51,8 @@ export const DEFAULT_BODY_LIMIT = '100kb';
 /** Límite de la ingesta del LPR (snapshot y frame en base64). */
 export const INGESTION_BODY_LIMIT = '10mb';
 
-/** Límite de la ingesta de la bitácora peatonal (una foto de hasta ~450 KB). */
-export const PEDESTRIAN_PASSAGE_BODY_LIMIT = '1mb';
+/** Límite de la ingesta de la bitácora peatonal (una foto HD de hasta 3.000.000 caracteres base64). */
+export const PEDESTRIAN_PASSAGE_BODY_LIMIT = '4mb';
 
 /** Ruta con el límite grande: método y path completo (con el prefijo global). */
 export interface LargeBodyRoute {

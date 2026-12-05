@@ -11,6 +11,7 @@ import { QueryFailedError, type FindOperator, type Repository } from 'typeorm';
 import { ValidationPipe } from '@nestjs/common';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { UsersService } from './users.service';
+import { MediaService } from '../storage/media.service';
 import {
   addSessionEndedListener,
   notifySessionDeleted,
@@ -190,6 +191,9 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
         },
       } as unknown as BetterAuthService,
       membership as unknown as OrganizationMembershipService,
+      {
+        deleteImage: jest.fn().mockResolvedValue(true),
+      } as unknown as MediaService,
     );
   });
 
@@ -448,6 +452,135 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       await expect(service.findOneForActor('user-a', reader)).rejects.toThrow(
         NotFoundException,
       );
+    });
+  });
+
+  describe('findProfilePictureKeyForActor (GET /users/:id/profile-picture)', () => {
+    const KEY = `users/${'a'.repeat(8)}-aaaa-aaaa-aaaa-${'a'.repeat(12)}/profile/x.jpg`;
+
+    function withKey(
+      id: string,
+      organizationId: string | null,
+      key: string | null,
+    ) {
+      const user = existingUser(id, organizationId);
+      user.profilePictureKey = key;
+      return user;
+    }
+
+    it('admin del mismo condominio obtiene la clave', async () => {
+      withKey('user-a', ORG_A, KEY);
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', ADMIN_A),
+      ).resolves.toBe(KEY);
+    });
+
+    it('el propio usuario sin view-all obtiene su clave', async () => {
+      withKey('user-a', ORG_A, KEY);
+      const self = adminOf(ORG_A, {
+        userId: 'user-a',
+        permissionNames: new Set(),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', self),
+      ).resolves.toBe(KEY);
+    });
+
+    it('usuario de OTRO condominio -> 404 sin consultar la clave', async () => {
+      withKey('user-b', ORG_B, KEY);
+      await expect(
+        service.findProfilePictureKeyForActor('user-b', ADMIN_A),
+      ).rejects.toThrow(NotFoundException);
+      expect(userRepository.findOne).not.toHaveBeenCalled();
+    });
+
+    it('sin view-all, la foto de otro -> 404', async () => {
+      withKey('user-a', ORG_A, KEY);
+      const reader = adminOf(ORG_A, {
+        permissionNames: new Set(['users.read']),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', reader),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('con view-all pero SIN users.read, la foto de otro -> 404 (la propia sí)', async () => {
+      withKey('user-a', ORG_A, KEY);
+      const viewer = adminOf(ORG_A, {
+        permissionNames: new Set(['condominium.view-all']),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', viewer),
+      ).rejects.toThrow(NotFoundException);
+      expect(userRepository.findOne).not.toHaveBeenCalled();
+
+      const self = adminOf(ORG_A, {
+        userId: 'user-a',
+        permissionNames: new Set(['condominium.view-all']),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', self),
+      ).resolves.toBe(KEY);
+    });
+
+    it('con view-all y users.read, la foto de otro sí', async () => {
+      withKey('user-a', ORG_A, KEY);
+      const viewer = adminOf(ORG_A, {
+        permissionNames: new Set(['condominium.view-all', 'users.read']),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', viewer),
+      ).resolves.toBe(KEY);
+    });
+
+    it('sin foto en R2 (clave null) -> 404 con el mismo mensaje que un ajeno', async () => {
+      withKey('user-a', ORG_A, null);
+      const noPhoto = await service
+        .findProfilePictureKeyForActor('user-a', ADMIN_A)
+        .catch((e: NotFoundException) => e);
+      withKey('user-b', ORG_B, KEY);
+      const foreign = await service
+        .findProfilePictureKeyForActor('user-b', ADMIN_A)
+        .catch((e: NotFoundException) => e);
+      expect(noPhoto).toBeInstanceOf(NotFoundException);
+      expect((noPhoto as Error).message.replace('user-a', 'X')).toBe(
+        (foreign as Error).message.replace('user-b', 'X'),
+      );
+    });
+
+    it('super-admin ve cualquiera', async () => {
+      withKey('user-b', ORG_B, KEY);
+      await expect(
+        service.findProfilePictureKeyForActor('user-b', SUPER_ADMIN),
+      ).resolves.toBe(KEY);
+    });
+  });
+
+  describe('User.toJSON (sin clave ni URL de la foto)', () => {
+    it('serializa hasProfilePicture y nunca profilePictureKey/profilePicture/image', () => {
+      const { User: UserEntity } = jest.requireActual<
+        typeof import('./entities/user.entity')
+      >('./entities/user.entity');
+      const user = Object.assign(new UserEntity(), {
+        id: 'u1',
+        name: 'Ana',
+        profilePictureKey: 'users/x/profile/y.jpg',
+        profilePicture: 'https://res.cloudinary.com/x/y.jpg',
+        image: 'https://img.example/z.jpg',
+      });
+      const json = JSON.parse(JSON.stringify(user)) as Record<string, unknown>;
+      expect(json.hasProfilePicture).toBe(true);
+      expect(json).not.toHaveProperty('profilePictureKey');
+      expect(json).not.toHaveProperty('profilePicture');
+      expect(json).not.toHaveProperty('image');
+      expect(JSON.stringify(user)).not.toMatch(
+        /cloudinary|profile\/y\.jpg|img\.example/,
+      );
+      (user as User).profilePictureKey = null;
+      expect(
+        (JSON.parse(JSON.stringify(user)) as Record<string, unknown>)
+          .hasProfilePicture,
+      ).toBe(false);
     });
   });
 

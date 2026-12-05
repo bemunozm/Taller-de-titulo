@@ -25,7 +25,7 @@ import {
 
 function exportOf(userId: string): PersonalDataExport {
   return {
-    formatVersion: 1,
+    formatVersion: 2,
     generatedAt: '2026-10-09T15:30:00.000Z',
     user: {
       id: userId,
@@ -35,7 +35,7 @@ function exportOf(userId: string): PersonalDataExport {
       rut: '12.345.678-5',
       phone: '+56911111111',
       age: null,
-      profilePicture: null,
+      hasProfilePicture: false,
       roles: ['Residente'],
       condominium: null,
       createdAt: '2026-08-01T12:00:00.000Z',

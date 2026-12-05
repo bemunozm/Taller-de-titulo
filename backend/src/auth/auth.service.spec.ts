@@ -11,7 +11,8 @@ import {
 } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { UsersService } from '../users/users.service';
-import { CloudinaryService } from '../cloudinary/cloudinary.service';
+import { StorageService } from '../storage/storage.service';
+import { MediaService } from '../storage/media.service';
 import { createMockRepository } from '../test-utils/mock-repository';
 import { ConfirmAccountDto } from './dto/confirm-account.dto';
 import { RequestConfirmationCodeDto } from './dto/request-confirmation-code.dto';
@@ -76,7 +77,8 @@ describe('AuthService', () => {
           provide: UsersService,
           useValue: { findByEmail, findOne, save: jest.fn() },
         },
-        { provide: CloudinaryService, useValue: {} },
+        { provide: StorageService, useValue: {} },
+        { provide: MediaService, useValue: {} },
         { provide: ConfigService, useValue: { get: jest.fn() } },
         { provide: BetterAuthService, useValue: betterAuth },
         {

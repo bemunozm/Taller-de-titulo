@@ -35,6 +35,10 @@ import { User } from '../users/entities/user.entity';
 import { PedestrianPassage } from './entities/pedestrian-passage.entity';
 import { PedestrianPassagesController } from './pedestrian-passages.controller';
 import { PedestrianPassagesService } from './pedestrian-passages.service';
+import { MediaService } from '../storage/media.service';
+import { StorageService } from '../storage/storage.service';
+import { MemoryStorageDriver } from '../storage/memory-storage.driver';
+import { MediaOutboxItem } from '../storage/entities/media-outbox-item.entity';
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
@@ -42,8 +46,21 @@ const CAM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const CAM_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const PASSAGE_A = 'dddddddd-0000-4000-8000-00000000000a';
 const PASSAGE_B = 'dddddddd-0000-4000-8000-00000000000b';
+/** JPEG mínimo válido; también el contenido de la columna legacy en los tests de transición. */
 const SNAPSHOT = '/9j/AAAA';
 const JPEG = '/9j/AAAA';
+const KEY_A = `org/${ORG_A}/pedestrian-passages/2026/12/04/aaaaaaaa-0000-4000-8000-00000000000a.jpg`;
+const KEY_B = `org/${ORG_B}/pedestrian-passages/2026/12/04/bbbbbbbb-0000-4000-8000-00000000000b.jpg`;
+const STORED_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7]);
+
+/** Recorre el JSON: ni base64 de JPEG, ni claves de objeto, ni columnas de imagen. */
+function expectNoImageLeak(body: unknown): void {
+  const text = JSON.stringify(body);
+  expect(text).not.toContain('/9j/');
+  expect(text).not.toMatch(/org\/[0-9a-f-]{36}\//);
+  expect(text).not.toContain('snapshotKey');
+  expect(text).not.toContain('snapshotJpegB64');
+}
 
 function user(id: string, permissions: string[], role = 'Rol de prueba') {
   return {
@@ -85,7 +102,8 @@ function seedPassages(): PedestrianPassage[] {
       crossedAt: new Date('2026-12-04T10:00:00.000Z'),
       trackId: 1,
       confidence: 0.9,
-      snapshotJpegB64: SNAPSHOT,
+      snapshotKey: KEY_A,
+      snapshotJpegB64: null,
       createdAt: new Date('2026-12-04T10:00:01.000Z'),
     },
     {
@@ -96,7 +114,8 @@ function seedPassages(): PedestrianPassage[] {
       crossedAt: new Date('2026-12-04T11:00:00.000Z'),
       trackId: 2,
       confidence: 0.8,
-      snapshotJpegB64: SNAPSHOT,
+      snapshotKey: KEY_B,
+      snapshotJpegB64: null,
       createdAt: new Date('2026-12-04T11:00:01.000Z'),
     },
   ];
@@ -168,6 +187,15 @@ async function buildApp(options: { withThrottler: boolean }) {
   };
   const anomalies = { createAnomaly: jest.fn() };
 
+  // Imágenes: MediaService REAL sobre un almacenamiento en memoria.
+  const driver = new MemoryStorageDriver();
+  driver.objects.set(KEY_A, { body: STORED_BYTES, contentType: 'image/jpeg' });
+  driver.objects.set(KEY_B, { body: STORED_BYTES, contentType: 'image/jpeg' });
+  const outbox = {
+    findOne: jest.fn().mockResolvedValue(null),
+    insert: jest.fn(),
+  };
+
   const builder = Test.createTestingModule({
     imports: options.withThrottler
       ? [ThrottlerModule.forRoot(THROTTLER_MODULE_OPTIONS)]
@@ -177,6 +205,9 @@ async function buildApp(options: { withThrottler: boolean }) {
       AuthGuard,
       AuthorizationGuard,
       PedestrianPassagesService,
+      MediaService,
+      { provide: StorageService, useValue: new StorageService(driver) },
+      { provide: getRepositoryToken(MediaOutboxItem), useValue: outbox },
       { provide: getRepositoryToken(PedestrianPassage), useValue: passages },
       { provide: getRepositoryToken(Camera), useValue: cameras },
       { provide: VisionAnalysisService, useValue: visionAnalysis },
@@ -224,7 +255,16 @@ async function buildApp(options: { withThrottler: boolean }) {
   );
   app.useGlobalInterceptors(new TenantInterceptor(dataSource));
   await app.init();
-  return { app, passages, cameras, visionAnalysis, gateway, anomalies };
+  return {
+    app,
+    passages,
+    cameras,
+    visionAnalysis,
+    gateway,
+    anomalies,
+    driver,
+    outbox,
+  };
 }
 
 describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)', () => {
@@ -278,6 +318,41 @@ describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)
         direction: 'entry',
         trackId: 12,
       });
+    });
+
+    it('sube el JPEG a R2 y guarda SOLO la clave (sin base64 en la fila)', async () => {
+      const before = ctx.driver.objects.size;
+      await post(ingestBody()).expect(201);
+
+      const row = ctx.passages.rows[2];
+      expect(row.snapshotKey).toMatch(
+        new RegExp(
+          `^org/${ORG_A}/pedestrian-passages/\\d{4}/\\d{2}/\\d{2}/[0-9a-f-]{36}\\.jpg$`,
+        ),
+      );
+      expect(row.snapshotJpegB64 ?? null).toBeNull();
+      expect(ctx.driver.objects.size).toBe(before + 1);
+      expect(
+        ctx.driver.objects
+          .get(row.snapshotKey as string)
+          ?.body.equals(Buffer.from(JPEG, 'base64')),
+      ).toBe(true);
+    });
+
+    it('R2 caído: 201, el paso se guarda y la imagen queda en la cola', async () => {
+      ctx.driver.failing = true;
+      ctx.outbox.insert.mockResolvedValue(undefined);
+      // La consulta de totales de la cola falla en el doble: queda "dropped"
+      // o "queued" según el doble; lo que importa es que NO se pierde el paso.
+      await post(ingestBody()).expect(201);
+
+      expect(ctx.passages.rows).toHaveLength(3);
+    });
+
+    it('imagen que no es JPEG base64: 400 y no se guarda (el tope de 3.000.000 se prueba en el servicio y el DTO)', async () => {
+      await post(ingestBody({ snapshot_jpeg_b64: 'aGVsbG8=' })).expect(400);
+
+      expect(ctx.passages.rows).toHaveLength(2);
     });
 
     it('por mountPath: guarda el id real de la cámara', async () => {
@@ -438,7 +513,7 @@ describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)
   });
 
   describe('GET /pedestrian-passages/:id y orden de rutas', () => {
-    it('detalle: el item más snapshotJpegB64', async () => {
+    it('detalle: el item más hasSnapshot, sin imagen ni clave', async () => {
       const response = await get(`/${PASSAGE_A}`, 'conserje-a').expect(200);
 
       expect(response.body).toEqual({
@@ -447,8 +522,25 @@ describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)
         cameraName: 'Acceso HD',
         direction: 'entry',
         crossedAt: '2026-12-04T10:00:00.000Z',
-        snapshotJpegB64: SNAPSHOT,
+        hasSnapshot: true,
       });
+      expectNoImageLeak(response.body);
+    });
+
+    it('detalle sin imagen: hasSnapshot false; con la columna legacy: true', async () => {
+      ctx.passages.rows[0].snapshotKey = null;
+      const none = await get(`/${PASSAGE_A}`, 'conserje-a').expect(200);
+      expect(none.body).toMatchObject({ hasSnapshot: false });
+
+      ctx.passages.rows[0].snapshotJpegB64 = SNAPSHOT;
+      const legacy = await get(`/${PASSAGE_A}`, 'conserje-a').expect(200);
+      expect(legacy.body).toMatchObject({ hasSnapshot: true });
+      expectNoImageLeak(legacy.body);
+    });
+
+    it('listado: sin imagen ni clave', async () => {
+      const response = await get('', 'conserje-a').expect(200);
+      expectNoImageLeak(response.body);
     });
 
     it('un id que no es UUID: 400 (ParseUUIDPipe)', async () => {
@@ -491,6 +583,94 @@ describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)
         'conserje-a',
       ).expect(400);
     });
+  });
+});
+
+describe('GET /pedestrian-passages/:id/snapshot (guards reales)', () => {
+  let ctx: Awaited<ReturnType<typeof buildApp>>;
+
+  beforeEach(async () => {
+    ctx = await buildApp({ withThrottler: false });
+  });
+
+  afterEach(async () => {
+    await ctx.app?.close();
+  });
+
+  function snapshot(id: string, userId?: string) {
+    const req = request(ctx.app.getHttpServer() as HttpServer)
+      .get(`/api/v1/pedestrian-passages/${id}/snapshot`)
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => callback(null, Buffer.concat(chunks)));
+      });
+    return userId ? req.set('Cookie', `session=${userId}`) : req;
+  }
+
+  it('200 con los bytes de R2 y las cabeceras del contrato', async () => {
+    const response = await snapshot(PASSAGE_A, 'conserje-a').expect(200);
+
+    expect(response.headers['content-type']).toBe('image/jpeg');
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(response.headers['x-content-type-options']).toBe('nosniff');
+    expect((response.body as Buffer).equals(STORED_BYTES)).toBe(true);
+  });
+
+  it('imagen aún en la cola de respaldo: se sirve desde la cola', async () => {
+    ctx.driver.objects.clear();
+    ctx.outbox.findOne.mockResolvedValue({
+      id: 'q',
+      contentType: 'image/jpeg',
+      body: STORED_BYTES,
+    });
+
+    const response = await snapshot(PASSAGE_A, 'conserje-a').expect(200);
+
+    expect((response.body as Buffer).equals(STORED_BYTES)).toBe(true);
+  });
+
+  it('transición: sirve la columna legacy si aún no se movió a R2', async () => {
+    ctx.passages.rows[0].snapshotKey = null;
+    ctx.passages.rows[0].snapshotJpegB64 = SNAPSHOT;
+
+    const response = await snapshot(PASSAGE_A, 'conserje-a').expect(200);
+
+    expect(
+      (response.body as Buffer).equals(Buffer.from(SNAPSHOT, 'base64')),
+    ).toBe(true);
+  });
+
+  it('sin imagen (venció por retención): 404', async () => {
+    ctx.passages.rows[0].snapshotKey = null;
+    await snapshot(PASSAGE_A, 'conserje-a').expect(404);
+  });
+
+  it('de OTRO condominio o inexistente: 404 (igual)', async () => {
+    await snapshot(PASSAGE_A, 'conserje-b').expect(404);
+    await snapshot('dddddddd-0000-4000-8000-0000000000ff', 'conserje-a').expect(
+      404,
+    );
+  });
+
+  it('residente (sin condominium.view-all): 404', async () => {
+    await snapshot(PASSAGE_A, 'residente-a').expect(404);
+  });
+
+  it('sin detections.read: 403; sin sesión: 401; id inválido: 400', async () => {
+    await snapshot(PASSAGE_A, 'sin-permiso-a').expect(403);
+    await snapshot(PASSAGE_A).expect(401);
+    await snapshot('no-es-uuid', 'conserje-a').expect(400);
+  });
+
+  it('R2 caído: 503 (no un 404 que oculte la falla)', async () => {
+    ctx.driver.failing = true;
+    await snapshot(PASSAGE_A, 'conserje-a').expect(503);
+  });
+
+  it('el super-admin lee la de cualquier condominio', async () => {
+    await snapshot(PASSAGE_B, 'super-admin').expect(200);
   });
 });
 

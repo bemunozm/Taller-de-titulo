@@ -191,8 +191,8 @@ describe('POST /detections/plates — pasadas multicámara (e2e)', () => {
         'detectionId',
         'direction',
         'directionSource',
-        'full_frame_path',
-        'snapshot_jpeg_b64',
+        'hasCrop',
+        'hasFrame',
       ].sort(),
     );
     expect(attempt.method).toBe('Patente - Salida');

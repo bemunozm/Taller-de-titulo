@@ -56,9 +56,10 @@ export interface PassageSightingView {
   at: string;
   direction: PassageDirection;
   directionSource: PassageDirectionSource;
-  full_frame_path: string | null;
-  /** Solo si la lectura no tiene un frame https (no se duplica la imagen). */
-  snapshot_jpeg_b64: string | null;
+  /** La lectura tiene recorte de la patente (`GET /detections/plates/:detectionId/crop`). */
+  hasCrop: boolean;
+  /** La lectura tiene cuadro completo (`GET /detections/plates/:detectionId/frame`). */
+  hasFrame: boolean;
 }
 
 /** Forma con la que `GET /detections/plates/attempts` expone la pasada de un intento. */
@@ -139,10 +140,10 @@ interface SightingRow {
   passageId: string;
   cameraId: string;
   createdAt: Date | string;
-  full_frame_path: string | null;
   direction: string | null;
   source: string | null;
-  snapshot: string | null;
+  hasCrop: boolean;
+  hasFrame: boolean;
 }
 
 /** Máximo de lecturas por pasada que se exponen en la trazabilidad. */
@@ -502,15 +503,17 @@ export class VehiclePassagesService {
         where: { id: In(ids) },
       }),
       // Últimas N lecturas por pasada. La dirección sale de `meta` sin traer el
-      // JSON entero, y el recorte base64 solo si la lectura no tiene un frame
-      // https (no se duplica la imagen que el frontend ya puede cargar).
+      // JSON entero. Las imágenes NO se traen: solo si existen (clave en R2, o
+      // el recorte legacy aún en `meta` durante la transición); el frontend las
+      // pide a `GET /detections/plates/:id/crop|frame`.
       this.dataSource.query<SightingRow[]>(
-        `SELECT r."id", r."passageId", r."cameraId", r."createdAt", r."full_frame_path", r."direction", r."source", r."snapshot"
+        `SELECT r."id", r."passageId", r."cameraId", r."createdAt", r."direction", r."source", r."hasCrop", r."hasFrame"
          FROM (
-           SELECT d."id", d."passageId", d."cameraId", d."createdAt", d."full_frame_path",
+           SELECT d."id", d."passageId", d."cameraId", d."createdAt",
                   d."meta" ->> 'direction' AS "direction",
                   d."meta" ->> 'direction_source' AS "source",
-                  CASE WHEN d."full_frame_path" ~* '^https://' THEN NULL ELSE d."meta" ->> 'snapshot_jpeg_b64' END AS "snapshot",
+                  (d."plateCropKey" IS NOT NULL OR (d."meta" ->> 'snapshot_jpeg_b64') IS NOT NULL) AS "hasCrop",
+                  (d."fullFrameKey" IS NOT NULL) AS "hasFrame",
                   row_number() OVER (PARTITION BY d."passageId" ORDER BY d."createdAt" DESC, d."id" DESC) AS "rn"
            FROM "plate_detections" d
            WHERE d."passageId" = ANY($1::uuid[])
@@ -548,8 +551,8 @@ export class VehiclePassagesService {
       at: new Date(row.createdAt).toISOString(),
       direction: reading.direction,
       directionSource: reading.source,
-      full_frame_path: row.full_frame_path ?? null,
-      snapshot_jpeg_b64: row.snapshot ?? null,
+      hasCrop: row.hasCrop === true,
+      hasFrame: row.hasFrame === true,
     };
   }
 

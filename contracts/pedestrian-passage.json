@@ -25,14 +25,14 @@
       "crossedAt": "milisegundos desde epoch (entero)",
       "trackId": "entero 0..2147483647, opcional",
       "confidence": "número 0..1, opcional",
-      "snapshot_jpeg_b64": "JPEG en base64 sin prefijo data:, opcional"
+      "snapshot_jpeg_b64": "JPEG en base64 sin prefijo data:, opcional, hasta 3.000.000 caracteres; el backend lo sube a R2 y guarda solo la clave"
     }
   },
   "read": {
-    "description": "Sesión humana, mismos permisos y alcance por condominio que GET /anomalies. La foto viaja SOLO en el detalle.",
+    "description": "Sesión humana, mismos permisos y alcance por condominio que GET /anomalies. Ninguna respuesta JSON trae la foto: el detalle trae hasSnapshot y la imagen se pide a GET /pedestrian-passages/:id/snapshot (ver contracts/media-storage.json).",
     "list": "GET /pedestrian-passages — misma paginación y nombres de query que GET /anomalies, más los filtros cameraId, direction, from, to (ISO 8601)",
     "listItem": { "id": "uuid", "cameraId": "cam-uuid", "cameraName": "Acceso HD", "direction": "entry", "crossedAt": "2026-12-04T23:40:00.000Z" },
-    "detail": "GET /pedestrian-passages/:id — listItem + snapshotJpegB64 (string o null)",
+    "detail": "GET /pedestrian-passages/:id — listItem + hasSnapshot (boolean)",
     "stats": "GET /pedestrian-passages/stats?from=ISO&to=ISO[&cameraId=] -> { entries: number, exits: number }"
   },
   "configWrite": {

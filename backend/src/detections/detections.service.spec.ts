@@ -2,6 +2,7 @@ import type { Repository } from 'typeorm';
 import type { ConfigService } from '@nestjs/config';
 import type { PersistenceRepositoryMock } from '../test-utils/mock-repository';
 import { DetectionsService } from './detections.service';
+import { asMediaService, createMediaDouble } from './media.double';
 import {
   asPassagesService,
   createPassagesDouble,
@@ -31,6 +32,7 @@ import { Visit, VisitStatus, VisitType } from '../visits/entities/visit.entity';
 import type { FamiliesService } from '../families/families.service';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import { anyString } from '../test-utils/matchers';
+import { expectNoMediaLeak } from '../test-utils/no-media-leak';
 
 /** Sin VISIT_EXIT_COOLDOWN_MINUTES: la espera post-ingreso usa el default (5 min). */
 const noConfig = { get: () => undefined } as unknown as ConfigService;
@@ -152,6 +154,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
       hubGateway as unknown as HubGateway,
       doorOpenAuditor as unknown as DoorOpenAuditor,
       visitsService as VisitsService,
+      asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(
         createPassagesDouble({
@@ -264,6 +267,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
             .fn()
             .mockResolvedValue({ valid: false, message: 'no' }),
         } as unknown as VisitsService,
+        asMediaService(createMediaDouble()),
         noConfig,
         asPassagesService(
           createPassagesDouble({
@@ -293,6 +297,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           hubGateway as unknown as HubGateway,
           { record: jest.fn() } as unknown as DoorOpenAuditor,
           visitsService as VisitsService,
+          asMediaService(createMediaDouble()),
           noConfig,
           asPassagesService(
             createPassagesDouble({
@@ -320,6 +325,10 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           organizationId: CAMERA_ORG_ID,
           createdAt: new Date(),
           detectionTimestamp: null,
+          plateCropKey: `org/${CAMERA_ORG_ID}/plates/2026/12/04/a-crop.jpg`,
+          fullFrameKey: `org/${CAMERA_ORG_ID}/plates/2026/12/04/a-frame.jpg`,
+          full_frame_path: '/data/lpr/frame.jpg',
+          meta: { snapshot_jpeg_b64: '/9j/AAAAAAAA' },
         } as unknown as PlateDetection;
         const attemptService = new DetectionsService(
           {
@@ -333,6 +342,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           hubGateway as unknown as HubGateway,
           { record: jest.fn() } as unknown as DoorOpenAuditor,
           visitsService as VisitsService,
+          asMediaService(createMediaDouble()),
           noConfig,
           asPassagesService(
             createPassagesDouble({
@@ -342,10 +352,11 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           ),
         );
 
-        await attemptService.createAttempt(
+        const response = await attemptService.createAttempt(
           { detectionId: 'det-1', decision: 'Permitido' },
           CAMERA_ORG_ID,
         );
+        expectNoMediaLeak(response);
 
         expect(attemptsRepo.create).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -405,6 +416,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         hubGateway as unknown as HubGateway,
         doorOpenAuditor as unknown as DoorOpenAuditor,
         localVisitsService as unknown as VisitsService,
+        asMediaService(createMediaDouble()),
         noConfig,
         asPassagesService(
           createPassagesDouble({
@@ -810,6 +822,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       hubGateway as unknown as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
       visitsService as VisitsService,
+      asMediaService(createMediaDouble()),
       config,
       asPassagesService(
         createPassagesDouble({

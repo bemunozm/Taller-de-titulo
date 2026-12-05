@@ -5,10 +5,12 @@ import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { errorMessage } from '../common/utils/error-message.util';
 import { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
-import { MediaPurgerService } from './media-purger.service';
+import { MediaService } from '../storage/media.service';
 import { loadRetentionConfig, type RetentionConfig } from './retention.config';
 import {
-  type DetectionFrameRow,
+  type ClearedDetectionKeys,
+  type DetectionMediaRow,
+  type MediaRow,
   RetentionRepository,
 } from './retention.repository';
 import {
@@ -46,15 +48,14 @@ export interface RetentionCategoryResult {
   capped: boolean;
   /** Intentos de acceso anonimizados junto con sus detecciones. */
   accessAttempts?: number;
-  /** Archivos borrados en Cloudinary. */
+  /** Objetos borrados en Cloudflare R2. */
   imagesDeleted?: number;
   /**
-   * Imágenes cuya referencia se conservó: Cloudinary falló (se reintenta en
-   * la próxima corrida) o no son de nuestro Cloudinary (`imagesForeign`).
+   * Imágenes cuya referencia se conservó porque R2 falló al borrar el objeto
+   * (se reintenta en la próxima corrida; la fila de una categoría `delete`
+   * tampoco se borra hasta entonces).
    */
   imagesPending?: number;
-  /** De `imagesPending`, las que no son de nuestro Cloudinary (revisión manual). */
-  imagesForeign?: number;
   /** Filas que fallaron una a una (usuarios). */
   failed?: number;
   /** La categoría completa falló (ver el log); el resto siguió. */
@@ -127,7 +128,7 @@ export class RetentionService {
 
   constructor(
     private readonly repository: RetentionRepository,
-    private readonly mediaPurger: MediaPurgerService,
+    private readonly media: MediaService,
     private readonly userAnonymizer: DisabledUserAnonymizer,
     private readonly auditService: AuditService,
     configService: ConfigService,
@@ -273,6 +274,9 @@ export class RetentionService {
         capped: false,
       };
     }
+    if (sweep.mediaKeyColumn) {
+      return this.sweepWithMedia(sweep, days ?? 0, base);
+    }
     let rows = 0;
     for (let batch = 0; batch < RETENTION_MAX_BATCHES; batch++) {
       const affected = await this.repository.runSetBasedBatch(
@@ -289,8 +293,102 @@ export class RetentionService {
   }
 
   /**
-   * Recorte y frame de las detecciones vencidas o ya anonimizadas (el frame
-   * también en Cloudinary).
+   * Categorías con imagen en R2 (anomalías y pasos peatonales; imágenes y
+   * filas): por lote, (1) lee las filas vencidas con su clave, (2) borra los
+   * objetos en R2 y (3) vacía la clave (`purge-images`) o borra la fila
+   * (`delete`) SOLO de las filas cuyo objeto se borró. Si R2 falla, la
+   * fila conserva la clave y se reintenta en la próxima corrida (borrar la
+   * fila dejaría el objeto huérfano y sin forma de encontrarlo; el lifecycle
+   * de 120 días del bucket es solo una red de seguridad).
+   */
+  private async sweepWithMedia(
+    sweep: SetBasedSweep,
+    days: number,
+    base: { action: RetentionAction; days: number | null },
+  ): Promise<RetentionCategoryResult> {
+    const kept: string[] = [];
+    let rows = 0;
+    let imagesDeleted = 0;
+    const result = (capped: boolean): RetentionCategoryResult => ({
+      ...base,
+      rows,
+      capped,
+      imagesDeleted,
+      imagesPending: kept.length,
+    });
+    for (let batch = 0; batch < RETENTION_MAX_BATCHES; batch++) {
+      const candidates = await this.repository.findMediaBatch(
+        sweep,
+        days,
+        RETENTION_BATCH_SIZE,
+        kept,
+      );
+      const keys = candidates
+        .map((row) => row.mediaKey)
+        .filter((key): key is string => key !== null);
+      const failed = await this.deleteObjects(keys);
+      const clearable: MediaRow[] = [];
+      for (const row of candidates) {
+        if (row.mediaKey !== null && failed.has(row.mediaKey)) {
+          kept.push(row.id);
+        } else {
+          clearable.push(row);
+        }
+      }
+      imagesDeleted += keys.length - failed.size;
+      rows += await this.repository.applyMediaBatch(sweep, clearable);
+      if (candidates.length < RETENTION_BATCH_SIZE) {
+        return result(false);
+      }
+      // Sin avance (todas fallaron): se corta para no repetir el mismo lote.
+      if (clearable.length === 0) {
+        return result(false);
+      }
+    }
+    return result(true);
+  }
+
+  /** Borra objetos en R2 y devuelve las claves que NO se pudieron borrar. */
+  private async deleteObjects(keys: readonly string[]): Promise<Set<string>> {
+    if (keys.length === 0) {
+      return new Set();
+    }
+    const { failed } = await this.media.deleteImages(keys);
+    return new Set(failed);
+  }
+
+  /** Borra las claves de R2 de las detecciones; separa lo que se pudo vaciar. */
+  private async purgeDetectionObjects(
+    rows: readonly DetectionMediaRow[],
+  ): Promise<{
+    cleared: ClearedDetectionKeys;
+    keptIds: string[];
+    deleted: number;
+  }> {
+    const keys = rows.flatMap((row) =>
+      [row.plateCropKey, row.fullFrameKey].filter(
+        (key): key is string => key !== null,
+      ),
+    );
+    const failed = await this.deleteObjects(keys);
+    const isOk = (key: string | null): boolean =>
+      key === null || !failed.has(key);
+    return {
+      cleared: {
+        read: rows,
+        cropIds: rows.filter((row) => isOk(row.plateCropKey)).map((r) => r.id),
+        frameIds: rows.filter((row) => isOk(row.fullFrameKey)).map((r) => r.id),
+      },
+      keptIds: rows
+        .filter((row) => !isOk(row.plateCropKey) || !isOk(row.fullFrameKey))
+        .map((row) => row.id),
+      deleted: keys.length - failed.size,
+    };
+  }
+
+  /**
+   * Recorte y cuadro de las detecciones vencidas o ya anonimizadas (objetos
+   * en R2 y columnas legacy).
    */
   private async sweepDetectionImages(
     context: RunContext,
@@ -304,19 +402,17 @@ export class RetentionService {
         capped: false,
       };
     }
-    // Ids cuyo archivo conservó la referencia (Cloudinary falló o no es
-    // nuestro): no se vuelven a pedir en esta corrida.
+    // Ids cuya clave se conservó (R2 falló al borrar): no se vuelven a pedir
+    // en esta corrida.
     const kept: string[] = [];
     let rows = 0;
     let imagesDeleted = 0;
-    let imagesForeign = 0;
     const result = (capped: boolean): RetentionCategoryResult => ({
       ...base,
       rows,
       capped,
       imagesDeleted,
       imagesPending: kept.length,
-      imagesForeign,
     });
     for (let batch = 0; batch < RETENTION_MAX_BATCHES; batch++) {
       const candidates = await this.repository.findDetectionImageBatch(
@@ -324,13 +420,12 @@ export class RetentionService {
         RETENTION_BATCH_SIZE,
         kept,
       );
-      const purge = await this.purgeFrames(candidates);
+      const purge = await this.purgeDetectionObjects(candidates);
       rows += await this.repository.clearDetectionImages(
         candidates.map((row) => row.id),
-        purge.clearableIds,
+        purge.cleared,
       );
       imagesDeleted += purge.deleted;
-      imagesForeign += purge.foreign;
       kept.push(...purge.keptIds);
       if (candidates.length < RETENTION_BATCH_SIZE) {
         return result(false);
@@ -370,7 +465,6 @@ export class RetentionService {
     let accessAttempts = 0;
     let imagesDeleted = 0;
     let imagesPending = 0;
-    let imagesForeign = 0;
     const result = (capped: boolean): RetentionCategoryResult => ({
       ...base,
       rows,
@@ -378,7 +472,6 @@ export class RetentionService {
       accessAttempts,
       imagesDeleted,
       imagesPending,
-      imagesForeign,
     });
     for (let batch = 0; batch < RETENTION_MAX_BATCHES; batch++) {
       const candidates = await this.repository.findDetectionsToAnonymize(
@@ -388,16 +481,15 @@ export class RetentionService {
       if (candidates.length === 0) {
         return result(false);
       }
-      const purge = await this.purgeFrames(candidates);
+      const purge = await this.purgeDetectionObjects(candidates);
       const anonymized = await this.repository.anonymizeDetections(
         candidates.map((row) => row.id),
-        purge.clearableIds,
+        purge.cleared,
       );
       rows += anonymized.detections;
       accessAttempts += anonymized.accessAttempts;
       imagesDeleted += purge.deleted;
       imagesPending += purge.keptIds.length;
-      imagesForeign += purge.foreign;
       // Sin avance (otra transacción las tomó o les apareció un intento
       // pendiente): se corta para no repetir el mismo lote.
       if (
@@ -423,8 +515,8 @@ export class RetentionService {
         capped: false,
       };
     }
-    // Cuentas que fallaron o cuya foto sigue en Cloudinary: no se repiten en
-    // esta corrida.
+    // Cuentas que fallaron o cuya foto sigue en R2: no se repiten en esta
+    // corrida.
     const skip: string[] = [];
     let rows = 0;
     let failed = 0;
@@ -468,13 +560,6 @@ export class RetentionService {
       }
     }
     return result(true);
-  }
-
-  private purgeFrames(rows: readonly DetectionFrameRow[]) {
-    return this.mediaPurger.purgeBatch(
-      rows.map((row) => ({ id: row.id, url: row.fullFramePath })),
-      'lpr-frame',
-    );
   }
 
   private daysOf(category: RetentionCategory): number | null {
@@ -527,7 +612,7 @@ export class RetentionService {
       }
       if (result.imagesPending) {
         this.logger.warn(
-          `Retención: ${category} conservó ${result.imagesPending} referencia(s) de imagen (${result.imagesForeign ?? 0} fuera de nuestro Cloudinary, para revisión)`,
+          `Retención: ${category} conservó ${result.imagesPending} referencia(s) de imagen (R2 falló al borrar el objeto; se reintenta en la próxima corrida)`,
         );
       }
     }

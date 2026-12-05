@@ -30,6 +30,9 @@ import {
   type PedestrianPassageStatsQueryDto,
 } from './dto/list-pedestrian-passages-query.dto';
 import { PedestrianPassage } from './entities/pedestrian-passage.entity';
+import { MediaService, type MediaImage } from '../storage/media.service';
+import { decodeOptionalJpegBase64 } from '../storage/jpeg-image';
+import { pedestrianPassageSnapshotKey } from '../storage/object-keys';
 import type {
   PedestrianPassageDetail,
   PedestrianPassageListItem,
@@ -70,6 +73,7 @@ export class PedestrianPassagesService {
     private readonly passagesRepository: Repository<PedestrianPassage>,
     @InjectRepository(Camera)
     private readonly cameraRepository: Repository<Camera>,
+    private readonly media: MediaService,
   ) {}
 
   /**
@@ -120,6 +124,15 @@ export class PedestrianPassagesService {
       keyOrganizationId,
     );
 
+    // La clave se asigna de antemano; la foto sube a R2 en segundo plano.
+    const bytes = decodeOptionalJpegBase64(
+      dto.snapshot_jpeg_b64,
+      'snapshot_jpeg_b64',
+    );
+    const snapshotKey = bytes
+      ? pedestrianPassageSnapshotKey(keyOrganizationId, new Date(dto.crossedAt))
+      : null;
+
     const passage = this.passagesRepository.create({
       organizationId: keyOrganizationId,
       cameraId,
@@ -127,9 +140,19 @@ export class PedestrianPassagesService {
       crossedAt: new Date(dto.crossedAt),
       trackId: dto.trackId ?? null,
       confidence: dto.confidence ?? null,
-      snapshotJpegB64: dto.snapshot_jpeg_b64 ?? null,
+      snapshotKey,
     });
     const saved = await this.passagesRepository.save(passage);
+    // La subida corre en segundo plano, ya con la fila guardada: responder no
+    // espera a R2. Si ni R2 ni la cola la reciben, la fila suelta la clave.
+    if (snapshotKey && bytes) {
+      void this.media.storeImageInBackground(snapshotKey, bytes, async () => {
+        await this.passagesRepository.update(
+          { snapshotKey },
+          { snapshotKey: null },
+        );
+      });
+    }
     this.logger.debug(
       `Paso peatonal ${saved.direction} registrado en la cámara ${cameraId}`,
     );
@@ -171,8 +194,9 @@ export class PedestrianPassagesService {
   }
 
   /**
-   * `GET /pedestrian-passages/:id`: un paso CON su foto (`snapshotJpegB64`).
-   * Misma política que el listado: del condominio del actor (super-admin: de
+   * `GET /pedestrian-passages/:id`: un paso con `hasSnapshot` (sin la imagen:
+   * ni base64 ni la clave de R2; la foto va por `:id/snapshot`). Misma
+   * política que el listado: del condominio del actor (super-admin: de
    * cualquiera) y solo para quien ve el condominio completo. Ajeno,
    * inexistente o sin ese permiso: 404 (no revela qué ids existen).
    */
@@ -180,6 +204,43 @@ export class PedestrianPassagesService {
     id: string,
     actor: TenantActor,
   ): Promise<PedestrianPassageDetail> {
+    const passage = await this.loadVisible(id, actor);
+    const names = await this.cameraNames([passage.cameraId]);
+    return {
+      ...toListItem(passage, names),
+      hasSnapshot:
+        Boolean(passage.snapshotKey) || Boolean(passage.snapshotJpegB64),
+    };
+  }
+
+  /**
+   * `GET /pedestrian-passages/:id/snapshot`: los bytes de la foto, con el
+   * MISMO alcance que el detalle. Ajeno, inexistente, sin permiso o sin
+   * imagen: `null` (el controller responde el mismo 404). Durante la
+   * transición sirve el base64 legacy si aún no se movió a R2.
+   */
+  async findSnapshotForActor(
+    id: string,
+    actor: TenantActor,
+  ): Promise<MediaImage | null> {
+    const passage = await this.loadVisible(id, actor).catch(
+      (error: unknown) => {
+        if (error instanceof NotFoundException) return null;
+        throw error;
+      },
+    );
+    if (!passage) return null;
+    return await this.media.resolveImage({
+      key: passage.snapshotKey,
+      legacyBase64: passage.snapshotJpegB64,
+    });
+  }
+
+  /** El paso completo si el actor lo ve (404 si no). */
+  private async loadVisible(
+    id: string,
+    actor: TenantActor,
+  ): Promise<PedestrianPassage> {
     if (!canViewWholeCondominium(actor)) {
       throw new NotFoundException('Paso peatonal no encontrado');
     }
@@ -189,11 +250,7 @@ export class PedestrianPassagesService {
     if (!passage) {
       throw new NotFoundException('Paso peatonal no encontrado');
     }
-    const names = await this.cameraNames([passage.cameraId]);
-    return {
-      ...toListItem(passage, names),
-      snapshotJpegB64: passage.snapshotJpegB64 ?? null,
-    };
+    return passage;
   }
 
   /**

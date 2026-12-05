@@ -6,6 +6,8 @@ import { MASKED_PLATE } from './privacy-identifiers';
 import {
   batchStatement,
   countStatement,
+  mediaApplyStatement,
+  mediaBatchStatement,
   type SetBasedSweep,
 } from './retention-sql';
 import {
@@ -17,10 +19,49 @@ import {
 } from './sql-rows';
 
 /** Detección con imágenes por purgar (o por anonimizar). */
-export interface DetectionFrameRow {
+export interface DetectionMediaRow {
   id: string;
-  /** Ruta local o URL de Cloudinary del frame completo. */
-  fullFramePath: string | null;
+  /** Clave en R2 del recorte de la patente. */
+  plateCropKey: string | null;
+  /** Clave en R2 del cuadro completo. */
+  fullFrameKey: string | null;
+}
+
+/** Fila de una categoría con imagen en R2 (anomalías, pasos peatonales). */
+export interface MediaRow {
+  id: string;
+  /** Clave en R2; null si la fila solo tenía la columna legacy. */
+  mediaKey: string | null;
+}
+
+/**
+ * Claves de R2 ya borradas (o inexistentes) que se pueden vaciar: el recorte
+ * y el cuadro se vacían por separado, así un fallo en uno conserva solo su
+ * referencia.
+ */
+export interface ClearedDetectionKeys {
+  cropIds: readonly string[];
+  frameIds: readonly string[];
+  /**
+   * Las claves que se LEYERON de cada fila. El UPDATE se condiciona a ellas
+   * (`IS NOT DISTINCT FROM`): si el traspaso (u otro) cambió una clave entre la
+   * lectura y la escritura, la fila no se toca (vaciarla dejaría huérfano el
+   * objeto nuevo) y se reprocesa con su clave actual.
+   */
+  read: readonly DetectionMediaRow[];
+}
+
+/** Sentencia `unnest` con las claves leídas (parámetros `first`..`first+2`). */
+function readKeysSource(first: number, alias: string): string {
+  return `unnest($${first}::uuid[], $${first + 1}::text[], $${first + 2}::text[]) AS ${alias}("rowId", "rowCrop", "rowFrame")`;
+}
+
+function readKeysParams(cleared: ClearedDetectionKeys): unknown[] {
+  return [
+    cleared.read.map((row) => row.id),
+    cleared.read.map((row) => row.plateCropKey),
+    cleared.read.map((row) => row.fullFrameKey),
+  ];
 }
 
 /** Usuario deshabilitado pendiente de anonimizar (o con fotos por borrar). */
@@ -42,10 +83,10 @@ const RETENTION_LOCK_SQL = `SELECT pg_try_advisory_lock(hashtext('vigilia.privac
 const RETENTION_UNLOCK_SQL = `SELECT pg_advisory_unlock(hashtext('vigilia.privacy.retention')) AS "unlocked"`;
 
 /** Detecciones con alguna imagen (recorte en `meta` o frame completo). */
-const HAS_DETECTION_IMAGE_SQL = `("full_frame_path" IS NOT NULL OR (jsonb_typeof("meta") = 'object' AND "meta" ? 'snapshot_jpeg_b64'))`;
+const HAS_DETECTION_IMAGE_SQL = `("plateCropKey" IS NOT NULL OR "fullFrameKey" IS NOT NULL OR "full_frame_path" IS NOT NULL OR (jsonb_typeof("meta") = 'object' AND "meta" ? 'snapshot_jpeg_b64'))`;
 
-/** Quita el recorte en base64 de `meta` (si `meta` es un objeto). */
-const META_WITHOUT_SNAPSHOT_SQL = `CASE WHEN jsonb_typeof("meta") = 'object' THEN "meta" - 'snapshot_jpeg_b64' ELSE "meta" END`;
+/** Quita el recorte legacy en base64 (y un cuadro en base64) de `meta`, si es un objeto. */
+const META_WITHOUT_SNAPSHOT_SQL = `CASE WHEN jsonb_typeof("meta") = 'object' THEN "meta" - 'snapshot_jpeg_b64' - 'full_frame_jpeg_b64' ELSE "meta" END`;
 
 /**
  * Detección "vigente": tiene un intento esperando la decisión del conserje,
@@ -57,24 +98,24 @@ export const DETECTION_HAS_PENDING_ATTEMPT_SQL = `(EXISTS (SELECT 1 FROM "access
 
 /**
  * Imágenes por purgar: vencidas (plazo de imágenes) o de una detección ya
- * anonimizada (la supresión deja sus frames de Cloudinary encolados acá para
- * no llamar a Cloudinary dentro del request; corrección P7, cyber B7).
+ * anonimizada cuyo objeto en R2 no se pudo borrar (la clave se conservó para
+ * reintentar).
  */
 const DETECTION_IMAGES_WHERE = `("createdAt" < now() - make_interval(days => $1::int) OR "anonymizedAt" IS NOT NULL) AND ${HAS_DETECTION_IMAGE_SQL}`;
 const DETECTIONS_TO_ANONYMIZE_WHERE = `d."anonymizedAt" IS NULL AND d."createdAt" < now() - make_interval(days => $1::int) AND NOT ${DETECTION_HAS_PENDING_ATTEMPT_SQL}`;
 /**
  * Cuentas deshabilitadas por anonimizar (pasado el plazo) o ya anonimizadas
- * con una foto pendiente en Cloudinary (falló antes, o la supresión la dejó
- * encolada sin esperar el plazo; corrección P7, cyber B7).
+ * con la foto de R2 pendiente de borrar (el borrado remoto falló antes y se
+ * conservó la clave para reintentar).
  */
-const DISABLED_USERS_WHERE = `"deletedAt" IS NOT NULL AND (("anonymizedAt" IS NULL AND "deletedAt" < now() - make_interval(days => $1::int)) OR ("anonymizedAt" IS NOT NULL AND ("profilePicture" IS NOT NULL OR "image" IS NOT NULL)))`;
+const DISABLED_USERS_WHERE = `"deletedAt" IS NOT NULL AND (("anonymizedAt" IS NULL AND "deletedAt" < now() - make_interval(days => $1::int)) OR ("anonymizedAt" IS NOT NULL AND ("profilePictureKey" IS NOT NULL OR "profilePicture" IS NOT NULL OR "image" IS NOT NULL)))`;
 
 /**
  * Fase 4 · P7.R: acceso a la BD del barrido de retención
  * (`RetentionService`). Las categorías set-based ejecutan el SQL de
- * retention-sql.ts; las que borran archivos en Cloudinary (frames de
- * detecciones, fotos de usuarios) leen primero el lote y escriben después,
- * con los ids cuyo archivo ya se pudo borrar.
+ * retention-sql.ts; las que borran objetos en R2 (imágenes de anomalías,
+ * pasos y detecciones, fotos de usuarios) leen primero el lote y escriben
+ * después, con los ids cuyo objeto ya se pudo borrar.
  */
 @Injectable()
 export class RetentionRepository {
@@ -114,6 +155,36 @@ export class RetentionRepository {
     return this.number(batchStatement(sweep, days, limit), 'affected');
   }
 
+  // --- Categorías con imagen en R2 (anomalías, pasos peatonales) -----------
+
+  /** Lote con la clave de R2 de cada fila (ver `mediaBatchStatement`). */
+  async findMediaBatch(
+    sweep: SetBasedSweep,
+    days: number,
+    limit: number,
+    excludeIds: readonly string[],
+  ): Promise<MediaRow[]> {
+    const statement = mediaBatchStatement(sweep, days, limit, excludeIds);
+    const rows = rowsOf(
+      await this.dataSource.query(statement.sql, [...statement.params]),
+    );
+    return rows.map((row) => ({
+      id: requiredString(row.id, 'id'),
+      mediaKey: stringOrNull(row.mediaKey),
+    }));
+  }
+
+  /** Vacía (`purge-images`) o borra (`delete`) las filas `ids` (objeto ya borrado). */
+  async applyMediaBatch(
+    sweep: SetBasedSweep,
+    rows: readonly MediaRow[],
+  ): Promise<number> {
+    if (rows.length === 0) {
+      return 0;
+    }
+    return this.number(mediaApplyStatement(sweep, rows), 'affected');
+  }
+
   // --- Imágenes de detecciones (RETENTION_IMAGES_DAYS) ---------------------
 
   async countDetectionImages(days: number): Promise<number> {
@@ -128,39 +199,45 @@ export class RetentionRepository {
 
   /**
    * Lote de detecciones con imágenes vencidas. `excludeIds`: las que en esta
-   * corrida no se pudieron borrar de Cloudinary (conservan la URL para
-   * reintentar en la próxima).
+   * corrida no se pudieron borrar de R2 (conservan la clave para reintentar
+   * en la próxima).
    */
   async findDetectionImageBatch(
     days: number,
     limit: number,
     excludeIds: readonly string[],
-  ): Promise<DetectionFrameRow[]> {
+  ): Promise<DetectionMediaRow[]> {
     const rows = rowsOf(
       await this.dataSource.query(
-        `SELECT "id", "full_frame_path" AS "fullFramePath" FROM "plate_detections" WHERE ${DETECTION_IMAGES_WHERE} AND NOT ("id" = ANY($2::uuid[])) ORDER BY "createdAt" LIMIT $3`,
+        `SELECT "id", "plateCropKey", "fullFrameKey" FROM "plate_detections" WHERE ${DETECTION_IMAGES_WHERE} AND NOT ("id" = ANY($2::uuid[])) ORDER BY "createdAt" LIMIT $3`,
         [days, [...excludeIds], limit],
       ),
     );
-    return rows.map(toDetectionFrameRow);
+    return rows.map(toDetectionMediaRow);
   }
 
   /**
-   * Quita el recorte de `meta` de `ids` y el frame (`full_frame_path`) solo
-   * de `clearedFrameIds` (sin archivo en Cloudinary o ya borrado). Devuelve
-   * cuántas filas cambiaron.
+   * Quita las columnas LEGACY de `ids` (recorte base64 de `meta` y
+   * `full_frame_path`: ya no hay nada remoto que borrar) y las claves de R2
+   * solo donde el objeto ya se borró (`cleared`). Devuelve cuántas filas
+   * cambiaron.
    */
   async clearDetectionImages(
     ids: readonly string[],
-    clearedFrameIds: readonly string[],
+    cleared: ClearedDetectionKeys,
   ): Promise<number> {
     if (ids.length === 0) {
       return 0;
     }
     return this.number(
       {
-        sql: `WITH affected AS (UPDATE "plate_detections" SET "meta" = ${META_WITHOUT_SNAPSHOT_SQL}, "full_frame_path" = CASE WHEN "id" = ANY($2::uuid[]) THEN NULL ELSE "full_frame_path" END WHERE "id" = ANY($1::uuid[]) RETURNING 1) SELECT count(*)::int AS "affected" FROM affected`,
-        params: [[...ids], [...clearedFrameIds]],
+        sql: `WITH affected AS (UPDATE "plate_detections" d SET "meta" = ${META_WITHOUT_SNAPSHOT_SQL}, "full_frame_path" = NULL, "plateCropKey" = CASE WHEN d."id" = ANY($2::uuid[]) THEN NULL ELSE d."plateCropKey" END, "fullFrameKey" = CASE WHEN d."id" = ANY($3::uuid[]) THEN NULL ELSE d."fullFrameKey" END FROM ${readKeysSource(4, 'r')} WHERE d."id" = ANY($1::uuid[]) AND d."id" = r."rowId" AND d."plateCropKey" IS NOT DISTINCT FROM r."rowCrop" AND d."fullFrameKey" IS NOT DISTINCT FROM r."rowFrame" RETURNING 1) SELECT count(*)::int AS "affected" FROM affected`,
+        params: [
+          [...ids],
+          [...cleared.cropIds],
+          [...cleared.frameIds],
+          ...readKeysParams(cleared),
+        ],
       },
       'affected',
     );
@@ -181,25 +258,25 @@ export class RetentionRepository {
   async findDetectionsToAnonymize(
     days: number,
     limit: number,
-  ): Promise<DetectionFrameRow[]> {
+  ): Promise<DetectionMediaRow[]> {
     const rows = rowsOf(
       await this.dataSource.query(
-        `SELECT d."id", d."full_frame_path" AS "fullFramePath" FROM "plate_detections" d WHERE ${DETECTIONS_TO_ANONYMIZE_WHERE} ORDER BY d."createdAt" LIMIT $2`,
+        `SELECT d."id", d."plateCropKey", d."fullFrameKey" FROM "plate_detections" d WHERE ${DETECTIONS_TO_ANONYMIZE_WHERE} ORDER BY d."createdAt" LIMIT $2`,
         [days, limit],
       ),
     );
-    return rows.map(toDetectionFrameRow);
+    return rows.map(toDetectionMediaRow);
   }
 
   /**
    * Anonimiza las detecciones `ids` (patente enmascarada, `plate_raw` y
-   * recorte a null; frame a null solo en `clearedFrameIds`) y, en sus
-   * intentos, `reason` y el residente. Revalida en el UPDATE que sigan sin
-   * anonimizar y sin intentos pendientes.
+   * columnas legacy a null; claves de R2 a null solo donde el objeto ya se
+   * borró, `cleared`) y, en sus intentos, `reason` y el residente. Revalida en
+   * el UPDATE que sigan sin anonimizar y sin intentos pendientes.
    */
   async anonymizeDetections(
     ids: readonly string[],
-    clearedFrameIds: readonly string[],
+    cleared: ClearedDetectionKeys,
   ): Promise<AnonymizedDetections> {
     if (ids.length === 0) {
       return { detections: 0, accessAttempts: 0 };
@@ -207,7 +284,7 @@ export class RetentionRepository {
     return anonymizeDetectionsWith(
       (sql, params) => this.dataSource.query(sql, params),
       ids,
-      clearedFrameIds,
+      cleared,
     );
   }
 
@@ -288,7 +365,7 @@ export type SqlExecutor = (sql: string, params: unknown[]) => Promise<unknown>;
 export async function anonymizeDetectionsWith(
   execute: SqlExecutor,
   ids: readonly string[],
-  clearedFrameIds: readonly string[],
+  cleared: ClearedDetectionKeys,
   options: { ignorePassageWindow?: boolean } = {},
 ): Promise<AnonymizedDetections> {
   const [row] = rowsOf(
@@ -296,9 +373,15 @@ export async function anonymizeDetectionsWith(
       `WITH updated AS (
         UPDATE "plate_detections" d
         SET "plate" = $3, "plate_raw" = NULL, "meta" = ${META_WITHOUT_SNAPSHOT_SQL},
-            "full_frame_path" = CASE WHEN d."id" = ANY($2::uuid[]) THEN NULL ELSE d."full_frame_path" END,
+            "full_frame_path" = NULL,
+            "plateCropKey" = CASE WHEN d."id" = ANY($2::uuid[]) THEN NULL ELSE d."plateCropKey" END,
+            "fullFrameKey" = CASE WHEN d."id" = ANY($5::uuid[]) THEN NULL ELSE d."fullFrameKey" END,
             "anonymizedAt" = now()
+        FROM ${readKeysSource(6, 'r')}
         WHERE d."id" = ANY($1::uuid[]) AND d."anonymizedAt" IS NULL AND NOT ${DETECTION_HAS_PENDING_ATTEMPT_SQL}
+          AND d."id" = r."rowId"
+          AND d."plateCropKey" IS NOT DISTINCT FROM r."rowCrop"
+          AND d."fullFrameKey" IS NOT DISTINCT FROM r."rowFrame"
         RETURNING d."id", d."passageId", ((d."meta" ->> 'plate_variant_of_passage') IS NOT NULL) AS "isVariant"
       ), passages AS (
         UPDATE "vehicle_passages" p SET "plate" = $3, "anonymizedAt" = now()
@@ -328,7 +411,7 @@ export async function anonymizeDetectionsWith(
       SELECT (SELECT count(*) FROM updated)::int AS "detections", (SELECT count(*) FROM attempts)::int AS "accessAttempts"`,
       [
         [...ids],
-        [...clearedFrameIds],
+        [...cleared.cropIds],
         MASKED_PLATE,
         // Retención: una pasada aún dentro de su ventana puede recibir lecturas y
         // no se enmascara. La SUPRESIÓN (derecho del titular) la enmascara
@@ -338,6 +421,8 @@ export async function anonymizeDetectionsWith(
           : parseLprPassageWindowSeconds(
               process.env.LPR_PASSAGE_WINDOW_SECONDS,
             ),
+        [...cleared.frameIds],
+        ...readKeysParams(cleared),
       ],
     ),
   );
@@ -347,9 +432,10 @@ export async function anonymizeDetectionsWith(
   };
 }
 
-function toDetectionFrameRow(row: Record<string, unknown>): DetectionFrameRow {
+function toDetectionMediaRow(row: Record<string, unknown>): DetectionMediaRow {
   return {
     id: requiredString(row.id, 'id'),
-    fullFramePath: stringOrNull(row.fullFramePath),
+    plateCropKey: stringOrNull(row.plateCropKey),
+    fullFrameKey: stringOrNull(row.fullFrameKey),
   };
 }

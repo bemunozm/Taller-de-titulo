@@ -40,6 +40,8 @@ import { TenantModule } from './common/tenant/tenant.module';
 import { OnboardingModule } from './onboarding/onboarding.module';
 import { AgentModule } from './agent/agent.module';
 import { PrivacyModule } from './privacy/privacy.module';
+import { StorageModule } from './storage/storage.module';
+import { MediaBackfillModule } from './media-backfill/media-backfill.module';
 
 @Module({
   imports: [
@@ -109,6 +111,10 @@ import { PrivacyModule } from './privacy/privacy.module';
     AgentModule,
     // Fase 4 · P7.R: retención diaria y supresión (Ley 21.719).
     PrivacyModule,
+    // Cloudflare R2: TODAS las imágenes del sistema (contracts/media-storage.json).
+    StorageModule,
+    // Traspaso temporal de las imágenes legacy (BD/Cloudinary) a R2; se elimina con las columnas legacy.
+    MediaBackfillModule,
   ],
   controllers: [],
   providers: [DataInitializationService, ExpirationService],

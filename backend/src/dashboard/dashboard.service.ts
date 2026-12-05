@@ -14,6 +14,7 @@ import {
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { PlateDetection } from '../detections/entities/plate-detection.entity';
 import { DUPLICATE_ACCESS_DECISION } from '../detections/access-decision';
+import { toDetectionView } from '../detections/detection-view';
 import { Visit, VisitStatus, VisitType } from '../visits/entities/visit.entity';
 import { Camera } from '../cameras/entities/camera.entity';
 import { User } from '../users/entities/user.entity';
@@ -717,11 +718,13 @@ export class DashboardService {
    */
   async getLatestDetections(query: DetectionsQueryDto, ctx: TenantContext) {
     const limit = query.limit || 10;
-    return await this.detectionsRepository.find({
+    const detections = await this.detectionsRepository.find({
       where: scopeWhere({}, ctx),
       take: limit,
       order: { createdAt: 'DESC' },
     });
+    // Sin claves de R2, rutas ni base64 de imagen: flags hasCrop/hasFrame.
+    return detections.map((detection) => toDetectionView(detection));
   }
 
   /**

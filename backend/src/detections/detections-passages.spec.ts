@@ -1,6 +1,7 @@
 import type { ConfigService } from '@nestjs/config';
 import type { Repository } from 'typeorm';
 import { DetectionsService } from './detections.service';
+import { asMediaService, createMediaDouble } from './media.double';
 import type { PlateDetection } from './entities/plate-detection.entity';
 import type { AccessAttempt } from './entities/access-attempt.entity';
 import type { VehiclePassage } from './entities/vehicle-passage.entity';
@@ -120,6 +121,7 @@ describe('DetectionsService — pasadas', () => {
       hub as unknown as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
       visits as unknown as VisitsService,
+      asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(passages),
     );
@@ -669,6 +671,7 @@ describe('DetectionsService — pasadas', () => {
         hub as unknown as HubGateway,
         { record: jest.fn() } as unknown as DoorOpenAuditor,
         visits as unknown as VisitsService,
+        asMediaService(createMediaDouble()),
         noConfig,
         asPassagesService(passages),
       );

@@ -71,10 +71,15 @@ services:
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
-      # Profile photos / privacy purge (optional)
-      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME:-}
-      CLOUDINARY_API_KEY: ${CLOUDINARY_API_KEY:-}
-      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET:-}
+      # Cloudflare R2 (private bucket): ALL images the system generates
+      # (evidence photos, profile pictures). Required: the backend does not start
+      # without them (see contracts/media-storage.json).
+      R2_ENDPOINT: ${R2_ENDPOINT:?R2_ENDPOINT is required}
+      R2_BUCKET: ${R2_BUCKET:?R2_BUCKET is required}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:?R2_ACCESS_KEY_ID is required}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:?R2_SECRET_ACCESS_KEY is required}
+      # One-off move of legacy images (DB base64 / Cloudinary) to R2; idempotent.
+      MEDIA_BACKFILL_ENABLED: ${MEDIA_BACKFILL_ENABLED:-true}
       # MediaMTX: the backend registers cameras via the Control API and proxies
       # WHEP; MediaMTX calls back the backend auth hook from a fixed IP.
       MEDIAMTX_URL: http://mediamtx:8889
@@ -194,10 +199,15 @@ services:
       LPR_OCR_DEVICE: ${LPR_OCR_DEVICE:-cpu}
       LPR_DETECTOR_IMGSZ: ${LPR_DETECTOR_IMGSZ:-640}
       LPR_DRY_RUN: ${LPR_DRY_RUN:-false}
-      LPR_RETENTION_DAYS: ${LPR_RETENTION_DAYS:-7}
-      LPR_RETENTION_MAX_MB: ${LPR_RETENTION_MAX_MB:-2000}
+      # Evidence photos go to the backend in the ingest POST (the backend stores
+      # them in R2): native resolution, this JPEG quality. The worker writes no
+      # evidence to disk and holds no storage credentials.
+      LPR_EVIDENCE_JPEG_QUALITY: ${LPR_EVIDENCE_JPEG_QUALITY:-90}
       LOG_LEVEL: ${LPR_LOG_LEVEL:-INFO}
     volumes:
+      # Legacy evidence volume: nothing is written here anymore. It stays mounted
+      # so the worker can delete the old files (plates in clear text) at startup;
+      # it can be removed in a later release.
       - lpr-detections:/app/lpr/detecciones
       - lpr-logs:/app/lpr/logs
       # NCNN exports. A zone-specific shape is exported at runtime (~15 s, torch

@@ -1,14 +1,14 @@
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-call -- `bind` sobre el driver devuelve `any` */
 import { Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import type { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import type { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
+import { createMediaServiceKit } from '../test-utils/media-service.fake';
 import type {
-  MediaBatchPurge,
-  MediaPurgerService,
-} from './media-purger.service';
-import type {
-  DetectionFrameRow,
+  ClearedDetectionKeys,
+  DetectionMediaRow,
+  MediaRow,
   RetentionRepository,
 } from './retention.repository';
 import type { SetBasedCategory, SetBasedSweep } from './retention-sql';
@@ -30,23 +30,31 @@ function fakeRepository() {
     runSetBasedBatch: jest.fn<Promise<number>, [SetBasedSweep, number, number]>(
       () => Promise.resolve(0),
     ),
+    findMediaBatch: jest.fn<
+      Promise<MediaRow[]>,
+      [SetBasedSweep, number, number, readonly string[]]
+    >(() => Promise.resolve([])),
+    applyMediaBatch: jest.fn<
+      Promise<number>,
+      [SetBasedSweep, readonly MediaRow[]]
+    >((_sweep, rows) => Promise.resolve(rows.length)),
     countDetectionImages: jest.fn(() => Promise.resolve(0)),
     findDetectionImageBatch: jest.fn<
-      Promise<DetectionFrameRow[]>,
+      Promise<DetectionMediaRow[]>,
       [number, number, readonly string[]]
     >(() => Promise.resolve([])),
     clearDetectionImages: jest.fn<
       Promise<number>,
-      [readonly string[], readonly string[]]
+      [readonly string[], ClearedDetectionKeys]
     >((ids) => Promise.resolve(ids.length)),
     countDetectionsToAnonymize: jest.fn(() => Promise.resolve(0)),
     findDetectionsToAnonymize: jest.fn<
-      Promise<DetectionFrameRow[]>,
+      Promise<DetectionMediaRow[]>,
       [number, number]
     >(() => Promise.resolve([])),
     anonymizeDetections: jest.fn<
       Promise<{ detections: number; accessAttempts: number }>,
-      [readonly string[], readonly string[]]
+      [readonly string[], ClearedDetectionKeys]
     >((ids) => Promise.resolve({ detections: ids.length, accessAttempts: 0 })),
     anonymizeStalePassages: jest.fn(() => Promise.resolve(0)),
     countDisabledUsersToAnonymize: jest.fn(() => Promise.resolve(0)),
@@ -58,23 +66,6 @@ function fakeRepository() {
 }
 
 type FakeRepository = ReturnType<typeof fakeRepository>;
-
-/** Purga sin URLs de Cloudinary: todo se puede limpiar. */
-function fakePurger() {
-  return {
-    purgeBatch: jest.fn<
-      Promise<MediaBatchPurge>,
-      [ReadonlyArray<{ id: string; url: string | null }>, string]
-    >((rows) =>
-      Promise.resolve({
-        clearableIds: rows.map((row) => row.id),
-        keptIds: [],
-        deleted: 0,
-        foreign: 0,
-      }),
-    ),
-  };
-}
 
 function fakeAnonymizer() {
   return {
@@ -89,16 +80,25 @@ function fakeAnonymizer() {
   };
 }
 
-function rowsOf(count: number, prefix: string): DetectionFrameRow[] {
+function rowsOf(count: number, prefix: string): DetectionMediaRow[] {
   return Array.from({ length: count }, (_, i) => ({
     id: `${prefix}-${i}`,
-    fullFramePath: null,
+    plateCropKey: null,
+    fullFrameKey: null,
   }));
 }
 
+const ORG = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
+const keyOf = (kind: string, n: number): string =>
+  `org/${ORG}/${kind}/2026/10/01/00000000-0000-4000-8000-${String(n).padStart(12, '0')}.jpg`;
+const cropKey = (n: number): string =>
+  `org/${ORG}/plates/2026/10/01/00000000-0000-4000-8000-${String(n).padStart(12, '0')}-crop.jpg`;
+const frameKey = (n: number): string =>
+  `org/${ORG}/plates/2026/10/01/00000000-0000-4000-8000-${String(n).padStart(12, '0')}-frame.jpg`;
+
 describe('RetentionService (Fase 4 · P7.R)', () => {
   let repository: FakeRepository;
-  let purger: ReturnType<typeof fakePurger>;
+  let kit: ReturnType<typeof createMediaServiceKit>;
   let anonymizer: ReturnType<typeof fakeAnonymizer>;
   let auditLog: jest.Mock;
 
@@ -106,7 +106,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
     const config = { get: (name: string) => env[name] };
     return new RetentionService(
       repository as unknown as RetentionRepository,
-      purger as unknown as MediaPurgerService,
+      kit.media,
       anonymizer as unknown as DisabledUserAnonymizer,
       { log: auditLog } as unknown as AuditService,
       config as unknown as ConfigService,
@@ -124,7 +124,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       jest.spyOn(Logger.prototype, level).mockImplementation(() => undefined);
     }
     repository = fakeRepository();
-    purger = fakePurger();
+    kit = createMediaServiceKit();
     anonymizer = fakeAnonymizer();
     auditLog = jest.fn().mockResolvedValue(undefined);
   });
@@ -166,8 +166,13 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       RETENTION_AUDIT_DAYS: '730',
     }).run();
 
+    // Las categorías con imagen en R2 pasan por `findMediaBatch`; el resto por
+    // `runSetBasedBatch`.
     const daysOf = (category: SetBasedCategory) =>
-      batchCallsFor(category)[0][1];
+      (batchCallsFor(category)[0] ??
+        repository.findMediaBatch.mock.calls.find(
+          ([sweep]) => sweep.category === category,
+        ))?.[1];
     expect(daysOf('visits')).toBe(120);
     expect(daysOf('conciergeSessions')).toBe(120);
     expect(daysOf('anomalyImages')).toBe(15);
@@ -249,10 +254,11 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
   });
 
   describe('dry-run (RETENTION_DRY_RUN=true)', () => {
-    it('solo cuenta: no ejecuta lotes, no borra en Cloudinary ni anonimiza usuarios', async () => {
+    it('solo cuenta: no ejecuta lotes, no borra en R2 ni anonimiza usuarios', async () => {
       repository.countSetBased.mockImplementation((sweep) =>
         Promise.resolve(sweep.category === 'visits' ? 12 : 1),
       );
+      const deleteMany = jest.spyOn(kit.driver, 'deleteMany');
       repository.countDetectionImages.mockResolvedValue(7);
       repository.countDetectionsToAnonymize.mockResolvedValue(5);
       repository.countDisabledUsersToAnonymize.mockResolvedValue(2);
@@ -266,7 +272,8 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       expect(repository.findDetectionsToAnonymize).not.toHaveBeenCalled();
       expect(repository.anonymizeDetections).not.toHaveBeenCalled();
       expect(repository.findDisabledUsersToAnonymize).not.toHaveBeenCalled();
-      expect(purger.purgeBatch).not.toHaveBeenCalled();
+      expect(repository.findMediaBatch).not.toHaveBeenCalled();
+      expect(deleteMany).not.toHaveBeenCalled();
       expect(anonymizer.anonymize).not.toHaveBeenCalled();
       expect(summary.categories.visits?.rows).toBe(12);
       expect(summary.categories.detectionImages?.rows).toBe(7);
@@ -329,63 +336,92 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
     expect(repository.runSetBasedBatch).toHaveBeenCalled();
   });
 
-  describe('imágenes de detecciones y Cloudinary (best-effort)', () => {
-    it('un fallo de Cloudinary no frena el barrido: conserva esa URL y no la repite en la corrida', async () => {
-      const batch: DetectionFrameRow[] = [
-        { id: 'a', fullFramePath: '/frames/a.jpg' },
-        {
-          id: 'b',
-          fullFramePath:
-            'https://res.cloudinary.com/x/image/upload/v1/lpr/b.jpg',
-        },
-        { id: 'c', fullFramePath: null },
-      ];
-      repository.findDetectionImageBatch.mockResolvedValueOnce(batch);
-      purger.purgeBatch.mockResolvedValueOnce({
-        clearableIds: ['a', 'c'],
-        keptIds: ['b'],
-        deleted: 0,
-        foreign: 0,
+  describe('imágenes de detecciones en R2 (borrado por clave)', () => {
+    it('recuperación: R2 borró pero el UPDATE falló -> el siguiente barrido reintenta con objetos inexistentes (borrado idempotente) y limpia las claves', async () => {
+      [cropKey(1), frameKey(1)].forEach(kit.seed);
+      const row = {
+        id: 'a',
+        plateCropKey: cropKey(1),
+        fullFrameKey: frameKey(1),
+      };
+      repository.findDetectionImageBatch.mockResolvedValue([row]);
+      repository.clearDetectionImages.mockRejectedValueOnce(
+        new Error('cannot cast type integer to uuid[]'),
+      );
+
+      // Corrida 1: los objetos se borran y el UPDATE falla (la fila conserva las claves).
+      await build().run();
+      expect(kit.driver.objects.size).toBe(0);
+
+      // Corrida 2: la fila sigue con sus claves; borrar lo inexistente no falla.
+      repository.clearDetectionImages.mockClear();
+      const summary = await build().run();
+
+      expect(repository.clearDetectionImages).toHaveBeenCalledWith(
+        ['a'],
+        expect.objectContaining({ cropIds: ['a'], frameIds: ['a'] }),
+      );
+      expect(summary.categories.detectionImages).toMatchObject({
+        imagesPending: 0,
       });
+    });
+
+    it('borra el recorte y el cuadro en R2 y limpia legacy + claves de lo borrado', async () => {
+      [cropKey(1), frameKey(1), frameKey(2)].forEach(kit.seed);
+      repository.findDetectionImageBatch.mockResolvedValueOnce([
+        { id: 'a', plateCropKey: cropKey(1), fullFrameKey: frameKey(1) },
+        { id: 'b', plateCropKey: null, fullFrameKey: frameKey(2) },
+        { id: 'c', plateCropKey: null, fullFrameKey: null },
+      ]);
 
       const summary = await build().run();
 
-      expect(purger.purgeBatch).toHaveBeenCalledWith(
-        [
-          { id: 'a', url: '/frames/a.jpg' },
-          {
-            id: 'b',
-            url: 'https://res.cloudinary.com/x/image/upload/v1/lpr/b.jpg',
-          },
-          { id: 'c', url: null },
-        ],
-        'lpr-frame',
-      );
-      // El recorte de `meta` se quita en las tres; el frame solo en a y c.
+      expect(kit.driver.objects.size).toBe(0);
       expect(repository.clearDetectionImages).toHaveBeenCalledWith(
         ['a', 'b', 'c'],
-        ['a', 'c'],
+        expect.objectContaining({
+          cropIds: ['a', 'b', 'c'],
+          frameIds: ['a', 'b', 'c'],
+        }),
       );
       expect(summary.categories.detectionImages).toMatchObject({
         rows: 3,
-        imagesPending: 1,
+        imagesDeleted: 3,
+        imagesPending: 0,
         capped: false,
+      });
+    });
+
+    it('un fallo de R2 no frena el barrido: conserva ESA clave y no la repite en la corrida', async () => {
+      [cropKey(1), frameKey(1), cropKey(2)].forEach(kit.seed);
+      kit.driver.failDeleteOf.add(frameKey(1));
+      repository.findDetectionImageBatch.mockResolvedValueOnce([
+        { id: 'a', plateCropKey: cropKey(1), fullFrameKey: frameKey(1) },
+        { id: 'b', plateCropKey: cropKey(2), fullFrameKey: null },
+      ]);
+
+      const summary = await build().run();
+
+      // El recorte de 'a' sí se vació; su cuadro conserva la clave.
+      expect(repository.clearDetectionImages).toHaveBeenCalledWith(
+        ['a', 'b'],
+        expect.objectContaining({ cropIds: ['a', 'b'], frameIds: ['b'] }),
+      );
+      expect(kit.driver.objects.has(frameKey(1))).toBe(true);
+      expect(summary.categories.detectionImages).toMatchObject({
+        imagesDeleted: 2,
+        imagesPending: 1,
       });
     });
 
     it('los ids que fallaron se excluyen de los lotes siguientes', async () => {
       const full = rowsOf(RETENTION_BATCH_SIZE, 'img');
+      full[0] = { id: 'img-0', plateCropKey: null, fullFrameKey: frameKey(7) };
+      kit.seed(frameKey(7));
+      kit.driver.failDeleteOf.add(frameKey(7));
       repository.findDetectionImageBatch
         .mockResolvedValueOnce(full)
         .mockResolvedValueOnce([]);
-      purger.purgeBatch.mockImplementationOnce((rows) =>
-        Promise.resolve({
-          clearableIds: rows.slice(1).map((row) => row.id),
-          keptIds: [rows[0].id],
-          deleted: rows.length - 1,
-          foreign: 1,
-        }),
-      );
 
       const summary = await build().run();
 
@@ -394,18 +430,182 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
         'img-0',
       ]);
       expect(summary.categories.detectionImages).toMatchObject({
-        imagesDeleted: RETENTION_BATCH_SIZE - 1,
+        imagesDeleted: 0,
         imagesPending: 1,
-        imagesForeign: 1,
       });
     });
   });
 
+  describe('anomalías y pasos peatonales en R2', () => {
+    const sweepOfCategory = (category: SetBasedCategory) =>
+      repository.findMediaBatch.mock.calls.find(
+        ([sweep]) => sweep.category === category,
+      );
+
+    it('imágenes (30 d): borra el objeto y vacía clave + legacy; una fila solo legacy se vacía sin tocar R2', async () => {
+      kit.seed(keyOf('anomalies', 1));
+      repository.findMediaBatch.mockImplementation((sweep) =>
+        Promise.resolve(
+          sweep.category === 'anomalyImages'
+            ? [
+                { id: 'a1', mediaKey: keyOf('anomalies', 1) },
+                { id: 'a2', mediaKey: null },
+              ]
+            : [],
+        ),
+      );
+
+      const summary = await build().run();
+
+      expect(sweepOfCategory('anomalyImages')?.[1]).toBe(30);
+      expect(kit.driver.objects.size).toBe(0);
+      const [sweep, ids] = repository.applyMediaBatch.mock.calls.find(
+        ([s]) => s.category === 'anomalyImages',
+      )!;
+      expect(sweep.action).toBe('purge-images');
+      expect(ids.map((row) => row.id)).toEqual(['a1', 'a2']);
+      expect(summary.categories.anomalyImages).toMatchObject({
+        rows: 2,
+        imagesDeleted: 1,
+        imagesPending: 0,
+      });
+    });
+
+    it('carrera con el traspaso: la clave cambió tras la lectura -> la fila NO se da por limpia y la siguiente corrida borra ese objeto', async () => {
+      const late = keyOf('anomalies', 7);
+      kit.seed(late);
+      // Corrida 1: se lee SIN clave (recorte solo en legacy); el UPDATE condicionado
+      // a NULL no afecta la fila porque el traspaso fijó la clave entretanto.
+      repository.findMediaBatch.mockImplementationOnce((sweep) =>
+        Promise.resolve(
+          sweep.category === 'anomalyImages'
+            ? [{ id: 'a7', mediaKey: null }]
+            : [],
+        ),
+      );
+      repository.applyMediaBatch.mockImplementation((sweep) =>
+        Promise.resolve(sweep.category === 'anomalyImages' ? 0 : 0),
+      );
+
+      const first = await build().run();
+
+      const call = repository.applyMediaBatch.mock.calls.find(
+        ([s]) => s.category === 'anomalyImages',
+      )!;
+      expect(call[1]).toEqual([{ id: 'a7', mediaKey: null }]);
+      expect(first.categories.anomalyImages).toMatchObject({ rows: 0 });
+      expect(kit.driver.objects.has(late)).toBe(true);
+
+      // Corrida 2: ahora se lee la clave nueva y el objeto se borra.
+      repository.findMediaBatch.mockImplementation((sweep) =>
+        Promise.resolve(
+          sweep.category === 'anomalyImages'
+            ? [{ id: 'a7', mediaKey: late }]
+            : [],
+        ),
+      );
+      repository.applyMediaBatch.mockImplementation((_s, rows) =>
+        Promise.resolve(rows.length),
+      );
+      await build().run();
+
+      expect(kit.driver.objects.has(late)).toBe(false);
+    });
+
+    it('R2 falla: la fila conserva su clave (no se vacía) y no se repite en la corrida', async () => {
+      kit.seed(keyOf('anomalies', 1));
+      kit.seed(keyOf('anomalies', 2));
+      kit.driver.failDeleteOf.add(keyOf('anomalies', 1));
+      repository.findMediaBatch.mockImplementation((sweep) =>
+        Promise.resolve(
+          sweep.category === 'anomalyImages'
+            ? [
+                { id: 'a1', mediaKey: keyOf('anomalies', 1) },
+                { id: 'a2', mediaKey: keyOf('anomalies', 2) },
+              ]
+            : [],
+        ),
+      );
+
+      const summary = await build().run();
+
+      const call = repository.applyMediaBatch.mock.calls.find(
+        ([s]) => s.category === 'anomalyImages',
+      )!;
+      expect(call[1].map((row) => row.id)).toEqual(['a2']);
+      expect(kit.driver.objects.has(keyOf('anomalies', 1))).toBe(true);
+      expect(summary.categories.anomalyImages).toMatchObject({
+        rows: 1,
+        imagesDeleted: 1,
+        imagesPending: 1,
+      });
+    });
+
+    it('filas (90 d): borra el objeto ANTES de la fila y NO borra la fila si R2 falló', async () => {
+      kit.seed(keyOf('pedestrian-passages', 1));
+      kit.seed(keyOf('pedestrian-passages', 2));
+      kit.driver.failDeleteOf.add(keyOf('pedestrian-passages', 2));
+      const order: string[] = [];
+      const original = kit.driver.deleteMany.bind(kit.driver);
+      jest.spyOn(kit.driver, 'deleteMany').mockImplementation((keys) => {
+        order.push('r2');
+        return original(keys);
+      });
+      repository.applyMediaBatch.mockImplementation((sweep, rows) => {
+        if (sweep.category === 'pedestrianPassages') order.push('db');
+        return Promise.resolve(rows.length);
+      });
+      repository.findMediaBatch.mockImplementation((sweep) =>
+        Promise.resolve(
+          sweep.category === 'pedestrianPassages'
+            ? [
+                { id: 'p1', mediaKey: keyOf('pedestrian-passages', 1) },
+                { id: 'p2', mediaKey: keyOf('pedestrian-passages', 2) },
+                { id: 'p3', mediaKey: null },
+              ]
+            : [],
+        ),
+      );
+
+      const summary = await build().run();
+
+      const call = repository.applyMediaBatch.mock.calls.find(
+        ([s]) => s.category === 'pedestrianPassages',
+      )!;
+      expect(call[0].action).toBe('delete');
+      expect(call[1].map((row) => row.id)).toEqual(['p1', 'p3']);
+      expect(order).toEqual(['r2', 'db']);
+      expect(summary.categories.pedestrianPassages).toMatchObject({
+        rows: 2,
+        imagesPending: 1,
+      });
+    });
+
+    it('sin avance (todo falló en un lote lleno) corta en vez de repetirlo', async () => {
+      const rows = Array.from({ length: RETENTION_BATCH_SIZE }, (_, i) => ({
+        id: `p${i}`,
+        mediaKey: keyOf('pedestrian-passages', i),
+      }));
+      rows.forEach((row) => kit.driver.failDeleteOf.add(row.mediaKey));
+      repository.findMediaBatch.mockImplementation((sweep) =>
+        Promise.resolve(sweep.category === 'pedestrianPassages' ? rows : []),
+      );
+
+      await build().run();
+
+      const calls = repository.findMediaBatch.mock.calls.filter(
+        ([sweep]) => sweep.category === 'pedestrianPassages',
+      );
+      expect(calls).toHaveLength(1);
+    });
+  });
+
   describe('detecciones e intentos', () => {
-    it('anonimiza con los frames ya liberados y suma los intentos', async () => {
+    it('borra los objetos de R2 y anonimiza con las claves liberadas; suma los intentos', async () => {
+      kit.seed(cropKey(2));
       repository.findDetectionsToAnonymize.mockResolvedValueOnce([
-        { id: 'd1', fullFramePath: null },
-        { id: 'd2', fullFramePath: '/frames/d2.jpg' },
+        { id: 'd1', plateCropKey: null, fullFrameKey: null },
+        { id: 'd2', plateCropKey: cropKey(2), fullFrameKey: null },
       ]);
       repository.anonymizeDetections.mockResolvedValueOnce({
         detections: 2,
@@ -414,15 +614,37 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
 
       const summary = await build().run();
 
+      expect(kit.driver.objects.size).toBe(0);
       expect(repository.anonymizeDetections).toHaveBeenCalledWith(
         ['d1', 'd2'],
-        ['d1', 'd2'],
+        expect.objectContaining({
+          cropIds: ['d1', 'd2'],
+          frameIds: ['d1', 'd2'],
+        }),
       );
       expect(summary.categories.detections).toMatchObject({
         action: 'anonymize',
         days: 90,
         rows: 2,
         accessAttempts: 3,
+      });
+    });
+
+    it('R2 falla: anonimiza igual pero conserva la clave de esa imagen (la barre detectionImages después)', async () => {
+      kit.seed(frameKey(3));
+      kit.driver.failDeleteOf.add(frameKey(3));
+      repository.findDetectionsToAnonymize.mockResolvedValueOnce([
+        { id: 'd1', plateCropKey: null, fullFrameKey: frameKey(3) },
+      ]);
+
+      const summary = await build().run();
+
+      expect(repository.anonymizeDetections).toHaveBeenCalledWith(
+        ['d1'],
+        expect.objectContaining({ cropIds: ['d1'], frameIds: [] }),
+      );
+      expect(summary.categories.detections).toMatchObject({
+        imagesPending: 1,
       });
     });
 
@@ -484,7 +706,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       });
     });
 
-    it('una foto pendiente en Cloudinary no repite la cuenta en la corrida; una ya anonimizada no suma', async () => {
+    it('una foto pendiente en R2 no repite la cuenta en la corrida; una ya anonimizada no suma', async () => {
       const full = Array.from(
         { length: RETENTION_USER_BATCH_SIZE },
         (_, i) => ({

@@ -33,7 +33,7 @@ export class UpdateUserDto extends PartialType(
   familyId?: string | null;
 
   // Fase 4 · P7 (corrección cyber B1): sin `profilePicture`. La foto se sube
-  // por `POST /auth/upload-profile-picture` (URL de NUESTRO Cloudinary); una
-  // URL arbitraria en la foto de otro usuario terminaba borrándose al
-  // anonimizarlo. Con `forbidNonWhitelisted`, enviarla responde 400.
+  // por `POST /auth/upload-profile-picture` (objeto en R2); tampoco se acepta
+  // `profilePictureKey`: una clave arbitraria apuntaría a la foto de otro
+  // usuario (y se borraría al anonimizarlo). Con `forbidNonWhitelisted`, enviarla responde 400.
 }

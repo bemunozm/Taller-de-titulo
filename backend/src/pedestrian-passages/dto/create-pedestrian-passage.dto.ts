@@ -19,6 +19,10 @@ import {
   PASSAGE_DIRECTIONS,
   type PassageDirection,
 } from '../pedestrian-passage.types';
+import { isJpegBase64 } from '../../storage/jpeg-image';
+
+// Misma regla que toda imagen de ingesta (storage/jpeg-image).
+export { isJpegBase64 };
 
 /**
  * Body de `POST /pedestrian-passages` (ingesta del worker Guardián). Contrato:
@@ -27,23 +31,6 @@ import {
  * global); a diferencia de `POST /anomalies` (cuerpo sin DTO), acá TODO el
  * cuerpo está tipado: la ruta la llama una API key de servicio y recibe fotos.
  */
-
-/** Base64 estándar de un JPEG (`FFD8FF` = `/9j/`), sin prefijo `data:`. */
-const JPEG_BASE64 = /^\/9j\/[A-Za-z0-9+/]*={0,2}$/;
-
-/**
- * ¿`value` es un JPEG en base64 sin prefijo? Valida el alfabeto, el relleno y
- * que el largo sea múltiplo de 4. Solo regex de recorrido lineal (sin
- * retroceso) y el largo se acota antes: no hay ReDoS posible.
- */
-export function isJpegBase64(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length <= MAX_PASSAGE_SNAPSHOT_B64_LENGTH &&
-    value.length % 4 === 0 &&
-    JPEG_BASE64.test(value)
-  );
-}
 
 /**
  * ¿`crossedAt` (ms epoch) cae dentro de la ventana creíble respecto de `now`?

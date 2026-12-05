@@ -391,11 +391,11 @@ describe('Límites del body (Fase 4 · P7 / P9)', () => {
     });
   });
 
-  describe('bitácora peatonal: 1 MB con API key VERIFICADA', () => {
+  describe('bitácora peatonal: 4 MB con API key VERIFICADA', () => {
     const PATH = '/api/v1/pedestrian-passages';
 
-    it('el límite de la ruta es 1 MB (mucho menor que el de la ingesta del LPR)', () => {
-      expect(PEDESTRIAN_PASSAGE_BODY_LIMIT).toBe('1mb');
+    it('el límite de la ruta es 4 MB (menor que el de la ingesta del LPR)', () => {
+      expect(PEDESTRIAN_PASSAGE_BODY_LIMIT).toBe('4mb');
     });
 
     it('acepta ~800 KB (foto en base64) y verifica la key UNA vez', async () => {
@@ -408,10 +408,18 @@ describe('Límites del body (Fase 4 · P7 / P9)', () => {
       expect(verifyApiKey).toHaveBeenCalledTimes(1);
     });
 
-    it('con 2 MB (cabe en la ingesta del LPR, no acá): 413', async () => {
+    it('acepta ~3 MB (foto HD en base64, el tope por imagen)', async () => {
       const response = await post(PATH)
         .set('x-api-key', VALID_KEY)
-        .send({ snapshot_jpeg_b64: 'A'.repeat(2 * MB) });
+        .send({ cameraId: 'cam-1', snapshot_jpeg_b64: 'A'.repeat(3 * MB) });
+
+      expect(response.status).toBe(201);
+    });
+
+    it('con 5 MB (cabe en la ingesta del LPR, no acá): 413', async () => {
+      const response = await post(PATH)
+        .set('x-api-key', VALID_KEY)
+        .send({ snapshot_jpeg_b64: 'A'.repeat(5 * MB) });
 
       expect(response.status).toBe(413);
       expect(response.body).toMatchObject({ statusCode: 413 });

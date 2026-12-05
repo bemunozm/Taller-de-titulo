@@ -9,7 +9,6 @@ import { User } from 'src/users/entities/user.entity';
 import { AuthorizationGuard } from './guards/authorization.guard';
 import { AuthGuard } from './auth.guard';
 import { MailerModule } from '@nestjs-modules/mailer';
-import { CloudinaryModule } from 'src/cloudinary/cloudinary.module';
 import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
 import { DataExportService } from '../privacy/data-export.service';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
@@ -22,7 +21,6 @@ const logger = new Logger('AuthModule');
   imports: [
     forwardRef(() => UsersModule),
     ConfigModule,
-    CloudinaryModule,
     // Vehicle/Visit/Notification: exportación del titular (Fase 4 · P7.R,
     // `GET /auth/me/data-export`, DataExportService).
     TypeOrmModule.forFeature([User, Vehicle, Visit, Notification]),

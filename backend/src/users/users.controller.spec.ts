@@ -11,6 +11,9 @@ import type { App } from 'supertest/types';
 import type { Observable } from 'rxjs';
 import { UsersController } from './users.controller';
 import { UsersService } from './users.service';
+import { MediaService } from '../storage/media.service';
+import { Readable } from 'node:stream';
+import { NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
@@ -56,7 +59,9 @@ describe('UsersController (HTTP)', () => {
     disableForActor: jest.Mock;
     enableForActor: jest.Mock;
     createAccountByAdmin: jest.Mock;
+    findProfilePictureKeyForActor: jest.Mock;
   };
+  let media: { readImage: jest.Mock };
 
   beforeEach(async () => {
     usersService = {
@@ -67,11 +72,24 @@ describe('UsersController (HTTP)', () => {
       disableForActor: jest.fn().mockResolvedValue({ affected: 1 }),
       enableForActor: jest.fn().mockResolvedValue({ affected: 1 }),
       createAccountByAdmin: jest.fn().mockResolvedValue({ id: USER_ID }),
+      findProfilePictureKeyForActor: jest
+        .fn()
+        .mockResolvedValue('users/k/profile/p.png'),
+    };
+    media = {
+      readImage: jest.fn().mockResolvedValue({
+        stream: Readable.from([Buffer.from([0x89, 0x50, 0x4e, 0x47])]),
+        contentType: 'image/png',
+        contentLength: 4,
+      }),
     };
 
     const moduleRef: TestingModule = await Test.createTestingModule({
       controllers: [UsersController],
-      providers: [{ provide: UsersService, useValue: usersService }],
+      providers: [
+        { provide: UsersService, useValue: usersService },
+        { provide: MediaService, useValue: media },
+      ],
     })
       .overrideGuard(AuthGuard)
       .useValue({
@@ -164,6 +182,55 @@ describe('UsersController (HTTP)', () => {
     }
   });
 
+  describe('GET /users/:id/profile-picture', () => {
+    it('devuelve los bytes con Content-Type y cabeceras de caché/nosniff, y no revela la clave', async () => {
+      const res = await request(server())
+        .get(`/api/v1/users/${USER_ID}/profile-picture`)
+        .buffer(true)
+        .parse((r, cb) => {
+          const chunks: Buffer[] = [];
+          r.on('data', (c: Buffer) => chunks.push(c));
+          r.on('end', () => cb(null, Buffer.concat(chunks)));
+        })
+        .expect(200);
+      expect(res.headers['content-type']).toContain('image/png');
+      expect(res.headers['cache-control']).toBe('private, no-store');
+      expect(res.headers['x-content-type-options']).toBe('nosniff');
+      expect(Buffer.from(res.body as Buffer)).toEqual(
+        Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      );
+      expect(JSON.stringify(res.headers)).not.toContain('users/k');
+      expect(usersService.findProfilePictureKeyForActor).toHaveBeenCalledWith(
+        USER_ID,
+        expect.objectContaining({ userId: 'admin-a', organizationId: ORG_A }),
+      );
+      expect(media.readImage).toHaveBeenCalledWith('users/k/profile/p.png');
+    });
+
+    it('usuario ajeno / sin foto (el servicio lanza 404) -> 404 sin leer R2', async () => {
+      usersService.findProfilePictureKeyForActor.mockRejectedValue(
+        new NotFoundException('Usuario no encontrado'),
+      );
+      await request(server())
+        .get(`/api/v1/users/${USER_ID}/profile-picture`)
+        .expect(404);
+      expect(media.readImage).not.toHaveBeenCalled();
+    });
+
+    it('la clave existe pero el objeto no (R2) -> 404', async () => {
+      media.readImage.mockResolvedValue(null);
+      await request(server())
+        .get(`/api/v1/users/${USER_ID}/profile-picture`)
+        .expect(404);
+    });
+
+    it('id que no es UUID -> 400', async () => {
+      await request(server())
+        .get('/api/v1/users/x/profile-picture')
+        .expect(400);
+    });
+  });
+
   it('un :id que no es UUID -> 400 sin llegar al servicio', async () => {
     await request(server()).get('/api/v1/users/no-es-uuid').expect(400);
     expect(usersService.findOneForActor).not.toHaveBeenCalled();
@@ -189,5 +256,40 @@ describe('UsersController (HTTP)', () => {
       .post('/api/v1/users/create-by-admin')
       .send({ ...body, organizationId: 'org-1' })
       .expect(400);
+  });
+});
+
+describe('GET /users/:id/profile-picture sin sesión', () => {
+  it('401 y no toca el servicio ni R2', async () => {
+    const service = { findProfilePictureKeyForActor: jest.fn() };
+    const media = { readImage: jest.fn() };
+    const moduleRef = await Test.createTestingModule({
+      controllers: [UsersController],
+      providers: [
+        { provide: UsersService, useValue: service },
+        { provide: MediaService, useValue: media },
+      ],
+    })
+      .overrideGuard(AuthGuard)
+      .useValue({
+        canActivate: () => {
+          throw new UnauthorizedException();
+        },
+      })
+      .overrideGuard(AuthorizationGuard)
+      .useValue({ canActivate: () => true })
+      .compile();
+    const app = moduleRef.createNestApplication();
+    app.setGlobalPrefix('api/v1');
+    await app.init();
+    try {
+      await request(app.getHttpServer() as App)
+        .get(`/api/v1/users/${USER_ID}/profile-picture`)
+        .expect(401);
+      expect(service.findProfilePictureKeyForActor).not.toHaveBeenCalled();
+      expect(media.readImage).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -7,6 +7,7 @@ import {
   InternalServerErrorException,
 } from '@nestjs/common';
 import { UsersService } from './users.service';
+import { MediaService } from '../storage/media.service';
 import { User } from './entities/user.entity';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { Role } from '../roles/entities/role.entity';
@@ -35,7 +36,10 @@ describe('UsersService', () => {
   /** Cierre de sesiones de better-auth (`revokeUserSessions`). */
   const deleteUserSessions = jest.fn().mockResolvedValue(undefined);
 
+  const media = { deleteImage: jest.fn<Promise<boolean>, [string]>() };
+
   beforeEach(async () => {
+    media.deleteImage.mockReset().mockResolvedValue(true);
     const mockRepository = createMockRepository<User>();
 
     const module: TestingModule = await Test.createTestingModule({
@@ -66,6 +70,7 @@ describe('UsersService', () => {
           },
         },
         { provide: OrganizationMembershipService, useValue: {} },
+        { provide: MediaService, useValue: media },
       ],
     }).compile();
 
@@ -207,6 +212,48 @@ describe('UsersService', () => {
     });
   });
 
+  describe('replaceProfilePictureKey (UPDATE condicionado a la clave leída)', () => {
+    it('con clave previa: WHERE profilePictureKey = esa clave; anula la URL legacy en el mismo UPDATE', async () => {
+      repository.update.mockResolvedValue({ affected: 1 });
+
+      await expect(
+        service.replaceProfilePictureKey(
+          '1',
+          'users/u/profile/a.jpg',
+          'users/u/profile/b.jpg',
+        ),
+      ).resolves.toBe(true);
+
+      expect(repository.update).toHaveBeenCalledWith(
+        { id: '1', profilePictureKey: 'users/u/profile/a.jpg' },
+        { profilePictureKey: 'users/u/profile/b.jpg', profilePicture: null },
+      );
+    });
+
+    it('sin clave previa usa IS NULL (TypeORM ignora null en un where)', async () => {
+      repository.update.mockResolvedValue({ affected: 1 });
+
+      await service.replaceProfilePictureKey(
+        '1',
+        null,
+        'users/u/profile/b.jpg',
+      );
+
+      const [criteria] = repository.update.mock.calls[0] as [
+        { profilePictureKey: { type: string } },
+      ];
+      expect(criteria.profilePictureKey.type).toBe('isNull');
+    });
+
+    it('si la fila cambió (0 filas afectadas) devuelve false', async () => {
+      repository.update.mockResolvedValue({ affected: 0 });
+
+      await expect(
+        service.replaceProfilePictureKey('1', 'users/u/profile/a.jpg', null),
+      ).resolves.toBe(false);
+    });
+  });
+
   describe('remove', () => {
     it('should delete the user', async () => {
       // Arrange
@@ -219,6 +266,53 @@ describe('UsersService', () => {
       // Assert
       expect(repository.delete).toHaveBeenCalledWith('1');
       expect(result).toEqual(deleteResult);
+    });
+
+    it('borra la foto de perfil en R2 DESPUÉS de borrar la cuenta', async () => {
+      repository.findOne.mockResolvedValue({
+        id: '1',
+        profilePictureKey: 'users/u/profile/p.jpg',
+      });
+      repository.delete.mockResolvedValue({ affected: 1, raw: {} });
+
+      await service.remove('1');
+
+      expect(media.deleteImage).toHaveBeenCalledWith('users/u/profile/p.jpg');
+      expect(media.deleteImage.mock.invocationCallOrder[0]).toBeGreaterThan(
+        repository.delete.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('si el borrado remoto de la foto falla, la cuenta se elimina igual', async () => {
+      repository.findOne.mockResolvedValue({
+        id: '1',
+        profilePictureKey: 'users/u/profile/p.jpg',
+      });
+      media.deleteImage.mockResolvedValue(false);
+      repository.delete.mockResolvedValue({ affected: 1, raw: {} });
+
+      await expect(service.remove('1')).resolves.toEqual({
+        affected: 1,
+        raw: {},
+      });
+    });
+
+    it('no toca R2 si la cuenta no tenía foto o el borrado de la cuenta falla', async () => {
+      repository.findOne.mockResolvedValue({
+        id: '1',
+        profilePictureKey: null,
+      });
+      repository.delete.mockResolvedValue({ affected: 1, raw: {} });
+      await service.remove('1');
+      expect(media.deleteImage).not.toHaveBeenCalled();
+
+      repository.findOne.mockResolvedValue({
+        id: '1',
+        profilePictureKey: 'users/u/profile/p.jpg',
+      });
+      repository.delete.mockResolvedValue({ affected: 0, raw: {} });
+      await expect(service.remove('1')).rejects.toThrow(NotFoundException);
+      expect(media.deleteImage).not.toHaveBeenCalled();
     });
 
     it('corrección P6: cierra las sesiones con better-auth ANTES de borrar (el hook corta el socket; la FK en cascada no)', async () => {

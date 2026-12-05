@@ -16,8 +16,9 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { User } from './entities/user.entity';
 import { Role } from '../roles/entities/role.entity';
 import { Family } from '../families/entities/family.entity';
-import { In, Raw, Repository } from 'typeorm';
+import { In, IsNull, Raw, Repository } from 'typeorm';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
+import { MediaService } from '../storage/media.service';
 import {
   canViewWholeCondominium,
   type TenantActor,
@@ -67,6 +68,9 @@ export interface AnonymizationTarget {
   id: string;
   disabled: boolean;
   anonymizedAt: Date | null;
+  /** Clave de la foto en Cloudflare R2 (nunca sale en una respuesta). */
+  profilePictureKey: string | null;
+  /** LEGACY: URL de Cloudinary (solo se limpia; ya no se borra en remoto). */
   profilePicture: string | null;
   image: string | null;
 }
@@ -79,7 +83,10 @@ export interface AnonymizationTarget {
  * anonimizarlo.
  */
 export interface UserUpdateInput extends UpdateUserDto {
-  profilePicture?: string | null;
+  /** Clave de la foto en R2 (solo la escribe `AuthService`; nunca el cliente). */
+  profilePictureKey?: string | null;
+  /** LEGACY (URL de Cloudinary): solo se anula, ya no se escribe una URL. */
+  profilePicture?: null;
 }
 
 /**
@@ -163,6 +170,8 @@ export class UsersService {
     private readonly betterAuthService: BetterAuthService,
     // Fase 4 · P5 (D11): membresías de condominio (`member` de better-auth).
     private readonly membershipService: OrganizationMembershipService,
+    // Cloudflare R2: borra la foto de perfil al eliminar la cuenta.
+    private readonly media: MediaService,
   ) {}
 
   //METODOS
@@ -652,10 +661,22 @@ export class UsersService {
       id,
       'No se pudieron cerrar las sesiones del usuario; no se eliminó. Vuelve a intentarlo.',
     );
+    // La foto vive en R2, no en la fila: la clave se lee ANTES del DELETE y el
+    // objeto se borra después (si no, quedaría huérfano para siempre).
+    const picture = await this.userRepository.findOne({
+      where: { id },
+      select: { id: true, profilePictureKey: true },
+      withDeleted: true,
+    });
     try {
       const result = await this.userRepository.delete(id);
       if (result.affected === 0) {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
+      }
+      if (picture?.profilePictureKey) {
+        // Best-effort: la cuenta ya no existe; si R2 falla el objeto queda
+        // huérfano (lifecycle del bucket / limpieza manual) y se registra.
+        await this.discardProfilePictureObject(picture.profilePictureKey);
       }
       return result;
     } catch (error) {
@@ -670,6 +691,14 @@ export class UsersService {
         );
       }
       throw new InternalServerErrorException('Error al eliminar el usuario');
+    }
+  }
+
+  private async discardProfilePictureObject(key: string): Promise<void> {
+    if (!(await this.media.deleteImage(key))) {
+      this.logger.warn(
+        'No se pudo borrar la foto de perfil de una cuenta eliminada: queda huérfana en el almacenamiento',
+      );
     }
   }
 
@@ -775,6 +804,26 @@ export class UsersService {
   // de la baja y la supresión inmediata (`POST /privacy/erasure` con userId).
   // ===========================================================================
 
+  /**
+   * Cambia la clave de la foto de perfil SOLO si sigue siendo `expectedKey`
+   * (la que el llamador leyó): `UPDATE ... WHERE profilePictureKey IS NOT
+   * DISTINCT FROM expectedKey`. Así dos subidas simultáneas (doble clic) o una
+   * subida y un borrado no se pisan dejando un objeto huérfano en R2. La URL
+   * legacy (Cloudinary) se anula en el mismo UPDATE. `false` si la fila cambió
+   * (el llamador borra el objeto que no llegó a referenciarse).
+   */
+  async replaceProfilePictureKey(
+    id: string,
+    expectedKey: string | null,
+    newKey: string | null,
+  ): Promise<boolean> {
+    const result = await this.userRepository.update(
+      { id, profilePictureKey: expectedKey ?? IsNull() },
+      { profilePictureKey: newKey, profilePicture: null },
+    );
+    return (result.affected ?? 0) > 0;
+  }
+
   /** Estado de la cuenta para decidir si se anonimiza (incluye deshabilitadas). */
   async findAnonymizationTarget(id: string): Promise<AnonymizationTarget> {
     const user = await this.userRepository.findOne({
@@ -785,6 +834,7 @@ export class UsersService {
         id: true,
         deletedAt: true,
         anonymizedAt: true,
+        profilePictureKey: true,
         profilePicture: true,
         image: true,
       },
@@ -796,6 +846,7 @@ export class UsersService {
       id: user.id,
       disabled: Boolean(user.deletedAt),
       anonymizedAt: user.anonymizedAt ?? null,
+      profilePictureKey: user.profilePictureKey ?? null,
       profilePicture: user.profilePicture ?? null,
       image: user.image ?? null,
     };
@@ -804,8 +855,8 @@ export class UsersService {
   /**
    * Anonimiza una cuenta DESHABILITADA (409 si está activa): nombre "Usuario
    * eliminado", email no entregable y único, RUT, teléfono y edad a null; las
-   * fotos a null salvo `keepPictures` (su archivo sigue en Cloudinary y se
-   * reintenta borrarlo). Borra sus credenciales (`account`), sesiones,
+   * fotos (clave de R2 y legacy) a null salvo `keepPictures` (su objeto en R2
+   * no se pudo borrar y se reintenta). Borra sus credenciales (`account`), sesiones,
    * tokens de 6 dígitos, verificaciones y notificaciones (copian datos de
    * visitantes) y sus VEHÍCULOS (la patente lo identifica; corrección P7, QA
    * B1): antes suelta `vehicleId` en las visitas que los usan. Las demás FK
@@ -818,8 +869,17 @@ export class UsersService {
    */
   async anonymizeDisabledUser(
     id: string,
-    options: { keepPictures: boolean },
-  ): Promise<void> {
+    options: {
+      keepPictures: boolean;
+      /**
+       * Clave de la foto que el llamador LEYÓ y borró en R2. Bajo el lock de la
+       * fila se comprueba que siga siendo esa: si el traspaso (u otra subida) la
+       * cambió, NO se anonimiza (vaciarla dejaría huérfano el objeto nuevo) y
+       * devuelve `'key-changed'` para que el llamador relea y borre ese objeto.
+       */
+      expectedKey?: string | null;
+    },
+  ): Promise<'anonymized' | 'key-changed'> {
     const target = await this.findAnonymizationTarget(id);
     if (!target.disabled) {
       throw new ConflictException(ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED);
@@ -829,10 +889,10 @@ export class UsersService {
       'No se pudieron cerrar las sesiones del usuario; no se anonimizó. Vuelve a intentarlo.',
     );
 
-    await this.userRepository.manager.transaction(async (manager) => {
+    return await this.userRepository.manager.transaction(async (manager) => {
       const [locked] = rowsOf(
         await manager.query(
-          'SELECT "deletedAt", "email" FROM "user" WHERE "id" = $1 FOR UPDATE',
+          'SELECT "deletedAt", "email", "profilePictureKey" FROM "user" WHERE "id" = $1 FOR UPDATE',
           [id],
         ),
       );
@@ -845,6 +905,15 @@ export class UsersService {
       }
       const previousEmail =
         typeof locked.email === 'string' ? locked.email : null;
+      if (options.expectedKey !== undefined) {
+        const lockedKey =
+          typeof locked.profilePictureKey === 'string'
+            ? locked.profilePictureKey
+            : null;
+        if (lockedKey !== options.expectedKey) {
+          return 'key-changed' as const;
+        }
+      }
 
       await manager.update(
         User,
@@ -858,7 +927,11 @@ export class UsersService {
           age: null,
           ...(options.keepPictures
             ? {}
-            : { image: null, profilePicture: null }),
+            : {
+                image: null,
+                profilePicture: null,
+                profilePictureKey: null,
+              }),
           anonymizedAt: () => 'COALESCE("anonymizedAt", now())',
         },
       );
@@ -878,6 +951,7 @@ export class UsersService {
         [id],
       );
       await manager.query('DELETE FROM "vehicles" WHERE "ownerId" = $1', [id]);
+      return 'anonymized' as const;
     });
   }
 
@@ -980,6 +1054,39 @@ export class UsersService {
         'Error al obtener todos los usuarios',
       );
     }
+  }
+
+  /**
+   * Clave de R2 de la foto de perfil de `id`, para `GET /users/:id/profile-picture`.
+   * MISMO alcance que `GET /users/:id` (`assertVisibleToActor`: el propio
+   * usuario, o quien ve el condominio completo y comparte condominio con él;
+   * super-admin: todos). Fuera de alcance, inexistente o sin foto en R2: el
+   * MISMO 404 (no revela cuál). La clave no sale del backend.
+   */
+  async findProfilePictureKeyForActor(
+    id: string,
+    actor: TenantActor,
+  ): Promise<string> {
+    // La foto de OTRO usuario exige `users.read` (como `GET /users/:id`): un rol
+    // con `condominium.view-all` pero sin `users.read` no la ve. 404, no 403:
+    // no revela si existe.
+    if (
+      id !== actor.userId &&
+      !actor.isSuperAdmin &&
+      !actor.permissionNames.has('users.read')
+    ) {
+      throw userNotFound(id);
+    }
+    await this.assertVisibleToActor(id, actor);
+    const user = await this.userRepository.findOne({
+      where: { id },
+      select: { id: true, profilePictureKey: true },
+      loadEagerRelations: false,
+    });
+    if (!user?.profilePictureKey) {
+      throw userNotFound(id);
+    }
+    return user.profilePictureKey;
   }
 
   /** `GET /users/:id` (detalle o proyección mínima, ver `viewForActor`). */

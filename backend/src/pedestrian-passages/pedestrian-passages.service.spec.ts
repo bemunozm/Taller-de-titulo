@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-assignment -- matchers asimétricos de Jest (`expect.stringMatching`) son `any` */
 import {
   BadRequestException,
   ForbiddenException,
@@ -16,6 +17,11 @@ import type { CreatePedestrianPassageDto } from './dto/create-pedestrian-passage
 import type { PedestrianPassage } from './entities/pedestrian-passage.entity';
 import { PedestrianPassagesModule } from './pedestrian-passages.module';
 import { PedestrianPassagesService } from './pedestrian-passages.service';
+import type { MediaService } from '../storage/media.service';
+import { MediaService as RealMediaService } from '../storage/media.service';
+import { MemoryStorageDriver } from '../storage/memory-storage.driver';
+import { StorageService } from '../storage/storage.service';
+import type { MediaOutboxItem } from '../storage/entities/media-outbox-item.entity';
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
@@ -26,8 +32,13 @@ const PASSAGE_1 = 'dddddddd-0000-4000-8000-000000000001';
 const PASSAGE_2 = 'dddddddd-0000-4000-8000-000000000002';
 const PASSAGE_3 = 'dddddddd-0000-4000-8000-000000000003';
 const PASSAGE_B = 'dddddddd-0000-4000-8000-00000000000b';
+const PASSAGE_LEGACY = 'dddddddd-0000-4000-8000-00000000000c';
 const MISSING = 'dddddddd-0000-4000-8000-0000000000ff';
 const SNAPSHOT = '/9j/AAAA';
+const KEY_RE = new RegExp(
+  `^org/${ORG_A}/pedestrian-passages/2026/12/04/[0-9a-f-]{36}[.]jpg$`,
+);
+const STORED_KEY = `org/${ORG_A}/pedestrian-passages/2026/12/04/eeeeeeee-0000-4000-8000-00000000000e.jpg`;
 
 function passage(overrides: Partial<PedestrianPassage>): PedestrianPassage {
   return {
@@ -38,7 +49,8 @@ function passage(overrides: Partial<PedestrianPassage>): PedestrianPassage {
     crossedAt: new Date('2026-12-04T10:00:00.000Z'),
     trackId: 1,
     confidence: 0.9,
-    snapshotJpegB64: SNAPSHOT,
+    snapshotKey: STORED_KEY,
+    snapshotJpegB64: null,
     createdAt: new Date('2026-12-04T10:00:01.000Z'),
     ...overrides,
   };
@@ -60,6 +72,7 @@ const ROWS: PedestrianPassage[] = [
     id: PASSAGE_3,
     direction: 'entry',
     crossedAt: new Date('2026-12-04T14:00:00.000Z'),
+    snapshotKey: null,
     snapshotJpegB64: null,
   }),
   passage({
@@ -113,8 +126,30 @@ describe('PedestrianPassagesService', () => {
   let passages: ReturnType<typeof createPassagesRepositoryDouble>;
   let cameras: ReturnType<typeof createCamerasRepositoryDouble>;
   let service: PedestrianPassagesService;
+  const storeImage = jest.fn();
+  const resolveImage = jest.fn();
+  const storeImageInBackground = jest.fn();
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  let legacyRow: PedestrianPassage;
 
   beforeEach(() => {
+    storeImage.mockReset().mockResolvedValue('stored');
+    resolveImage.mockReset();
+    // Como `MediaService.storeImageInBackground`: sube sin esperar y, si ni R2 ni
+    // la cola la reciben (`dropped`), avisa para soltar la clave.
+    storeImageInBackground
+      .mockReset()
+      .mockImplementation(
+        (key: string, body: Buffer, onDropped: () => Promise<void>) =>
+          (storeImage(key, body) as Promise<string>).then((outcome) =>
+            outcome === 'dropped' ? onDropped() : undefined,
+          ),
+      );
+    legacyRow = passage({
+      id: PASSAGE_LEGACY,
+      snapshotKey: null,
+      snapshotJpegB64: SNAPSHOT,
+    });
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
     jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined);
     passages = createPassagesRepositoryDouble(ROWS);
@@ -122,6 +157,11 @@ describe('PedestrianPassagesService', () => {
     service = new PedestrianPassagesService(
       passages as unknown as Repository<PedestrianPassage>,
       cameras as unknown as Repository<Camera>,
+      {
+        storeImage,
+        storeImageInBackground,
+        resolveImage,
+      } as unknown as MediaService,
     );
   });
 
@@ -149,8 +189,117 @@ describe('PedestrianPassagesService', () => {
         crossedAt: new Date('2026-12-04T23:40:00.000Z'),
         trackId: 12,
         confidence: 0.87,
-        snapshotJpegB64: SNAPSHOT,
+        snapshotKey: expect.stringMatching(KEY_RE),
       });
+      expect(passages.create.mock.calls[0][0]).not.toHaveProperty(
+        'snapshotJpegB64',
+      );
+    });
+
+    it('sube el JPEG a R2 con la clave del contrato (fecha UTC del cruce) y guarda esa clave', async () => {
+      await service.createPassage(dto({ snapshot_jpeg_b64: SNAPSHOT }), ORG_A);
+      await flush();
+
+      const [key, bytes] = storeImage.mock.calls[0] as [string, Buffer];
+      expect(key).toMatch(KEY_RE);
+      expect(bytes.equals(Buffer.from(SNAPSHOT, 'base64'))).toBe(true);
+      expect(passages.create).toHaveBeenCalledWith(
+        expect.objectContaining({ snapshotKey: key }),
+      );
+    });
+
+    it('imagen en la cola (queued): se guarda la clave igual; dropped: la fila suelta la clave', async () => {
+      storeImage.mockResolvedValueOnce('queued');
+      const queued = await service.createPassage(
+        dto({ snapshot_jpeg_b64: SNAPSHOT }),
+        ORG_A,
+      );
+      storeImage.mockResolvedValueOnce('dropped');
+      const dropped = await service.createPassage(
+        dto({ snapshot_jpeg_b64: SNAPSHOT }),
+        ORG_A,
+      );
+      await flush();
+
+      const row = (id: string) => passages.rows.find((r) => r.id === id);
+      expect(row(queued.id)?.snapshotKey).toMatch(KEY_RE);
+      expect(row(dropped.id)?.snapshotKey).toBeNull();
+    });
+
+    it('la respuesta NO espera a R2: con R2 colgado el paso se guarda y se responde igual', async () => {
+      let release!: (outcome: string) => void;
+      storeImage.mockReturnValueOnce(
+        new Promise<string>((resolve) => (release = resolve)),
+      );
+
+      const result = await service.createPassage(
+        dto({ snapshot_jpeg_b64: SNAPSHOT }),
+        ORG_A,
+      );
+
+      expect(result.id).toBeDefined();
+      expect(
+        passages.rows.find((r) => r.id === result.id)?.snapshotKey,
+      ).toMatch(KEY_RE);
+      release('stored');
+      await flush();
+      expect(passages.update).not.toHaveBeenCalled();
+    });
+
+    it('lectura INMEDIATA tras la ingesta con R2 lento: el snapshot se sirve (no 404) y luego sale de R2', async () => {
+      const driver = new MemoryStorageDriver();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      jest.spyOn(driver, 'put').mockImplementation(async (k, b, c) => {
+        await gate;
+        return MemoryStorageDriver.prototype.put.call(
+          driver,
+          k,
+          b,
+          c,
+        ) as Promise<void>;
+      });
+      const real = new RealMediaService(new StorageService(driver), {
+        findOne: () => Promise.resolve(null),
+      } as unknown as Repository<MediaOutboxItem>);
+      const slow = new PedestrianPassagesService(
+        passages as unknown as Repository<PedestrianPassage>,
+        cameras as unknown as Repository<Camera>,
+        real,
+      );
+
+      const { id } = await slow.createPassage(
+        dto({ snapshot_jpeg_b64: SNAPSHOT }),
+        ORG_A,
+      );
+      const key = passages.rows.find((r) => r.id === id)?.snapshotKey as string;
+
+      expect(driver.objects.size).toBe(0);
+      expect(await real.readImage(key)).not.toBeNull();
+      release();
+      await real.flushBackgroundUploads();
+      expect(driver.objects.has(key)).toBe(true);
+    });
+
+    it('si guardar falla no se sube nada', async () => {
+      passages.save.mockRejectedValueOnce(new Error('db down'));
+
+      await expect(
+        service.createPassage(dto({ snapshot_jpeg_b64: SNAPSHOT }), ORG_A),
+      ).rejects.toThrow('db down');
+      await flush();
+
+      expect(storeImage).not.toHaveBeenCalled();
+    });
+
+    it('una imagen que no es JPEG o supera el tope -> 400 sin subir ni guardar', async () => {
+      for (const bad of ['aGVsbG8=', `/9j/${'A'.repeat(3_000_000)}`]) {
+        await expect(
+          service.createPassage(dto({ snapshot_jpeg_b64: bad }), ORG_A),
+        ).rejects.toThrow(BadRequestException);
+      }
+      expect(storeImage).not.toHaveBeenCalled();
+      expect(passages.save).not.toHaveBeenCalled();
     });
 
     it('crossedAt (ms epoch) se guarda como Date: el MISMO instante, sin desfase de zona', async () => {
@@ -179,9 +328,10 @@ describe('PedestrianPassagesService', () => {
         expect(created).toMatchObject({
           trackId: null,
           confidence: null,
-          snapshotJpegB64: null,
+          snapshotKey: null,
         });
       }
+      expect(storeImage).not.toHaveBeenCalled();
     });
 
     describe('cameraId llega como UUID o como mountPath: se guarda el id REAL', () => {
@@ -284,7 +434,7 @@ describe('PedestrianPassagesService', () => {
   });
 
   describe('NO es el canal de anomalías: sin IA, sin WebSocket, sin notificaciones', () => {
-    it('el servicio solo depende de los dos repositorios (ni visión/IA ni gateway)', () => {
+    it('el servicio solo depende de los dos repositorios y del almacenamiento de imágenes (ni visión/IA ni gateway)', () => {
       const params = Reflect.getMetadata(
         'design:paramtypes',
         PedestrianPassagesService,
@@ -293,6 +443,7 @@ describe('PedestrianPassagesService', () => {
       expect(params.map((param) => param.name)).toEqual([
         'Repository',
         'Repository',
+        'MediaService',
       ]);
     });
 
@@ -363,6 +514,7 @@ describe('PedestrianPassagesService', () => {
         select: Record<string, boolean>;
       };
       expect(select).not.toHaveProperty('snapshotJpegB64');
+      expect(select).not.toHaveProperty('snapshotKey');
     });
 
     it('los nombres de cámara se piden en UNA consulta y solo id y name (nunca la URL RTSP)', async () => {
@@ -540,8 +692,50 @@ describe('PedestrianPassagesService', () => {
     });
   });
 
+  describe('findSnapshotForActor (GET /pedestrian-passages/:id/snapshot)', () => {
+    const IMAGE = { stream: null, contentType: 'image/jpeg', contentLength: 3 };
+
+    it('resuelve la imagen con la clave y la columna legacy del paso', async () => {
+      resolveImage.mockResolvedValue(IMAGE);
+
+      await expect(
+        service.findSnapshotForActor(PASSAGE_1, actor()),
+      ).resolves.toBe(IMAGE);
+      expect(resolveImage).toHaveBeenCalledWith({
+        key: STORED_KEY,
+        legacyBase64: null,
+      });
+      passages.rows.push(legacyRow);
+      await service.findSnapshotForActor(PASSAGE_LEGACY, actor());
+      expect(resolveImage).toHaveBeenLastCalledWith({
+        key: null,
+        legacyBase64: SNAPSHOT,
+      });
+    });
+
+    it('ajeno, inexistente o de un residente: null sin leer la imagen', async () => {
+      await expect(
+        service.findSnapshotForActor(PASSAGE_B, actor()),
+      ).resolves.toBeNull();
+      await expect(
+        service.findSnapshotForActor(MISSING, actor()),
+      ).resolves.toBeNull();
+      await expect(
+        service.findSnapshotForActor(PASSAGE_1, RESIDENT),
+      ).resolves.toBeNull();
+      expect(resolveImage).not.toHaveBeenCalled();
+    });
+
+    it('el super-admin lee la de cualquier condominio', async () => {
+      resolveImage.mockResolvedValue(IMAGE);
+      await expect(
+        service.findSnapshotForActor(PASSAGE_B, SUPER_ADMIN),
+      ).resolves.toBe(IMAGE);
+    });
+  });
+
   describe('findOneForActor (GET /pedestrian-passages/:id)', () => {
-    it('devuelve el item MÁS la foto (snapshotJpegB64)', async () => {
+    it('devuelve el item MÁS hasSnapshot (sin la imagen ni la clave)', async () => {
       const detail = await service.findOneForActor(PASSAGE_1, actor());
 
       expect(detail).toEqual({
@@ -550,17 +744,25 @@ describe('PedestrianPassagesService', () => {
         cameraName: 'Acceso HD',
         direction: 'entry',
         crossedAt: '2026-12-04T10:00:00.000Z',
-        snapshotJpegB64: SNAPSHOT,
+        hasSnapshot: true,
       });
       expect(passages.findOne).toHaveBeenCalledWith({
         where: { id: PASSAGE_1, organizationId: ORG_A },
       });
     });
 
-    it('snapshotJpegB64 es null si la foto ya venció por retención', async () => {
+    it('hasSnapshot es false si la foto ya venció por retención', async () => {
       const detail = await service.findOneForActor(PASSAGE_3, actor());
 
-      expect(detail.snapshotJpegB64).toBeNull();
+      expect(detail.hasSnapshot).toBe(false);
+    });
+
+    it('hasSnapshot es true con la columna legacy (transición)', async () => {
+      passages.rows.push(legacyRow);
+      const detail = await service.findOneForActor(PASSAGE_LEGACY, actor());
+
+      expect(detail.hasSnapshot).toBe(true);
+      expect(JSON.stringify(detail)).not.toContain('/9j/');
     });
 
     it('no expone organizationId, trackId ni confidence (solo el contrato)', async () => {
@@ -571,8 +773,8 @@ describe('PedestrianPassagesService', () => {
         'cameraName',
         'crossedAt',
         'direction',
+        'hasSnapshot',
         'id',
-        'snapshotJpegB64',
       ]);
     });
 
