@@ -127,6 +127,11 @@ class Settings(BaseSettings):
     # Lado mayor de entrada del YOLO del Guardian (personas). 960 = balance velocidad/alcance
     # que corria hasta ahora; bajarlo acelera pero pierde personas lejanas.
     LPR_GUARDIAN_IMGSZ: int = Field(960, ge=32, le=4096)
+    # Cuadros por segundo a los que muestrea el Guardian una camara que tiene "linea de paso"
+    # (bitacora peatonal): a 1 fps una persona cruza una linea en 1-2 cuadros y el cruce no es
+    # fiable. Sin linea la camara muestrea como siempre. Si la camara ya muestrea mas rapido,
+    # se respeta esa cadencia (nunca baja).
+    LPR_GUARDIAN_PASSAGE_FPS: float = Field(5.0, ge=1.0, le=15.0)
     # Dispositivo del detector ("cpu", "cuda:0"...). None = automático de
     # ultralytics. Es del HOST (hardware), por eso es global y no por cámara.
     LPR_DEVICE: Optional[str] = None

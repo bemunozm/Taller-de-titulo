@@ -31,6 +31,12 @@ Verdad terreno (CSV UTF-8, encabezado obligatorio, columnas extra se ignoran):
 nuevo (`[{points, type, loiterSeconds}]`), o la respuesta completa
 `{enableGuardian, guardianZones}` del backend.
 
+`--passage-line`: JSON con la línea de paso (`{from,to,exitSide}`, o la respuesta del backend con
+`passageLine`). Activa la bitácora peatonal: además del puntaje de anomalías cuenta los pasos
+(entrada/salida) por clip, con el instante de cada uno. Sirve para medir contra un conteo manual
+(no hay verdad terreno de pasos en el CSV). Con línea el muestreo del worker sube a
+`LPR_GUARDIAN_PASSAGE_FPS` (5): corre el replay con `--fps 5` para reproducirlo.
+
 DATOS PERSONALES: los clips y la verdad terreno muestran personas (Ley 21.719). Viven
 FUERA del control de versiones (`lpr/eval-data/` está en .gitignore). El replay no
 guarda imágenes; el JSON de salida solo lleva tiempos, tipos e ids.
@@ -59,6 +65,7 @@ from lpr.processor.guardian_rules import (
     parse_guardian_zones,
 )
 from lpr.tools.replay_eval import clip_matches, iter_sampled_frames
+from lpr.utils.direction import DirectionLine
 
 EVENT_NONE = 'ninguno'
 EVENT_TYPES = (ANOMALY_INTRUSION, ANOMALY_LOITERING)
@@ -197,16 +204,46 @@ def sanitize_label(label: str) -> str:
     return clean.strip('.') or 'config'
 
 
-def build_rules(kind: str, zones: Sequence[Any], poll_interval: Optional[float] = None) -> Any:
+def load_passage_line(path: Optional[str]) -> Optional[DirectionLine]:
+    """JSON de la línea de paso -> línea válida (o None sin archivo). Una línea inválida es un
+    error del usuario del replay: se avisa y se aborta en vez de medir sin bitácora."""
+    if not path:
+        return None
+    raw = json.loads(Path(path).read_text(encoding='utf-8'))
+    if isinstance(raw, dict) and 'passageLine' in raw:
+        raw = raw['passageLine']
+    line = DirectionLine.from_settings(raw)
+    if line is None:
+        raise ValueError(f'{path}: línea de paso inválida (usa {{from:{{x,y}}, to:{{x,y}}, exitSide:left|right}})')
+    return line
+
+
+def build_rules(kind: str, zones: Sequence[Any], poll_interval: Optional[float] = None,
+                passage_line: Optional[DirectionLine] = None) -> Any:
     rules: Any = LegacyRules() if kind == 'legacy' else GuardianRules(
         GuardianConfig(max_gap_seconds=max_gap_for_poll_interval(poll_interval)))
     rules.set_zones(zones)
+    if passage_line is not None:
+        rules.set_passage_line(passage_line)
+        # Igual que el worker: con línea se muestrea más rápido que la base de 1 fps y
+        # `min_hits` se escala para que las anomalías conserven su tiempo.
+        if poll_interval:
+            rules.set_sampling_scale(1.0 / poll_interval)
     return rules
 
 
 # --------------------------------------------------------------------------
 # Replay (requiere OpenCV y ultralytics)
 # --------------------------------------------------------------------------
+@dataclass
+class Passage:
+    clip: str
+    t: float
+    direction: str
+    track_id: int = -1
+    conf: float = 0.0
+
+
 @dataclass
 class ReplayStats:
     frames: int = 0
@@ -216,7 +253,8 @@ class ReplayStats:
 
 def replay_clip(path: Path, clip_token: str, model: Any, fps: float, rules_kind: str, zones: Sequence[Any],
                 imgsz: int, device: Optional[str], retention: Optional[float],
-                stats: ReplayStats) -> List[Alert]:
+                stats: ReplayStats, passage_line: Optional[DirectionLine] = None,
+                passages: Optional[List[Passage]] = None) -> List[Alert]:
     """Un clip por el pipeline del worker. Todo lo con estado (tracker, MOG2, reglas)
     es NUEVO por clip."""
     from lpr.processor.guardian_pipeline import GuardianPipeline, MotionGate, reset_tracker
@@ -226,7 +264,7 @@ def replay_clip(path: Path, clip_token: str, model: Any, fps: float, rules_kind:
     # La línea base "antes" no tenía retención del gating.
     gate_retention = 0.0 if legacy else (retention if retention is not None else None)
     gate = MotionGate() if gate_retention is None else MotionGate(retention_seconds=gate_retention)
-    pipeline = GuardianPipeline(model=model, rules=build_rules(rules_kind, zones, 1.0 / fps), gate=gate,
+    pipeline = GuardianPipeline(model=model, rules=build_rules(rules_kind, zones, 1.0 / fps, passage_line), gate=gate,
                                 device=device, imgsz=imgsz)
     alerts: List[Alert] = []
     for t, frame in iter_sampled_frames(path, fps):
@@ -238,6 +276,9 @@ def replay_clip(path: Path, clip_token: str, model: Any, fps: float, rules_kind:
         for d in result.decisions:
             alerts.append(Alert(clip=clip_token, t=t, type=d.type, track_id=d.track_id,
                                 zone_index=d.zone_index, conf=d.conf))
+        if passages is not None:
+            passages.extend(Passage(clip=clip_token, t=t, direction=p.direction, track_id=p.track_id,
+                                    conf=p.conf) for p in result.passages)
     return alerts
 
 
@@ -267,6 +308,17 @@ def format_report(label: str, args: argparse.Namespace, sc: Score, stats: Replay
     return '\n'.join(lines)
 
 
+def format_passages(passages: Sequence[Passage]) -> str:
+    """Pasos por clip (entradas/salidas y el instante de cada uno)."""
+    lines = [f'   BITACORA: {sum(p.direction == "entry" for p in passages)} entradas, '
+             f'{sum(p.direction == "exit" for p in passages)} salidas']
+    for clip in sorted({p.clip for p in passages}):
+        mine = [p for p in passages if p.clip == clip]
+        detail = ', '.join(f'{p.direction}@{p.t:.1f}s(P-{p.track_id})' for p in mine)
+        lines.append(f'     {clip}: {detail}')
+    return '\n'.join(lines)
+
+
 def find_clips(directory: Path, only: Optional[str] = None) -> List[Path]:
     return sorted(p for ext in ('*.mkv', '*.mp4', '*.avi') for p in directory.glob(ext)
                   if not only or only in p.name)
@@ -278,6 +330,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument('--gt', required=True, help='ground truth CSV (clip,t_inicio_s,t_fin_s,evento,zona,personas)')
     ap.add_argument('--fps', type=float, default=1.0, help='sampling rate (default 1)')
     ap.add_argument('--zone-file', help='JSON with guardianZones (legacy or new format) or the backend response')
+    ap.add_argument('--passage-line', help='JSON with the passage line {from,to,exitSide} (or the backend '
+                    'response with passageLine): also counts pedestrian-log passages per clip')
     ap.add_argument('--device', help='YOLO device (cuda:0, cpu); default: ultralytics auto')
     ap.add_argument('--imgsz', type=int, default=960, help='YOLO input size (default 960 = worker)')
     ap.add_argument('--rules', choices=['current', 'legacy'], default='current',
@@ -299,6 +353,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.WARNING)
     gt = load_gt(Path(args.gt))
     zones, _raw = load_zones(args.zone_file)
+    try:
+        passage_line = load_passage_line(args.passage_line)
+    except ValueError as exc:
+        ap.error(str(exc))
     clips = find_clips(Path(args.clips), args.only)
     labelled = [c for c in clips if any(clip_matches(r.clip, c) for r in gt)]
     if not labelled:
@@ -316,14 +374,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     stats = ReplayStats()
     alerts: List[Alert] = []
+    passages: List[Passage] = []
     for clip in labelled:
         token = next(r.clip for r in gt if clip_matches(r.clip, clip))
         alerts += replay_clip(clip, token, model, args.fps, args.rules, zones, args.imgsz, args.device,
-                              args.retention, stats)
+                              args.retention, stats, passage_line, passages)
     clip_tokens = {r.clip for r in gt if any(clip_matches(r.clip, c) for c in labelled)}
     sc = score(alerts, [r for r in gt if r.clip in clip_tokens], args.margin)
     device = effective_device(model, args.device)
     print(format_report(args.label, args, sc, stats, device, len(labelled), len(zones)))
+    if passage_line is not None:
+        print(format_passages(passages))
     print(usage_summary())  # which backend really served the frames (torch vs NCNN)
 
     out_path = Path(args.out_json) if args.out_json else DEFAULT_DATA_DIR / f'guardian-replay-{args.label}.json'
@@ -332,7 +393,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary['ms_per_inference'] = statistics.mean(stats.inference_ms) if stats.inference_ms else None
     summary['device'] = device
     summary['runtime'] = usage_summary()
-    out_path.write_text(json.dumps({'summary': summary, 'alerts': [asdict(a) for a in alerts]},
+    out_path.write_text(json.dumps({'summary': summary, 'alerts': [asdict(a) for a in alerts],
+                                    'passages': [asdict(p) for p in passages]},
                                    ensure_ascii=False, indent=2), encoding='utf-8')
     return 0
 

@@ -132,6 +132,19 @@ def _signed_distances(points: Sequence[PathPoint], line: DirectionLine, frame_w:
     return (fx, fy, dx, dy), dist
 
 
+def signed_exit_distance(line: DirectionLine, x: float, y: float, frame_w: int, frame_h: int) -> float:
+    """Distancia (px) de UN punto (en pixeles) a la recta, positiva del lado de SALIDA.
+    0.0 si la linea es degenerada. Es la misma medida que usa `detect_line_crossing`
+    (sirve para el margen anti-ruido de quien detecta cruces de forma incremental)."""
+    _, dist = _signed_distances([(0.0, x, y)], line, frame_w, frame_h)
+    return dist[0] if dist else 0.0
+
+
+def margin_pixels(frame_w: int, frame_h: int, margin_frac: float = DEFAULT_MARGIN_FRAC) -> float:
+    """Margen anti-ruido en pixeles (fraccion de la diagonal del cuadro)."""
+    return margin_frac * math.hypot(frame_w, frame_h)
+
+
 def detect_line_crossing(points: Sequence[PathPoint], line: DirectionLine, frame_w: int,
                          frame_h: int, margin_frac: float = DEFAULT_MARGIN_FRAC) -> Optional[str]:
     """`exit`/`entry` si la trayectoria cruzo el SEGMENTO de la linea, o None.

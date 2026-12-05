@@ -61,6 +61,7 @@ def classify_post_exception(exc: BaseException) -> int:
 def _redact_dto_for_log(dto: dict) -> dict:
     """Copia del DTO apta para logs: patente enmascarada y sin la imagen base64."""
     safe = dict(dto)
+    safe.pop('snapshot_jpeg_b64', None)  # bitácora peatonal: la foto viaja al nivel raíz
     for key in ('plate', 'plate_raw'):
         if key in safe:
             safe[key] = mask_plate(safe[key])
@@ -198,6 +199,32 @@ def post_event(backend_url: str, payload: dict, dry_run: bool = True) -> int:
     if meta: dto['meta'] = meta
     
     return _post_request(url, dto, dry_run)
+
+def passage_delivery_settled(status_code: int) -> bool:
+    """¿El paso de la bitácora peatonal queda resuelto (no se reintenta)?
+
+    Sí si el backend lo aceptó, si pudo haberlo recibido (`STATUS_MAYBE_SENT`) o si lo
+    rechazó con un 4xx definitivo (400/401/403/404...: reintentar el mismo cuerpo cada
+    cuadro solo martillaría al backend). Un 429 también queda resuelto: es el tope de
+    ingesta del backend y reenviar la foto en cada cuadro (5 por segundo) lo agravaría.
+    Se reintenta solo con `STATUS_NOT_SENT`, 5xx y 408, que sí pueden resolverse solos."""
+    code = int(status_code)
+    if consumes_dedupe(code):
+        return True
+    return 400 <= code < 500 and code != 408
+
+
+def post_pedestrian_passage(backend_url: str, payload: dict, dry_run: bool = True) -> int:
+    """Envía un paso de la bitácora peatonal a `POST /pedestrian-passages`.
+
+    Contrato: `contracts/pedestrian-passage.json` (`ingest`). El backend rechaza claves
+    desconocidas, por eso el DTO se arma con una lista cerrada de claves. Los opcionales
+    ausentes no se mandan."""
+    url = f'{backend_base_url(backend_url)}/pedestrian-passages'
+    dto = {key: payload[key] for key in ('cameraId', 'direction', 'crossedAt', 'trackId', 'confidence',
+                                         'snapshot_jpeg_b64') if payload.get(key) is not None}
+    return _post_request(url, dto, dry_run)
+
 
 def post_anomaly(backend_url: str, payload: dict, dry_run: bool = True) -> int:
     """Envía una anomalía visual (Guardia) al backend."""

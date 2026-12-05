@@ -7,6 +7,8 @@ tracks) viven en `guardian_pipeline.py` y `guardian_rules.py`, que comparte con
 * captura con reconexión y detección de stream congelado;
 * zonas del backend en un hilo daemon de fondo (la captura NUNCA espera al GET);
 * armado y POST de la anomalía (sin escribir nada a disco: Ley 21.719);
+* bitácora peatonal: si la cámara tiene `passageLine` muestrea más rápido y envía cada
+  paso (entrada/salida) a `POST /pedestrian-passages`, sin IA ni anomalía;
 * heartbeat con métricas de rendimiento.
 """
 import concurrent.futures
@@ -21,7 +23,13 @@ import cv2
 import numpy as np
 import requests  # noqa: F401  (los tests parchean `guardian_worker.requests.get`)
 
-from lpr.api.client import consumes_dedupe, fetch_camera_json, post_anomaly
+from lpr.api.client import (
+    consumes_dedupe,
+    fetch_camera_json,
+    passage_delivery_settled,
+    post_anomaly,
+    post_pedestrian_passage,
+)
 from lpr.processor.guardian_pipeline import (
     GuardianPipeline,
     MotionGate,
@@ -32,11 +40,13 @@ from lpr.processor.guardian_rules import (
     AnomalyDecision,
     GuardianConfig,
     GuardianRules,
+    PassageDecision,
     max_gap_for_poll_interval,
     parse_guardian_zones,
 )
 from lpr.settings import settings
 from lpr.utils.capture import reconnect_capture
+from lpr.utils.direction import DirectionLine
 from lpr.utils.images import frame_to_pil, pil_to_base64
 
 HEARTBEAT_SECONDS = 30.0
@@ -45,9 +55,18 @@ FIRST_ZONES_FETCH_TIMEOUT = 3.0
 MIN_ZONES_REFETCH_SECONDS = 5.0
 # Tras un fallo el hilo reintenta a 2, 4, 8 s... hasta el intervalo normal.
 ZONES_BACKOFF_BASE_SECONDS = 2.0
+# Foto de un paso de la bitacora peatonal. El backend acepta hasta 600.000 caracteres de
+# base64 (`create-pedestrian-passage.dto.ts`): se deja margen. Un cuadro 1080p se reduce
+# a este ancho antes de codificar.
+PASSAGE_SNAPSHOT_MAX_WIDTH = 1280
+PASSAGE_SNAPSHOT_MAX_CHARS = 590_000
 
 
 class GuardianWorker:
+    # Defaults de clase: los dobles de test sin `__init__` y el primer fetch no los pisan.
+    _passage_404_warned = False
+    _invalid_passage_raw: Any = None
+
     def __init__(self, cfg, model: Any = None, model_path: Optional[Path] = None,
                  rules: Optional[GuardianRules] = None, start_zones_thread: bool = True):
         self.cfg = cfg
@@ -140,7 +159,12 @@ class GuardianWorker:
         el estado, así el hilo de frames nunca ve zonas a medias)."""
         enabled = data.get('enableGuardian') is not False  # solo un `false` explícito deshabilita
         zones = parse_guardian_zones(data.get('guardianZones', []))
+        line = self._parse_passage_line(data.get('passageLine'))
         changed = self.rules.set_zones(zones)
+        if self.rules.set_passage_line(line):
+            logging.info('Línea de paso del Guardián de %s %s (muestreo a %.1f fps)', self.cfg.camera_id,
+                         'configurada' if line is not None else 'quitada', 1.0 / self._sampling_interval())
+        self._apply_sampling()
         if enabled != self.guardian_enabled:
             self.guardian_enabled = enabled
             if not enabled:
@@ -151,6 +175,36 @@ class GuardianWorker:
                          self.cfg.camera_id, len(zones),
                          sum(1 for z in zones if z.type == 'intrusion'),
                          sum(1 for z in zones if z.type == 'loitering'))
+
+    def _parse_passage_line(self, raw: Any) -> Optional[DirectionLine]:
+        """`passageLine` del backend -> línea válida o None. Ausente/null = sin bitácora (un
+        backend viejo no la manda). Una línea inválida se ignora con UN warning por valor
+        (el refetch la trae cada pocos segundos): no tumba la cámara."""
+        if raw is None:
+            self._invalid_passage_raw = None
+            return None
+        line = DirectionLine.from_settings(raw)
+        if line is None and raw != self._invalid_passage_raw:
+            logging.warning('passageLine inválida para %s, se ignora (sin bitácora peatonal): %r',
+                            self.cfg.camera_id, raw)
+        self._invalid_passage_raw = None if line is not None else raw
+        return line
+
+    def _base_interval(self) -> float:
+        return float(getattr(self.cfg, 'poll_interval', None) or 1.0)
+
+    def _sampling_interval(self) -> float:
+        """Segundos entre cuadros muestreados: el de la cámara, o el de
+        `LPR_GUARDIAN_PASSAGE_FPS` si hay línea de paso y eso es más rápido (nunca más lento)."""
+        base = self._base_interval()
+        if self.rules.passage_line is None:
+            return base
+        return min(base, 1.0 / float(settings.LPR_GUARDIAN_PASSAGE_FPS))
+
+    def _apply_sampling(self) -> None:
+        """Mantiene la semántica temporal de las anomalías al cambiar la cadencia: `min_hits`
+        se escala por (cadencia base / cadencia efectiva). Lo demás ya está en segundos."""
+        self.rules.set_sampling_scale(self._base_interval() / self._sampling_interval())
 
     @staticmethod
     def _refetch_interval() -> float:
@@ -241,7 +295,7 @@ class GuardianWorker:
                 self._maybe_heartbeat(now)
 
                 # Un FPS bajo es suficiente para tracking de personas/merodeo (ej: 2 a 5 FPS)
-                if now - last_frame_ts < self.cfg.poll_interval:
+                if now - last_frame_ts < self._sampling_interval():
                     time.sleep(0.005)
                     continue
                 last_frame_ts = now
@@ -304,6 +358,86 @@ class GuardianWorker:
                           result.motion, result.retained)
         for decision in result.decisions:
             self._trigger_anomaly(frame, decision)
+        for passage in result.passages:
+            self._trigger_passage(frame, passage)
+
+    def _snapshot_b64(self, frame: np.ndarray, bbox, label: str, what: str) -> Optional[str]:
+        """Contexto visual: el frame completo con la caja dibujada (JPEG q70, base64), para
+        anomalías y pasos por igual. Solo en memoria: nada se escribe a disco. Si falla el
+        anotado se envía el recorte; sin `include_snapshot` no hay foto."""
+        if not getattr(self.cfg, 'include_snapshot', True):
+            return None
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = bbox
+        x1c, y1c, x2c, y2c = max(0, int(x1)), max(0, int(y1)), min(w - 1, int(x2)), min(h - 1, int(y2))
+        try:
+            annotated = frame.copy()
+            cv2.rectangle(annotated, (x1c, y1c), (x2c, y2c), (0, 0, 255), 3)
+            cv2.putText(annotated, label, (x1c, max(20, y1c - 10)), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8, (0, 0, 255), 2)
+            return pil_to_base64(frame_to_pil(annotated), quality=70)
+        except Exception:
+            logging.exception('Error anotando/convirtiendo el frame de %s; se envía el recorte', what)
+            try:
+                return pil_to_base64(frame_to_pil(frame[y1c:y2c, x1c:x2c]))
+            except Exception:
+                logging.exception('Error convirtiendo el recorte a B64')
+        return None
+
+    def _passage_snapshot(self, frame: np.ndarray, decision: PassageDecision) -> Optional[str]:
+        """Foto del paso, dentro del tope del backend (`PASSAGE_SNAPSHOT_MAX_CHARS`).
+
+        El backend rechaza con 400 una foto mas larga y un 400 no se reintenta: el paso se
+        perderia entero. Un cuadro HD se reduce a `PASSAGE_SNAPSHOT_MAX_WIDTH` antes de
+        codificar (la bitacora necesita contexto, no resolucion completa) y, si aun asi no
+        cabe, el paso se envia SIN foto: vale mas el registro que la imagen."""
+        h, w = frame.shape[:2]
+        bbox = decision.bbox
+        if w > PASSAGE_SNAPSHOT_MAX_WIDTH:
+            scale = PASSAGE_SNAPSHOT_MAX_WIDTH / float(w)
+            frame = cv2.resize(frame, (PASSAGE_SNAPSHOT_MAX_WIDTH, max(1, int(round(h * scale)))),
+                               interpolation=cv2.INTER_AREA)
+            bbox = tuple(float(v) * scale for v in bbox)
+        snapshot = self._snapshot_b64(frame, bbox, f'P-{decision.track_id} {decision.direction}', 'el paso')
+        if snapshot is not None and len(snapshot) > PASSAGE_SNAPSHOT_MAX_CHARS:
+            logging.warning('La foto del paso de %s pesa %d caracteres (tope %d): se envia el paso sin foto',
+                            self.cfg.camera_id, len(snapshot), PASSAGE_SNAPSHOT_MAX_CHARS)
+            return None
+        return snapshot
+
+    def _trigger_passage(self, frame: np.ndarray, decision: PassageDecision):
+        """Bitácora peatonal: un paso por la línea -> `POST /pedestrian-passages`. NUNCA por
+        `post_anomaly` (sin IA, sin notificación, sin identificar a la persona)."""
+        snapshot_b64 = self._passage_snapshot(frame, decision)
+        # El reloj de las reglas es monotónico: se traduce a hora real con el desfase actual.
+        crossed_at_ms = int((time.time() - (time.monotonic() - decision.crossed_at)) * 1000)
+        payload = {
+            'cameraId': self.cfg.camera_id.replace('_guardia', ''),
+            'direction': decision.direction,
+            'crossedAt': crossed_at_ms,
+            'trackId': decision.track_id if 0 <= decision.track_id <= 2147483647 else None,
+            'confidence': min(1.0, max(0.0, float(decision.conf))),
+            'snapshot_jpeg_b64': snapshot_b64,
+        }
+        logging.info('[VIGILIA-BITACORA] PASO %s en %s. Tracker ID: %s', decision.direction,
+                     self.cfg.camera_id, decision.track_id)
+        status = post_pedestrian_passage(self.cfg.backend_url, payload, dry_run=self.cfg.dry_run)
+        if status == 404:
+            # Backend viejo sin el endpoint: se avisa UNA vez (no en cada paso) y se sigue.
+            if not self._passage_404_warned:
+                self._passage_404_warned = True
+                logging.warning('El backend no tiene POST /pedestrian-passages (404): los pasos de %s se '
+                                'descartan hasta que se actualice el backend', self.cfg.camera_id)
+            return
+        self._passage_404_warned = False
+        if not passage_delivery_settled(status):
+            # No llegó y puede resolverse solo (red, 5xx, 408): se devuelve el cooldown.
+            self.rules.forget_passage(decision)
+            logging.warning('Paso %s de %s no entregado (estado %s): se reintentará si la persona sigue a la vista',
+                            decision.direction, self.cfg.camera_id, status)
+        elif not (200 <= status < 300 or status == -2):
+            logging.warning('Paso %s de %s rechazado por el backend (estado %s): no se reintenta',
+                            decision.direction, self.cfg.camera_id, status)
 
     def _trigger_anomaly(self, frame: np.ndarray, decision: AnomalyDecision):
         h, w = frame.shape[:2]
@@ -311,23 +445,10 @@ class GuardianWorker:
         x1c, y1c, x2c, y2c = max(0, int(x1)), max(0, int(y1)), min(w - 1, int(x2)), min(h - 1, int(y2))
         anomaly_type = decision.type
 
-        # Contexto visual: el frame completo con la caja dibujada, para que la IA
-        # vea el entorno. Solo en memoria: nada se escribe a disco.
-        snapshot_b64 = None
-        if getattr(self.cfg, 'include_snapshot', True):
-            try:
-                annotated = frame.copy()
-                cv2.rectangle(annotated, (x1c, y1c), (x2c, y2c), (0, 0, 255), 3)
-                label = f'P-{decision.track_id} {anomaly_type} ({int(decision.duration_seconds)}s)'
-                cv2.putText(annotated, label, (x1c, max(20, y1c - 10)), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.8, (0, 0, 255), 2)
-                snapshot_b64 = pil_to_base64(frame_to_pil(annotated), quality=70)
-            except Exception:
-                logging.exception('Error anotando/convirtiendo el frame de la anomalía; se envía el recorte')
-                try:
-                    snapshot_b64 = pil_to_base64(frame_to_pil(frame[y1c:y2c, x1c:x2c]))
-                except Exception:
-                    logging.exception('Error convirtiendo el recorte a B64')
+        # Contexto visual para que la IA vea el entorno (ver `_snapshot_b64`).
+        snapshot_b64 = self._snapshot_b64(
+            frame, decision.bbox, f'P-{decision.track_id} {anomaly_type} ({int(decision.duration_seconds)}s)',
+            'la anomalía')
 
         meta = {
             'bbox': [x1c, y1c, x2c, y2c],

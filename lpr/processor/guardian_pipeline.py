@@ -2,6 +2,9 @@
 
     frame -> motion gating (MOG2 + retención) -> YOLO track (personas) -> GuardianRules
 
+`FrameResult.decisions` son anomalías; `FrameResult.passages` los pasos de la bitácora
+peatonal (línea de paso), que van por otro camino y nunca por la IA.
+
 El worker (`guardian_worker.py`) solo agrega captura RTSP, hilo de zonas y envío
 al backend; `lpr/tools/guardian_replay.py` agrega lectura de clips y puntaje.
 Ambos llaman a `GuardianPipeline.process(frame, now)`, así que lo que se mide en
@@ -22,7 +25,7 @@ import cv2
 import numpy as np
 
 from lpr.detector.runtime import ModelUnavailable
-from lpr.processor.guardian_rules import AnomalyDecision, Detection
+from lpr.processor.guardian_rules import AnomalyDecision, Detection, PassageDecision
 
 PERSON_CLASS = 0
 # Lado mayor de entrada de YOLO por defecto; el worker lo toma de `LPR_GUARDIAN_IMGSZ`.
@@ -142,6 +145,7 @@ class MotionGate:
 @dataclass
 class FrameResult:
     decisions: List[AnomalyDecision] = field(default_factory=list)
+    passages: List[PassageDecision] = field(default_factory=list)   # bitácora peatonal (no son anomalías)
     ran_inference: bool = False
     motion: bool = False
     retained: bool = False
@@ -186,7 +190,12 @@ class GuardianPipeline:
 
     def process(self, frame: np.ndarray, now: float) -> FrameResult:
         h, w = frame.shape[:2]
-        gate = self.gate.check(frame, now, self.rules.zone_pixel_polygons((w, h)))
+        # Con zonas, la compuerta solo cuenta el movimiento DENTRO de ellas. Con linea de paso
+        # eso dejaria ciega la puerta cuando las zonas estan en otra parte del cuadro (nadie
+        # activaria el YOLO al cruzar): con linea se mira el movimiento de todo el cuadro.
+        # Solo cuesta CPU; las anomalias siguen decidiendose por sus zonas.
+        has_line = getattr(self.rules, 'passage_line', None) is not None
+        gate = self.gate.check(frame, now, [] if has_line else self.rules.zone_pixel_polygons((w, h)))
         if not gate.run:
             # Sin YOLO no hay evidencia de ausencia, pero la memoria igual se acota.
             self.rules.purge(now)
@@ -207,5 +216,6 @@ class GuardianPipeline:
         if people:
             self.gate.note_people(now)
         decisions = self.rules.update(now, extract_detections(results), (w, h))
-        return FrameResult(decisions=decisions, ran_inference=True, motion=gate.motion,
+        return FrameResult(decisions=decisions, passages=self.rules.take_passages(),
+                           ran_inference=True, motion=gate.motion,
                            retained=gate.retained, people=people, inference_ms=ms)
