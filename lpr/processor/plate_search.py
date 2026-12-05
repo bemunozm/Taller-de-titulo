@@ -59,7 +59,7 @@ REASON_COVERAGE = 'coverage'
 REASON_SCALE = 'scale'
 REASON_NO_ZONE = 'no_zone'
 REASON_NOT_READY = 'not_ready'
-REASON_PARKED_ONLY = 'parked_only'   # solo hay vehiculos estacionados: no se busca (salvo el periodico)
+REASON_PARKED_ONLY = 'parked_only'   # solo hay vehiculos estacionados: zona completa (nada en movimiento detectado)
 REASON_PERIODIC = 'periodic'
 REASON_EMPTY_RETRY = 'empty_retry'
 REASON_ERROR = 'error'
@@ -389,7 +389,7 @@ class PlateSearch:
         self._frame_parked = any(e.parked for e in entries)
         candidates = [e for e in entries if not e.parked]
         if not candidates:
-            return None, REASON_PARKED_ONLY  # nada se mueve que pueda traer una patente nueva
+            return None, REASON_PARKED_ONLY  # ningun vehiculo en movimiento detectado: zona completa, como `no_vehicle`
         for e in candidates:
             e.roi = expand_rect(e.box, self.margin, view.rect)
         candidates = [e for e in candidates if e.roi is not None]
@@ -447,7 +447,7 @@ class PlateSearch:
     def _roi(self, detector, frame, cfg, view, vehicle_boxes,
              now: float) -> Tuple[Optional[List[Any]], Optional[str]]:
         windows, reason = self.plan(frame, cfg, view, vehicle_boxes, detector)
-        if windows is None and reason != REASON_PARKED_ONLY:
+        if windows is None:
             self._mark_full(now)
             return None, reason
         if self._last_full is None:
@@ -456,8 +456,6 @@ class PlateSearch:
                                               or now - self._last_full > self.full_every_seconds):
             self._mark_full(now)
             return None, REASON_PERIODIC
-        if windows is None:  # solo estacionados y el periodico aun no toca: no se busca nada
-            return [], REASON_PARKED_ONLY
         if self._empty_streak >= self.fallback_frames:
             self._mark_full(now)  # un cuadro de zona completa y de vuelta a los ROI
             return None, REASON_EMPTY_RETRY
@@ -488,7 +486,6 @@ class PlateSearch:
         self._roi_frames = 0
         self._static_frames = 0
         self._parked_frames = 0
-        self._parked_only = 0
         self._reasons: Counter = Counter()
         self._search_ms: List[float] = []
         self._errors = 0
@@ -509,8 +506,6 @@ class PlateSearch:
             if reason is None:
                 self._roi_frames += 1
                 self._static_frames += int(self._frame_static)
-            elif reason == REASON_PARKED_ONLY:
-                self._parked_only += 1
             else:
                 self._reasons[reason] += 1
             self._keep(self._search_ms, ms)
@@ -525,7 +520,6 @@ class PlateSearch:
                 self._reasons[reason or REASON_ERROR] += 1
                 return
             self._roi_frames += 1
-            self._parked_only += int(reason == REASON_PARKED_ONLY)
             self._static_frames += int(self._frame_static)
             self._compared += 1
             only_zone, only_roi, both = match_counts(zone, roi)
@@ -554,15 +548,15 @@ class PlateSearch:
             fallback = ' '.join(f'{k}={v}' for k, v in sorted(reasons.items())) or 'ninguno'
             if self.mode == MODE_SHADOW:
                 line = ('Busqueda de patentes SHADOW %s %.0fs: cuadros=%d comparados=%d fallback_roi=%d (%s) '
-                        'roi_estaticos=%d estacionados=%d parked_only=%d patentes solo_zona=%d solo_roi=%d ambas=%d | zona_ms %s | roi_ms %s | errores=%d' % (
+                        'roi_estaticos=%d estacionados=%d patentes solo_zona=%d solo_roi=%d ambas=%d | zona_ms %s | roi_ms %s | errores=%d' % (
                             label, seconds, frames, compared, frames - roi_frames, fallback, self._static_frames,
-                            self._parked_frames, self._parked_only, self._zone_only, self._roi_only, self._both,
+                            self._parked_frames, self._zone_only, self._roi_only, self._both,
                             self._stats(self._zone_ms), self._stats(self._roi_ms), self._errors))
             else:
                 line = ('Busqueda de patentes por vehiculo %s %.0fs: cuadros=%d roi=%.0f%% zona_completa=%.0f%% '
-                        'parked_only=%d (%s) roi_estaticos=%d estacionados=%d | busqueda_ms %s | errores=%d' % (
+                        '(%s) roi_estaticos=%d estacionados=%d | busqueda_ms %s | errores=%d' % (
                             label, seconds, frames, 100.0 * roi_frames / frames,
-                            100.0 * (frames - roi_frames - self._parked_only) / frames, self._parked_only,
+                            100.0 * (frames - roi_frames) / frames,
                             fallback, self._static_frames, self._parked_frames,
                             self._stats(self._search_ms), self._errors))
             self._reset_counters()

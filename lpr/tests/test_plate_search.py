@@ -743,7 +743,7 @@ def test_solo_vehiculos_fuera_del_poligono_es_no_vehicle_y_usa_la_zona_completa(
     assert 'no_vehicle=1' in search.summary()
 
 
-def test_vehiculo_detenido_sin_patente_se_estaciona_y_el_periodico_sigue_disparando():
+def test_vehiculo_detenido_sin_patente_se_estaciona_y_luego_el_cuadro_es_de_zona_completa():
     frame, detector = make_frame(mark=None), MarkerDetector()
     search = PlateSearch('vehicle', fallback_frames=3, full_every_seconds=1.0)
     zone_shape = zone_view(cfg(), frame).crop.shape[:2]
@@ -751,11 +751,11 @@ def test_vehiculo_detenido_sin_patente_se_estaciona_y_el_periodico_sigue_dispara
     for i in range(12):                                                         # t = 0.0 .. 1.1 s
         run(frame, detector, search, vehicles, now=0.1 * i, tracker=tracker)
     kinds = ['zone' if shape == zone_shape else 'roi' for shape, _ in detector.calls]
-    # cuadro 0 nuevo; 1..5 detenido sin patente (5); 6..10 estacionado = sin busqueda; 11 = periodico (t=1.1)
-    assert kinds == ['roi'] * 6 + ['zone']
+    # cuadro 0 nuevo; 1..5 detenido sin patente (5); 6..11 solo hay un estacionado = zona completa, como `no_vehicle`
+    assert kinds == ['roi'] * 6 + ['zone'] * 6
     line = search.summary()
-    assert 'empty_retry' not in line and 'periodic=1' in line and 'parked_only=5' in line
-    assert 'roi_estaticos=5' in line and 'estacionados=6' in line
+    assert 'empty_retry' not in line and 'periodic' not in line and 'parked_only=6' in line   # cada zona reinicia el reloj
+    assert 'zona_completa=50%' in line and 'roi_estaticos=5' in line and 'estacionados=6' in line
 
 
 class Scripted:
@@ -815,14 +815,15 @@ def test_estacionado_que_se_mueve_es_candidato_en_el_mismo_cuadro_sin_cobertura_
     far = (1500.0, 700.0, 1700.0, 850.0)
     script = [[(1, CAR), (2, far)]] * 8 + [[(1, _shift(CAR, 120)), (2, far)]]
     vehicles = Scripted(script)
+    zone_shape = zone_view(cfg(), frame).crop.shape[:2]
     per_frame = []
     for i in range(9):
         before = len(detector.calls)
         run(frame, detector, search, vehicles, now=0.1 * i)
-        per_frame.append(len(detector.calls) - before)
+        per_frame.append([s_ for s_, _ in detector.calls[before:]])
     # ambos estacionan tras 5 cuadros detenidos (0 nuevo, 1..5 sin patente): 2 lienzos en 0..5; luego `parked_only`
-    assert per_frame[:6] == [2] * 6 and per_frame[6:8] == [0, 0]
-    assert per_frame[8] == 1                                                   # CAR se movio: solo ese vuelve
+    assert [len(c) for c in per_frame[:6]] == [2] * 6 and per_frame[6:8] == [[zone_shape]] * 2   # zona completa
+    assert len(per_frame[8]) == 1 and per_frame[8][0] in PLATE_ROI_BUCKETS      # CAR se movio: solo ese, por ROI
 
 
 def test_auto_detenido_con_patente_sigue_buscandose_y_si_deja_de_darla_la_cuenta_parte_de_ahi():
@@ -837,7 +838,8 @@ def test_auto_detenido_con_patente_sigue_buscandose_y_si_deja_de_darla_la_cuenta
     for i in range(12, 18):                                                    # la patente desaparece
         run(blank_frame, detector, search, vehicles, now=0.1 * i)
     # la cuenta parte de 0 al dejar de dar patente: 5 cuadros sin patente y recien despues se estaciona
-    assert len(detector.calls) == 12 + 5                                       # el 6o cuadro sin patente ya no busca
+    assert len(detector.calls) == 12 + 5 + 1                                   # 5 por ROI y el 6o: solo estacionado = zona
+    assert detector.calls[-1][0] == zone_view(cfg(), frame).crop.shape[:2]
     assert search.summary().count('parked_only') == 1
 
 
@@ -855,7 +857,7 @@ def test_atribucion_de_patente_con_rois_fusionados_va_a_cada_caja_cuyo_roi_conti
     assert [(e.parked, e.barren) for e in search._entries] == [(True, 5), (False, 0)]
 
 
-def test_solo_estacionados_no_llama_al_detector_hasta_el_periodico_y_cero_cajas_sigue_siendo_zona_completa():
+def test_solo_estacionados_o_cero_cajas_usan_la_zona_completa_en_cada_cuadro():
     frame, detector = make_frame(mark=None), MarkerDetector()
     zone_shape = zone_view(cfg(), frame).crop.shape[:2]
     search = PlateSearch('vehicle', fallback_frames=100, full_every_seconds=1.0)
@@ -865,7 +867,8 @@ def test_solo_estacionados_no_llama_al_detector_hasta_el_periodico_y_cero_cajas_
         before = len(detector.calls)
         run(frame, detector, search, vehicles, now=0.1 * i)
         kinds.append([('zone' if s_ == zone_shape else 'roi') for s_, _ in detector.calls[before:]])
-    assert kinds[6:11] == [[]] * 5 and kinds[11] == ['zone'] and kinds[12] == []   # periodico en t=1.1; luego otra vez nada
+    assert kinds[:6] == [['roi']] * 6 and kinds[6:] == [['zone']] * 7             # estacionado solo: zona en CADA cuadro
+    assert 'parked_only=7' in search.summary()
     # cero cajas (ni estacionadas): zona completa en CADA cuadro, como siempre
     detector, search = MarkerDetector(), PlateSearch('vehicle', full_every_seconds=1.0)
     for i in range(4):
@@ -886,8 +889,8 @@ def test_shadow_con_estacionados_publica_la_zona_y_cuenta_las_patentes_que_vehic
         published.append(len(reads))
     assert published == [1] * 9                                                # siempre lo de la zona
     line = search.summary()
-    assert 'comparados=9' in line and 'parked_only=3' in line and 'estacionados=3' in line
-    assert 'solo_zona=9' in line and 'solo_roi=0' in line
+    assert 'comparados=6' in line and 'fallback_roi=3 (parked_only=3)' in line and 'estacionados=3' in line
+    assert 'solo_zona=6' in line and 'solo_roi=0' in line
 
 
 def test_un_vehiculo_en_movimiento_si_escala_aunque_haya_uno_detenido_junto_a_el():
