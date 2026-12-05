@@ -54,6 +54,12 @@ const ACTORS: Record<string, TestActor> = {
   },
   residente: {
     id: 'residente-a',
+    permissions: [MANUAL_OPEN_PERMISSION],
+    tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
+  },
+  // Rol que sigue SIN access.manual-open (p. ej. Seguridad): caso negativo.
+  sinPermiso: {
+    id: 'seguridad-a',
     permissions: ['visits.read'],
     tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
   },
@@ -229,8 +235,36 @@ describe('POST /access/manual-open', () => {
     expect(sendDoorOpen).not.toHaveBeenCalled();
   });
 
-  it('sin access.manual-open (residente): 403 y no abre nada', async () => {
-    expect((await open('residente', { type: 'pedestrian' })).status).toBe(403);
+  it('sin access.manual-open (p. ej. Seguridad): 403 y no abre nada', async () => {
+    expect((await open('sinPermiso', { type: 'pedestrian' })).status).toBe(403);
+    expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it('residente con access.manual-open: abre en SU condominio y queda auditado a su nombre', async () => {
+    const response = await open('residente', { type: 'pedestrian' });
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ delivered: true, modules: 1 });
+    expect(sendDoorOpen).toHaveBeenCalledWith(
+      { hubId: null, organizationId: ORG_A },
+      { type: 'pedestrian', commandId: anyString() },
+    );
+    expect(await auditEntries()).toEqual([
+      expect.objectContaining({
+        userId: 'residente-a',
+        organizationId: ORG_A,
+        entityType: 'ManualAccessOpen',
+      }),
+    ]);
+  });
+
+  it('residente con el organizationId de OTRO condominio: 403 y no abre', async () => {
+    const response = await open('residente', {
+      type: 'vehicular',
+      organizationId: ORG_B,
+    });
+
+    expect(response.status).toBe(403);
     expect(sendDoorOpen).not.toHaveBeenCalled();
   });
 
@@ -395,11 +429,35 @@ describe('catálogo de permisos: access.manual-open', () => {
     ).toHaveLength(1);
   });
 
-  it('lo tienen Administrador y Conserje (Super Admin recibe todos); el resto no', () => {
+  it('lo tienen Administrador, Conserje y Residente (Super Admin recibe todos); el resto no', () => {
     const holders = DEFAULT_ROLES.filter((role) =>
       role.permissions.includes(MANUAL_OPEN_PERMISSION),
     ).map((role) => role.name);
 
-    expect(holders.sort()).toEqual(['Administrador', 'Conserje']);
+    expect(holders.sort()).toEqual(['Administrador', 'Conserje', 'Residente']);
+  });
+
+  it('el Residente ve cámaras y streams pero no las gestiona', () => {
+    const residente =
+      DEFAULT_ROLES.find((role) => role.name === 'Residente')?.permissions ??
+      [];
+
+    expect(residente).toEqual(
+      expect.arrayContaining([
+        'cameras.read',
+        'cameras.view-stream',
+        'streams.read',
+      ]),
+    );
+    for (const forbidden of [
+      'cameras.create',
+      'cameras.update',
+      'cameras.delete',
+      'cameras.enable-ia',
+      'streams.create',
+      'streams.delete',
+    ]) {
+      expect(residente).not.toContain(forbidden);
+    }
   });
 });
