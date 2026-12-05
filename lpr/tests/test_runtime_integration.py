@@ -405,3 +405,18 @@ def test_las_herramientas_eligen_el_runtime_y_reportan_el_usado(tmp_path, monkey
     finally:
         rt.configure_runtime(None)
         monkeypatch.setattr(settings, 'LPR_RUNTIME', 'auto')
+
+
+def test_una_ruta_local_con_barras_no_se_trata_como_repo_de_hugging_face(tmp_path, monkeypatch):
+    """En Linux una ruta absoluta lleva `/`: no debe pasar por `hf_hub_download` (fallaba el
+    CI, y en produccion eran tres intentos de descarga inutiles)."""
+    from lpr.detector import yolo_detector as yd
+
+    def no_download(**_kwargs):
+        raise AssertionError('un archivo local no se descarga')
+
+    monkeypatch.setattr(yd, 'hf_hub_download', no_download)
+    weights = make_weights(tmp_path, 'license-plate-finetune-v1n.pt')
+    posix_like = weights.as_posix()          # con `/` tambien en Windows
+    assert '/' in posix_like
+    assert yd.resolve_detector_path(posix_like) == posix_like

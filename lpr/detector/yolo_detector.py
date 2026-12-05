@@ -34,6 +34,10 @@ def resolve_detector_path(model_ref: str) -> str:
     """Ruta local de los pesos: el checkpoint de Hugging Face si `model_ref` es un repo
     (`owner/name`; la ruta del snapshot conserva el `.pt`), o `model_ref` tal cual."""
     path = model_ref
+    # Un archivo local se usa tal cual. Sin esto, en Linux una ruta absoluta lleva `/` y se
+    # trataba como un repo de Hugging Face: tres intentos de descarga antes de usarla.
+    if Path(model_ref).is_file():
+        return model_ref
     if '/' in model_ref:
         # intentar descargar checkpoint conocido
         candidates = [
