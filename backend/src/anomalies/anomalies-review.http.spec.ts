@@ -175,6 +175,23 @@ describe('GET /anomalies y PATCH /anomalies/:id/status (HTTP)', () => {
           return Promise.resolve(found ? pick(found, select) : null);
         },
       ),
+      find: jest.fn(({ where }: { where: Where[] }) =>
+        Promise.resolve(
+          rows
+            .filter((row) =>
+              where.some((clause) => {
+                const ids = (clause.id as FindOperator<string>)
+                  .value as unknown as string[];
+                const column =
+                  'snapshotKey' in clause
+                    ? row.snapshotKey
+                    : row.snapshotJpegB64;
+                return ids.includes(row.id) && column != null;
+              }),
+            )
+            .map((row) => ({ id: row.id })),
+        ),
+      ),
       update: jest.fn((where: Where, changes: Partial<AnomalyEvent>) => {
         const found = rows.find((row) => matches(row, where));
         if (found) Object.assign(found, changes);
@@ -287,8 +304,13 @@ describe('GET /anomalies y PATCH /anomalies/:id/status (HTTP)', () => {
       for (const item of result.items) {
         expect(item).not.toHaveProperty('snapshotJpegB64');
         expect(item).not.toHaveProperty('snapshotKey');
+        // Las filas del doble tienen base64 heredado: hasSnapshot sin el base64.
         expect(item).toEqual(
-          expect.objectContaining({ status: 'open', aiStatus: 'done' }),
+          expect.objectContaining({
+            status: 'open',
+            aiStatus: 'done',
+            hasSnapshot: true,
+          }),
         );
       }
     });

@@ -21,6 +21,14 @@ function matchesValue(actual: unknown, expected: unknown): boolean {
     return actual === expected;
   }
   const value = expected.value as unknown;
+  if (expected.type === 'not') {
+    // `Not(IsNull())`: el operador hijo es un `IsNull` (`value` lo desenvuelve).
+    const child = expected.child;
+    if (child instanceof FindOperator && child.type === 'isNull') {
+      return actual !== null && actual !== undefined;
+    }
+    return !matchesValue(actual, child ?? value);
+  }
   const a = comparable(actual) as number;
   switch (expected.type) {
     case 'in':
@@ -100,7 +108,10 @@ export function createPassagesRepositoryDouble(initial: PedestrianPassage[]) {
       return Promise.resolve(saved);
     }),
     update: jest.fn(
-      (criteria: Partial<PedestrianPassage>, patch: Partial<PedestrianPassage>) => {
+      (
+        criteria: Partial<PedestrianPassage>,
+        patch: Partial<PedestrianPassage>,
+      ) => {
         for (const row of rows) {
           if (row.snapshotKey && row.snapshotKey === criteria.snapshotKey) {
             Object.assign(row, patch);
@@ -130,6 +141,13 @@ export function createPassagesRepositoryDouble(initial: PedestrianPassage[]) {
         found ? project(found as unknown as Row, options.select) : null,
       );
     }),
+    find: jest.fn((options: FindOptions) =>
+      Promise.resolve(
+        rows
+          .filter((row) => matchesWhere(row as unknown as Row, options.where))
+          .map((row) => project(row as unknown as Row, options.select)),
+      ),
+    ),
     count: jest.fn((options: FindOptions) =>
       Promise.resolve(
         rows.filter((row) => matchesWhere(row as unknown as Row, options.where))

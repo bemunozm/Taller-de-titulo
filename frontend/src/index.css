@@ -107,6 +107,8 @@
   /* Curvas de movimiento: salida rápida para entradas y respuesta a toques. */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  /* Hojas inferiores (BottomSheet): frena largo, como una hoja nativa. */
+  --ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
   /* Fundido corto al cambiar de cámara con el puntero (vista de cámaras). */
   --animate-camera-fade: camera-fade-in 150ms cubic-bezier(0.23, 1, 0.32, 1) both;
 
@@ -133,14 +135,19 @@
     }
   }
 
+  /*
+   * Usa la propiedad `translate` (no `transform`): con `fill-mode: both` una
+   * animación de `transform` taparía el `transform` en línea con que la hoja
+   * sigue al dedo (useSheetDrag).
+   */
   @keyframes sheet-in {
     from {
       opacity: 0;
-      transform: translateY(16px);
+      translate: 0 16px;
     }
     to {
       opacity: 1;
-      transform: translateY(0);
+      translate: 0 0;
     }
   }
 

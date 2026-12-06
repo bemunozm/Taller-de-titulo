@@ -80,12 +80,12 @@ export function VisitPass({
         <VisitStatusBadge status={status} variant="onPass" />
       </div>
 
-      <h2 id={nameId} className={clsx('leading-[1.15] font-semibold tracking-[-0.01em] text-white', sizeClasses.name)}>
+      <h2 id={nameId} className={clsx('leading-[1.15] font-semibold tracking-[-0.01em] break-words text-white', sizeClasses.name)}>
         {name}
       </h2>
 
       {isPreview ? (
-        <p className={clsx('text-sm', PASS_MUTED_TEXT_CLASS)}>
+        <p className={clsx('text-sm break-words', PASS_MUTED_TEXT_CLASS)}>
           {when} · {how} · {uses}
         </p>
       ) : (
@@ -124,7 +124,7 @@ function PassFact({ term, value }: PassFactProps) {
   return (
     <div className="min-w-0">
       <dt className={clsx('text-[10.5px] font-semibold tracking-[0.09em]', PASS_LABEL_TEXT_CLASS)}>{term}</dt>
-      <dd className="text-sm font-semibold text-white">{value}</dd>
+      <dd className="text-sm font-semibold break-words text-white">{value}</dd>
     </div>
   )
 }

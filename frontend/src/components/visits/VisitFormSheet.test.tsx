@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CreateVisitFormData, UpdateVisitFormData, User, UserSummary, Visit } from '@/types/index'
 import { renderWithProviders } from '@/test/renderWithProviders'
+import { swipeSheetDown } from '@/test/swipeSheet'
 import { VisitFormSheet } from './VisitFormSheet'
 import type { VisitFormTarget } from './visitFormModel'
 
@@ -771,6 +772,43 @@ describe('VisitFormSheet: celular', () => {
     renderSheet({ mode: 'edit', visit: makeVisit() })
 
     expect(screen.getByRole('button', { name: 'Guardar cambios' })).toBeInTheDocument()
+  })
+
+  it('es una hoja inferior: se cierra deslizándola hacia abajo', () => {
+    const { onClose } = renderSheet()
+    const dialog = screen.getByRole('dialog', { name: 'Nueva visita' })
+    expect(dialog.querySelector('[data-layout]')).toHaveAttribute('data-layout', 'mobile')
+
+    swipeSheetDown(dialog)
+
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('mientras se guarda, deslizarla no la cierra: vuelve a su sitio', async () => {
+    visitApi.createVisit.mockImplementation(() => new Promise<Visit>(() => undefined))
+    const user = userEvent.setup()
+    const { onClose } = renderSheet()
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user, 'Crear visita y compartir')
+    await waitFor(() => expect(visitApi.createVisit).toHaveBeenCalledTimes(1))
+
+    const panel = swipeSheetDown(screen.getByRole('dialog', { name: 'Nueva visita' }))
+
+    expect(onClose).not.toHaveBeenCalled()
+    expect(panel.style.transform).toBe('translateY(0px)')
+  })
+
+  it('el cuerpo es el único con scroll y no se desborda a los lados; el botón queda en el pie fijo', () => {
+    renderSheet()
+
+    const dialog = screen.getByRole('dialog', { name: 'Nueva visita' })
+    const body = dialog.querySelector('[data-sheet-body]')
+    expect(body).toHaveClass('overflow-y-auto', 'overflow-x-hidden', 'min-w-0')
+    expect(dialog.querySelector('footer')).toContainElement(screen.getByRole('button', { name: 'Crear visita y compartir' }))
+    // Causa del desborde lateral: el <fieldset> de fechas (min-content por defecto) y los campos de fecha y hora
+    // con su ancho intrínseco ensanchaban la hoja. Los dos llevan `min-w-0`.
+    expect(screen.getByLabelText('Desde').closest('fieldset')).toHaveClass('min-w-0')
+    expect(screen.getByLabelText('Desde')).toHaveClass('min-w-0', 'max-w-full')
   })
 
   it('los campos de texto tienen 16px (text-base) para que iOS no haga zoom', () => {

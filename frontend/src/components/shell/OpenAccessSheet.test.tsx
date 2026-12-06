@@ -1,11 +1,12 @@
 import { AxiosError, type AxiosResponse } from 'axios'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ManualOpenResult, ManualOpenType } from '@/api/AccessAPI'
 import type { CondominiumOption } from '@/types/index'
 import { holdPointer } from '@/test/holdPress'
 import { renderWithProviders } from '@/test/renderWithProviders'
+import { getSheetPanel, swipeSheetDown } from '@/test/swipeSheet'
 import { OpenAccessSheet } from './OpenAccessSheet'
 
 const accessApi = vi.hoisted(() => ({
@@ -199,5 +200,42 @@ describe('OpenAccessSheet: super-admin', () => {
     )
     await waitFor(() => expect(screen.getByLabelText('Condominio')).toHaveValue(''))
     expect(onboardingApi.listCondominiums).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('OpenAccessSheet: celular', () => {
+  beforeEach(() => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    }))
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('es una hoja inferior que se cierra deslizándola hacia abajo', async () => {
+    const { onClose } = renderSheet()
+    const dialog = await screen.findByRole('dialog', { name: 'Abrir acceso' })
+    expect(dialog.querySelector('[data-layout]')).toHaveAttribute('data-layout', 'mobile')
+
+    swipeSheetDown(dialog)
+
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('mantener presionado un botón no inicia el arrastre de la hoja', async () => {
+    const { onClose } = renderSheet()
+    const panel = getSheetPanel(await screen.findByRole('dialog'))
+
+    fireEvent.pointerDown(gate(), { pointerId: 1, pointerType: 'touch', button: 0, clientX: 100, clientY: 100 })
+    fireEvent.pointerMove(gate(), { pointerId: 1, pointerType: 'touch', clientX: 100, clientY: 400 })
+    fireEvent.pointerUp(gate(), { pointerId: 1, pointerType: 'touch', clientX: 100, clientY: 400 })
+
+    expect(panel.style.transform).toBe('')
+    expect(onClose).not.toHaveBeenCalled()
   })
 })

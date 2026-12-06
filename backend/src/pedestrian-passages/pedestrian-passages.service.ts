@@ -33,6 +33,7 @@ import { PedestrianPassage } from './entities/pedestrian-passage.entity';
 import { MediaService, type MediaImage } from '../storage/media.service';
 import { decodeOptionalJpegBase64 } from '../storage/jpeg-image';
 import { pedestrianPassageSnapshotKey } from '../storage/object-keys';
+import { loadSnapshotPresence } from '../storage/snapshot-presence';
 import type {
   PedestrianPassageDetail,
   PedestrianPassageListItem,
@@ -186,12 +187,21 @@ export class PedestrianPassagesService {
       take: Math.min(query.limit ?? DEFAULT_PASSAGES_LIMIT, MAX_PASSAGES_LIMIT),
       skip: query.offset ?? 0,
     });
-    const names = await loadCameraNames(
-      this.cameraRepository,
-      rows.map((row) => row.cameraId),
-    );
+    const [names, withSnapshot] = await Promise.all([
+      loadCameraNames(
+        this.cameraRepository,
+        rows.map((row) => row.cameraId),
+      ),
+      // Consulta auxiliar solo por id: no se lee el base64 heredado.
+      loadSnapshotPresence(
+        this.passagesRepository,
+        rows.map((row) => row.id),
+      ),
+    ]);
     return {
-      items: rows.map((row) => toListItem(row, names)),
+      items: rows.map((row) =>
+        toListItem(row, names, withSnapshot.has(row.id)),
+      ),
       total,
     };
   }
@@ -211,11 +221,11 @@ export class PedestrianPassagesService {
     const names = await loadCameraNames(this.cameraRepository, [
       passage.cameraId,
     ]);
-    return {
-      ...toListItem(passage, names),
-      hasSnapshot:
-        Boolean(passage.snapshotKey) || Boolean(passage.snapshotJpegB64),
-    };
+    return toListItem(
+      passage,
+      names,
+      Boolean(passage.snapshotKey) || Boolean(passage.snapshotJpegB64),
+    );
   }
 
   /**
@@ -293,6 +303,7 @@ function toListItem(
     'id' | 'cameraId' | 'direction' | 'crossedAt'
   >,
   names: ReadonlyMap<string, string>,
+  hasSnapshot: boolean,
 ): PedestrianPassageListItem {
   return {
     id: passage.id,
@@ -300,6 +311,7 @@ function toListItem(
     cameraName: names.get(passage.cameraId) ?? null,
     direction: passage.direction,
     crossedAt: new Date(passage.crossedAt).toISOString(),
+    hasSnapshot,
   };
 }
 

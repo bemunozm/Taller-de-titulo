@@ -122,6 +122,8 @@ export function HoldButton({
       disabled={disabled || busy}
       aria-describedby={describedBy}
       data-holding={holding}
+      // Mantener presionado no debe iniciar el arrastre de una hoja que lo contenga.
+      data-sheet-no-drag=""
       style={{ '--hold-ms': `${holdMs}ms` } as CSSProperties}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}

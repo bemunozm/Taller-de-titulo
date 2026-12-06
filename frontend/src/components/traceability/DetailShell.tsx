@@ -73,7 +73,7 @@ export function DetailShell({ label, onClose, evidence, lead, actions, children 
           </Headless.DialogTitle>
           <span aria-hidden="true" className="w-[76px] shrink-0" />
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
           {evidence}
           <div className="flex flex-col gap-5 p-4">
             {lead}

@@ -1,7 +1,7 @@
-import * as Headless from '@headlessui/react'
 import { CalendarDaysIcon, ChevronDownIcon, VideoCameraIcon, XMarkIcon } from '@heroicons/react/24/outline'
 import clsx from 'clsx'
 import type { ComponentType, SVGProps } from 'react'
+import { BottomSheet, BottomSheetBody, BottomSheetFooter, BottomSheetHeader } from '@/components/ui/BottomSheet'
 import { getResultOptions, RESULT_FILTER_LABEL, type FilterOption } from '@/helpers/traceFilterOptions'
 import { DEFAULT_RANGE_PRESET, MAX_RANGE_DAYS, RANGE_LABELS, RANGE_PRESETS, resolveRange, todayInputValue, type RangePreset } from '@/helpers/traceRange'
 import { hasActiveFilters, type TraceFilters as TraceFilterValues, type TraceTab } from '@/helpers/traceUrl'
@@ -209,30 +209,22 @@ interface TraceFilterSheetProps extends TraceFiltersProps {
 /** Filtros del celular: una hoja inferior con los mismos controles a ancho completo. */
 export function TraceFilterSheet({ open, onClose, tab, filters, cameras, onChange, onClear, now }: TraceFilterSheetProps) {
   return (
-    <Headless.Dialog open={open} onClose={onClose} className="relative z-50">
-      <Headless.DialogBackdrop
-        transition
-        className="fixed inset-0 bg-black/55 transition duration-250 ease-(--ease-out) data-closed:opacity-0 data-leave:duration-150 motion-reduce:transition-none"
-      />
-      <Headless.DialogPanel
-        transition
-        className="fixed inset-x-0 bottom-0 flex max-h-[92svh] flex-col gap-4 overflow-y-auto rounded-t-3xl bg-bg px-4 pt-2.5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl transition duration-250 ease-(--ease-out) data-closed:translate-y-6 data-closed:opacity-0 data-leave:duration-150 motion-reduce:transition-none"
-      >
-        <span aria-hidden="true" className="h-1 w-10 shrink-0 self-center rounded-full bg-border" />
-        <Headless.DialogTitle className="text-lg font-semibold text-fg">Filtros</Headless.DialogTitle>
+    <BottomSheet open={open} onClose={onClose} size="md">
+      <BottomSheetHeader title="Filtros" showClose={false} />
+      <BottomSheetBody className="flex flex-col gap-4">
         <FilterControls tab={tab} filters={filters} cameras={cameras} onChange={onChange} now={now} variant="field" />
         {filters.range.preset === 'custom' ? <DateInputs filters={filters} onChange={onChange} now={now} /> : null}
-        <div className="flex gap-2.5">
-          {hasActiveFilters(filters) ? (
-            <button type="button" className={`${TEXT_BUTTON} flex-1`} onClick={onClear}>
-              Limpiar filtros
-            </button>
-          ) : null}
-          <button type="button" className={`${PRIMARY_BUTTON} flex-1`} onClick={onClose}>
-            Listo
+      </BottomSheetBody>
+      <BottomSheetFooter className="flex gap-2.5">
+        {hasActiveFilters(filters) ? (
+          <button type="button" className={`${TEXT_BUTTON} flex-1`} onClick={onClear}>
+            Limpiar filtros
           </button>
-        </div>
-      </Headless.DialogPanel>
-    </Headless.Dialog>
+        ) : null}
+        <button type="button" className={`${PRIMARY_BUTTON} flex-1`} onClick={onClose}>
+          Listo
+        </button>
+      </BottomSheetFooter>
+    </BottomSheet>
   )
 }

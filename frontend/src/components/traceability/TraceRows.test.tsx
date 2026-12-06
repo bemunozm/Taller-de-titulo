@@ -102,6 +102,44 @@ describe('VehicleRow', () => {
   })
 })
 
+describe('estructura apilada (celular)', () => {
+  // jsdom no mide layout. Ancho mínimo a 320px: 248px de fila - 72px de miniatura - 12px de gap
+  // = 164px de texto; cada dato va en su propio elemento (patente, título y subtítulo no comparten
+  // línea con nada), con `min-w-0` + `truncate`, así ninguno puede quedar reducido a una letra.
+  it('patente, título y subtítulo son elementos separados; dirección y etiqueta van en la línea de pie', () => {
+    row()
+
+    const plate = screen.getByRole('img', { name: 'Patente KJTR42' })
+    const title = screen.getByText('Familia Rojas Pérez')
+    const subtitle = screen.getByText('Portón principal · Casa 14')
+    const direction = screen.getByText('Entrada')
+    const tag = screen.getByText('Permitido')
+
+    for (const [a, b] of [[plate, title], [title, subtitle], [plate, subtitle]] as const) {
+      expect(a.contains(b)).toBe(false)
+      expect(b.contains(a)).toBe(false)
+    }
+    expect(title.className).toContain('truncate')
+    expect(title.className).toContain('min-w-0')
+    expect(subtitle.className).toContain('truncate')
+    const footer = direction.closest('.flex-wrap')
+    expect(footer).not.toBeNull()
+    expect(footer).toContainElement(tag)
+    expect(footer).not.toContainElement(title)
+  })
+
+  it('sin patente, el título ocupa su propia línea y las etiquetas están en el pie', () => {
+    renderWithProviders(<AlertRow alert={makeAnomalyItem()} href="/x" selected={false} />)
+
+    const title = screen.getByText('Intrusión en zona prohibida')
+    const risk = screen.getByText('Riesgo alto')
+    const status = screen.getByText('Abierta')
+    expect(title.className).toContain('truncate')
+    expect(risk.closest('.flex-wrap')).toContainElement(status)
+    expect(risk.closest('.flex-wrap')).not.toContainElement(title)
+  })
+})
+
 describe('AlertRow', () => {
   function alertRow(overrides = {}) {
     return renderWithProviders(<AlertRow alert={makeAnomalyItem(overrides)} href="/traceability?tab=alerts&item=y" selected={false} />)
@@ -164,5 +202,36 @@ describe('PersonRow', () => {
 
     expect(screen.getByRole('link')).toHaveTextContent('Una persona salió del condominio')
     expect(screen.getByRole('link')).toHaveAttribute('aria-current', 'true')
+  })
+})
+
+describe('miniaturas de alertas y personas', () => {
+  it('alerta: pide la foto solo con hasSnapshot true', async () => {
+    const withPhoto = renderWithProviders(<AlertRow alert={makeAnomalyItem({ id: 'al-1', hasSnapshot: true })} href="/x" selected={false} />)
+    await vi.waitFor(() => expect(http.get).toHaveBeenCalledWith('/anomalies/al-1/snapshot', expect.anything()))
+    withPhoto.unmount()
+
+    http.get.mockClear()
+    renderWithProviders(<AlertRow alert={makeAnomalyItem({ id: 'al-2', hasSnapshot: false })} href="/x" selected={false} />)
+    expect(http.get).not.toHaveBeenCalled()
+  })
+
+  it('persona: pide la foto solo con hasSnapshot true', async () => {
+    const withPhoto = renderWithProviders(<PersonRow passage={makePassage({ id: 'pp-1', hasSnapshot: true })} href="/x" selected={false} />)
+    await vi.waitFor(() => expect(http.get).toHaveBeenCalledWith('/pedestrian-passages/pp-1/snapshot', expect.anything()))
+    withPhoto.unmount()
+
+    http.get.mockClear()
+    renderWithProviders(<PersonRow passage={makePassage({ id: 'pp-2', hasSnapshot: false })} href="/x" selected={false} />)
+    expect(http.get).not.toHaveBeenCalled()
+  })
+
+  it('si tras un refetch la fila pasa de sin foto a con foto, la pide entonces', async () => {
+    const view = (hasSnapshot: boolean) => <PersonRow passage={makePassage({ id: 'pp-3', hasSnapshot })} href="/x" selected={false} />
+    const { rerender } = renderWithProviders(view(false))
+    expect(http.get).not.toHaveBeenCalled()
+
+    rerender(view(true))
+    await vi.waitFor(() => expect(http.get).toHaveBeenCalledWith('/pedestrian-passages/pp-3/snapshot', expect.anything()))
   })
 })

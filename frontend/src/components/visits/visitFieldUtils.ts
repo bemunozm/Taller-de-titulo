@@ -6,7 +6,8 @@ import clsx from 'clsx'
  */
 export function fieldClasses(invalid: boolean): string {
   return clsx(
-    'block h-12 w-full rounded-xl border bg-surface px-3.5 text-base text-fg lg:h-[46px] lg:text-sm',
+    // `min-w-0 max-w-full`: los campos de fecha y hora traen un ancho intrínseco que, sin tope, desborda su columna.
+    'block h-12 w-full max-w-full min-w-0 rounded-xl border bg-surface px-3.5 text-base text-fg lg:h-[46px] lg:text-sm',
     'scheme-light dark:scheme-dark placeholder:text-fg-muted/70',
     'transition-[border-color,box-shadow] duration-150 ease-(--ease-out) motion-reduce:transition-none',
     'focus-visible:border-accent focus-visible:ring-[3px] focus-visible:ring-selected focus-visible:outline-none',

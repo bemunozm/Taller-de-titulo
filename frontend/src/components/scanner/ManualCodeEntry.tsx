@@ -103,6 +103,8 @@ export function ManualCodeEntry({ onSubmit, busy, error, onEdit, className }: Ma
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
           autoFocus
+          // Dentro de una hoja modal, el foco inicial de Headless UI busca este atributo.
+          data-autofocus=""
           autoCapitalize="characters"
           autoComplete="off"
           autoCorrect="off"

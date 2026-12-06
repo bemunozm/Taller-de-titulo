@@ -34,6 +34,7 @@ const ANOMALY_ID = 'dddddddd-0000-4000-8000-00000000000d';
  */
 describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)', () => {
   const findAndCount = jest.fn();
+  const anomalyFind = jest.fn();
   const anomalyFindOne = jest.fn();
   const update = jest.fn();
   const findOne = jest.fn();
@@ -45,9 +46,11 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
   beforeEach(() => {
     jest.resetAllMocks();
     cameraFind.mockResolvedValue([]);
+    anomalyFind.mockResolvedValue([]);
     service = new AnomaliesService(
       {
         findAndCount,
+        find: anomalyFind,
         findOne: anomalyFindOne,
         update,
       } as unknown as Repository<AnomalyEvent>,
@@ -82,7 +85,9 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
     findAndCount.mockResolvedValue([[{ id: 'a', cameraId: CAM_A }], 7]);
 
     await expect(service.findAllForActor(actor({}))).resolves.toEqual({
-      items: [{ id: 'a', cameraId: CAM_A, cameraName: null }],
+      items: [
+        { id: 'a', cameraId: CAM_A, cameraName: null, hasSnapshot: false },
+      ],
       total: 7,
     });
 
@@ -141,6 +146,44 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
       }),
     );
     expect(calls[1][0].take).toBe(100);
+  });
+
+  describe('hasSnapshot en el listado', () => {
+    it('clave de R2 o base64 heredado -> true, sin foto -> false; consulta auxiliar solo por id y sin exponer clave/base64', async () => {
+      findAndCount.mockResolvedValue([
+        [
+          { id: 'with-key', cameraId: CAM_A },
+          { id: 'legacy-b64', cameraId: CAM_A },
+          { id: 'no-photo', cameraId: CAM_A },
+        ],
+        3,
+      ]);
+      // La BD devuelve solo los ids que tienen clave o base64 no nulos.
+      anomalyFind.mockResolvedValue([{ id: 'with-key' }, { id: 'legacy-b64' }]);
+
+      const page = await service.findAllForActor(actor({}));
+
+      expect(page.items.map((item) => [item.id, item.hasSnapshot])).toEqual([
+        ['with-key', true],
+        ['legacy-b64', true],
+        ['no-photo', false],
+      ]);
+      const [[options]] = anomalyFind.mock.calls as Array<
+        [{ select: Record<string, boolean> }]
+      >;
+      expect(options.select).toEqual({ id: true });
+      const json = JSON.stringify(page);
+      expect(json).not.toContain('snapshotKey');
+      expect(json).not.toContain('snapshotJpegB64');
+    });
+
+    it('página vacía: no hace la consulta de presencia', async () => {
+      findAndCount.mockResolvedValue([[], 0]);
+
+      await service.findAllForActor(actor({}));
+
+      expect(anomalyFind).not.toHaveBeenCalled();
+    });
   });
 
   describe('cameraName (nombre actual de la cámara)', () => {

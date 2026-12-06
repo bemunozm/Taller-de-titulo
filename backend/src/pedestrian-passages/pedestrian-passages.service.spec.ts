@@ -497,6 +497,7 @@ describe('PedestrianPassagesService', () => {
         cameraName: 'Acceso HD',
         direction: 'entry',
         crossedAt: '2026-12-04T10:00:00.000Z',
+        hasSnapshot: true,
       });
       expect(page.items[1].cameraName).toBe('Patio');
       for (const item of page.items) {
@@ -505,6 +506,7 @@ describe('PedestrianPassagesService', () => {
           'cameraName',
           'crossedAt',
           'direction',
+          'hasSnapshot',
           'id',
         ]);
       }
@@ -515,6 +517,41 @@ describe('PedestrianPassagesService', () => {
       };
       expect(select).not.toHaveProperty('snapshotJpegB64');
       expect(select).not.toHaveProperty('snapshotKey');
+    });
+
+    it('hasSnapshot: clave de R2 -> true, base64 heredado -> true, sin foto -> false', async () => {
+      passages.rows.push(legacyRow);
+
+      const page = await service.findAllForActor(actor());
+      const byId = new Map(page.items.map((item) => [item.id, item]));
+
+      expect(byId.get(PASSAGE_1)?.hasSnapshot).toBe(true);
+      expect(byId.get(PASSAGE_LEGACY)?.hasSnapshot).toBe(true);
+      expect(byId.get(PASSAGE_3)?.hasSnapshot).toBe(false);
+    });
+
+    it('la presencia se calcula por ids de la página, sin traer la foto ni exponer clave/base64', async () => {
+      passages.rows.push(legacyRow);
+
+      const page = await service.findAllForActor(actor());
+
+      const [[options]] = passages.find.mock.calls as Array<
+        [{ select: Record<string, boolean>; where: unknown }]
+      >;
+      expect(options.select).toEqual({ id: true });
+      const json = JSON.stringify(page);
+      expect(json).not.toContain('snapshotKey');
+      expect(json).not.toContain('snapshotJpegB64');
+      expect(json).not.toContain(SNAPSHOT);
+      expect(json).not.toContain(STORED_KEY);
+    });
+
+    it('página vacía: no hace la consulta de presencia', async () => {
+      await service.findAllForActor(actor({ organizationId: ORG_B }), {
+        cameraId: CAM_A,
+      });
+
+      expect(passages.find).not.toHaveBeenCalled();
     });
 
     it('los nombres de cámara se piden en UNA consulta y solo id y name (nunca la URL RTSP)', async () => {

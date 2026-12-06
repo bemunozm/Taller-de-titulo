@@ -1,8 +1,8 @@
 import { useState } from 'react'
-import * as Headless from '@headlessui/react'
 import { ArrowRightEndOnRectangleIcon, TruckIcon } from '@heroicons/react/24/outline'
 import type { ManualOpenType } from '@/api/AccessAPI'
 import { CondominiumSelect } from '@/components/condominiums/CondominiumSelect'
+import { BottomSheet, BottomSheetBody, BottomSheetHeader } from '@/components/ui/BottomSheet'
 import { HoldButton } from '@/components/ui/HoldButton'
 import { CONDOMINIUM_HINT_ID, MANUAL_OPEN_TARGETS, useManualOpen } from '@/hooks/useManualOpen'
 
@@ -19,8 +19,9 @@ const TARGET_ICONS = {
 const TARGET_ORDER: ReadonlyArray<ManualOpenType> = ['vehicular', 'pedestrian']
 
 /**
- * "Abrir acceso": en celular, hoja inferior; desde `lg`, panel compacto bajo el
- * botón Abrir de la barra superior. Cada apertura exige mantener presionado.
+ * "Abrir acceso": en celular, hoja inferior (se cierra deslizándola hacia abajo);
+ * desde `lg`, panel compacto bajo el botón Abrir de la barra superior.
+ * Cada apertura exige mantener presionado.
  */
 export function OpenAccessSheet({ open, onClose }: OpenAccessSheetProps) {
   const manual = useManualOpen()
@@ -57,26 +58,18 @@ export function OpenAccessSheet({ open, onClose }: OpenAccessSheetProps) {
   const registeredNote = 'La apertura queda registrada a tu nombre.'
 
   return (
-    <Headless.Dialog open={open} onClose={onClose} className="relative z-50">
-      <Headless.DialogBackdrop
-        transition
-        className="fixed inset-0 bg-black/55 transition duration-250 ease-(--ease-out) data-closed:opacity-0 data-leave:duration-150 motion-reduce:transition-none"
+    <BottomSheet open={open} onClose={onClose} size="sm" desktopPlacement="top-right">
+      <BottomSheetHeader
+        title="Abrir acceso"
+        showClose={false}
+        description={
+          manual.isSuperAdmin && manual.selectedCondominium
+            ? `${manual.selectedCondominium.name}. ${registeredNote}`
+            : registeredNote
+        }
       />
-      <Headless.DialogPanel
-        transition
-        className="fixed inset-x-0 bottom-0 flex max-h-[90svh] flex-col gap-3 overflow-y-auto rounded-t-[22px] bg-bg px-4 pt-2.5 pb-[max(1.75rem,env(safe-area-inset-bottom))] shadow-2xl transition duration-250 ease-(--ease-out) data-closed:translate-y-6 data-closed:opacity-0 data-leave:duration-150 motion-reduce:transition-none lg:inset-x-auto lg:top-16 lg:right-8 lg:bottom-auto lg:w-96 lg:rounded-2xl lg:border lg:border-border lg:px-4 lg:pt-4 lg:pb-4 lg:data-closed:-translate-y-2"
-      >
-        <span aria-hidden="true" className="h-1 w-10 shrink-0 self-center rounded-full bg-border lg:hidden" />
 
-        <div className="flex flex-col gap-1 px-0.5">
-          <Headless.DialogTitle className="text-lg font-semibold text-fg">Abrir acceso</Headless.DialogTitle>
-          <Headless.Description className="text-sm text-fg-muted">
-            {manual.isSuperAdmin && manual.selectedCondominium
-              ? `${manual.selectedCondominium.name}. ${registeredNote}`
-              : registeredNote}
-          </Headless.Description>
-        </div>
-
+      <BottomSheetBody safeArea className="flex flex-col gap-3">
         {manual.isSuperAdmin && (
           <div className="space-y-2">
             <CondominiumSelect
@@ -123,7 +116,7 @@ export function OpenAccessSheet({ open, onClose }: OpenAccessSheetProps) {
         >
           Cancelar
         </button>
-      </Headless.DialogPanel>
-    </Headless.Dialog>
+      </BottomSheetBody>
+    </BottomSheet>
   )
 }

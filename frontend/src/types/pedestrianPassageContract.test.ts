@@ -47,6 +47,15 @@ describe('contrato de la bitácora peatonal (zod del frontend)', () => {
     })
   })
 
+  it('el listado conserva hasSnapshot por fila: true, false y ausente (= sin foto)', () => {
+    const base = contract.read.listItem
+    const page = parsePedestrianPassagePage({
+      items: [{ ...base, id: 'con', hasSnapshot: true }, { ...base, id: 'sin', hasSnapshot: false }, { ...base, id: 'viejo', hasSnapshot: undefined }],
+      total: 3,
+    })
+    expect(page.items.map((item) => [item.id, item.hasSnapshot])).toEqual([['con', true], ['sin', false], ['viejo', false]])
+  })
+
   it('las direcciones del frontend son exactamente las del contrato', () => {
     expect([...PASSAGE_ENTRY_EXIT].sort()).toEqual([...contract.ingest.directions].sort())
   })

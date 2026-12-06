@@ -426,11 +426,14 @@ describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)
             cameraName: 'Acceso HD',
             direction: 'entry',
             crossedAt: '2026-12-04T10:00:00.000Z',
+            hasSnapshot: true,
           },
         ],
         total: 1,
       });
       expect(JSON.stringify(response.body)).not.toContain(SNAPSHOT);
+      expect(JSON.stringify(response.body)).not.toContain('snapshotKey');
+      expect(JSON.stringify(response.body)).not.toContain('snapshotJpegB64');
     });
 
     it('lista con filtros y paginación por query', async () => {
