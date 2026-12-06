@@ -43,11 +43,19 @@ function readTorchSupport(scanner: Html5Qrcode): boolean {
   }
 }
 
-/** Cámaras que el equipo ofrece, y la que está en uso (por `deviceId` de la pista). */
+/**
+ * Cámaras que el equipo ofrece, y la que está en uso (por `deviceId` de la pista).
+ *
+ * Ojo: NO usar `Html5Qrcode.getCameras()`. Esa función abre su propio
+ * `getUserMedia({ video: true })` (la cámara por defecto, la frontal en un
+ * celular) y lo cierra: en Android eso mata o congela el video de la cámara
+ * trasera recién encendida y deja la linterna sin efecto. `enumerateDevices`
+ * lista las cámaras sin abrir ninguna.
+ */
 async function readCameras(scanner: Html5Qrcode): Promise<{ ids: string[]; currentId: string | null }> {
   try {
-    const cameras = await Html5Qrcode.getCameras()
-    const ids = cameras.map((camera) => camera.id)
+    const devices = await navigator.mediaDevices.enumerateDevices()
+    const ids = devices.filter((device) => device.kind === 'videoinput' && device.deviceId !== '').map((device) => device.deviceId)
     const trackId = scanner.getRunningTrackSettings().deviceId
     return { ids, currentId: trackId && ids.includes(trackId) ? trackId : (ids[0] ?? null) }
   } catch {
@@ -186,6 +194,8 @@ export function useQrCamera({ containerRef, active, onDecoded }: UseQrCameraOpti
         setStatus('running')
         const cameras = await readCameras(scanner)
         if (disposed) return
+        // Algunos equipos declaran la linterna recién con el video corriendo: se vuelve a mirar.
+        if (readTorchSupport(scanner)) setTorchSupported(true)
         setCameraIds((previous) =>
           previous.length === cameras.ids.length && previous.every((id, index) => id === cameras.ids[index])
             ? previous

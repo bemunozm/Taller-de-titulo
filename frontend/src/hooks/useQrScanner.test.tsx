@@ -56,12 +56,17 @@ const camera = vi.hoisted(() => {
     }),
     stop: vi.fn(async (): Promise<void> => undefined),
     clear: vi.fn(),
-    applyTorch: vi.fn(async (): Promise<void> => undefined),
+    applyTorch: vi.fn<(value: boolean) => Promise<void>>(async () => undefined),
+    getCameras: vi.fn(async (): Promise<never> => {
+      throw new Error('Html5Qrcode.getCameras abre otro getUserMedia')
+    }),
+    enumerateDevices: vi.fn(async () => [] as Array<{ kind: string; deviceId: string }>),
   }
 })
 vi.mock('html5-qrcode', () => ({
   Html5Qrcode: class {
-    static getCameras = async () => camera.state.cameras
+    // Abre un segundo `getUserMedia` (la cámara frontal) y congela la trasera en Android: no debe llamarse nunca.
+    static getCameras = camera.getCameras
     constructor(elementId: string) {
       camera.state.ids.push(elementId)
     }
@@ -151,6 +156,11 @@ beforeEach(() => {
     { id: 'cam-front', label: 'Frontal' },
   ]
   setVisibility('visible')
+  camera.enumerateDevices.mockImplementation(async () => [
+    ...camera.state.cameras.map((entry) => ({ kind: 'videoinput', deviceId: entry.id })),
+    { kind: 'audioinput', deviceId: 'mic-1' },
+  ])
+  Object.defineProperty(navigator, 'mediaDevices', { value: { enumerateDevices: camera.enumerateDevices }, configurable: true })
 })
 
 afterEach(() => {
@@ -195,6 +205,34 @@ describe('useQrScanner: arranque y permiso', () => {
     await flush()
     expect(camera.start).toHaveBeenCalledTimes(1)
     expect(result.current.stage).toBe('searching')
+  })
+
+  it('el permiso pasa de "prompt" a "granted" con la cámara encendida: sigue encendida y leyendo', async () => {
+    const permission = Object.assign(new EventTarget(), { state: 'prompt' as PermissionState })
+    vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { permissions: { query: vi.fn().mockResolvedValue(permission) } }))
+    const { result } = await openScanner()
+    expect(result.current.stage).toBe('permission')
+
+    await act(async () => {
+      result.current.activateCamera()
+    })
+    await flush()
+    expect(result.current.stage).toBe('searching')
+
+    permission.state = 'granted'
+    await act(async () => {
+      permission.dispatchEvent(new Event('change'))
+    })
+    await flush()
+
+    expect(camera.start).toHaveBeenCalledTimes(1)
+    expect(camera.stop).not.toHaveBeenCalled()
+    expect(result.current.stage).toBe('searching')
+    expect(result.current.camera.status).toBe('running')
+
+    visitApi.lookupVisit.mockResolvedValue(makeVisit())
+    await decode(SECRET)
+    expect(visitApi.lookupVisit).toHaveBeenCalledWith(SECRET)
   })
 
   it('con el permiso ya concedido parte sola', async () => {
@@ -299,6 +337,77 @@ describe('useQrScanner: cámara, linterna y pestaña', () => {
 
     expect(camera.applyTorch).toHaveBeenCalledWith(true)
     expect(result.current.camera.torchOn).toBe(true)
+  })
+
+  it('no abre una segunda cámara para listarlas: la trasera en marcha no se toca', async () => {
+    const { result } = await openScanner()
+
+    expect(camera.getCameras).not.toHaveBeenCalled()
+    expect(camera.enumerateDevices).toHaveBeenCalledTimes(1)
+    expect(camera.stop).not.toHaveBeenCalled()
+    expect(result.current.camera.status).toBe('running')
+    expect(result.current.camera.canSwitch).toBe(true)
+  })
+
+  it('sin permiso de etiquetas (ids vacíos) no ofrece cambiar de cámara', async () => {
+    camera.enumerateDevices.mockResolvedValue([{ kind: 'videoinput', deviceId: '' }])
+    const { result } = await openScanner()
+
+    expect(result.current.camera.canSwitch).toBe(false)
+    expect(result.current.camera.status).toBe('running')
+  })
+
+  it('si el equipo declara la linterna recién con el video corriendo, el botón aparece', async () => {
+    camera.state.torchSupported = false
+    camera.enumerateDevices.mockImplementation(async () => {
+      camera.state.torchSupported = true
+      return [{ kind: 'videoinput', deviceId: 'cam-rear' }]
+    })
+    const { result } = await openScanner()
+
+    expect(result.current.camera.torchSupported).toBe(true)
+  })
+
+  it('alterna la linterna encendida y apagada', async () => {
+    const { result } = await openScanner()
+
+    await act(async () => {
+      await result.current.camera.toggleTorch()
+    })
+    await act(async () => {
+      await result.current.camera.toggleTorch()
+    })
+
+    expect(camera.applyTorch.mock.calls.map(([value]) => value)).toEqual([true, false])
+    expect(result.current.camera.torchOn).toBe(false)
+  })
+
+  it('al cambiar de cámara la linterna se apaga y se vuelve a consultar', async () => {
+    const { result } = await openScanner()
+    await act(async () => {
+      await result.current.camera.toggleTorch()
+    })
+    expect(result.current.camera.torchOn).toBe(true)
+
+    camera.state.torchSupported = false
+    await act(async () => {
+      result.current.camera.switchCamera()
+    })
+    await flush()
+
+    expect(result.current.camera.torchOn).toBe(false)
+    expect(result.current.camera.torchSupported).toBe(false)
+  })
+
+  it('si el equipo rechaza la linterna, queda como estaba', async () => {
+    camera.applyTorch.mockRejectedValueOnce(new Error('OverconstrainedError'))
+    const { result } = await openScanner()
+
+    await act(async () => {
+      await result.current.camera.toggleTorch()
+    })
+
+    expect(result.current.camera.torchOn).toBe(false)
   })
 
   it('si la pestaña queda oculta libera la cámara, y al volver la enciende', async () => {
