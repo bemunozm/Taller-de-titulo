@@ -285,6 +285,37 @@ def make_tracker(cfg: Any, clock: Optional[Callable[[], float]] = None) -> Plate
     )
 
 
+def _track_vehicles(vehicle_tracker: Optional[Any], frame: np.ndarray, view: 'ZoneView', cfg: Any,
+                    line: Optional[DirectionLine], now: Optional[float], force: bool):
+    """Etapa de vehiculos de `process_frame`: `(vehicles, paths, raw_ids)` (vacios sin tracker)."""
+    vehicles: List[Tuple[int, Tuple[float, float, float, float]]] = []
+    paths = None
+    raw_ids = None
+    if vehicle_tracker is not None:
+        vehicle_tracker.sync_line(line)
+        if (force or wants_vehicle_tracking(cfg)) and vehicle_tracker.available:
+            if view.rect is None or view.crop is None:
+                vehicles = vehicle_tracker.update(frame, (0, 0), now)
+            else:
+                vehicles = vehicle_tracker.update(view.crop, (view.rect[0], view.rect[1]), now)
+            paths = vehicle_tracker.paths()
+            raw_ids = vehicle_tracker.raw_ids() if hasattr(vehicle_tracker, 'raw_ids') else None
+    return vehicles, paths, raw_ids
+
+
+def _vehicle_boxes(vehicle_tracker: Optional[Any],
+                   vehicles: Sequence[Tuple[int, Tuple[float, float, float, float]]],
+                   updated: bool) -> List[Tuple[float, float, float, float]]:
+    """Todas las cajas de vehiculo del cuadro para la busqueda de patentes: las seguidas y, si
+    el tracker las expone (`last_boxes`) y corrio en ESTE cuadro (`updated`), tambien las
+    detecciones sin id de seguimiento (`last_boxes` ya trae todas)."""
+    # `VehicleTracker.last_boxes` ya incluye las seguidas Y las sin id: sin duplicados (el tope de
+    # cajas de la busqueda cuenta cajas distintas). Un tracker sin ese atributo: solo las seguidas.
+    last = getattr(vehicle_tracker, 'last_boxes', None) if updated else None
+    source = last if isinstance(last, (list, tuple)) else [box for _vid, box in vehicles]
+    return [tuple(float(v) for v in box) for box in source]  # type: ignore[misc]
+
+
 def process_frame(
     frame: np.ndarray,
     detector: Callable[[np.ndarray, float], Iterable[Any]],
@@ -297,6 +328,7 @@ def process_frame(
     vehicle_tracker: Optional[Any] = None,
     force_vehicle_tracking: bool = False,
     vehicle_ids_out: Optional[List[Optional[int]]] = None,
+    plate_search: Optional[Any] = None,
 ) -> Tuple[List[PlateRead], List[PlateEmission]]:
     """Full per-frame decision path shared by the worker and the replay harness:
     detect (zone aware) -> read (shape filter, OCR, plate format) -> vehicle
@@ -310,26 +342,32 @@ def process_frame(
 
     Measurement hooks (off by default, production unchanged): `force_vehicle_tracking`
     runs the vehicle tracker even when `wants_vehicle_tracking` says no; `vehicle_ids_out`, when
-    given, is filled with the vehicle id (or None) assigned to each read of `reads`."""
+    given, is filled with the vehicle id (or None) assigned to each read of `reads`.
+
+    `plate_search` (optional, `plate_search.PlateSearch`, modes `vehicle`/`shadow` of
+    `LPR_PLATE_SEARCH`): the vehicle stage then runs FIRST and the plate detector looks only
+    inside the vehicle boxes (see that module). None (or mode `zone`) = the zone search, as always."""
     h, w = frame.shape[:2]
     line = direction_line_of(cfg)
     tracker.set_direction_line(line)
     view = zone_view(cfg, frame)
-    boxes = detect_plates(detector, frame, cfg, view)
-    reads = list(iter_plate_reads(frame, boxes, fast_ocr, cfg, save_only_on_plate=save_only_on_plate))
-
+    search = plate_search if (plate_search is not None and plate_search.enabled) else None
     vehicles: List[Tuple[int, Tuple[float, float, float, float]]] = []
     paths = None
     raw_ids = None
-    if vehicle_tracker is not None:
-        vehicle_tracker.sync_line(line)
-        if (force_vehicle_tracking or wants_vehicle_tracking(cfg)) and vehicle_tracker.available:
-            if view.rect is None or view.crop is None:
-                vehicles = vehicle_tracker.update(frame, (0, 0), now)
-            else:
-                vehicles = vehicle_tracker.update(view.crop, (view.rect[0], view.rect[1]), now)
-            paths = vehicle_tracker.paths()
-            raw_ids = vehicle_tracker.raw_ids() if hasattr(vehicle_tracker, 'raw_ids') else None
+    if search is None:
+        boxes = detect_plates(detector, frame, cfg, view)
+    else:
+        # La busqueda por vehiculo necesita las cajas ANTES de detectar patentes.
+        vehicles, paths, raw_ids = _track_vehicles(
+            vehicle_tracker, frame, view, cfg, line, now, force_vehicle_tracking)
+        boxes = search.detect(detector, frame, cfg, view, _vehicle_boxes(vehicle_tracker, vehicles, paths is not None),
+                              lambda: detect_plates(detector, frame, cfg, view), now)
+    reads = list(iter_plate_reads(frame, boxes, fast_ocr, cfg, save_only_on_plate=save_only_on_plate))
+
+    if search is None:
+        vehicles, paths, raw_ids = _track_vehicles(
+            vehicle_tracker, frame, view, cfg, line, now, force_vehicle_tracking)
 
     assigned = [assign_vehicle(tuple(float(v) for v in r.box), vehicles)  # type: ignore[arg-type]
                 for r in reads]

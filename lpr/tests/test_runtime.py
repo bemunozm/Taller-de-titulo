@@ -754,3 +754,94 @@ def test_la_cache_no_se_resuelve_con_runtime_torch_ni_sin_ncnn(tmp_path, monkeyp
     with pytest.raises(RuntimeError, match='sin HOME'):  # solo al usarla de verdad
         _ = rt.ModelRuntime('auto', ncnn_probe=lambda: True).cache
     assert ncnn_cache.default_cache_dir is not boom
+
+
+# ----------------------------------------------------------------------------
+# Varias formas en un modelo sin estado (busqueda de patentes por vehiculo)
+# ----------------------------------------------------------------------------
+def test_con_shape_cache_alternar_formas_no_recarga_la_red(tmp_path):
+    runtime, doubles = make_runtime(tmp_path, 'ncnn')
+    weights = make_weights(tmp_path)
+    model = runtime.open(weights, multiple=64, shape_cache=4)
+    for _ in range(3):
+        model(frame(384, 640), imgsz=640)
+        model(frame(512, 768), imgsz=768)
+        model(frame(1080, 1920), imgsz=1920)
+    # una red por forma; cada una solo vio SU forma (StrictNcnnModel aborta con otra)
+    assert sorted(m.shape for m in doubles.ncnn_models) == [(384, 640), (512, 768), (1088, 1920)]
+    assert all(len(m.calls) == 3 for m in doubles.ncnn_models)
+
+
+def test_sin_shape_cache_el_comportamiento_es_el_de_siempre_una_red_nueva_por_cambio(tmp_path):
+    runtime, doubles = make_runtime(tmp_path, 'ncnn')
+    model = runtime.open(make_weights(tmp_path), multiple=64)
+    for _ in range(2):
+        model(frame(384, 640), imgsz=640)
+        model(frame(512, 768), imgsz=768)
+    assert len(doubles.ncnn_models) == 4
+
+
+def test_shape_cache_tiene_tope_y_un_modelo_con_estado_no_lo_usa(tmp_path):
+    runtime, doubles = make_runtime(tmp_path, 'ncnn')
+    model = runtime.open(make_weights(tmp_path), multiple=64, shape_cache=2)
+    for height, width in [(384, 640), (512, 768), (640, 960)]:
+        model(frame(height, width), imgsz=width)
+    assert len(model._ncnn_slots) == 2 and (384, 640) not in model._ncnn_slots
+    stateful = runtime.open(make_weights(tmp_path, 'veh.pt'), multiple=64, stateful=True, shape_cache=4)
+    stateful.track(frame(384, 640), imgsz=640)
+    assert stateful._ncnn_slots == {}
+
+
+def test_prefetch_exporta_las_formas_y_la_primera_llamada_ya_va_por_ncnn(tmp_path):
+    runtime, doubles = make_runtime(tmp_path, 'auto')           # inline: background=False
+    model = runtime.open(make_weights(tmp_path), multiple=64, shape_cache=4)
+    model.prefetch([(384, 640), (512, 768)])
+    assert doubles.exports == [(384, 640), (512, 768)]
+    model(frame(384, 640), imgsz=640)
+    assert model.runtime == 'ncnn' and doubles.torch_models == []
+
+
+def test_prefetch_sin_ncnn_utilizable_no_hace_nada(tmp_path):
+    runtime, doubles = make_runtime(tmp_path, 'torch')
+    model = runtime.open(make_weights(tmp_path), multiple=64)
+    model.prefetch([(384, 640)])
+    assert doubles.exports == []
+
+
+def test_alternar_formas_con_shape_cache_loguea_a_lo_sumo_una_vez_por_forma_y_backend(tmp_path, caplog):
+    import logging
+    runtime, doubles = make_runtime(tmp_path, 'auto', background=True)
+    model = runtime.open(make_weights(tmp_path), multiple=64, shape_cache=4)
+    runtime.export_blocking(model.pt_path, (384, 640))              # A lista (NCNN)
+    doubles.export_gate = threading.Event()                          # B no: se sirve con torch mientras tanto
+    with caplog.at_level(logging.INFO):
+        for _ in range(8):
+            model(frame(384, 640), imgsz=640)
+            model(frame(512, 768), imgsz=768)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith('Backend de')]
+    assert len(lines) == len(set(lines)) <= 2, lines                 # `ncnn 384x640` y `torch`, una vez cada uno
+    doubles.export_gate.set()
+    wait_for_exports(runtime)
+
+
+def test_prefetch_y_shape_ready_no_duplican_el_export_de_una_forma(tmp_path):
+    runtime, doubles = make_runtime(tmp_path, 'auto', background=True)
+    model = runtime.open(make_weights(tmp_path), multiple=64, shape_cache=4)
+    doubles.export_gate = threading.Event()
+    # 1) prefetch exporta A (bloqueado en el gate): shape_ready(A) NO programa otro export
+    model.prefetch([(384, 640)])
+    wait_until(lambda: doubles.exports == [(384, 640)])
+    assert model.shape_ready((384, 640)) is False
+    model.prefetch([(384, 640)])                                     # ni otro prefetch
+    time.sleep(0.1)
+    assert doubles.exports == [(384, 640)]
+    assert not [t for t in threading.enumerate() if t.name == 'ncnn-export']
+    # 2) shape_ready(B) programa su export; un prefetch de B no lo duplica
+    assert model.shape_ready((512, 768)) is False
+    wait_until(lambda: any(d.name.endswith('512x768_ncnn_model') for d in runtime._inflight))
+    model.prefetch([(512, 768)])
+    time.sleep(0.1)
+    doubles.export_gate.set()
+    wait_for_exports(runtime)
+    assert sorted(doubles.exports) == [(384, 640), (512, 768)]
+    assert model.shape_ready((384, 640)) is True and model.shape_ready((512, 768)) is True

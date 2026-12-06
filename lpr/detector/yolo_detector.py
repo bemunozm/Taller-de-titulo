@@ -11,7 +11,8 @@ from typing import List, Optional, Tuple
 import numpy as np
 import logging
 
-from lpr.detector.runtime import ModelUnavailable
+from lpr.detector.plate_buckets import PLATE_ROI_BUCKETS
+from lpr.detector.runtime import MAX_SHAPE_CACHE, ModelUnavailable
 
 
 class Detection:
@@ -63,7 +64,27 @@ def load_detector(model_ref: str):
         return YOLO(path)
     from lpr.detector.runtime import open_model
     from lpr.settings import settings
-    return open_model(path, multiple=PLATE_SHAPE_MULTIPLE, threads=int(settings.LPR_INFERENCE_THREADS))
+    if str(settings.LPR_PLATE_SEARCH) == 'zone':
+        return open_model(path, multiple=PLATE_SHAPE_MULTIPLE, threads=int(settings.LPR_INFERENCE_THREADS))
+    # Busqueda por vehiculo (`vehicle`/`shadow`): ademas de la forma de la zona, el detector se
+    # llama con los lienzos fijos de `PLATE_ROI_BUCKETS`. Se conservan las redes por forma (sin
+    # recargar al alternar) y sus exports se preparan YA en segundo plano (torch mientras tanto).
+    model = open_model(path, multiple=PLATE_SHAPE_MULTIPLE, threads=int(settings.LPR_INFERENCE_THREADS),
+                       shape_cache=MAX_SHAPE_CACHE)
+    prefetch = getattr(model, 'prefetch', None)
+    if prefetch is not None:
+        prefetch(list(PLATE_ROI_BUCKETS))
+    return model
+
+
+def attach_shape_ready(detector_callable, model, device_of=lambda: None):
+    """Expone en el callable del detector el `shape_ready(forma)` de su `RuntimeModel` (si lo
+    tiene; un YOLO plano no): la busqueda de patentes por vehiculo lo consulta. `device_of()`
+    da el dispositivo vigente (la config por camara puede cambiar en caliente)."""
+    ready = getattr(model, 'shape_ready', None)
+    if callable(ready):
+        detector_callable.shape_ready = lambda shape: ready(shape, device_of())
+    return detector_callable
 
 
 def detect(detector, frame: np.ndarray, min_conf: float = 0.3,
