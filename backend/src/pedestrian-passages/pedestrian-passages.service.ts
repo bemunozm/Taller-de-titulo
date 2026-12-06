@@ -8,7 +8,6 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import {
   Between,
-  In,
   LessThanOrEqual,
   MoreThanOrEqual,
   Repository,
@@ -17,6 +16,7 @@ import {
   type FindOptionsWhere,
 } from 'typeorm';
 import { Camera } from '../cameras/entities/camera.entity';
+import { loadCameraNames } from '../cameras/camera-names';
 import {
   canViewWholeCondominium,
   type TenantActor,
@@ -186,7 +186,10 @@ export class PedestrianPassagesService {
       take: Math.min(query.limit ?? DEFAULT_PASSAGES_LIMIT, MAX_PASSAGES_LIMIT),
       skip: query.offset ?? 0,
     });
-    const names = await this.cameraNames(rows.map((row) => row.cameraId));
+    const names = await loadCameraNames(
+      this.cameraRepository,
+      rows.map((row) => row.cameraId),
+    );
     return {
       items: rows.map((row) => toListItem(row, names)),
       total,
@@ -205,7 +208,9 @@ export class PedestrianPassagesService {
     actor: TenantActor,
   ): Promise<PedestrianPassageDetail> {
     const passage = await this.loadVisible(id, actor);
-    const names = await this.cameraNames([passage.cameraId]);
+    const names = await loadCameraNames(this.cameraRepository, [
+      passage.cameraId,
+    ]);
     return {
       ...toListItem(passage, names),
       hasSnapshot:
@@ -279,19 +284,6 @@ export class PedestrianPassagesService {
       }),
     ]);
     return { entries, exits };
-  }
-
-  /** Nombres actuales de las cámaras (id -> nombre), en una sola consulta. */
-  private async cameraNames(
-    cameraIds: readonly string[],
-  ): Promise<Map<string, string>> {
-    const unique = [...new Set(cameraIds)];
-    if (unique.length === 0) return new Map();
-    const cameras = await this.cameraRepository.find({
-      where: { id: In(unique) },
-      select: { id: true, name: true },
-    });
-    return new Map(cameras.map((camera) => [camera.id, camera.name]));
   }
 }
 

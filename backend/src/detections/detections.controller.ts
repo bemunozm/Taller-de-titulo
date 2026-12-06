@@ -8,6 +8,7 @@ import {
   Param,
   Patch,
   ParseUUIDPipe,
+  Query,
   Res,
   type StreamableFile,
 } from '@nestjs/common';
@@ -28,6 +29,10 @@ import {
 import { DetectionsService } from './detections.service';
 import { CreatePlateDetectionDto } from './dto/create-plate-detection.dto';
 import { CreateAccessAttemptDto } from './dto/create-access-attempt.dto';
+import {
+  AttemptStatsQueryDto,
+  ListAttemptsQueryDto,
+} from './dto/list-attempts-query.dto';
 import { RespondPendingDetectionDto } from './dto/respond-pending-detection.dto';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
@@ -53,9 +58,6 @@ interface DetectionsHttpRequest {
 
 /** Mismo mensaje para ajena, de otra familia, anonimizada, inexistente o sin imagen. */
 const IMAGE_NOT_FOUND = 'Imagen no encontrada';
-
-/** Máximo de intentos de acceso por consulta de `GET /plates/attempts`. */
-const LIST_ATTEMPTS_LIMIT = 50;
 
 /**
  * Fase 4 · P5.B (D12): las rutas de lectura y respuesta con sesión humana se
@@ -282,37 +284,98 @@ export class DetectionsController {
   @ApiOperation({
     summary: 'Listar intentos de acceso',
     description:
-      'Lista los intentos de acceso registrados por el sistema de IA y las decisiones tomadas (permitir/denegar). Sin "condominium.view-all": solo los de las patentes de los vehículos de su familia. Requiere permiso "detections.read".',
+      'Página { items, total } de intentos de acceso registrados por el sistema de IA y las decisiones tomadas, del más nuevo al más antiguo. Filtros opcionales: decision, cameraId, from, to (ISO 8601) y search (patente); paginación limit (50 por defecto, máx. 100) y offset. Cada intento trae el nombre de la cámara (detection.cameraName y passage.sightings[].cameraName). Sin "condominium.view-all": solo los de las patentes de los vehículos de su familia. Requiere permiso "detections.read".',
   })
   @ApiResponse({
     status: 200,
-    description: 'Lista de intentos de acceso obtenida exitosamente',
-    schema: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', format: 'uuid' },
-          decision: { type: 'string', enum: ['allow', 'deny'] },
-          reason: { type: 'string' },
-          createdAt: { type: 'string', format: 'date-time' },
-          detection: { type: 'object' },
-        },
-      },
-    },
+    description: 'Página { items, total } de intentos de acceso',
   })
-  async listAttempts(@CurrentActor() actor: TenantActor) {
-    const attempts = await this.plates.listAttempts(
-      LIST_ATTEMPTS_LIMIT,
+  async listAttempts(
+    @CurrentActor() actor: TenantActor,
+    @Query() query: ListAttemptsQueryDto,
+  ) {
+    const page = await this.plates.findAttemptsPage(
+      query,
       await this.tenantContext.getContext(),
       familyScopeOf(actor),
     );
     // Corrección P5 (cyber B3): el residente embebido va como `{ id, name }`
     // para quien no ve el detalle de usuarios (sin `users.update`).
-    for (const attempt of attempts) {
+    for (const attempt of page.items) {
       attempt.residente = optionalEmbeddedUserFor(attempt.residente, actor);
     }
-    return attempts;
+    return page;
+  }
+
+  // Declarada ANTES de `plates/attempts/:id`: `stats` no es un id.
+  @Get('plates/attempts/stats')
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('detections.read')
+  @ApiBearerAuth('JWT-auth')
+  @Auditable({
+    module: AuditModule.DETECTIONS,
+    action: AuditAction.READ,
+    description: 'Consulta de totales de intentos de acceso',
+    captureResponse: false,
+  })
+  @ApiUnauthorizedResponse({ description: 'Token JWT inválido o expirado' })
+  @ApiForbiddenResponse({
+    description: 'No tiene permisos suficientes para esta operación',
+  })
+  @ApiOperation({
+    summary: 'Totales de intentos de acceso',
+    description:
+      'Total, denegados y por aprobar de un rango (from, to opcionales), con el mismo alcance que el listado. Requiere permiso "detections.read".',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '{ total, denied, pending }',
+  })
+  async attemptStats(
+    @CurrentActor() actor: TenantActor,
+    @Query() query: AttemptStatsQueryDto,
+  ) {
+    return await this.plates.attemptStats(
+      query,
+      await this.tenantContext.getContext(),
+      familyScopeOf(actor),
+    );
+  }
+
+  @Get('plates/attempts/:id')
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('detections.read')
+  @ApiBearerAuth('JWT-auth')
+  @Auditable({
+    module: AuditModule.DETECTIONS,
+    action: AuditAction.READ,
+    description: 'Consulta de un intento de acceso',
+    captureResponse: false,
+  })
+  @ApiUnauthorizedResponse({ description: 'Token JWT inválido o expirado' })
+  @ApiForbiddenResponse({
+    description: 'No tiene permisos suficientes para esta operación',
+  })
+  @ApiOperation({
+    summary: 'Obtener un intento de acceso',
+    description:
+      'Un intento con la misma forma que un item del listado y el mismo alcance (condominio y, sin "condominium.view-all", familia). Inexistente o fuera de alcance: 404. Requiere permiso "detections.read".',
+  })
+  @ApiResponse({ status: 200, description: 'El intento de acceso' })
+  @ApiNotFoundResponse({
+    description: 'El intento no existe o está fuera del alcance del usuario',
+  })
+  async getAttempt(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    const attempt = await this.plates.findAttemptById(
+      id,
+      await this.tenantContext.getContext(),
+      familyScopeOf(actor),
+    );
+    attempt.residente = optionalEmbeddedUserFor(attempt.residente, actor);
+    return attempt;
   }
 
   // ============================================

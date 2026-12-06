@@ -26,3 +26,22 @@ export const DUPLICATE_ACCESS_DECISION = 'Duplicado' satisfies AccessDecision;
 
 /** Decisión de una lectura en una cámara de solo registro (ver `AccessDecision`). */
 export const REGISTERED_ACCESS_DECISION = 'Registrado' satisfies AccessDecision;
+
+/**
+ * Todas las decisiones que puede tener un intento de acceso: las automáticas
+ * (`AccessDecision`) y las que pasan por el conserje (`Pendiente` mientras
+ * espera, `Expirado` si nadie respondió). Filtro de `GET /detections/plates/attempts`.
+ */
+export const ATTEMPT_DECISIONS = [
+  'Permitido',
+  'Denegado',
+  'Duplicado',
+  'Pendiente',
+  'Expirado',
+  'Registrado',
+] as const;
+
+export type AttemptDecision = (typeof ATTEMPT_DECISIONS)[number];
+
+/** Minutos que un intento `Pendiente` espera la respuesta del conserje. */
+export const PENDING_DECISION_TTL_MINUTES = 5;

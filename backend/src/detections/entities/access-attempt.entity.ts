@@ -13,6 +13,9 @@ import { User } from '../../users/entities/user.entity';
 import { VehiclePassage } from './vehicle-passage.entity';
 
 @Entity({ name: 'access_attempts' })
+// Listados por condominio y fecha (trazabilidad). La migración lo crea con
+// `createdAt DESC`; TypeORM no modela el orden del índice y no lo compara.
+@Index('IDX_access_attempts_org_created_at', ['organizationId', 'createdAt'])
 // Una pasada tiene a lo sumo UN intento: lo garantiza la BD, no solo el código.
 @Index('UQ_access_attempts_passage', ['passageId'], {
   unique: true,

@@ -21,6 +21,8 @@ import { toDetectionView, withDetectionView } from './detection-view';
 import { PlateDetection } from './entities/plate-detection.entity';
 import { AccessAttempt } from './entities/access-attempt.entity';
 import { Camera } from '../cameras/entities/camera.entity';
+import { loadCameraNames } from '../cameras/camera-names';
+import { containsPattern } from '../common/utils/like-pattern.util';
 import { CreatePlateDetectionDto } from './dto/create-plate-detection.dto';
 import { CreateAccessAttemptDto } from './dto/create-access-attempt.dto';
 import { RespondPendingDetectionDto } from './dto/respond-pending-detection.dto';
@@ -58,9 +60,16 @@ import { maskPlate } from '../common/privacy/pii-mask';
 import { parseVisitExitCooldownMinutes } from '../config/env.validation';
 import {
   DUPLICATE_ACCESS_DECISION,
+  PENDING_DECISION_TTL_MINUTES,
   REGISTERED_ACCESS_DECISION,
   type AccessDecision,
 } from './access-decision';
+import {
+  DEFAULT_ATTEMPTS_LIMIT,
+  MAX_ATTEMPTS_LIMIT,
+  type AttemptStatsQueryDto,
+  type ListAttemptsQueryDto,
+} from './dto/list-attempts-query.dto';
 import { normalizeChileanPlate } from '../common/utils/chilean-format.util';
 import { isRegisterOnly } from '../cameras/lpr-settings';
 import { VehiclePassage } from './entities/vehicle-passage.entity';
@@ -100,6 +109,9 @@ type ImageUploads = Promise<{
   cropOk: boolean;
   frameOk: boolean;
 }>;
+
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 @Injectable()
 export class DetectionsService implements OnModuleDestroy {
@@ -1141,6 +1153,209 @@ export class DetectionsService implements OnModuleDestroy {
   }
 
   /**
+   * `GET /detections/plates/attempts`: una página `{ items, total }` de
+   * intentos de acceso (del más nuevo al más antiguo) con filtros por
+   * decisión, cámara, rango de fechas y patente. Mismo alcance que
+   * `listAttempts`: condominio del actor y, sin `condominium.view-all`, solo
+   * las patentes de su familia. Cada intento trae el nombre de la cámara de su
+   * detección y de cada avistamiento de su pasada.
+   */
+  async findAttemptsPage(
+    query: ListAttemptsQueryDto,
+    tenantScope: TenantContext,
+    familyScope: FamilyScope | null = null,
+  ) {
+    const qb = this.attemptsRepo
+      .createQueryBuilder('attempt')
+      .leftJoinAndSelect('attempt.detection', 'detection')
+      .leftJoinAndSelect('attempt.residente', 'residente')
+      .leftJoinAndSelect('residente.family', 'family')
+      .orderBy('attempt.createdAt', 'DESC')
+      .addOrderBy('attempt.id', 'DESC')
+      .take(Math.min(query.limit ?? DEFAULT_ATTEMPTS_LIMIT, MAX_ATTEMPTS_LIMIT))
+      .skip(query.offset ?? 0);
+
+    applyTenantFilter(qb, 'attempt', tenantScope);
+    if (!(await this.restrictToFamilyPlates(qb, familyScope))) {
+      return { items: [], total: 0 };
+    }
+    this.applyAttemptRange(qb, query.from, query.to);
+    if (query.decision) {
+      qb.andWhere('attempt.decision = :decisionFilter', {
+        decisionFilter: query.decision,
+      });
+    }
+    if (query.cameraId) {
+      qb.andWhere('detection.cameraId IN (:...cameraRefs)', {
+        cameraRefs: await this.cameraReferences(query.cameraId),
+      });
+    }
+    // Patente: se normaliza (mayúsculas, sin espacios ni símbolos) y se acota
+    // antes de armar el patrón; los comodines de LIKE se escapan.
+    const plate = containsPattern(
+      normalizeChileanPlate((query.search ?? '').slice(0, 100)),
+    );
+    if (plate) {
+      qb.andWhere('UPPER(detection.plate) LIKE :plateSearch', {
+        plateSearch: plate,
+      });
+    }
+
+    const [attempts, total] = await qb.getManyAndCount();
+    return { items: await this.presentAttempts(attempts), total };
+  }
+
+  /**
+   * `GET /detections/plates/attempts/:id`: un intento con la misma forma que
+   * un item del listado y el MISMO alcance (condominio y familia). 404 si no
+   * existe o está fuera de alcance (no revela qué ids existen).
+   */
+  async findAttemptById(
+    id: string,
+    tenantScope: TenantContext,
+    familyScope: FamilyScope | null = null,
+  ) {
+    const qb = this.attemptsRepo
+      .createQueryBuilder('attempt')
+      .leftJoinAndSelect('attempt.detection', 'detection')
+      .leftJoinAndSelect('attempt.residente', 'residente')
+      .leftJoinAndSelect('residente.family', 'family')
+      .where('attempt.id = :attemptId', { attemptId: id });
+
+    applyTenantFilter(qb, 'attempt', tenantScope);
+    if (!(await this.restrictToFamilyPlates(qb, familyScope))) {
+      throw new NotFoundException('Intento de acceso no encontrado');
+    }
+    const attempt = await qb.getOne();
+    if (!attempt) {
+      throw new NotFoundException('Intento de acceso no encontrado');
+    }
+    return (await this.presentAttempts([attempt]))[0];
+  }
+
+  /**
+   * `GET /detections/plates/attempts/stats`: totales del rango con el mismo
+   * alcance que el listado. `pending` son los que esperan al conserje AHORA
+   * (los vencidos no cuentan: ya no se pueden responder).
+   * OJO: la LISTA (`listAttempts`) sí puede traer pendientes ya vencidos (el
+   * frontend los muestra como "Sin respuesta"), así que `stats.pending` puede ser
+   * menor que la cantidad de filas "Pendiente" de la lista.
+   */
+  async attemptStats(
+    query: AttemptStatsQueryDto,
+    tenantScope: TenantContext,
+    familyScope: FamilyScope | null = null,
+  ): Promise<{ total: number; denied: number; pending: number }> {
+    const qb = this.attemptsRepo
+      .createQueryBuilder('attempt')
+      .leftJoin('attempt.detection', 'detection')
+      .select('COUNT(*)', 'total')
+      .addSelect(
+        'COUNT(*) FILTER (WHERE attempt.decision = :deniedDecision)',
+        'denied',
+      )
+      .addSelect(
+        'COUNT(*) FILTER (WHERE attempt.decision = :pendingDecision AND (attempt."expiresAt" IS NULL OR attempt."expiresAt" >= :statsNow))',
+        'pending',
+      )
+      .setParameters({
+        deniedDecision: 'Denegado',
+        pendingDecision: 'Pendiente',
+        statsNow: new Date(),
+      });
+
+    applyTenantFilter(qb, 'attempt', tenantScope);
+    if (!(await this.restrictToFamilyPlates(qb, familyScope))) {
+      return { total: 0, denied: 0, pending: 0 };
+    }
+    this.applyAttemptRange(qb, query.from, query.to);
+
+    const row = await qb.getRawOne<{
+      total: string;
+      denied: string;
+      pending: string;
+    }>();
+    return {
+      total: Number(row?.total ?? 0),
+      denied: Number(row?.denied ?? 0),
+      pending: Number(row?.pending ?? 0),
+    };
+  }
+
+  /** Rango `[from, to]` (inclusivo) sobre la fecha del intento; 400 si está invertido. */
+  private applyAttemptRange<T extends object>(
+    qb: SelectQueryBuilder<T>,
+    from: string | undefined,
+    to: string | undefined,
+  ): void {
+    if (from && to && new Date(from).getTime() > new Date(to).getTime()) {
+      throw new BadRequestException('from no puede ser posterior a to');
+    }
+    if (from) {
+      qb.andWhere('attempt.createdAt >= :rangeFrom', {
+        rangeFrom: new Date(from),
+      });
+    }
+    if (to) {
+      qb.andWhere('attempt.createdAt <= :rangeTo', { rangeTo: new Date(to) });
+    }
+  }
+
+  /**
+   * Valores con los que las detecciones guardan una cámara: su id y, como el
+   * worker a veces manda el `mountPath` (con o sin `_guardia`), también ese.
+   */
+  private async cameraReferences(cameraId: string): Promise<string[]> {
+    const references = new Set([cameraId]);
+    if (UUID_PATTERN.test(cameraId)) {
+      const camera = await this.cameraRepository.findOne({
+        where: { id: cameraId },
+        select: { id: true, mountPath: true },
+      });
+      if (camera?.mountPath) {
+        references.add(camera.mountPath);
+        references.add(`${camera.mountPath}_guardia`);
+      }
+    }
+    return [...references];
+  }
+
+  /**
+   * Intentos como los ve la API de trazabilidad: pasada con sus avistamientos,
+   * detección en su vista pública y el nombre actual de cada cámara
+   * (`detection.cameraName` y `passage.sightings[].cameraName`; `null` si la
+   * cámara ya no existe).
+   */
+  private async presentAttempts(attempts: AccessAttempt[]) {
+    const views = (await this.passages.attachPassages(attempts)).map(
+      (attempt) => withDetectionView(attempt),
+    );
+    const references = views.flatMap((attempt) => [
+      ...(attempt.detection ? [attempt.detection.cameraId] : []),
+      ...(attempt.passage?.sightings.map((s) => s.cameraId) ?? []),
+    ]);
+    const names = await loadCameraNames(this.cameraRepository, references);
+    return views.map((attempt) => ({
+      ...attempt,
+      detection: attempt.detection
+        ? {
+            ...attempt.detection,
+            cameraName: names.get(attempt.detection.cameraId) ?? null,
+          }
+        : attempt.detection,
+      passage: attempt.passage
+        ? {
+            ...attempt.passage,
+            sightings: attempt.passage.sightings.map((sighting) => ({
+              ...sighting,
+              cameraName: names.get(sighting.cameraId) ?? null,
+            })),
+          }
+        : null,
+    }));
+  }
+
+  /**
    * Enviar notificaciones de detección según el tipo de vehículo
    * - Si es un vehículo de visita: notificar a la familia y al conserje
    * - Cualquier otra detección: notificar solo al conserje
@@ -1256,9 +1471,9 @@ export class DetectionsService implements OnModuleDestroy {
     const t1 = detection.detectionTimestamp || detection.createdAt.getTime();
     const responseTimeMs = Date.now() - t1;
 
-    // Crear AccessAttempt con decisión "Pendiente" (expira en 5 minutos)
+    // Crear AccessAttempt con decisión "Pendiente" (expira en `PENDING_DECISION_TTL_MINUTES`)
     const expiresAt = new Date();
-    expiresAt.setMinutes(expiresAt.getMinutes() + 5);
+    expiresAt.setMinutes(expiresAt.getMinutes() + PENDING_DECISION_TTL_MINUTES);
 
     const attempt = this.attemptsRepo.create({
       detection,

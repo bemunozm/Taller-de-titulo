@@ -152,7 +152,7 @@ describe('GET /anomalies/:id y /:id/snapshot (sesión humana, acotado al condomi
     );
     const service = new AnomaliesService(
       { findOne } as unknown as Repository<AnomalyEvent>,
-      {} as Repository<Camera>,
+      { find: () => Promise.resolve([]) } as unknown as Repository<Camera>,
       {} as VisionAnalysisService,
       {} as NotificationsGateway,
       media,
