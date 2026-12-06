@@ -114,7 +114,7 @@ export function formatVisitWindow(
 }
 
 /** "Hasta las 21:00" si termina hoy; "Hasta el viernes 11" si no. */
-function formatUntil(value: DateLike, now: Date): string {
+export function formatUntil(value: DateLike, now: Date): string {
   const end = toDate(value)
   return dayDiff(end, now) === 0 ? `Hasta las ${formatClock(end)}` : `Hasta ${describeUntilDay(end, now)}`
 }

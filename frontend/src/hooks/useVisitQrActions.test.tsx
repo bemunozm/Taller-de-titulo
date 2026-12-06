@@ -5,7 +5,7 @@ import { VisitQr } from '@/components/visits/VisitQr'
 import { useVisitQrActions } from './useVisitQrActions'
 
 const imageMock = vi.hoisted(() => ({
-  svgToPngBlob: vi.fn<(svg: SVGSVGElement, size?: number) => Promise<Blob>>(),
+  svgToPngBlob: vi.fn<(svg: SVGSVGElement, size?: number, shortCode?: string) => Promise<Blob>>(),
 }))
 vi.mock('@/components/visits/visitQrImage', () => imageMock)
 
@@ -217,5 +217,70 @@ describe('useVisitQrActions: compartir', () => {
     await user.click(screen.getByRole('button', { name: 'Compartir' }))
 
     await waitFor(() => expect(downloads).toEqual(['visita-abc12345.png']))
+  })
+})
+
+function HarnessWithCode({ shortCode }: { shortCode: string | null }) {
+  const { qrRef, share, download } = useVisitQrActions({
+    filename: 'visita-abc12345',
+    shareText: 'Pase de visita para Ana. Muéstralo en la entrada.',
+    shortCode,
+  })
+  return (
+    <>
+      <VisitQr ref={qrRef} value="credencial-qr" size={52} />
+      <button type="button" onClick={() => void share()}>
+        Compartir
+      </button>
+      <button type="button" onClick={() => void download()}>
+        Guardar
+      </button>
+    </>
+  )
+}
+
+describe('useVisitQrActions: código corto', () => {
+  it('suma "Código: K7MQ-2RX9" al texto de compartir', async () => {
+    const user = userEvent.setup()
+    const share = vi.fn().mockResolvedValue(undefined)
+    defineNavigator('share', share)
+    defineNavigator('canShare', () => true)
+    render(<HarnessWithCode shortCode="K7MQ2RX9" />)
+
+    await user.click(screen.getByRole('button', { name: 'Compartir' }))
+
+    await waitFor(() => expect(share).toHaveBeenCalledTimes(1))
+    const payload = share.mock.calls[0]?.[0] as { text: string }
+    expect(payload.text).toBe('Pase de visita para Ana. Muéstralo en la entrada. Código: K7MQ-2RX9')
+  })
+
+  it('pide la imagen con el código agrupado para dibujarlo bajo el QR, al compartir y al guardar', async () => {
+    const user = userEvent.setup()
+    defineNavigator('share', vi.fn().mockResolvedValue(undefined))
+    defineNavigator('canShare', () => true)
+    render(<HarnessWithCode shortCode="k7mq2rx9" />)
+
+    await user.click(screen.getByRole('button', { name: 'Compartir' }))
+    await user.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    await waitFor(() => expect(imageMock.svgToPngBlob).toHaveBeenCalledTimes(2))
+    for (const call of imageMock.svgToPngBlob.mock.calls) {
+      expect(call[2]).toBe('K7MQ-2RX9')
+    }
+  })
+
+  it('sin código corto el texto y la imagen quedan como hoy', async () => {
+    const user = userEvent.setup()
+    const share = vi.fn().mockResolvedValue(undefined)
+    defineNavigator('share', share)
+    defineNavigator('canShare', () => true)
+    render(<HarnessWithCode shortCode={null} />)
+
+    await user.click(screen.getByRole('button', { name: 'Compartir' }))
+
+    await waitFor(() => expect(share).toHaveBeenCalledTimes(1))
+    const payload = share.mock.calls[0]?.[0] as { text: string }
+    expect(payload.text).toBe('Pase de visita para Ana. Muéstralo en la entrada.')
+    expect(imageMock.svgToPngBlob.mock.calls[0]?.[2]).toBeUndefined()
   })
 })

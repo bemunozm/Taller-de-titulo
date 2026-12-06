@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type RefObject } from 'react'
 import { Html5Qrcode } from 'html5-qrcode'
 import { ConciergeAPI } from '@/api/ConciergeAPI'
 import { isRateLimitError } from '@/helpers/httpErrors'
-import { KIOSK_QR_CODE_PATTERN, outcomeFromRedeemResult, type KioskQrOutcome } from '@/helpers/kioskQr'
+import { isShortCodeShape, KIOSK_QR_CODE_PATTERN, outcomeFromRedeemResult, type KioskQrOutcome } from '@/helpers/kioskQr'
+import { usePauseCountdown } from '@/hooks/kiosk/usePauseCountdown'
 
 /** Sin ningún código en este tiempo, vuelve al inicio. */
 export const KIOSK_QR_SCAN_TIMEOUT_MS = 30_000
@@ -28,6 +29,8 @@ interface UseKioskQrRedeemOptions {
 interface UseKioskQrRedeemResult {
   phase: KioskQrPhase
   outcome: KioskQrOutcome | null
+  /** Segundos que faltan para volver a probar un código de 8 caracteres; `0` si no hay pausa. */
+  pausedSeconds: number
 }
 
 /**
@@ -38,16 +41,31 @@ interface UseKioskQrRedeemResult {
  *   demás (la cámara sigue entregando el mismo código varios cuadros por segundo).
  * - La cámara se libera SIEMPRE: al leer, ante un error, por timeout, al
  *   cancelar y al desmontar (también si el desmontaje llega a medio arrancar).
+ * - Si el servidor pausa los intentos (`too_many_attempts`: lo decide por la forma del código, también por la
+ *   cámara), la cámara se vuelve a encender y se muestra la cuenta regresiva; mientras dura, un código de esa
+ *   forma ni se envía. Un QR de otra forma (el largo de una visita) sigue funcionando.
  * - El contenido del QR es una credencial de acceso: no se guarda ni se registra.
  */
 export function useKioskQrRedeem({ containerRef, onExit }: UseKioskQrRedeemOptions): UseKioskQrRedeemResult {
   const [phase, setPhase] = useState<KioskQrPhase>('starting')
   const [outcome, setOutcome] = useState<KioskQrOutcome | null>(null)
+  const [pauseEndsAt, setPauseEndsAt] = useState<number | null>(null)
+  // Cada arranque de la cámara tras una pausa es un efecto nuevo.
+  const [restartKey, setRestartKey] = useState(0)
   const onExitRef = useRef(onExit)
+  const pauseEndsAtRef = useRef<number | null>(null)
+  // Cada arranque espera a que termine de apagarse el anterior: dos `getUserMedia` solapados pelean por la cámara.
+  const stopChainRef = useRef<Promise<void>>(Promise.resolve())
 
   useEffect(() => {
     onExitRef.current = onExit
   })
+
+  useEffect(() => {
+    pauseEndsAtRef.current = pauseEndsAt
+  }, [pauseEndsAt])
+
+  const pausedSeconds = usePauseCountdown(pauseEndsAt, () => setPauseEndsAt(null))
 
   useEffect(() => {
     const host = containerRef.current
@@ -84,12 +102,8 @@ export function useKioskQrRedeem({ containerRef, onExit }: UseKioskQrRedeemOptio
         }
         reader.remove()
       }
-      // Si el desmontaje llega con la cámara arrancando, se detiene apenas arranca.
-      if (startPromise) {
-        void startPromise.then(stop, stop)
-      } else {
-        void stop()
-      }
+      // Si el desmontaje llega con la cámara arrancando, se detiene apenas arranca; el siguiente arranque espera.
+      stopChainRef.current = startPromise ? startPromise.then(stop, stop) : stop()
     }
 
     const finish = (result: KioskQrOutcome) => {
@@ -97,6 +111,13 @@ export function useKioskQrRedeem({ containerRef, onExit }: UseKioskQrRedeemOptio
         return
       }
       releaseCamera()
+      if (result.kind === 'too-many-attempts') {
+        // Pausa de intentos: no es un resultado de pantalla completa; la cámara vuelve y se muestra la cuenta.
+        setPauseEndsAt(Date.now() + result.retryAfterSeconds * 1_000)
+        setPhase('starting')
+        setRestartKey((previous) => previous + 1)
+        return
+      }
       setOutcome(result)
       setPhase('result')
       resultTimer = setTimeout(() => {
@@ -107,7 +128,7 @@ export function useKioskQrRedeem({ containerRef, onExit }: UseKioskQrRedeemOptio
 
     const redeem = async (code: string) => {
       try {
-        const result = await ConciergeAPI.redeemVisitQr(code)
+        const result = await ConciergeAPI.redeemVisitQr(code, 'camera')
         finish(outcomeFromRedeemResult(result))
       } catch (error) {
         finish(isRateLimitError(error) ? { kind: 'rate-limited' } : { kind: 'error' })
@@ -118,6 +139,11 @@ export function useKioskQrRedeem({ containerRef, onExit }: UseKioskQrRedeemOptio
       if (disposed || handled) {
         return
       }
+      const code = decodedText.trim()
+      // En pausa, el mismo código corto frente a la cámara no se reenvía en cada cuadro.
+      if (pauseEndsAtRef.current !== null && pauseEndsAtRef.current > Date.now() && isShortCodeShape(code)) {
+        return
+      }
       handled = true
       if (scanTimer !== null) {
         clearTimeout(scanTimer)
@@ -126,7 +152,6 @@ export function useKioskQrRedeem({ containerRef, onExit }: UseKioskQrRedeemOptio
       releaseCamera()
       setPhase('redeeming')
 
-      const code = decodedText.trim()
       if (!KIOSK_QR_CODE_PATTERN.test(code)) {
         // Un QR cualquiera (no de una visita): ni siquiera se manda al backend.
         finish({ kind: 'denied', reason: 'invalid' })
@@ -144,20 +169,24 @@ export function useKioskQrRedeem({ containerRef, onExit }: UseKioskQrRedeemOptio
       }
     }, KIOSK_QR_SCAN_TIMEOUT_MS)
 
-    startPromise = scanner
-      .start(
-        { facingMode: 'user' },
-        {
-          fps: 10,
-          aspectRatio: 1,
-          qrbox: (viewfinderWidth: number, viewfinderHeight: number) => {
-            const side = Math.floor(Math.min(viewfinderWidth, viewfinderHeight) * 0.7)
-            return { width: side, height: side }
+    startPromise = stopChainRef.current
+      .then(() => {
+        // Si este arranque se descartó mientras esperaba, no llega a pedir la cámara.
+        if (disposed) return undefined
+        return scanner.start(
+          { facingMode: 'user' },
+          {
+            fps: 10,
+            aspectRatio: 1,
+            qrbox: (viewfinderWidth: number, viewfinderHeight: number) => {
+              const side = Math.floor(Math.min(viewfinderWidth, viewfinderHeight) * 0.7)
+              return { width: side, height: side }
+            },
           },
-        },
-        handleDecoded,
-        () => undefined,
-      )
+          handleDecoded,
+          () => undefined,
+        )
+      })
       .then(() => {
         if (!disposed && !handled) {
           setPhase('scanning')
@@ -186,7 +215,7 @@ export function useKioskQrRedeem({ containerRef, onExit }: UseKioskQrRedeemOptio
       }
       releaseCamera()
     }
-  }, [containerRef])
+  }, [containerRef, restartKey])
 
-  return { phase, outcome }
+  return { phase, outcome, pausedSeconds }
 }

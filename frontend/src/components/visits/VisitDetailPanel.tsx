@@ -18,6 +18,7 @@ import { useVisitPermissions } from '@/hooks/useVisitPermissions'
 import { useVisitQrActions } from '@/hooks/useVisitQrActions'
 import type { Visit } from '@/types/index'
 import { PASS_MUTED_TEXT_CLASS, VisitPass } from './VisitPass'
+import { PassShortCode } from './PassShortCode'
 import { VisitQr } from './VisitQr'
 import { BRAND_BUTTON_FIT, DANGER_TEXT_BUTTON, SECONDARY_BUTTON } from './visitButtonStyles'
 
@@ -88,6 +89,7 @@ function VisitDetailContent({ visit, now, busy, onClose, onCheck, onEdit, onCanc
   const { qrRef, isBusy, download, share } = useVisitQrActions({
     filename: `visita-${visit.id.slice(0, 8)}`,
     shareText: `Pase de visita para ${visit.visitorName}. Muéstralo en la entrada.`,
+    shortCode: visit.shortCode,
   })
 
   const action = getStaffRowAction(visit, now)
@@ -137,6 +139,7 @@ function VisitDetailContent({ visit, now, busy, onClose, onCheck, onEdit, onCanc
           hasQr ? (
             <div className="flex flex-col items-center gap-3">
               <VisitQr ref={qrRef} value={visit.qrCode} size={160} className="rounded-2xl" />
+              {visit.shortCode ? <PassShortCode code={visit.shortCode} /> : null}
               <div className="flex w-full gap-2.5">
                 <Button
                   color="brand"

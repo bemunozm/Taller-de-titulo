@@ -1367,7 +1367,7 @@ describe('DigitalConciergeView: QR de visitas (camino del inicio)', () => {
     })
     await flush()
 
-    expect(requestsTo('/concierge/qr/redeem')).toEqual([expect.objectContaining({ data: { qrCode: 'ABCD1234' } })])
+    expect(requestsTo('/concierge/qr/redeem')).toEqual([expect.objectContaining({ data: { qrCode: 'ABCD1234', source: 'camera' } })])
     expect(screen.getByText('Bienvenido')).toBeInTheDocument()
     expect(screen.getByText('La puerta se está abriendo.')).toBeInTheDocument()
     expect(qrScanner.stop).toHaveBeenCalled()

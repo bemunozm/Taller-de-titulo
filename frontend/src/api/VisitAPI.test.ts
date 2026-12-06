@@ -1,6 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
-import { cancelVisit, checkInVisit, checkOutVisit, getVisitByQRCode, updateVisit } from './VisitAPI'
+import {
+  cancelVisit,
+  checkInVisit,
+  checkOutVisit,
+  getMyRecentChecks,
+  lookupVisit,
+  updateVisit,
+  VisitApiError,
+} from './VisitAPI'
 
 const apiMock = vi.hoisted(() => ({
   get: vi.fn(),
@@ -59,20 +67,69 @@ describe('VisitAPI: errores del backend', () => {
   })
 })
 
-describe('getVisitByQRCode', () => {
-  it('codifica el contenido escaneado para que no altere la ruta de la API', async () => {
-    apiMock.get.mockResolvedValueOnce({ data: {} })
+describe('lookupVisit', () => {
+  it('manda el código en el cuerpo, nunca en la URL', async () => {
+    apiMock.post.mockResolvedValueOnce({ data: {} })
 
-    await getVisitByQRCode('../users?x=1#y')
+    await lookupVisit('K7MQ2RX9')
 
-    expect(apiMock.get).toHaveBeenCalledWith('/visits/qr/..%2Fusers%3Fx%3D1%23y')
+    expect(apiMock.post).toHaveBeenCalledWith('/visits/lookup', { code: 'K7MQ2RX9' })
+    expect(apiMock.get).not.toHaveBeenCalled()
   })
 
-  it('no altera un código hexadecimal válido', async () => {
+  it('un contenido raro del QR viaja como dato, sin tocar la ruta', async () => {
+    apiMock.post.mockResolvedValueOnce({ data: {} })
+
+    await lookupVisit('../users?x=1#y')
+
+    expect(apiMock.post).toHaveBeenCalledWith('/visits/lookup', { code: '../users?x=1#y' })
+  })
+
+  it.each([404, 403, 429, 400])('un %i llega como VisitApiError con su estado HTTP y el mensaje del backend', async (status) => {
+    apiMock.post.mockRejectedValueOnce(httpError(status, { statusCode: status, message: 'Mensaje del servidor' }))
+
+    const error: unknown = await lookupVisit('K7MQ2RX9').catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(VisitApiError)
+    expect(error).toMatchObject({ status, message: 'Mensaje del servidor' })
+  })
+
+  it('una red caída llega con estado null y el mensaje de respaldo', async () => {
+    apiMock.post.mockRejectedValueOnce(new AxiosError('Network Error', 'ERR_NETWORK'))
+
+    await expect(lookupVisit('K7MQ2RX9')).rejects.toMatchObject({ status: null, message: 'Error al buscar la visita' })
+  })
+})
+
+describe('VisitApiError en el resto de las llamadas', () => {
+  it('un 409 al registrar la entrada conserva su estado y su mensaje', async () => {
+    apiMock.post.mockRejectedValueOnce(httpError(409, { message: 'La visita cambió mientras se registraba la entrada' }))
+
+    await expect(checkInVisit(ID)).rejects.toMatchObject({
+      status: 409,
+      message: 'La visita cambió mientras se registraba la entrada',
+    })
+  })
+})
+
+describe('getMyRecentChecks', () => {
+  it('pide GET /visits/my-recent-checks y entrega la lista', async () => {
+    const items = [{ id: 'c1', visitId: 'v1', visitorName: 'Ana Silva', kind: 'check-in', at: '2026-12-05T17:52:00.000Z' }]
+    apiMock.get.mockResolvedValueOnce({ data: { items } })
+
+    await expect(getMyRecentChecks()).resolves.toEqual(items)
+    expect(apiMock.get).toHaveBeenCalledWith('/visits/my-recent-checks')
+  })
+
+  it('una respuesta sin lista se trata como vacía', async () => {
     apiMock.get.mockResolvedValueOnce({ data: {} })
 
-    await getVisitByQRCode('0123456789abcdef0123456789abcdef')
+    await expect(getMyRecentChecks()).resolves.toEqual([])
+  })
 
-    expect(apiMock.get).toHaveBeenCalledWith('/visits/qr/0123456789abcdef0123456789abcdef')
+  it('un error propaga el estado HTTP', async () => {
+    apiMock.get.mockRejectedValueOnce(httpError(500, {}))
+
+    await expect(getMyRecentChecks()).rejects.toMatchObject({ status: 500 })
   })
 })

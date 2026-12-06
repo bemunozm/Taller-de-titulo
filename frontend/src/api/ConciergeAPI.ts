@@ -108,7 +108,12 @@ export type KioskQrDenialReason =
  */
 export type KioskQrRedeemResult =
   | { status: 'granted'; access: KioskQrAccess; doorOpened: boolean }
-  | { status: 'denied'; reason: KioskQrDenialReason };
+  | { status: 'denied'; reason: KioskQrDenialReason }
+  /** Demasiados códigos escritos mal seguidos: el teclado se pausa `retryAfterSeconds` (el QR sigue sirviendo). */
+  | { status: 'denied'; reason: 'too_many_attempts'; retryAfterSeconds: number };
+
+/** De dónde viene el código canjeado: leído por la cámara o escrito en el teclado del kiosko. */
+export type KioskQrSource = 'camera' | 'typed';
 
 /** Timeout de las requests del kiosko: sin red, el visitante no espera más que esto. */
 export const KIOSK_REQUEST_TIMEOUT_MS = 10_000;
@@ -150,11 +155,17 @@ function isKioskQrRedeemResult(value: unknown): value is KioskQrRedeemResult {
   if (typeof value !== 'object' || value === null) {
     return false;
   }
-  const { status, access, doorOpened, reason } = value as Record<string, unknown>;
+  const { status, access, doorOpened, reason, retryAfterSeconds } = value as Record<string, unknown>;
   if (status === 'granted') {
     return (access === 'pedestrian' || access === 'vehicular') && typeof doorOpened === 'boolean';
   }
-  return status === 'denied' && typeof reason === 'string' && KIOSK_QR_DENIAL_REASONS.includes(reason);
+  if (status !== 'denied' || typeof reason !== 'string') {
+    return false;
+  }
+  if (reason === 'too_many_attempts') {
+    return typeof retryAfterSeconds === 'number' && Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0;
+  }
+  return KIOSK_QR_DENIAL_REASONS.includes(reason);
 }
 
 function isKioskDeviceIdentity(value: unknown): value is KioskDeviceIdentity {
@@ -260,13 +271,15 @@ export class ConciergeAPI {
   /**
    * Canje del QR de una visita en el kiosko (apertura determinista, sin el
    * agente). El código es una credencial de acceso: no se registra en ningún
-   * lado. Un 429 y los errores de red los resuelve quien llama.
+   * lado. `qrCode` es el contenido del QR o el código corto de 8 caracteres;
+   * `source` dice cuál de los dos caminos lo trajo. Un 429 y los errores de
+   * red los resuelve quien llama.
    */
-  static async redeemVisitQr(qrCode: string): Promise<KioskQrRedeemResult> {
+  static async redeemVisitQr(qrCode: string, source?: KioskQrSource): Promise<KioskQrRedeemResult> {
     const data = await kioskRequest<unknown>({
       method: 'POST',
       url: '/concierge/qr/redeem',
-      data: { qrCode },
+      data: source ? { qrCode, source } : { qrCode },
     });
     if (!isKioskQrRedeemResult(data)) {
       throw new UnexpectedQrRedeemResponseError();
