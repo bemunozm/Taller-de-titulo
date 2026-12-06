@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
+import { Link } from 'react-router-dom'
 import { toast } from 'react-toastify'
 import { getAccessAttempt, type AccessAttempt } from '@/api/DetectionsAPI'
 import { isPendingAlreadyRespondedError, respondToPendingDetection } from '@/api/PendingDetectionsAPI'
+import { getVehicleByPlate } from '@/api/VehicleAPI'
 import { LicensePlate } from '@/components/visits/LicensePlate'
 import { getAttemptDirection, getDirectionLabel, getEffectiveDecision } from '@/helpers/accessDecision'
 import { getApiErrorStatus } from '@/helpers/httpErrors'
@@ -13,6 +15,7 @@ import { formatMoment } from '@/helpers/traceFormat'
 import { formatCountdown, getVehicleSummary, PENDING_TTL_MINUTES, secondsUntil } from '@/helpers/vehicleSummary'
 import { useNow } from '@/hooks/useNow'
 import { usePermissions } from '@/hooks/usePermissions'
+import { vehicleByPlateKey } from '@/hooks/useVehicleList'
 import { DetailShell } from './DetailShell'
 import { DetailFailure, DetailLoading } from './DetailStates'
 import { EvidenceStage } from './EvidenceStage'
@@ -92,6 +95,46 @@ function PendingActions({ attempt, canRespond }: { attempt: AccessAttempt; canRe
       <p className="text-xs text-fg-muted">Si nadie responde en {PENDING_TTL_MINUTES} minutos, queda como "Sin respuesta".</p>
     </div>
   )
+}
+
+const REGISTRY_LINK =
+  'inline-flex min-h-11 items-center self-start rounded-lg text-[13px] font-semibold text-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent pointer-fine:hover:underline'
+
+/**
+ * Enlace discreto al registro de vehículos: "Ver el vehículo" si la patente está registrada o "Registrar
+ * esta patente" (con el formulario ya escrito) si no. Sin permiso para consultarlo no aparece, y un 404 o
+ * cualquier otro error de la consulta nunca rompe el detalle del paso.
+ */
+function RegisteredVehicleLink({ plate }: { plate: string }) {
+  const { hasPermission } = usePermissions()
+  const canRead = hasPermission('vehicles.read')
+  const canCreate = hasPermission('vehicles.create')
+  const normalized = plate.toUpperCase().replace(/[^A-Z0-9]/g, '')
+
+  const lookup = useQuery({
+    queryKey: vehicleByPlateKey(normalized),
+    queryFn: () => getVehicleByPlate(normalized),
+    enabled: canRead && normalized !== '',
+    retry: false,
+    staleTime: 60_000,
+  })
+
+  if (!canRead || normalized === '') return null
+  if (lookup.data) {
+    return (
+      <Link to={`/vehicles?vehicle=${encodeURIComponent(lookup.data.id)}`} className={REGISTRY_LINK}>
+        Ver el vehículo
+      </Link>
+    )
+  }
+  if (lookup.isError && getApiErrorStatus(lookup.error) === 404 && canCreate) {
+    return (
+      <Link to={`/vehicles?new=1&plate=${encodeURIComponent(normalized)}`} className={REGISTRY_LINK}>
+        Registrar esta patente
+      </Link>
+    )
+  }
+  return null
 }
 
 export function VehicleDetail({ id, initial, onClose }: VehicleDetailProps) {
@@ -178,6 +221,7 @@ export function VehicleDetail({ id, initial, onClose }: VehicleDetailProps) {
           <h2 className="text-[22px] leading-tight font-semibold tracking-[-0.01em] text-fg">{summary.headline}</h2>
           <p className="text-sm text-fg-muted">{summary.explanation}</p>
           {secondsLeft ? <PendingCountdown seconds={secondsLeft} /> : null}
+          <RegisteredVehicleLink plate={detection.plate} />
         </div>
       }
       actions={isPending ? <PendingActions attempt={attempt} canRespond={canRespond} /> : null}

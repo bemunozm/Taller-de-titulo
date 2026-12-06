@@ -495,6 +495,17 @@ describe('TraceabilityView: filtros, búsqueda y exportar', () => {
     await waitFor(() => expect(lastParams('/detections/plates/attempts').search).toBe('ab10'), { timeout: 2000 })
   })
 
+  it('?q= (desde Vehículos) es la búsqueda de partida: llena el buscador, consulta y se quita de la URL', async () => {
+    renderView('/traceability?tab=vehicles&q=KJTR42')
+
+    expect(await screen.findByRole('searchbox', { name: 'Buscar patente' })).toHaveValue('KJTR42')
+    await waitFor(() => expect(lastParams('/detections/plates/attempts').search).toBe('KJTR42'))
+    await waitFor(() => expect(urlParams().has('q')).toBe(false))
+    expect(urlParams().get('tab')).toBe('vehicles')
+    // Sigue buscando por esa patente tras quitar el parámetro.
+    expect(screen.getByRole('searchbox', { name: 'Buscar patente' })).toHaveValue('KJTR42')
+  })
+
   it('"Limpiar filtros" vuelve a "Hoy y ayer" y borra la búsqueda', async () => {
     const user = userEvent.setup()
     renderView('/traceability?camera=cam-1&result=Denegado&range=7days')

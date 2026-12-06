@@ -55,7 +55,7 @@ export function MyVehicleActivityCard({ myVehicles, myDetections, loading }: MyV
             <p className="text-sm text-zinc-600 dark:text-zinc-400">
               No tienes vehículos registrados
             </p>
-            <Link to="/vehicles/new">
+            <Link to="/vehicles?new=1">
               <Button color="indigo" className="mt-4">
                 Registrar vehículo
               </Button>
@@ -156,9 +156,9 @@ export function MyVehicleActivityCard({ myVehicles, myDetections, loading }: MyV
                   })}
                 </div>
                 {myDetections.length > 5 && (
-                  <Link to="/detections">
+                  <Link to="/vehicles">
                     <Button plain className="w-full mt-3">
-                      Ver todas las detecciones ({myDetections.length})
+                      Ver mis vehículos
                     </Button>
                   </Link>
                 )}

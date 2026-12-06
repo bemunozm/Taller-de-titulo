@@ -53,6 +53,9 @@ interface NavItemDefinition {
 export const ADMIN_ROLES = ['Administrador', 'Super Administrador'] as const
 const STAFF_ROLES = [...ADMIN_ROLES, 'Conserje'] as const
 
+/** Quién puede abrir Trazabilidad: el mismo requisito que su ruta y su entrada de navegación. */
+export const TRACEABILITY_ACCESS: AccessRequirement = { permission: 'detections.read', anyRole: STAFF_ROLES }
+
 /**
  * Única definición de navegación (escritorio y celular). Cada `requires` es el
  * mismo requisito que la `ProtectedRoute` de la ruta en `router.tsx`.
@@ -96,7 +99,7 @@ const NAV_DEFINITIONS: ReadonlyArray<NavItemDefinition> = [
     to: '/traceability',
     icon: QueueListIcon,
     placement: 'secondary',
-    requires: { permission: 'detections.read', anyRole: STAFF_ROLES },
+    requires: TRACEABILITY_ACCESS,
   },
   {
     id: 'families',

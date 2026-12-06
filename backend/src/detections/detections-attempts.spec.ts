@@ -221,7 +221,7 @@ describe('DetectionsService — trazabilidad de intentos (listado, detalle, tota
         const since = new Date('2026-10-01T10:00:00Z');
         usersService.findByFamily.mockResolvedValue([{ id: 'res-1' }]);
         vehiclesService.findByOwnerIds.mockResolvedValue([
-          { plate: 'abcd12', createdAt: since },
+          { plate: 'abcd12', scopeSince: since },
         ]);
 
         await service.findAttemptsPage(
@@ -477,7 +477,7 @@ describe('DetectionsService — trazabilidad de intentos (listado, detalle, tota
     it('un residente sin esa patente en su familia -> 404', async () => {
       usersService.findByFamily.mockResolvedValue([{ id: 'res-1' }]);
       vehiclesService.findByOwnerIds.mockResolvedValue([
-        { plate: 'WXYZ98', createdAt: new Date('2026-10-01T10:00:00Z') },
+        { plate: 'WXYZ98', scopeSince: new Date('2026-10-01T10:00:00Z') },
       ]);
       // La consulta ya filtra por la patente de la familia: no hay fila.
       await expect(
@@ -540,7 +540,7 @@ describe('DetectionsService — trazabilidad de intentos (listado, detalle, tota
       const since = new Date('2026-10-01T10:00:00Z');
       usersService.findByFamily.mockResolvedValue([{ id: 'res-1' }]);
       vehiclesService.findByOwnerIds.mockResolvedValue([
-        { plate: 'abcd12', createdAt: since },
+        { plate: 'abcd12', scopeSince: since },
       ]);
 
       await service.attemptStats({ from: FROM, to: TO }, CTX_A, RESIDENT);

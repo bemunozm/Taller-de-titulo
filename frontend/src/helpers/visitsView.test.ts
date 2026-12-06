@@ -20,6 +20,7 @@ import {
   getPresetDates,
   getVisitPassFacts,
   inferDatePreset,
+  isChileanCarPlate,
   isoToLocalParts,
   localInputToIso,
   matchesVisitSearch,
@@ -142,6 +143,20 @@ describe('formatChileanPlate / normalizePlate', () => {
 
   it('normalizePlate deja solo A-Z y 0-9 en mayúsculas', () => {
     expect(normalizePlate('kj·tr 42!')).toBe('KJTR42')
+  })
+})
+
+describe('isChileanCarPlate', () => {
+  it.each([
+    ['KJTR42', true],
+    ['kj-tr 42', true],
+    ['AB1234', true],
+    ['RWK58', false],
+    ['ABC123', false],
+    ['KJTR421', false],
+    ['', false],
+  ])('%s -> %s', (input, expected) => {
+    expect(isChileanCarPlate(input)).toBe(expected)
   })
 })
 

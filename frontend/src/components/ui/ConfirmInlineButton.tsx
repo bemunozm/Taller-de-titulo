@@ -10,6 +10,8 @@ interface ConfirmInlineButtonProps {
   onConfirm: () => void | Promise<void>
   /** Aspecto en reposo: discreto o celeste. Al confirmar siempre es celeste. */
   variant?: 'quiet' | 'brand'
+  /** Color al pedir confirmar: celeste por defecto; `warning` para acciones que desactivan algo. */
+  armedTone?: 'brand' | 'warning'
   icon?: ComponentType<SVGProps<SVGSVGElement>>
   /** Acción en curso: el botón se bloquea y muestra `busyLabel`. */
   busy?: boolean
@@ -32,6 +34,7 @@ export function ConfirmInlineButton({
   confirmLabel,
   onConfirm,
   variant = 'quiet',
+  armedTone = 'brand',
   icon: Icon,
   busy = false,
   busyLabel,
@@ -81,9 +84,11 @@ export function ConfirmInlineButton({
           'inline-flex min-h-11 items-center justify-center gap-2 rounded-[10px] px-3.5 text-[13px] font-semibold whitespace-nowrap sm:min-h-[38px]',
           'transition-[background-color,color,scale] duration-150 ease-(--ease-out) active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100',
           'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50 disabled:active:scale-100',
-          isBrand
-            ? 'bg-brand text-brand-fg pointer-fine:hover:bg-brand-hover active:bg-brand-active'
-            : 'border border-border bg-surface text-fg pointer-fine:hover:bg-surface-2',
+          armed && armedTone === 'warning'
+            ? 'bg-warning text-surface pointer-fine:hover:opacity-90'
+            : isBrand
+              ? 'bg-brand text-brand-fg pointer-fine:hover:bg-brand-hover active:bg-brand-active'
+              : 'border border-border bg-surface text-fg pointer-fine:hover:bg-surface-2',
           className,
         )}
       >

@@ -77,6 +77,16 @@ export class Vehicle {
   @UpdateDateColumn({ type: 'timestamptz' })
   updatedAt: Date;
 
+  /**
+   * Start of the history a FAMILY-scoped viewer may see for this plate (gate
+   * passages, detections). It is `createdAt` at registration and moves to
+   * `now()` whenever the owner or the plate changes, so a family that takes a
+   * vehicle over (or a plate that is reassigned to a new car) never sees what
+   * happened before it became theirs. Internal: not part of the API response.
+   */
+  @Column({ type: 'timestamptz', default: () => 'now()' })
+  scopeSince: Date;
+
   @ManyToOne(() => User, { nullable: true, eager: true })
   owner: User | null;
 

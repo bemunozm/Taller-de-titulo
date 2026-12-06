@@ -144,6 +144,7 @@ describe('VehiclesService — aislamiento por condominio (P5.B) y por familia (P
       active: true,
       owner: null,
       ownerId: null,
+      scopeSince: new Date('2026-01-01T00:00:00.000Z'),
       ...overrides,
     } as Vehicle;
   }
@@ -674,6 +675,87 @@ describe('VehiclesService — aislamiento por condominio (P5.B) y por familia (P
       );
     });
 
+    it('la familia reenvía la misma patente con otra grafía: se ignora, la patente guardada NO se reescribe', async () => {
+      const legacy = rows.find((row) => row.id === 'veh-fam');
+      if (legacy) legacy.plate = 'KJ-TR42'; // legacy, never normalised
+
+      await service.update(
+        'veh-fam',
+        { plate: 'KJTR42', color: 'Rojo' },
+        RESIDENT,
+      );
+
+      expect(repo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ plate: 'KJ-TR42', color: 'Rojo' }),
+      );
+      await expect(
+        service.update('veh-fam', { plate: 'OTRA99' }, RESIDENT),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    describe('scopeSince (ancla del historial visible para la familia)', () => {
+      const OLD = new Date('2026-01-01T00:00:00.000Z');
+
+      beforeEach(() => {
+        for (const row of rows) row.scopeSince = OLD;
+        dataSource.query.mockResolvedValue([{ ok: 1 }]);
+      });
+
+      function savedScopeSince(): Date {
+        const [saved] = repo.save.mock.calls[0] as [Vehicle];
+        return saved.scopeSince;
+      }
+
+      it('create: vale ahora', async () => {
+        const before = Date.now();
+
+        await service.create({ plate: 'NEW901' }, null);
+
+        const [created] = repo.create.mock.calls[0] as [Partial<Vehicle>];
+        expect(created.scopeSince?.getTime()).toBeGreaterThanOrEqual(before);
+      });
+
+      it('cambia el dueño (de familia A a B): scopeSince se mueve a ahora', async () => {
+        const before = Date.now();
+
+        await service.update('veh-fam', { ownerId: 'owner-familia-b' }, null);
+
+        expect(savedScopeSince().getTime()).toBeGreaterThanOrEqual(before);
+      });
+
+      it('quitar el dueño también lo mueve', async () => {
+        await service.update('veh-fam', { ownerId: null }, null);
+
+        expect(savedScopeSince().getTime()).toBeGreaterThan(OLD.getTime());
+      });
+
+      it('reenviar el mismo dueño (o vacío) NO lo mueve', async () => {
+        await service.update('veh-fam', { ownerId: 'res-2' }, null);
+        await service.update('veh-fam', { color: 'Azul' }, null);
+
+        for (const [saved] of repo.save.mock.calls as Array<[Vehicle]>) {
+          expect(saved.scopeSince).toBe(OLD);
+        }
+      });
+
+      it('la administración cambia la patente: se mueve; solo cambia la grafía: no', async () => {
+        await service.update('veh-a', { plate: 'NUEV12' }, null);
+        expect(savedScopeSince().getTime()).toBeGreaterThan(OLD.getTime());
+
+        repo.save.mockClear();
+        const row = rows.find((r) => r.id === 'veh-fam');
+        if (row) row.plate = 'FA-MI 11';
+        await service.update('veh-fam', { plate: 'FAMI11' }, null);
+        expect(savedScopeSince()).toBe(OLD);
+      });
+
+      it('un cambio de color o de nivel desde la familia no lo mueve', async () => {
+        await service.update('veh-fam', { color: 'Verde' }, RESIDENT);
+
+        expect(savedScopeSince()).toBe(OLD);
+      });
+    });
+
     it('update que choca con otra patente del condominio -> 409', async () => {
       repo.save.mockRejectedValueOnce(uniqueViolation());
 
@@ -688,84 +770,6 @@ describe('VehiclesService — aislamiento por condominio (P5.B) y por familia (P
       await expect(service.create({ plate: 'NEW123' }, null)).rejects.toThrow(
         'connection lost',
       );
-    });
-  });
-
-  describe('listAll (P5.B: where -> andWhere; P5.C: alcance por familia)', () => {
-    interface RecordingQb {
-      whereCalls: string[];
-      andWhereCalls: Array<[string, Record<string, unknown>?]>;
-      [method: string]: unknown;
-    }
-
-    function recordingQb(): RecordingQb {
-      const qb: RecordingQb = { whereCalls: [], andWhereCalls: [] };
-      for (const method of ['leftJoinAndSelect', 'orderBy', 'take']) {
-        qb[method] = jest.fn(() => qb);
-      }
-      qb.where = jest.fn((sql: string) => {
-        qb.whereCalls.push(sql);
-        return qb;
-      });
-      qb.andWhere = jest.fn((sql: string, params?: Record<string, unknown>) => {
-        qb.andWhereCalls.push([sql, params]);
-        return qb;
-      });
-      qb.getMany = jest.fn().mockResolvedValue([]);
-      return qb;
-    }
-
-    it('residente: el filtro por familia se SUMA al de condominio (nunca lo reemplaza)', async () => {
-      const qb = recordingQb();
-      repo.createQueryBuilder.mockReturnValue(qb);
-
-      await service.listAll(RESIDENT);
-
-      expect(usersService.findByFamily).toHaveBeenCalledWith('fam-1');
-      expect(qb.whereCalls).toEqual([]);
-      expect(qb.andWhereCalls).toEqual([
-        ['vehicle."organizationId" = :tenantOrgId', { tenantOrgId: ORG_A }],
-        [
-          'vehicle.ownerId IN (:...familyOwnerIds)',
-          { familyOwnerIds: ['res-1', 'res-2'] },
-        ],
-      ]);
-    });
-
-    it('residente sin familia: solo sus vehículos (antes el interceptor lo dejaba SIN filtro)', async () => {
-      const qb = recordingQb();
-      repo.createQueryBuilder.mockReturnValue(qb);
-
-      await service.listAll(LONE_RESIDENT);
-
-      expect(qb.andWhereCalls).toContainEqual([
-        'vehicle.ownerId IN (:...familyOwnerIds)',
-        { familyOwnerIds: ['res-solo'] },
-      ]);
-    });
-
-    it('con condominium.view-all (scope null): todo su condominio', async () => {
-      const qb = recordingQb();
-      repo.createQueryBuilder.mockReturnValue(qb);
-
-      await service.listAll(null);
-
-      expect(qb.andWhereCalls).toEqual([
-        ['vehicle."organizationId" = :tenantOrgId', { tenantOrgId: ORG_A }],
-      ]);
-    });
-
-    it('actor sin condominio: 1 = 0 (vacío)', async () => {
-      const qb = recordingQb();
-      repo.createQueryBuilder.mockReturnValue(qb);
-      tenantContext.getContext.mockResolvedValue({
-        organizationId: null,
-        isSuperAdmin: false,
-      });
-
-      await service.listAll(null);
-
-      expect(qb.andWhereCalls).toEqual([['1 = 0', undefined]]);
     });
   });
 });

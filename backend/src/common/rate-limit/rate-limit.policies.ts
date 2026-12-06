@@ -58,6 +58,10 @@ export interface RateLimitPolicy {
  *    código corto (`POST /visits/lookup` y `GET /visits/qr/:qrCode`, por
  *    usuario). El código corto tiene ~8,5e11 combinaciones: 60 por minuto cubre
  *    el uso real de una portería y hace inviable adivinarlo.
+ *  - `vehicles-read`: lectura de la vista de Vehículos (lista, contadores y
+ *    pasos de un vehículo, por usuario). Cada consulta cruza varias tablas
+ *    (pasadas, visitas, unidades): 120 por minuto es holgado para una persona
+ *    navegando y frena un script que raspe el padrón.
  */
 export const RATE_LIMIT_POLICIES = {
   'concierge-session-start': { limit: 6, ttl: MINUTE_MS },
@@ -79,6 +83,7 @@ export const RATE_LIMIT_POLICIES = {
   'access-manual-open': { limit: 6, ttl: MINUTE_MS },
   'pedestrian-passage-ingest': { limit: 60, ttl: MINUTE_MS },
   'visits-lookup': { limit: 60, ttl: MINUTE_MS },
+  'vehicles-read': { limit: 120, ttl: MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

@@ -352,7 +352,7 @@ async function buildApp() {
         useValue: {
           findByOwnerIds: () =>
             Promise.resolve([
-              { plate: 'abcd12', createdAt: VEHICLE_REGISTERED_AT },
+              { plate: 'abcd12', scopeSince: VEHICLE_REGISTERED_AT },
             ]),
         },
       },

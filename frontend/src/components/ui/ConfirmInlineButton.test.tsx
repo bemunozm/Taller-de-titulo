@@ -28,6 +28,30 @@ describe('ConfirmInlineButton', () => {
     expect(onConfirm).not.toHaveBeenCalled()
   })
 
+  it('al pedir confirmar es celeste por defecto y de advertencia con armedTone="warning"', async () => {
+    const user = userEvent.setup()
+    const { unmount } = render(
+      <ConfirmInlineButton confirmLabel="Confirmar" onConfirm={vi.fn()}>
+        Desactivar
+      </ConfirmInlineButton>,
+    )
+    await user.click(screen.getByRole('button', { name: 'Desactivar' }))
+    expect(screen.getByRole('button', { name: 'Confirmar' })).toHaveClass('bg-brand')
+    unmount()
+
+    render(
+      <ConfirmInlineButton confirmLabel="Confirmar" armedTone="warning" onConfirm={vi.fn()}>
+        Desactivar
+      </ConfirmInlineButton>,
+    )
+    // En reposo no cambia: la advertencia solo aparece al pedir confirmar.
+    expect(screen.getByRole('button', { name: 'Desactivar' })).not.toHaveClass('bg-warning')
+    await user.click(screen.getByRole('button', { name: 'Desactivar' }))
+    const armed = screen.getByRole('button', { name: 'Confirmar' })
+    expect(armed).toHaveClass('bg-warning')
+    expect(armed).not.toHaveClass('bg-brand')
+  })
+
   it('el segundo toque ejecuta una sola vez y vuelve al reposo', async () => {
     const user = userEvent.setup()
     const { onConfirm } = renderButton()
