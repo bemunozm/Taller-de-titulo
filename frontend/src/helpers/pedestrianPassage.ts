@@ -1,14 +1,6 @@
 import type { DirectionLine } from '@/types/index'
 import type { PedestrianDirection } from '@/types/pedestrianPassage'
 
-/** Pestaña "Personas" de Trazabilidad. */
-export const PEDESTRIAN_PASSAGES_LIST_PATH = '/traceability?tab=people'
-
-/** Ruta del detalle de un paso (con su foto). */
-export function pedestrianPassageDetailPath(id: string): string {
-  return `/traceability/people/${encodeURIComponent(id)}`
-}
-
 export interface PedestrianDirectionMeta {
   label: string
   /** Frase para el detalle y los lectores de pantalla. */
@@ -21,31 +13,8 @@ const DIRECTION_META: Record<PedestrianDirection, PedestrianDirectionMeta> = {
   exit: { label: 'Salió', sentence: 'Una persona salió del condominio', color: 'sky' },
 }
 
-export const PEDESTRIAN_DIRECTIONS: ReadonlyArray<PedestrianDirection> = ['entry', 'exit']
-
 export function pedestrianDirectionMeta(direction: PedestrianDirection): PedestrianDirectionMeta {
   return DIRECTION_META[direction]
-}
-
-/** Fecha y hora local legibles; `null` si el texto no es una fecha válida. */
-export function formatCrossedAt(value: string, options: Intl.DateTimeFormatOptions = {}): string | null {
-  const date = new Date(value)
-  if (value === '' || Number.isNaN(date.getTime())) return null
-  return date.toLocaleString('es-CL', { dateStyle: 'long', timeStyle: 'medium', ...options })
-}
-
-export interface DayRange {
-  /** ISO 8601 (UTC) del primer instante del día local. */
-  from: string
-  /** ISO 8601 (UTC) del último milisegundo del día local. */
-  to: string
-}
-
-/** Inicio y fin del día en la zona horaria del navegador (el día de `now`). */
-export function localDayRange(now: Date = new Date()): DayRange {
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0)
-  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
-  return { from: start.toISOString(), to: end.toISOString() }
 }
 
 const DATE_INPUT = /^(\d{4})-(\d{2})-(\d{2})$/
@@ -65,16 +34,6 @@ export function dateInputToIso(value: string, edge: 'start' | 'end'): string | u
   if (Number.isNaN(date.getTime()) || date.getMonth() !== month || date.getDate() !== day) return undefined
   return date.toISOString()
 }
-
-/** `true` si ambos extremos existen y el inicio cae después del fin. */
-export function isInvertedDateRange(fromValue: string, toValue: string): boolean {
-  const from = dateInputToIso(fromValue, 'start')
-  const to = dateInputToIso(toValue, 'end')
-  return from !== undefined && to !== undefined && from > to
-}
-
-/** Cantidad de filas por página del registro de personas. */
-export const PEDESTRIAN_PAGE_SIZE = 20
 
 // --- Línea de paso (editor de la cámara) ---
 

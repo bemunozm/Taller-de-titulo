@@ -1,206 +1,487 @@
-import TraceabilityTable from '@/components/traceability/TraceabilityTable'
-import { Button } from '@/components/ui/Button'
-import { Heading, Subheading } from '@/components/ui/Heading'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { 
-  ArrowPathIcon, 
-  DocumentArrowDownIcon,
-  MapIcon,
-  CheckCircleIcon,
-  XCircleIcon,
-  ChevronLeftIcon
-} from '@heroicons/react/24/outline'
-import { listAccessAttempts } from '@/api/DetectionsAPI'
-import { useNavigate, useSearchParams } from 'react-router-dom'
-import { Suspense, lazy, useId, useMemo, useState } from 'react'
-import AnomalyTable from '@/components/traceability/AnomalyTable'
+import { ArrowDownTrayIcon, FunnelIcon } from '@heroicons/react/24/outline'
+import { useQuery } from '@tanstack/react-query'
+import { useCallback, useMemo, useState, type ReactNode } from 'react'
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { toast } from 'react-toastify'
+import { listCameras } from '@/api/CameraAPI'
+import {
+  getAttemptStats,
+  listAccessAttempts,
+  listAllAttempts,
+  listAnomalies,
+  type AccessAttempt,
+  type AnomalyListItem,
+} from '@/api/DetectionsAPI'
+import { getPedestrianPassageStats, listPedestrianPassages } from '@/api/PedestrianPassagesAPI'
+import { AlertDetail } from '@/components/traceability/AlertDetail'
+import { LiveIndicator } from '@/components/traceability/LiveIndicator'
+import { PersonDetail } from '@/components/traceability/PersonDetail'
+import { TraceFilterSheet, TraceFilters, type CameraOption } from '@/components/traceability/TraceFilters'
+import { TraceList } from '@/components/traceability/TraceList'
+import {
+  PeopleNotConfigured,
+  TraceEmpty,
+  TraceListSkeleton,
+  TraceLoadError,
+  TraceNoResults,
+  TraceRangeError,
+} from '@/components/traceability/TracePageStates'
+import { AlertRow, PersonRow, VehicleRow } from '@/components/traceability/TraceRows'
+import { TraceSearch } from '@/components/traceability/TraceSearch'
+import { TraceTotals, type TraceTotal } from '@/components/traceability/TraceTotals'
+import { VehicleDetail } from '@/components/traceability/VehicleDetail'
+import { SECONDARY_BUTTON } from '@/components/traceability/traceButtons'
+import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { ANOMALY_AI_POLL_MAX_UPDATES, ANOMALY_AI_POLL_MS } from '@/helpers/anomaly'
+import { saveBlobAsFile, toLocalIsoDate } from '@/helpers/download'
+import { buildVehicleCsv } from '@/helpers/traceCsv'
+import { DEFAULT_RANGE_PRESET, resolveRange, todayInputValue } from '@/helpers/traceRange'
+import {
+  filterChanges,
+  hasActiveFilters,
+  parseTab,
+  readFilters,
+  TRACE_PARAMS,
+  type TraceFilters as TraceFilterValues,
+  type TraceTab,
+} from '@/helpers/traceUrl'
+import { useDebouncedValue } from '@/hooks/useDebouncedValue'
+import { useIsDesktop } from '@/hooks/useMediaQuery'
+import { useNow } from '@/hooks/useNow'
+import { usePermissions } from '@/hooks/usePermissions'
+import { TRACE_REFRESH_MS, useTraceFeed } from '@/hooks/useTraceFeed'
+import type { PedestrianPassageListItem } from '@/types/pedestrianPassage'
 
-// La pestaña "Personas" se descarga al abrirla: es la menos usada y trae su propia API y filtros.
-const PedestrianPassageTable = lazy(() =>
-  import('@/components/traceability/PedestrianPassageTable').then((module) => ({ default: module.PedestrianPassageTable })),
-)
-import { listAnomalies } from '@/api/DetectionsAPI'
-import { ShieldExclamationIcon } from '@heroicons/react/24/outline'
-import { countAccessDecisions } from '@/helpers/accessDecision'
-
-interface StatCardProps {
-  icon: typeof MapIcon
-  iconClassName: string
-  label: string
-  value: number
-  valueClassName: string
-  footnote?: string
+const TRACE_PATH = '/traceability'
+const SEARCH_DEBOUNCE_MS = 350
+/** Marca en `location.state` de que el detalle se abrió desde esta misma lista (cerrar = volver atrás). */
+interface OpenedFromList {
+  traceOpened?: boolean
 }
 
-function StatCard({ icon: Icon, iconClassName, label, value, valueClassName, footnote }: StatCardProps) {
-  const labelId = useId()
+const attemptTime = (attempt: AccessAttempt) => attempt.createdAt
+const alertTime = (alert: AnomalyListItem) => alert.timestamp
+const personTime = (passage: PedestrianPassageListItem) => passage.crossedAt
+const attemptId = (attempt: AccessAttempt) => attempt.id
+const alertId = (alert: AnomalyListItem) => alert.id
+const personId = (passage: PedestrianPassageListItem) => passage.id
 
-  return (
-    <section
-      aria-labelledby={labelId}
-      className="bg-white dark:bg-zinc-800 rounded-lg p-4 border border-zinc-200 dark:border-zinc-700"
-    >
-      <div className="flex items-center gap-3 mb-2">
-        <Icon aria-hidden="true" className={`w-6 h-6 ${iconClassName}`} />
-        <p id={labelId} className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
-          {label}
-        </p>
-      </div>
-      <p className={`text-3xl font-bold ${valueClassName}`}>{value.toLocaleString()}</p>
-      {footnote ? <p className="text-xs text-zinc-500 mt-1">{footnote}</p> : null}
-    </section>
-  )
+const SEARCH_LABEL: Record<TraceTab, string> = {
+  vehicles: 'Buscar patente',
+  alerts: 'Buscar en lo que vio la IA',
+  people: '',
 }
 
-type TraceabilityTab = 'access' | 'anomalies' | 'people'
-
-const TABS: ReadonlyArray<{ id: TraceabilityTab; label: string }> = [
-  { id: 'access', label: 'Trazabilidad de Accesos (LPR)' },
-  { id: 'anomalies', label: 'Anomalías de Seguridad (IA)' },
-  { id: 'people', label: 'Personas' },
-]
-
-function parseTab(value: string | null): TraceabilityTab {
-  return TABS.find((tab) => tab.id === value)?.id ?? 'access'
+const LIST_LABEL: Record<TraceTab, string> = {
+  vehicles: 'Pasos de vehículos',
+  alerts: 'Alertas',
+  people: 'Pasos de personas',
 }
 
-function shareOfTotal(count: number, total: number): string {
-  return `${total > 0 ? ((count / total) * 100).toFixed(1) : 0}% del total`
+const DEFAULT_FILTERS: TraceFilterValues = { range: { preset: DEFAULT_RANGE_PRESET, from: '', to: '' }, camera: '', result: '' }
+
+/** Vuelve el foco a la fila que estaba abierta (el detalle se acaba de cerrar). */
+function focusRow(id: string): void {
+  const row = Array.from(document.querySelectorAll<HTMLElement>('[data-row-id]')).find((element) => element.dataset.rowId === id)
+  row?.focus()
 }
 
-export default function TraceabilityView() {
+interface TraceabilityViewProps {
+  /** Pestaña que abre la ruta antigua (`/traceability/anomalies/:id` → alertas). */
+  routeTab?: TraceTab
+}
+
+/**
+ * Trazabilidad: tres listas (vehículos, alertas, personas) con el mismo filtro,
+ * la misma fila y un detalle junto a la lista. Todo el estado vive en la URL:
+ * `?tab=&item=&range=&camera=&result=`. Las rutas antiguas `/traceability/:id`
+ * abren esta vista con ese registro ya seleccionado.
+ */
+export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
+  const { id: routeId } = useParams()
   const navigate = useNavigate()
-  const queryClient = useQueryClient()
-  const { data = [], isFetching } = useQuery({ 
-    queryKey: ['detections', 'attempts'], 
-    queryFn: () => listAccessAttempts() 
-  })
-  const { data: anomalySummary, isError: isAnomaliesError } = useQuery({
-    queryKey: ['anomalies', 'summary'],
-    queryFn: () => listAnomalies({ limit: 1 }),
-  })
+  const location = useLocation()
+  const [params, setParams] = useSearchParams()
+  const isDesktop = useIsDesktop()
+  const now = useNow(60_000)
+  const { hasPermission, isSuperAdmin } = usePermissions()
 
-  // `?tab=anomalies` / `?tab=people` permiten volver desde un detalle a su pestaña.
-  const [searchParams] = useSearchParams()
-  const [activeTab, setActiveTab] = useState<TraceabilityTab>(parseTab(searchParams.get('tab')))
+  const tab = parseTab(params.get(TRACE_PARAMS.tab)) ?? routeTab ?? 'vehicles'
+  const itemId = params.get(TRACE_PARAMS.item) ?? routeId ?? null
+  const openedFromList = (location.state as OpenedFromList | null)?.traceOpened === true
+  const filters = useMemo(() => readFilters(params, tab), [params, tab])
 
-  const handleRefresh = () => {
-    queryClient.invalidateQueries({ queryKey: ['detections', 'attempts'] })
+  const [search, setSearch] = useState('')
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const debouncedSearch = useDebouncedValue(search.trim(), SEARCH_DEBOUNCE_MS)
+  const query = tab === 'people' ? '' : debouncedSearch
+
+  const canResolve = hasPermission('anomalies.resolve') || isSuperAdmin
+  const canConfigureCameras = hasPermission('cameras.update') || isSuperAdmin
+
+  // --- URL ---
+  const commit = useCallback(
+    (changes: Readonly<Record<string, string | null>>, replace: boolean) => {
+      const next = new URLSearchParams(params)
+      if (routeId) {
+        // Se sale de la ruta antigua: la pestaña y el registro pasan a la URL.
+        next.set(TRACE_PARAMS.tab, tab)
+        if (!next.has(TRACE_PARAMS.item)) next.set(TRACE_PARAMS.item, routeId)
+      }
+      for (const [name, value] of Object.entries(changes)) {
+        if (value === null) next.delete(name)
+        else next.set(name, value)
+      }
+      if (routeId) navigate({ pathname: TRACE_PATH, search: `?${next.toString()}` }, { replace })
+      else setParams(next, { replace })
+    },
+    [params, routeId, tab, navigate, setParams],
+  )
+
+  const hrefFor = useCallback(
+    (id: string) => {
+      const next = new URLSearchParams(params)
+      next.set(TRACE_PARAMS.tab, tab)
+      next.set(TRACE_PARAMS.item, id)
+      return `${TRACE_PATH}?${next.toString()}`
+    },
+    [params, tab],
+  )
+
+  const changeTab = (next: TraceTab) => {
+    setSearch('')
+    commit({ [TRACE_PARAMS.tab]: next, [TRACE_PARAMS.item]: null, [TRACE_PARAMS.result]: null }, false)
+  }
+  const changeFilters = (next: TraceFilterValues) => commit(filterChanges(next), true)
+  const clearFilters = () => {
+    setSearch('')
+    commit(filterChanges(DEFAULT_FILTERS), true)
+  }
+  const closeDetail = () => {
+    const closing = itemId
+    // Si el detalle se abrió desde esta lista, cerrar es volver atrás: así "atrás" del navegador y
+    // "Volver" del celular hacen lo mismo y no quedan entradas repetidas. Con un enlace directo no hay a dónde volver.
+    if (openedFromList && !routeId) navigate(-1)
+    else commit({ [TRACE_PARAMS.item]: null }, true)
+    if (closing) window.setTimeout(() => focusRow(closing), 0)
   }
 
-  // Calcular estadísticas. "Aprobado" es solo `Permitido`: un `Duplicado`
-  // nunca abre el portón, así que no suma como acceso aprobado.
-  const stats = useMemo(() => {
-    const total = data.length
-    const byDecision = countAccessDecisions(data)
-    const approved = byDecision.Permitido
-    const denied = byDecision.Denegado
-    const today = new Date().toISOString().slice(0, 10)
-    const todayAttempts = data.filter(d => 
-      new Date(d.createdAt).toISOString().slice(0, 10) === today
-    ).length
-    
-    return { total, approved, denied, todayAttempts }
-  }, [data])
+  // --- Rango ---
+  const { preset, from: customFrom, to: customTo } = filters.range
+  const todayKey = todayInputValue(now)
+  const resolution = useMemo(
+    () => resolveRange({ preset, from: customFrom, to: customTo }, new Date()),
+    // `todayKey` renueva "hoy" al cambiar el día sin recalcular cada minuto.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [preset, customFrom, customTo, todayKey],
+  )
+  const range = resolution.ok ? { from: resolution.from, to: resolution.to } : null
+  const rangeKey = range ? `${range.from}|${range.to}` : 'invalid'
+
+  // --- Cámaras ---
+  const camerasQuery = useQuery({ queryKey: ['cameras'], queryFn: listCameras, retry: false, staleTime: 5 * 60_000 })
+  const cameraOptions: CameraOption[] = useMemo(
+    () => (camerasQuery.data ?? []).map((camera) => ({ id: camera.id, name: camera.name || camera.location || 'Cámara sin nombre' })),
+    [camerasQuery.data],
+  )
+
+  // --- Listas (solo la de la pestaña abierta consulta) ---
+  const vehicles = useTraceFeed<AccessAttempt>({
+    queryKey: ['detections', 'attempts', rangeKey, filters.camera, filters.result, query],
+    fetchPage: (offset, limit) =>
+      listAccessAttempts({
+        decision: filters.result,
+        cameraId: filters.camera,
+        from: range?.from,
+        to: range?.to,
+        search: query,
+        limit,
+        offset,
+      }),
+    getId: attemptId,
+    getTime: attemptTime,
+    enabled: tab === 'vehicles' && range !== null,
+    probeInterval: TRACE_REFRESH_MS,
+  })
+  const alerts = useTraceFeed<AnomalyListItem>({
+    queryKey: ['anomalies', 'list', rangeKey, filters.camera, filters.result, query],
+    fetchPage: (offset, limit) =>
+      listAnomalies({
+        status: filters.result ? (filters.result as AnomalyListItem['status']) : undefined,
+        cameraId: filters.camera,
+        from: range?.from,
+        to: range?.to,
+        search: query,
+        limit,
+        offset,
+      }),
+    getId: alertId,
+    getTime: alertTime,
+    enabled: tab === 'alerts' && range !== null,
+    // Alertas se actualiza por el socket global; este refresco solo cubre la espera de la IA.
+    refetchInterval: (current) =>
+      current.state.data?.pages.some((page) => page.items.some((alert) => alert.aiStatus === 'pending')) &&
+      current.state.dataUpdateCount < ANOMALY_AI_POLL_MAX_UPDATES
+        ? ANOMALY_AI_POLL_MS
+        : false,
+  })
+  const people = useTraceFeed<PedestrianPassageListItem>({
+    queryKey: ['pedestrian-passages', 'list', rangeKey, filters.camera, filters.result],
+    fetchPage: (offset, limit) =>
+      listPedestrianPassages({
+        cameraId: filters.camera,
+        direction: filters.result === 'entry' || filters.result === 'exit' ? filters.result : undefined,
+        from: range?.from,
+        to: range?.to,
+        limit,
+        offset,
+      }),
+    getId: personId,
+    getTime: personTime,
+    enabled: tab === 'people' && range !== null,
+    probeInterval: TRACE_REFRESH_MS,
+  })
+  const feed = tab === 'vehicles' ? vehicles : tab === 'alerts' ? alerts : people
+
+  // --- Totales ---
+  const vehicleStats = useQuery({
+    queryKey: ['detections', 'stats', rangeKey],
+    queryFn: () => getAttemptStats({ from: range?.from, to: range?.to }),
+    enabled: tab === 'vehicles' && range !== null,
+    refetchInterval: TRACE_REFRESH_MS,
+    retry: false,
+  })
+  const peopleStats = useQuery({
+    queryKey: ['pedestrian-passages', 'stats', rangeKey, filters.camera],
+    queryFn: () => getPedestrianPassageStats({ from: range?.from ?? '', to: range?.to ?? '', cameraId: filters.camera || undefined }),
+    enabled: tab === 'people' && range !== null,
+    refetchInterval: TRACE_REFRESH_MS,
+    retry: false,
+  })
+  const openAlerts = useQuery({
+    queryKey: ['anomalies', 'open-count'],
+    queryFn: async () => (await listAnomalies({ status: 'open', limit: 1 })).total,
+    retry: false,
+  })
+  const openCount = openAlerts.data ?? 0
+
+  const isToday = preset === 'today'
+  const when = isToday ? ' hoy' : ''
+  // `stats.pending` no cuenta los vencidos; la lista puede traer avisos pendientes ya vencidos, que se ven como "Sin respuesta".
+  const totals: TraceTotal[] =
+    tab === 'vehicles'
+      ? [
+          { value: vehicleStats.data?.total ?? null, label: `pasos${when}` },
+          { value: vehicleStats.data?.denied ?? null, label: 'denegados', tone: 'danger' },
+          { value: vehicleStats.data?.pending ?? null, label: 'por aprobar', tone: 'warning' },
+        ]
+      : tab === 'alerts'
+        ? [
+            { value: openAlerts.data ?? null, label: 'abiertas', tone: 'warning' },
+            { value: feed.isLoading ? null : alerts.total, label: `alertas${when}` },
+          ]
+        : [
+            { value: peopleStats.data?.entries ?? null, label: `entraron${when}`, tone: 'success' },
+            { value: peopleStats.data?.exits ?? null, label: `salieron${when}`, tone: 'accent' },
+          ]
+
+  // --- Exportar (solo vehículos) ---
+  const exportVehicles = async () => {
+    if (exporting || !range) return
+    setExporting(true)
+    try {
+      const result = await listAllAttempts({ decision: filters.result, cameraId: filters.camera, from: range.from, to: range.to, search: query })
+      if (result.items.length === 0) {
+        toast.error('No hay registros para exportar con estos filtros.')
+        return
+      }
+      const csv = buildVehicleCsv(result.items, new Date())
+      saveBlobAsFile(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `vehiculos_${toLocalIsoDate(new Date())}.csv`)
+      if (result.truncated) toast.info(`Se exportaron los primeros ${result.items.length} de ${result.total}. Acota el rango para el resto.`)
+      else toast.success('Registros exportados')
+    } catch {
+      toast.error('No se pudieron exportar los registros. Inténtalo de nuevo.')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  // --- Cuerpo de la lista ---
+  // El rango por sí solo no filtra: un día sin movimiento es "vacío", no "nada coincide".
+  const isFiltered = filters.camera !== '' || filters.result !== '' || query !== ''
+  const rowLink = { replace: itemId !== null, fromList: itemId === null || openedFromList }
+  const listProps = {
+    label: LIST_LABEL[tab],
+    total: feed.total,
+    hasMore: feed.hasMore,
+    isFetchingMore: feed.isFetchingMore,
+    onMore: feed.fetchMore,
+    pendingCount: feed.pendingCount,
+    onReveal: feed.revealPending,
+    now,
+  }
+
+  let body: ReactNode
+  if (!resolution.ok) {
+    body = <TraceRangeError message={resolution.error} />
+  } else if (feed.isLoading) {
+    body = (
+      <div className="rounded-[22px] border border-hairline bg-surface shadow-card">
+        <TraceListSkeleton />
+      </div>
+    )
+  } else if (feed.isError) {
+    body = <TraceLoadError tab={tab} message={feed.error?.message} onRetry={feed.refetch} />
+  } else if (feed.rows.length === 0 && feed.pendingCount === 0) {
+    body = isFiltered ? (
+      <TraceNoResults onClear={clearFilters} />
+    ) : tab === 'people' ? (
+      <PeopleNotConfigured canConfigure={canConfigureCameras} />
+    ) : (
+      <TraceEmpty tab={tab} isToday={isToday} />
+    )
+  } else if (tab === 'vehicles') {
+    body = (
+      <TraceList
+        {...listProps}
+        rows={vehicles.rows}
+        getId={attemptId}
+        getTime={attemptTime}
+        renderRow={(attempt) => (
+          <VehicleRow attempt={attempt} now={now} href={hrefFor(attempt.id)} selected={attempt.id === itemId} {...rowLink} />
+        )}
+      />
+    )
+  } else if (tab === 'alerts') {
+    body = (
+      <TraceList
+        {...listProps}
+        rows={alerts.rows}
+        getId={alertId}
+        getTime={alertTime}
+        renderRow={(alert) => <AlertRow alert={alert} href={hrefFor(alert.id)} selected={alert.id === itemId} {...rowLink} />}
+      />
+    )
+  } else {
+    body = (
+      <TraceList
+        {...listProps}
+        rows={people.rows}
+        getId={personId}
+        getTime={personTime}
+        renderRow={(passage) => <PersonRow passage={passage} href={hrefFor(passage.id)} selected={passage.id === itemId} {...rowLink} />}
+      />
+    )
+  }
+
+  // --- Detalle ---
+  let detail: ReactNode = null
+  if (itemId) {
+    detail =
+      tab === 'vehicles' ? (
+        <VehicleDetail key={itemId} id={itemId} initial={vehicles.rows.find((row) => row.id === itemId)} onClose={closeDetail} />
+      ) : tab === 'alerts' ? (
+        <AlertDetail
+          key={itemId}
+          id={itemId}
+          initial={alerts.rows.find((row) => row.id === itemId)}
+          canResolve={canResolve}
+          onClose={closeDetail}
+        />
+      ) : (
+        <PersonDetail key={itemId} id={itemId} initial={people.rows.find((row) => row.id === itemId)} onClose={closeDetail} />
+      )
+  }
+
+  const searchLabel = SEARCH_LABEL[tab]
 
   return (
-    <div>
-      <Button plain onClick={() => navigate('/settings')} className="mb-4 text-zinc-400 hover:text-white">
-        <ChevronLeftIcon className="h-5 w-5" />
-        Volver a Configuraciones
-      </Button>
-
-      {/* Header */}
-      <header className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-3">
-          <MapIcon className="w-8 h-8 text-teal-600 dark:text-teal-400" />
-          <div>
-            <Heading>Trazabilidad de Accesos</Heading>
-            <Subheading>
-              Historial completo de intentos de acceso y detecciones
-            </Subheading>
-          </div>
+    <div className="flex flex-col gap-5 lg:gap-[22px]">
+      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+        <div className="flex items-baseline gap-3">
+          <h1 className="text-2xl font-semibold tracking-[-0.02em] text-fg lg:text-[28px]">Trazabilidad</h1>
+          <LiveIndicator stale={feed.isStale} updatedAt={feed.dataUpdatedAt} />
         </div>
-        <div className="flex gap-2">
-          <Button outline onClick={handleRefresh} disabled={isFetching}>
-            <ArrowPathIcon className={isFetching ? 'animate-spin' : ''} />
-            {isFetching ? 'Actualizando...' : 'Actualizar'}
-          </Button>
-          <Button outline onClick={() => window.dispatchEvent(new CustomEvent('traceability:export-csv'))}>
-            <DocumentArrowDownIcon />
-            Exportar
-          </Button>
+        <div className="flex w-full items-center gap-3 lg:w-auto">
+          {searchLabel ? (
+            <TraceSearch value={search} onChange={setSearch} label={searchLabel} className="flex-1 lg:w-80 lg:flex-none" />
+          ) : (
+            <span className="flex-1" />
+          )}
+          {tab === 'vehicles' ? (
+            <button
+              type="button"
+              aria-label="Exportar"
+              className={SECONDARY_BUTTON}
+              disabled={exporting || range === null}
+              onClick={() => void exportVehicles()}
+            >
+              <ArrowDownTrayIcon aria-hidden="true" className="size-[18px]" />
+              <span className="max-lg:hidden">{exporting ? 'Exportando…' : 'Exportar'}</span>
+            </button>
+          ) : null}
+          {!isDesktop ? (
+            <button type="button" aria-label="Filtros" className={`${SECONDARY_BUTTON} relative`} onClick={() => setFiltersOpen(true)}>
+              <FunnelIcon aria-hidden="true" className="size-[18px]" />
+              {hasActiveFilters(filters) ? <span aria-hidden="true" className="absolute top-2 right-2 size-2 rounded-full bg-accent" /> : null}
+            </button>
+          ) : null}
         </div>
       </header>
 
-      {/* Stats Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <StatCard
-          icon={MapIcon}
-          iconClassName="text-indigo-600 dark:text-indigo-400"
-          label="Total de Intentos"
-          value={stats.total}
-          valueClassName="text-zinc-900 dark:text-zinc-100"
-        />
-        <StatCard
-          icon={CheckCircleIcon}
-          iconClassName="text-green-600 dark:text-green-400"
-          label="Accesos Aprobados"
-          value={stats.approved}
-          valueClassName="text-green-600 dark:text-green-400"
-          footnote={shareOfTotal(stats.approved, stats.total)}
-        />
-        <StatCard
-          icon={XCircleIcon}
-          iconClassName="text-red-600 dark:text-red-400"
-          label="Accesos Denegados"
-          value={stats.denied}
-          valueClassName="text-red-600 dark:text-red-400"
-          footnote={shareOfTotal(stats.denied, stats.total)}
-        />
-        <StatCard
-          icon={ShieldExclamationIcon}
-          iconClassName="text-red-600 dark:text-red-400"
-          label="Anomalías IA"
-          value={anomalySummary?.total ?? 0}
-          valueClassName="text-red-600 dark:text-red-400"
-          footnote={isAnomaliesError ? 'No se pudieron cargar' : 'Eventos críticos detectados'}
-        />
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+        <div className="flex flex-wrap items-start gap-x-3 gap-y-3 max-lg:w-full">
+          <SegmentedControl
+            aria-label="Qué registros ver"
+            className="max-lg:w-full max-lg:*:flex-1"
+            options={[
+              { value: 'vehicles', label: 'Vehículos' },
+              {
+                value: 'alerts',
+                label: 'Alertas',
+                badge: openCount,
+                badgeLabel: openCount === 1 ? '1 abierta' : `${openCount} abiertas`,
+              },
+              { value: 'people', label: 'Personas' },
+            ]}
+            value={tab}
+            onChange={changeTab}
+          />
+          {isDesktop ? (
+            <TraceFilters tab={tab} filters={filters} cameras={cameraOptions} onChange={changeFilters} onClear={clearFilters} now={now} />
+          ) : null}
+        </div>
+        <TraceTotals totals={totals} />
       </div>
 
-      {/* Tabs */}
-      <div className="mb-6 flex overflow-x-auto border-b border-zinc-200 dark:border-zinc-800">
-        {TABS.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            aria-pressed={activeTab === tab.id}
-            onClick={() => setActiveTab(tab.id)}
-            className={`whitespace-nowrap px-4 py-2 text-sm font-medium transition-colors border-b-2 ${
-              activeTab === tab.id
-                ? 'border-teal-500 text-teal-600 dark:text-teal-400'
-                : 'border-transparent text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
+      <div className="flex flex-col gap-6 lg:flex-row lg:items-start">
+        <div className="min-w-0 flex-1">{body}</div>
+        {isDesktop ? (
+          <div className="w-[480px] shrink-0 lg:sticky lg:top-6">
+            {detail ?? (
+              <div className="flex min-h-[220px] flex-col items-center justify-center rounded-[18px] border border-dashed border-border p-6 text-center">
+                <p className="text-sm text-fg-muted">Elige un registro para ver su detalle</p>
+              </div>
+            )}
+          </div>
+        ) : (
+          detail
+        )}
       </div>
 
-      {/* Table Selection */}
-      {activeTab === 'access' && <TraceabilityTable />}
-      {activeTab === 'anomalies' && <AnomalyTable />}
-      {activeTab === 'people' && (
-        <Suspense
-          fallback={
-            <p role="status" className="py-10 text-center text-sm text-zinc-500">
-              Cargando registro de personas...
-            </p>
-          }
-        >
-          <PedestrianPassageTable />
-        </Suspense>
-      )}
+      {!isDesktop ? (
+        <TraceFilterSheet
+          open={filtersOpen}
+          onClose={() => setFiltersOpen(false)}
+          tab={tab}
+          filters={filters}
+          cameras={cameraOptions}
+          onChange={changeFilters}
+          onClear={clearFilters}
+          now={now}
+        />
+      ) : null}
     </div>
   )
 }

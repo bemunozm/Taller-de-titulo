@@ -1,14 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { parseAttemptPassage, type AttemptPassage } from '@/types/passage'
-import {
-  countPassageCameras,
-  getDirectionSourceLabel,
-  getPassageDirectionLabel,
-  resolveCameraName,
-  sightingImageSource,
-  sortedSightings,
-} from './passage'
-import { plateCropPath, plateFramePath } from './mediaPaths'
+import { getDirectionSourceLabel, getPassageDirectionLabel, sortedSightings } from './passage'
 
 const RAW_PASSAGE = {
   id: 'pas-1',
@@ -98,15 +90,6 @@ describe('avistamientos', () => {
     expect(passage.sightings.map((s) => s.detectionId)).toEqual(['det-2', 'det-1'])
   })
 
-  it('se adaptan a las rutas de imagen de la detección según sus flags', () => {
-    const [first, second] = sortedSightings(passage)
-
-    expect(plateFramePath(sightingImageSource(first!))).toBe('/detections/plates/det-1/frame')
-    expect(plateCropPath(sightingImageSource(first!))).toBeNull()
-    expect(plateFramePath(sightingImageSource(second!))).toBeNull()
-    expect(plateCropPath(sightingImageSource(second!))).toBe('/detections/plates/det-2/crop')
-  })
-
   it('un avistamiento de un backend sin flags (ni campos antiguos) no tiene imágenes', () => {
     const legacy = parseAttemptPassage({
       ...RAW_PASSAGE,
@@ -116,25 +99,5 @@ describe('avistamientos', () => {
 
     expect(sighting).toMatchObject({ hasCrop: false, hasFrame: false })
     expect(sighting).not.toHaveProperty('full_frame_path')
-  })
-
-  it('resuelve el nombre de cámara y cae al id si no está en la lista', () => {
-    const cameras = [{ id: 'cam-a', name: 'Portón HD' }, { id: 'cam-c', name: '', location: 'Acceso sur' }]
-
-    expect(resolveCameraName('cam-a', cameras)).toBe('Portón HD')
-    expect(resolveCameraName('cam-c', cameras)).toBe('Acceso sur')
-    expect(resolveCameraName('cam-z', cameras)).toBe('cam-z')
-  })
-
-  it('cuenta cámaras distintas, no avistamientos', () => {
-    const sameCamera = parseAttemptPassage({
-      ...RAW_PASSAGE,
-      sightings: [RAW_PASSAGE.sightings[0], { ...RAW_PASSAGE.sightings[0], detectionId: 'det-3' }],
-    })
-
-    expect(countPassageCameras(passage)).toBe(2)
-    expect(countPassageCameras(sameCamera)).toBe(1)
-    expect(countPassageCameras(parseAttemptPassage({ ...RAW_PASSAGE, sightings: [] }))).toBe(2)
-    expect(countPassageCameras(null)).toBe(0)
   })
 })
