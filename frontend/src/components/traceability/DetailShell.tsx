@@ -1,5 +1,6 @@
 import * as Headless from '@headlessui/react'
 import { ChevronLeftIcon, XMarkIcon } from '@heroicons/react/24/outline'
+import clsx from 'clsx'
 import { useEffect, useRef, type ReactNode } from 'react'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
 
@@ -13,6 +14,8 @@ interface DetailShellProps {
   lead?: ReactNode
   /** Acciones: en PC van bajo el encabezado; en celular, en una barra fija al pie. */
   actions?: ReactNode
+  /** Celular: la página entra desde la derecha (con "reducir movimiento", solo un fundido). */
+  slideIn?: boolean
   children?: ReactNode
 }
 
@@ -24,7 +27,7 @@ const CLOSE_BUTTON =
  * junto a la lista (el contenedor lo fija con `sticky`); en celular, una
  * página completa con botón "Volver" y las acciones fijas abajo.
  */
-export function DetailShell({ label, onClose, evidence, lead, actions, children }: DetailShellProps) {
+export function DetailShell({ label, onClose, evidence, lead, actions, slideIn = false, children }: DetailShellProps) {
   const isDesktop = useIsDesktop()
   const panelRef = useRef<HTMLElement | null>(null)
 
@@ -58,7 +61,9 @@ export function DetailShell({ label, onClose, evidence, lead, actions, children 
 
   return (
     <Headless.Dialog open onClose={onClose} className="relative z-50">
-      <Headless.DialogPanel className="fixed inset-0 flex flex-col bg-bg">
+      <Headless.DialogPanel
+        className={clsx('fixed inset-0 flex flex-col bg-bg', slideIn && 'animate-page-in motion-reduce:animate-camera-fade')}
+      >
         <header className="flex min-h-14 shrink-0 items-center gap-1 border-b border-hairline bg-surface px-2 pt-[env(safe-area-inset-top)]">
           <button
             type="button"

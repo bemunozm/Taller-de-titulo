@@ -706,6 +706,83 @@ export const vehicleSchema = z.object({
 
 export type Vehicle = z.infer<typeof vehicleSchema>
 
+// Vista de vehículos (`GET /vehicles` paginado): suma el último paso, la casa del
+// propietario y si hay una visita vigente. Los valores por defecto toleran servidores
+// anteriores a esos campos.
+export const VEHICLE_PASSAGE_DIRECTIONS = ['entry', 'exit', 'unknown'] as const
+export type VehiclePassageDirection = (typeof VEHICLE_PASSAGE_DIRECTIONS)[number]
+const vehiclePassageDirectionSchema = z.enum(VEHICLE_PASSAGE_DIRECTIONS).catch('unknown')
+
+export const vehicleLastPassageSchema = z.object({
+    at: z.string(),
+    direction: vehiclePassageDirectionSchema,
+})
+export type VehicleLastPassage = z.infer<typeof vehicleLastPassageSchema>
+
+export const vehicleViewSchema = vehicleSchema.extend({
+    // Solo `{ id, name }`: quien tiene `users.update` recibe el usuario completo y la vista no lo usa.
+    owner: z.object({ id: z.string(), name: z.string() }).nullable().optional(),
+    ownerId: z.string().nullable().optional(),
+    lastPassage: vehicleLastPassageSchema.nullable().default(null),
+    household: z.string().nullable().default(null),
+    hasActiveVisit: z.boolean().default(false),
+})
+export type VehicleView = z.infer<typeof vehicleViewSchema>
+
+export const vehicleListSchema = z.object({
+    items: z.array(vehicleViewSchema),
+    total: z.number().int().nonnegative(),
+})
+export type VehicleList = z.infer<typeof vehicleListSchema>
+
+export const vehicleStatsSchema = z.object({
+    total: z.number().int().nonnegative(),
+    residents: z.number().int().nonnegative(),
+    visits: z.number().int().nonnegative(),
+    service: z.number().int().nonnegative(),
+    inactive: z.number().int().nonnegative(),
+})
+export type VehicleStats = z.infer<typeof vehicleStatsSchema>
+
+/** `activeVisit` solo llega a quien ve todo el condominio. */
+export const vehicleDetailSchema = vehicleViewSchema.extend({
+    activeVisit: z
+        .object({ id: z.string(), visitorName: z.string(), validUntil: z.string() })
+        .nullable()
+        .optional(),
+})
+export type VehicleDetail = z.infer<typeof vehicleDetailSchema>
+
+export const vehiclePassageSchema = z.object({
+    attemptId: z.string(),
+    at: z.string(),
+    direction: vehiclePassageDirectionSchema,
+    cameraName: z.string().nullable().default(null),
+    decision: z.string(),
+})
+export type VehiclePassage = z.infer<typeof vehiclePassageSchema>
+
+export const vehiclePassagesSchema = z.object({
+    items: z.array(vehiclePassageSchema),
+    last30Days: z.number().int().nonnegative(),
+})
+export type VehiclePassages = z.infer<typeof vehiclePassagesSchema>
+
+export const VEHICLE_GROUPS = ['residents', 'visits', 'service'] as const
+export type VehicleGroup = (typeof VEHICLE_GROUPS)[number]
+export const VEHICLE_SORTS = ['activity', 'plate', 'recent'] as const
+export type VehicleSort = (typeof VEHICLE_SORTS)[number]
+
+/** Query de `GET /vehicles`: un parámetro vacío o desconocido es un 400, así que solo viajan los presentes. */
+export interface ListVehiclesParams {
+    limit?: number
+    offset?: number
+    search?: string
+    group?: VehicleGroup
+    active?: boolean
+    sort?: VehicleSort
+}
+
 // P5.C: `vehicleType` es solo la carrocería (descriptivo); `accessLevel` es lo
 // único que decide el portón. El backend rechaza (400) cualquier otro literal.
 export const VEHICLE_TYPES = ['auto', 'camioneta', 'moto', 'camion', 'otro'] as const
@@ -719,7 +796,9 @@ export type VehicleAccessLevel = z.infer<typeof vehicleAccessLevelSchema>
 export const createVehicleSchema = z.object({
     plate: z.string()
         .min(1, 'La patente es requerida')
-        .max(16)
+        // El servidor normaliza y exige entre 2 y 16 letras o números (no un formato chileno).
+        .min(2, 'La patente debe tener entre 2 y 16 letras o números')
+        .max(16, 'La patente debe tener entre 2 y 16 letras o números')
         .regex(/^[A-Z0-9]+$/, 'La patente solo puede contener letras y números')
         .transform(val => val.toUpperCase()),
     brand: z.string().max(128).optional(),

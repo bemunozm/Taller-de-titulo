@@ -11,6 +11,10 @@ export interface SegmentedControlOption<T extends string> {
   badge?: number
   /** Cómo se lee el contador, p. ej. "2 abiertas"; por defecto, el número. */
   badgeLabel?: string
+  /** Total del segmento en gris junto al texto (p. ej. "Residentes 38"); no pide atención como `badge`. */
+  count?: number
+  /** No se puede elegir (se ve atenuada); el segmento sigue en el grupo para que se entienda qué falta. */
+  disabled?: boolean
 }
 
 interface SegmentedControlProps<T extends string> {
@@ -19,6 +23,8 @@ interface SegmentedControlProps<T extends string> {
   onChange: (value: T) => void
   /** Nombre accesible del grupo, p. ej. "Modo de visualización". */
   'aria-label': string
+  /** Id del texto que explica el grupo (p. ej. la frase de qué hace cada opción). */
+  'aria-describedby'?: string
   className?: string
 }
 
@@ -31,12 +37,14 @@ export function SegmentedControl<T extends string>({
   value,
   onChange,
   'aria-label': ariaLabel,
+  'aria-describedby': ariaDescribedBy,
   className,
 }: SegmentedControlProps<T>) {
   return (
     <div
       role="group"
       aria-label={ariaLabel}
+      aria-describedby={ariaDescribedBy}
       className={clsx('inline-flex gap-0.5 rounded-[10px] bg-surface-2 p-[3px]', className)}
     >
       {options.map((option) => {
@@ -48,12 +56,15 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             type="button"
             aria-pressed={isSelected}
+            disabled={option.disabled}
             aria-label={
               option.badge
                 ? `${option.label}, ${option.badgeLabel ?? option.badge}`
-                : option.compactLabel
-                  ? option.label
-                  : undefined
+                : option.count !== undefined
+                  ? `${option.label}, ${option.count}`
+                  : option.compactLabel
+                    ? option.label
+                    : undefined
             }
             onClick={() => onChange(option.value)}
             className={clsx(
@@ -61,6 +72,7 @@ export function SegmentedControl<T extends string>({
               'inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-3.5 text-sm sm:min-h-[38px]',
               'transition-[background-color,color,box-shadow,transform] duration-150 ease-(--ease-out) active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100',
               'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+              'disabled:opacity-45 disabled:active:scale-100',
               isSelected
                 ? 'bg-surface font-semibold text-fg shadow-[0_1px_2px_rgba(4,10,18,0.25)]'
                 : 'font-medium text-fg-muted pointer-fine:hover:text-fg',
@@ -75,6 +87,14 @@ export function SegmentedControl<T extends string>({
             ) : (
               option.label
             )}
+            {option.count !== undefined ? (
+              <span
+                aria-hidden="true"
+                className="min-w-5 rounded-full bg-surface-2 px-1.5 py-px text-center text-xs font-semibold text-fg-muted tabular-nums max-lg:hidden"
+              >
+                {option.count}
+              </span>
+            ) : null}
             {option.badge ? (
               <span
                 aria-hidden="true"

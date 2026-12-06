@@ -21,7 +21,17 @@ export const TRACE_PARAMS = {
   to: 'to',
   camera: 'camera',
   result: 'result',
+  /** Búsqueda inicial (p. ej. la patente desde Vehículos); se usa al abrir y se quita de la URL. */
+  query: 'q',
 } as const
+
+/** Longitud máxima de la búsqueda: la misma que acepta el servidor. */
+export const TRACE_QUERY_MAX_LENGTH = 100
+
+/** Búsqueda inicial de `?q=`; vacía si no viene. */
+export function readInitialQuery(params: URLSearchParams): string {
+  return (params.get(TRACE_PARAMS.query) ?? '').trim().slice(0, TRACE_QUERY_MAX_LENGTH)
+}
 
 // Valores antiguos de `?tab=` (enlaces guardados y rutas de las notificaciones).
 const LEGACY_TABS: Readonly<Record<string, TraceTab>> = {

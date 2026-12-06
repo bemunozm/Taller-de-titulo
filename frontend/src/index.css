@@ -121,6 +121,50 @@
     }
   }
 
+  /*
+   * Detalle de un vehículo: en PC el panel entra con opacidad y 8 px de desplazamiento lateral; en
+   * celular la página entra desde la derecha. Usan `translate` (no `transform`) para no pisar otros
+   * transforms. Con "reducir movimiento" se usa solo `camera-fade`.
+   */
+  --animate-panel-in: panel-in 200ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  --animate-page-in: page-in 260ms cubic-bezier(0.32, 0.72, 0, 1) both;
+
+  @keyframes panel-in {
+    from {
+      opacity: 0;
+      translate: 8px 0;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  /* Campo de patente: cada carácter (y el visto de "Formato chileno") entra con opacidad y escala de 0,9 a 1. */
+  --animate-char-in: char-in 100ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes char-in {
+    from {
+      opacity: 0;
+      scale: 0.9;
+    }
+    to {
+      opacity: 1;
+      scale: 1;
+    }
+  }
+
+  @keyframes page-in {
+    from {
+      opacity: 0;
+      translate: 24px 0;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
   /* Escáner QR: línea que barre el marco, hoja que sube y cuenta atrás del registro. */
   --animate-scan-sweep: scan-sweep 2400ms cubic-bezier(0.77, 0, 0.175, 1) infinite alternate;
   --animate-sheet-in: sheet-in 220ms cubic-bezier(0.23, 1, 0.32, 1) both;

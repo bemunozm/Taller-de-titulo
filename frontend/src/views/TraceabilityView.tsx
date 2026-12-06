@@ -1,6 +1,6 @@
 import { ArrowDownTrayIcon, FunnelIcon } from '@heroicons/react/24/outline'
 import { useQuery } from '@tanstack/react-query'
-import { useCallback, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { toast } from 'react-toastify'
 import { listCameras } from '@/api/CameraAPI'
@@ -41,6 +41,7 @@ import {
   hasActiveFilters,
   parseTab,
   readFilters,
+  readInitialQuery,
   TRACE_PARAMS,
   type TraceFilters as TraceFilterValues,
   type TraceTab,
@@ -111,7 +112,8 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
   const openedFromList = (location.state as OpenedFromList | null)?.traceOpened === true
   const filters = useMemo(() => readFilters(params, tab), [params, tab])
 
-  const [search, setSearch] = useState('')
+  // `?q=` (p. ej. la patente desde Vehículos) es solo la búsqueda de partida: se toma una vez.
+  const [search, setSearch] = useState(() => readInitialQuery(params))
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [exporting, setExporting] = useState(false)
   const debouncedSearch = useDebouncedValue(search.trim(), SEARCH_DEBOUNCE_MS)
@@ -138,6 +140,14 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
     },
     [params, routeId, tab, navigate, setParams],
   )
+
+  // Una vez tomada la búsqueda inicial se quita de la URL: si no, recargar la volvería a aplicar aunque se haya borrado.
+  const hasInitialQuery = params.has(TRACE_PARAMS.query)
+  useEffect(() => {
+    if (hasInitialQuery) commit({ [TRACE_PARAMS.query]: null }, true)
+    // Solo al abrir con `?q=`: `commit` cambia con cada parámetro y no debe volver a disparar el efecto.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasInitialQuery])
 
   const hrefFor = useCallback(
     (id: string) => {

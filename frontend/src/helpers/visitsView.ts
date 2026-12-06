@@ -145,6 +145,11 @@ export function formatChileanPlate(value: string): string {
   return `${plate.slice(0, 2)}·${plate.slice(2, 4)}·${plate.slice(4, 6)}`
 }
 
+/** Patente de auto chilena: 4 letras y 2 números (actual) o 2 letras y 4 números (antigua). */
+export function isChileanCarPlate(value: string): boolean {
+  return /^(?:[A-Z]{4}\d{2}|[A-Z]{2}\d{4})$/.test(normalizePlate(value))
+}
+
 /** Hasta dos iniciales del nombre; vacío si no hay letras. */
 export function getInitials(name: string): string {
   const words = name.trim().split(/\s+/).filter(Boolean)

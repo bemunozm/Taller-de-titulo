@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { filterChanges, hasActiveFilters, parseTab, readFilters } from './traceUrl'
+import { filterChanges, hasActiveFilters, parseTab, readFilters, readInitialQuery } from './traceUrl'
+
+describe('readInitialQuery', () => {
+  it('lee ?q= recortado y sin pasar de 100 caracteres', () => {
+    expect(readInitialQuery(new URLSearchParams('tab=vehicles&q=%20KJTR42%20'))).toBe('KJTR42')
+    expect(readInitialQuery(new URLSearchParams(`q=${'a'.repeat(150)}`))).toHaveLength(100)
+  })
+
+  it('sin ?q= es vacía', () => {
+    expect(readInitialQuery(new URLSearchParams('tab=vehicles'))).toBe('')
+  })
+})
 
 describe('parseTab', () => {
   it('acepta las pestañas nuevas', () => {
