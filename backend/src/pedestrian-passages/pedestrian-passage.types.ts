@@ -37,16 +37,18 @@ export interface PedestrianPassageListItem {
   direction: PassageDirection;
   /** ISO 8601 en UTC (instante del cruce). */
   crossedAt: string;
+  /**
+   * Hay foto (clave de R2 o base64 heredado). La imagen NO viaja acá (ni
+   * base64 ni la clave): se pide a `GET /pedestrian-passages/:id/snapshot`.
+   */
+  hasSnapshot: boolean;
 }
 
 /**
- * `GET /pedestrian-passages/:id`: el item más `hasSnapshot`. La imagen NO viaja
- * acá (ni base64 ni la clave de R2): se pide a
- * `GET /pedestrian-passages/:id/snapshot`.
+ * `GET /pedestrian-passages/:id`: igual que un item del listado (también
+ * trae `hasSnapshot`).
  */
-export interface PedestrianPassageDetail extends PedestrianPassageListItem {
-  hasSnapshot: boolean;
-}
+export type PedestrianPassageDetail = PedestrianPassageListItem;
 
 /** Resultado de `GET /pedestrian-passages`: página y total filtrado. */
 export interface PedestrianPassagePage {

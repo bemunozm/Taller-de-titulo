@@ -47,6 +47,7 @@ import type { UpdateAnomalyStatusDto } from './dto/update-anomaly-status.dto';
 import { MediaService, type MediaImage } from '../storage/media.service';
 import { decodeOptionalJpegBase64 } from '../storage/jpeg-image';
 import { anomalySnapshotKey } from '../storage/object-keys';
+import { loadSnapshotPresence } from '../storage/snapshot-presence';
 
 /**
  * Tipos de anomalía que emite el Guardián. Lista blanca en la ingesta: el
@@ -129,7 +130,11 @@ const ANOMALY_SUMMARY_SELECT: FindOptionsSelect<AnomalyEvent> = {
 
 /** Resultado de `GET /anomalies`: página de anomalías (sin foto) y total filtrado. */
 /** Una anomalía del listado, con el nombre actual de su cámara. */
-export type AnomalyListItem = AnomalyEvent & { cameraName: string | null };
+export type AnomalyListItem = AnomalyEvent & {
+  cameraName: string | null;
+  /** Hay foto (clave de R2 o base64 heredado); la imagen no viaja en el listado. */
+  hasSnapshot: boolean;
+};
 
 export interface AnomalyPage {
   items: AnomalyListItem[];
@@ -408,14 +413,22 @@ export class AnomaliesService
       ),
       skip: query.offset ?? 0,
     });
-    const names = await loadCameraNames(
-      this.cameraRepository,
-      items.map((item) => item.cameraId),
-    );
+    const [names, withSnapshot] = await Promise.all([
+      loadCameraNames(
+        this.cameraRepository,
+        items.map((item) => item.cameraId),
+      ),
+      // Consulta auxiliar solo por id: no se lee el base64 heredado.
+      loadSnapshotPresence(
+        this.anomaliesRepository,
+        items.map((item) => item.id),
+      ),
+    ]);
     return {
       items: items.map((item) => ({
         ...item,
         cameraName: names.get(item.cameraId) ?? null,
+        hasSnapshot: withSnapshot.has(item.id),
       })),
       total,
     };
