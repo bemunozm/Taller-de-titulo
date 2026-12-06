@@ -9,6 +9,7 @@ import { useVisitPermissions } from '@/hooks/useVisitPermissions'
 import { useVisitQrActions } from '@/hooks/useVisitQrActions'
 import type { Visit } from '@/types/index'
 import { PASS_MUTED_TEXT_CLASS, VisitPass } from './VisitPass'
+import { PassShortCode } from './PassShortCode'
 import { VisitQr } from './VisitQr'
 import { BRAND_BUTTON_FIT, DANGER_TEXT_BUTTON, SECONDARY_BUTTON, TEXT_BUTTON } from './visitButtonStyles'
 
@@ -70,6 +71,7 @@ function PassSheetContent({ visit, onClose, onEdit, onCancel }: PassSheetContent
   const { qrRef, isBusy, download, share } = useVisitQrActions({
     filename: `visita-${visit.id.slice(0, 8)}`,
     shareText: `Pase de visita para ${visit.visitorName}. Muéstralo en la entrada.`,
+    shortCode: visit.shortCode,
   })
 
   const canEdit = canUpdate && canEditVisit(facts.status)
@@ -108,6 +110,7 @@ function PassSheetContent({ visit, onClose, onEdit, onCancel }: PassSheetContent
           hasQr ? (
             <div className="flex flex-col items-center gap-2.5">
               <VisitQr ref={qrRef} value={visit.qrCode} size={204} className="rounded-2xl" />
+              {visit.shortCode ? <PassShortCode code={visit.shortCode} /> : null}
               <p className={`text-center text-[13px] ${PASS_MUTED_TEXT_CLASS}`}>
                 Lo muestra en el tótem de la entrada o al conserje.
                 {visit.type === 'vehicular' ? (

@@ -156,7 +156,9 @@ class EvaluatingQb<T> {
       'leftJoin',
       'addSelect',
       'orderBy',
+      'addOrderBy',
       'take',
+      'skip',
       'update',
       'set',
     ]) {
@@ -209,6 +211,10 @@ class EvaluatingQb<T> {
   }
   getMany() {
     return Promise.resolve(this.rows.filter((r) => this.matches(r)));
+  }
+  getManyAndCount() {
+    const rows = this.rows.filter((r) => this.matches(r));
+    return Promise.resolve([rows, rows.length] as [T[], number]);
   }
   execute() {
     return Promise.resolve({ affected: 0 });
@@ -311,7 +317,20 @@ async function buildApp() {
             ),
         },
       },
-      { provide: getRepositoryToken(Camera), useValue: {} },
+      {
+        provide: getRepositoryToken(Camera),
+        // Las cámaras se guardan por `mountPath` ('cam-a') en estas lecturas.
+        useValue: {
+          find: () =>
+            Promise.resolve([
+              {
+                id: 'cccccccc-0000-4000-8000-00000000000c',
+                name: 'Portón principal',
+                mountPath: 'cam-a',
+              },
+            ]),
+        },
+      },
       {
         provide: getRepositoryToken(User),
         useValue: {
@@ -575,13 +594,18 @@ describe('Imágenes de detecciones por HTTP (guards reales)', () => {
 
     it('GET /detections/plates/attempts: detección embebida con flags y sightings con flags', async () => {
       const response = await get('/plates/attempts', 'conserje-a').expect(200);
-      const rows = response.body as Array<{
-        detection: Record<string, unknown>;
-        passage: { sightings: Array<Record<string, unknown>> };
-      }>;
+      const { items: rows, total } = response.body as {
+        items: Array<{
+          detection: Record<string, unknown>;
+          passage: { sightings: Array<Record<string, unknown>> };
+        }>;
+        total: number;
+      };
 
       expect(rows.length).toBeGreaterThan(0);
+      expect(total).toBe(rows.length);
       expect(rows[0].detection).toHaveProperty('hasCrop');
+      expect(rows[0].detection.cameraName).toBe('Portón principal');
       expect(rows[0].detection).toHaveProperty('hasFrame');
       expect(rows[0].passage.sightings[0]).toMatchObject({
         hasCrop: true,

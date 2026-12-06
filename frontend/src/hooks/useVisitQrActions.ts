@@ -1,12 +1,15 @@
 import { useCallback, useRef, useState, type RefObject } from 'react'
 import { toast } from 'react-toastify'
 import { svgToPngBlob } from '@/components/visits/visitQrImage'
+import { formatShortCode } from '@/helpers/shortCode'
 
 interface UseVisitQrActionsOptions {
   /** Nombre del archivo sin extensión, p. ej. `visita-maria-gonzalez`. */
   filename: string
   /** Texto que acompaña la imagen al compartir. */
   shareText: string
+  /** Código corto del pase: se dibuja bajo el QR de la imagen y se suma al texto de compartir. */
+  shortCode?: string | null
 }
 
 interface VisitQrActions {
@@ -51,10 +54,12 @@ async function copyImage(blob: Blob): Promise<boolean> {
  * archivo; si el dispositivo no puede, copia la imagen al portapapeles y, en
  * último caso, la descarga. Los avisos son toasts, nunca `alert()`.
  */
-export function useVisitQrActions({ filename, shareText }: UseVisitQrActionsOptions): VisitQrActions {
+export function useVisitQrActions({ filename, shareText, shortCode }: UseVisitQrActionsOptions): VisitQrActions {
   const qrRef = useRef<SVGSVGElement | null>(null)
   const [isBusy, setIsBusy] = useState(false)
   const file = `${filename}.png`
+  const groupedCode = shortCode ? formatShortCode(shortCode) : ''
+  const fullShareText = groupedCode ? `${shareText} Código: ${groupedCode}` : shareText
 
   const buildImage = useCallback(async (): Promise<Blob | null> => {
     const svg = qrRef.current
@@ -63,12 +68,12 @@ export function useVisitQrActions({ filename, shareText }: UseVisitQrActionsOpti
       return null
     }
     try {
-      return await svgToPngBlob(svg)
+      return await svgToPngBlob(svg, undefined, groupedCode || undefined)
     } catch {
       toast.error('No pudimos preparar la imagen del código. Inténtalo de nuevo.')
       return null
     }
-  }, [])
+  }, [groupedCode])
 
   const download = useCallback(async () => {
     setIsBusy(true)
@@ -91,7 +96,7 @@ export function useVisitQrActions({ filename, shareText }: UseVisitQrActionsOpti
       const image = new File([blob], file, { type: 'image/png' })
       if (typeof navigator.share === 'function' && navigator.canShare?.({ files: [image] })) {
         try {
-          await navigator.share({ title: SHARE_TITLE, text: shareText, files: [image] })
+          await navigator.share({ title: SHARE_TITLE, text: fullShareText, files: [image] })
           return
         } catch (error) {
           // AbortError: la persona cerró la hoja de compartir; no es un fallo.
@@ -109,7 +114,7 @@ export function useVisitQrActions({ filename, shareText }: UseVisitQrActionsOpti
     } finally {
       setIsBusy(false)
     }
-  }, [buildImage, file, shareText])
+  }, [buildImage, file, fullShareText])
 
   return { qrRef, isBusy, download, share }
 }

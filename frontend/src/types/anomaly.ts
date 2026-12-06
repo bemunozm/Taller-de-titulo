@@ -23,6 +23,8 @@ const baseShape = {
   id: z.string().min(1),
   organizationId: z.string().nullish().catch(null),
   cameraId: z.string().catch(''),
+  // Nombre de la cámara que resuelve el servidor; `null` si ya no existe.
+  cameraName: z.string().nullish().catch(null),
   anomalyType: z.string().catch(''),
   confidence: z.number().finite().catch(0),
   durationSeconds: z.number().nullish().catch(null),

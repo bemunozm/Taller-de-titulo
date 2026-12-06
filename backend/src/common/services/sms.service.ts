@@ -68,8 +68,10 @@ export class SmsService {
     visitorName: string;
     qrDataUrl: string;
     visitId: string;
+    /** Código corto escrito (respaldo del QR); opcional. */
+    shortCode?: string | null;
   }): Promise<boolean> {
-    const { phone, visitorName, qrDataUrl, visitId } = params;
+    const { phone, visitorName, qrDataUrl, visitId, shortCode } = params;
 
     if (!this.enabled) {
       this.logger.debug(
@@ -91,7 +93,11 @@ export class SmsService {
 
       // En producción, aquí usarías una API real de SMS (Twilio, AWS SNS, etc.)
       // Para desarrollo, Mailtrap permite simular SMS enviando emails
-      const message = this.generateSMSMessageTemplate(visitorName, visitId);
+      const message = this.generateSMSMessageTemplate(
+        visitorName,
+        visitId,
+        shortCode ?? null,
+      );
 
       // Simular SMS mediante email a Mailtrap
       // En producción, esto se reemplazaría con una API de SMS real
@@ -159,7 +165,15 @@ export class SmsService {
   private generateSMSMessageTemplate(
     visitorName: string,
     visitId: string,
+    shortCode: string | null = null,
   ): string {
+    // Código corto en bloques de 4 (`K7M2-X9PQ`), escapado como todo lo demás.
+    const safeShortCode = shortCode
+      ? escapeHtml(`${shortCode.slice(0, 4)}-${shortCode.slice(4)}`)
+      : null;
+    const shortCodeBlock = safeShortCode
+      ? `<p style="color: #666; margin: 15px 0 0 0; font-size: 14px;">¿No puedes mostrar el QR? Dicta o escribe este código: <strong style="font-size: 18px; letter-spacing: 2px;">${safeShortCode}</strong></p>`
+      : '';
     // Escapados: el nombre lo dicta el visitante por voz.
     const frontendUrl = safeHttpUrl(
       this.configService.get<string>('FRONTEND_URL') || 'http://localhost:5173',
@@ -284,6 +298,7 @@ export class SmsService {
                 Escanea este código QR al salir
               </p>
               <img src="cid:qr-code" alt="QR Code" class="qr-code" />
+              ${shortCodeBlock}
             </div>
             
             <div class="instructions">

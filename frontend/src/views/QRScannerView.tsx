@@ -1,480 +1,285 @@
-import { useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { toast } from 'react-toastify'
-import { getVisitByQRCode, checkInVisit, checkOutVisit } from '@/api/VisitAPI'
-import type { Visit } from '@/types/index'
-import { QRScanner } from '@/components/visits/QRScanner'
-import { ErrorBoundary } from '@/components/ErrorBoundary'
-import { Button } from '@/components/ui/Button'
-import { Badge } from '@/components/ui/Badge'
-import { Heading, Subheading } from '@/components/ui/Heading'
-import {
-  QrCodeIcon,
-  CheckCircleIcon,
-  XCircleIcon,
-  ClockIcon,
-  UserIcon,
-  TruckIcon,
-  ArrowPathIcon,
-  ExclamationTriangleIcon,
-  InformationCircleIcon,
-} from '@heroicons/react/24/outline'
-import { formatDateTime } from '@/helpers/index'
-import { visibleUserEmail } from '@/helpers/userDisplay'
-import {
-  getVisitPlate,
-  getVisitScanState,
-  getVisitStatusColor,
-  getVisitStatusLabel,
-  type VisitScanSeverity,
-  type VisitScanValidation,
-} from '@/helpers/visitStatus'
+import { ClockIcon, PencilSquareIcon, XMarkIcon } from '@heroicons/react/24/outline'
+import clsx from 'clsx'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { ManualCodeEntry } from '@/components/scanner/ManualCodeEntry'
+import { RecentChecks } from '@/components/scanner/RecentChecks'
+import { ScanRegistered } from '@/components/scanner/ScanRegistered'
+import { ScanResult } from '@/components/scanner/ScanResult'
+import { ScannerStage } from '@/components/scanner/ScannerStage'
+import { STAGE_ICON_BUTTON } from '@/components/scanner/scannerStyles'
+import { PAGE_PADDING_Y_DESKTOP_PX } from '@/components/shell/PageContainer'
+import { reticleToneFor } from '@/hooks/qrScannerMachine'
+import { useAvailableArea } from '@/hooks/useAvailableArea'
+import { useIsDesktop } from '@/hooks/useMediaQuery'
+import { useQrScanner, type QrScanner } from '@/hooks/useQrScanner'
 
-const scanAlertStyles: Record<
-  VisitScanSeverity,
-  { container: string; title: string; description: string; icon: string }
-> = {
-  error: {
-    container: 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800',
-    title: 'text-red-900 dark:text-red-100',
-    description: 'text-red-700 dark:text-red-300',
-    icon: 'text-red-600 dark:text-red-400',
-  },
-  warning: {
-    container: 'bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800',
-    title: 'text-amber-900 dark:text-amber-100',
-    description: 'text-amber-700 dark:text-amber-300',
-    icon: 'text-amber-600 dark:text-amber-400',
-  },
-  info: {
-    container: 'bg-blue-50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800',
-    title: 'text-blue-900 dark:text-blue-100',
-    description: 'text-blue-700 dark:text-blue-300',
-    icon: 'text-blue-600 dark:text-blue-400',
-  },
-}
+/** Alto de la barra inferior del shell en celular (px): el visor llega hasta ella. */
+const MOBILE_TAB_BAR_PX = 76
+/** Ancho del panel de la derecha en escritorio (px). */
+const DESKTOP_PANEL_WIDTH_PX = 460
+/** Mínimo para que el visor no quede aplastado en una ventana muy baja. */
+const MIN_STAGE_HEIGHT_PX = 360
+/** Cuántos registros caben en el panel de escritorio sin recortar la lista. */
+const DESKTOP_RECENT_LIMIT = 8
 
-const scanAlertIcons = {
-  error: XCircleIcon,
-  warning: ExclamationTriangleIcon,
-  info: InformationCircleIcon,
-} satisfies Record<VisitScanSeverity, typeof XCircleIcon>
+const CLOSE_BUTTON_CLASS =
+  'flex size-11 items-center justify-center rounded-xl text-fg-muted transition-[background-color,color,scale] duration-150 ease-(--ease-out) active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent pointer-fine:hover:bg-surface-2 pointer-fine:hover:text-fg motion-reduce:transition-none'
 
-interface ScanStatusAlertProps {
-  validation: VisitScanValidation
-}
+/**
+ * Escáner de portería. La cámara parte sola y queda encendida; cada lectura
+ * responde una pregunta, ¿puede entrar?, y registrar la entrada o salida es un
+ * toque. PC: visor grande y un panel de 460px con el resultado y los últimos
+ * registros. Celular: visor a pantalla completa y una hoja inferior.
+ *
+ * Todo el estado vive en `useQrScanner`; esta vista solo lo reparte.
+ *
+ * Celular, a sangre: el contenedor de página del shell (`PageContainer`) pone
+ * `--layout-gutter` a los lados y `py-6`. El visor los cancela con márgenes
+ * negativos propios (solo bajo `lg`), sin tocar el contenedor; su alto lo mide
+ * `useAvailableArea` hasta la barra inferior, igual que el visor de Cámaras.
+ */
+export function QRScannerView() {
+  const isDesktop = useIsDesktop()
+  const areaRef = useRef<HTMLDivElement | null>(null)
+  const safeAreaRef = useRef<HTMLDivElement | null>(null)
+  const readerRef = useRef<HTMLDivElement | null>(null)
+  const [recentOpen, setRecentOpen] = useState(false)
+  const scanner = useQrScanner({ containerRef: readerRef })
 
-function ScanStatusAlert({ validation }: ScanStatusAlertProps) {
-  const styles = scanAlertStyles[validation.type]
-  const Icon = scanAlertIcons[validation.type]
+  const area = useAvailableArea(areaRef, {
+    enabled: true,
+    bottomReserve: isDesktop ? PAGE_PADDING_Y_DESKTOP_PX : MOBILE_TAB_BAR_PX,
+    reserveRef: safeAreaRef,
+    remeasureKey: isDesktop,
+  })
+  const height = area.height > 0 ? Math.max(area.height, MIN_STAGE_HEIGHT_PX) : undefined
+
+  const { stage, verdict } = scanner
+  const reticleTone = reticleToneFor(stage, verdict?.tone ?? null)
+  const hasResult = (stage === 'result' && scanner.outcome !== null && verdict !== null) || stage === 'registered'
+
+  // Los últimos registros son para consultar entre lecturas: una lectura nueva cierra la hoja.
+  const showRecent = recentOpen && stage === 'searching'
+  useEffect(() => {
+    if (stage !== 'searching') setRecentOpen(false)
+  }, [stage])
+
+  const openManual = () => {
+    setRecentOpen(false)
+    scanner.openManual()
+  }
 
   return (
-    <div
-      role={validation.type === 'info' ? 'status' : 'alert'}
-      className={`flex items-start gap-3 border-b p-4 ${styles.container}`}
-    >
-      <Icon aria-hidden="true" className={`w-6 h-6 flex-shrink-0 ${styles.icon}`} />
-      <div>
-        <p className={`font-semibold mb-1 ${styles.title}`}>{validation.message}</p>
-        <p className={`text-sm ${styles.description}`}>{validation.description}</p>
+    <>
+      {isDesktop ? (
+        <header className="mb-5 flex items-baseline justify-between gap-4">
+          <h1 className="text-[32px] leading-tight font-semibold tracking-tight text-fg">Escanear</h1>
+          <p className="text-sm text-fg-muted">Apunta la cámara al código del pase</p>
+        </header>
+      ) : null}
+
+      <div
+        ref={areaRef}
+        style={{
+          height,
+          ...(isDesktop ? { gridTemplateColumns: `minmax(0, 1fr) ${DESKTOP_PANEL_WIDTH_PX}px` } : undefined),
+        }}
+        className={clsx(
+          'relative',
+          // Celular: a sangre. Cancela el gutter lateral y el `py-6` del contenedor de página.
+          'max-lg:-mx-(--layout-gutter) max-lg:-my-6',
+          'lg:grid lg:gap-6',
+          height === undefined && 'h-[70svh]',
+        )}
+      >
+        <ScannerStage
+          stage={stage}
+          readerRef={readerRef}
+          camera={scanner.camera}
+          reticleTone={reticleTone}
+          noticeVerdict={scanner.noticeVerdict}
+          compact={!isDesktop}
+          heading={!isDesktop ? <h1>Escanear</h1> : undefined}
+          extraControl={
+            !isDesktop ? (
+              <button
+                type="button"
+                aria-label="Últimos registros"
+                className={STAGE_ICON_BUTTON}
+                onClick={() => setRecentOpen(true)}
+              >
+                <ClockIcon aria-hidden="true" className="size-5" />
+              </button>
+            ) : undefined
+          }
+          onActivateCamera={scanner.activateCamera}
+          onManual={openManual}
+          className="size-full"
+        />
+
+        {isDesktop ? (
+          <aside
+            aria-label="Resultado de la lectura"
+            className="flex min-h-0 flex-col gap-4 overflow-y-auto rounded-[22px] border border-hairline bg-surface p-5 shadow-card"
+          >
+            <DesktopPanel scanner={scanner} hasResult={hasResult} onManual={openManual} />
+          </aside>
+        ) : (
+          <MobileSheetHost
+            scanner={scanner}
+            hasResult={hasResult}
+            recentOpen={showRecent}
+            onCloseRecent={() => setRecentOpen(false)}
+            onManual={openManual}
+          />
+        )}
       </div>
+
+      {/* Mide la zona segura inferior (barra de inicio del iPhone) para descontarla del alto del visor. */}
+      <div
+        ref={safeAreaRef}
+        aria-hidden="true"
+        className="pointer-events-none invisible fixed top-0 left-0 h-[env(safe-area-inset-bottom)] w-0"
+      />
+    </>
+  )
+}
+
+interface ResultContentProps {
+  scanner: QrScanner
+  notchColor?: string
+  onManual: () => void
+}
+
+function ResultContent({ scanner, notchColor, onManual }: ResultContentProps) {
+  const { stage, outcome, verdict, registered } = scanner
+
+  if (stage === 'registered' && registered) {
+    return <ScanRegistered registered={registered} onContinue={scanner.dismiss} />
+  }
+  if (stage === 'result' && outcome && verdict) {
+    return (
+      <ScanResult
+        // Un resultado nuevo es un componente nuevo: el foco vuelve a su veredicto.
+        key={outcome.readAt.getTime()}
+        outcome={outcome}
+        verdict={verdict}
+        register={scanner.register}
+        actionChanged={scanner.actionChanged}
+        actionLocked={scanner.actionLocked}
+        onRegister={(action) => void scanner.registerCheck(action)}
+        onDismiss={scanner.dismiss}
+        onRetry={scanner.retry}
+        onManual={onManual}
+        notchColor={notchColor}
+      />
+    )
+  }
+  return null
+}
+
+function ManualContent({ scanner }: { scanner: QrScanner }) {
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-xl font-semibold text-fg">Escribir el código</h2>
+        <button type="button" aria-label="Cerrar" onClick={scanner.closeManual} className={CLOSE_BUTTON_CLASS}>
+          <XMarkIcon aria-hidden="true" className="size-5" />
+        </button>
+      </div>
+      <ManualCodeEntry
+        onSubmit={scanner.submitManual}
+        busy={scanner.isVerifying}
+        error={scanner.manualError}
+        onEdit={scanner.editManual}
+      />
     </div>
   )
 }
 
-export function QRScannerView() {
-  const queryClient = useQueryClient()
-  const [isScanning, setIsScanning] = useState(false)
-  const [scannedQR, setScannedQR] = useState<string>('')
+interface DesktopPanelProps {
+  scanner: QrScanner
+  hasResult: boolean
+  onManual: () => void
+}
 
-  // Query para obtener visita por QR Code
-  const { data: visit, isLoading, error } = useQuery<Visit>({
-    queryKey: ['visit-qr', scannedQR],
-    queryFn: () => getVisitByQRCode(scannedQR),
-    enabled: !!scannedQR,
-    retry: false,
-  })
-
-  // Refresca también tras un error: un 409 significa que la visita cambió de
-  // estado y la tarjeta escaneada está desactualizada.
-  const refreshScannedVisit = () =>
-    Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['visit-qr', scannedQR] }),
-      queryClient.invalidateQueries({ queryKey: ['visits'] }),
-    ])
-
-  // Los errores muestran el mensaje del backend tal cual: ya explica la causa
-  // (p.ej. el 409 "No se puede registrar la entrada: la visita está …").
-  const checkInMutation = useMutation({
-    mutationFn: checkInVisit,
-    onSuccess: () => {
-      toast.success('✅ Entrada registrada exitosamente')
-    },
-    onError: (error: Error) => {
-      toast.error(error.message || 'Error al registrar entrada')
-    },
-    onSettled: refreshScannedVisit,
-  })
-
-  const checkOutMutation = useMutation({
-    mutationFn: checkOutVisit,
-    onSuccess: () => {
-      toast.success('✅ Salida registrada exitosamente')
-    },
-    onError: (error: Error) => {
-      toast.error(error.message || 'Error al registrar salida')
-    },
-    onSettled: refreshScannedVisit,
-  })
-
-  // El contenido del QR es una credencial de acceso: no se registra en consola.
-  const handleScan = (data: string) => {
-    setScannedQR(data)
-    setIsScanning(false)
-  }
-
-  const handleError = (error: string) => {
-    toast.error(`📷 ${error}`)
-  }
-
-  const handleStartScan = () => {
-    setIsScanning(true)
-    setScannedQR('')
-  }
-
-  const handleCheckIn = () => {
-    if (visit) {
-      checkInMutation.mutate(visit.id)
-    }
-  }
-
-  const handleCheckOut = () => {
-    if (visit) {
-      checkOutMutation.mutate(visit.id)
-    }
-  }
-
-  const handleNewScan = () => {
-    setScannedQR('')
-    setIsScanning(true)
-  }
-
-  const scanState = visit ? getVisitScanState(visit) : null
-  const statusValidation = scanState?.validation ?? null
-  const canCheckIn = scanState?.canCheckIn ?? false
-  const canCheckOut = scanState?.canCheckOut ?? false
-  const plate = visit ? getVisitPlate(visit) : null
-  const isPending = checkInMutation.isPending || checkOutMutation.isPending
+function DesktopPanel({ scanner, hasResult, onManual }: DesktopPanelProps) {
+  const isVerifying = scanner.stage === 'verifying'
 
   return (
-    <div>
-      {/* Header */}
-      <header className="mb-8">
-        <div className="flex items-center gap-3 mb-2">
-          <QrCodeIcon className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
-          <Heading>Escaneo de Visitas</Heading>
-        </div>
-        <Subheading>
-          Escanea el código QR de la visita para registrar entrada o salida
-        </Subheading>
-      </header>
-
-      {/* Estado del escáner */}
-      <div className="mb-6">
-        {!isScanning && !scannedQR && (
-          <div className="text-center py-12 bg-white dark:bg-zinc-800 rounded-lg border-2 border-dashed border-zinc-300 dark:border-zinc-700">
-            <QrCodeIcon className="w-16 h-16 mx-auto text-zinc-400 mb-4" />
-            <p className="text-zinc-600 dark:text-zinc-400 mb-6">
-              Presiona el botón para iniciar el escaneo
+    <>
+      {hasResult ? (
+        <ResultContent scanner={scanner} notchColor="var(--c-surface)" onManual={onManual} />
+      ) : scanner.manualOpen ? (
+        <ManualContent scanner={scanner} />
+      ) : (
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <h2 className="text-xl font-semibold text-fg">{isVerifying ? 'Verificando el código…' : 'Listo para escanear'}</h2>
+            <p role={isVerifying ? 'status' : undefined} className="text-sm/6 text-fg-muted">
+              La cámara queda encendida entre una visita y otra. Al leer un código te decimos al tiro si la persona puede entrar.
             </p>
-            <Button color="indigo" onClick={handleStartScan}>
-              <QrCodeIcon className="w-5 h-5" />
-              Iniciar Escaneo
-            </Button>
           </div>
-        )}
-
-        {isScanning && (
-          <div className="bg-white dark:bg-zinc-800 rounded-lg p-6 border border-zinc-200 dark:border-zinc-700">
-            <ErrorBoundary>
-              <QRScanner
-                onScan={handleScan}
-                onError={handleError}
-                isScanning={isScanning}
-              />
-            </ErrorBoundary>
-            <div className="mt-4 flex justify-center">
-              <Button plain onClick={() => setIsScanning(false)}>
-                Cancelar
-              </Button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Resultado del escaneo */}
-      {scannedQR && !isScanning && (
-        <div className="space-y-6">
-          {/* Estado de carga */}
-          {isLoading && (
-            <div className="bg-white dark:bg-zinc-800 rounded-lg p-8 border border-zinc-200 dark:border-zinc-700">
-              <div className="flex flex-col items-center justify-center">
-                <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600 mb-4" />
-                <p className="text-zinc-600 dark:text-zinc-400">
-                  Verificando visita...
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* Error */}
-          {error && (
-            <div className="bg-red-50 dark:bg-red-900/20 rounded-lg p-6 border-2 border-red-200 dark:border-red-800">
-              <div className="flex items-start gap-4">
-                <XCircleIcon className="w-8 h-8 text-red-600 dark:text-red-400 flex-shrink-0" />
-                <div className="flex-1">
-                  <h3 className="text-lg font-semibold text-red-900 dark:text-red-100 mb-2">
-                    Visita No Encontrada
-                  </h3>
-                  <p className="text-red-700 dark:text-red-300 mb-4">
-                    No se encontró ninguna visita con el código QR escaneado.
-                  </p>
-                  <div className="bg-red-100 dark:bg-red-900/30 rounded p-3 mb-4">
-                    <p className="text-xs font-mono text-red-800 dark:text-red-200 break-all">
-                      QR: {scannedQR}
-                    </p>
-                  </div>
-                  <Button color="red" onClick={handleNewScan}>
-                    <ArrowPathIcon className="w-5 h-5" />
-                    Escanear Otro Código
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Visita encontrada */}
-          {visit && (
-            <div className="bg-white dark:bg-zinc-800 rounded-lg border border-zinc-200 dark:border-zinc-700 overflow-hidden">
-              {/* Header */}
-              <div className="bg-gradient-to-r from-indigo-500 to-purple-600 p-6 text-white">
-                <div className="flex items-center justify-between mb-4">
-                  <div className="flex items-center gap-3">
-                    <CheckCircleIcon className="w-8 h-8" />
-                    <div>
-                      <h2 className="text-2xl font-bold">Visita Encontrada</h2>
-                      <p className="text-indigo-100">
-                        {visit.type === 'vehicular' ? 'Visita Vehicular' : 'Visita Peatonal'}
-                      </p>
-                    </div>
-                  </div>
-                  <Badge color={getVisitStatusColor(visit.status)}>
-                    {getVisitStatusLabel(visit.status)}
-                  </Badge>
-                </div>
-              </div>
-
-              {/* Alertas de validación */}
-              {statusValidation && <ScanStatusAlert validation={statusValidation} />}
-
-              {/* Información de la visita */}
-              <div className="p-6 space-y-6">
-                {/* Visitante */}
-                <div>
-                  <h3 className="text-sm font-medium text-zinc-500 dark:text-zinc-400 mb-3">
-                    Información del Visitante
-                  </h3>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div className="flex items-center gap-3 p-3 bg-zinc-50 dark:bg-zinc-700/50 rounded-lg">
-                      <UserIcon className="w-5 h-5 text-zinc-400" />
-                      <div>
-                        <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                          Nombre
-                        </p>
-                        <p className="font-semibold text-zinc-900 dark:text-zinc-100">
-                          {visit.visitorName}
-                        </p>
-                      </div>
-                    </div>
-                    {visit.visitorRut && (
-                      <div className="flex items-center gap-3 p-3 bg-zinc-50 dark:bg-zinc-700/50 rounded-lg">
-                        <UserIcon className="w-5 h-5 text-zinc-400" />
-                        <div>
-                          <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                            RUT
-                          </p>
-                          <p className="font-semibold text-zinc-900 dark:text-zinc-100">
-                            {visit.visitorRut}
-                          </p>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Vehículo (si aplica) */}
-                {visit.type === 'vehicular' && plate && (
-                  <div>
-                    <h3 className="text-sm font-medium text-zinc-500 dark:text-zinc-400 mb-3">
-                      Información del Vehículo
-                    </h3>
-                    <div className="flex items-center gap-3 p-3 bg-purple-50 dark:bg-purple-900/20 rounded-lg border border-purple-200 dark:border-purple-800">
-                      <TruckIcon className="w-5 h-5 text-purple-600 dark:text-purple-400" />
-                      <div>
-                        <p className="font-mono font-bold text-lg text-purple-900 dark:text-purple-100">
-                          {plate}
-                        </p>
-                        {visit.vehicle?.brand && (
-                          <p className="text-sm text-purple-700 dark:text-purple-300">
-                            {visit.vehicle.brand} {visit.vehicle.model}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Período de validez */}
-                <div>
-                  <h3 className="text-sm font-medium text-zinc-500 dark:text-zinc-400 mb-3">
-                    Período de Validez
-                  </h3>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div className="flex items-start gap-3 p-3 bg-zinc-50 dark:bg-zinc-700/50 rounded-lg">
-                      <ClockIcon className="w-5 h-5 text-zinc-400 mt-0.5" />
-                      <div>
-                        <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                          Válido Desde
-                        </p>
-                        <p className="font-semibold text-zinc-900 dark:text-zinc-100">
-                          {formatDateTime(visit.validFrom)}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-start gap-3 p-3 bg-zinc-50 dark:bg-zinc-700/50 rounded-lg">
-                      <ClockIcon className="w-5 h-5 text-zinc-400 mt-0.5" />
-                      <div>
-                        <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                          Válido Hasta
-                        </p>
-                        <p className="font-semibold text-zinc-900 dark:text-zinc-100">
-                          {formatDateTime(visit.validUntil)}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Anfitrión */}
-                {visit.host && (
-                  <div>
-                    <h3 className="text-sm font-medium text-zinc-500 dark:text-zinc-400 mb-3">
-                      Anfitrión
-                    </h3>
-                    <div className="flex items-center gap-3 p-3 bg-zinc-50 dark:bg-zinc-700/50 rounded-lg">
-                      <UserIcon className="w-5 h-5 text-zinc-400" />
-                      <div>
-                        <p className="font-semibold text-zinc-900 dark:text-zinc-100">
-                          {visit.host.name}
-                        </p>
-                        {/* Sin users.update el anfitrión llega como { id, name } (P5). */}
-                        {/* Tampoco el email marcador de una cuenta anonimizada. */}
-                        {visibleUserEmail(visit.host.email) ? (
-                          <p className="text-sm text-zinc-500 dark:text-zinc-400">
-                            {visibleUserEmail(visit.host.email)}
-                          </p>
-                        ) : null}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Control de usos */}
-                {visit.maxUses !== null && visit.maxUses !== undefined && (
-                  <div className="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4">
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-medium text-blue-900 dark:text-blue-100">
-                        Usos del QR:
-                      </span>
-                      <span className="text-lg font-bold text-blue-900 dark:text-blue-100">
-                        {visit.usedCount || 0} / {visit.maxUses}
-                      </span>
-                    </div>
-                    <p className="text-xs text-blue-700 dark:text-blue-300 mt-2">
-                      {visit.maxUses - (visit.usedCount || 0)} usos restantes
-                    </p>
-                  </div>
-                )}
-
-                {/* Acciones */}
-                <div className="flex flex-col sm:flex-row gap-3 pt-4 border-t border-zinc-200 dark:border-zinc-700">
-                  {canCheckIn && (
-                    <Button
-                      color="lime"
-                      className="flex-1"
-                      onClick={handleCheckIn}
-                      disabled={isPending}
-                    >
-                      <CheckCircleIcon className="w-5 h-5" />
-                      {isPending ? 'Registrando...' : 'Registrar Entrada'}
-                    </Button>
-                  )}
-
-                  {canCheckOut && (
-                    <Button
-                      color="sky"
-                      className="flex-1"
-                      onClick={handleCheckOut}
-                      disabled={isPending}
-                    >
-                      <CheckCircleIcon className="w-5 h-5" />
-                      {isPending ? 'Registrando...' : 'Registrar Salida'}
-                    </Button>
-                  )}
-
-                  {!canCheckIn && !canCheckOut && (
-                    <div className="flex-1 bg-zinc-50 dark:bg-zinc-700/50 rounded-lg p-4 text-center">
-                      <p className="text-sm text-zinc-600 dark:text-zinc-400">
-                        No hay acciones disponibles para esta visita
-                      </p>
-                    </div>
-                  )}
-
-                  <Button plain onClick={handleNewScan} disabled={isPending}>
-                    <ArrowPathIcon className="w-5 h-5" />
-                    Escanear Otro
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
+          <button
+            type="button"
+            onClick={onManual}
+            className="flex w-full items-start gap-3 rounded-[14px] bg-surface-2 p-3.5 text-left text-sm text-fg-muted transition-[background-color,scale] duration-150 ease-(--ease-out) active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent pointer-fine:hover:bg-selected motion-reduce:transition-none"
+          >
+            <PencilSquareIcon aria-hidden="true" className="mt-0.5 size-[18px] shrink-0" />
+            <span>¿El código no se lee? Pídele a la visita las letras que aparecen bajo el código y escríbelas.</span>
+          </button>
         </div>
       )}
+      <div className="flex-1" />
+      <RecentChecks limit={DESKTOP_RECENT_LIMIT} />
+    </>
+  )
+}
 
-      {/* Información adicional */}
-      <div className="mt-8 bg-zinc-50 dark:bg-zinc-800/50 rounded-lg p-6 border border-zinc-200 dark:border-zinc-700">
-        <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 mb-3">
-          💡 Instrucciones de uso
-        </h3>
-        <ul className="space-y-2 text-sm text-zinc-600 dark:text-zinc-400">
-          <li className="flex items-start gap-2">
-            <span className="text-indigo-600 dark:text-indigo-400 font-bold">1.</span>
-            <span>Presiona "Iniciar Escaneo" para activar la cámara</span>
-          </li>
-          <li className="flex items-start gap-2">
-            <span className="text-indigo-600 dark:text-indigo-400 font-bold">2.</span>
-            <span>Coloca el código QR de la visita frente a la cámara</span>
-          </li>
-          <li className="flex items-start gap-2">
-            <span className="text-indigo-600 dark:text-indigo-400 font-bold">3.</span>
-            <span>El sistema detectará automáticamente el QR y mostrará la información</span>
-          </li>
-          <li className="flex items-start gap-2">
-            <span className="text-indigo-600 dark:text-indigo-400 font-bold">4.</span>
-            <span>Registra la entrada o salida según corresponda</span>
-          </li>
-        </ul>
+interface MobileSheetHostProps {
+  scanner: QrScanner
+  hasResult: boolean
+  recentOpen: boolean
+  onCloseRecent: () => void
+  onManual: () => void
+}
+
+/** Hoja inferior de celular: resultado, registrado, código escrito o últimos registros. Va sobre el visor, encima de la barra inferior. */
+function MobileSheetHost({ scanner, hasResult, recentOpen, onCloseRecent, onManual }: MobileSheetHostProps) {
+  let content: ReactNode = null
+  let label = ''
+
+  if (hasResult) {
+    label = 'Resultado de la lectura'
+    content = <ResultContent scanner={scanner} onManual={onManual} />
+  } else if (scanner.manualOpen) {
+    label = 'Escribir el código'
+    content = <ManualContent scanner={scanner} />
+  } else if (recentOpen) {
+    label = 'Últimos registros'
+    content = (
+      <div className="flex flex-col gap-3">
+        <RecentChecks />
+        <button
+          type="button"
+          onClick={onCloseRecent}
+          className="inline-flex min-h-11 items-center justify-center rounded-xl text-sm font-semibold text-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+        >
+          Cerrar
+        </button>
       </div>
-    </div>
+    )
+  }
+
+  if (!content) return null
+
+  return (
+    <section
+      aria-label={label}
+      className="absolute inset-x-0 bottom-0 z-10 max-h-[88%] animate-sheet-in overflow-y-auto rounded-t-3xl bg-bg px-4 pt-2.5 pb-4 shadow-[0_-12px_40px_rgba(4,10,18,0.35)] motion-reduce:animate-none"
+    >
+      <span aria-hidden="true" className="mx-auto mb-3 block h-1 w-10 rounded-full bg-border" />
+      {content}
+    </section>
   )
 }

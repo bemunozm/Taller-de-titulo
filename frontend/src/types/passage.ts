@@ -13,6 +13,8 @@ const passageDirectionSourceSchema = z.enum(PASSAGE_DIRECTION_SOURCES).catch('no
 const passageSightingSchema = z.object({
   detectionId: z.string(),
   cameraId: z.string(),
+  // Nombre de la cámara que resuelve el servidor; ausente en datos antiguos.
+  cameraName: z.string().nullish().catch(null),
   at: z.string(),
   direction: passageDirectionSchema,
   directionSource: passageDirectionSourceSchema,

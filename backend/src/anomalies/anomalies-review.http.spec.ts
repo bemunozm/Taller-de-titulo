@@ -183,7 +183,7 @@ describe('GET /anomalies y PATCH /anomalies/:id/status (HTTP)', () => {
     };
     const service = new AnomaliesService(
       repository as unknown as Repository<AnomalyEvent>,
-      {} as Repository<Camera>,
+      { find: () => Promise.resolve([]) } as unknown as Repository<Camera>,
       {} as VisionAnalysisService,
       { sendToOrganizationSecurity } as unknown as NotificationsGateway,
       {} as MediaService,

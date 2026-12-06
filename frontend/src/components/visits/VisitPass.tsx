@@ -4,6 +4,8 @@ import { VisitStatusBadge } from './VisitStatusBadge'
 
 /** Texto secundario sobre el fondo oscuro del pase; los pies lo usan para sus notas. */
 export const PASS_MUTED_TEXT_CLASS = 'text-[#c9ddf0]'
+/** Texto de etiquetas y datos secundarios sobre el pase oscuro. */
+export const PASS_LABEL_TEXT_CLASS = 'text-[#9cc3e2]'
 
 interface VisitPassProps {
   name: string
@@ -74,7 +76,7 @@ export function VisitPass({
       )}
     >
       <div className="flex items-center justify-between gap-3">
-        <span className="text-[10.5px] font-semibold tracking-[0.09em] text-[#9cc3e2]">{label}</span>
+        <span className={clsx('text-[10.5px] font-semibold tracking-[0.09em]', PASS_LABEL_TEXT_CLASS)}>{label}</span>
         <VisitStatusBadge status={status} variant="onPass" />
       </div>
 
@@ -121,7 +123,7 @@ interface PassFactProps {
 function PassFact({ term, value }: PassFactProps) {
   return (
     <div className="min-w-0">
-      <dt className="text-[10.5px] font-semibold tracking-[0.09em] text-[#9cc3e2]">{term}</dt>
+      <dt className={clsx('text-[10.5px] font-semibold tracking-[0.09em]', PASS_LABEL_TEXT_CLASS)}>{term}</dt>
       <dd className="text-sm font-semibold text-white">{value}</dd>
     </div>
   )

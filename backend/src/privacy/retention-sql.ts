@@ -80,7 +80,7 @@ export const ANONYMIZED_RESIDENTS_NOTIFIED_SQL = `CASE WHEN jsonb_typeof(t."resi
  * vehículo de visita que queda huérfano lo borra `visitorVehicles`.
  */
 export function anonymizeVisitSetSql(markerParam: string): string {
-  return `"visitorName" = ${markerParam}, "visitorRut" = NULL, "visitorPhone" = NULL, "requestedPlate" = NULL, "reason" = NULL, "qrCode" = NULL, "vehicleId" = NULL, "anonymizedAt" = COALESCE(t."anonymizedAt", now())`;
+  return `"visitorName" = ${markerParam}, "visitorRut" = NULL, "visitorPhone" = NULL, "requestedPlate" = NULL, "reason" = NULL, "qrCode" = NULL, "shortCode" = NULL, "vehicleId" = NULL, "anonymizedAt" = COALESCE(t."anonymizedAt", now())`;
 }
 
 /**

@@ -105,6 +105,16 @@ export class Visit {
   @Column({ type: 'varchar', length: 64, nullable: true, unique: true })
   qrCode: string | null;
 
+  /**
+   * Código corto escrito (8 símbolos de `SHORT_CODE_ALPHABET`): la alternativa
+   * tecleable al QR. Misma credencial y mismo ciclo de vida que `qrCode`
+   * (se asigna al crear/aprobar, se oculta fuera de la familia, se anula al
+   * anonimizar). Ver `visit-short-code.ts`.
+   */
+  @Index('UQ_visits_shortCode', { unique: true })
+  @Column({ type: 'varchar', length: 8, nullable: true })
+  shortCode: string | null;
+
   // Control de usos
   @Column({ type: 'int', nullable: true, default: null })
   maxUses: number | null; // null = ilimitado, número = cantidad máxima de usos

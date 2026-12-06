@@ -7,6 +7,7 @@ import { KioskQrController } from './kiosk-qr.controller';
 import { DigitalConciergeService } from './services/digital-concierge.service';
 import { RealtimeVoiceTokenService } from './services/realtime-voice-token.service';
 import { KioskQrService } from './services/kiosk-qr.service';
+import { KioskTypedCodeLimiter } from './services/kiosk-typed-code-limiter';
 import { ConciergeSession } from './entities/concierge-session.entity';
 import { UsersModule } from '../users/users.module';
 import { FamiliesModule } from '../families/families.module';
@@ -58,6 +59,7 @@ import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
     DigitalConciergeService,
     RealtimeVoiceTokenService,
     KioskQrService,
+    KioskTypedCodeLimiter,
     SmsService,
     QRCodeService,
     ConciergeAuthGuard,

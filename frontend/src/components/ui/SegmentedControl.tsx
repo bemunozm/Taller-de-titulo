@@ -7,6 +7,10 @@ export interface SegmentedControlOption<T extends string> {
   /** Texto corto para pantallas angostas (hasta `sm`); el nombre accesible sigue siendo `label`. */
   compactLabel?: string
   icon?: ComponentType<SVGProps<SVGSVGElement>>
+  /** Contador junto al texto (p. ej. alertas abiertas); con 0 no se muestra. */
+  badge?: number
+  /** Cómo se lee el contador, p. ej. "2 abiertas"; por defecto, el número. */
+  badgeLabel?: string
 }
 
 interface SegmentedControlProps<T extends string> {
@@ -44,7 +48,13 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             type="button"
             aria-pressed={isSelected}
-            aria-label={option.compactLabel ? option.label : undefined}
+            aria-label={
+              option.badge
+                ? `${option.label}, ${option.badgeLabel ?? option.badge}`
+                : option.compactLabel
+                  ? option.label
+                  : undefined
+            }
             onClick={() => onChange(option.value)}
             className={clsx(
               // 44px de alto en táctil; 38px con puntero fino, como en la referencia.
@@ -65,6 +75,14 @@ export function SegmentedControl<T extends string>({
             ) : (
               option.label
             )}
+            {option.badge ? (
+              <span
+                aria-hidden="true"
+                className="min-w-5 rounded-full bg-warning/16 px-1.5 py-px text-center text-xs font-semibold text-warning"
+              >
+                {option.badge}
+              </span>
+            ) : null}
           </button>
         )
       })}

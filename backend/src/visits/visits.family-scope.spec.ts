@@ -141,6 +141,14 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
     });
   }
 
+  /** Código corto de cada visita sembrada (8 símbolos del alfabeto). */
+  const SHORT_CODES: Record<string, string> = {
+    own: 'K2M3N4P5',
+    relative: 'K2M3N4P6',
+    neighbor: 'K2M3N4P7',
+    lone: 'K2M3N4P8',
+  };
+
   function makeVisit(
     id: string,
     host: User,
@@ -154,6 +162,7 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
       status: VisitStatus.PENDING,
       visitorName: `Visita ${id}`,
       qrCode: `qr-${id}`,
+      shortCode: SHORT_CODES[id] ?? null,
       maxUses: 1,
       usedCount: 0,
       validFrom: new Date(now - 60_000),
@@ -297,6 +306,26 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
         service.findOneForActor('lone', LONE_RESIDENT),
       ).resolves.toEqual(expect.objectContaining({ qrCode: 'qr-lone' }));
     });
+  });
+
+  it('el código corto sigue la misma regla que el QR: la familia lo ve, el conserje no; un vecino -> 404', async () => {
+    await expect(
+      service.findByQRCodeForActor('K2M3-N4P5', RELATIVE),
+    ).resolves.toEqual(
+      expect.objectContaining({
+        id: 'own',
+        qrCode: 'qr-own',
+        shortCode: 'K2M3N4P5',
+      }),
+    );
+    await expect(
+      service.findByQRCodeForActor('k2m3n4p5', CONCIERGE),
+    ).resolves.toEqual(
+      expect.objectContaining({ id: 'own', qrCode: null, shortCode: null }),
+    );
+    await expect(
+      service.findByQRCodeForActor('K2M3N4P7', RESIDENT),
+    ).rejects.toThrow(NotFoundException);
   });
 
   it('GET /visits/qr/:qrCode de un vecino -> 404; de su familia -> con qrCode', async () => {
@@ -983,6 +1012,7 @@ describe('VisitsService — alcance por familia y qrCode (P5.C)', () => {
     );
     expect(result.valid).toBe(true);
     expect(result.visit?.qrCode).toBeNull();
+    expect(result.visit?.shortCode).toBeNull();
   });
 });
 

@@ -62,6 +62,29 @@ describe('VisitDetailPanel', () => {
     expect(screen.queryByText(/El código lo tienen solo/)).not.toBeInTheDocument()
   })
 
+  it('con código corto: "O DICTA ESTE CÓDIGO" y el código agrupado bajo el QR, con botón de copiar', () => {
+    renderPanel(makeAgendaVisit({ qrCode: 'qr-credencial', shortCode: 'K7MQ2RX9' }))
+
+    expect(screen.getByText('O DICTA ESTE CÓDIGO')).toBeInTheDocument()
+    expect(screen.getByText('K7MQ-2RX9')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copiar el código' })).toBeInTheDocument()
+  })
+
+  it('sin código corto todo queda como antes: QR, compartir y guardar, sin la sección del código', () => {
+    renderPanel(makeAgendaVisit({ qrCode: 'qr-credencial', shortCode: null }))
+
+    expect(screen.getByRole('img', { name: 'Código QR de la visita' })).toBeInTheDocument()
+    expect(screen.queryByText('O DICTA ESTE CÓDIGO')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Copiar el código' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Compartir código' })).toBeInTheDocument()
+  })
+
+  it('si el QR no llega (otra familia) tampoco se muestra el código corto', () => {
+    renderPanel(makeAgendaVisit({ qrCode: null, shortCode: null }))
+
+    expect(screen.queryByText('O DICTA ESTE CÓDIGO')).not.toBeInTheDocument()
+  })
+
   it('datos: Va a, RUT, Teléfono y Motivo; omite los vacíos', () => {
     renderPanel(makeAgendaVisit({ visitorPhone: '+56955550142', reason: 'Cumpleaños', host: { id: '55555555-5555-4555-8555-555555555599', name: 'Camila Rojas' } }))
 

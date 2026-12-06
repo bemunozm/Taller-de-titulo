@@ -96,7 +96,9 @@ describe('Router: detalle del registro de personas (permisos)', () => {
   it('con detections.read y rol de conserjería se ve el detalle', async () => {
     renderAt(PEOPLE_DETAIL, { roleName: 'Conserje', permissions: ['detections.read'] })
 
-    expect(await screen.findByRole('heading', { level: 1, name: 'Una persona entró al condominio' })).toBeInTheDocument()
+    // La ruta antigua abre Trazabilidad con la pestaña Personas y ese paso en el panel de detalle.
+    expect(await screen.findByRole('heading', { level: 2, name: 'Entró' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1, name: 'Trazabilidad' })).toBeInTheDocument()
     expect(window.location.pathname).toBe(PEOPLE_DETAIL)
   })
 

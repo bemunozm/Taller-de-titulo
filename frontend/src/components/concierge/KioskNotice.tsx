@@ -1,4 +1,4 @@
-import type { ComponentType, ReactNode, SVGProps } from 'react'
+import { useEffect, useRef, type ComponentType, type ReactNode, type SVGProps } from 'react'
 import {
   CheckCircleIcon,
   ExclamationTriangleIcon,
@@ -22,20 +22,32 @@ interface KioskNoticeProps {
   detail: string
   /** Botón u otra acción bajo el mensaje. */
   children?: ReactNode
+  /** El foco llega al mensaje al aparecer (un resultado que reemplaza la pantalla donde estaba el foco). */
+  focusOnMount?: boolean
 }
 
 /**
  * Mensaje a pantalla completa para el visitante (resultado del QR, "se perdió
  * la conexión"): un ícono grande, un título corto y una frase. Se lee de pie y
  * a un brazo de distancia, sin nada más en pantalla.
+ *
+ * Todo el kiosko usa esta paleta heredada (zinc/cyan/rose/emerald sobre fondo oscuro fijo), no los tokens del
+ * panel de administración: el kiosko tiene su propio tema y no cambia con el modo claro u oscuro.
  */
-export function KioskNotice({ tone, title, detail, children }: KioskNoticeProps) {
+export function KioskNotice({ tone, title, detail, children, focusOnMount = false }: KioskNoticeProps) {
   const { icon: ToneIcon, ring, iconColor } = TONES[tone]
+  const ref = useRef<HTMLElement>(null)
+
+  useEffect(() => {
+    if (focusOnMount) ref.current?.focus({ preventScroll: true })
+  }, [focusOnMount])
 
   return (
     <section
+      ref={ref}
+      tabIndex={-1}
       role={tone === 'danger' || tone === 'warning' ? 'alert' : 'status'}
-      className="mx-auto flex min-h-[70dvh] w-full max-w-md flex-col items-center justify-center text-center"
+      className="mx-auto flex min-h-[70dvh] w-full max-w-md flex-col items-center justify-center text-center outline-none"
     >
       <div className={`flex size-32 items-center justify-center rounded-full ring-2 ${ring}`}>
         <ToneIcon aria-hidden="true" className={`size-20 ${iconColor}`} />

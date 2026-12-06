@@ -49,7 +49,7 @@ export class KioskQrController {
   @ApiOperation({
     summary: 'Canjear el QR de una visita desde el kiosko',
     description:
-      'Valida el QR, verifica al anfitrión, registra la entrada y ordena la apertura a los hubs físicos del condominio. Responde 200 tanto al conceder como al denegar (sin PII).',
+      'Valida el QR o el código corto escrito, verifica al anfitrión, registra la entrada y ordena la apertura a los hubs físicos del condominio. Responde 200 tanto al conceder como al denegar (sin PII).',
   })
   @ApiOkResponse({ type: RedeemQrResponseDto })
   @ApiUnauthorizedResponse({
@@ -77,6 +77,7 @@ export class KioskQrController {
     return this.kioskQrService.redeem(
       { hubId: hub.hubId, organizationId: hub.organizationId },
       dto.qrCode,
+      dto.source ?? 'camera',
     );
   }
 }

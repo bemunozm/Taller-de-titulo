@@ -1,4 +1,8 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { FindOperator, Repository } from 'typeorm';
 import { AnomaliesService } from './anomalies.service';
@@ -33,19 +37,21 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
   const anomalyFindOne = jest.fn();
   const update = jest.fn();
   const findOne = jest.fn();
+  const cameraFind = jest.fn();
   const sendToOrganizationSecurity = jest.fn();
   const userFindOne = jest.fn();
   let service: AnomaliesService;
 
   beforeEach(() => {
     jest.resetAllMocks();
+    cameraFind.mockResolvedValue([]);
     service = new AnomaliesService(
       {
         findAndCount,
         findOne: anomalyFindOne,
         update,
       } as unknown as Repository<AnomalyEvent>,
-      { findOne } as unknown as Repository<Camera>,
+      { findOne, find: cameraFind } as unknown as Repository<Camera>,
       {} as VisionAnalysisService,
       { sendToOrganizationSecurity } as unknown as NotificationsGateway,
       {} as MediaService,
@@ -73,10 +79,10 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
   };
 
   it('P5.C: GET /anomalies (sesión humana) -> solo las del condominio del actor, { items, total }', async () => {
-    findAndCount.mockResolvedValue([[{ id: 'a' }], 7]);
+    findAndCount.mockResolvedValue([[{ id: 'a', cameraId: CAM_A }], 7]);
 
     await expect(service.findAllForActor(actor({}))).resolves.toEqual({
-      items: [{ id: 'a' }],
+      items: [{ id: 'a', cameraId: CAM_A, cameraName: null }],
       total: 7,
     });
 
@@ -135,6 +141,152 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
       }),
     );
     expect(calls[1][0].take).toBe(100);
+  });
+
+  describe('cameraName (nombre actual de la cámara)', () => {
+    it('cada item del listado trae el nombre de su cámara (una sola consulta) o null si ya no existe', async () => {
+      findAndCount.mockResolvedValue([
+        [
+          { id: 'a', cameraId: CAM_A },
+          { id: 'b', cameraId: CAM_B },
+          { id: 'c', cameraId: CAM_A },
+        ],
+        3,
+      ]);
+      cameraFind.mockResolvedValue([{ id: CAM_A, name: 'Portón principal' }]);
+
+      const page = await service.findAllForActor(actor({}));
+
+      expect(page.items.map((item) => item.cameraName)).toEqual([
+        'Portón principal',
+        null,
+        'Portón principal',
+      ]);
+      expect(cameraFind).toHaveBeenCalledTimes(1);
+      expect(cameraFind).toHaveBeenCalledWith(
+        expect.objectContaining({ select: { id: true, name: true } }),
+      );
+    });
+
+    it('una página vacía no consulta cámaras', async () => {
+      findAndCount.mockResolvedValue([[], 0]);
+
+      await service.findAllForActor(actor({}));
+
+      expect(cameraFind).not.toHaveBeenCalled();
+    });
+
+    it('el detalle también trae cameraName', async () => {
+      anomalyFindOne.mockResolvedValue({
+        id: ANOMALY_ID,
+        organizationId: ORG_A,
+        cameraId: CAM_A,
+        resolvedById: null,
+        snapshotKey: null,
+        snapshotJpegB64: null,
+      });
+      cameraFind.mockResolvedValue([{ id: CAM_A, name: 'Portón principal' }]);
+
+      const detail = await service.findOneForActor(ANOMALY_ID, actor({}));
+
+      expect(detail.cameraName).toBe('Portón principal');
+    });
+
+    it('el detalle de una cámara que ya no existe -> cameraName null', async () => {
+      anomalyFindOne.mockResolvedValue({
+        id: ANOMALY_ID,
+        organizationId: ORG_A,
+        cameraId: CAM_A,
+        resolvedById: null,
+        snapshotKey: null,
+        snapshotJpegB64: null,
+      });
+
+      const detail = await service.findOneForActor(ANOMALY_ID, actor({}));
+
+      expect(detail.cameraName).toBeNull();
+    });
+  });
+
+  describe('from, to y search', () => {
+    type WhereWithOperators = {
+      timestamp?: FindOperator<Date>;
+      aiReasoning?: FindOperator<string>;
+    };
+
+    async function whereFor(
+      query: Parameters<AnomaliesService['findAllForActor']>[1],
+    ): Promise<WhereWithOperators> {
+      findAndCount.mockResolvedValue([[], 0]);
+      await service.findAllForActor(actor({}), query);
+      const [[options]] = findAndCount.mock.calls as Array<
+        [{ where: WhereWithOperators }]
+      >;
+      return options.where;
+    }
+
+    it('from y to -> rango inclusivo sobre timestamp', async () => {
+      const where = await whereFor({
+        from: '2026-12-04T00:00:00.000Z',
+        to: '2026-12-04T23:59:59.999Z',
+      });
+
+      expect(where.timestamp?.type).toBe('between');
+      expect(where.timestamp?.value).toEqual([
+        new Date('2026-12-04T00:00:00.000Z'),
+        new Date('2026-12-04T23:59:59.999Z'),
+      ]);
+    });
+
+    it('solo from -> >=; solo to -> <=', async () => {
+      const onlyFrom = await whereFor({ from: '2026-12-04T00:00:00.000Z' });
+      expect(onlyFrom.timestamp?.type).toBe('moreThanOrEqual');
+
+      findAndCount.mockClear();
+      const onlyTo = await whereFor({ to: '2026-12-04T23:59:59.999Z' });
+      expect(onlyTo.timestamp?.type).toBe('lessThanOrEqual');
+    });
+
+    it('from posterior a to -> 400 sin consultar', async () => {
+      await expect(
+        service.findAllForActor(actor({}), {
+          from: '2026-12-05T00:00:00.000Z',
+          to: '2026-12-04T00:00:00.000Z',
+        }),
+      ).rejects.toThrow(BadRequestException);
+      expect(findAndCount).not.toHaveBeenCalled();
+    });
+
+    it('search -> ILIKE contiene, sobre el razonamiento de la IA', async () => {
+      const where = await whereFor({ search: 'persona saltando' });
+
+      expect(where.aiReasoning?.type).toBe('ilike');
+      expect(where.aiReasoning?.value).toBe('%persona saltando%');
+    });
+
+    it('search escapa los comodines de LIKE y la barra invertida', async () => {
+      const where = await whereFor({ search: '50%_\\x' });
+
+      expect(where.aiReasoning?.value).toBe('%50\\%\\_\\\\x%');
+    });
+
+    it('search se acota a 100 caracteres y uno vacío o en blanco se ignora', async () => {
+      const long = await whereFor({ search: 'a'.repeat(5000) });
+      expect(long.aiReasoning?.value).toBe(`%${'a'.repeat(100)}%`);
+
+      findAndCount.mockClear();
+      const blank = await whereFor({ search: '   ' });
+      expect(blank.aiReasoning).toBeUndefined();
+    });
+
+    it('los filtros nuevos se combinan con el condominio del actor', async () => {
+      const where = await whereFor({
+        from: '2026-12-04T00:00:00.000Z',
+        search: 'x',
+      });
+
+      expect(where).toMatchObject({ organizationId: ORG_A });
+    });
   });
 
   it('P5.C: super-admin -> las de todos los condominios', async () => {

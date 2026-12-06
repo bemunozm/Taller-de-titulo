@@ -1,5 +1,6 @@
 import api from '@/lib/axios'
 import { isAxiosError } from 'axios'
+import { ApiError } from '@/helpers/httpErrors'
 import type { Visit, CreateVisitFormData, UpdateVisitFormData } from '@/types/index'
 
 // Shape de error de los endpoints de Nest: `message` es un string (p.ej. el 409
@@ -32,13 +33,31 @@ function getApiErrorMessage(error: unknown, fallback: string): string {
     return fallback
 }
 
+/**
+ * Error tipado de la API de visitas: conserva el mensaje del backend y el
+ * estado HTTP (`null` si no hubo respuesta), para que la UI distinga un 404
+ * de un 403 o de una red caída sin parsear el texto. Es un `Error` normal:
+ * quien solo lee `message` no nota la diferencia.
+ */
+export class VisitApiError extends ApiError {
+    constructor(message: string, status: number | null) {
+        super(message, status)
+        this.name = 'VisitApiError'
+    }
+}
+
+function toVisitApiError(error: unknown, fallback: string): VisitApiError {
+    const status = isAxiosError(error) ? (error.response?.status ?? null) : null
+    return new VisitApiError(getApiErrorMessage(error, fallback), status)
+}
+
 // Obtener todas las visitas
 export async function getVisits() {
     try {
         const { data } = await api.get<Visit[]>('/visits')
         return data
     } catch (error) {
-        throw new Error(getApiErrorMessage(error, 'Error al obtener las visitas'))
+        throw toVisitApiError(error, 'Error al obtener las visitas')
     }
 }
 
@@ -48,17 +67,48 @@ export async function getVisitById(id: string) {
         const { data } = await api.get<Visit>(`/visits/${id}`)
         return data
     } catch (error) {
-        throw new Error(getApiErrorMessage(error, 'Error al obtener la visita'))
+        throw toVisitApiError(error, 'Error al obtener la visita')
     }
 }
 
-// Obtener una visita por código QR
-export async function getVisitByQRCode(qrCode: string) {
+/**
+ * Busca la visita de un código leído o escrito en portería: el contenido del
+ * QR o el código corto de 8 caracteres. Va en el cuerpo (nunca en la URL ni en
+ * la `queryKey`): es una credencial de acceso. 404 si no existe, 403 sin
+ * permiso, 429 por límite y 400 si el formato no es el de un código.
+ */
+export async function lookupVisit(code: string) {
     try {
-        const { data } = await api.get<Visit>(`/visits/qr/${encodeURIComponent(qrCode)}`)
+        const { data } = await api.post<Visit>('/visits/lookup', { code })
         return data
     } catch (error) {
-        throw new Error(getApiErrorMessage(error, 'Error al obtener la visita'))
+        throw toVisitApiError(error, 'Error al buscar la visita')
+    }
+}
+
+export type VisitCheckKindApi = 'check-in' | 'check-out'
+
+/** Una entrada o salida que registró la cuenta, para "Lo último que registraste". */
+export interface RecentCheck {
+    id: string
+    visitId: string
+    visitorName: string
+    kind: VisitCheckKindApi
+    /** Instante ISO 8601. */
+    at: string
+}
+
+interface RecentChecksResponse {
+    items: RecentCheck[]
+}
+
+/** Las últimas entradas y salidas de la cuenta (máx. 20, la más reciente primero). */
+export async function getMyRecentChecks(): Promise<RecentCheck[]> {
+    try {
+        const { data } = await api.get<RecentChecksResponse>('/visits/my-recent-checks')
+        return Array.isArray(data?.items) ? data.items : []
+    } catch (error) {
+        throw toVisitApiError(error, 'Error al obtener los últimos registros')
     }
 }
 
@@ -68,7 +118,7 @@ export async function createVisit(formData: CreateVisitFormData) {
         const { data } = await api.post<Visit>('/visits', formData)
         return data
     } catch (error) {
-        throw new Error(getApiErrorMessage(error, 'Error al crear la visita'))
+        throw toVisitApiError(error, 'Error al crear la visita')
     }
 }
 
@@ -78,7 +128,7 @@ export async function updateVisit({ id, formData }: { id: string; formData: Upda
         const { data } = await api.patch<Visit>(`/visits/${id}`, formData)
         return data
     } catch (error) {
-        throw new Error(getApiErrorMessage(error, 'Error al actualizar la visita'))
+        throw toVisitApiError(error, 'Error al actualizar la visita')
     }
 }
 
@@ -88,7 +138,7 @@ export async function cancelVisit(id: string) {
         const { data } = await api.post<Visit>(`/visits/${id}/cancel`)
         return data
     } catch (error) {
-        throw new Error(getApiErrorMessage(error, 'Error al cancelar la visita'))
+        throw toVisitApiError(error, 'Error al cancelar la visita')
     }
 }
 
@@ -98,7 +148,7 @@ export async function checkInVisit(id: string) {
         const { data } = await api.post<Visit>(`/visits/${id}/check-in`)
         return data
     } catch (error) {
-        throw new Error(getApiErrorMessage(error, 'Error al realizar el check-in'))
+        throw toVisitApiError(error, 'Error al realizar el check-in')
     }
 }
 
@@ -108,7 +158,7 @@ export async function checkOutVisit(id: string) {
         const { data } = await api.post<Visit>(`/visits/${id}/check-out`)
         return data
     } catch (error) {
-        throw new Error(getApiErrorMessage(error, 'Error al realizar el check-out'))
+        throw toVisitApiError(error, 'Error al realizar el check-out')
     }
 }
 
@@ -117,6 +167,6 @@ export async function deleteVisit(id: string) {
     try {
         await api.delete(`/visits/${id}`)
     } catch (error) {
-        throw new Error(getApiErrorMessage(error, 'Error al eliminar la visita'))
+        throw toVisitApiError(error, 'Error al eliminar la visita')
     }
 }

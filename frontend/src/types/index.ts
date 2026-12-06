@@ -793,6 +793,8 @@ export const visitSchema = z.object({
     visitorPhone: z.string().max(15).nullable().optional(),
     reason: z.string().max(256).nullable().optional(),
     qrCode: z.string().max(64).nullable().optional(),
+    // Código corto para dictar (8 caracteres). Null si quien consulta no puede ver el código: misma regla que `qrCode`.
+    shortCode: z.string().max(8).nullable().optional(),
     maxUses: z.number().int().nullable().optional(), // null = ilimitado
     usedCount: z.number().int().default(0), // Contador de usos
     validFrom: z.string().transform((date) => new Date(date)),

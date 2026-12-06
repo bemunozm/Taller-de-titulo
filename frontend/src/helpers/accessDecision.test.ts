@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
   ACCESS_DECISIONS,
-  countAccessDecisions,
   getAccessDecisionMeta,
-  getAttemptDirectionLabel,
+  getAttemptDirection,
+  getDirectionLabel,
+  getEffectiveDecision,
   isAccessDecision,
 } from './accessDecision'
 
@@ -18,83 +19,84 @@ describe('isAccessDecision', () => {
   })
 })
 
-describe('getAccessDecisionMeta', () => {
-  it('Duplicado tiene etiqueta propia y un tono neutro distinto de Permitido', () => {
-    const duplicate = getAccessDecisionMeta('Duplicado')
-
-    expect(duplicate.label).toBe('Duplicado')
-    expect(duplicate.color).toBe('zinc')
-    expect(duplicate.color).not.toBe(getAccessDecisionMeta('Permitido').color)
-    expect(duplicate.description).toMatch(/no abre el portón/)
+describe('getAccessDecisionMeta: nombres nuevos', () => {
+  it.each([
+    ['Permitido', 'Permitido', 'success'],
+    ['Denegado', 'Denegado', 'danger'],
+    ['Pendiente', 'Por aprobar', 'warning'],
+    ['Expirado', 'Sin respuesta', 'muted'],
+    ['Duplicado', 'Repetido', 'muted'],
+    ['Registrado', 'Solo registrado', 'accent'],
+  ])('%s se llama "%s" con tono %s', (decision, label, tone) => {
+    const meta = getAccessDecisionMeta(decision)
+    expect(meta.label).toBe(label)
+    expect(meta.tone).toBe(tone)
+    expect(meta.description).not.toBe('')
   })
 
-  it('Registrado es informativo (azul cielo), distinto de Permitido y aclara que no abre el portón', () => {
-    const registered = getAccessDecisionMeta('Registrado')
-
-    expect(registered.label).toBe('Registrado')
-    expect(registered.color).toBe('sky')
-    expect(registered.color).not.toBe(getAccessDecisionMeta('Permitido').color)
-    expect(registered.description).toMatch(/no abre el portón/)
+  it('ninguna etiqueta repite el nombre técnico salvo Permitido y Denegado', () => {
+    const technical = ACCESS_DECISIONS.filter((decision) => getAccessDecisionMeta(decision).label === decision)
+    expect(technical).toEqual(['Permitido', 'Denegado'])
   })
 
-  it('cada decisión conocida tiene un color distinto', () => {
-    const colors = ACCESS_DECISIONS.map((decision) => getAccessDecisionMeta(decision).color)
-
-    expect(new Set(colors).size).toBe(ACCESS_DECISIONS.length)
-  })
-
-  it('una decisión desconocida se muestra tal cual, en gris', () => {
+  it('una decisión desconocida se muestra tal cual, en neutro', () => {
     expect(getAccessDecisionMeta('Manual-X')).toEqual({
       label: 'Manual-X',
-      color: 'zinc',
+      tone: 'muted',
       description: 'Decisión no reconocida',
     })
     expect(getAccessDecisionMeta('').label).toBe('Sin decisión')
   })
 })
 
-describe('countAccessDecisions', () => {
-  it('cuenta por decisión; Duplicado no suma como Permitido y lo desconocido no suma', () => {
-    const counts = countAccessDecisions([
-      { decision: 'Permitido' },
-      { decision: 'Permitido' },
-      { decision: 'Duplicado' },
-      { decision: 'Denegado' },
-      { decision: 'Aprovado' },
-    ])
+describe('getEffectiveDecision', () => {
+  const now = new Date('2026-12-05T18:00:00.000Z')
 
-    expect(counts).toEqual({
-      Permitido: 2,
-      Denegado: 1,
-      Duplicado: 1,
-      Pendiente: 0,
-      Expirado: 0,
-      Registrado: 0,
-    })
+  it('un pendiente vencido se ve como Expirado', () => {
+    expect(getEffectiveDecision({ decision: 'Pendiente', expiresAt: '2026-12-05T17:59:00.000Z' }, now)).toBe('Expirado')
   })
 
-  it('una lista vacía da todo en cero', () => {
-    expect(Object.values(countAccessDecisions([]))).toEqual([0, 0, 0, 0, 0, 0])
+  it('un pendiente vigente, o sin plazo, sigue pendiente', () => {
+    expect(getEffectiveDecision({ decision: 'Pendiente', expiresAt: '2026-12-05T18:03:00.000Z' }, now)).toBe('Pendiente')
+    expect(getEffectiveDecision({ decision: 'Pendiente', expiresAt: null }, now)).toBe('Pendiente')
+  })
+
+  it('las demás decisiones no cambian', () => {
+    expect(getEffectiveDecision({ decision: 'Permitido', expiresAt: '2020-01-01T00:00:00.000Z' }, now)).toBe('Permitido')
   })
 })
 
-describe('getAttemptDirectionLabel', () => {
-  it('prefiere meta.direction que reporta el worker', () => {
-    expect(getAttemptDirectionLabel({ method: 'Patente - Registro', detection: { meta: { direction: 'entry' } } })).toBe(
-      'Entrada',
-    )
-    expect(getAttemptDirectionLabel({ detection: { meta: { direction: 'exit' } } })).toBe('Salida')
-    expect(getAttemptDirectionLabel({ detection: { meta: { direction: 'both' } } })).toBe('Ambas')
+describe('getAttemptDirection', () => {
+  it('prefiere la dirección de la pasada sobre meta y method', () => {
+    expect(
+      getAttemptDirection({
+        method: 'Patente - Entrada',
+        detection: { meta: { direction: 'entry' } },
+        passage: { direction: 'exit' },
+      }),
+    ).toBe('exit')
   })
 
-  it('sin meta la deduce del sufijo de method', () => {
-    expect(getAttemptDirectionLabel({ method: 'Patente - Entrada', detection: { meta: null } })).toBe('Entrada')
-    expect(getAttemptDirectionLabel({ method: 'Patente - Salida' })).toBe('Salida')
+  it('con pasada unknown cae a meta y luego al sufijo de method', () => {
+    expect(getAttemptDirection({ passage: { direction: 'unknown' }, detection: { meta: { direction: 'exit' } } })).toBe('exit')
+    expect(getAttemptDirection({ passage: { direction: 'unknown' }, method: 'Patente - Entrada' })).toBe('entry')
+    expect(getAttemptDirection({ passage: { direction: 'unknown' }, method: 'Patente - Registro' })).toBe('unknown')
   })
 
-  it('devuelve null si no hay dirección conocida', () => {
-    expect(getAttemptDirectionLabel({ method: 'Patente - Registro' })).toBeNull()
-    expect(getAttemptDirectionLabel({ method: 'Patente', detection: { meta: { direction: 'unknown' } } })).toBeNull()
-    expect(getAttemptDirectionLabel({ method: null, detection: { meta: 'texto' } })).toBeNull()
+  it('sin pasada deduce del sufijo; la dirección no depende del método', () => {
+    expect(getAttemptDirection({ passage: null, method: 'Patente - Salida' })).toBe('exit')
+    expect(getAttemptDirection({ method: 'Manual - Conserje' })).toBe('unknown')
+  })
+
+  it('ignora valores inesperados', () => {
+    expect(getAttemptDirection({ passage: { direction: 'sideways' }, method: 'Patente - Registro' })).toBe('unknown')
+    expect(getAttemptDirection({ method: null, detection: { meta: 'texto' } })).toBe('unknown')
+    expect(getAttemptDirection({ detection: { meta: { direction: 'both' } } })).toBe('unknown')
+  })
+
+  it('etiqueta Entrada, Salida o Sin determinar', () => {
+    expect(getDirectionLabel('entry')).toBe('Entrada')
+    expect(getDirectionLabel('exit')).toBe('Salida')
+    expect(getDirectionLabel('unknown')).toBe('Sin determinar')
   })
 })

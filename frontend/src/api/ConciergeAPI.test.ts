@@ -243,6 +243,7 @@ describe('ConciergeAPI.redeemVisitQr (QR de visitas en el kiosko)', () => {
     [{ status: 'denied', reason: 'already_inside' }],
     [{ status: 'denied', reason: 'no_uses_left' }],
     [{ status: 'denied', reason: 'host_inactive' }],
+    [{ status: 'denied', reason: 'too_many_attempts', retryAfterSeconds: 48 }],
   ])('entrega tal cual la respuesta del contrato %o', async (body) => {
     apiMock.request.mockResolvedValueOnce({ data: body })
 
@@ -253,6 +254,9 @@ describe('ConciergeAPI.redeemVisitQr (QR de visitas en el kiosko)', () => {
     [{ status: 'granted', access: 'otro', doorOpened: true }],
     [{ status: 'granted', access: 'pedestrian' }],
     [{ status: 'denied', reason: 'desconocido' }],
+    [{ status: 'denied', reason: 'too_many_attempts' }],
+    [{ status: 'denied', reason: 'too_many_attempts', retryAfterSeconds: -1 }],
+    [{ status: 'denied', reason: 'too_many_attempts', retryAfterSeconds: '48' }],
     [{ status: 'quizas' }],
     ['texto'],
     [null],
@@ -260,6 +264,23 @@ describe('ConciergeAPI.redeemVisitQr (QR de visitas en el kiosko)', () => {
     apiMock.request.mockResolvedValueOnce({ data: body })
 
     await expect(ConciergeAPI.redeemVisitQr('ABCD1234')).rejects.toBeInstanceOf(UnexpectedQrRedeemResponseError)
+  })
+
+  it('envía el origen del código (cámara o escrito) cuando se indica', async () => {
+    apiMock.request.mockResolvedValue({ data: { status: 'denied', reason: 'invalid' } })
+
+    await ConciergeAPI.redeemVisitQr('K7MQ2RX9', 'typed')
+    await ConciergeAPI.redeemVisitQr('ABCD1234', 'camera')
+
+    expect(apiMock.request).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ data: { qrCode: 'K7MQ2RX9', source: 'typed' } }),
+    )
+    expect(apiMock.request).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ data: { qrCode: 'ABCD1234', source: 'camera' } }),
+    )
+    apiMock.request.mockReset()
   })
 
   it('un 401 desempareja (como cualquier request del kiosko)', async () => {

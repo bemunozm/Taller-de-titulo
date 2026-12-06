@@ -40,6 +40,20 @@ describe('redactPersonalData', () => {
     expect(isSecretKey('visitorName')).toBe(false);
   });
 
+  it('el código corto de una visita es una credencial, igual que el qrCode', () => {
+    expect(
+      redactPersonalData({
+        shortCode: 'K7M2X9PQ',
+        short_code: 'K7M2X9PQ',
+        visit: { qrCode: 'qr', shortCode: 'K7M2X9PQ' },
+      }),
+    ).toEqual({
+      shortCode: '[REDACTED]',
+      short_code: '[REDACTED]',
+      visit: { qrCode: '[REDACTED]', shortCode: '[REDACTED]' },
+    });
+  });
+
   it('compara las claves sin mayúsculas ni separadores', () => {
     expect(
       redactPersonalData({

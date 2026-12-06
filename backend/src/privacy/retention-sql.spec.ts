@@ -153,6 +153,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
         '"requestedPlate" = NULL',
         '"reason" = NULL',
         '"qrCode" = NULL',
+        '"shortCode" = NULL',
         // La patente vive en `vehicles`: la visita suelta su vehículo.
         '"vehicleId" = NULL',
         '"anonymizedAt" = COALESCE(t."anonymizedAt", now())',

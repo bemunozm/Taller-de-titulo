@@ -12,7 +12,9 @@ import {
   HttpCode,
   HttpStatus,
   Logger,
+  BadRequestException,
 } from '@nestjs/common';
+import { isShortCode, normalizeShortCode } from './visit-short-code';
 import {
   ApiTags,
   ApiOperation,
@@ -28,6 +30,9 @@ import {
   ApiConflictResponse,
 } from '@nestjs/swagger';
 import { VisitsService } from './visits.service';
+import { VisitRecentChecksService } from './visit-recent-checks.service';
+import { LookupVisitDto } from './dto/lookup-visit.dto';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { CreateVisitDto } from './dto/create-visit.dto';
 import { UpdateVisitDto } from './dto/update-visit.dto';
 import { ValidateAccessDto } from './dto/validate-access.dto';
@@ -59,7 +64,10 @@ import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
 export class VisitsController {
   private readonly logger = new Logger(VisitsController.name);
 
-  constructor(private readonly visitsService: VisitsService) {}
+  constructor(
+    private readonly visitsService: VisitsService,
+    private readonly recentChecksService: VisitRecentChecksService,
+  ) {}
 
   @Post()
   @RequirePermissions('visits.create')
@@ -244,8 +252,73 @@ export class VisitsController {
     return this.visitsService.findPendingForActor(actor);
   }
 
+  @Get('my-recent-checks')
+  @RequirePermissions('visits.validate-qr')
+  @ApiOperation({
+    summary: 'Mis últimos registros de entrada y salida',
+    description:
+      'Entradas y salidas EXITOSAS que registró el usuario autenticado en las últimas 12 horas, dentro de su condominio (máximo 20, la más reciente primero). Sale de la bitácora de auditoría.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '✅ Registros recientes del usuario',
+    schema: {
+      example: {
+        items: [
+          {
+            id: '5b6f6f55-2f0c-4a53-9e0a-3c8f4a7d9b11',
+            visitId: '123e4567-e89b-12d3-a456-426614174000',
+            visitorName: 'Juan Pérez',
+            kind: 'check-in',
+            at: '2026-12-05T15:00:00.000Z',
+          },
+        ],
+      },
+    },
+  })
+  @ApiForbiddenResponse({
+    description: '❌ No tiene permiso (requiere visits.validate-qr)',
+  })
+  myRecentChecks(@CurrentActor() actor: TenantActor) {
+    return this.recentChecksService.listForActor(actor);
+  }
+
+  @Post('lookup')
+  @RequirePermissions('visits.validate-qr')
+  // `@RateLimit` ARRIBA de `@RequirePermissions`: el throttler corre después
+  // de la autenticación y cuenta por usuario.
+  @RateLimit('visits-lookup')
+  @HttpCode(HttpStatus.OK)
+  // Sin `captureRequest`: el cuerpo lleva la credencial. El resultado queda
+  // registrado (éxito o fallo con su código) sin guardar el código.
+  @Auditable({
+    module: AuditModule.VISITS,
+    action: AuditAction.VISIT_QR_VALIDATE,
+    entityType: 'Visit',
+    description: 'Visita buscada por código',
+  })
+  @ApiOperation({
+    summary: 'Buscar visita por código (QR o código corto)',
+    description:
+      'Busca una visita por el código del QR o por el código corto escrito (con o sin guion). El código viaja en el cuerpo, no en la URL. Devuelve la misma visita que `GET /visits/qr/:qrCode`.',
+  })
+  @ApiBody({ type: LookupVisitDto })
+  @ApiResponse({ status: 200, description: '✅ Visita encontrada' })
+  @ApiBadRequestResponse({ description: '❌ Formato de código inválido' })
+  @ApiNotFoundResponse({
+    description: '❌ Visita no encontrada con el código proporcionado',
+  })
+  @ApiForbiddenResponse({
+    description: '❌ No tiene permiso (requiere visits.validate-qr)',
+  })
+  @ApiResponse({ status: 429, description: '❌ Demasiados intentos' })
+  lookup(@Body() dto: LookupVisitDto, @CurrentActor() actor: TenantActor) {
+    return this.visitsService.findByQRCodeForActor(dto.code, actor);
+  }
+
   @Get('qr/:qrCode')
   @RequirePermissions('visits.read')
+  @RateLimit('visits-lookup')
   @ApiOperation({
     summary: 'Buscar visita por código QR',
     description:
@@ -269,6 +342,10 @@ export class VisitsController {
       },
     },
   })
+  @ApiBadRequestResponse({
+    description:
+      '❌ El valor tiene forma de código corto (usar POST /visits/lookup)',
+  })
   @ApiNotFoundResponse({
     description: '❌ Visita no encontrada con ese código QR',
   })
@@ -279,6 +356,13 @@ export class VisitsController {
     @Param('qrCode') qrCode: string,
     @CurrentActor() actor: TenantActor,
   ) {
+    // El código corto es una credencial: no debe viajar en la URL (queda en
+    // registros de acceso y proxies). Se busca por `POST /visits/lookup`.
+    if (isShortCode(normalizeShortCode(qrCode))) {
+      throw new BadRequestException(
+        'El código corto no se acepta en la URL: use POST /visits/lookup',
+      );
+    }
     return this.visitsService.findByQRCodeForActor(qrCode, actor);
   }
 
@@ -322,13 +406,16 @@ export class VisitsController {
 
   @Post('validate')
   @RequirePermissions('visits.validate-qr')
+  // Mismo tope que el lookup: el identificador puede ser un código corto.
+  @RateLimit('visits-lookup')
   @HttpCode(HttpStatus.OK)
+  // Sin `captureRequest`: el cuerpo lleva la credencial (QR o código corto) y
+  // no debe quedar en claro en `audit_logs`.
   @Auditable({
     module: AuditModule.VISITS,
     action: AuditAction.VISIT_QR_VALIDATE,
     entityType: 'Visit',
     description: 'Acceso de visita validado',
-    captureRequest: true,
     captureResponse: true,
   })
   @ApiOperation({

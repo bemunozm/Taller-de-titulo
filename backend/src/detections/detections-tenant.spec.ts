@@ -456,7 +456,7 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
 describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
   let plates: {
     listDetections: jest.Mock;
-    listAttempts: jest.Mock;
+    findAttemptsPage: jest.Mock;
     listPendingDetections: jest.Mock;
     checkPendingDetectionStatus: jest.Mock;
     respondToPendingDetection: jest.Mock;
@@ -466,7 +466,7 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
   beforeEach(() => {
     plates = {
       listDetections: jest.fn().mockResolvedValue([]),
-      listAttempts: jest.fn().mockResolvedValue([]),
+      findAttemptsPage: jest.fn().mockResolvedValue({ items: [], total: 0 }),
       listPendingDetections: jest.fn().mockResolvedValue([]),
       checkPendingDetectionStatus: jest.fn().mockResolvedValue({}),
       respondToPendingDetection: jest.fn().mockResolvedValue({}),
@@ -494,7 +494,7 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
     const concierge = actor(['detections.read', 'condominium.view-all'], null);
 
     await controller.listDetections(concierge);
-    await controller.listAttempts(concierge);
+    await controller.listAttempts(concierge, {});
     await controller.listPendingDetections();
     await controller.checkPendingDetectionStatus(ATTEMPT_ID);
     await controller.respondToPendingDetection(ATTEMPT_ID, req, {
@@ -503,7 +503,7 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
 
     // Con condominium.view-all: sin alcance por familia (null).
     expect(plates.listDetections).toHaveBeenCalledWith(CTX_A, null);
-    expect(plates.listAttempts).toHaveBeenCalledWith(50, CTX_A, null);
+    expect(plates.findAttemptsPage).toHaveBeenCalledWith({}, CTX_A, null);
     expect(plates.listPendingDetections).toHaveBeenCalledWith(CTX_A);
     expect(plates.checkPendingDetectionStatus).toHaveBeenCalledWith(
       ATTEMPT_ID,
@@ -521,13 +521,13 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
     const resident = actor(['detections.read'], 'fam-1');
 
     await controller.listDetections(resident);
-    await controller.listAttempts(resident);
+    await controller.listAttempts(resident, {});
 
     expect(plates.listDetections).toHaveBeenCalledWith(CTX_A, {
       userId: 'u-1',
       familyId: 'fam-1',
     });
-    expect(plates.listAttempts).toHaveBeenCalledWith(50, CTX_A, {
+    expect(plates.findAttemptsPage).toHaveBeenCalledWith({}, CTX_A, {
       userId: 'u-1',
       familyId: 'fam-1',
     });

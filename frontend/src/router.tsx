@@ -8,10 +8,7 @@ import RequestCodeView from "./views/auth/RequestCodeView";
 import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
 import { ForbiddenView } from "@/views/errors/ForbiddenView";
 import { NotFoundView } from "@/views/errors/NotFoundView";
-import TraceabilityView from "./views/TraceabilityView";
-import TraceabilityDetailView from "./views/TraceabilityDetailView";
-import AnomalyDetailView from "./views/AnomalyDetailView";
-import { PedestrianPassageDetailView } from "./views/PedestrianPassageDetailView";
+import { TraceabilityView } from "./views/TraceabilityView";
 import { StackedLayout } from "./layouts/StackedLayout";
 import { GlobalApprovalDialogs } from './components/GlobalApprovalDialogs'
 import { RealtimeConnection } from './components/RealtimeConnection'
@@ -280,7 +277,7 @@ export default function Router() {
             path="/traceability/:id" 
             element={
               <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
-                <TraceabilityDetailView />
+                <TraceabilityView routeTab="vehicles" />
               </ProtectedRoute>
             }
           />
@@ -289,7 +286,7 @@ export default function Router() {
             path="/traceability/anomalies/:id"
             element={
               <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
-                <AnomalyDetailView />
+                <TraceabilityView routeTab="alerts" />
               </ProtectedRoute>
             }
           />
@@ -298,7 +295,7 @@ export default function Router() {
             path="/traceability/people/:id"
             element={
               <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
-                <PedestrianPassageDetailView />
+                <TraceabilityView routeTab="people" />
               </ProtectedRoute>
             }
           />

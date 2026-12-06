@@ -111,14 +111,16 @@ describe('POST /detections/plates — pasadas multicámara (e2e)', () => {
   /** Intentos de la patente, tal como los ve la trazabilidad. */
   async function attemptsOf(plate: string): Promise<JsonObject[]> {
     const response = ensureStatus(
-      await condominium.admin.http.get(`${API}/detections/plates/attempts`),
+      await condominium.admin.http.get(
+        `${API}/detections/plates/attempts?limit=100&search=${encodeURIComponent(plate)}`,
+      ),
       [200],
       'listar los intentos de acceso',
     );
-    if (!Array.isArray(response.json)) {
-      throw new Error('attempts: se esperaba un arreglo');
+    if (!isJsonObject(response.json) || !Array.isArray(response.json.items)) {
+      throw new Error('attempts: se esperaba { items, total }');
     }
-    return response.json.filter(
+    return response.json.items.filter(
       (entry): entry is JsonObject =>
         isJsonObject(entry) &&
         isJsonObject(entry.detection) &&
@@ -188,12 +190,17 @@ describe('POST /detections/plates — pasadas multicámara (e2e)', () => {
       [
         'at',
         'cameraId',
+        'cameraName',
         'detectionId',
         'direction',
         'directionSource',
         'hasCrop',
         'hasFrame',
       ].sort(),
+    );
+    // La cámara existe: el nombre sale resuelto (no el id).
+    expect(asObject(sighting, 'sighting').cameraName).toEqual(
+      expect.any(String),
     );
     expect(attempt.method).toBe('Patente - Salida');
   });

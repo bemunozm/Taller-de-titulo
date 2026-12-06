@@ -23,7 +23,16 @@ export default defineConfig([
   {
     // El QR de una visita es una credencial de acceso: nada de su flujo
     // (crear, mostrar, escanear) se escribe en consola.
-    files: ['src/components/visits/**/*.{ts,tsx}', 'src/views/QRScannerView.tsx'],
+    files: [
+      'src/components/visits/**/*.{ts,tsx}',
+      'src/components/scanner/**/*.{ts,tsx}',
+      'src/views/QRScannerView.tsx',
+      'src/hooks/useQrScanner.ts',
+      'src/hooks/useQrCamera.ts',
+      'src/hooks/qrScannerMachine.ts',
+      'src/helpers/scanVerdict.ts',
+      'src/helpers/shortCode.ts',
+    ],
     rules: {
       'no-console': 'error',
     },

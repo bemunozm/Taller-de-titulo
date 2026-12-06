@@ -176,21 +176,24 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
   });
 
   it('detecciones: el residente de los intentos de acceso va resumido sin users.update', async () => {
-    const listAttempts = jest.fn(() =>
-      Promise.resolve([
-        { id: 'att-1', residente: fullUser('res-1') } as AccessAttempt,
-        { id: 'att-2', residente: null } as AccessAttempt,
-      ]),
+    const findAttemptsPage = jest.fn(() =>
+      Promise.resolve({
+        items: [
+          { id: 'att-1', residente: fullUser('res-1') } as AccessAttempt,
+          { id: 'att-2', residente: null } as AccessAttempt,
+        ],
+        total: 2,
+      }),
     );
     const controller = new DetectionsController(
-      { listAttempts } as unknown as DetectionsService,
+      { findAttemptsPage } as unknown as DetectionsService,
       {
         getContext: () =>
           Promise.resolve({ organizationId: ORG, isSuperAdmin: false }),
       } as unknown as TenantContextService,
     );
 
-    const attempts = await controller.listAttempts(CONCIERGE);
+    const { items: attempts } = await controller.listAttempts(CONCIERGE, {});
 
     expect(attempts[0].residente).toEqual({
       id: 'res-1',

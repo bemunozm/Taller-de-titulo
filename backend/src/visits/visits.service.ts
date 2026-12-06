@@ -27,7 +27,16 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { VehicleAccessLevel } from '../vehicles/vehicle-access';
-import { isUniqueViolation } from '../common/utils/unique-violation.util';
+import {
+  isUniqueViolation,
+  uniqueViolationConstraint,
+} from '../common/utils/unique-violation.util';
+import {
+  SHORT_CODE_MAX_ATTEMPTS,
+  generateShortCode,
+  isShortCode,
+  normalizeShortCode,
+} from './visit-short-code';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import {
   scopeWhere,
@@ -102,6 +111,27 @@ export interface TenantScopeOptions {
    * `TenantContext` sintético `{ organizationId, isSuperAdmin: false }`.
    */
   organizationId?: string;
+}
+
+/** 404 de una búsqueda por código (QR largo o código corto). */
+export const VISIT_CODE_NOT_FOUND_MESSAGE =
+  'Visita no encontrada con el código proporcionado';
+
+/** Nombre del índice único del código corto (ver la entidad y la migración). */
+const SHORT_CODE_UNIQUE_INDEX = 'UQ_visits_shortCode';
+
+/**
+ * Condición de búsqueda para un código leído o tecleado: si, normalizado
+ * (mayúsculas, sin guion ni espacios), son 8 símbolos del alfabeto es un código
+ * corto; cualquier otra cosa se busca tal cual como `qrCode` (hash de 32).
+ */
+export function visitCodeCondition(
+  code: string,
+): { shortCode: string } | { qrCode: string } {
+  const normalized = normalizeShortCode(code);
+  return isShortCode(normalized)
+    ? { shortCode: normalized }
+    : { qrCode: code.trim() };
 }
 
 /** Estados con los que se puede crear una visita (Fase 4 · P3). */
@@ -328,6 +358,31 @@ export class VisitsService {
     throw new ConflictException(
       `No se puede ${action} la visita: está ${describeVisitStatus(current.status)}`,
     );
+  }
+
+  /**
+   * Ejecuta `work` con un código corto recién generado y lo repite con otro si
+   * el índice único lo rechaza (colisión: 1 en ~8,5e11, pero la unicidad es de
+   * la BD, no del azar). Acotado: tras `SHORT_CODE_MAX_ATTEMPTS` intentos
+   * relanza el error. Cualquier otro error pasa tal cual.
+   */
+  private async withUniqueShortCode<T>(
+    work: (shortCode: string) => Promise<T>,
+  ): Promise<T> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await work(generateShortCode());
+      } catch (error) {
+        const collision =
+          uniqueViolationConstraint(error) === SHORT_CODE_UNIQUE_INDEX;
+        if (!collision || attempt >= SHORT_CODE_MAX_ATTEMPTS) {
+          throw error;
+        }
+        this.logger.warn(
+          `Colisión de código corto de visita (intento ${attempt}); se reintenta`,
+        );
+      }
+    }
   }
 
   /**
@@ -597,6 +652,9 @@ export class VisitsService {
     // en las vehiculares es el respaldo si el LPR falla). Una solicitud
     // AWAITING_APPROVAL no tiene QR (seguridad B1): `approve` lo genera.
     visit.qrCode = awaitingApproval ? null : this.generateQRCode();
+    // El código corto escrito comparte ciclo de vida con el QR: se asigna al
+    // guardar (`withUniqueShortCode` reintenta ante una colisión de unicidad).
+    visit.shortCode = null;
 
     // Si es visita vehicular, crear o asociar vehículo
     if (type === VisitType.VEHICULAR) {
@@ -625,7 +683,12 @@ export class VisitsService {
       }
     }
 
-    const savedVisit = await this.visitRepository.save(visit);
+    const savedVisit = awaitingApproval
+      ? await this.visitRepository.save(visit)
+      : await this.withUniqueShortCode((shortCode) => {
+          visit.shortCode = shortCode;
+          return this.visitRepository.save(visit);
+        });
 
     if (!awaitingApproval) {
       // Notificar al host sobre la creación de la visita
@@ -704,8 +767,10 @@ export class VisitsService {
     tenantScope: TenantScope,
     options: ResolveRequestOptions,
   ): Promise<Visit> {
-    const approved = await this.visitRepository.manager.transaction(
-      async (manager) => {
+    // Una colisión del código corto aborta la transacción entera: se reintenta
+    // completa con otro código (la visita sigue en AWAITING_APPROVAL).
+    const approved = await this.withUniqueShortCode((shortCode) =>
+      this.visitRepository.manager.transaction(async (manager) => {
         const visits = manager.getRepository(Visit);
         await this.claimTransition(
           visits,
@@ -716,6 +781,7 @@ export class VisitsService {
           'aprobar',
           {
             qrCode: this.generateQRCode(),
+            shortCode,
             ...this.responderPatch(options),
           },
         );
@@ -732,7 +798,7 @@ export class VisitsService {
         );
 
         return this.readResolvedRequest(visits, visitId, tenantScope);
-      },
+      }),
     );
 
     await this.notifyHostBestEffort(approved, 'la aprobación', {
@@ -987,7 +1053,9 @@ export class VisitsService {
         familyId: actor.familyId ?? null,
       })
     ) {
+      // El código corto es la misma credencial que el QR: misma regla.
       visit.qrCode = null;
+      visit.shortCode = null;
     }
     visit.host = optionalEmbeddedUserFor(visit.host, actor);
     if (visit.vehicle) {
@@ -1091,16 +1159,16 @@ export class VisitsService {
     );
   }
 
-  /** `GET /visits/qr/:qrCode`. */
-  async findByQRCodeForActor(
-    qrCode: string,
-    actor: TenantActor,
-  ): Promise<Visit> {
-    const visit = await this.findByQRCode(qrCode);
+  /**
+   * `GET /visits/qr/:qrCode` y `POST /visits/lookup`: la visita de un código
+   * (QR largo o código corto escrito), tal como la ve el actor.
+   */
+  async findByQRCodeForActor(code: string, actor: TenantActor): Promise<Visit> {
+    const visit = await this.findByQRCode(code);
     this.assertVisitInFamilyScope(
       visit,
       familyScopeOf(actor),
-      'Visita no encontrada con el código QR proporcionado',
+      VISIT_CODE_NOT_FOUND_MESSAGE,
     );
     return this.presentForViewer(visit, actor);
   }
@@ -1255,19 +1323,21 @@ export class VisitsService {
 
   /**
    * Buscar visita por código QR (para TODAS las visitas: peatonales y vehiculares)
-   * Las visitas vehiculares también tienen QR como respaldo del LPR
+   * Las visitas vehiculares también tienen QR como respaldo del LPR.
+   *
+   * Acepta también el código corto escrito (con o sin guion, en cualquier
+   * caja): un valor de 8 símbolos del alfabeto se busca por `shortCode`; el
+   * resto, por `qrCode` (ver `visitCodeCondition`).
    */
-  async findByQRCode(qrCode: string): Promise<Visit> {
+  async findByQRCode(code: string): Promise<Visit> {
     const ctx = await this.tenantContext.getContext();
     const visit = await this.visitRepository.findOne({
-      where: scopeWhere({ qrCode }, ctx),
+      where: scopeWhere(visitCodeCondition(code), ctx),
       relations: ['host', 'family', 'vehicle'],
     });
 
     if (!visit) {
-      throw new NotFoundException(
-        'Visita no encontrada con el código QR proporcionado',
-      );
+      throw new NotFoundException(VISIT_CODE_NOT_FOUND_MESSAGE);
     }
 
     return visit;

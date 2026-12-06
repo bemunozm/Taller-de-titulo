@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
+  ILike,
   In,
   LessThan,
   Repository,
@@ -20,6 +21,9 @@ import {
 } from 'typeorm';
 import { AnomalyEvent } from './entities/anomaly-event.entity';
 import { Camera } from '../cameras/entities/camera.entity';
+import { loadCameraNames } from '../cameras/camera-names';
+import { dateRangeFilter } from '../common/utils/date-range.util';
+import { containsPattern } from '../common/utils/like-pattern.util';
 import { VisionAnalysisService } from './services/vision-analysis.service';
 import { AiVisionBudget } from './services/ai-vision-budget';
 import { User } from '../users/entities/user.entity';
@@ -72,7 +76,7 @@ export type AnomalyWithResolver = AnomalyEvent & {
 export type AnomalyDetail = Omit<
   AnomalyWithResolver,
   'snapshotKey' | 'snapshotJpegB64'
-> & { hasSnapshot: boolean };
+> & { hasSnapshot: boolean; cameraName: string | null };
 
 /** Resultado de `updateStatus`: la fila y el estado que tenía antes. */
 export interface AnomalyStatusChange {
@@ -124,8 +128,11 @@ const ANOMALY_SUMMARY_SELECT: FindOptionsSelect<AnomalyEvent> = {
 };
 
 /** Resultado de `GET /anomalies`: página de anomalías (sin foto) y total filtrado. */
+/** Una anomalía del listado, con el nombre actual de su cámara. */
+export type AnomalyListItem = AnomalyEvent & { cameraName: string | null };
+
 export interface AnomalyPage {
-  items: AnomalyEvent[];
+  items: AnomalyListItem[];
   total: number;
 }
 
@@ -385,6 +392,11 @@ export class AnomaliesService
     if (query.status) filters.status = query.status;
     if (query.type) filters.anomalyType = query.type;
     if (query.cameraId) filters.cameraId = query.cameraId;
+    const timestamp = dateRangeFilter(query.from, query.to);
+    if (timestamp) filters.timestamp = timestamp;
+    // Búsqueda sobre el razonamiento de la IA: literal (comodines escapados) y acotada.
+    const searchPattern = containsPattern(query.search);
+    if (searchPattern) filters.aiReasoning = ILike(searchPattern);
 
     const [items, total] = await this.anomaliesRepository.findAndCount({
       select: ANOMALY_SUMMARY_SELECT,
@@ -396,7 +408,17 @@ export class AnomaliesService
       ),
       skip: query.offset ?? 0,
     });
-    return { items, total };
+    const names = await loadCameraNames(
+      this.cameraRepository,
+      items.map((item) => item.cameraId),
+    );
+    return {
+      items: items.map((item) => ({
+        ...item,
+        cameraName: names.get(item.cameraId) ?? null,
+      })),
+      total,
+    };
   }
 
   /**
@@ -417,6 +439,10 @@ export class AnomaliesService
       ...rest,
       hasSnapshot: Boolean(snapshotKey) || Boolean(snapshotJpegB64),
       resolvedByName: await this.resolverName(anomaly.resolvedById),
+      cameraName:
+        (await loadCameraNames(this.cameraRepository, [anomaly.cameraId])).get(
+          anomaly.cameraId,
+        ) ?? null,
     };
   }
 

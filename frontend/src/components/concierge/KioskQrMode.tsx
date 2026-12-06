@@ -1,7 +1,9 @@
-import { useRef } from 'react'
-import { ArrowLeftIcon, QrCodeIcon } from '@heroicons/react/24/outline'
+import { useRef, useState } from 'react'
+import { ArrowLeftIcon, PencilSquareIcon, QrCodeIcon } from '@heroicons/react/24/outline'
 import { Button } from '@/components/ui/Button'
+import { KioskCodeEntry } from '@/components/concierge/KioskCodeEntry'
 import { KioskNotice } from '@/components/concierge/KioskNotice'
+import { KioskPauseNotice } from '@/components/concierge/KioskPauseNotice'
 import { describeQrOutcome } from '@/helpers/kioskQr'
 import { useKioskQrRedeem, type KioskQrPhase } from '@/hooks/kiosk/useKioskQrRedeem'
 
@@ -20,16 +22,35 @@ const STATUS_TEXT: Record<Exclude<KioskQrPhase, 'result'>, string> = {
  * Camino "Tengo un código QR" del kiosko: el visitante acerca el QR de su
  * visita a la cámara frontal y, si es válido, se abre la puerta. Sin agente
  * ni llamada: el canje es una sola consulta al backend (ver `useKioskQrRedeem`).
+ *
+ * Si no puede mostrar el QR, "No puedo mostrar mi código" cambia a escribir
+ * los 8 caracteres en un teclado propio (ver `KioskCodeEntry`). Al cambiar de
+ * pantalla la cámara se libera: cada una monta lo suyo.
  */
 export function KioskQrMode({ onExit }: KioskQrModeProps) {
+  const [mode, setMode] = useState<'camera' | 'typed'>('camera')
+
+  return mode === 'typed' ? (
+    <KioskCodeEntry onExit={onExit} onBackToCamera={() => setMode('camera')} />
+  ) : (
+    <KioskQrCamera onExit={onExit} onTypeCode={() => setMode('typed')} />
+  )
+}
+
+interface KioskQrCameraProps {
+  onExit: () => void
+  onTypeCode: () => void
+}
+
+function KioskQrCamera({ onExit, onTypeCode }: KioskQrCameraProps) {
   const containerRef = useRef<HTMLDivElement>(null)
-  const { phase, outcome } = useKioskQrRedeem({ containerRef, onExit })
+  const { phase, outcome, pausedSeconds } = useKioskQrRedeem({ containerRef, onExit })
   const isResult = phase === 'result' && outcome !== null
 
   return (
     <div className="mx-auto w-full max-w-md">
       {isResult && (
-        <KioskNotice {...describeQrOutcome(outcome)}>
+        <KioskNotice {...describeQrOutcome(outcome)} focusOnMount>
           <Button color="cyan" onClick={onExit} className="mt-10 min-h-16 w-full items-center! text-lg!">
             Volver al inicio
           </Button>
@@ -56,15 +77,30 @@ export function KioskQrMode({ onExit }: KioskQrModeProps) {
           <div ref={containerRef} className="size-full" />
         </div>
 
-        <p aria-live="polite" className="mt-5 min-h-7 text-center text-lg font-medium text-cyan-200">
-          {phase === 'result' ? '' : STATUS_TEXT[phase]}
-        </p>
+        {pausedSeconds > 0 ? (
+          <div className="mt-5">
+            <KioskPauseNotice
+              seconds={pausedSeconds}
+              retry="probar de nuevo"
+              meanwhile="La cámara sigue encendida. Mientras tanto puedes llamar a la casa."
+            />
+          </div>
+        ) : (
+          <p aria-live="polite" className="mt-5 min-h-7 text-center text-lg font-medium text-cyan-200">
+            {phase === 'result' ? '' : STATUS_TEXT[phase]}
+          </p>
+        )}
 
         <p className="mt-2 text-center text-base text-zinc-400">
           La cámara solo lee el código; no se guardan imágenes.
         </p>
 
-        <Button outline onClick={onExit} className="mt-8 min-h-16 w-full items-center! text-lg!">
+        <Button outline onClick={onTypeCode} className="mt-8 min-h-16 w-full items-center! text-lg!">
+          <PencilSquareIcon data-slot="icon" />
+          No puedo mostrar mi código
+        </Button>
+
+        <Button plain onClick={onExit} className="mt-3 min-h-16 w-full items-center! text-lg!">
           <ArrowLeftIcon data-slot="icon" />
           Volver
         </Button>

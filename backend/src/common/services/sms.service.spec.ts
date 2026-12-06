@@ -106,6 +106,32 @@ describe('SmsService (Fase 4 · P7)', () => {
       expectNoPii();
     });
 
+    it('incluye el código corto en bloques de 4 como respaldo del QR', async () => {
+      const service = serviceWith(ENABLED);
+
+      await service.sendQRCodeSMS({ ...QR_PARAMS, shortCode: 'K7M2X9PQ' });
+
+      const [[mail]] = sendMail.mock.calls as Array<[{ html: string }]>;
+      expect(mail.html).toContain('K7M2-X9PQ');
+    });
+
+    it('sin código corto (visitas anteriores) el mensaje sale igual, sin el bloque', async () => {
+      const service = serviceWith(ENABLED);
+
+      await service.sendQRCodeSMS(QR_PARAMS);
+
+      const [[mail]] = sendMail.mock.calls as Array<[{ html: string }]>;
+      expect(mail.html).not.toContain('Dicta o escribe');
+    });
+
+    it('el código corto no se escribe en los logs', async () => {
+      const service = serviceWith(ENABLED);
+
+      await service.sendQRCodeSMS({ ...QR_PARAMS, shortCode: 'K7M2X9PQ' });
+
+      expect(lines.join('\n')).not.toContain('K7M2');
+    });
+
     it('escapa el nombre del visitante en el HTML del mensaje', async () => {
       const service = serviceWith(ENABLED);
 
