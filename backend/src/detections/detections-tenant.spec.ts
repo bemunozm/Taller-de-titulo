@@ -160,10 +160,10 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
         { id: 'res-2' },
       ]);
       vehiclesService.findByOwnerIds.mockResolvedValue([
-        { plate: 'abcd12', createdAt: since1 },
-        { plate: 'WXYZ98', createdAt: since2 },
+        { plate: 'abcd12', scopeSince: since1 },
+        { plate: 'WXYZ98', scopeSince: since2 },
         // Misma patente registrada dos veces: cuenta la fecha más antigua.
-        { plate: 'ABCD12', createdAt: since2 },
+        { plate: 'ABCD12', scopeSince: since2 },
       ]);
 
       await service.listDetections(CTX_A, RESIDENT);
@@ -236,7 +236,7 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
     const since = new Date('2026-10-01T10:00:00Z');
     usersService.findByFamily.mockResolvedValue([{ id: 'res-1' }]);
     vehiclesService.findByOwnerIds.mockResolvedValue([
-      { plate: 'abcd12', createdAt: since },
+      { plate: 'abcd12', scopeSince: since },
     ]);
 
     await service.listAttempts(50, CTX_A, RESIDENT);

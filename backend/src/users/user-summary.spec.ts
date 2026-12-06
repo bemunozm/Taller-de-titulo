@@ -11,6 +11,7 @@ import type { UnitsService } from '../units/units.service';
 import type { Unit } from '../units/entities/unit.entity';
 import { VehiclesController } from '../vehicles/vehicles.controller';
 import type { VehiclesService } from '../vehicles/vehicles.service';
+import type { VehicleActivityService } from '../vehicles/vehicle-activity.service';
 import type { Vehicle } from '../vehicles/entities/vehicle.entity';
 import type { User } from './entities/user.entity';
 import {
@@ -79,15 +80,24 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
   });
 
   it('vehículos: el propietario va resumido para el Conserje y completo para el Administrador', async () => {
-    const listAll = jest.fn(() =>
-      Promise.resolve([{ id: 'veh-1', owner: fullUser('owner-1') } as Vehicle]),
+    const listPage = jest.fn(() =>
+      Promise.resolve({
+        items: [{ id: 'veh-1', owner: fullUser('owner-1') } as Vehicle],
+        total: 1,
+      }),
     );
-    const controller = new VehiclesController({
-      listAll,
-    } as unknown as VehiclesService);
+    const describeActivity = jest.fn(() => Promise.resolve(new Map()));
+    const controller = new VehiclesController(
+      { listPage } as unknown as VehiclesService,
+      { describe: describeActivity } as unknown as VehicleActivityService,
+    );
 
-    const [forConcierge] = await controller.list(CONCIERGE);
-    const [forAdmin] = await controller.list(ADMIN);
+    const {
+      items: [forConcierge],
+    } = await controller.list({}, CONCIERGE);
+    const {
+      items: [forAdmin],
+    } = await controller.list({}, ADMIN);
 
     expect(forConcierge.owner).toEqual({
       id: 'owner-1',

@@ -14,6 +14,7 @@ import { AccessControlController } from '../../hub/access-control.controller';
 import { PrivacyController } from '../../privacy/privacy.controller';
 import { PedestrianPassagesController } from '../../pedestrian-passages/pedestrian-passages.controller';
 import { VisitsController } from '../../visits/visits.controller';
+import { VehiclesController } from '../../vehicles/vehicles.controller';
 import { ServiceApiKeyGuard } from '../../auth/guards/service-api-key.guard';
 import {
   DEFAULT_THROTTLER_NAME,
@@ -182,6 +183,14 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     ],
     ['POST /streams/whep', StreamsController, 'whep', 'streams-whep'],
     ['POST /visits/lookup', VisitsController, 'lookup', 'visits-lookup'],
+    ['GET /vehicles', VehiclesController, 'list', 'vehicles-read'],
+    ['GET /vehicles/stats', VehiclesController, 'stats', 'vehicles-read'],
+    [
+      'GET /vehicles/:id/passages',
+      VehiclesController,
+      'passages',
+      'vehicles-read',
+    ],
     [
       'GET /visits/qr/:qrCode',
       VisitsController,
@@ -216,9 +225,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     PedestrianPassagesController,
     StreamsController,
     VisitsController,
+    VehiclesController,
   ];
 
-  it('exactamente estas 27 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 30 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -237,7 +247,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(27);
+    expect(limited).toHaveLength(30);
   });
 
   it.each(ROUTES)(
@@ -287,6 +297,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'access-manual-open': { limit: 6, ttl: minute },
       'pedestrian-passage-ingest': { limit: 60, ttl: minute },
       'visits-lookup': { limit: 60, ttl: minute },
+      'vehicles-read': { limit: 120, ttl: minute },
     });
   });
 

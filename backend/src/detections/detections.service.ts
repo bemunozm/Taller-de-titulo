@@ -983,8 +983,8 @@ export class DetectionsService implements OnModuleDestroy {
   /**
    * Patentes (en mayúsculas) de los vehículos de la familia de un actor
    * acotado a su familia (Fase 4 · P5.C), con la fecha desde la que la
-   * familia puede ver su historial: el registro del vehículo (corrección P5,
-   * cyber M3). Sin familia, ninguna: un residente sin familia no ve
+   * familia puede ver su historial: `Vehicle.scopeSince` (registro del vehículo
+   * o último cambio de dueño/patente; corrección P5, cyber M3). Sin familia, ninguna: un residente sin familia no ve
    * detecciones. Si la familia registró dos veces la misma patente, cuenta la
    * fecha más antigua.
    */
@@ -1003,7 +1003,9 @@ export class DetectionsService implements OnModuleDestroy {
     const sinceByPlate = new Map<string, Date>();
     for (const vehicle of vehicles) {
       const plate = vehicle.plate.toUpperCase();
-      const since = vehicle.createdAt;
+      // `scopeSince` (not `createdAt`): it also moves when the owner or the
+      // plate changes, so a family never sees history from before it owned it.
+      const since = vehicle.scopeSince;
       const current = sinceByPlate.get(plate);
       if (!current || since < current) {
         sinceByPlate.set(plate, since);

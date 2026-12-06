@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { Vehicle } from './entities/vehicle.entity';
 import { VehiclesService } from './vehicles.service';
 import { VehiclesController } from './vehicles.controller';
+import { VehicleActivityService } from './vehicle-activity.service';
 import { UsersModule } from '../users/users.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 
@@ -12,7 +13,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
     UsersModule,
     NotificationsModule,
   ],
-  providers: [VehiclesService],
+  providers: [VehiclesService, VehicleActivityService],
   controllers: [VehiclesController],
   exports: [VehiclesService],
 })
