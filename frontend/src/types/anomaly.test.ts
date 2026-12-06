@@ -107,6 +107,14 @@ describe('parseAnomalyListItem / parseAnomalyListPage', () => {
     expect(item).not.toHaveProperty('snapshotJpegB64')
   })
 
+  it('el listado conserva hasSnapshot por fila: true, false y ausente (= sin foto)', () => {
+    const page = parseAnomalyListPage({
+      items: [{ ...FULL, id: 'con', hasSnapshot: true }, { ...FULL, id: 'sin', hasSnapshot: false }, { id: 'viejo' }],
+      total: 3,
+    })
+    expect(page.items.map((item) => [item.id, item.hasSnapshot])).toEqual([['con', true], ['sin', false], ['viejo', false]])
+  })
+
   it('lee { items, total }', () => {
     const row = { ...FULL }
     const page = parseAnomalyListPage({ items: [row, { ...row, id: 'otra' }], total: 57 })
