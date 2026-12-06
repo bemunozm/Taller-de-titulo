@@ -30,6 +30,9 @@ const vehicleApi = vi.hoisted(() => ({
 }))
 vi.mock('@/api/VehicleAPI', () => vehicleApi)
 
+// CI has no VITE_API_URL: the real client would throw on import.
+vi.mock('@/lib/axios', () => ({ default: { get: vi.fn(), post: vi.fn(), request: vi.fn() } }))
+
 const userApi = vi.hoisted(() => ({ getUserOptions: vi.fn(async () => []) }))
 vi.mock('@/api/UserAPI', () => userApi)
 
