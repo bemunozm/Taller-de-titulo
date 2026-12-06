@@ -54,6 +54,10 @@ export interface RateLimitPolicy {
  *    foto (hasta ~450 KB): un worker con un bug no debe poder llenar la BD. 60
  *    por minuto por key (un condominio) es ~10 veces el pico real de una
  *    portería; `/anomalies` y `/detections/plates` no tienen tope propio.
+ *  - `visits-lookup`: el escáner del conserje busca una visita por código QR o
+ *    código corto (`POST /visits/lookup` y `GET /visits/qr/:qrCode`, por
+ *    usuario). El código corto tiene ~8,5e11 combinaciones: 60 por minuto cubre
+ *    el uso real de una portería y hace inviable adivinarlo.
  */
 export const RATE_LIMIT_POLICIES = {
   'concierge-session-start': { limit: 6, ttl: MINUTE_MS },
@@ -74,6 +78,7 @@ export const RATE_LIMIT_POLICIES = {
   'privacy-erasure': { limit: 20, ttl: 60 * MINUTE_MS },
   'access-manual-open': { limit: 6, ttl: MINUTE_MS },
   'pedestrian-passage-ingest': { limit: 60, ttl: MINUTE_MS },
+  'visits-lookup': { limit: 60, ttl: MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

@@ -18,6 +18,7 @@ import type {
   VisitsService,
 } from '../../visits/visits.service';
 import { KioskQrService, type KioskRedeemer } from './kiosk-qr.service';
+import { KioskTypedCodeLimiter } from './kiosk-typed-code-limiter';
 import { anyString } from '../../test-utils/matchers';
 
 describe('KioskQrService', () => {
@@ -35,6 +36,7 @@ describe('KioskQrService', () => {
   let auditService: {
     log: jest.Mock<Promise<unknown>, [Record<string, unknown>]>;
   };
+  let limiter: KioskTypedCodeLimiter;
   let service: KioskQrService;
 
   function makeVisit(overrides: Partial<Visit> = {}): Visit {
@@ -83,12 +85,14 @@ describe('KioskQrService', () => {
         .fn<Promise<unknown>, [Record<string, unknown>]>()
         .mockResolvedValue({}),
     };
+    limiter = new KioskTypedCodeLimiter();
     service = new KioskQrService(
       visitsService as unknown as VisitsService,
       usersService as unknown as UsersService,
       hubGateway as unknown as HubGateway,
       notificationsService as unknown as NotificationsService,
       auditService as unknown as AuditService,
+      limiter,
     );
   });
 
@@ -466,6 +470,324 @@ describe('KioskQrService', () => {
       const logged = JSON.stringify(calls);
       expect(logged).not.toContain(QR);
       expect(logged).toContain('kiosk-1');
+    });
+  });
+
+  describe('código corto: pausa tras 5 fallos seguidos (decidida por la forma del valor)', () => {
+    /** 8 símbolos del alfabeto: tiene forma de código corto. */
+    const SHORT = 'ZZZZZZZZ';
+    const TYPED = 'typed' as const;
+
+    function failOnce(
+      source: 'typed' | 'camera' = TYPED,
+      code: string = SHORT,
+    ): Promise<unknown> {
+      visitsService.validateAccess.mockResolvedValue(invalid(undefined));
+      return service.redeem(KIOSK, code, source);
+    }
+
+    it('los 4 primeros fallos devuelven invalid; el 5.º devuelve too_many_attempts con 60 s', async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await expect(failOnce()).resolves.toEqual({
+          status: 'denied',
+          reason: 'invalid',
+        });
+      }
+
+      await expect(failOnce()).resolves.toEqual({
+        status: 'denied',
+        reason: 'too_many_attempts',
+        retryAfterSeconds: 60,
+      });
+    });
+
+    it('un valor con forma de código corto declarado como camera también cuenta y se pausa', async () => {
+      for (let i = 0; i < 4; i += 1) await failOnce('camera');
+
+      await expect(failOnce('camera')).resolves.toEqual({
+        status: 'denied',
+        reason: 'too_many_attempts',
+        retryAfterSeconds: 60,
+      });
+      // En pausa: ni se mira el código, aunque diga ser de la cámara.
+      visitsService.validateAccess.mockClear();
+      await expect(
+        service.redeem(KIOSK, SHORT, 'camera'),
+      ).resolves.toMatchObject({ reason: 'too_many_attempts' });
+      expect(visitsService.validateAccess).not.toHaveBeenCalled();
+    });
+
+    it('el código corto con guion y minúsculas también cuenta (se normaliza antes de decidir)', async () => {
+      for (let i = 0; i < 4; i += 1) await failOnce('camera', 'zzzz-zzzz');
+
+      await expect(failOnce('camera', 'zzzz-zzzz')).resolves.toMatchObject({
+        reason: 'too_many_attempts',
+      });
+    });
+
+    it('un QR largo NUNCA se pausa, aunque se declare typed', async () => {
+      visitsService.validateAccess.mockResolvedValue(invalid(undefined));
+      for (let i = 0; i < 10; i += 1) {
+        await expect(service.redeem(KIOSK, QR, TYPED)).resolves.toEqual({
+          status: 'denied',
+          reason: 'invalid',
+        });
+      }
+      visitsService.validateAccess.mockResolvedValue(valid(makeVisit()));
+
+      await expect(service.redeem(KIOSK, QR, TYPED)).resolves.toMatchObject({
+        status: 'granted',
+      });
+      expect(
+        notificationsService.notifyByRoleForOrganization,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('el QR largo sigue concediendo durante la pausa del código corto', async () => {
+      for (let i = 0; i < 5; i += 1) await failOnce();
+      visitsService.validateAccess.mockResolvedValue(valid(makeVisit()));
+
+      await expect(service.redeem(KIOSK, QR, 'camera')).resolves.toMatchObject({
+        status: 'granted',
+      });
+      await expect(service.redeem(KIOSK, SHORT, TYPED)).resolves.toMatchObject({
+        reason: 'too_many_attempts',
+      });
+    });
+
+    it('un canje exitoso reinicia el contador', async () => {
+      for (let i = 0; i < 4; i += 1) await failOnce();
+      visitsService.validateAccess.mockResolvedValue(valid(makeVisit()));
+      await expect(service.redeem(KIOSK, SHORT, TYPED)).resolves.toMatchObject({
+        status: 'granted',
+      });
+
+      // Cuatro fallos más NO pausan (el contador había vuelto a cero).
+      for (let i = 0; i < 4; i += 1) {
+        await expect(failOnce()).resolves.toEqual({
+          status: 'denied',
+          reason: 'invalid',
+        });
+      }
+    });
+
+    it('la pausa de un kiosko no afecta a otro', async () => {
+      for (let i = 0; i < 5; i += 1) await failOnce();
+      visitsService.validateAccess.mockResolvedValue(valid(makeVisit()));
+
+      await expect(
+        service.redeem({ hubId: 'kiosk-2', organizationId: ORG }, SHORT, TYPED),
+      ).resolves.toMatchObject({ status: 'granted' });
+    });
+
+    it('al iniciar la pausa avisa a conserjería UNA vez, sin código ni PII', async () => {
+      for (let i = 0; i < 4; i += 1) await failOnce();
+      expect(
+        notificationsService.notifyByRoleForOrganization,
+      ).not.toHaveBeenCalled();
+
+      await failOnce();
+      await failOnce();
+      await failOnce();
+
+      expect(
+        notificationsService.notifyByRoleForOrganization,
+      ).toHaveBeenCalledTimes(1);
+      const call = notificationsService.notifyByRoleForOrganization.mock
+        .calls[0] as unknown[];
+      expect(call[0]).toBe('Conserje');
+      expect(call[1]).toBe(ORG);
+      expect(JSON.stringify(call)).not.toContain(SHORT);
+      expect(call[5]).toEqual(containing({ data: { hubId: 'kiosk-1' } }));
+    });
+
+    describe('fatiga de alertas: una por kiosko cada 15 minutos', () => {
+      let now: number;
+      let nowSpy: jest.SpyInstance<number, []>;
+
+      beforeEach(() => {
+        now = 1_800_000_000_000;
+        nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+      });
+
+      afterEach(() => {
+        nowSpy.mockRestore();
+      });
+
+      async function pauseKiosk(hubId = 'kiosk-1'): Promise<void> {
+        visitsService.validateAccess.mockResolvedValue(invalid(undefined));
+        for (let i = 0; i < 5; i += 1) {
+          await service.redeem({ hubId, organizationId: ORG }, SHORT, TYPED);
+        }
+      }
+
+      it('una segunda pausa dentro de 15 min no vuelve a alertar; pasada la ventana, sí', async () => {
+        const notify = notificationsService.notifyByRoleForOrganization;
+
+        await pauseKiosk();
+        expect(notify).toHaveBeenCalledTimes(1);
+
+        now += 61_000; // terminó la pausa (60 s)
+        await pauseKiosk();
+        expect(notify).toHaveBeenCalledTimes(1);
+
+        now += 14 * 60_000; // 15 min y 1 s desde la primera alerta
+        await pauseKiosk();
+        expect(notify).toHaveBeenCalledTimes(2);
+      });
+
+      it('el límite es por kiosko', async () => {
+        const notify = notificationsService.notifyByRoleForOrganization;
+
+        await pauseKiosk('kiosk-1');
+        await pauseKiosk('kiosk-2');
+
+        expect(notify).toHaveBeenCalledTimes(2);
+      });
+
+      it('un canje exitoso no reabre la ventana de alertas', async () => {
+        const notify = notificationsService.notifyByRoleForOrganization;
+        await pauseKiosk();
+
+        now += 61_000;
+        visitsService.validateAccess.mockResolvedValue(valid(makeVisit()));
+        await service.redeem(KIOSK, SHORT, TYPED);
+        await pauseKiosk();
+
+        expect(notify).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it('un fallo del aviso no cambia la respuesta de la pausa', async () => {
+      notificationsService.notifyByRoleForOrganization.mockRejectedValue(
+        new Error('BD'),
+      );
+      for (let i = 0; i < 4; i += 1) await failOnce();
+
+      await expect(failOnce()).resolves.toMatchObject({
+        reason: 'too_many_attempts',
+      });
+    });
+
+    it('el intento en pausa queda auditado como too_many_attempts (sin el código)', async () => {
+      for (let i = 0; i < 5; i += 1) await failOnce();
+      auditService.log.mockClear();
+
+      await service.redeem(KIOSK, 'SECR-ET23', TYPED);
+
+      expect(auditService.log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          newValue: containing({
+            result: 'denied',
+            reason: 'too_many_attempts',
+            redeemSource: 'typed',
+          }),
+        }),
+      );
+      expect(JSON.stringify(auditService.log.mock.calls)).not.toContain('SECR');
+    });
+
+    it('el código corto (con guion, en minúsculas) llega a validateAccess tal cual para normalizarse allí', async () => {
+      await service.redeem(KIOSK, 'k7m2-x9pq', TYPED);
+
+      expect(visitsService.validateAccess).toHaveBeenCalledWith(
+        'k7m2-x9pq',
+        'qr',
+      );
+    });
+  });
+
+  describe('sin oráculo: el rechazo de un código corto es genérico', () => {
+    const SHORT = 'K7M2X9PQ';
+
+    const REAL_REASONS: Array<[string, Visit, string]> = [
+      ['expired', makeVisitFor({ status: VisitStatus.EXPIRED }), 'expired'],
+      [
+        'not_yet_valid',
+        makeVisitFor({
+          validFrom: new Date(Date.now() + 3_600_000),
+          validUntil: new Date(Date.now() + 7_200_000),
+        }),
+        'not_yet_valid',
+      ],
+      [
+        'no_uses_left',
+        makeVisitFor({ status: VisitStatus.COMPLETED }),
+        'no_uses_left',
+      ],
+    ];
+
+    function makeVisitFor(overrides: Partial<Visit>): Visit {
+      return {
+        id: VISIT_ID,
+        organizationId: ORG,
+        type: VisitType.PEDESTRIAN,
+        status: VisitStatus.PENDING,
+        usedCount: 0,
+        maxUses: 1,
+        host: { id: HOST_ID },
+        validFrom: new Date(Date.now() - 60_000),
+        validUntil: new Date(Date.now() + 3_600_000),
+        ...overrides,
+      } as Visit;
+    }
+
+    it.each(REAL_REASONS)(
+      '%s: responde invalid y deja el motivo real en la auditoría',
+      async (_name, visit, real) => {
+        visitsService.validateAccess.mockResolvedValue(invalid(visit));
+
+        await expect(service.redeem(KIOSK, SHORT, 'camera')).resolves.toEqual({
+          status: 'denied',
+          reason: 'invalid',
+        });
+
+        expect(auditService.log).toHaveBeenCalledWith(
+          expect.objectContaining({
+            newValue: containing({
+              result: 'denied',
+              reason: real,
+              redeemSource: 'camera',
+            }),
+          }),
+        );
+      },
+    );
+
+    it('host_inactive también se oculta, pero queda auditado', async () => {
+      usersService.isActiveMemberOfOrganization.mockResolvedValue(false);
+
+      await expect(service.redeem(KIOSK, SHORT, 'typed')).resolves.toEqual({
+        status: 'denied',
+        reason: 'invalid',
+      });
+      expect(auditService.log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          newValue: containing({ reason: 'host_inactive' }),
+        }),
+      );
+    });
+
+    it('already_inside se conserva (el visitante ya entró con ese código)', async () => {
+      visitsService.checkIn.mockRejectedValue(
+        new VisitEntryAlreadyRegisteredException(),
+      );
+
+      await expect(service.redeem(KIOSK, SHORT, 'typed')).resolves.toEqual({
+        status: 'denied',
+        reason: 'already_inside',
+      });
+    });
+
+    it('el QR largo conserva su motivo real (el comportamiento no cambia)', async () => {
+      visitsService.validateAccess.mockResolvedValue(
+        invalid(makeVisitFor({ status: VisitStatus.EXPIRED })),
+      );
+
+      await expect(service.redeem(KIOSK, QR, 'camera')).resolves.toEqual({
+        status: 'denied',
+        reason: 'expired',
+      });
     });
   });
 });

@@ -739,6 +739,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         {
           status: VisitStatus.PENDING,
           qrCode: expect.any(String) as string,
+          shortCode: expect.stringMatching(/^[2-9A-HJKMNP-Z]{8}$/) as string,
           respondedById: 'responder-1',
           respondedAt: expect.any(Date) as Date,
         },
@@ -1779,6 +1780,168 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         service.approve('visit-1', SCOPE, RESPONDER),
       ).rejects.toThrow(ConflictException);
       expect(rows.get('visit-1')?.qrCode).toBeNull();
+    });
+  });
+
+  describe('código corto escrito (mismo ciclo de vida que el QR)', () => {
+    const pedestrianDto: CreateVisitDto = {
+      type: VisitType.PEDESTRIAN,
+      visitorName: 'Visitante Test',
+      validFrom: new Date().toISOString(),
+      validUntil: new Date(Date.now() + 3_600_000).toISOString(),
+      hostId: 'host-1',
+    };
+    const collision = (): Error =>
+      Object.assign(new Error('duplicate key'), {
+        code: '23505',
+        constraint: 'UQ_visits_shortCode',
+      });
+
+    it('create con AWAITING_APPROVAL no genera shortCode', async () => {
+      const visit = await service.create(pedestrianDto, {
+        initialStatus: VisitStatus.AWAITING_APPROVAL,
+      });
+
+      expect(visit.shortCode).toBeNull();
+    });
+
+    it('create directo en PENDING genera un shortCode del alfabeto', async () => {
+      const visit = await service.create(pedestrianDto);
+
+      expect(visit.shortCode).toMatch(/^[2-9A-HJKMNP-Z]{8}$/);
+    });
+
+    it('create reintenta con otro código ante una colisión del índice único', async () => {
+      visitRepository.save.mockRejectedValueOnce(collision());
+
+      const visit = await service.create(pedestrianDto);
+
+      expect(visitRepository.save).toHaveBeenCalledTimes(2);
+      expect(visit.shortCode).toMatch(/^[2-9A-HJKMNP-Z]{8}$/);
+    });
+
+    it('create se rinde tras los intentos máximos de colisión y relanza', async () => {
+      visitRepository.save.mockRejectedValue(collision());
+
+      await expect(service.create(pedestrianDto)).rejects.toThrow(
+        'duplicate key',
+      );
+      expect(visitRepository.save).toHaveBeenCalledTimes(5);
+    });
+
+    it('create NO reintenta ante otro error (p. ej. otra unicidad)', async () => {
+      visitRepository.save.mockRejectedValue(
+        Object.assign(new Error('otro'), {
+          code: '23505',
+          constraint: 'UQ_otra',
+        }),
+      );
+
+      await expect(service.create(pedestrianDto)).rejects.toThrow('otro');
+      expect(visitRepository.save).toHaveBeenCalledTimes(1);
+    });
+
+    it('approve asigna el shortCode en el mismo UPDATE del claim, dentro de la transacción', async () => {
+      seed(makeVisit({ qrCode: null, shortCode: null }));
+
+      const approved = await service.approve('visit-1', SCOPE, RESPONDER);
+
+      expect(approved.shortCode).toMatch(/^[2-9A-HJKMNP-Z]{8}$/);
+      const claim = writes.find(
+        (write) => write.patch.status === VisitStatus.PENDING,
+      );
+      expect(claim?.inTransaction).toBe(true);
+      expect(claim?.patch.shortCode).toBe(approved.shortCode);
+    });
+
+    it('approve reintenta la transacción completa con otro código ante una colisión', async () => {
+      seed(makeVisit({ qrCode: null, shortCode: null }));
+      visitRepository.update.mockRejectedValueOnce(collision());
+
+      const approved = await service.approve('visit-1', SCOPE, RESPONDER);
+
+      expect(visitRepository.manager.transaction).toHaveBeenCalledTimes(2);
+      expect(approved.status).toBe(VisitStatus.PENDING);
+      expect(approved.shortCode).toMatch(/^[2-9A-HJKMNP-Z]{8}$/);
+    });
+
+    it('un approve que pierde el claim (409) no deja ningún shortCode', async () => {
+      seed(
+        makeVisit({
+          status: VisitStatus.DENIED,
+          qrCode: null,
+          shortCode: null,
+        }),
+      );
+
+      await expect(
+        service.approve('visit-1', SCOPE, RESPONDER),
+      ).rejects.toThrow(ConflictException);
+      expect(rows.get('visit-1')?.shortCode).toBeNull();
+    });
+
+    describe('búsqueda unificada', () => {
+      beforeEach(() => {
+        seed(
+          makeVisit({
+            status: VisitStatus.PENDING,
+            qrCode: 'a1b2c3d4e5f60718293a4b5c6d7e8f9',
+            shortCode: 'K7M2X9PQ',
+          }),
+        );
+      });
+
+      it.each(['K7M2X9PQ', 'k7m2x9pq', 'K7M2-X9PQ', ' k7m2 x9pq '])(
+        'findByQRCode encuentra por código corto (%s)',
+        async (typed) => {
+          const found = await service.findByQRCode(typed);
+
+          expect(found.id).toBe('visit-1');
+        },
+      );
+
+      it('findByQRCode sigue encontrando por el QR largo (sin tocar mayúsculas)', async () => {
+        const found = await service.findByQRCode(
+          'a1b2c3d4e5f60718293a4b5c6d7e8f9',
+        );
+
+        expect(found.id).toBe('visit-1');
+      });
+
+      it('un código que no existe -> 404 con el mensaje nuevo', async () => {
+        await expect(service.findByQRCode('ZZZZZZZZ')).rejects.toThrow(
+          'Visita no encontrada con el código proporcionado',
+        );
+      });
+
+      it('un código corto de OTRO condominio no se encuentra', async () => {
+        tenantContext.getContext.mockResolvedValue({
+          organizationId: 'org-B',
+          isSuperAdmin: false,
+        });
+
+        await expect(service.findByQRCode('K7M2X9PQ')).rejects.toThrow(
+          NotFoundException,
+        );
+      });
+
+      it('validateAccess(qr) acepta el código corto igual que el QR', async () => {
+        const byShort = await service.validateAccess('K7M2-X9PQ', 'qr');
+        const byQr = await service.validateAccess(
+          'a1b2c3d4e5f60718293a4b5c6d7e8f9',
+          'qr',
+        );
+
+        expect(byShort.valid).toBe(true);
+        expect(byQr.valid).toBe(true);
+        expect(byShort.visit?.id).toBe(byQr.visit?.id);
+      });
+
+      it('validateAccess(qr) con un código desconocido -> inválido', async () => {
+        await expect(
+          service.validateAccess('ZZZZ-ZZZZ', 'qr'),
+        ).resolves.toEqual({ valid: false, message: 'Código QR no válido' });
+      });
     });
   });
 

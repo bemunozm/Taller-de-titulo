@@ -80,6 +80,10 @@ const SECRET_KEYS: ReadonlySet<string> = new Set([
   'apikey',
   'key',
   'qrcode',
+  // Código corto escrito de una visita: la misma credencial que `qrCode`. El
+  // lookup (`POST /visits/lookup`) no registra su cuerpo; esto cubre la visita
+  // que viaja en las respuestas auditadas (check-in/out, validate).
+  'shortcode',
   'sourceurl',
   'encryptedsourceurl',
 ]);

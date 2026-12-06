@@ -28,6 +28,7 @@ const VISITOR_RUT = '11.111.111-1';
 const VISITOR_PHONE = '+56987654321';
 const VISITOR_PLATE = 'ZZXY99';
 const QR_CODE = 'qr-secret-123';
+const SHORT_CODE = 'K7M2X9PQ';
 
 function user(): User {
   return {
@@ -90,6 +91,7 @@ function visit(): Visit {
     reason: 'Cumpleaños',
     requestedPlate: VISITOR_PLATE,
     qrCode: QR_CODE,
+    shortCode: SHORT_CODE,
     maxUses: 1,
     usedCount: 1,
     validFrom: T0,
@@ -264,6 +266,7 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
       VISITOR_PHONE,
       VISITOR_PLATE,
       QR_CODE,
+      SHORT_CODE,
     ]) {
       expect(serialized).not.toContain(thirdParty);
     }

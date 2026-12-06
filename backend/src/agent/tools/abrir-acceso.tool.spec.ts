@@ -244,6 +244,40 @@ describe('AbrirAccesoTool', () => {
       expect(needsApproval).toBe(false);
     });
 
+    it('identidad verificada por CÓDIGO CORTO escrito (con guion y minúsculas) matchea la visita — NO escala', async () => {
+      conciergeService.findSessionForTenant.mockResolvedValue(makeSession());
+      mockVerifiedIdentity({ kind: 'qr', qrCode: 'k7m2-x9pq' });
+      familiesService.findByDepartment.mockResolvedValue(makeFamily('condo-A'));
+      visitsService.findAll.mockResolvedValue([
+        makeVisit({
+          status: VisitStatus.PENDING,
+          qrCode: 'qr-abc-123',
+          shortCode: 'K7M2X9PQ',
+        }),
+      ]);
+
+      await expect(
+        tool.requiresApproval(makeCtx(), { tipo: 'porton' }),
+      ).resolves.toBe(false);
+    });
+
+    it('un código corto distinto no matchea — escala', async () => {
+      conciergeService.findSessionForTenant.mockResolvedValue(makeSession());
+      mockVerifiedIdentity({ kind: 'qr', qrCode: 'ZZZZ-ZZZZ' });
+      familiesService.findByDepartment.mockResolvedValue(makeFamily('condo-A'));
+      visitsService.findAll.mockResolvedValue([
+        makeVisit({
+          status: VisitStatus.PENDING,
+          qrCode: 'qr-abc-123',
+          shortCode: 'K7M2X9PQ',
+        }),
+      ]);
+
+      await expect(
+        tool.requiresApproval(makeCtx(), { tipo: 'porton' }),
+      ).resolves.toBe(true);
+    });
+
     it('identidad verificada que NO matchea ninguna visita de la casa (patente distinta) — escala (true)', async () => {
       conciergeService.findSessionForTenant.mockResolvedValue(makeSession());
       mockVerifiedIdentity({ kind: 'plate', plate: 'ZZZZ99' });

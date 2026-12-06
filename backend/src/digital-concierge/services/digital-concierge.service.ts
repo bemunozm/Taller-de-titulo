@@ -1095,6 +1095,7 @@ export class DigitalConciergeService {
       visit.qrCode,
       visit.visitorName,
       visit.visitorPhone,
+      visit.shortCode,
     ).catch((error: unknown) => {
       this.logger.warn(
         `No se pudo enviar por SMS el QR de la visita ${visit.id}: ${errorMessage(error)}`,
@@ -1785,6 +1786,7 @@ export class DigitalConciergeService {
     qrCode: string,
     visitorName: string,
     visitorPhone: string,
+    shortCode: string | null = null,
   ): Promise<void> {
     const qrDataUrl = await this.qrcodeService.generateAccessQR(qrCode);
     const sent = await this.smsService.sendQRCodeSMS({
@@ -1792,6 +1794,7 @@ export class DigitalConciergeService {
       visitorName,
       qrDataUrl,
       visitId,
+      ...(shortCode ? { shortCode } : {}),
     });
     if (sent) {
       this.logger.log(`QR enviado por SMS para la visita ${visitId}`);
