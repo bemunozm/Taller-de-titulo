@@ -16,7 +16,7 @@ interface FormFieldProps {
 /** Etiqueta, control, pista y error de un campo; el error se enlaza con `aria-describedby`. */
 export function FormField({ id, label, error, hint, className, children }: FormFieldProps) {
   return (
-    <div className={clsx('flex flex-col gap-1.5', className)}>
+    <div className={clsx('flex min-w-0 flex-col gap-1.5', className)}>
       <label htmlFor={id} className="text-[13px] font-semibold text-fg">
         {label}
       </label>

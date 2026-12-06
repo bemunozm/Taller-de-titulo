@@ -126,6 +126,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  Reflect.deleteProperty(navigator, 'permissions')
 })
 
 describe('QRScannerView: en reposo (PC)', () => {
@@ -424,10 +425,11 @@ describe('QRScannerView: la cámara', () => {
   })
 
   it('la primera vez explica el permiso antes de que el navegador pregunte', async () => {
-    vi.stubGlobal(
-      'navigator',
-      Object.assign(Object.create(navigator), { permissions: { query: vi.fn().mockResolvedValue({ state: 'prompt' }) } }),
-    )
+    // Se define sobre el navigator real: un objeto derivado rompe a quien lea `userAgent` (react-aria, de Headless UI).
+    Object.defineProperty(navigator, 'permissions', {
+      configurable: true,
+      value: { query: vi.fn().mockResolvedValue({ state: 'prompt' }) },
+    })
     await openView()
 
     expect(screen.getByText('Permite usar la cámara')).toBeInTheDocument()
@@ -490,11 +492,13 @@ describe('QRScannerView: celular', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Últimos registros' }))
     await flush()
 
-    const sheet = screen.getByRole('region', { name: 'Últimos registros' })
+    // Es una hoja modal, la misma que "Abrir acceso": un diálogo, no un panel en línea.
+    const sheet = screen.getByRole('dialog', { name: 'Últimos registros' })
     expect(within(sheet).getByText('Ana Silva')).toBeInTheDocument()
 
     fireEvent.click(within(sheet).getByRole('button', { name: 'Cerrar' }))
-    expect(screen.queryByRole('region', { name: 'Últimos registros' })).not.toBeInTheDocument()
+    await flush(400)
+    expect(screen.queryByRole('dialog', { name: 'Últimos registros' })).not.toBeInTheDocument()
   })
 
   it('el código escrito se abre en la hoja', async () => {
@@ -502,7 +506,7 @@ describe('QRScannerView: celular', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Escribir el código' }))
 
-    const sheet = screen.getByRole('region', { name: 'Escribir el código' })
+    const sheet = screen.getByRole('dialog', { name: 'Escribir el código' })
     expect(within(sheet).getByRole('textbox', { name: 'Código del pase' })).toBeInTheDocument()
   })
 
@@ -513,7 +517,8 @@ describe('QRScannerView: celular', () => {
 
     await decode(SECRET)
 
-    expect(screen.queryByRole('region', { name: 'Últimos registros' })).not.toBeInTheDocument()
+    await flush(400)
+    expect(screen.queryByRole('dialog', { name: 'Últimos registros' })).not.toBeInTheDocument()
     expect(screen.getByRole('region', { name: 'Resultado de la lectura' })).toBeInTheDocument()
   })
 })

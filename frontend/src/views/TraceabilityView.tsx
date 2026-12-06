@@ -399,7 +399,7 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
   return (
     <div className="flex flex-col gap-5 lg:gap-[22px]">
       <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-        <div className="flex items-baseline gap-3">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
           <h1 className="text-2xl font-semibold tracking-[-0.02em] text-fg lg:text-[28px]">Trazabilidad</h1>
           <LiveIndicator stale={feed.isStale} updatedAt={feed.dataUpdatedAt} />
         </div>
@@ -434,7 +434,7 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
         <div className="flex flex-wrap items-start gap-x-3 gap-y-3 max-lg:w-full">
           <SegmentedControl
             aria-label="Qué registros ver"
-            className="max-lg:w-full max-lg:*:flex-1"
+            className="max-lg:w-full max-lg:*:min-w-0 max-lg:*:flex-1 max-lg:*:gap-1.5 max-lg:*:px-2 sm:max-lg:*:px-3.5"
             options={[
               { value: 'vehicles', label: 'Vehículos' },
               {

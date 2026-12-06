@@ -1,6 +1,5 @@
-import * as Headless from '@headlessui/react'
 import { zodResolver } from '@hookform/resolvers/zod'
-import { MinusIcon, PlusIcon, QrCodeIcon, TruckIcon, UserIcon, XMarkIcon } from '@heroicons/react/24/outline'
+import { MinusIcon, PlusIcon, QrCodeIcon, TruckIcon, UserIcon } from '@heroicons/react/24/outline'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
 import { useEffect, useId, useRef, useState, type MutableRefObject } from 'react'
@@ -10,6 +9,7 @@ import 'react-phone-number-input/style.css'
 import { toast } from 'react-toastify'
 import type { z } from 'zod'
 import { createVisit, updateVisit } from '@/api/VisitAPI'
+import { BottomSheet, BottomSheetBody, BottomSheetFooter, BottomSheetHeader } from '@/components/ui/BottomSheet'
 import { Button } from '@/components/ui/Button'
 import { PhoneTextInput } from '@/components/ui/PhoneTextInput'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
@@ -68,7 +68,8 @@ const USES_OPTIONS: ReadonlyArray<{ value: UsesMode; label: string }> = [
   { value: 'unlimited', label: 'Sin límite' },
 ]
 
-const FULL_WIDTH_SEGMENTS = 'flex! w-full *:flex-1'
+// `*:min-w-0`: sin él, cada segmento no baja de su texto y la fila se desborda en pantallas angostas o con texto grande.
+const FULL_WIDTH_SEGMENTS = 'flex! w-full *:min-w-0 *:flex-1'
 // Al editar, el servidor no cambia la marca, el modelo ni el color del vehículo ya registrado.
 const VEHICLE_LOCKED_CLASS = 'cursor-not-allowed bg-surface-2 text-fg-muted'
 const TITLES: Record<VisitFormMode, string> = {
@@ -78,9 +79,9 @@ const TITLES: Record<VisitFormMode, string> = {
 }
 
 /**
- * Crear, editar e "invitar de nuevo" una visita. Celular: hoja a pantalla
- * completa con el botón fijo abajo. Escritorio: diálogo de dos columnas con la
- * vista previa viva del pase a la derecha.
+ * Crear, editar e "invitar de nuevo" una visita. Celular: hoja inferior (alto
+ * máximo 92dvh, scroll solo en el cuerpo) con el botón fijo abajo. Escritorio:
+ * diálogo de dos columnas con la vista previa viva del pase a la derecha.
  */
 export function VisitFormSheet({ target, onClose, onSaved }: VisitFormSheetProps) {
   // El último destino se conserva mientras la hoja se cierra; cada apertura monta un formulario nuevo.
@@ -89,35 +90,31 @@ export function VisitFormSheet({ target, onClose, onSaved }: VisitFormSheetProps
     setShown({ target, key: (shown?.key ?? 0) + 1 })
   }
 
-  // Mientras se guarda no se cierra (Esc, clic afuera o botones): si no, la respuesta llegaría a una hoja ya cerrada.
+  // Mientras se guarda no se cierra (Esc, clic afuera, arrastre o botones): si no, la respuesta llegaría a una hoja ya cerrada.
+  // La ref responde al instante (doble toque); el estado le avisa a la hoja para que vuelva a su sitio.
   const savingRef = useRef(false)
-  const handleClose = () => {
-    if (!savingRef.current) onClose()
-  }
+  const [saving, setSaving] = useState(false)
 
   return (
-    <Headless.Dialog open={target !== null} onClose={handleClose} className="relative z-50">
-      <Headless.DialogBackdrop
-        transition
-        className="fixed inset-0 bg-black/55 transition duration-250 ease-(--ease-out) data-closed:opacity-0 data-leave:duration-150 motion-reduce:transition-none"
-      />
-      <div className="fixed inset-0 flex lg:items-center lg:justify-center lg:p-10">
-        <Headless.DialogPanel
-          transition
-          className="flex h-full w-full flex-col overflow-hidden bg-bg shadow-2xl transition duration-250 ease-(--ease-out) data-closed:translate-y-6 data-closed:opacity-0 data-leave:duration-150 motion-reduce:transition-none lg:h-auto lg:max-h-[min(90svh,860px)] lg:max-w-[940px] lg:rounded-[18px] lg:bg-surface lg:data-closed:translate-y-2"
-        >
-          {shown ? (
-            <VisitFormBody
-              key={shown.key}
-              target={shown.target}
-              savingRef={savingRef}
-              onClose={handleClose}
-              onSaved={onSaved}
-            />
-          ) : null}
-        </Headless.DialogPanel>
-      </div>
-    </Headless.Dialog>
+    <BottomSheet
+      open={target !== null}
+      onClose={onClose}
+      dismissible={!saving}
+      size="xl"
+      desktopSurface="surface"
+      spacious
+    >
+      {shown ? (
+        <VisitFormBody
+          key={shown.key}
+          target={shown.target}
+          savingRef={savingRef}
+          onSavingChange={setSaving}
+          onClose={onClose}
+          onSaved={onSaved}
+        />
+      ) : null}
+    </BottomSheet>
   )
 }
 
@@ -125,11 +122,12 @@ interface VisitFormBodyProps {
   target: VisitFormTarget
   /** `true` mientras hay un guardado en curso; la hoja no se cierra mientras tanto. */
   savingRef: MutableRefObject<boolean>
+  onSavingChange: (saving: boolean) => void
   onClose: () => void
   onSaved: (visit: Visit, mode: VisitFormMode) => void
 }
 
-function VisitFormBody({ target, savingRef, onClose, onSaved }: VisitFormBodyProps) {
+function VisitFormBody({ target, savingRef, onSavingChange, onClose, onSaved }: VisitFormBodyProps) {
   const idPrefix = useId()
   const fieldId = (name: string) => `${idPrefix}-${name}`
   const queryClient = useQueryClient()
@@ -215,6 +213,7 @@ function VisitFormBody({ target, savingRef, onClose, onSaved }: VisitFormBodyPro
     // También tras un error: un 409 significa que la visita cambió de estado y la lista quedó vieja.
     onSettled: () => {
       savingRef.current = false
+      onSavingChange(false)
       return queryClient.invalidateQueries({ queryKey: ['visits'] })
     },
   })
@@ -223,6 +222,7 @@ function VisitFormBody({ target, savingRef, onClose, onSaved }: VisitFormBodyPro
     // La ref responde al instante; `isPending` llega con el siguiente render, tarde para un doble toque.
     if (savingRef.current || mutation.isPending) return
     savingRef.current = true
+    onSavingChange(true)
     mutation.mutate(buildVisitPayload(data, { isEditing, usesMode: schedule.usesMode }))
   }
 
@@ -268,6 +268,11 @@ function VisitFormBody({ target, savingRef, onClose, onSaved }: VisitFormBodyPro
     usesLabel: previewFacts?.usesLabel,
   }
 
+  // Mientras se guarda, "Cancelar" no cierra: la respuesta llegaría a una hoja ya cerrada.
+  const handleCancel = () => {
+    if (!savingRef.current) onClose()
+  }
+
   const submitLabel = mutation.isPending
     ? 'Guardando…'
     : isEditing
@@ -280,25 +285,13 @@ function VisitFormBody({ target, savingRef, onClose, onSaved }: VisitFormBodyPro
     <form
       onSubmit={handleSubmit(onValid)}
       noValidate
-      className="flex min-h-0 flex-1 flex-col lg:flex-row"
+      className="flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row"
       aria-label={TITLES[mode]}
     >
-      <div className="flex min-h-0 flex-1 flex-col">
-        <header className="flex shrink-0 items-center justify-between gap-3 px-4 pt-3 pb-2 lg:px-7 lg:pt-7 lg:pb-4">
-          <Headless.DialogTitle className="text-xl font-semibold tracking-[-0.01em] text-fg lg:text-[22px]">
-            {TITLES[mode]}
-          </Headless.DialogTitle>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Cerrar"
-            className="-mr-2 flex size-11 shrink-0 items-center justify-center rounded-xl text-fg-muted transition-[background-color,color,scale] duration-150 ease-(--ease-out) active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent pointer-fine:hover:bg-surface-2 pointer-fine:hover:text-fg motion-reduce:transition-none lg:-mr-3"
-          >
-            <XMarkIcon aria-hidden="true" className="size-[22px]" />
-          </button>
-        </header>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <BottomSheetHeader title={TITLES[mode]} />
 
-        <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-4 pt-1 pb-4 lg:px-7">
+        <BottomSheetBody className="flex flex-col gap-5 pt-1">
           {!isDesktop ? (
             <VisitPass
               size="preview"
@@ -362,7 +355,8 @@ function VisitFormBody({ target, savingRef, onClose, onSaved }: VisitFormBodyPro
             ) : null}
           </div>
 
-          <fieldset className="flex flex-col gap-3">
+          {/* `min-w-0`: un <fieldset> trae `min-inline-size: min-content` y se ensancha con el ancho intrínseco de sus controles. */}
+          <fieldset className="flex min-w-0 flex-col gap-3">
             <legend className="mb-1.5 text-[13px] font-semibold text-fg">¿Cuándo viene?</legend>
             <div className="flex flex-wrap gap-2">
               {DATE_PRESETS.map((preset) => (
@@ -611,10 +605,10 @@ function VisitFormBody({ target, savingRef, onClose, onSaved }: VisitFormBodyPro
               ) : null}
             </div>
           </div>
-        </div>
+        </BottomSheetBody>
 
-        <footer className="flex shrink-0 gap-3 border-t border-hairline px-4 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] lg:justify-end lg:border-0 lg:px-7 lg:pt-4 lg:pb-7">
-          <button type="button" onClick={onClose} className={`${SECONDARY_BUTTON} max-lg:hidden`}>
+        <BottomSheetFooter className="flex gap-3 lg:justify-end">
+          <button type="button" onClick={handleCancel} className={`${SECONDARY_BUTTON} max-lg:hidden`}>
             Cancelar
           </button>
           <Button
@@ -625,7 +619,7 @@ function VisitFormBody({ target, savingRef, onClose, onSaved }: VisitFormBodyPro
           >
             {submitLabel}
           </Button>
-        </footer>
+        </BottomSheetFooter>
       </div>
 
       {isDesktop ? (

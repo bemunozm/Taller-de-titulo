@@ -1,4 +1,3 @@
-import * as Headless from '@headlessui/react'
 import {
   ArrowDownTrayIcon,
   ArrowLeftEndOnRectangleIcon,
@@ -9,6 +8,7 @@ import {
 } from '@heroicons/react/24/outline'
 import clsx from 'clsx'
 import { useState, type ReactNode } from 'react'
+import { BottomSheet, BottomSheetBody, BottomSheetHeader } from '@/components/ui/BottomSheet'
 import { Button } from '@/components/ui/Button'
 import { ConfirmInlineButton } from '@/components/ui/ConfirmInlineButton'
 import { formatClock, formatDayAndClock, formatUnitLabel, getStaffRowAction, getVisitPassFacts } from '@/helpers/visitsView'
@@ -61,28 +61,26 @@ export function VisitDetailSheet({ visit, ...actions }: VisitDetailSheetProps) {
   if (visit && visit !== shown) setShown(visit)
 
   return (
-    <Headless.Dialog open={visit !== null} onClose={actions.onClose} className="relative z-50">
-      <Headless.DialogBackdrop
-        transition
-        className="fixed inset-0 bg-black/55 transition duration-250 ease-(--ease-out) data-closed:opacity-0 data-leave:duration-150 motion-reduce:transition-none"
+    <BottomSheet open={visit !== null} onClose={actions.onClose} size="md">
+      <BottomSheetHeader
+        title={`Detalle de ${shown?.visitorName ?? 'la visita'}`}
+        hideTitle
+        closeLabel="Cerrar detalle"
       />
-      <Headless.DialogPanel
-        transition
-        className="fixed inset-x-0 bottom-0 flex max-h-[92svh] flex-col gap-3.5 overflow-y-auto rounded-t-3xl bg-bg px-4 pt-2.5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl transition duration-250 ease-(--ease-out) data-closed:translate-y-6 data-closed:opacity-0 data-leave:duration-150 motion-reduce:transition-none"
-      >
-        <Headless.DialogTitle className="sr-only">Detalle de {shown?.visitorName ?? 'la visita'}</Headless.DialogTitle>
-        <span aria-hidden="true" className="h-1 w-10 shrink-0 self-center rounded-full bg-border" />
-        {shown ? <VisitDetailContent key={shown.id} visit={shown} {...actions} /> : null}
-      </Headless.DialogPanel>
-    </Headless.Dialog>
+      <BottomSheetBody safeArea>
+        {shown ? <VisitDetailContent key={shown.id} visit={shown} {...actions} hideClose /> : null}
+      </BottomSheetBody>
+    </BottomSheet>
   )
 }
 
 interface VisitDetailContentProps extends DetailActions {
   visit: Visit
+  /** La hoja trae su propio botón de cerrar en la cabecera. */
+  hideClose?: boolean
 }
 
-function VisitDetailContent({ visit, now, busy, onClose, onCheck, onEdit, onCancel, onDelete }: VisitDetailContentProps) {
+function VisitDetailContent({ visit, now, busy, hideClose = false, onClose, onCheck, onEdit, onCancel, onDelete }: VisitDetailContentProps) {
   const { canUpdate, canDelete, canCheckIn, canCheckOut } = useVisitPermissions()
   const facts = getVisitPassFacts(visit, now)
   const hasQr = canShowVisitQr(visit)
@@ -116,16 +114,18 @@ function VisitDetailContent({ visit, now, busy, onClose, onCheck, onEdit, onCanc
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex justify-end">
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Cerrar detalle"
-          className="flex size-11 items-center justify-center rounded-xl text-fg-muted transition-[background-color,color,scale] duration-150 ease-(--ease-out) active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent pointer-fine:hover:bg-surface-2 pointer-fine:hover:text-fg motion-reduce:transition-none"
-        >
-          <XMarkIcon aria-hidden="true" className="size-5" />
-        </button>
-      </div>
+      {hideClose ? null : (
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Cerrar detalle"
+            className="flex size-11 items-center justify-center rounded-xl text-fg-muted transition-[background-color,color,scale] duration-150 ease-(--ease-out) active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent pointer-fine:hover:bg-surface-2 pointer-fine:hover:text-fg motion-reduce:transition-none"
+          >
+            <XMarkIcon aria-hidden="true" className="size-5" />
+          </button>
+        </div>
+      )}
 
       <VisitPass
         size="detail"

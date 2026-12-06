@@ -1,6 +1,6 @@
 import { ClockIcon, PencilSquareIcon, XMarkIcon } from '@heroicons/react/24/outline'
 import clsx from 'clsx'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ManualCodeEntry } from '@/components/scanner/ManualCodeEntry'
 import { RecentChecks } from '@/components/scanner/RecentChecks'
 import { ScanRegistered } from '@/components/scanner/ScanRegistered'
@@ -8,10 +8,13 @@ import { ScanResult } from '@/components/scanner/ScanResult'
 import { ScannerStage } from '@/components/scanner/ScannerStage'
 import { STAGE_ICON_BUTTON } from '@/components/scanner/scannerStyles'
 import { PAGE_PADDING_Y_DESKTOP_PX } from '@/components/shell/PageContainer'
+import { BottomSheet, BottomSheetBody, BottomSheetHeader, SheetHandle } from '@/components/ui/BottomSheet'
+import { SHEET_MOBILE_SURFACE_CLASS } from '@/components/ui/sheetStyles'
 import { reticleToneFor } from '@/hooks/qrScannerMachine'
 import { useAvailableArea } from '@/hooks/useAvailableArea'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
 import { useQrScanner, type QrScanner } from '@/hooks/useQrScanner'
+import { SHEET_BODY_ATTRIBUTE, useSheetDrag } from '@/hooks/useSheetDrag'
 
 /** Alto de la barra inferior del shell en celular (px): el visor llega hasta ella. */
 const MOBILE_TAB_BAR_PX = 76
@@ -244,42 +247,66 @@ interface MobileSheetHostProps {
   onManual: () => void
 }
 
-/** Hoja inferior de celular: resultado, registrado, código escrito o últimos registros. Va sobre el visor, encima de la barra inferior. */
+/**
+ * Hojas de celular. El resultado y el registro van en línea sobre el visor: no son un diálogo
+ * modal (la cámara sigue viva detrás y no debe atrapar el foco ni bloquear la página), pero
+ * tienen el mismo aspecto y se descartan deslizando hacia abajo. "Escribir el código" y
+ * "Lo último que registraste" son `BottomSheet`, igual que "Abrir acceso".
+ */
 function MobileSheetHost({ scanner, hasResult, recentOpen, onCloseRecent, onManual }: MobileSheetHostProps) {
-  let content: ReactNode = null
-  let label = ''
+  return (
+    <>
+      {hasResult ? <InlineResultSheet scanner={scanner} onManual={onManual} /> : null}
 
-  if (hasResult) {
-    label = 'Resultado de la lectura'
-    content = <ResultContent scanner={scanner} onManual={onManual} />
-  } else if (scanner.manualOpen) {
-    label = 'Escribir el código'
-    content = <ManualContent scanner={scanner} />
-  } else if (recentOpen) {
-    label = 'Últimos registros'
-    content = (
-      <div className="flex flex-col gap-3">
-        <RecentChecks />
-        <button
-          type="button"
-          onClick={onCloseRecent}
-          className="inline-flex min-h-11 items-center justify-center rounded-xl text-sm font-semibold text-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-        >
-          Cerrar
-        </button>
-      </div>
-    )
-  }
+      <BottomSheet open={scanner.manualOpen && !hasResult} onClose={scanner.closeManual} initialFocus="first-control">
+        <BottomSheetHeader title="Escribir el código" />
+        <BottomSheetBody safeArea>
+          <ManualCodeEntry
+            onSubmit={scanner.submitManual}
+            busy={scanner.isVerifying}
+            error={scanner.manualError}
+            onEdit={scanner.editManual}
+          />
+        </BottomSheetBody>
+      </BottomSheet>
 
-  if (!content) return null
+      <BottomSheet open={recentOpen} onClose={onCloseRecent}>
+        <BottomSheetHeader title="Últimos registros" hideTitle />
+        <BottomSheetBody safeArea>
+          <RecentChecks />
+        </BottomSheetBody>
+      </BottomSheet>
+    </>
+  )
+}
+
+interface InlineResultSheetProps {
+  scanner: QrScanner
+  onManual: () => void
+}
+
+function InlineResultSheet({ scanner, onManual }: InlineResultSheetProps) {
+  // Mientras se registra, "Escanear otro código" está deshabilitado: el gesto tampoco descarta.
+  const saving = scanner.stage === 'result' && scanner.register.status === 'saving'
+  const drag = useSheetDrag({ animateExit: true, dismissible: !saving, onDismiss: scanner.dismiss })
 
   return (
     <section
-      aria-label={label}
-      className="absolute inset-x-0 bottom-0 z-10 max-h-[88%] animate-sheet-in overflow-y-auto rounded-t-3xl bg-bg px-4 pt-2.5 pb-4 shadow-[0_-12px_40px_rgba(4,10,18,0.35)] motion-reduce:animate-none"
+      ref={drag.bindSheet}
+      {...drag.handlers}
+      aria-label="Resultado de la lectura"
+      className={clsx(
+        'absolute inset-x-0 bottom-0 z-10 flex max-h-[88%] animate-sheet-in flex-col overflow-hidden motion-reduce:animate-none',
+        SHEET_MOBILE_SURFACE_CLASS,
+      )}
     >
-      <span aria-hidden="true" className="mx-auto mb-3 block h-1 w-10 rounded-full bg-border" />
-      {content}
+      <SheetHandle />
+      <div
+        {...{ [SHEET_BODY_ATTRIBUTE]: '' }}
+        className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 pb-4"
+      >
+        <ResultContent scanner={scanner} onManual={onManual} />
+      </div>
     </section>
   )
 }
