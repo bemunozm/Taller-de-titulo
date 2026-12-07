@@ -79,6 +79,8 @@ describe('DetectionsService — pasadas', () => {
     camera = {
       id: CAMERA_ID,
       organizationId: ORG,
+      active: true,
+      enableLpr: true,
       lprSettings: { action: 'access' },
     };
     detectionsRepo = {
@@ -351,6 +353,23 @@ describe('DetectionsService — pasadas', () => {
 
       expect(passages.claim.mock.calls[0][2]).toEqual({ decidesAccess: true });
     });
+
+    it.each([
+      ['desactivada', { active: false }],
+      ['con Patentes apagado', { enableLpr: false }],
+    ])(
+      'una cámara de acceso %s reclama SIN decidir: no puede promover ni decidir la pasada',
+      async (_name, state) => {
+        camera.lprSettings = { action: 'access' };
+        Object.assign(camera, state);
+
+        await service.createDetection(dto(), ORG);
+
+        expect(passages.claim.mock.calls[0][2]).toEqual({
+          decidesAccess: false,
+        });
+      },
+    );
 
     function promote(): void {
       passages.claim.mockImplementation((detection, reading) =>

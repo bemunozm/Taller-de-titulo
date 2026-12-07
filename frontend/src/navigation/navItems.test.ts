@@ -55,9 +55,26 @@ describe('visibleNavItems', () => {
     ])
   })
 
-  it('Métricas exige admin.dashboard y rol administrador; Configuración solo el rol', () => {
-    expect(ids(visibleNavItems(accessUser('Desarrollador', ['admin.dashboard'])))).toEqual(['home'])
-    expect(ids(visibleNavItems(accessUser('Super Administrador', [])))).toEqual(['home', 'settings'])
+  it('Métricas exige admin.dashboard y rol administrador', () => {
+    expect(ids(visibleNavItems(accessUser('Desarrollador', ['admin.dashboard'])))).toEqual(['home', 'settings'])
+    expect(ids(visibleNavItems(accessUser('Administrador', ['admin.dashboard'])))).toEqual(['home', 'metrics', 'settings'])
+  })
+
+  it('Configuración entra por permisos de administración, no por rol', () => {
+    for (const permission of ['cameras.update', 'users.update', 'roles.read', 'audit.read', 'logs.read', 'admin.dashboard']) {
+      expect(ids(visibleNavItems(accessUser('Rol cualquiera', [permission])))).toContain('settings')
+    }
+    expect(visibleNavItems(accessUser('Administrador', ['admin.dashboard'])).find((item) => item.id === 'settings')).toMatchObject({
+      label: 'Configuración',
+      to: '/settings',
+    })
+  })
+
+  it('Conserje, Seguridad y Residente no ven Configuración aunque lean unidades, familias o cámaras', () => {
+    const reading = ['cameras.read', 'cameras.view-stream', 'families.read', 'units.read', 'detections.read', 'users.read']
+    for (const role of ['Conserje', 'Seguridad', 'Residente']) {
+      expect(ids(visibleNavItems(accessUser(role, reading)))).not.toContain('settings')
+    }
   })
 
   it('marca Trazabilidad, Familias y Métricas como secundarias', () => {

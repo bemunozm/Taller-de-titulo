@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { CamerasController } from './cameras.controller';
 import { CamerasService } from './cameras.service';
+import { CameraStatusService } from './camera-status.service';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { PERMISSIONS_KEY } from '../auth/decorators/permissions.decorator';
@@ -14,6 +15,7 @@ import { AUDITABLE_KEY } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 
 const CAMERA_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
+const noStatus = { invalidate: jest.fn() } as unknown as CameraStatusService;
 
 describe('CamerasController', () => {
   let controller: CamerasController;
@@ -21,7 +23,10 @@ describe('CamerasController', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [CamerasController],
-      providers: [{ provide: CamerasService, useValue: {} }],
+      providers: [
+        { provide: CamerasService, useValue: {} },
+        { provide: CameraStatusService, useValue: {} },
+      ],
     })
       .overrideGuard(AuthGuard)
       .useValue({ canActivate: () => true })
@@ -123,7 +128,7 @@ describe('CamerasController', () => {
         .mockResolvedValue({ id: 'c', name: 'n', guardianZones: [] });
       const zonesController = new CamerasController({
         updateGuardianZones,
-      } as unknown as CamerasService);
+      } as unknown as CamerasService, noStatus);
       const dto = Object.assign(new UpdateGuardianZonesDto(), {
         zones: [
           [
@@ -195,7 +200,7 @@ describe('CamerasController', () => {
         .mockResolvedValue({ id: CAMERA_ID });
       const passageController = new CamerasController({
         updateGuardianPassageLine,
-      } as unknown as CamerasService);
+      } as unknown as CamerasService, noStatus);
       const line = {
         from: { x: 0.3, y: 0.6 },
         to: { x: 0.7, y: 0.6 },
@@ -277,7 +282,7 @@ describe('CamerasController', () => {
         updateLprSettings,
         getLprSettings,
         registerCamera,
-      } as unknown as CamerasService);
+      } as unknown as CamerasService, noStatus);
       const dto = Object.assign(new UpdateLprSettingsDto(), {
         action: 'register' as const,
       });

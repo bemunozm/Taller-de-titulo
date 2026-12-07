@@ -11,6 +11,16 @@ import {
   Req,
 } from '@nestjs/common';
 import { CamerasService } from './cameras.service';
+import {
+  CameraStatusService,
+  type CamerasStatusResponse,
+} from './camera-status.service';
+import {
+  CurrentActor,
+  CurrentTenant,
+  type TenantActor,
+} from '../common/tenant/tenant-actor';
+import type { TenantContext } from '../common/tenant/tenant-context.types';
 import type { CameraActor } from './camera-visibility';
 import { CreateCameraDto } from './dto/create-camera.dto';
 import { UpdateCameraDto } from './dto/update-camera.dto';
@@ -52,7 +62,10 @@ interface CamerasRequest {
 })
 @Controller('cameras')
 export class CamerasController {
-  constructor(private readonly camerasService: CamerasService) {}
+  constructor(
+    private readonly camerasService: CamerasService,
+    private readonly cameraStatus: CameraStatusService,
+  ) {}
 
   @Post()
   @RequirePermissions('cameras.create')
@@ -72,9 +85,33 @@ export class CamerasController {
   @ApiBadRequestResponse({
     description: 'Datos inválidos o mountPath ya existe',
   })
+  @ApiForbiddenResponse({
+    description:
+      'Intenta encender el análisis (enableLpr / enableGuardian) sin el permiso "cameras.enable-ia"',
+  })
   @ApiBody({ type: CreateCameraDto })
-  create(@Body() createCameraDto: CreateCameraDto) {
-    return this.camerasService.create(createCameraDto);
+  async create(
+    @Body() createCameraDto: CreateCameraDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    const camera = await this.camerasService.create(createCameraDto, actor);
+    this.cameraStatus.invalidate();
+    return camera;
+  }
+
+  // Declarada ANTES de `:id`: si no, "status" se leería como un id.
+  @Get('status')
+  @RequirePermissions('cameras.update')
+  @ApiOperation({
+    summary: 'Estado de las cámaras del condominio',
+    description:
+      'Una sola respuesta para pintar la lista: estado por cámara (working | degraded | idle | unregistered | disabled), video (registrada / ready en MediaMTX) y estado de patentes y Guardián, más un resumen del sistema (video, patentes, Guardián). Nunca responde 5xx por un servicio caído: lo que no se pudo consultar sale como down, disabled o null. Sin datos de infraestructura. Requiere permiso "cameras.update".',
+  })
+  @ApiResponse({ status: 200, description: 'Estado de las cámaras' })
+  getStatus(
+    @CurrentTenant() tenant: TenantContext,
+  ): Promise<CamerasStatusResponse> {
+    return this.cameraStatus.getStatus(tenant);
   }
 
   @Get()
@@ -140,13 +177,22 @@ export class CamerasController {
   @ApiParam({ name: 'id', description: 'ID único de la cámara', type: String })
   @ApiResponse({ status: 200, description: 'Cámara actualizada exitosamente' })
   @ApiNotFoundResponse({ description: 'Cámara no encontrada' })
-  @ApiBadRequestResponse({ description: 'Datos inválidos' })
+  @ApiBadRequestResponse({
+    description: 'Datos inválidos o lista de roles vacía',
+  })
+  @ApiForbiddenResponse({
+    description:
+      'Intenta cambiar el análisis (enableLpr / enableGuardian) sin el permiso "cameras.enable-ia"',
+  })
   @ApiBody({ type: UpdateCameraDto })
-  update(
+  async update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateCameraDto: UpdateCameraDto,
+    @CurrentActor() actor: TenantActor,
   ) {
-    return this.camerasService.update(id, updateCameraDto);
+    const camera = await this.camerasService.update(id, updateCameraDto, actor);
+    this.cameraStatus.invalidate();
+    return camera;
   }
 
   @Delete(':id')
@@ -166,8 +212,10 @@ export class CamerasController {
   @ApiParam({ name: 'id', description: 'ID único de la cámara', type: String })
   @ApiResponse({ status: 200, description: 'Cámara eliminada exitosamente' })
   @ApiNotFoundResponse({ description: 'Cámara no encontrada' })
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.camerasService.remove(id);
+  async remove(@Param('id', ParseUUIDPipe) id: string) {
+    const result = await this.camerasService.remove(id);
+    this.cameraStatus.invalidate();
+    return result;
   }
 
   @Post(':id/register')
@@ -200,15 +248,25 @@ export class CamerasController {
   })
   @ApiNotFoundResponse({ description: 'Cámara no encontrada' })
   async register(@Param('id') id: string) {
-    const ok = await this.camerasService.registerInMediamtx(id);
-    return { registered: ok };
+    const result = await this.camerasService.registerInMediamtxWithReason(id);
+    this.cameraStatus.invalidate();
+    return result;
   }
 
   // Fase 4 · P5.B: la URL de origen es una CREDENCIAL (RTSP con usuario y
   // contraseña del NVR): exige `cameras.update`, no `cameras.read`, y la
   // cámara debe ser del condominio del actor (otra: 404).
+  // Se audita la LECTURA de la credencial (quién la pidió y cuándo), pero NO
+  // se captura la respuesta: la URL con usuario y contraseña no debe quedar
+  // en `audit_logs`.
   @Get(':id/source')
   @RequirePermissions('cameras.update')
+  @Auditable({
+    module: AuditModule.CAMERAS,
+    action: AuditAction.READ,
+    entityType: 'Camera',
+    description: 'URL de origen de la cámara consultada',
+  })
   @ApiOperation({
     summary: 'Obtener URL de origen de la cámara',
     description:
@@ -302,7 +360,9 @@ export class CamerasController {
     @Param('id') id: string,
     @Body('enableLpr') enableLpr: boolean,
   ) {
-    return this.camerasService.updateLprStatus(id, enableLpr);
+    const result = await this.camerasService.updateLprStatus(id, enableLpr);
+    this.cameraStatus.invalidate();
+    return result;
   }
 
   @Patch(':id/enable-guardian')
@@ -333,7 +393,12 @@ export class CamerasController {
     @Param('id') id: string,
     @Body('enableGuardian') enableGuardian: boolean,
   ) {
-    return this.camerasService.updateGuardianStatus(id, enableGuardian);
+    const result = await this.camerasService.updateGuardianStatus(
+      id,
+      enableGuardian,
+    );
+    this.cameraStatus.invalidate();
+    return result;
   }
 
   @Patch(':id/zones')

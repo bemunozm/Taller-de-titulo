@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { isAxiosError } from 'axios'
 import { useQuery } from '@tanstack/react-query'
-import { Heading, Subheading } from '@/components/ui/Heading'
+import { Heading } from '@/components/ui/Heading'
+import { ModuleHeader } from '@/components/settings/ModuleHeader'
 import { Text } from '@/components/ui/Text'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
@@ -139,32 +140,29 @@ export default function MetricsView() {
   return (
     <div>
       {/* Header */}
-      <header className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <Heading className="text-gray-900 dark:text-white">Métricas de Rendimiento</Heading>
-          <Subheading className="text-gray-600 dark:text-gray-400">
-            Tiempo de respuesta del sistema y cumplimiento de SLA
-          </Subheading>
-        </div>
-        
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-          <div className="flex items-center gap-2">
-            {(['today', 'week', 'month'] as const).map((p) => (
-              <Button
-                key={p}
-                color={period === p ? 'indigo' : 'white'}
-                onClick={() => setPeriod(p)}
-              >
-                {periodLabels[p]}
-              </Button>
-            ))}
+      <ModuleHeader
+        title="Métricas"
+        subtitle="Tiempo de respuesta del sistema y cumplimiento de SLA"
+        actions={
+          <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center">
+            <div className="flex items-center gap-2">
+              {(['today', 'week', 'month'] as const).map((p) => (
+                <Button
+                  key={p}
+                  color={period === p ? 'indigo' : 'white'}
+                  onClick={() => setPeriod(p)}
+                >
+                  {periodLabels[p]}
+                </Button>
+              ))}
+            </div>
+            <Button outline onClick={exportDetailedMetrics}>
+              <ArrowDownTrayIcon className="w-5 h-5" />
+              Exportar Datos
+            </Button>
           </div>
-          <Button outline onClick={exportDetailedMetrics}>
-            <ArrowDownTrayIcon className="w-5 h-5" />
-            Exportar Datos
-          </Button>
-        </div>
-      </header>
+        }
+      />
 
       {/* SLA Compliance Card */}
       <div className="mb-6 rounded-lg bg-gradient-to-br from-indigo-900/40 to-purple-900/40 p-6 shadow-sm ring-1 ring-white/10 border border-indigo-900/50">

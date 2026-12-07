@@ -72,6 +72,8 @@ export interface E2eCamera {
 export interface CreateMemberOptions {
   label: string;
   roles: readonly SystemRoleName[];
+  /** Ids de roles personalizados (ver `createRole`) que se suman a `roles`. */
+  extraRoleIds?: readonly string[];
   familyId?: string;
 }
 
@@ -142,6 +144,59 @@ export class E2eScenario {
     return id;
   }
 
+  /**
+   * Rol personalizado con exactamente los permisos indicados (lo crea el
+   * super-admin por `POST /roles`). Sirve para probar permisos sueltos que
+   * ningún rol del sistema tiene por separado.
+   */
+  async createRole(
+    label: string,
+    permissionNames: readonly string[],
+  ): Promise<string> {
+    const available = ensureStatus(
+      await this.superAdmin.http.get(`${API}/roles/permissions/available`),
+      [200],
+      'listar los permisos',
+    );
+    const idByName = new Map<string, string>();
+    if (!Array.isArray(available.json)) {
+      throw new Error(
+        'GET /roles/permissions/available: se esperaba un arreglo',
+      );
+    }
+    for (const permission of available.json) {
+      idByName.set(
+        stringAt(permission, 'name', 'permiso'),
+        stringAt(permission, 'id', 'permiso'),
+      );
+    }
+    const permissionIds = permissionNames.map((name) => {
+      const id = idByName.get(name);
+      if (!id) throw new Error(`No existe el permiso "${name}"`);
+      return id;
+    });
+    const response = ensureStatus(
+      await this.superAdmin.http.post(`${API}/roles`, {
+        name: `${label} ${uniqueSuffix()}`,
+        description: 'Rol de prueba e2e',
+      }),
+      [201],
+      `crear el rol ${label}`,
+    );
+    const roleId = stringAt(response.json, 'id', 'rol');
+    // `POST /roles` ignora `permissionIds`: los permisos van por su propia ruta.
+    ensureStatus(
+      await this.superAdmin.http.request({
+        method: 'PUT',
+        path: `${API}/roles/${roleId}/permissions`,
+        body: { permissionIds },
+      }),
+      [200],
+      `asignar los permisos del rol ${label}`,
+    );
+    return roleId;
+  }
+
   /** Condominio + su Administrador (activado y con sesión). */
   async createCondominium(label: string): Promise<E2eCondominium> {
     const suffix = uniqueSuffix();
@@ -206,9 +261,10 @@ export class E2eScenario {
     admin: E2eActor,
     options: CreateMemberOptions,
   ): Promise<E2eActor> {
-    const roleIds = await Promise.all(
-      options.roles.map((role) => this.roleId(role)),
-    );
+    const roleIds = [
+      ...(await Promise.all(options.roles.map((role) => this.roleId(role)))),
+      ...(options.extraRoleIds ?? []),
+    ];
     const email = uniqueEmail(options.label);
     const name = `${options.label} E2E`;
     const response = ensureStatus(
@@ -285,7 +341,11 @@ export class E2eScenario {
   async createCamera(
     admin: E2eActor,
     label: string,
-    options: { lprAction?: 'access' | 'unconfigured' } = {},
+    options: {
+      lprAction?: 'access' | 'unconfigured';
+      /** Patentes encendido (default). Sin él la ingesta solo registra, nunca abre. */
+      enableLpr?: boolean;
+    } = {},
   ): Promise<E2eCamera> {
     const sourceUrl = `rtsp://e2e:clave-${uniqueSuffix()}@192.0.2.10:554/stream1`;
     const response = ensureStatus(
@@ -294,7 +354,9 @@ export class E2eScenario {
         location: 'Acceso vehicular',
         sourceUrl,
         active: true,
-        enableLpr: false,
+        enableLpr: options.enableLpr ?? true,
+        // Una cámara debe tener al menos un rol.
+        roleIds: [await this.roleId('Administrador')],
       }),
       [201],
       `crear la cámara de ${label}`,

@@ -3,11 +3,6 @@ import type { DirectionLine, LprDirection, LprExitSide, ZonePoint } from '@/type
 /** Relación de aspecto por defecto del video (16:9) cuando aún no se mide el lienzo. */
 export const DEFAULT_VIDEO_ASPECT = 16 / 9
 
-export const EXIT_SIDE_LABELS: Record<LprExitSide, string> = {
-  left: 'la izquierda',
-  right: 'la derecha',
-}
-
 export function flipExitSide(side: LprExitSide): LprExitSide {
   return side === 'left' ? 'right' : 'left'
 }
@@ -104,12 +99,6 @@ export const TRAVEL_MEANING_LABELS: Record<TravelMeaning, string> = {
   exiting: 'Saliendo',
 }
 
-/** Opciones del selector que se muestra cuando el rol de la cámara es "Ambas". */
-export const TRAVEL_MEANING_CHOICE_LABELS: Record<TravelMeaning, string> = {
-  entering: 'Entrada',
-  exiting: 'Salida',
-}
-
 /** Rol de la cámara (`direction`); `''` = sin definir. */
 export type CameraRole = LprDirection | ''
 
@@ -133,10 +122,6 @@ export function exitSideFor(arrowSide: LprExitSide, meaning: TravelMeaning): Lpr
 export function arrowSideFor(exitSide: LprExitSide, meaning: TravelMeaning): LprExitSide {
   return meaning === 'exiting' ? exitSide : flipExitSide(exitSide)
 }
-
-/** Ayuda del editor y del diálogo. */
-export const DIRECTION_ARROW_HELP =
-  'La flecha indica hacia dónde se mueve el auto cuando ocurre el evento de esta cámara (entrada o salida, según su rol). Los autos que se mueven al revés se registran igual, con su sentido real.'
 
 /**
  * Resumen de la línea para el formulario LPR. `meaning` es lo que representa

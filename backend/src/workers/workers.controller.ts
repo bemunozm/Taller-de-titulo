@@ -11,6 +11,8 @@ import {
 } from '@nestjs/swagger';
 import { WorkerNotifierService } from './worker-notifier.service';
 import { AuthGuard } from '../auth/auth.guard';
+import { AuthorizationGuard } from '../auth/guards/authorization.guard';
+import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import {
   ServiceApiKeyGuard,
   requireServiceKeyOrganizationId,
@@ -19,6 +21,11 @@ import type { ServiceKeyRequest } from '../auth/guards/service-api-key.guard';
 import { CamerasService } from '../cameras/cameras.service';
 import type { WorkerLprSettingsView } from '../cameras/lpr-settings';
 import { CurrentTenant } from '../common/tenant/tenant-actor';
+import {
+  isManagerHealthDetails,
+  scopeManagerHealth,
+  type WorkerHealthResponse,
+} from './manager-health';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 
 /** Cámara tal como la ve el manager LPR: sin URL cifrada, roles ni zonas. */
@@ -30,47 +37,9 @@ export interface WorkerCameraView {
   enableGuardian: boolean;
 }
 
-/** Un worker en el `GET /health` del manager LPR (`lpr/api/manager.py`). */
-interface ManagerWorkerHealth {
-  cameraId: string;
-  alive?: boolean;
-  [field: string]: unknown;
-}
-
-/** `details` de un health exitoso del manager: `{ ok, running_workers, workers }`. */
-interface ManagerHealthDetails {
-  workers: ManagerWorkerHealth[];
-  [field: string]: unknown;
-}
-
-function isManagerHealthDetails(value: unknown): value is ManagerHealthDetails {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'workers' in value &&
-    Array.isArray(value.workers) &&
-    value.workers.every(
-      (worker: unknown) =>
-        typeof worker === 'object' &&
-        worker !== null &&
-        'cameraId' in worker &&
-        typeof worker.cameraId === 'string',
-    )
-  );
-}
-
-/** Id de la cámara de un worker (el Guardián usa `<id>_guardia`). */
-function workerCameraId(worker: ManagerWorkerHealth): string {
-  return worker.cameraId.replace('_guardia', '');
-}
-
-/** Respuesta de `WorkerNotifierService.getHealth` (el `details` viene del manager). */
-interface WorkerHealthResponse {
-  ok?: boolean;
-  status?: string | number;
-  details?: unknown;
-  message?: string;
-}
+/** Mensaje de salud para quien no es la plataforma (sin detalles de infraestructura). */
+export const GENERIC_HEALTH_MESSAGE =
+  'El servicio de análisis no está disponible en este momento.';
 
 @ApiTags('Workers')
 @Controller('workers')
@@ -196,17 +165,19 @@ export class WorkersController {
    * cableado a este endpoint — ver default-roles.constant.ts).
    */
   @Get('ia-health')
-  @UseGuards(AuthGuard)
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('cameras.update')
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({
     summary: 'Estado del worker IA',
     description:
-      'Requiere sesión de usuario autenticado. Los workers se acotan a las cámaras del condominio del usuario (super-admin: todos; sin condominio: ninguno).',
+      'Requiere sesión y el permiso "cameras.update" (el frontend ya no la usa: el estado por cámara sale de GET /cameras/status). Los workers se acotan a las cámaras del condominio del usuario (super-admin: todos; sin condominio: ninguno).',
   })
   @ApiResponse({ status: 200, description: 'Estado del worker IA' })
   @ApiUnauthorizedResponse({
     description: 'Sesión/token inválido, expirado o ausente',
   })
+  @ApiForbiddenResponse({ description: 'Sin el permiso "cameras.update"' })
   async getIaHealth(@CurrentTenant() tenant: TenantContext) {
     const res: WorkerHealthResponse = await this.workerNotifier.getHealth();
     // Normalizamos la respuesta para el frontend
@@ -214,8 +185,21 @@ export class WorkersController {
       ok: !!res.ok,
       status: res.status,
       details: await this.scopeHealthDetails(res.details ?? null, tenant),
-      message: res.message ?? null,
+      message: this.healthMessageFor(res, tenant),
     };
+  }
+
+  /**
+   * El `message` del manager es el texto crudo del error de red (host y
+   * puerto internos): solo la plataforma lo ve. El resto recibe un mensaje
+   * genérico cuando el manager no responde bien.
+   */
+  private healthMessageFor(
+    res: WorkerHealthResponse,
+    tenant: TenantContext,
+  ): string | null {
+    if (tenant.isSuperAdmin) return res.message ?? null;
+    return res.ok ? null : GENERIC_HEALTH_MESSAGE;
   }
 
   /**
@@ -240,13 +224,6 @@ export class WorkersController {
         ? await this.camerasService.findIdsByOrganization(tenant.organizationId)
         : [],
     );
-    const workers = details.workers.filter((worker) =>
-      ownCameraIds.has(workerCameraId(worker)),
-    );
-    return {
-      ...details,
-      workers,
-      running_workers: workers.filter((worker) => worker.alive === true).length,
-    };
+    return scopeManagerHealth(details, ownCameraIds);
   }
 }

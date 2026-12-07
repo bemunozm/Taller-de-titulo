@@ -1,18 +1,15 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
 import { getFamilies } from '@/api/FamilyAPI'
-import { Heading, Subheading } from '@/components/ui/Heading'
+import { ModuleHeader } from '@/components/settings/ModuleHeader'
 import { Button } from '@/components/ui/Button'
 import { Dialog, DialogBody, DialogDescription, DialogTitle } from '@/components/ui/Dialog'
 import { PlusIcon, UsersIcon, CheckCircleIcon, UserGroupIcon } from '@heroicons/react/24/outline'
-import { ChevronLeftIcon } from '@heroicons/react/20/solid'
 import { FamilyForm } from '@/components/families/FamilyForm'
 import { FamilyTable } from '@/components/families/FamilyTable'
 import type { Family } from '@/types/index'
 
 export default function FamiliesView() {
-  const navigate = useNavigate()
   const [isDialogOpen, setIsDialogOpen] = useState(false)
   const [selectedFamily, setSelectedFamily] = useState<Family | undefined>()
 
@@ -58,27 +55,16 @@ export default function FamiliesView() {
   return (
     <>
       <div>
-        <Button plain onClick={() => navigate('/settings')} className="mb-4 text-zinc-400 hover:text-white">
-          <ChevronLeftIcon className="h-5 w-5" />
-          Volver a Configuraciones
-        </Button>
-
-        {/* Header */}
-        <header className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-3">
-            <UsersIcon className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
-            <div>
-              <Heading>Gestión de Familias</Heading>
-              <Subheading>
-                Administra las familias del condominio
-              </Subheading>
-            </div>
-          </div>
-          <Button color="indigo" onClick={handleCreate}>
-            <PlusIcon className="w-5 h-5" />
-            Nueva Familia
-          </Button>
-        </header>
+        <ModuleHeader
+          title="Familias"
+          subtitle="Administra las familias del condominio"
+          actions={
+            <Button color="indigo" onClick={handleCreate}>
+              <PlusIcon className="w-5 h-5" />
+              Nueva Familia
+            </Button>
+          }
+        />
 
         {/* Stats Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">

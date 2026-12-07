@@ -1,7 +1,5 @@
-import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ChevronLeftIcon,
   ArrowPathIcon,
   DocumentArrowDownIcon,
   ClockIcon,
@@ -10,12 +8,11 @@ import {
   BoltIcon,
 } from '@heroicons/react/24/outline';
 import { Button } from '@/components/ui/Button';
-import { Heading, Subheading } from '@/components/ui/Heading';
+import { ModuleHeader } from '@/components/settings/ModuleHeader';
 import { AuditLogsTable } from '@/components/audit/AuditLogsTable';
 import { getAuditLogs, getAuditStats } from '@/api/AuditAPI';
 
 export default function AuditLogsView() {
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const { data: logs = [], isLoading, isFetching: isFetchingLogs } = useQuery({
@@ -49,33 +46,22 @@ export default function AuditLogsView() {
 
   return (
     <div>
-      <Button plain onClick={() => navigate('/settings')} className="mb-4 text-zinc-400 hover:text-white">
-        <ChevronLeftIcon className="h-5 w-5" />
-        Volver a Configuraciones
-      </Button>
-
-      {/* Header */}
-      <header className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-3">
-          <ClockIcon className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
-          <div>
-            <Heading>Registros de Auditoría</Heading>
-            <Subheading>
-              Historial completo de acciones realizadas en el sistema
-            </Subheading>
-          </div>
-        </div>
-        <div className="flex gap-2">
-          <Button outline onClick={handleRefresh} disabled={isRefreshing}>
-            <ArrowPathIcon className={isRefreshing ? 'animate-spin' : ''} />
-            {isRefreshing ? 'Actualizando...' : 'Actualizar'}
-          </Button>
-          <Button outline onClick={() => window.dispatchEvent(new CustomEvent('audit:export-csv'))}>
-            <DocumentArrowDownIcon />
-            Exportar
-          </Button>
-        </div>
-      </header>
+      <ModuleHeader
+        title="Auditoría"
+        subtitle="Historial completo de acciones realizadas en el sistema"
+        actions={
+          <>
+            <Button outline onClick={handleRefresh} disabled={isRefreshing}>
+              <ArrowPathIcon className={isRefreshing ? 'animate-spin' : ''} />
+              {isRefreshing ? 'Actualizando...' : 'Actualizar'}
+            </Button>
+            <Button outline onClick={() => window.dispatchEvent(new CustomEvent('audit:export-csv'))}>
+              <DocumentArrowDownIcon />
+              Exportar
+            </Button>
+          </>
+        }
+      />
 
       {/* Stats Grid */}
       {stats && (

@@ -1,7 +1,5 @@
-import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ChevronLeftIcon,
   ArrowPathIcon,
   DocumentArrowDownIcon,
   ServerIcon,
@@ -11,12 +9,11 @@ import {
   SignalIcon,
 } from '@heroicons/react/24/outline';
 import { Button } from '@/components/ui/Button';
-import { Heading, Subheading } from '@/components/ui/Heading';
+import { ModuleHeader } from '@/components/settings/ModuleHeader';
 import { SystemLogsTable } from '@/components/logs/SystemLogsTable';
 import { getSystemLogs, getSystemLogStats } from '@/api/LogsAPI';
 
 export default function SystemLogsView() {
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const { data: logs = [], isLoading, isFetching: isFetchingLogs } = useQuery({
@@ -55,33 +52,22 @@ export default function SystemLogsView() {
 
   return (
     <div>
-      <Button plain onClick={() => navigate('/settings')} className="mb-4 text-zinc-400 hover:text-white">
-        <ChevronLeftIcon className="h-5 w-5" />
-        Volver a Configuraciones
-      </Button>
-
-      {/* Header */}
-      <header className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-3">
-          <ServerIcon className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
-          <div>
-            <Heading>Logs del Sistema</Heading>
-            <Subheading>
-              Monitoreo y rastreo de comunicaciones entre servicios
-            </Subheading>
-          </div>
-        </div>
-        <div className="flex gap-2">
-          <Button outline onClick={handleRefresh} disabled={isRefreshing}>
-            <ArrowPathIcon className={isRefreshing ? 'animate-spin' : ''} />
-            {isRefreshing ? 'Actualizando...' : 'Actualizar'}
-          </Button>
-          <Button outline onClick={() => window.dispatchEvent(new CustomEvent('system-logs:export-csv'))}>
-            <DocumentArrowDownIcon />
-            Exportar
-          </Button>
-        </div>
-      </header>
+      <ModuleHeader
+        title="Registros técnicos"
+        subtitle="Monitoreo y rastreo de comunicaciones entre servicios"
+        actions={
+          <>
+            <Button outline onClick={handleRefresh} disabled={isRefreshing}>
+              <ArrowPathIcon className={isRefreshing ? 'animate-spin' : ''} />
+              {isRefreshing ? 'Actualizando...' : 'Actualizar'}
+            </Button>
+            <Button outline onClick={() => window.dispatchEvent(new CustomEvent('system-logs:export-csv'))}>
+              <DocumentArrowDownIcon />
+              Exportar
+            </Button>
+          </>
+        }
+      />
 
       {/* Stats Grid */}
       {stats && (

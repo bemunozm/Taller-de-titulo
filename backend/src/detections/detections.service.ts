@@ -181,6 +181,26 @@ type ImageUploads = Promise<{
 const UUID_PATTERN =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
+/** Motivo del intento `Registrado` de una cámara desactivada o sin Patentes. */
+export const CAMERA_NOT_ANALYZING_REASON =
+  'Cámara desactivada o con Patentes apagado: no se evalúa acceso';
+
+/**
+ * ¿Esta cámara puede decidir acceso (y por tanto abrir el portón o promover
+ * una pasada)? Solo si está activa, tiene Patentes encendido y no es de solo
+ * registro. Es el único criterio: la ingesta no confía en que el manager haya
+ * dado de baja el worker de una cámara apagada.
+ */
+function cameraDecidesAccess(
+  camera: Pick<Camera, 'active' | 'enableLpr' | 'lprSettings'>,
+): boolean {
+  return (
+    camera.active === true &&
+    camera.enableLpr === true &&
+    !isRegisterOnly(camera.lprSettings)
+  );
+}
+
 @Injectable()
 export class DetectionsService implements OnModuleDestroy {
   private readonly logger = new Logger(DetectionsService.name);
@@ -566,7 +586,7 @@ export class DetectionsService implements OnModuleDestroy {
     let claim: Awaited<ReturnType<VehiclePassagesService['claim']>>;
     try {
       claim = await this.passages.claim(ent, reading, {
-        decidesAccess: !isRegisterOnly(camera.lprSettings),
+        decidesAccess: cameraDecidesAccess(camera),
         fixedDirection: fixedAccessDirection(camera.lprSettings) ?? undefined,
       });
     } catch (error) {
@@ -623,6 +643,12 @@ export class DetectionsService implements OnModuleDestroy {
     // `isRegisterOnly`), antes de cualquier búsqueda o efecto de acceso.
     if (isRegisterOnly(camera.lprSettings)) {
       return this.registerOnly(saved, passage);
+    }
+    // Una cámara desactivada, o con Patentes apagado, NUNCA decide acceso ni
+    // abre el portón, aunque su worker siga leyendo (reinicio, carrera con la
+    // baja del worker, ingesta directa con la API key): solo registra.
+    if (!cameraDecidesAccess(camera)) {
+      return this.registerOnly(saved, passage, CAMERA_NOT_ANALYZING_REASON);
     }
     // Cámara de acceso con sentido fijo (`entry`/`exit`) a la que OTRAS cámaras
     // le establecieron el sentido contrario en la pasada: `claim` ya la dejó

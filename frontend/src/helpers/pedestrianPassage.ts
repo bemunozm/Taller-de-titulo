@@ -42,13 +42,3 @@ export function describePassageLine(line: DirectionLine | null | undefined): str
   if (!line) return 'Sin línea de paso: en esta cámara no se registran las personas que entran o salen.'
   return 'Línea de paso definida: la flecha celeste apunta hacia afuera del condominio.'
 }
-
-/** Explicación de la línea de paso para quien no es técnico. */
-export const PASSAGE_LINE_HELP =
-  'Dibuja la línea sobre la puerta o el portón, de lado a lado. Cada persona que la cruza queda en el registro con su foto, la hora y si entró o salió. No se identifica a nadie.'
-
-/** Qué significa cruzar la línea según el lado de la flecha ("afuera"). */
-export const PASSAGE_LINE_DIRECTIONS: ReadonlyArray<{ label: string; meaning: string }> = [
-  { label: 'Cruza hacia donde apunta la flecha (afuera)', meaning: 'Salió' },
-  { label: 'Cruza en sentido contrario (hacia adentro)', meaning: 'Entró' },
-]

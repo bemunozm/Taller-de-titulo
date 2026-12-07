@@ -1,6 +1,5 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
 import { getUsers } from '@/api/UserAPI'
 import type { UserWithFamily } from '@/types/index'
 import { UserForm } from '@/components/users/UserForm'
@@ -8,17 +7,15 @@ import { UserTable } from '@/components/users/UserTable'
 import { Protected } from '@/components/auth/Protected'
 import { Dialog, DialogTitle, DialogDescription, DialogBody } from '@/components/ui/Dialog'
 import { Button } from '@/components/ui/Button'
-import { Heading, Subheading } from '@/components/ui/Heading'
+import { ModuleHeader } from '@/components/settings/ModuleHeader'
 import { 
   PlusIcon,
   UserGroupIcon,
   CheckCircleIcon,
   XCircleIcon,
 } from '@heroicons/react/24/outline'
-import { ChevronLeftIcon } from '@heroicons/react/20/solid'
 
 export function UsersView() {
-  const navigate = useNavigate()
   const [isDialogOpen, setIsDialogOpen] = useState(false)
   const [selectedUser, setSelectedUser] = useState<UserWithFamily | null>(null)
 
@@ -64,29 +61,18 @@ export function UsersView() {
   return (
     <>
       <div>
-        <Button plain onClick={() => navigate('/settings')} className="mb-4 text-zinc-400 hover:text-white">
-          <ChevronLeftIcon className="h-5 w-5" />
-          Volver a Configuraciones
-        </Button>
-        
-        {/* Header */}
-        <header className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-3">
-            <UserGroupIcon className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
-            <div>
-              <Heading>Gestión de Usuarios</Heading>
-              <Subheading>
-                Administra los usuarios registrados en el sistema
-              </Subheading>
-            </div>
-          </div>
-          <Protected permission="users.create">
-            <Button color="indigo" onClick={handleCreate}>
-              <PlusIcon className="w-5 h-5" />
-              Nuevo Usuario
-            </Button>
-          </Protected>
-        </header>
+        <ModuleHeader
+          title="Usuarios"
+          subtitle="Administra los usuarios registrados en el sistema"
+          actions={
+            <Protected permission="users.create">
+              <Button color="indigo" onClick={handleCreate}>
+                <PlusIcon className="w-5 h-5" />
+                Nuevo Usuario
+              </Button>
+            </Protected>
+          }
+        />
 
       {/* Stats Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">

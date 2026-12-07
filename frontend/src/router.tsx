@@ -14,7 +14,8 @@ import { GlobalApprovalDialogs } from './components/GlobalApprovalDialogs'
 import { RealtimeConnection } from './components/RealtimeConnection'
 import DashboardView from "./views/DashboardView";
 import ResidentDashboardView from "./views/ResidentDashboardView";
-import SettingsView from "./views/SettingsView";
+import { SettingsView } from "./views/SettingsView";
+import { SETTINGS_ENTRY_PERMISSIONS } from "@/helpers/settingsAccess";
 import NotificationTestView from "./views/NotificationTestView";
 import FamiliesView from "./views/FamiliesView";
 import { VehiclesView } from "./views/VehiclesView";
@@ -26,7 +27,7 @@ import { RolesView } from "./views/RolesView";
 import { CreateRoleView } from "./views/CreateRoleView";
 import MetricsView from "./views/MetricsView";
 import { EditRoleView } from "./views/EditRoleView";
-import CamerasSettingsView from "./views/CamerasSettingsView";
+import { CamerasSettingsView } from "./views/CamerasSettingsView";
 import AuditLogsView from "./views/AuditLogsView";
 import SystemLogsView from "./views/SystemLogsView";
 import ProfileView from "./views/ProfileView";
@@ -214,11 +215,11 @@ export default function Router() {
           <Route path="/conserje" element={<Navigate to="/cameras" replace />} />
           <Route path="/residente" element={<Navigate to="/cameras" replace />} />
           
-          {/* Configuraciones - Solo Administradores */}
-          <Route 
-            path="/settings" 
+          {/* Configuración: entra quien tiene algún permiso de administración (no Conserje, Seguridad ni Residente) */}
+          <Route
+            path="/settings"
             element={
-              <ProtectedRoute anyRole={['Administrador', 'Super Administrador']}>
+              <ProtectedRoute anyPermission={[...SETTINGS_ENTRY_PERMISSIONS]}>
                 <SettingsView />
               </ProtectedRoute>
             } 

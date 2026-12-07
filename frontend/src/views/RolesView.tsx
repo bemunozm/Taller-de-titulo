@@ -4,14 +4,13 @@ import { listRoles } from '@/api/RoleAPI'
 import { RoleTable } from '@/components/roles/RoleTable'
 import { Protected } from '@/components/auth/Protected'
 import { Button } from '@/components/ui/Button'
-import { Heading, Subheading } from '@/components/ui/Heading'
+import { ModuleHeader } from '@/components/settings/ModuleHeader'
 import { 
   PlusIcon,
   ShieldCheckIcon,
   UserGroupIcon,
   KeyIcon,
 } from '@heroicons/react/24/outline'
-import { ChevronLeftIcon } from '@heroicons/react/20/solid'
 
 export function RolesView() {
   const navigate = useNavigate()
@@ -45,29 +44,18 @@ export function RolesView() {
 
   return (
     <div>
-      <Button plain onClick={() => navigate('/settings')} className="mb-4 text-zinc-400 hover:text-white">
-        <ChevronLeftIcon className="h-5 w-5" />
-        Volver a Configuraciones
-      </Button>
-      
-      {/* Header */}
-      <header className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-3">
-          <ShieldCheckIcon className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
-          <div>
-            <Heading>Gestión de Roles</Heading>
-            <Subheading>
-              Roles y permisos del sistema. Los roles de sistema no se modifican; los personalizados los gestiona el Super Administrador.
-            </Subheading>
-          </div>
-        </div>
-        <Protected superAdminOnly>
-          <Button color="indigo" onClick={handleCreate}>
-            <PlusIcon className="w-5 h-5" />
-            Nuevo Rol
-          </Button>
-        </Protected>
-      </header>
+      <ModuleHeader
+        title="Roles y permisos"
+        subtitle="Los roles de sistema no se modifican; los personalizados los gestiona el Super Administrador."
+        actions={
+          <Protected superAdminOnly>
+            <Button color="indigo" onClick={handleCreate}>
+              <PlusIcon className="w-5 h-5" />
+              Nuevo Rol
+            </Button>
+          </Protected>
+        }
+      />
 
       {/* Stats Grid */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">

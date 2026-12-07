@@ -5,7 +5,13 @@ import {
 } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { Repository } from 'typeorm';
-import { WorkersController } from './workers.controller';
+import {
+  WorkersController,
+  GENERIC_HEALTH_MESSAGE,
+} from './workers.controller';
+import { AuthGuard } from '../auth/auth.guard';
+import { AuthorizationGuard } from '../auth/guards/authorization.guard';
+import { PERMISSIONS_KEY } from '../auth/decorators/permissions.decorator';
 import { WorkerNotifierService } from './worker-notifier.service';
 import { CamerasService } from '../cameras/cameras.service';
 import { Camera } from '../cameras/entities/camera.entity';
@@ -369,6 +375,8 @@ describe('WorkersController — GET /workers/ia-health acotado (corrección P5)'
       { cameraId: `${OWN_CAMERA}_guardia`, alive: false, mode: 'guardia' },
       { cameraId: OTHER_CAMERA, alive: true, mode: 'lpr' },
     ],
+    // Infraestructura: pid, memoria, hilos y ruta de log. Solo la plataforma la ve.
+    hosts: [{ pid: 4242, rssMb: 812, threads: 9, logPath: 'C:/logs/lpr.log' }],
   };
   let findIdsByOrganization: jest.Mock;
   let getHealth: jest.Mock;
@@ -414,6 +422,109 @@ describe('WorkersController — GET /workers/ia-health acotado (corrección P5)'
     expect(result.details).toEqual(
       expect.objectContaining({ workers: [], running_workers: 0 }),
     );
+  });
+
+  it('actor de un condominio: nunca recibe `hosts` ni campos fuera de la lista blanca', async () => {
+    getHealth.mockResolvedValue({
+      ok: true,
+      status: 'running',
+      details: {
+        ...managerDetails,
+        debug: 'x',
+        workers: [
+          {
+            cameraId: OWN_CAMERA,
+            alive: true,
+            restarts: 2,
+            mode: 'patente',
+            status: 'running',
+            pid: 4242,
+            logPath: 'C:/logs/a.log',
+          },
+        ],
+      },
+    });
+
+    const result = await controller.getIaHealth({
+      organizationId: ORG,
+      isSuperAdmin: false,
+    });
+
+    expect(result.details).toEqual({
+      ok: true,
+      running_workers: 1,
+      workers: [
+        {
+          cameraId: OWN_CAMERA,
+          alive: true,
+          restarts: 2,
+          mode: 'patente',
+          status: 'running',
+        },
+      ],
+    });
+    expect(JSON.stringify(result)).not.toMatch(/hosts|4242|logPath|debug/);
+  });
+
+  it('exige sesión Y el permiso cameras.update', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(
+      WorkersController.prototype,
+      'getIaHealth',
+    );
+    const handler = descriptor?.value as object;
+
+    expect(Reflect.getMetadata(GUARDS_METADATA, handler)).toEqual([
+      AuthGuard,
+      AuthorizationGuard,
+    ]);
+    expect(Reflect.getMetadata(PERMISSIONS_KEY, handler)).toEqual([
+      'cameras.update',
+    ]);
+  });
+
+  describe('message del manager caído', () => {
+    const RAW = 'connect ECONNREFUSED 10.0.0.9:8000';
+    beforeEach(() => {
+      getHealth.mockResolvedValue({
+        ok: false,
+        status: 'stopped',
+        message: RAW,
+      });
+    });
+
+    it('quien no es super-admin recibe un mensaje genérico, sin host ni puerto', async () => {
+      const result = await controller.getIaHealth({
+        organizationId: ORG,
+        isSuperAdmin: false,
+      });
+
+      expect(result.message).toBe(GENERIC_HEALTH_MESSAGE);
+      expect(JSON.stringify(result)).not.toMatch(/ECONNREFUSED|10.0.0.9/);
+    });
+
+    it('el super-admin conserva el texto crudo', async () => {
+      const result = await controller.getIaHealth({
+        organizationId: null,
+        isSuperAdmin: true,
+      });
+
+      expect(result.message).toBe(RAW);
+    });
+
+    it('con el manager sano no hay message para nadie', async () => {
+      getHealth.mockResolvedValue({
+        ok: true,
+        status: 'running',
+        details: managerDetails,
+      });
+
+      const result = await controller.getIaHealth({
+        organizationId: ORG,
+        isSuperAdmin: false,
+      });
+
+      expect(result.message).toBeNull();
+    });
   });
 
   it('super-admin: todos los workers', async () => {

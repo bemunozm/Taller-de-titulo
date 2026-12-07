@@ -11,6 +11,7 @@ import {
   VideoCameraIcon,
 } from '@heroicons/react/24/outline'
 import { meetsAccessRequirement, type AccessRequirement, type AccessUser } from '@/helpers/accessRequirement'
+import { SETTINGS_ENTRY_PERMISSIONS } from '@/helpers/settingsAccess'
 import { CAMERAS_PATH, CAMERA_PERMISSIONS, ADMIN_DASHBOARD_PERMISSION, homePathFor } from '@/helpers/homePath'
 
 export type NavIcon = ComponentType<SVGProps<SVGSVGElement>>
@@ -123,7 +124,7 @@ const NAV_DEFINITIONS: ReadonlyArray<NavItemDefinition> = [
     to: '/settings',
     icon: Cog6ToothIcon,
     placement: 'primary',
-    requires: { anyRole: ADMIN_ROLES },
+    requires: { anyPermission: SETTINGS_ENTRY_PERMISSIONS },
   },
 ]
 

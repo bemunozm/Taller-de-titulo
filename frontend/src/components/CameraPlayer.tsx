@@ -31,6 +31,8 @@ export interface CameraPlayerHandle {
   /** Descarga el cuadro actual como PNG; avisa dentro del visor si no hay imagen. */
   capturePhoto: () => Promise<void>
   toggleFullscreen: () => void
+  /** Vuelve a conectar desde cero (tras agotar los reintentos). */
+  retry: () => void
 }
 
 export interface CameraPlayerProps {
@@ -52,10 +54,17 @@ export interface CameraPlayerProps {
   /** En `tile`: clic en el cuadro y botón "Ampliar". */
   onExpand?: () => void
   className?: string
+  /** Da acceso al elemento `<video>` (p. ej. para leer su tamaño real y dibujar encima). */
+  videoRef?: Ref<HTMLVideoElement>
+  /** Avisa cada vez que cambia lo que muestra el visor. */
+  onStatusChange?: (status: CameraPlayerStatus) => void
   ref?: Ref<CameraPlayerHandle>
 }
 
 type PlayerView = 'unavailable' | 'paused' | 'connecting' | 'reconnecting' | 'failed' | 'live'
+
+/** Lo que muestra el visor; también es el valor de su atributo `data-status`. */
+export type CameraPlayerStatus = PlayerView
 type NoticeKind = 'saved' | 'no-frame' | 'error'
 
 const NOTICE_TEXT: Record<NoticeKind, string> = {
@@ -111,6 +120,8 @@ export function CameraPlayer({
   startDelayMs,
   onExpand,
   className,
+  videoRef: videoRefProp,
+  onStatusChange,
   ref,
 }: CameraPlayerProps) {
   const variant: CameraPlayerVariant = minimal ? 'minimal' : (variantProp ?? 'stage')
@@ -119,6 +130,14 @@ export function CameraPlayer({
 
   const containerRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const setVideoElement = useCallback(
+    (element: HTMLVideoElement | null) => {
+      videoRef.current = element
+      if (typeof videoRefProp === 'function') videoRefProp(element)
+      else if (videoRefProp) videoRefProp.current = element
+    },
+    [videoRefProp],
+  )
 
   const gateActive = useViewportGate(containerRef, autoPause ?? !isMinimal)
   const streamEnabled = unavailableReason === null && gateActive
@@ -157,6 +176,14 @@ export function CameraPlayer({
   }, [])
 
   const view = deriveView(unavailableReason, gateActive, stream.status)
+
+  const onStatusChangeRef = useRef(onStatusChange)
+  useEffect(() => {
+    onStatusChangeRef.current = onStatusChange
+  })
+  useEffect(() => {
+    onStatusChangeRef.current?.(view)
+  }, [view])
   const displayName = name?.trim() ? name : undefined
 
   const capturePhoto = useCallback(async () => {
@@ -178,7 +205,8 @@ export function CameraPlayer({
     }
   }, [view, displayName, cameraId, showNotice])
 
-  useImperativeHandle(ref, () => ({ capturePhoto, toggleFullscreen }), [capturePhoto, toggleFullscreen])
+  const retryStream = stream.retry
+  useImperativeHandle(ref, () => ({ capturePhoto, toggleFullscreen, retry: retryStream }), [capturePhoto, toggleFullscreen, retryStream])
 
   const handleSurfaceClick = () => {
     if (isMinimal) return
@@ -219,7 +247,7 @@ export function CameraPlayer({
       )}
     >
       <video
-        ref={videoRef}
+        ref={setVideoElement}
         autoPlay
         playsInline
         muted

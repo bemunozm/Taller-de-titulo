@@ -5,8 +5,7 @@ import { getRoleById, updateRole, updateRolePermissions } from '@/api/RoleAPI'
 import type { RoleFormData } from '@/types/index'
 import { RoleForm } from '@/components/roles/RoleForm'
 import { Button } from '@/components/ui/Button'
-import { Heading, Subheading } from '@/components/ui/Heading'
-import { ArrowLeftIcon, ShieldCheckIcon } from '@heroicons/react/24/outline'
+import { ModuleHeader } from '@/components/settings/ModuleHeader'
 
 export function EditRoleView() {
   const navigate = useNavigate()
@@ -93,23 +92,11 @@ export function EditRoleView() {
   return (
     <div className="max-w-4xl">
       {/* Header */}
-      <header className="mb-8">
-        <div className="flex items-center gap-4 mb-4">
-          <Button plain onClick={() => navigate('/settings/roles')}>
-            <ArrowLeftIcon className="w-5 h-5" />
-            Volver
-          </Button>
-        </div>
-        <div className="flex items-center gap-3">
-          <ShieldCheckIcon className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
-          <div>
-            <Heading>Editar Rol</Heading>
-            <Subheading>
-              Modifica la información y permisos del rol "{role.name}"
-            </Subheading>
-          </div>
-        </div>
-      </header>
+      <ModuleHeader
+        title="Editar rol"
+        subtitle={`Modifica la información y permisos del rol "${role.name}"`}
+        parent={{ label: 'Roles y permisos', to: '/settings/roles' }}
+      />
 
       {/* Form */}
       <div className="bg-white dark:bg-zinc-900 rounded-lg border border-zinc-200 dark:border-zinc-800 p-6">

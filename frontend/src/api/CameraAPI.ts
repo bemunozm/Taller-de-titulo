@@ -1,18 +1,17 @@
 import api from '@/lib/axios'
-import { isAxiosError } from 'axios'
 import type { Camera, DirectionLine, GuardianZone, CameraLprSettingsResponse, CreateCameraPayload, LprSettings, UpdateCameraFormData } from '@/types/index'
 import { cameraLprSettingsResponseSchema, passageLineSchema, serializeGuardianZones } from '@/types/index'
 import { toApiError } from '@/helpers/httpErrors'
+import { z } from 'zod'
+
+export const ENABLE_IA_FORBIDDEN_MESSAGE = 'No tienes permiso para encender, apagar ni cambiar el análisis de la cámara.'
 
 export async function enableCameraGuardian(id: string, enableGuardian: boolean): Promise<{ id: string; name: string; enableGuardian: boolean }> {
   try {
     const { data } = await api.patch(`/cameras/${id}/enable-guardian`, { enableGuardian })
     return data
   } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
+    throw toApiError(error, 'No se pudo cambiar el Guardián', { 403: ENABLE_IA_FORBIDDEN_MESSAGE })
   }
 }
 
@@ -21,10 +20,7 @@ export async function listCameras(): Promise<Camera[]> {
     const { data } = await api.get<Camera[]>('/cameras')
     return data || []
   } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
+    throw toApiError(error, 'No se pudieron cargar las cámaras')
   }
 }
 
@@ -33,10 +29,7 @@ export async function createCamera(formData: CreateCameraPayload): Promise<Camer
     const { data } = await api.post<Camera>('/cameras', formData)
     return data
   } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
+    throw toApiError(error, 'No se pudo agregar la cámara')
   }
 }
 
@@ -45,10 +38,7 @@ export async function updateCamera(id: string, formData: UpdateCameraFormData): 
     const { data } = await api.patch<Camera>(`/cameras/${id}`, formData)
     return data
   } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
+    throw toApiError(error, 'No se pudo guardar la cámara')
   }
 }
 
@@ -57,22 +47,24 @@ export async function deleteCamera(id: string): Promise<unknown> {
     const { data } = await api.delete(`/cameras/${id}`)
     return data
   } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
+    throw toApiError(error, 'No se pudo eliminar la cámara')
   }
 }
 
-export async function registerCamera(id: string): Promise<unknown> {
+/** Resultado real de reconectar: el servidor responde 200 aunque no logre inscribirla. */
+const registerResultSchema = z.object({
+  registered: z.boolean().catch(false),
+  reason: z.string().optional().catch(undefined),
+})
+
+export type RegisterCameraResult = z.infer<typeof registerResultSchema>
+
+export async function registerCamera(id: string): Promise<RegisterCameraResult> {
   try {
-    const { data } = await api.post(`/cameras/${id}/register`)
-    return data
+    const { data } = await api.post<unknown>(`/cameras/${id}/register`)
+    return registerResultSchema.parse(data ?? {})
   } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
+    throw toApiError(error, 'No se pudo reconectar la cámara')
   }
 }
 
@@ -81,10 +73,7 @@ export async function getCameraSourceUrl(id: string): Promise<{ sourceUrl: strin
     const { data } = await api.get(`/cameras/${id}/source`)
     return data
   } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
+    throw toApiError(error, 'No fue posible obtener la dirección de video')
   }
 }
 
@@ -93,34 +82,7 @@ export async function getCameraHasSource(id: string): Promise<{ hasSource: boole
     const { data } = await api.get(`/cameras/${id}/has-source`)
     return data
   } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
-  }
-}
-
-export async function getIAHealth(): Promise<{ ok: boolean; status: string; details?: unknown; message?: string }> {
-  try {
-    const { data } = await api.get('/workers/ia-health')
-    return data
-  } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
-  }
-}
-
-export async function getMediamtxHealth(): Promise<{ ok: boolean; status: string; details?: unknown; message?: string }> {
-  try {
-    const { data } = await api.get('/mediamtx/health')
-    return data
-  } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
+    throw toApiError(error, 'No se pudo consultar la dirección de video')
   }
 }
 
@@ -129,10 +91,7 @@ export async function enableCameraLpr(id: string, enableLpr: boolean): Promise<{
     const { data } = await api.patch(`/cameras/${id}/enable-lpr`, { enableLpr })
     return data
   } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
+    throw toApiError(error, 'No se pudo cambiar la lectura de patentes', { 403: ENABLE_IA_FORBIDDEN_MESSAGE })
   }
 }
 
@@ -187,4 +146,71 @@ export async function updateCameraLprSettings(
 /** Vuelve a los defaults del worker (el backend interpreta `{}` como `null`). */
 export async function resetCameraLprSettings(id: string): Promise<CameraLprSettingsResponse> {
   return updateCameraLprSettings(id, {})
+}
+
+const CAMERA_STATES = ['working', 'degraded', 'idle', 'unregistered', 'disabled'] as const
+export type CameraHealthState = (typeof CAMERA_STATES)[number]
+
+const FUNCTION_STATUSES = ['ok', 'degraded', 'down', 'disabled'] as const
+export type SystemFunctionStatus = (typeof FUNCTION_STATUSES)[number]
+
+const functionReportSchema = z
+  .object({
+    enabled: z.boolean().catch(false),
+    worker: z.string().nullable().catch(null),
+  })
+  .catch({ enabled: false, worker: null })
+
+export type CameraFunctionReport = z.infer<typeof functionReportSchema>
+
+const cameraStatusSchema = z.object({
+  id: z.string(),
+  state: z.enum(CAMERA_STATES).catch('idle'),
+  video: z
+    .object({
+      registered: z.boolean().catch(false),
+      ready: z.boolean().nullable().catch(null),
+    })
+    .catch({ registered: false, ready: null }),
+  plates: functionReportSchema,
+  guardian: functionReportSchema,
+})
+
+export type CameraStatusEntry = z.infer<typeof cameraStatusSchema>
+
+/**
+ * Resumen del sistema. Si falta o llega malformado queda `undefined` ("sin dato"): nunca se asume que algo
+ * funciona. Solo los contadores toleran un valor raro.
+ */
+const systemStatusSchema = z
+  .object({
+    video: z.enum(['ok', 'down']),
+    plates: z.enum(FUNCTION_STATUSES),
+    guardian: z.enum(FUNCTION_STATUSES),
+    platesStopped: z.number().catch(0),
+    guardianStopped: z.number().catch(0),
+  })
+  .optional()
+  .catch(undefined)
+
+export type SystemStatus = NonNullable<z.infer<typeof systemStatusSchema>>
+
+/**
+ * Respuesta de `GET /cameras/status` (requiere `cameras.update`). Tolerante: un
+ * estado de cámara desconocido cuenta como `idle`; un resumen del sistema ausente o malformado, como sin dato.
+ */
+export const camerasStatusResponseSchema = z.object({
+  system: systemStatusSchema,
+  cameras: z.array(cameraStatusSchema),
+})
+
+export type CamerasStatusResponse = z.infer<typeof camerasStatusResponseSchema>
+
+export async function getCamerasStatus(): Promise<CamerasStatusResponse> {
+  try {
+    const { data } = await api.get<unknown>('/cameras/status')
+    return camerasStatusResponseSchema.parse(data)
+  } catch (error) {
+    throw toApiError(error, 'No se pudo cargar el estado de las cámaras')
+  }
 }
