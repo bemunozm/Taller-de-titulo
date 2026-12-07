@@ -63,6 +63,8 @@ export type AccessAttempt = {
   detection: PlateDetection
   /** Pasada a la que pertenece el intento; `null` o ausente en datos antiguos. */
   passage?: AttemptPassage | null
+  /** Cámara que pidió la aprobación (puede ser otra que la de `detection`); ausente en datos antiguos. */
+  requestedByCamera?: { id: string; name: string | null } | null
 }
 
 export async function listPlateDetections(): Promise<PlateDetection[]> {

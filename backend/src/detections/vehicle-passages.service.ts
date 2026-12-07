@@ -393,6 +393,9 @@ export class VehiclePassagesService {
           residente: attempt.residente ?? null,
           responseTimeMs: attempt.responseTimeMs,
           expiresAt: attempt.expiresAt ?? null,
+          // The attempt keeps its first detection; the camera that asked for
+          // the decision (the promoting one) is stored apart.
+          requestedByCameraId: attempt.requestedByCameraId ?? null,
           respondedBy: null,
           respondedAt: null,
         });

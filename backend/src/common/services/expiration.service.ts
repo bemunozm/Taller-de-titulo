@@ -140,8 +140,9 @@ export class ExpirationService {
           updatedAt: now,
         })
         .where('decision = :decision', { decision: 'Pendiente' })
-        .andWhere('expiresAt IS NOT NULL')
-        .andWhere('expiresAt < :now', { now })
+        // A pending attempt without `expiresAt` can never be answered (see
+        // `respondToPendingDetection`): it is expired too, not left alive.
+        .andWhere('("expiresAt" IS NULL OR "expiresAt" < :now)', { now })
         .execute();
 
       if (result.affected && result.affected > 0) {
@@ -485,8 +486,9 @@ export class ExpirationService {
           updatedAt: now,
         })
         .where('decision = :decision', { decision: 'Pendiente' })
-        .andWhere('expiresAt IS NOT NULL')
-        .andWhere('expiresAt < :now', { now })
+        // A pending attempt without `expiresAt` can never be answered (see
+        // `respondToPendingDetection`): it is expired too, not left alive.
+        .andWhere('("expiresAt" IS NULL OR "expiresAt" < :now)', { now })
         .execute();
 
       results.detections = detectionsResult.affected || 0;

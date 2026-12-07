@@ -49,6 +49,10 @@ export interface RateLimitPolicy {
  *  - `access-manual-open`: apertura manual del portón o la puerta desde la web
  *    (`POST /access/manual-open`, por usuario). Acciona un relé físico: 6 por
  *    minuto.
+ *  - `detection-approve`: el conserje responde un paso pendiente de patente
+ *    (`PATCH /detections/pending/:id/respond`, por usuario). Aprobar ordena la
+ *    apertura del portón: 10 por minuto cubre una portería con varios pasos
+ *    pendientes a la vez y frena un script o un doble clic descontrolado.
  *  - `pedestrian-passage-ingest`: ingesta de pasos peatonales del Guardián
  *    (`POST /pedestrian-passages`, por API key de servicio). Cada paso trae una
  *    foto (hasta ~450 KB): un worker con un bug no debe poder llenar la BD. 60
@@ -81,6 +85,7 @@ export const RATE_LIMIT_POLICIES = {
   'privacy-data-export': { limit: 5, ttl: 60 * MINUTE_MS },
   'privacy-erasure': { limit: 20, ttl: 60 * MINUTE_MS },
   'access-manual-open': { limit: 6, ttl: MINUTE_MS },
+  'detection-approve': { limit: 10, ttl: MINUTE_MS },
   'pedestrian-passage-ingest': { limit: 60, ttl: MINUTE_MS },
   'visits-lookup': { limit: 60, ttl: MINUTE_MS },
   'vehicles-read': { limit: 120, ttl: MINUTE_MS },

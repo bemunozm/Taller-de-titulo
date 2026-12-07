@@ -11,6 +11,7 @@ import { DigitalConciergeController } from '../../digital-concierge/digital-conc
 import { MediamtxAuthController } from '../../mediamtx/auth/mediamtx-auth.controller';
 import { StreamsController } from '../../streams/streams.controller';
 import { AccessControlController } from '../../hub/access-control.controller';
+import { DetectionsController } from '../../detections/detections.controller';
 import { PrivacyController } from '../../privacy/privacy.controller';
 import { PedestrianPassagesController } from '../../pedestrian-passages/pedestrian-passages.controller';
 import { VisitsController } from '../../visits/visits.controller';
@@ -181,6 +182,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'manualOpen',
       'access-manual-open',
     ],
+    [
+      'PATCH /detections/pending/:id/respond',
+      DetectionsController,
+      'respondToPendingDetection',
+      'detection-approve',
+    ],
     ['POST /streams/whep', StreamsController, 'whep', 'streams-whep'],
     ['POST /visits/lookup', VisitsController, 'lookup', 'visits-lookup'],
     ['GET /vehicles', VehiclesController, 'list', 'vehicles-read'],
@@ -222,13 +229,14 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     MediamtxAuthController,
     PrivacyController,
     AccessControlController,
+    DetectionsController,
     PedestrianPassagesController,
     StreamsController,
     VisitsController,
     VehiclesController,
   ];
 
-  it('exactamente estas 30 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 31 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -247,7 +255,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(30);
+    expect(limited).toHaveLength(31);
   });
 
   it.each(ROUTES)(
@@ -295,6 +303,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'privacy-data-export': { limit: 5, ttl: 60 * minute },
       'privacy-erasure': { limit: 20, ttl: 60 * minute },
       'access-manual-open': { limit: 6, ttl: minute },
+      'detection-approve': { limit: 10, ttl: minute },
       'pedestrian-passage-ingest': { limit: 60, ttl: minute },
       'visits-lookup': { limit: 60, ttl: minute },
       'vehicles-read': { limit: 120, ttl: minute },

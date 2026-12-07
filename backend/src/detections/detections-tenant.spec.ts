@@ -304,7 +304,11 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
   });
 
   describe('PATCH /detections/pending/:id/respond', () => {
-    const responder = { id: 'conserje-a', name: 'Conserje A' };
+    const responder = {
+      id: 'conserje-a',
+      name: 'Conserje A',
+      canOpenGate: true,
+    };
 
     it('intento de otro condominio -> 404 sin guardar nada', async () => {
       await expect(
@@ -376,7 +380,10 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
       ]);
       expect(qb.andWhereCalls).toEqual([
         ['decision = :pending', { pending: 'Pendiente' }],
-        ['("expiresAt" IS NULL OR "expiresAt" >= :now)', expect.anything()],
+        [
+          '("expiresAt" IS NOT NULL AND "expiresAt" >= :now)',
+          expect.anything(),
+        ],
         ['"organizationId" = :claimOrgId', { claimOrgId: ORG_A }],
       ]);
     });
@@ -490,7 +497,18 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
   }
 
   it('listados y respuesta reciben el TenantContext del actor', async () => {
-    const req = { user: { id: 'u-1', name: 'Conserje' } };
+    const req = {
+      user: {
+        id: 'u-1',
+        name: 'Conserje',
+        roles: [
+          {
+            name: 'Conserje',
+            permissions: [{ name: 'access.manual-open' }],
+          },
+        ],
+      },
+    };
     const concierge = actor(['detections.read', 'condominium.view-all'], null);
 
     await controller.listDetections(concierge);
@@ -511,7 +529,29 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
     );
     expect(plates.respondToPendingDetection).toHaveBeenCalledWith(
       ATTEMPT_ID,
-      { id: 'u-1', name: 'Conserje' },
+      { id: 'u-1', name: 'Conserje', canOpenGate: true },
+      { decision: 'approved' },
+      CTX_A,
+    );
+  });
+
+  it('respond: canOpenGate es false sin access.manual-open y true para el super-admin', async () => {
+    const withoutPermission = {
+      user: {
+        id: 'u-2',
+        name: 'Seguridad',
+        roles: [
+          { name: 'Seguridad', permissions: [{ name: 'detections.approve' }] },
+        ],
+      },
+    };
+
+    await controller.respondToPendingDetection(ATTEMPT_ID, withoutPermission, {
+      decision: 'approved',
+    });
+    expect(plates.respondToPendingDetection).toHaveBeenLastCalledWith(
+      ATTEMPT_ID,
+      { id: 'u-2', name: 'Seguridad', canOpenGate: false },
       { decision: 'approved' },
       CTX_A,
     );
@@ -600,7 +640,7 @@ describe('DetectionsService — SQL del claim de respond (P5.C)', () => {
 
     await service.respondToPendingDetection(
       ATTEMPT_ID,
-      { id: 'conserje-a', name: 'Conserje A' },
+      { id: 'conserje-a', name: 'Conserje A', canOpenGate: true },
       { decision: 'approved' },
       CTX_A,
     );
@@ -611,7 +651,7 @@ describe('DetectionsService — SQL del claim de respond (P5.C)', () => {
     expect(sql).toMatch(/"decision" = :orm_param_[0-9]+/);
     expect(sql).toMatch(/"responded_by_id" = :orm_param_[0-9]+/);
     expect(sql).toContain(
-      'WHERE "id" = :attemptId AND "decision" = :pending AND ("expiresAt" IS NULL OR "expiresAt" >= :now) AND "organizationId" = :claimOrgId',
+      'WHERE "id" = :attemptId AND "decision" = :pending AND ("expiresAt" IS NOT NULL AND "expiresAt" >= :now) AND "organizationId" = :claimOrgId',
     );
     expect(params).toEqual(
       expect.objectContaining({

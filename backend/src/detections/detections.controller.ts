@@ -15,6 +15,14 @@ import {
 import type { Response } from 'express';
 import { imageResponse } from '../storage/send-image';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
+import { BrowserSessionGuard } from '../common/http/browser-session.guard';
+import { MANUAL_OPEN_PERMISSION } from '../common/constants/default-permissions.constant';
+import type { TenantContext } from '../common/tenant/tenant-context.types';
+import {
+  getUserPermissionNames,
+  type UserWithPermissions,
+} from '../auth/utils/permissions.util';
 import {
   ApiTags,
   ApiOperation,
@@ -53,7 +61,21 @@ import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 
 /** Request HTTP de las rutas con sesión humana (AuthGuard puebla `user`). */
 interface DetectionsHttpRequest {
-  user: { id: string; name: string };
+  user: { id: string; name: string } & UserWithPermissions;
+}
+
+/**
+ * Approving a pending pass opens the gate, so it needs the same permission as
+ * the manual opening (super-admin counts: it holds every permission).
+ */
+function canOpenGate(
+  req: DetectionsHttpRequest,
+  tenantContext: TenantContext,
+): boolean {
+  return (
+    tenantContext.isSuperAdmin ||
+    getUserPermissionNames(req.user).includes(MANUAL_OPEN_PERMISSION)
+  );
 }
 
 /** Mismo mensaje para ajena, de otra familia, anonimizada, inexistente o sin imagen. */
@@ -435,7 +457,8 @@ export class DetectionsController {
   }
 
   @Patch('pending/:id/respond')
-  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RateLimit('detection-approve')
+  @UseGuards(BrowserSessionGuard, AuthGuard, AuthorizationGuard)
   @RequirePermissions('detections.approve')
   @ApiBearerAuth('JWT-auth')
   @Auditable({
@@ -449,11 +472,12 @@ export class DetectionsController {
   @ApiOperation({
     summary: 'Responder a detección pendiente',
     description:
-      'Permite al conserje aprobar o rechazar una detección de vehículo no reconocido. Requiere permiso "detections.approve".',
+      'Permite al conserje aprobar o rechazar una detección de vehículo no reconocido. Aprobar (y solo si esta respuesta ganó) ordena la apertura del portón vehicular de los módulos conectados del condominio, salvo `openGate: false`, que aprueba sin abrir. Requiere permiso "detections.approve"; aprobar ABRIENDO exige además "access.manual-open" (403 si falta; rechazar y aprobar sin abrir no). Exige Content-Type: application/json y el Origin del frontend. Límite: 10 por minuto por usuario.',
   })
   @ApiResponse({
     status: 200,
-    description: 'Respuesta registrada exitosamente',
+    description:
+      'Respuesta registrada. { attempt, decision, gate }: `gate` es `{ opened, modules }` al aprobar abriendo (`opened = modules > 0`; un fallo al ordenar la apertura no revierte la aprobación y deja `opened: false`) y `null` si no hubo orden (rechazar, o aprobar con `openGate: false`).',
   })
   @ApiResponse({
     status: 404,
@@ -469,11 +493,16 @@ export class DetectionsController {
     @Req() req: DetectionsHttpRequest,
     @Body() dto: RespondPendingDetectionDto,
   ) {
+    const tenantContext = await this.tenantContext.getContext();
     return this.plates.respondToPendingDetection(
       id,
-      { id: req.user.id, name: req.user.name },
+      {
+        id: req.user.id,
+        name: req.user.name,
+        canOpenGate: canOpenGate(req, tenantContext),
+      },
       dto,
-      await this.tenantContext.getContext(),
+      tenantContext,
     );
   }
 }

@@ -11,7 +11,7 @@ import { EXPIRATION_CRON_JOBS, ExpirationService } from './expiration.service';
 import { ConciergeSession } from '../../digital-concierge/entities/concierge-session.entity';
 import type { TokensService } from '../../tokens/tokens.service';
 import type { NotificationsService } from '../../notifications/notifications.service';
-import type { AccessAttempt } from '../../detections/entities/access-attempt.entity';
+import { AccessAttempt } from '../../detections/entities/access-attempt.entity';
 import {
   NotificationType,
   type Notification,
@@ -607,5 +607,55 @@ describe('ExpirationService.closeAbandonedSessions (Fase 4 · P7, QA A2)', () =>
 
   it('todos los crons tienen nombre (el test de arranque los busca por nombre)', () => {
     expect(Object.values(EXPIRATION_CRON_JOBS)).toHaveLength(8);
+  });
+});
+
+/**
+ * A "Pendiente" attempt without `expiresAt` can never be answered: the cron
+ * expires it instead of skipping it (real SQL, no DB).
+ */
+describe('ExpirationService - pending attempts without expiresAt', () => {
+  let dataSource: DataSource;
+
+  beforeAll(async () => {
+    dataSource = new DataSource({
+      type: 'postgres',
+      entities: [join(__dirname, '..', '..', '**', '*.entity.ts')],
+    });
+    await (
+      dataSource as unknown as { buildMetadatas(): Promise<void> }
+    ).buildMetadatas();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('expirePendingDetections UPDATE matches NULL or past expiresAt, only for Pendiente', async () => {
+    const executed: string[] = [];
+    jest
+      .spyOn(UpdateQueryBuilder.prototype, 'execute')
+      .mockImplementation(function (this: UpdateQueryBuilder<AccessAttempt>) {
+        executed.push(this.getQuery());
+        return Promise.resolve({ affected: 0, raw: [], generatedMaps: [] });
+      });
+    const service = new ExpirationService(
+      {} as TokensService,
+      {} as NotificationsService,
+      dataSource.getRepository(AccessAttempt),
+      {} as Repository<Notification>,
+      {} as Repository<Visit>,
+      {} as Repository<ConciergeSession>,
+      { get: () => undefined } as unknown as ConfigService,
+    );
+
+    await service.expirePendingDetections();
+
+    expect(executed).toHaveLength(1);
+    expect(executed[0]).toContain('"decision" = :decision');
+    expect(executed[0]).toContain(
+      '("expiresAt" IS NULL OR "expiresAt" < :now)',
+    );
+    expect(executed[0]).not.toContain('IS NOT NULL');
   });
 });

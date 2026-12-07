@@ -36,7 +36,10 @@ import {
   NotificationPriority,
 } from '../notifications/entities/notification.entity';
 import { HubGateway } from '../hub/hub.gateway';
-import { DoorOpenAuditor } from '../hub/door-open-auditor';
+import {
+  DoorOpenAuditor,
+  type DoorOpenAuditEntry,
+} from '../hub/door-open-auditor';
 import {
   applyTenantFilter,
   scopeWhere,
@@ -84,6 +87,55 @@ import {
 export interface PendingDetectionResponder {
   id: string;
   name: string;
+  /**
+   * The actor may open the gate (`access.manual-open` or super-admin).
+   * Approving a pass opens the gate, so approving requires it.
+   */
+  canOpenGate: boolean;
+}
+
+/** 403 when a responder without the opening permission tries to approve. */
+export const APPROVE_WITHOUT_OPEN_PERMISSION_MESSAGE =
+  'Aprobar este paso abre el portón y tu cuenta no tiene el permiso de apertura manual (access.manual-open). Pide a un administrador que te lo asigne, o rechaza el paso.';
+
+/**
+ * Result of the physical gate order triggered by approving a pending pass.
+ * `modules` is how many physical hubs received the order; `opened` is
+ * `modules > 0` (delivery, not a confirmation from the firmware).
+ */
+export interface GateOpenResult {
+  opened: boolean;
+  modules: number;
+}
+
+/**
+ * Contract of `PATCH /detections/pending/:id/respond`. `gate` is ALWAYS
+ * present: an object when the pass was approved AND the gate was ordered,
+ * `null` when no order was issued (denied, or approved with `openGate: false`).
+ */
+export interface RespondPendingDetectionResult {
+  attempt: ReturnType<typeof withDetectionView<AccessAttempt>>;
+  decision: RespondPendingDetectionDto['decision'];
+  gate: GateOpenResult | null;
+}
+
+/**
+ * Camera whose reading asked for the concierge's approval, as the API shows
+ * it. `null` when the attempt did not request one (or predates the column).
+ * Differs from `detection.cameraName` when an access camera promoted a pass
+ * started by a register-only camera.
+ */
+export interface RequestedByCamera {
+  id: string;
+  name: string | null;
+}
+
+function requestedByCamera(
+  attempt: Pick<AccessAttempt, 'requestedByCameraId'>,
+  names: ReadonlyMap<string, string>,
+): RequestedByCamera | null {
+  const id = attempt.requestedByCameraId;
+  return id ? { id, name: names.get(id) ?? null } : null;
 }
 
 /** Motivo con el que escala una visita cuyo anfitrión ya no está activo. */
@@ -552,7 +604,7 @@ export class DetectionsService implements OnModuleDestroy {
     }
 
     const pending = (reason: string) =>
-      this.createPendingDetectionForConcierge(saved, reason, passage);
+      this.createPendingDetectionForConcierge(saved, reason, passage, camera);
 
     // FIX aislamiento cross-tenant en la apertura física autónoma del portón
     // (rama feature/cierre-fases-1-2, hallazgo reportado): hasta acá, la
@@ -797,25 +849,9 @@ export class DetectionsService implements OnModuleDestroy {
       // detección (`saved.organizationId`, tarea #19), nunca un broadcast
       // global. Fase 4 · P4 (D7): `sendDoorOpen` entrega solo a los hubs
       // FÍSICOS del condominio, nunca a un kiosko web.
-      const commandId = randomUUID();
-      const modules = this.hubGateway.sendDoorOpen(
-        { hubId: null, organizationId: saved.organizationId },
-        {
-          type: 'vehicular',
-          plate: dto.plate,
-          commandId,
-        },
-      );
-      // Auditoría best-effort de la apertura física (no la retrasa ni la
-      // impide; la patente se enmascara al guardarse).
-      this.doorOpenAuditor.record({
+      this.orderVehicularOpen(saved.organizationId, dto.plate, randomUUID(), {
         source: 'lpr',
-        accessType: 'vehicular',
-        organizationId: saved.organizationId,
-        modules,
-        commandId,
         detectionId: saved.id,
-        plate: dto.plate,
       });
     }
 
@@ -826,6 +862,96 @@ export class DetectionsService implements OnModuleDestroy {
       passage: this.passages.summarize(passage),
       deduplicated: false,
     };
+  }
+
+  /**
+   * Orders the vehicular gate to open (hubs of the condominium) and audits it.
+   * Shared by the automatic LPR opening and the concierge approval, so both
+   * use the same path. `sendDoorOpen` throwing propagates to the caller; the
+   * audit is best-effort (`record` never throws). Returns how many physical
+   * hubs received the order.
+   */
+  private orderVehicularOpen(
+    organizationId: string | null,
+    plate: string,
+    commandId: string,
+    audit: Pick<
+      DoorOpenAuditEntry,
+      'source' | 'detectionId' | 'userId' | 'attemptId'
+    >,
+  ): number {
+    const modules = this.hubGateway.sendDoorOpen(
+      { hubId: null, organizationId },
+      { type: 'vehicular', plate, commandId },
+    );
+    // Auditoría best-effort de la apertura física (no la retrasa ni la
+    // impide; la patente se enmascara al guardarse).
+    this.doorOpenAuditor.record({
+      ...audit,
+      accessType: 'vehicular',
+      organizationId,
+      modules,
+      commandId,
+      plate,
+    });
+    return modules;
+  }
+
+  /**
+   * Gate order after the concierge APPROVED a pending pass (the atomic claim
+   * was already won and persisted). Never throws: a failure to order or audit
+   * the opening does not undo the approval; it is logged and `opened` is false.
+   */
+  private openGateForApproval(
+    attempt: AccessAttempt,
+    responder: PendingDetectionResponder,
+  ): GateOpenResult {
+    // Only the attempt's own condominium: a legacy attempt without one opens
+    // nothing (no fallback to the detection's).
+    const organizationId = attempt.organizationId;
+    const plate = attempt.detection?.plate;
+    if (!organizationId || !plate) {
+      this.logger.warn(
+        `Aprobación ${attempt.id}: sin condominio o patente, no se ordena la apertura`,
+      );
+      return { opened: false, modules: 0 };
+    }
+    const commandId = randomUUID();
+    const audit = {
+      source: 'lpr-approval' as const,
+      detectionId: attempt.detection?.id ?? null,
+      userId: responder.id,
+      attemptId: attempt.id,
+    };
+    try {
+      const modules = this.orderVehicularOpen(
+        organizationId,
+        plate,
+        commandId,
+        audit,
+      );
+      return { opened: modules > 0, modules };
+    } catch (error) {
+      this.logger.error(
+        `No se pudo ordenar la apertura tras aprobar el intento ${attempt.id} (commandId=${commandId}): ${errorMessage(error)}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+      try {
+        this.doorOpenAuditor.record({
+          ...audit,
+          accessType: 'vehicular',
+          organizationId,
+          modules: 0,
+          commandId,
+          plate,
+        });
+      } catch (auditError) {
+        this.logger.warn(
+          `No se pudo auditar la apertura fallida (commandId=${commandId}): ${errorMessage(auditError)}`,
+        );
+      }
+      return { opened: false, modules: 0 };
+    }
   }
 
   /**
@@ -1334,11 +1460,13 @@ export class DetectionsService implements OnModuleDestroy {
     );
     const references = views.flatMap((attempt) => [
       ...(attempt.detection ? [attempt.detection.cameraId] : []),
+      ...(attempt.requestedByCameraId ? [attempt.requestedByCameraId] : []),
       ...(attempt.passage?.sightings.map((s) => s.cameraId) ?? []),
     ]);
     const names = await loadCameraNames(this.cameraRepository, references);
     return views.map((attempt) => ({
       ...attempt,
+      requestedByCamera: requestedByCamera(attempt, names),
       detection: attempt.detection
         ? {
             ...attempt.detection,
@@ -1462,6 +1590,7 @@ export class DetectionsService implements OnModuleDestroy {
     detection: PlateDetection,
     reason: string,
     passage: VehiclePassage,
+    camera: Pick<Camera, 'id' | 'name'>,
   ) {
     // Fase 4 · P7.L: sin `reason` (puede traer el nombre del visitante) y con
     // la patente parcial.
@@ -1486,6 +1615,10 @@ export class DetectionsService implements OnModuleDestroy {
       expiresAt,
       respondedBy: null,
       respondedAt: null,
+      // The camera whose reading asked for the decision (an access camera). If
+      // it promoted a pass started by a register-only camera, `detection`
+      // still points to that first reading; this field names the real asker.
+      requestedByCameraId: camera.id,
       responseTimeMs, // Tiempo hasta notificación al conserje
       organizationId: detection.organizationId, // Tarea #19: hereda de la detección
     });
@@ -1529,6 +1662,9 @@ export class DetectionsService implements OnModuleDestroy {
             plate: detection.plate,
             reason,
             expiresAt: expiresAt.toISOString(),
+            // Camera whose reading asked for the approval (the deciding one).
+            cameraId: camera.id,
+            cameraName: camera.name ?? null,
             // Sin ruta ni clave: el cuadro se pide con `detectionId` a
             // `GET /detections/plates/:id/frame` solo si `hasFrame`.
             hasFrame: Boolean(detection.fullFrameKey),
@@ -1575,7 +1711,16 @@ export class DetectionsService implements OnModuleDestroy {
     responder: PendingDetectionResponder,
     dto: RespondPendingDetectionDto,
     tenantScope: TenantContext,
-  ) {
+  ): Promise<RespondPendingDetectionResult> {
+    // Approving opens the gate: same permission as the manual opening. A
+    // denial only needs `detections.approve` (checked by the controller).
+    // `openGate` defaults to true and only matters when approving (ignored on
+    // a denial). Approving WITHOUT opening never touches the gate, so it only
+    // needs `detections.approve`.
+    const opensGate = dto.decision === 'approved' && dto.openGate !== false;
+    if (opensGate && !responder.canOpenGate) {
+      throw new ForbiddenException(APPROVE_WITHOUT_OPEN_PERMISSION_MESSAGE);
+    }
     const scopedWhere = scopeWhere({ id: attemptId }, tenantScope);
     const attempt = await this.attemptsRepo.findOne({
       where: scopedWhere,
@@ -1591,11 +1736,16 @@ export class DetectionsService implements OnModuleDestroy {
     }
 
     const decision = dto.decision === 'approved' ? 'Permitido' : 'Denegado';
-    const finalReason =
-      dto.response ||
-      (dto.decision === 'approved'
-        ? 'Aprobado manualmente por conserje'
-        : 'Rechazado manualmente por conserje');
+    const approvedWithoutOpening =
+      dto.decision === 'approved' && dto.openGate === false;
+    const finalReason = approvedWithoutOpening
+      ? dto.response
+        ? `${dto.response} - Aprobado sin abrir el portón`
+        : 'Aprobado manualmente por conserje sin abrir el portón'
+      : dto.response ||
+        (dto.decision === 'approved'
+          ? 'Aprobado manualmente por conserje'
+          : 'Rechazado manualmente por conserje');
     const respondedAt = new Date();
 
     const claimed = await this.claimPendingAttempt(
@@ -1625,9 +1775,18 @@ export class DetectionsService implements OnModuleDestroy {
       `✅ Detección ${attemptId} ${dto.decision === 'approved' ? 'aprobada' : 'rechazada'} por el usuario ${responder.id}`,
     );
 
+    // The decision is already persisted (claim won). Only an approval that won
+    // the claim and asked to open orders the gate; a denial or an approval
+    // with `openGate: false` never does and reports `gate: null` (no order
+    // was issued, unlike `{ opened: false }`, which means "no hub answered").
+    const gate = opensGate
+      ? this.openGateForApproval(attempt, responder)
+      : null;
+
     return {
       attempt: withDetectionView(attempt),
       decision: dto.decision,
+      gate,
     };
   }
 
@@ -1659,7 +1818,8 @@ export class DetectionsService implements OnModuleDestroy {
       .set(patch)
       .where('id = :attemptId', { attemptId: attempt.id })
       .andWhere('decision = :pending', { pending: 'Pendiente' })
-      .andWhere('("expiresAt" IS NULL OR "expiresAt" >= :now)', { now });
+      // A pending attempt without a deadline is never answerable.
+      .andWhere('("expiresAt" IS NOT NULL AND "expiresAt" >= :now)', { now });
     if (!tenantScope.isSuperAdmin) {
       query.andWhere('"organizationId" = :claimOrgId', {
         claimOrgId: attempt.organizationId,
@@ -1688,7 +1848,7 @@ export class DetectionsService implements OnModuleDestroy {
     if (current.decision !== 'Pendiente') {
       throw this.alreadyProcessed(current.decision);
     }
-    if (current.expiresAt && now > current.expiresAt) {
+    if (!current.expiresAt || now > current.expiresAt) {
       await this.attemptsRepo.update(
         { id: current.id, decision: 'Pendiente' },
         { decision: 'Expirado', reason: 'Tiempo de decisión expirado' },
@@ -1722,7 +1882,7 @@ export class DetectionsService implements OnModuleDestroy {
         reason: 'Tiempo de decisión expirado',
       })
       .where('decision = :decision', { decision: 'Pendiente' })
-      .andWhere('expiresAt < :now', { now })
+      .andWhere('("expiresAt" IS NULL OR "expiresAt" < :now)', { now })
       .execute();
 
     // Luego obtener las que siguen pendientes, del condominio del actor
@@ -1736,7 +1896,19 @@ export class DetectionsService implements OnModuleDestroy {
 
     applyTenantFilter(query, 'attempt', tenantScope);
 
-    return (await query.getMany()).map((attempt) => withDetectionView(attempt));
+    const attempts = (await query.getMany()).map((attempt) =>
+      withDetectionView(attempt),
+    );
+    const names = await loadCameraNames(
+      this.cameraRepository,
+      attempts.flatMap((attempt) =>
+        attempt.requestedByCameraId ? [attempt.requestedByCameraId] : [],
+      ),
+    );
+    return attempts.map((attempt) => ({
+      ...attempt,
+      requestedByCamera: requestedByCamera(attempt, names),
+    }));
   }
 
   /**
