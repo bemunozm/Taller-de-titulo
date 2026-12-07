@@ -180,6 +180,28 @@ describe('Router: shell y rutas nuevas', () => {
     await waitFor(() => expect(window.location.pathname).toBe('/403'))
   })
 
+  it('/settings entra por permisos de administración: Administrador y Desarrollador (sin rol Administrador) abren la portada', async () => {
+    signIn('users.update', 'roles.read')
+    renderAt('/settings')
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Configuración' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/settings')
+  })
+
+  it('/settings con solo admin.dashboard (Desarrollador) también entra', async () => {
+    signIn('admin.dashboard')
+    renderAt('/settings')
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Configuración' })).toBeInTheDocument()
+  })
+
+  it('/settings no se abre a Conserje, Seguridad ni Residente: sus permisos de lectura no bastan', async () => {
+    signIn('cameras.read', 'cameras.view-stream', 'families.read', 'units.read', 'detections.read', 'users.read', 'visits.read')
+    renderAt('/settings')
+
+    await waitFor(() => expect(window.location.pathname).toBe('/403'))
+  })
+
   it('/residente sin permiso de cámaras termina en 403, ya no muestra las cámaras', async () => {
     signIn('visits.read')
     renderAt('/residente')

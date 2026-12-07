@@ -465,6 +465,11 @@ export const cameraSchema = z.object({
     guardianZones: z.array(guardianZoneReadSchema).optional(),
     // Línea de la bitácora peatonal; null/ausente = sin bitácora.
     guardianPassageLine: directionLineReadSchema.nullish(),
+    // Configuración de patentes de la cámara (solo con cameras.update); null/ausente = valores del lector.
+    lprSettings: lprSettingsSchema.nullish(),
+    // Condominio de la cámara; el nombre solo lo recibe el super administrador.
+    organizationId: z.string().nullish(),
+    organizationName: z.string().nullish(),
 })
 
 export type Camera = z.infer<typeof cameraSchema>
@@ -475,12 +480,6 @@ export const createCameraSchema = z.object({
     location: z.string().max(200).optional(),
     // Plain source URL provided by client; backend will encrypt it
     sourceUrl: z.string().min(1).max(500),
-    // optional: whether the camera is active
-    active: z.boolean().optional(),
-    // optional: enable license plate recognition for this camera
-    enableLpr: z.boolean().optional(),
-    // optional: enable guardian mode for this camera
-    enableGuardian: z.boolean().optional(),
     // role IDs that will be associated to the camera
     roleIds: z.array(z.string().uuid()).optional(),
 })
@@ -491,6 +490,8 @@ export type CreateCameraFormData = z.infer<typeof createCameraSchema>
 export type CreateCameraPayload = CreateCameraFormData & OrganizationScoped
 
 export type UpdateCameraFormData = Partial<CreateCameraFormData> & {
+    // Desactivar / activar la cámara (el resto del formulario no lo toca)
+    active?: boolean
     // mountPath cannot be updated via API
     mountPath?: never
 }

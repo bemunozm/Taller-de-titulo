@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BottomSheet, BottomSheetBody, BottomSheetFooter, BottomSheetHeader } from './BottomSheet'
+import { swipeSheetDown } from '@/test/swipeSheet'
+import { BottomSheet, BottomSheetBody, BottomSheetFooter, BottomSheetHeader, type BottomSheetSize } from './BottomSheet'
 
 function stubViewport({ desktop, reducedMotion = false }: { desktop: boolean; reducedMotion?: boolean }) {
   vi.stubGlobal('matchMedia', (query: string) => ({
@@ -297,5 +298,116 @@ describe('BottomSheet', () => {
     const second = (await screen.findByRole('dialog')).querySelector('[data-layout]') as HTMLElement
     expect(second.style.transform).toBe('')
     await act(async () => undefined)
+  })
+})
+
+describe('BottomSheet: guardia de cierre, ancho "wide" y pantalla completa', () => {
+  function Guarded({ onClose, onCloseAttempt }: { onClose: () => void; onCloseAttempt?: () => void }) {
+    return (
+      <BottomSheet open onClose={onClose} onCloseAttempt={onCloseAttempt}>
+        <BottomSheetHeader title="Patentes" />
+        <BottomSheetBody>contenido</BottomSheetBody>
+      </BottomSheet>
+    )
+  }
+
+  it('con onCloseAttempt, Escape, el botón y el fondo no cierran: preguntan', async () => {
+    stubViewport({ desktop: false })
+    const onClose = vi.fn()
+    const onCloseAttempt = vi.fn()
+    render(<Guarded onClose={onClose} onCloseAttempt={onCloseAttempt} />)
+    const dialog = await screen.findByRole('dialog')
+    const backdrop = dialog.parentElement?.querySelector('[data-headlessui-state]:not([role="dialog"])')
+
+    await userEvent.keyboard('{Escape}')
+    await userEvent.click(screen.getByRole('button', { name: 'Cerrar' }))
+    await userEvent.click(backdrop as Element)
+
+    expect(onCloseAttempt).toHaveBeenCalledTimes(3)
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('con onCloseAttempt el gesto de cerrar devuelve la hoja a su sitio y pregunta', async () => {
+    stubViewport({ desktop: false })
+    const onClose = vi.fn()
+    const onCloseAttempt = vi.fn()
+    render(<Guarded onClose={onClose} onCloseAttempt={onCloseAttempt} />)
+
+    const panel = swipeSheetDown(await screen.findByRole('dialog'))
+
+    expect(onCloseAttempt).toHaveBeenCalledTimes(1)
+    expect(onClose).not.toHaveBeenCalled()
+    expect(panel.style.transform).toBe('')
+    await act(async () => undefined)
+  })
+
+  it('sin onCloseAttempt todo sigue cerrando como siempre', async () => {
+    stubViewport({ desktop: false })
+    const onClose = vi.fn()
+    render(<Guarded onClose={onClose} />)
+    await screen.findByRole('dialog')
+
+    await userEvent.keyboard('{Escape}')
+
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('con dismissible=false la guardia tampoco se dispara', async () => {
+    stubViewport({ desktop: false })
+    const onCloseAttempt = vi.fn()
+    render(
+      <BottomSheet open onClose={vi.fn()} dismissible={false} onCloseAttempt={onCloseAttempt}>
+        <BottomSheetHeader title="Patentes" />
+      </BottomSheet>,
+    )
+    await screen.findByRole('dialog')
+
+    await userEvent.keyboard('{Escape}')
+
+    expect(onCloseAttempt).not.toHaveBeenCalled()
+  })
+
+  it('el ancho "wide" admite el editor junto a los ajustes', async () => {
+    stubViewport({ desktop: true })
+    const size: BottomSheetSize = 'wide'
+    render(
+      <BottomSheet open onClose={vi.fn()} size={size}>
+        <BottomSheetHeader title="Patentes" />
+      </BottomSheet>,
+    )
+
+    const panel = (await screen.findByRole('dialog')).querySelector('[data-layout]')
+    expect(panel?.className).toContain('max-w-[1180px]')
+  })
+
+  it('en celular a pantalla completa ocupa todo el alto, sin agarradera ni gesto de cierre', async () => {
+    stubViewport({ desktop: false })
+    const onClose = vi.fn()
+    render(
+      <BottomSheet open onClose={onClose} mobileLayout="fullscreen">
+        <BottomSheetHeader title="Patentes" />
+        <BottomSheetBody>contenido</BottomSheetBody>
+      </BottomSheet>,
+    )
+
+    const dialog = await screen.findByRole('dialog')
+    const panel = dialog.querySelector('[data-layout]') as HTMLElement
+    expect(panel.className).toContain('h-full')
+    expect(panel.className).not.toContain('rounded-t-[22px]')
+    expect(panel.querySelector('[aria-hidden="true"].touch-none')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Cerrar' })).toBeInTheDocument()
+  })
+
+  it('en escritorio mobileLayout="fullscreen" no cambia la hoja', async () => {
+    stubViewport({ desktop: true })
+    render(
+      <BottomSheet open onClose={vi.fn()} mobileLayout="fullscreen">
+        <BottomSheetHeader title="Patentes" />
+      </BottomSheet>,
+    )
+
+    const panel = (await screen.findByRole('dialog')).querySelector('[data-layout]') as HTMLElement
+    expect(panel.dataset.layout).toBe('desktop')
+    expect(panel.className).toContain('rounded-[22px]')
   })
 })
