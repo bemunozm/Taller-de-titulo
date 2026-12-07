@@ -2,6 +2,10 @@ import { BadRequestException } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import type { Repository } from 'typeorm';
 import { DetectionsService } from './detections.service';
+import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+} from './gate-safety.double';
 import type { CreatePlateDetectionDto } from './dto/create-plate-detection.dto';
 import type { PlateDetection } from './entities/plate-detection.entity';
 import type { AccessAttempt } from './entities/access-attempt.entity';
@@ -149,6 +153,7 @@ describe('DetectionsService — ingesta de imágenes a R2', () => {
           saveAttempt: (a) => attemptsRepo.save(a),
         }),
       ),
+      asGateSafetyService(createGateSafetyDouble()),
     );
   }
 

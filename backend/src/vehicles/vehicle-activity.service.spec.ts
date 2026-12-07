@@ -329,6 +329,8 @@ describe('VehicleActivityService', () => {
           at: '2026-12-05T14:30:00.000Z',
           direction: 'entry',
           decision: 'Permitido',
+          reason:
+            'Visita pre-aprobada - Juan Pérez - Apertura cancelada: persona en la puerta peatonal durante 30 s',
           cameraId: CAMERA_ID,
         },
         {
@@ -356,6 +358,8 @@ describe('VehicleActivityService', () => {
             direction: 'entry',
             cameraName: 'Portón principal',
             decision: 'Permitido',
+            reason:
+              'Visita pre-aprobada - Juan Pérez - Apertura cancelada: persona en la puerta peatonal durante 30 s',
           },
           {
             attemptId: 'att-1',
@@ -363,6 +367,7 @@ describe('VehicleActivityService', () => {
             direction: 'exit',
             cameraName: null,
             decision: 'Pendiente',
+            reason: null,
           },
         ],
         last30Days: 14,
@@ -388,6 +393,50 @@ describe('VehicleActivityService', () => {
       for (const [, params] of queries) {
         expect(params[2]).toBe(SCOPE_SINCE.toISOString());
       }
+    });
+
+    it('reason: la vista completa recibe el texto; el alcance de familia SOLO el sufijo del interlock (o null)', async () => {
+      const row = (attemptId: string, reason: string | null) => ({
+        attemptId,
+        at: '2026-12-05T14:30:00.000Z',
+        direction: 'entry',
+        decision: 'Permitido',
+        reason,
+        cameraId: null,
+      });
+      const rows = [
+        row(
+          'a1',
+          'Visita Ready - María Soto - Apertura retenida 4 s: persona en la puerta peatonal',
+        ),
+        row('a2', 'Visita Ready - María Soto'),
+        row(
+          'a3',
+          'Vehículo residente registrado y activo - Apertura cancelada: sin señal de la cámara de seguridad del portón',
+        ),
+        row('a4', null),
+      ];
+      when('SELECT a."id" AS "attemptId"', rows);
+      const full = await service.findPassages(vehicle({}), null, 4, NOW);
+      expect(full.items.map((i) => i.reason)).toEqual(
+        rows.map((r) => r.reason),
+      );
+
+      when('SELECT a."id" AS "attemptId"', rows);
+      const family = await service.findPassages(vehicle({}), RESIDENT, 4, NOW);
+      expect(family.items.map((i) => i.reason)).toEqual([
+        'Apertura retenida 4 s: persona en la puerta peatonal',
+        null,
+        'Apertura cancelada: sin señal de la cámara de seguridad del portón',
+        null,
+      ]);
+      expect(JSON.stringify(family)).not.toContain('María');
+    });
+
+    it('la consulta trae `reason` en el mismo SELECT (sin consultas extra por paso)', async () => {
+      await service.findPassages(vehicle({}), null, 3, NOW);
+      const [sql] = queries.find(([q]) => q.includes('"attemptId"'))!;
+      expect(sql).toContain('a."reason"');
     });
 
     it('el nombre de la cámara se resuelve en lote (una sola búsqueda)', async () => {

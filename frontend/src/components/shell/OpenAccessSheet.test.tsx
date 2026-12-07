@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ManualOpenResult, ManualOpenType } from '@/api/AccessAPI'
+import type { GateSafetyStatus } from '@/api/GateSafetyAPI'
 import type { CondominiumOption } from '@/types/index'
 import { holdPointer } from '@/test/holdPress'
 import { renderWithProviders } from '@/test/renderWithProviders'
@@ -18,6 +19,11 @@ const onboardingApi = vi.hoisted(() => ({
   listCondominiums: vi.fn<() => Promise<CondominiumOption[]>>(),
 }))
 vi.mock('@/api/OnboardingAPI', () => onboardingApi)
+
+const gateSafetyApi = vi.hoisted(() => ({
+  getGateSafetyStatus: vi.fn<() => Promise<GateSafetyStatus>>(),
+}))
+vi.mock('@/api/GateSafetyAPI', () => gateSafetyApi)
 
 const permissionsState = vi.hoisted(() => ({ permissions: [] as string[], isSuperAdmin: false }))
 vi.mock('@/hooks/usePermissions', () => ({
@@ -47,6 +53,23 @@ beforeEach(() => {
   permissionsState.permissions = ['access.manual-open']
   permissionsState.isSuperAdmin = false
   onboardingApi.listCondominiums.mockResolvedValue([])
+  gateSafetyApi.getGateSafetyStatus.mockResolvedValue('not-configured')
+})
+
+describe('OpenAccessSheet: puerta peatonal junto al portón', () => {
+  it('ocupada: avisa y el portón pide confirmación antes de enviar', async () => {
+    gateSafetyApi.getGateSafetyStatus.mockResolvedValue('occupied')
+    accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
+    const user = userEvent.setup()
+    renderSheet()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Hay una persona en la puerta peatonal')
+    holdPointer(gate())
+    await user.click(await screen.findByRole('button', { name: 'Abrir de todos modos' }))
+
+    await waitFor(() => expect(accessApi.manualOpen).toHaveBeenCalledTimes(1))
+    expect(accessApi.manualOpen.mock.calls[0][0]).toBe('vehicular')
+  })
 })
 
 describe('OpenAccessSheet', () => {

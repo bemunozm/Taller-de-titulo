@@ -15,6 +15,7 @@ import { DoorOpenAuditor } from './door-open-auditor';
 import { HubEventAuditor } from './hub-event-auditor';
 import { AuditModule } from '../audit/audit.module';
 import { AuthModule } from '../auth/auth.module';
+import { GateSafetyModule } from '../gate-safety/gate-safety.module';
 import { UsersModule } from '../users/users.module';
 
 @Module({
@@ -35,6 +36,8 @@ import { UsersModule } from '../users/users.module';
     AuthModule,
     // `DoorOpenAuditor`: auditoría de toda apertura física (`audit_logs`).
     AuditModule,
+    // Estado del interlock para anotarlo en la apertura manual (no la retiene).
+    GateSafetyModule,
   ],
   // `HubFirmwareController` (credenciales de máquina) aparte de `HubController`
   // (sesión humana + RBAC). Las rutas no se solapan (`hubs/firmware/:file`).

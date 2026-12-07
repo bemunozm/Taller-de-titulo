@@ -156,6 +156,22 @@ const GUARDIAN_LOITERING_TONE: ToneClasses = {
   glow: 'rgba(245, 158, 11, 0.6)',
 }
 
+// Zonas de seguridad del portón: violeta, distinto del rojo (intrusión), el ámbar (merodeo),
+// el celeste (línea de paso) y el verde (LPR).
+const GUARDIAN_GATE_SAFETY_TONE: ToneClasses = {
+  polygon: 'fill-violet-500/10 stroke-violet-400/60 hover:fill-violet-500/20',
+  halo: 'fill-violet-500/10',
+  point: 'stroke-violet-400',
+  glow: 'rgba(139, 92, 246, 0.6)',
+}
+
+/** Clases del botón de tipo seleccionado, por tipo. */
+const GUARDIAN_TYPE_ACTIVE_CLASSES: Record<GuardianZoneType, string> = {
+  intrusion: 'border-red-500/60 bg-red-500/15 text-red-300',
+  loitering: 'border-amber-400/60 bg-amber-400/15 text-amber-300',
+  'gate-safety': 'border-violet-400/60 bg-violet-400/15 text-violet-300',
+}
+
 /** Polígono del lienzo con su tipo. Solo el tono `guardian` lo expone; en LPR siempre es `intrusion` y no se guarda. */
 interface EditorZone {
   points: Point[]
@@ -169,7 +185,11 @@ export type ZoneSetting = Pick<GuardianZone, 'type' | 'loiterSeconds'>
 const GUARDIAN_TYPE_LABELS: Record<GuardianZoneType, string> = {
   intrusion: 'Intrusión',
   loitering: 'Merodeo',
+  'gate-safety': 'Seguridad del portón',
 }
+
+const GUARDIAN_GATE_SAFETY_HINT =
+  'Mientras haya una persona en esta zona, el portón no se abre automáticamente por patente. No genera alertas.'
 
 export interface ZoneEditorBaseProps {
   /** Cámara cuyo video en vivo se muestra de fondo. */
@@ -224,7 +244,7 @@ export interface ZoneEditorSavePlain {
 }
 
 export interface ZoneEditorSaveTyped {
-  /** Solo `guardian`: recibe cada zona con su tipo (`intrusion` | `loitering`) y los segundos de merodeo. */
+  /** Solo `guardian`: recibe cada zona con su tipo (`intrusion` | `loitering` | `gate-safety`) y los segundos de merodeo. */
   onSaveZones: (zones: GuardianZone[]) => Promise<void>
   /**
    * Con `enablePassageLine`: persiste la línea de paso (`null` = sin registro de
@@ -239,11 +259,16 @@ export type ZoneEditorProps = ZoneEditorBaseProps & (ZoneEditorSavePlain | ZoneE
 
 /** Zonas del lienzo en el formato que se guarda (merodeo con sus segundos acotados). */
 function toGuardianZones(zones: ReadonlyArray<EditorZone>): GuardianZone[] {
-  return zones.map((zone): GuardianZone =>
-    zone.type === 'loitering'
-      ? { points: zone.points, type: 'loitering', loiterSeconds: clampLoiterSeconds(zone.loiterSeconds) }
-      : { points: zone.points, type: 'intrusion' },
-  )
+  return zones.map((zone): GuardianZone => {
+    switch (zone.type) {
+      case 'loitering':
+        return { points: zone.points, type: 'loitering', loiterSeconds: clampLoiterSeconds(zone.loiterSeconds) }
+      case 'gate-safety':
+        return { points: zone.points, type: 'gate-safety' }
+      case 'intrusion':
+        return { points: zone.points, type: 'intrusion' }
+    }
+  })
 }
 
 /** Huella de las zonas para saber si cambiaron respecto de lo guardado. */
@@ -259,7 +284,7 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value))
 }
 
-const GUARDIAN_ZONE_TYPE_OPTIONS: ReadonlyArray<GuardianZoneType> = ['intrusion', 'loitering']
+const GUARDIAN_ZONE_TYPE_OPTIONS: ReadonlyArray<GuardianZoneType> = ['intrusion', 'loitering', 'gate-safety']
 
 interface LoiterSecondsInputProps {
   zoneNumber: number
@@ -332,8 +357,12 @@ export function ZoneEditor({
 }: ZoneEditorProps) {
   const isGuardian = tone === 'guardian'
   const toneClasses = TONES[tone]
-  const toneFor = (zone: EditorZone): ToneClasses =>
-    isGuardian && zone.type === 'loitering' ? GUARDIAN_LOITERING_TONE : toneClasses
+  const toneFor = (zone: EditorZone): ToneClasses => {
+    if (!isGuardian) return toneClasses
+    if (zone.type === 'loitering') return GUARDIAN_LOITERING_TONE
+    if (zone.type === 'gate-safety') return GUARDIAN_GATE_SAFETY_TONE
+    return toneClasses
+  }
   const [zones, setZones] = useState<EditorZone[]>(() =>
     initialZones.map((points, index) => {
       const setting = isGuardian ? initialZoneSettings?.[index] : undefined
@@ -1175,10 +1204,10 @@ export function ZoneEditor({
                                     aria-pressed={z.type === option}
                                     onClick={() => updateZone(i, { type: option })}
                                     className={`rounded-xl border px-2 py-1.5 text-[10px] font-black uppercase tracking-wider transition-all ${
+                                      option === 'gate-safety' ? 'col-span-2' : ''
+                                    } ${
                                       z.type === option
-                                        ? option === 'loitering'
-                                          ? 'border-amber-400/60 bg-amber-400/15 text-amber-300'
-                                          : 'border-red-500/60 bg-red-500/15 text-red-300'
+                                        ? GUARDIAN_TYPE_ACTIVE_CLASSES[option]
                                         : 'border-white/10 bg-white/5 text-zinc-400 hover:bg-white/10'
                                     }`}
                                   >
@@ -1186,6 +1215,14 @@ export function ZoneEditor({
                                   </button>
                                 ))}
                               </div>
+                              {z.type === 'gate-safety' && (
+                                <p
+                                  data-testid={`gate-safety-hint-${i + 1}`}
+                                  className="rounded-xl border border-violet-400/20 bg-violet-400/5 px-3 py-2 text-[11px] leading-snug text-violet-200/90"
+                                >
+                                  {GUARDIAN_GATE_SAFETY_HINT}
+                                </p>
+                              )}
                               {z.type === 'loitering' && (
                                 <LoiterSecondsInput
                                   zoneNumber={i + 1}

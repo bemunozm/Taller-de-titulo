@@ -229,6 +229,65 @@ describe('ZoneEditor (tono guardian): tipo de zona', () => {
   })
 })
 
+describe('ZoneEditor (tono guardian): seguridad del portón', () => {
+  it('ofrece el tipo, muestra la ayuda y no muestra el campo de segundos', async () => {
+    renderGuardianEditor({ initialZones: [SQUARE] })
+    const user = userEvent.setup()
+
+    expect(screen.queryByTestId('gate-safety-hint-1')).not.toBeInTheDocument()
+    await user.click(within(typeGroup(1)).getByRole('button', { name: 'Seguridad del portón' }))
+
+    expect(within(typeGroup(1)).getByRole('button', { name: 'Seguridad del portón' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByTestId('gate-safety-hint-1')).toHaveTextContent(
+      'Mientras haya una persona en esta zona, el portón no se abre automáticamente por patente. No genera alertas.',
+    )
+    expect(screen.queryByRole('spinbutton')).not.toBeInTheDocument()
+  })
+
+  it('se guarda sin loiterSeconds, aunque la zona venía de merodeo', async () => {
+    const props = renderGuardianEditor({
+      initialZones: [SQUARE],
+      initialZoneSettings: [{ type: 'loitering', loiterSeconds: 30 }],
+    })
+    const user = userEvent.setup()
+
+    await user.click(within(typeGroup(1)).getByRole('button', { name: 'Seguridad del portón' }))
+    await user.click(screen.getByRole('button', { name: /Fijar Precisión/ }))
+
+    await waitFor(() => expect(props.onSaveZones).toHaveBeenCalledTimes(1))
+    expect(props.onSaveZones).toHaveBeenCalledWith([{ points: SQUARE, type: 'gate-safety' }])
+  })
+
+  it('carga una zona existente de este tipo y la dibuja en violeta, distinta de intrusión y merodeo', async () => {
+    renderGuardianEditor({
+      initialZones: [SQUARE, SQUARE, SQUARE],
+      initialZoneSettings: [{ type: 'intrusion' }, { type: 'loitering', loiterSeconds: 20 }, { type: 'gate-safety' }],
+    })
+    const canvas = await findCanvas()
+
+    expect(within(typeGroup(3)).getByRole('button', { name: 'Seguridad del portón' })).toHaveAttribute('aria-pressed', 'true')
+    const classes = Array.from(canvas.querySelectorAll('polygon')).map(polygon => polygon.getAttribute('class') ?? '')
+    expect(classes[2]).toContain('violet')
+    expect(classes[2]).not.toContain('red')
+    expect(classes[2]).not.toContain('amber')
+    expect(classes[0]).not.toContain('violet')
+    expect(classes[1]).not.toContain('violet')
+  })
+
+  it('cambiar a este tipo recolorea el polígono y Deshacer lo revierte', async () => {
+    renderGuardianEditor({ initialZones: [SQUARE] })
+    const user = userEvent.setup()
+    const canvas = await findCanvas()
+
+    await user.click(within(typeGroup(1)).getByRole('button', { name: 'Seguridad del portón' }))
+    expect(canvas.querySelector('polygon')?.getAttribute('class')).toContain('violet')
+
+    await user.click(screen.getByRole('button', { name: /Deshacer/ }))
+    expect(canvas.querySelector('polygon')?.getAttribute('class')).toContain('red')
+    expect(screen.queryByTestId('gate-safety-hint-1')).not.toBeInTheDocument()
+  })
+})
+
 describe('ZoneEditor (tono lpr): sin cambios', () => {
   it('no muestra selector de tipo y entrega los polígonos a onSave como siempre', async () => {
     const onSave = vi.fn(async () => undefined)

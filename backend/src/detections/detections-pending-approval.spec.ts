@@ -13,6 +13,16 @@ import {
 } from './detections.service';
 import { asMediaService, createMediaDouble } from './media.double';
 import {
+  GATE_SAFETY_LOOKUP_WAIT_MS,
+  GateSafetyService,
+} from '../gate-safety/gate-safety.service';
+import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+  createReasonQbDouble,
+  type ReasonQbDouble,
+} from './gate-safety.double';
+import {
   asPassagesService,
   createPassagesDouble,
   type PassagesDouble,
@@ -55,6 +65,8 @@ function chainQb(affected: number): ChainQb {
   }
   return qb;
 }
+
+const gateSafetyDouble = createGateSafetyDouble();
 
 describe('DetectionsService - approving a pending pass opens the gate', () => {
   let attemptsRepo: {
@@ -107,6 +119,7 @@ describe('DetectionsService - approving a pending pass opens the gate', () => {
       asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(createPassagesDouble()),
+      asGateSafetyService(gateSafetyDouble),
     );
     jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
@@ -162,6 +175,158 @@ describe('DetectionsService - approving a pending pass opens the gate', () => {
     expect(result.decision).toBe('approved');
     expect(result.attempt.decision).toBe('Permitido');
     expect(result.gate).toEqual({ opened: true, modules: 1 });
+  });
+
+  describe('gate-safety interlock: a human-triggered opening never waits', () => {
+    let reasonQb: ReasonQbDouble;
+    beforeEach(() => {
+      reasonQb = createReasonQbDouble();
+      attemptsRepo.createQueryBuilder.mockImplementation(() => reasonQb.qb);
+      gateSafetyDouble.statusForHuman.mockReset().mockResolvedValue(undefined);
+      gateSafetyDouble.openWhenClear.mockClear();
+    });
+    afterEach(() => {
+      gateSafetyDouble.statusForHuman.mockReset().mockResolvedValue(undefined);
+    });
+
+    it.each([
+      [
+        'occupied',
+        'Apertura con aviso: había una persona en la puerta peatonal',
+      ],
+      [
+        'no-signal',
+        'Apertura con aviso: sin señal de la cámara de seguridad del portón',
+      ],
+    ])(
+      'status %s: opens IMMEDIATELY, audits it, returns it and writes the warning suffix',
+      async (status, suffix) => {
+        gateSafetyDouble.statusForHuman.mockResolvedValue(status);
+        attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+        givenClaim(1);
+
+        const result = await service.respondToPendingDetection(
+          ATTEMPT_ID,
+          responder,
+          { decision: 'approved' },
+          CTX,
+        );
+
+        expect(hub.sendDoorOpen).toHaveBeenCalledTimes(1);
+        expect(gateSafetyDouble.openWhenClear).not.toHaveBeenCalled();
+        expect(auditor.record).toHaveBeenCalledWith(
+          expect.objectContaining({
+            source: 'lpr-approval',
+            gateSafetyStatus: status,
+          }),
+        );
+        expect(result.gate).toEqual({
+          opened: true,
+          modules: 1,
+          gateSafety: status,
+        });
+        expect(result.attempt.reason).toMatch(new RegExp(`${suffix}$`));
+        expect(reasonQb.suffixes()).toEqual([suffix]);
+      },
+    );
+
+    it.each(['clear', 'not-configured'])(
+      'status %s: opens, reports the status and writes NO warning',
+      async (status) => {
+        gateSafetyDouble.statusForHuman.mockResolvedValue(status);
+        attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+        givenClaim(1);
+
+        const result = await service.respondToPendingDetection(
+          ATTEMPT_ID,
+          responder,
+          { decision: 'approved' },
+          CTX,
+        );
+
+        expect(result.gate).toEqual({
+          opened: true,
+          modules: 1,
+          gateSafety: status,
+        });
+        expect(result.attempt.reason).not.toContain('Apertura con aviso');
+        expect(reasonQb.suffixes()).toEqual([]);
+      },
+    );
+
+    it('an unavailable status (statusForHuman never throws) does not block the opening or the response', async () => {
+      gateSafetyDouble.statusForHuman.mockResolvedValue(undefined);
+      attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+      givenClaim(1);
+
+      const result = await service.respondToPendingDetection(
+        ATTEMPT_ID,
+        responder,
+        { decision: 'approved' },
+        CTX,
+      );
+
+      expect(hub.sendDoorOpen).toHaveBeenCalledTimes(1);
+      expect(result.gate).toEqual({ opened: true, modules: 1 });
+    });
+
+    it('a status lookup that hangs forever does not delay the order: it is emitted within the bound, the response omits `gateSafety`', async () => {
+      const hanging = new GateSafetyService(
+        {
+          find: jest.fn(() => new Promise(() => undefined)),
+          findOne: jest.fn(),
+        } as unknown as Repository<Camera>,
+        noConfig,
+      );
+      const slowService = new DetectionsService(
+        {} as Repository<PlateDetection>,
+        attemptsRepo as unknown as Repository<AccessAttempt>,
+        {} as Repository<Camera>,
+        {} as VehiclesService,
+        {} as NotificationsService,
+        {} as UsersService,
+        hub as unknown as HubGateway,
+        auditor as unknown as DoorOpenAuditor,
+        {} as VisitsService,
+        asMediaService(createMediaDouble()),
+        noConfig,
+        asPassagesService(createPassagesDouble()),
+        hanging,
+      );
+      attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+      givenClaim(1);
+
+      const started = Date.now();
+      const result = await slowService.respondToPendingDetection(
+        ATTEMPT_ID,
+        responder,
+        { decision: 'approved' },
+        CTX,
+      );
+
+      expect(Date.now() - started).toBeLessThan(GATE_SAFETY_LOOKUP_WAIT_MS);
+      expect(hub.sendDoorOpen).toHaveBeenCalledTimes(1);
+      expect(result.gate).toEqual({ opened: true, modules: 1 });
+      expect(auditor.record).toHaveBeenCalledWith(
+        expect.objectContaining({ source: 'lpr-approval' }),
+      );
+    });
+
+    it('approve without opening or deny: no status read, no warning', async () => {
+      gateSafetyDouble.statusForHuman.mockResolvedValue('occupied');
+      attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+      givenClaim(1);
+
+      const result = await service.respondToPendingDetection(
+        ATTEMPT_ID,
+        responder,
+        { decision: 'approved', openGate: false },
+        CTX,
+      );
+
+      expect(result.gate).toBeNull();
+      expect(gateSafetyDouble.statusForHuman).not.toHaveBeenCalled();
+    });
   });
 
   it('deny: never opens, never audits an opening, gate is null', async () => {
@@ -572,6 +737,7 @@ describe('DetectionsService - which camera asked for the approval', () => {
         asMediaService(createMediaDouble()),
         noConfig,
         asPassagesService(passages),
+        asGateSafetyService(gateSafetyDouble),
       );
     });
 
@@ -668,6 +834,7 @@ describe('DetectionsService - which camera asked for the approval', () => {
         asMediaService(createMediaDouble()),
         noConfig,
         asPassagesService(createPassagesDouble()),
+        asGateSafetyService(gateSafetyDouble),
       );
     }
 

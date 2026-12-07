@@ -2,6 +2,10 @@ import type { Repository } from 'typeorm';
 import type { ConfigService } from '@nestjs/config';
 import type { PersistenceRepositoryMock } from '../test-utils/mock-repository';
 import { DetectionsService } from './detections.service';
+import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+} from './gate-safety.double';
 import { asMediaService, createMediaDouble } from './media.double';
 import {
   asPassagesService,
@@ -162,6 +166,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           saveAttempt: (attempt) => attemptsRepo.save(attempt),
         }),
       ),
+      asGateSafetyService(createGateSafetyDouble()),
     );
   });
 
@@ -275,6 +280,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
             saveAttempt: (attempt) => attemptsRepo.save(attempt),
           }),
         ),
+        asGateSafetyService(createGateSafetyDouble()),
       );
 
       await localService.createDetection(baseDto, CAMERA_ORG_ID);
@@ -305,6 +311,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
               saveAttempt: (attempt) => attemptsRepo.save(attempt),
             }),
           ),
+          asGateSafetyService(createGateSafetyDouble()),
         );
 
         await expect(
@@ -350,6 +357,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
               saveAttempt: (attempt) => attemptsRepo.save(attempt),
             }),
           ),
+          asGateSafetyService(createGateSafetyDouble()),
         );
 
         const response = await attemptService.createAttempt(
@@ -424,6 +432,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
             saveAttempt: (attempt) => attemptsRepo.save(attempt),
           }),
         ),
+        asGateSafetyService(createGateSafetyDouble()),
       );
     });
 
@@ -830,6 +839,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
           saveAttempt: (attempt) => attemptsRepo.save(attempt),
         }),
       ),
+      asGateSafetyService(createGateSafetyDouble()),
     );
   }
 

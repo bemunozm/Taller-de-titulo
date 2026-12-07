@@ -195,6 +195,13 @@ services:
       # log): a person crosses the line in a few frames, 1 fps is not enough. Cameras without a
       # line keep sampling as before. Raising it costs CPU only on those cameras.
       LPR_GUARDIAN_PASSAGE_FPS: ${LPR_GUARDIAN_PASSAGE_FPS:-5}
+      # Gate interlock (a "gate-safety" zone on the pedestrian-door camera): seconds without
+      # people (with inference running) to declare the door clear, presence heartbeat period,
+      # minimum sampling fps, and the share of a person's box inside the zone that counts.
+      LPR_GATE_SAFETY_CLEAR_SECONDS: ${LPR_GATE_SAFETY_CLEAR_SECONDS:-2.0}
+      LPR_GATE_SAFETY_HEARTBEAT_SECONDS: ${LPR_GATE_SAFETY_HEARTBEAT_SECONDS:-1.0}
+      LPR_GATE_SAFETY_FPS: ${LPR_GATE_SAFETY_FPS:-2}
+      LPR_GATE_SAFETY_MIN_OVERLAP: ${LPR_GATE_SAFETY_MIN_OVERLAP:-0.15}
       # Rest mode: watch the substream and only decode the HD stream on motion.
       # Required on a CPU-only host (continuous 1920 px LPR does not fit).
       LPR_REST_MODE: ${LPR_REST_MODE:-true}

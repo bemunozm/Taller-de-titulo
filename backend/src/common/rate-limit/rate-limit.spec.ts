@@ -14,6 +14,7 @@ import { AccessControlController } from '../../hub/access-control.controller';
 import { DetectionsController } from '../../detections/detections.controller';
 import { PrivacyController } from '../../privacy/privacy.controller';
 import { PedestrianPassagesController } from '../../pedestrian-passages/pedestrian-passages.controller';
+import { GateSafetyController } from '../../gate-safety/gate-safety.controller';
 import { VisitsController } from '../../visits/visits.controller';
 import { VehiclesController } from '../../vehicles/vehicles.controller';
 import { ServiceApiKeyGuard } from '../../auth/guards/service-api-key.guard';
@@ -216,6 +217,18 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'createPassage',
       'pedestrian-passage-ingest',
     ],
+    [
+      'POST /gate-safety/presence',
+      GateSafetyController,
+      'reportPresence',
+      'gate-safety-presence',
+    ],
+    [
+      'GET /gate-safety/status',
+      GateSafetyController,
+      'getStatus',
+      'gate-safety-status',
+    ],
   ];
 
   /** Controllers con rutas limitadas (y donde se buscan rutas sin declarar). */
@@ -231,12 +244,13 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     AccessControlController,
     DetectionsController,
     PedestrianPassagesController,
+    GateSafetyController,
     StreamsController,
     VisitsController,
     VehiclesController,
   ];
 
-  it('exactamente estas 31 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 33 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -255,7 +269,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(31);
+    expect(limited).toHaveLength(33);
   });
 
   it.each(ROUTES)(
@@ -305,6 +319,8 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'access-manual-open': { limit: 6, ttl: minute },
       'detection-approve': { limit: 10, ttl: minute },
       'pedestrian-passage-ingest': { limit: 60, ttl: minute },
+      'gate-safety-presence': { limit: 2400, ttl: minute },
+      'gate-safety-status': { limit: 300, ttl: minute },
       'visits-lookup': { limit: 60, ttl: minute },
       'vehicles-read': { limit: 120, ttl: minute },
     });

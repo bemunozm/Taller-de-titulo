@@ -209,8 +209,41 @@ export const MAX_LPR_PASSAGE_ORPHAN_SECONDS = 600;
 export const DEFAULT_LPR_PASSAGE_FUZZY_SECONDS = 30;
 export const MAX_LPR_PASSAGE_FUZZY_SECONDS = 600;
 
+/**
+ * Interlock de seguridad del portón vehicular (módulo `gate-safety`). Solo
+ * actúa si una cámara con Guardián tiene una zona `gate-safety`; sin ella el
+ * portón abre como siempre.
+ *
+ * GATE_SAFETY_STALE_MS: ms sin recibir el reporte de presencia tras los que la
+ * señal de la cámara se considera caída (el worker reporta cada ~1 s).
+ * Opcional; default 5000, entre 1000 y 60000.
+ * GATE_SAFETY_MAX_HOLD_MS: ms máximos que una apertura automática espera a que
+ * la puerta peatonal quede libre; pasado el plazo se cancela. Opcional;
+ * default 30000, entre 1000 y 300000.
+ * GATE_SAFETY_ON_NO_SIGNAL: qué hacer si hay zona pero no hay señal fresca:
+ * `block` (default; se trata como persona presente: la apertura espera y al
+ * final se cancela) u `open` (se trata como puerta libre).
+ */
+export const DEFAULT_GATE_SAFETY_STALE_MS = 5000;
+export const MIN_GATE_SAFETY_STALE_MS = 1000;
+export const MAX_GATE_SAFETY_STALE_MS = 60000;
+export const DEFAULT_GATE_SAFETY_MAX_HOLD_MS = 30000;
+export const MIN_GATE_SAFETY_MAX_HOLD_MS = 1000;
+export const MAX_GATE_SAFETY_MAX_HOLD_MS = 300000;
+export const GATE_SAFETY_NO_SIGNAL_POLICIES = ['block', 'open'] as const;
+export type GateSafetyNoSignalPolicy =
+  (typeof GATE_SAFETY_NO_SIGNAL_POLICIES)[number];
+export const DEFAULT_GATE_SAFETY_ON_NO_SIGNAL: GateSafetyNoSignalPolicy =
+  'block';
+
 /** Unidad de una variable de duración entera (aparece en el mensaje de error). */
-type DurationUnit = 'segundos' | 'minutos' | 'horas' | 'días' | 'análisis';
+type DurationUnit =
+  | 'segundos'
+  | 'minutos'
+  | 'horas'
+  | 'días'
+  | 'análisis'
+  | 'milisegundos';
 
 /**
  * Motivo por el que `value` (ya recortado y no vacío) no es un entero de
@@ -648,6 +681,27 @@ const envFieldsSchema = z.object({
     integerDuration(MAX_AI_VISION_DAILY_CAP, 'análisis'),
   ),
 
+  // Interlock del portón vehicular con la puerta peatonal (gate-safety).
+  GATE_SAFETY_STALE_MS: optionalNonBlank(
+    integerDuration(
+      MAX_GATE_SAFETY_STALE_MS,
+      'milisegundos',
+      MIN_GATE_SAFETY_STALE_MS,
+    ),
+  ),
+  GATE_SAFETY_MAX_HOLD_MS: optionalNonBlank(
+    integerDuration(
+      MAX_GATE_SAFETY_MAX_HOLD_MS,
+      'milisegundos',
+      MIN_GATE_SAFETY_MAX_HOLD_MS,
+    ),
+  ),
+  GATE_SAFETY_ON_NO_SIGNAL: optionalNonBlank(
+    z.enum(GATE_SAFETY_NO_SIGNAL_POLICIES, {
+      error: 'debe ser "block" o "open"',
+    }),
+  ),
+
   // Directorio con los binarios de firmware OTA de los módulos ESP32
   // (gate-module-X.Y.Z.bin). Sin definir, GET /hubs/firmware/:file responde 404.
   HUB_FIRMWARE_DIR: optionalNonBlank(z.string().trim().min(1)),
@@ -987,6 +1041,45 @@ export function parseAiVisionDailyCap(raw: string | undefined): number {
     MAX_AI_VISION_DAILY_CAP,
     'análisis',
   );
+}
+
+/** Interpreta GATE_SAFETY_STALE_MS (default 5000). Inválido lanza. */
+export function parseGateSafetyStaleMs(raw: string | undefined): number {
+  return parseIntegerDuration(
+    'GATE_SAFETY_STALE_MS',
+    raw,
+    DEFAULT_GATE_SAFETY_STALE_MS,
+    MAX_GATE_SAFETY_STALE_MS,
+    'milisegundos',
+    MIN_GATE_SAFETY_STALE_MS,
+  );
+}
+
+/** Interpreta GATE_SAFETY_MAX_HOLD_MS (default 30000). Inválido lanza. */
+export function parseGateSafetyMaxHoldMs(raw: string | undefined): number {
+  return parseIntegerDuration(
+    'GATE_SAFETY_MAX_HOLD_MS',
+    raw,
+    DEFAULT_GATE_SAFETY_MAX_HOLD_MS,
+    MAX_GATE_SAFETY_MAX_HOLD_MS,
+    'milisegundos',
+    MIN_GATE_SAFETY_MAX_HOLD_MS,
+  );
+}
+
+/** Interpreta GATE_SAFETY_ON_NO_SIGNAL (default `block`). Inválido lanza. */
+export function parseGateSafetyOnNoSignal(
+  raw: string | undefined,
+): GateSafetyNoSignalPolicy {
+  const value = raw?.trim() ?? '';
+  if (value === '') {
+    return DEFAULT_GATE_SAFETY_ON_NO_SIGNAL;
+  }
+  const policy = GATE_SAFETY_NO_SIGNAL_POLICIES.find((p) => p === value);
+  if (!policy) {
+    throw new Error('GATE_SAFETY_ON_NO_SIGNAL: debe ser "block" o "open"');
+  }
+  return policy;
 }
 
 /**

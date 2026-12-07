@@ -28,6 +28,10 @@ import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
 import { User } from '../users/entities/user.entity';
 import { AccessControlController } from './access-control.controller';
+import {
+  GATE_SAFETY_LOOKUP_WAIT_MS,
+  GateSafetyService,
+} from '../gate-safety/gate-safety.service';
 import { HubGateway } from './hub.gateway';
 import { anyString } from '../test-utils/matchers';
 
@@ -80,6 +84,7 @@ describe('POST /access/manual-open', () => {
   let app: INestApplication<App>;
   let sendDoorOpen: jest.Mock;
   let auditLog: jest.Mock;
+  let gateStatus: jest.Mock;
   let dataSourceQuery: jest.Mock;
 
   const fakeAuthGuard = {
@@ -110,6 +115,7 @@ describe('POST /access/manual-open', () => {
 
   beforeEach(async () => {
     sendDoorOpen = jest.fn().mockReturnValue(1);
+    gateStatus = jest.fn().mockResolvedValue('clear');
     auditLog = jest.fn().mockResolvedValue(undefined);
     // `organizationExists`: ORG_A y ORG_B existen; cualquier otro, no.
     dataSourceQuery = jest.fn((_sql: string, params: string[]) =>
@@ -130,6 +136,10 @@ describe('POST /access/manual-open', () => {
         },
         { provide: DataSource, useValue: { query: dataSourceQuery } },
         { provide: HubGateway, useValue: { sendDoorOpen } },
+        {
+          provide: GateSafetyService,
+          useValue: { statusForHuman: gateStatus },
+        },
         { provide: getRepositoryToken(User), useValue: {} },
         { provide: AuditService, useValue: { log: auditLog } },
         {
@@ -272,7 +282,11 @@ describe('POST /access/manual-open', () => {
     const response = await open('conserje', { type: 'vehicular' });
 
     expect(response.status).toBe(200);
-    expect(response.body).toEqual({ delivered: true, modules: 1 });
+    expect(response.body).toEqual({
+      delivered: true,
+      modules: 1,
+      gateSafety: 'clear',
+    });
     expect(sendDoorOpen).toHaveBeenCalledWith(
       { hubId: null, organizationId: ORG_A },
       { type: 'vehicular', commandId: anyString() },
@@ -398,6 +412,67 @@ describe('POST /access/manual-open', () => {
         modules: 1,
         commandId: anyString(),
       },
+    });
+  });
+
+  describe('interlock del portón: la apertura manual NUNCA espera', () => {
+    it.each(['occupied', 'no-signal', 'clear', 'not-configured'])(
+      'vehicular con estado %s: abre de inmediato, lo devuelve y lo audita',
+      async (status) => {
+        gateStatus.mockResolvedValue(status);
+
+        const res = await open('conserje', { type: 'vehicular' });
+
+        expect(res.status).toBe(200);
+        expect(sendDoorOpen).toHaveBeenCalledTimes(1);
+        expect(res.body).toEqual({
+          delivered: true,
+          modules: 1,
+          gateSafety: status,
+        });
+        expect(gateStatus).toHaveBeenCalledWith(ORG_A);
+        const entries = await auditEntries();
+        expect(entries[0]).toMatchObject({
+          newValue: { type: 'vehicular', gateSafety: status },
+        });
+      },
+    );
+
+    it('un estado que no responde nunca NO retrasa la apertura: sale dentro del tope y el campo no aparece', async () => {
+      gateStatus.mockImplementation(() =>
+        new GateSafetyService(
+          {
+            find: () => new Promise(() => undefined),
+            findOne: jest.fn(),
+          } as unknown as ConstructorParameters<typeof GateSafetyService>[0],
+          { get: () => undefined } as unknown as ConfigService,
+        ).statusForHuman(ORG_A),
+      );
+
+      const started = Date.now();
+      const res = await open('conserje', { type: 'vehicular' });
+
+      expect(Date.now() - started).toBeLessThan(GATE_SAFETY_LOOKUP_WAIT_MS);
+      expect(res.status).toBe(200);
+      expect(sendDoorOpen).toHaveBeenCalledTimes(1);
+      expect(res.body).toEqual({ delivered: true, modules: 1 });
+    });
+
+    it('peatonal: no consulta el interlock y la respuesta no cambia', async () => {
+      const res = await open('conserje', { type: 'pedestrian' });
+
+      expect(res.body).toEqual({ delivered: true, modules: 1 });
+      expect(gateStatus).not.toHaveBeenCalled();
+    });
+
+    it('si el estado no está disponible, abre igual y la respuesta no trae el campo', async () => {
+      gateStatus.mockResolvedValue(undefined);
+
+      const res = await open('conserje', { type: 'vehicular' });
+
+      expect(res.status).toBe(200);
+      expect(sendDoorOpen).toHaveBeenCalledTimes(1);
+      expect(res.body).toEqual({ delivered: true, modules: 1 });
     });
   });
 

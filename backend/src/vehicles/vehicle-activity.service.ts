@@ -6,6 +6,7 @@ import { loadCameraNames } from '../cameras/camera-names';
 import type { PassageDirection } from '../detections/vehicle-passage-direction';
 import { PASSAGE_DIRECTIONS } from '../detections/vehicle-passage-direction';
 import { LPR_MATCHABLE } from '../visits/visit-state-machine';
+import { GATE_HOLD_REASON_PREFIXES } from '../gate-safety/gate-safety.types';
 import { normalizeChileanPlate } from '../common/utils/chilean-format.util';
 import type { FamilyScope } from '../common/tenant/tenant-actor';
 import { VehicleAccessLevel } from './vehicle-access';
@@ -46,6 +47,13 @@ export interface VehiclePassageItem {
   direction: PassageDirection;
   cameraName: string | null;
   decision: string;
+  /**
+   * `reason` of the deciding attempt. Full view (no family scope): the whole
+   * text. Family scope: ONLY the gate-interlock suffix ("Apertura retenida…",
+   * "Apertura cancelada…", "Apertura fallida…", "Apertura descartada…") or
+   * null, because other reasons can carry a visitor's name.
+   */
+  reason: string | null;
 }
 
 export interface VehiclePassagesPage {
@@ -65,6 +73,7 @@ interface PassageItemRow {
   at: Date;
   direction: string;
   decision: string;
+  reason: string | null;
   cameraId: string | null;
 }
 
@@ -321,7 +330,7 @@ export class VehicleActivityService {
     const [rows, counts] = await Promise.all([
       this.dataSource.query<PassageItemRow[]>(
         `SELECT a."id" AS "attemptId", p."lastSeenAt" AS "at", p."direction",
-                a."decision", d."cameraId"
+                a."decision", a."reason", d."cameraId"
            FROM "vehicle_passages" p
           INNER JOIN "access_attempts" a ON a."passageId" = p."id"
            LEFT JOIN "plate_detections" d ON d."id" = a."detectionId"
@@ -359,10 +368,29 @@ export class VehicleActivityService {
         direction: toDirection(row.direction),
         cameraName: row.cameraId ? (names.get(row.cameraId) ?? null) : null,
         decision: row.decision,
+        reason: visibleReason(row.reason, scope),
       })),
       last30Days: Number(counts[0]?.total ?? 0),
     };
   }
+}
+
+/**
+ * Reason shown in the passages list. Without family scope (full view) it is the
+ * stored text. With family scope only the interlock suffix is returned: it
+ * contains no personal data, whereas other reasons may name a visitor.
+ */
+export function visibleReason(
+  reason: string | null | undefined,
+  scope: FamilyScope | null,
+): string | null {
+  if (!reason) return null;
+  if (scope === null) return reason;
+  const starts = GATE_HOLD_REASON_PREFIXES.map((prefix) =>
+    reason.lastIndexOf(` - ${prefix}`),
+  ).filter((index) => index >= 0);
+  if (starts.length === 0) return null;
+  return reason.slice(Math.min(...starts) + 3);
 }
 
 function passageKey(organizationId: string | null, plate: string): string {

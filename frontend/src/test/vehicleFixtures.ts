@@ -37,9 +37,9 @@ export function makeStats(overrides: Partial<VehicleStats> = {}): VehicleStats {
 export function makePassages(overrides: Partial<VehiclePassages> = {}): VehiclePassages {
   return {
     items: [
-      { attemptId: 'a1', at: '2026-12-05T21:04:00Z', direction: 'entry', cameraName: 'Portón principal', decision: 'Permitido' },
-      { attemptId: 'a2', at: '2026-12-05T11:12:00Z', direction: 'exit', cameraName: 'Portón principal', decision: 'Permitido' },
-      { attemptId: 'a3', at: '2026-12-04T01:47:00Z', direction: 'entry', cameraName: null, decision: 'Denegado' },
+      { attemptId: 'a1', at: '2026-12-05T21:04:00Z', direction: 'entry', cameraName: 'Portón principal', decision: 'Permitido', reason: null },
+      { attemptId: 'a2', at: '2026-12-05T11:12:00Z', direction: 'exit', cameraName: 'Portón principal', decision: 'Permitido', reason: null },
+      { attemptId: 'a3', at: '2026-12-04T01:47:00Z', direction: 'entry', cameraName: null, decision: 'Denegado', reason: null },
     ],
     last30Days: 14,
     ...overrides,

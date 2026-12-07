@@ -2,9 +2,12 @@ import { useState } from 'react'
 import { ArrowRightEndOnRectangleIcon, TruckIcon } from '@heroicons/react/24/outline'
 import type { ManualOpenType } from '@/api/AccessAPI'
 import { CondominiumSelect } from '@/components/condominiums/CondominiumSelect'
+import { GateSafetyConfirmDialog } from '@/components/GateSafetyConfirmDialog'
+import { GateSafetyNotice } from '@/components/GateSafetyNotice'
 import { Button } from '@/components/ui/Button'
 import { HoldButton } from '@/components/ui/HoldButton'
 import { CONDOMINIUM_HINT_ID, useManualOpen } from '@/hooks/useManualOpen'
+import { useManualOpenGuard } from '@/hooks/useManualOpenGuard'
 
 const TARGETS: Record<ManualOpenType, { button: string; icon: typeof TruckIcon }> = {
   pedestrian: { button: 'Abrir puerta peatonal', icon: ArrowRightEndOnRectangleIcon },
@@ -16,6 +19,14 @@ const ORDER: ReadonlyArray<ManualOpenType> = ['pedestrian', 'vehicular']
 export function ManualOpenCard() {
   const manual = useManualOpen()
   const [lastType, setLastType] = useState<ManualOpenType | null>(null)
+  const guard = useManualOpenGuard({
+    visible: true,
+    enabled: manual.canOpen && !manual.isSuperAdmin,
+    onOpen: (type) => {
+      setLastType(type)
+      manual.open(type)
+    },
+  })
 
   if (!manual.canOpen) return null
 
@@ -57,6 +68,12 @@ export function ManualOpenCard() {
         </div>
       )}
 
+      {guard.status !== 'clear' && guard.status !== 'not-configured' && (
+        <div className="mb-4">
+          <GateSafetyNotice status={guard.status} />
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {ORDER.map((type) => (
           <HoldButton
@@ -68,13 +85,12 @@ export function ManualOpenCard() {
             busyText={manual.pendingType === type ? 'Enviando…' : 'Espera un momento…'}
             statusMessage={statusFor(type)}
             aria-describedby={describedBy}
-            onConfirm={() => {
-              setLastType(type)
-              manual.open(type)
-            }}
+            onConfirm={() => guard.requestOpen(type)}
           />
         ))}
       </div>
+
+      <GateSafetyConfirmDialog open={guard.confirming} onConfirm={guard.confirm} onCancel={guard.cancel} />
     </section>
   )
 }

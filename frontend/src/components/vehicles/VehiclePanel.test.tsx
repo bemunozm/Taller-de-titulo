@@ -90,6 +90,49 @@ describe('VehiclePanel: contenido (administración)', () => {
     expect(within(rows[2]!).getByText('Cámara sin identificar')).toBeInTheDocument()
   })
 
+  it('un paso autorizado cuyo portón no se abrió se ve como "No se abrió" con su causa; uno retenido que abrió conserva su look', async () => {
+    vehicleApi.getVehiclePassages.mockResolvedValue(
+      makePassages({
+        items: [
+          { attemptId: 'b1', at: '2026-12-05T21:04:00Z', direction: 'entry', cameraName: 'Portón principal', decision: 'Permitido', reason: 'Residente - Apertura cancelada: persona en la puerta peatonal durante 30 s' },
+          { attemptId: 'b2', at: '2026-12-05T11:12:00Z', direction: 'exit', cameraName: 'Portón principal', decision: 'Permitido', reason: 'Residente - Apertura retenida 4 s: persona en la puerta peatonal' },
+          { attemptId: 'b3', at: '2026-12-04T01:47:00Z', direction: 'entry', cameraName: null, decision: 'Permitido', reason: 'Apertura cancelada: sin señal de la cámara de seguridad del portón' },
+        ],
+      }),
+    )
+    renderPanel()
+
+    const rows = within(await screen.findByRole('list', { name: 'Últimos pasos' })).getAllByRole('listitem')
+    expect(within(rows[0]!).getByText('No se abrió')).toBeInTheDocument()
+    expect(within(rows[0]!).getByText('Intentó entrar')).toBeInTheDocument()
+    expect(within(rows[0]!).queryByText('Entró')).not.toBeInTheDocument()
+    expect(within(rows[0]!).queryByText('Permitido')).not.toBeInTheDocument()
+    expect(within(rows[0]!).getByText('Portón principal · Había una persona en la puerta peatonal')).toBeInTheDocument()
+
+    expect(within(rows[1]!).getByText('Permitido')).toBeInTheDocument()
+    expect(within(rows[1]!).getByText('Salió')).toBeInTheDocument()
+    expect(within(rows[1]!).getByText('Portón principal · Esperó 4 s por una persona en la puerta peatonal')).toBeInTheDocument()
+
+    expect(within(rows[2]!).getByText('No se abrió')).toBeInTheDocument()
+    expect(within(rows[2]!).getByText('Cámara sin identificar · Sin señal de la cámara de seguridad del portón')).toBeInTheDocument()
+  })
+
+  it('un paso abierto por una persona con aviso conserva su look y lo aclara', async () => {
+    vehicleApi.getVehiclePassages.mockResolvedValue(
+      makePassages({
+        items: [
+          { attemptId: 'c1', at: '2026-12-05T21:04:00Z', direction: 'entry', cameraName: 'Portón principal', decision: 'Permitido', reason: 'Manual - Apertura con aviso: había una persona en la puerta peatonal' },
+        ],
+      }),
+    )
+    renderPanel()
+
+    const rows = within(await screen.findByRole('list', { name: 'Últimos pasos' })).getAllByRole('listitem')
+    expect(within(rows[0]!).getByText('Permitido')).toBeInTheDocument()
+    expect(within(rows[0]!).getByText('Entró')).toBeInTheDocument()
+    expect(within(rows[0]!).getByText('Portón principal · Se abrió con una persona en la puerta peatonal')).toBeInTheDocument()
+  })
+
   it('"Ver en Trazabilidad" abre los pasos filtrados por esa patente', async () => {
     renderPanel()
 

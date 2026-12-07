@@ -377,6 +377,8 @@ export class VehiclesController {
             direction: 'entry',
             cameraName: 'Portón principal',
             decision: 'Permitido',
+            reason:
+              'Apertura cancelada: persona en la puerta peatonal durante 30 s',
           },
         ],
         last30Days: 14,

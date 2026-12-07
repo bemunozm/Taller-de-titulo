@@ -1,5 +1,6 @@
 import type { AccessAttempt } from '@/api/DetectionsAPI'
-import { getAccessDecisionMeta, getAttemptDirection, getDirectionLabel } from './accessDecision'
+import { getAttemptDirection, getDirectionLabel } from './accessDecision'
+import { getAttemptStatusMeta } from './gateSafety'
 import { hasPlateImage } from './mediaPaths'
 import { formatPercent } from './technicalData'
 import { getVehicleSummary } from './vehicleSummary'
@@ -43,7 +44,7 @@ export function buildVehicleCsv(attempts: ReadonlyArray<AccessAttempt>, now: Dat
     const summary = getVehicleSummary(attempt, now)
     return [
       formatLocalDateTime(attempt.createdAt),
-      getAccessDecisionMeta(attempt.decision).label,
+      getAttemptStatusMeta(attempt.decision, attempt.reason).label,
       attempt.detection.plate,
       summary.who,
       attempt.detection.cameraName ?? attempt.detection.cameraId,

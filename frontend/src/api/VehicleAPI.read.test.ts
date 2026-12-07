@@ -127,6 +127,16 @@ describe('getVehicleStats / getVehicle / getVehicleByPlate / getVehiclePassages'
     expect(vehicle.activeVisit).toEqual({ id: 'v1', visitorName: 'María', validUntil: '2026-12-05T22:00:00.000Z' })
   })
 
+  it('últimos pasos: un backend anterior sin `reason` se lee como null; uno nuevo conserva el motivo', async () => {
+    const legacy = { attemptId: 'a1', at: '2026-12-05T21:04:00.000Z', direction: 'exit', cameraName: null, decision: 'Permitido' }
+    const next = { ...legacy, attemptId: 'a2', reason: 'Apertura cancelada: sin señal de la cámara de seguridad del portón' }
+    apiMock.get.mockResolvedValue({ data: { items: [legacy, next], last30Days: 2 } })
+
+    const passages = await getVehiclePassages(ID)
+
+    expect(passages.items.map((item) => item.reason)).toEqual([null, next.reason])
+  })
+
   it('por patente: se codifica y un 404 llega con su código', async () => {
     apiMock.get.mockRejectedValueOnce(httpError(404, {}))
 
@@ -136,7 +146,7 @@ describe('getVehicleStats / getVehicle / getVehicleByPlate / getVehiclePassages'
 
   it('últimos pasos: el límite viaja solo si se pide', async () => {
     const data = {
-      items: [{ attemptId: 'a1', at: '2026-12-05T21:04:00.000Z', direction: 'exit', cameraName: null, decision: 'Permitido' }],
+      items: [{ attemptId: 'a1', at: '2026-12-05T21:04:00.000Z', direction: 'exit', cameraName: null, decision: 'Permitido', reason: null }],
       last30Days: 14,
     }
     apiMock.get.mockResolvedValue({ data })

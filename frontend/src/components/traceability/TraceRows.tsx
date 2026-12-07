@@ -52,7 +52,7 @@ export function VehicleRow({ attempt, now, ...base }: VehicleRowProps) {
       title={summary.who}
       subtitle={summary.context ? `${camera} · ${summary.context}` : camera}
       direction={<DirectionCell direction={getAttemptDirection(attempt)} />}
-      tags={<DecisionTag decision={decision} />}
+      tags={<DecisionTag decision={decision} reason={attempt.reason} />}
       dimmed={decision === 'Duplicado'}
     />
   )

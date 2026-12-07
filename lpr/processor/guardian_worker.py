@@ -9,6 +9,8 @@ tracks) viven en `guardian_pipeline.py` y `guardian_rules.py`, que comparte con
 * armado y POST de la anomalía (sin escribir nada a disco: Ley 21.719);
 * bitácora peatonal: si la cámara tiene `passageLine` muestrea más rápido y envía cada
   paso (entrada/salida) a `POST /pedestrian-passages`, sin IA ni anomalía;
+* interlock del portón: si la cámara tiene una zona `gate-safety` informa al backend, desde un
+  hilo de fondo, si hay una persona en la puerta peatonal (`gate_safety.py`);
 * heartbeat con métricas de rendimiento.
 """
 import concurrent.futures
@@ -28,9 +30,12 @@ from lpr.api.client import (
     consumes_dedupe,
     fetch_camera_json,
     passage_delivery_settled,
+    is_success,
     post_anomaly,
+    post_gate_safety_presence,
     post_pedestrian_passage,
 )
+from lpr.processor.gate_safety import GateSafetyMonitor, GateSafetyReporter
 from lpr.processor.guardian_pipeline import (
     GuardianPipeline,
     MotionGate,
@@ -43,6 +48,7 @@ from lpr.processor.guardian_rules import (
     GuardianRules,
     PassageDecision,
     PassageEvent,
+    ZONE_GATE_SAFETY,
     max_gap_for_poll_interval,
     parse_guardian_zones,
 )
@@ -52,6 +58,13 @@ from lpr.utils.direction import DirectionLine
 from lpr.utils.images import encode_evidence_b64
 
 HEARTBEAT_SECONDS = 30.0
+# Un cuadro idéntico durante más de esto en una cámara con zona gate-safety = stream congelado.
+GATE_FROZEN_FRAME_SECONDS = 4.0
+
+
+def frozen_gate_frame(is_repeat: bool, seconds_since_new_frame: float) -> bool:
+    """¿Este cuadro es una repetición congelada que no debe evaluarse para la puerta peatonal?"""
+    return bool(is_repeat) and seconds_since_new_frame > GATE_FROZEN_FRAME_SECONDS
 FIRST_ZONES_FETCH_TIMEOUT = 3.0
 # Refetch de zonas: nunca más seguido que esto (aunque la config diga menos).
 MIN_ZONES_REFETCH_SECONDS = 5.0
@@ -72,6 +85,9 @@ class GuardianWorker:
     # Defaults de clase: los dobles de test sin `__init__` y el primer fetch no los pisan.
     _passage_404_warned = False
     _invalid_passage_raw: Any = None
+    _gate_reporter: Optional[GateSafetyReporter] = None
+    _gate_reset_requested = False
+    _gate_discard_sig: Any = None
 
     def __init__(self, cfg, model: Any = None, model_path: Optional[Path] = None,
                  rules: Optional[GuardianRules] = None, start_zones_thread: bool = True):
@@ -88,9 +104,16 @@ class GuardianWorker:
         self.model = model
         self.rules = rules or GuardianRules(GuardianConfig(
             max_gap_seconds=max_gap_for_poll_interval(getattr(self.cfg, 'poll_interval', None))))
+        # Interlock del portón: el monitor decide la presencia; el reportero la informa al backend
+        # desde su propio hilo (se arranca con el primer cuadro de una cámara con zona gate-safety).
         self.pipeline = GuardianPipeline(
             model=self.model, rules=self.rules, gate=MotionGate(),
-            device=getattr(self.cfg, 'device', None), imgsz=int(settings.LPR_GUARDIAN_IMGSZ))
+            device=getattr(self.cfg, 'device', None), imgsz=int(settings.LPR_GUARDIAN_IMGSZ),
+            safety=GateSafetyMonitor(clear_seconds=float(settings.LPR_GATE_SAFETY_CLEAR_SECONDS)),
+            gate_min_overlap=float(settings.LPR_GATE_SAFETY_MIN_OVERLAP))
+        self._gate_reporter = GateSafetyReporter(
+            self._send_gate_presence, heartbeat_seconds=float(settings.LPR_GATE_SAFETY_HEARTBEAT_SECONDS),
+            name=str(getattr(self.cfg, 'camera_id', 'cam')))
 
         max_workers = int(settings.LPR_MAX_WORKERS)
         # Parada cooperativa (ver `LprWorker.request_stop`) y prefijo de hilos por camara.
@@ -171,7 +194,9 @@ class GuardianWorker:
         """Reemplaza zonas y toggle de una vez (el parseo ocurre ANTES de tocar
         el estado, así el hilo de frames nunca ve zonas a medias)."""
         enabled = data.get('enableGuardian') is not False  # solo un `false` explícito deshabilita
-        zones = parse_guardian_zones(data.get('guardianZones', []))
+        raw_zones = data.get('guardianZones', [])
+        zones = parse_guardian_zones(raw_zones)
+        self._check_gate_zone_discards(raw_zones, zones)
         line = self._parse_passage_line(data.get('passageLine'))
         changed = self.rules.set_zones(zones)
         if self.rules.set_passage_line(line):
@@ -184,10 +209,31 @@ class GuardianWorker:
                 logging.warning('Guardián deshabilitado en BD para %s — no se procesarán frames.',
                                 self.cfg.camera_id)
         if changed:
-            logging.info('Zonas del Guardián de %s actualizadas: %d (intrusión=%d, merodeo=%d)',
+            logging.info('Zonas del Guardián de %s actualizadas: %d (intrusión=%d, merodeo=%d, puerta-portón=%d)',
                          self.cfg.camera_id, len(zones),
                          sum(1 for z in zones if z.type == 'intrusion'),
-                         sum(1 for z in zones if z.type == 'loitering'))
+                         sum(1 for z in zones if z.type == 'loitering'),
+                         sum(1 for z in zones if z.type == ZONE_GATE_SAFETY))
+
+    def _check_gate_zone_discards(self, raw_zones: Any, zones) -> None:
+        """Si el backend manda una zona `gate-safety` que este worker descarta por inválida, el
+        backend igual espera señal de esta cámara: se grita (ERROR, una vez por payload distinto)
+        en vez de callar. Mismas reglas de validez que `hasGateSafetyZone`
+        (contracts/guardian-zones.cases.json)."""
+        if not isinstance(raw_zones, (list, tuple)):
+            return
+        sent = sum(1 for item in raw_zones if isinstance(item, dict) and item.get('type') == ZONE_GATE_SAFETY)
+        kept = sum(1 for zone in zones if zone.type == ZONE_GATE_SAFETY)
+        if sent <= kept:
+            self._gate_discard_sig = None
+            return
+        signature = repr(raw_zones)
+        if signature != self._gate_discard_sig:
+            self._gate_discard_sig = signature
+            logging.error('[GATE-SAFETY] %s: %d zona(s) gate-safety DESCARTADA(S) por inválidas (polígono con menos '
+                          'de 3 puntos o con un punto no numérico). El backend sigue esperando señal de esta '
+                          'cámara: la apertura del portón quedará retenida hasta corregir la zona',
+                          self.cfg.camera_id, sent - kept)
 
     def _parse_passage_line(self, raw: Any) -> Optional[DirectionLine]:
         """`passageLine` del backend -> línea válida o None. Ausente/null = sin bitácora (un
@@ -208,11 +254,15 @@ class GuardianWorker:
 
     def _sampling_interval(self) -> float:
         """Segundos entre cuadros muestreados: el de la cámara, o el de
-        `LPR_GUARDIAN_PASSAGE_FPS` si hay línea de paso y eso es más rápido (nunca más lento)."""
-        base = self._base_interval()
-        if self.rules.passage_line is None:
-            return base
-        return min(base, 1.0 / float(settings.LPR_GUARDIAN_PASSAGE_FPS))
+        `LPR_GUARDIAN_PASSAGE_FPS` si hay línea de paso, o el de `LPR_GATE_SAFETY_FPS` si hay una
+        zona `gate-safety` (la presencia debe medirse y confirmarse en segundos), cuando eso es más
+        rápido (nunca más lento)."""
+        interval = self._base_interval()
+        if self.rules.passage_line is not None:
+            interval = min(interval, 1.0 / float(settings.LPR_GUARDIAN_PASSAGE_FPS))
+        if getattr(self.rules, 'has_gate_safety', False):
+            interval = min(interval, 1.0 / float(settings.LPR_GATE_SAFETY_FPS))
+        return interval
 
     def _apply_sampling(self) -> None:
         """Mantiene la semántica temporal de las anomalías al cambiar la cadencia: `min_hits`
@@ -279,6 +329,7 @@ class GuardianWorker:
                         consecutive_failures = 0
                         last_frame_sig = None
                         last_successful_read_ts = time.time()
+                        self._gate_reset_requested = True   # tras reconectar, la puerta se re-confirma
                     time.sleep(1)
                     continue
                 consecutive_failures = 0
@@ -290,6 +341,7 @@ class GuardianWorker:
                     sig = frame[::32, ::32].tobytes()
                 except Exception:
                     sig = None
+                previous_sig = last_frame_sig
                 if sig is None or sig != last_frame_sig:
                     last_frame_sig = sig
                     last_successful_read_ts = now
@@ -303,6 +355,7 @@ class GuardianWorker:
                         sys.exit(1)
                     last_frame_sig = None
                     last_successful_read_ts = time.time()
+                    self._gate_reset_requested = True
                     continue
 
                 self._maybe_heartbeat(now)
@@ -313,9 +366,18 @@ class GuardianWorker:
                     continue
                 last_frame_ts = now
 
+                # Interlock: un cuadro repetido durante varios segundos es un stream congelado, no
+                # una puerta libre. No se evalúa (sin latido de presencia) y, al reanudar, la puerta
+                # se re-confirma desde cero. Solo cámaras con zona gate-safety: el resto, igual que antes.
+                if getattr(self.rules, 'has_gate_safety', False) and frozen_gate_frame(
+                        sig is not None and sig == previous_sig, now - last_successful_read_ts):
+                    self._gate_reset_requested = True
+                    continue
                 self.submit_frame(frame)
         finally:
             self._stop_zones.set()
+            if self._gate_reporter is not None:
+                self._gate_reporter.stop()
             try:
                 self.executor.shutdown(wait=False)
             except Exception:
@@ -362,8 +424,13 @@ class GuardianWorker:
         # para esta cámara, no se procesa nada.
         if not self.guardian_enabled:
             self._flush_passages()   # nada se procesará más: que los pasos pendientes no se pierdan
+            self._drop_gate_safety()   # deshabilitado: la presencia deja de informarse (backend: señal vencida)
             return
+        if self._gate_reset_requested:
+            self._gate_reset_requested = False
+            self._drop_gate_safety()   # reconexión / congelamiento: "libre" ya no vale, se re-confirma
         result = self.pipeline.process(frame, time.monotonic())
+        self._report_gate_safety(result)
         if result.ran_inference:
             with self._stats_lock:
                 self._inferences += 1
@@ -375,6 +442,42 @@ class GuardianWorker:
             self._trigger_anomaly(frame, decision)
         for event in result.passage_events:
             self._on_passage_event(frame, event)
+
+    # -- interlock del portón: presencia en la puerta peatonal --------------
+    def _report_gate_safety(self, result: Any) -> None:
+        """Cada cuadro procesado de una cámara con zona `gate-safety` actualiza el casillero del
+        reportero (no bloquea: el HTTP va en su hilo). Estado sin confirmar = no se informa nada;
+        sin zona = se suelta el estado."""
+        reporter = self._gate_reporter
+        if reporter is None:
+            return
+        if not getattr(result, 'gate_active', False):
+            reporter.clear()
+            return
+        state = getattr(result, 'gate_state', None)
+        if getattr(result, 'gate_changed', False):
+            logging.info('[GATE-SAFETY] %s: puerta peatonal %s', self.cfg.camera_id,
+                         'OCUPADA' if state else ('LIBRE' if state is False else 'sin confirmar (sin visión)'))
+        if state is not None:
+            reporter.report(state)
+
+    def _drop_gate_safety(self) -> None:
+        if self._gate_reporter is not None:
+            self._gate_reporter.clear()
+        safety = getattr(self.pipeline, 'safety', None)
+        if safety is not None:
+            safety.reset()   # al rehabilitarse, la puerta vuelve a "sin confirmar" y se re-confirma
+
+    def _send_gate_presence(self, occupied: bool, observed_at_ms: int) -> bool:
+        """Envío de UN reporte de presencia (lo llama el hilo del reportero). `cameraId` es el id
+        real de la cámara (sin el sufijo `_guardia` del manager), igual que las anomalías."""
+        payload = {
+            'cameraId': self.cfg.camera_id.replace('_guardia', ''),
+            'occupied': bool(occupied),
+            'observedAt': int(observed_at_ms),
+        }
+        status = post_gate_safety_presence(self.cfg.backend_url, payload, dry_run=self.cfg.dry_run)
+        return is_success(status)
 
     def _snapshot_b64(self, frame: np.ndarray, bbox, label: str, what: str) -> Optional[str]:
         """Contexto visual: el frame completo con la caja dibujada (JPEG HD en base64: resolución

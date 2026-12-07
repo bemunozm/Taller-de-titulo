@@ -249,7 +249,9 @@ export type ZonePoint = z.infer<typeof zonePointSchema>
 // Zonas del Guardián: cada polígono lleva su tipo. Formato NUEVO
 // `{ points, type, loiterSeconds? }`; las filas viejas del backend pueden traer
 // el formato LEGACY (un arreglo de puntos), que se lee como `intrusion`.
-export const GUARDIAN_ZONE_TYPES = ['intrusion', 'loitering'] as const
+// `gate-safety`: área de la puerta peatonal que barre la hoja del portón; con una
+// persona dentro se retiene la apertura automática por patente. No genera alertas.
+export const GUARDIAN_ZONE_TYPES = ['intrusion', 'loitering', 'gate-safety'] as const
 export type GuardianZoneType = (typeof GUARDIAN_ZONE_TYPES)[number]
 
 /** Segundos de permanencia para el merodeo: mismo rango que el backend (5..600). */
@@ -292,6 +294,7 @@ export function parseGuardianZones(raw: unknown): GuardianZone[] {
         const { points, type, loiterSeconds } = item as { points?: unknown; type?: unknown; loiterSeconds?: unknown }
         const parsedPoints = z.array(zonePointSchema).min(ZONE_LIMITS.minPoints).max(ZONE_LIMITS.maxPoints).safeParse(points)
         if (!parsedPoints.success) return []
+        if (type === 'gate-safety') return [{ points: parsedPoints.data, type: 'gate-safety' }]
         if (type !== 'loitering') return [{ points: parsedPoints.data, type: 'intrusion' }]
         const seconds = typeof loiterSeconds === 'number' ? clampLoiterSeconds(loiterSeconds) : LOITER_SECONDS.default
         return [{ points: parsedPoints.data, type: 'loitering', loiterSeconds: seconds }]
@@ -300,11 +303,20 @@ export function parseGuardianZones(raw: unknown): GuardianZone[] {
 
 /** Cuerpo de `PATCH /cameras/:id/zones`: siempre el formato nuevo; `loiterSeconds` solo en merodeo. */
 export function serializeGuardianZones(zones: ReadonlyArray<GuardianZone>): GuardianZone[] {
-    return zones.map((zone) =>
-        zone.type === 'loitering'
-            ? { points: zone.points, type: 'loitering', loiterSeconds: clampLoiterSeconds(zone.loiterSeconds ?? LOITER_SECONDS.default) }
-            : { points: zone.points, type: 'intrusion' },
-    )
+    return zones.map((zone): GuardianZone => {
+        switch (zone.type) {
+            case 'loitering':
+                return {
+                    points: zone.points,
+                    type: 'loitering',
+                    loiterSeconds: clampLoiterSeconds(zone.loiterSeconds ?? LOITER_SECONDS.default),
+                }
+            case 'gate-safety':
+                return { points: zone.points, type: 'gate-safety' }
+            case 'intrusion':
+                return { points: zone.points, type: 'intrusion' }
+        }
+    })
 }
 
 // Línea de dirección del LPR (backend/src/cameras/lpr-settings.ts): coordenadas
@@ -759,6 +771,8 @@ export const vehiclePassageSchema = z.object({
     direction: vehiclePassageDirectionSchema,
     cameraName: z.string().nullable().default(null),
     decision: z.string(),
+    // Motivo del intento (interlock del portón); un backend anterior no lo manda.
+    reason: z.string().nullable().default(null),
 })
 export type VehiclePassage = z.infer<typeof vehiclePassageSchema>
 

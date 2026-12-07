@@ -11,6 +11,7 @@ import {
 } from '@/api/PendingDetectionsAPI'
 import { getVehicleByPlate } from '@/api/VehicleAPI'
 import { GateOutcomeNotice, GATE_OPENING_MESSAGE } from '@/components/GateOutcomeNotice'
+import { GateSafetyStatusNotice } from '@/components/GateSafetyNotice'
 import { PendingResponseButtons, type PendingResponseAction } from '@/components/PendingResponseButtons'
 import { LicensePlate } from '@/components/visits/LicensePlate'
 import { getAttemptDirection, getDirectionLabel, getEffectiveDecision } from '@/helpers/accessDecision'
@@ -108,6 +109,7 @@ function PendingActions({ attempt, canRespond, onResponded }: PendingActionsProp
 
   return (
     <div className="flex flex-col gap-2">
+      <GateSafetyStatusNotice enabled={!mutation.isSuccess} />
       <PendingResponseButtons
         pending={mutation.isPending ? (mutation.variables ?? null) : null}
         disabled={mutation.isSuccess}
@@ -260,7 +262,7 @@ export function VehicleDetail({ id, initial, onClose }: VehicleDetailProps) {
         <div className="flex flex-col gap-2.5">
           <div className="flex items-center justify-between gap-3">
             <LicensePlate plate={detection.plate} className="px-3.5 pt-1 text-2xl" />
-            <DecisionTag decision={decision} />
+            <DecisionTag decision={decision} reason={attempt.reason} />
           </div>
           <h2 ref={headingRef} tabIndex={-1} className="text-[22px] leading-tight font-semibold tracking-[-0.01em] text-fg focus:outline-none">{summary.headline}</h2>
           <p className="text-sm text-fg-muted">{summary.explanation}</p>

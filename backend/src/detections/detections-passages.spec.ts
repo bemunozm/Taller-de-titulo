@@ -1,6 +1,10 @@
 import type { ConfigService } from '@nestjs/config';
 import type { Repository } from 'typeorm';
 import { DetectionsService } from './detections.service';
+import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+} from './gate-safety.double';
 import { asMediaService, createMediaDouble } from './media.double';
 import type { PlateDetection } from './entities/plate-detection.entity';
 import type { AccessAttempt } from './entities/access-attempt.entity';
@@ -124,6 +128,7 @@ describe('DetectionsService — pasadas', () => {
       asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(passages),
+      asGateSafetyService(createGateSafetyDouble()),
     );
   });
 
@@ -674,6 +679,7 @@ describe('DetectionsService — pasadas', () => {
         asMediaService(createMediaDouble()),
         noConfig,
         asPassagesService(passages),
+        asGateSafetyService(createGateSafetyDouble()),
       );
       passages.attachPassages.mockResolvedValue([
         { id: 'att-1', passageId: 'passage-1', passage: { id: 'passage-1' } },

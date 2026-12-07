@@ -554,3 +554,57 @@ describe('UnknownVehicleApprovalDialog: aprobar sin abrir', () => {
     expect(screen.queryByRole('button', { name: 'Aprobar sin abrir' })).not.toBeInTheDocument()
   })
 })
+
+describe('UnknownVehicleApprovalDialog: aviso de la puerta peatonal', () => {
+  const serveStatus = (status: string) =>
+    apiMock.get.mockImplementation(async (path: string) =>
+      path === '/gate-safety/status' ? { data: { status } } : { data: { active: true } },
+    )
+
+  it('con una persona en la puerta avisa sobre los botones y "Dejar entrar" abre sin confirmación extra', async () => {
+    serveStatus('occupied')
+    apiMock.patch.mockResolvedValueOnce({ data: { decision: 'approved', gate: { opened: true, modules: 1 } } })
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Hay una persona en la puerta peatonal')
+    expect(alert).toHaveTextContent('El portón se mueve hacia esa puerta. Espera a que se aparte antes de abrir.')
+    expect(screen.getByRole('button', { name: 'Aprobar sin abrir' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Rechazar' })).toBeEnabled()
+
+    await clickWhenReady('Dejar entrar')
+
+    await waitFor(() => expect(apiMock.patch).toHaveBeenCalledTimes(1))
+    expect(screen.queryByText('¿Abrir de todos modos?')).not.toBeInTheDocument()
+  })
+
+  it('sin señal avisa; despejada o sin zona no muestra nada', async () => {
+    serveStatus('no-signal')
+    const { unmount } = renderWithProviders(<UnknownVehicleApprovalDialog />)
+    expect(await screen.findByText('Sin señal de la cámara de la puerta peatonal')).toBeInTheDocument()
+    unmount()
+
+    for (const status of ['clear', 'not-configured']) {
+      serveStatus(status)
+      const view = renderWithProviders(<UnknownVehicleApprovalDialog />)
+      await screen.findByRole('button', { name: 'Dejar entrar' })
+      await waitFor(() => expect(apiMock.get).toHaveBeenCalledWith('/gate-safety/status'))
+      expect(screen.queryByText('Hay una persona en la puerta peatonal')).not.toBeInTheDocument()
+      expect(screen.queryByText('Sin señal de la cámara de la puerta peatonal')).not.toBeInTheDocument()
+      view.unmount()
+    }
+  })
+
+  it('si la consulta falla no se muestra nada y los botones siguen operativos', async () => {
+    apiMock.get.mockImplementation(async (path: string) => {
+      if (path === '/gate-safety/status') throw new Error('boom')
+      return { data: { active: true } }
+    })
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    await screen.findByRole('button', { name: 'Dejar entrar' })
+    await waitFor(() => expect(apiMock.get).toHaveBeenCalledWith('/gate-safety/status'))
+    expect(screen.queryByText('Hay una persona en la puerta peatonal')).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Dejar entrar' })).toBeEnabled())
+  })
+})
