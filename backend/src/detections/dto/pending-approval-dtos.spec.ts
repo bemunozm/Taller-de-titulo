@@ -24,6 +24,33 @@ describe('RespondPendingDetectionDto', () => {
     ).toEqual([]);
   });
 
+  it.each([true, false])('accepts openGate %p', async (openGate) => {
+    expect(
+      await errorsOf(RespondPendingDetectionDto, {
+        decision: 'approved',
+        openGate,
+      }),
+    ).toEqual([]);
+  });
+
+  it('openGate is optional', async () => {
+    expect(
+      await errorsOf(RespondPendingDetectionDto, { decision: 'approved' }),
+    ).toEqual([]);
+  });
+
+  it.each(['false', 0, 'no'])(
+    'rejects a non-boolean openGate %p',
+    async (openGate) => {
+      expect(
+        await errorsOf(RespondPendingDetectionDto, {
+          decision: 'approved',
+          openGate,
+        }),
+      ).toEqual(['openGate']);
+    },
+  );
+
   it('rejects a comment longer than 200 characters', async () => {
     expect(
       await errorsOf(RespondPendingDetectionDto, {

@@ -110,8 +110,8 @@ export interface GateOpenResult {
 
 /**
  * Contract of `PATCH /detections/pending/:id/respond`. `gate` is ALWAYS
- * present: an object when the pass was approved, `null` when it was denied
- * (a denial never opens).
+ * present: an object when the pass was approved AND the gate was ordered,
+ * `null` when no order was issued (denied, or approved with `openGate: false`).
  */
 export interface RespondPendingDetectionResult {
   attempt: ReturnType<typeof withDetectionView<AccessAttempt>>;
@@ -1714,7 +1714,11 @@ export class DetectionsService implements OnModuleDestroy {
   ): Promise<RespondPendingDetectionResult> {
     // Approving opens the gate: same permission as the manual opening. A
     // denial only needs `detections.approve` (checked by the controller).
-    if (dto.decision === 'approved' && !responder.canOpenGate) {
+    // `openGate` defaults to true and only matters when approving (ignored on
+    // a denial). Approving WITHOUT opening never touches the gate, so it only
+    // needs `detections.approve`.
+    const opensGate = dto.decision === 'approved' && dto.openGate !== false;
+    if (opensGate && !responder.canOpenGate) {
       throw new ForbiddenException(APPROVE_WITHOUT_OPEN_PERMISSION_MESSAGE);
     }
     const scopedWhere = scopeWhere({ id: attemptId }, tenantScope);
@@ -1732,11 +1736,16 @@ export class DetectionsService implements OnModuleDestroy {
     }
 
     const decision = dto.decision === 'approved' ? 'Permitido' : 'Denegado';
-    const finalReason =
-      dto.response ||
-      (dto.decision === 'approved'
-        ? 'Aprobado manualmente por conserje'
-        : 'Rechazado manualmente por conserje');
+    const approvedWithoutOpening =
+      dto.decision === 'approved' && dto.openGate === false;
+    const finalReason = approvedWithoutOpening
+      ? dto.response
+        ? `${dto.response} - Aprobado sin abrir el portón`
+        : 'Aprobado manualmente por conserje sin abrir el portón'
+      : dto.response ||
+        (dto.decision === 'approved'
+          ? 'Aprobado manualmente por conserje'
+          : 'Rechazado manualmente por conserje');
     const respondedAt = new Date();
 
     const claimed = await this.claimPendingAttempt(
@@ -1767,11 +1776,12 @@ export class DetectionsService implements OnModuleDestroy {
     );
 
     // The decision is already persisted (claim won). Only an approval that won
-    // the claim orders the gate; a denial never does.
-    const gate =
-      dto.decision === 'approved'
-        ? this.openGateForApproval(attempt, responder)
-        : null;
+    // the claim and asked to open orders the gate; a denial or an approval
+    // with `openGate: false` never does and reports `gate: null` (no order
+    // was issued, unlike `{ opened: false }`, which means "no hub answered").
+    const gate = opensGate
+      ? this.openGateForApproval(attempt, responder)
+      : null;
 
     return {
       attempt: withDetectionView(attempt),

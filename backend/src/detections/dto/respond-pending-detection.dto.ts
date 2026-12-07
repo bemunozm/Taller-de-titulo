@@ -1,4 +1,10 @@
-import { IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
+import {
+  IsBoolean,
+  IsEnum,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class RespondPendingDetectionDto {
@@ -19,4 +25,15 @@ export class RespondPendingDetectionDto {
   @IsString()
   @MaxLength(200)
   response?: string;
+
+  @ApiProperty({
+    description:
+      'Solo al aprobar: `false` aprueba SIN ordenar la apertura del portón (el auto ya pasó o se fue). Por defecto `true`. Se ignora al rechazar.',
+    required: false,
+    default: true,
+    example: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  openGate?: boolean;
 }

@@ -472,12 +472,12 @@ export class DetectionsController {
   @ApiOperation({
     summary: 'Responder a detección pendiente',
     description:
-      'Permite al conserje aprobar o rechazar una detección de vehículo no reconocido. Aprobar (y solo si esta respuesta ganó) ordena la apertura del portón vehicular de los módulos conectados del condominio. Requiere permiso "detections.approve"; APROBAR exige además "access.manual-open" (403 si falta; rechazar no). Exige Content-Type: application/json y el Origin del frontend. Límite: 10 por minuto por usuario.',
+      'Permite al conserje aprobar o rechazar una detección de vehículo no reconocido. Aprobar (y solo si esta respuesta ganó) ordena la apertura del portón vehicular de los módulos conectados del condominio, salvo `openGate: false`, que aprueba sin abrir. Requiere permiso "detections.approve"; aprobar ABRIENDO exige además "access.manual-open" (403 si falta; rechazar y aprobar sin abrir no). Exige Content-Type: application/json y el Origin del frontend. Límite: 10 por minuto por usuario.',
   })
   @ApiResponse({
     status: 200,
     description:
-      'Respuesta registrada. { attempt, decision, gate }: `gate` es `{ opened, modules }` al aprobar (`opened = modules > 0`; un fallo al ordenar la apertura no revierte la aprobación y deja `opened: false`) y `null` al rechazar.',
+      'Respuesta registrada. { attempt, decision, gate }: `gate` es `{ opened, modules }` al aprobar abriendo (`opened = modules > 0`; un fallo al ordenar la apertura no revierte la aprobación y deja `opened: false`) y `null` si no hubo orden (rechazar, o aprobar con `openGate: false`).',
   })
   @ApiResponse({
     status: 404,

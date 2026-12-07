@@ -228,6 +228,26 @@ describe('PATCH /detections/pending/:id/respond (HTTP)', () => {
     );
   });
 
+  it('openGate:false llega al servicio; sin él el DTO no lo trae; un valor no booleano da 400', async () => {
+    expect(
+      (await patch('sinApertura', { decision: 'approved', openGate: false }))
+        .status,
+    ).toBe(200);
+    expect(respond).toHaveBeenLastCalledWith(
+      ATTEMPT_ID,
+      expect.objectContaining({ id: 'seguridad-a', canOpenGate: false }),
+      { decision: 'approved', openGate: false },
+      TENANT_A,
+    );
+
+    respond.mockClear();
+    expect(
+      (await patch('conserje', { decision: 'approved', openGate: 'no' }))
+        .status,
+    ).toBe(400);
+    expect(respond).not.toHaveBeenCalled();
+  });
+
   it('response de más de 200 caracteres: 400 y no responde', async () => {
     const response = await patch('conserje', {
       decision: 'approved',

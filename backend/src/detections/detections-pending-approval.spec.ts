@@ -405,6 +405,108 @@ describe('DetectionsService - approving a pending pass opens the gate', () => {
     expect(hub.sendDoorOpen).not.toHaveBeenCalled();
     expect(auditor.record).not.toHaveBeenCalled();
   });
+
+  it('approve with openGate:false: Permitido, no sendDoorOpen, no opening audit, gate null, reason marks it', async () => {
+    attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+    givenClaim(1);
+
+    const result = await service.respondToPendingDetection(
+      ATTEMPT_ID,
+      responder,
+      { decision: 'approved', openGate: false },
+      CTX,
+    );
+
+    expect(result.decision).toBe('approved');
+    expect(result.attempt.decision).toBe('Permitido');
+    expect(result.attempt.method).toBe('Manual - Conserje');
+    expect(result.attempt.respondedBy).toEqual({
+      id: 'conserje-1',
+      name: 'Conserje Uno',
+    });
+    expect(result.attempt.reason).toContain(
+      'Aprobado manualmente por conserje sin abrir el portón',
+    );
+    expect(result.gate).toBeNull();
+    expect(hub.sendDoorOpen).not.toHaveBeenCalled();
+    expect(auditor.record).not.toHaveBeenCalled();
+  });
+
+  it('approve with openGate:false and a custom response keeps it and adds the mark', async () => {
+    attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+    givenClaim(1);
+
+    const result = await service.respondToPendingDetection(
+      ATTEMPT_ID,
+      responder,
+      { decision: 'approved', openGate: false, response: 'Ya pasó' },
+      CTX,
+    );
+
+    expect(result.attempt.reason).toContain(
+      'Ya pasó - Aprobado sin abrir el portón',
+    );
+  });
+
+  it('approve without opening needs only detections.approve: no 403 without the opening permission', async () => {
+    attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+    givenClaim(1);
+
+    const result = await service.respondToPendingDetection(
+      ATTEMPT_ID,
+      { ...responder, canOpenGate: false },
+      { decision: 'approved', openGate: false },
+      CTX,
+    );
+
+    expect(result.attempt.decision).toBe('Permitido');
+    expect(result.gate).toBeNull();
+    expect(hub.sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  it('openGate:true explicit and absent behave the same (open); without the permission both are 403', async () => {
+    for (const body of [
+      { decision: 'approved' as const },
+      { decision: 'approved' as const, openGate: true },
+    ]) {
+      attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+      givenClaim(1);
+      const result = await service.respondToPendingDetection(
+        ATTEMPT_ID,
+        responder,
+        body,
+        CTX,
+      );
+      expect(result.gate).toEqual({ opened: true, modules: 1 });
+
+      await expect(
+        service.respondToPendingDetection(
+          ATTEMPT_ID,
+          { ...responder, canOpenGate: false },
+          body,
+          CTX,
+        ),
+      ).rejects.toThrow(ForbiddenException);
+    }
+    expect(hub.sendDoorOpen).toHaveBeenCalledTimes(2);
+  });
+
+  it('openGate is ignored when denying: Denegado, gate null, never opens', async () => {
+    attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+    givenClaim(1);
+
+    const result = await service.respondToPendingDetection(
+      ATTEMPT_ID,
+      responder,
+      { decision: 'denied', openGate: true },
+      CTX,
+    );
+
+    expect(result.attempt.decision).toBe('Denegado');
+    expect(result.attempt.reason).not.toContain('sin abrir');
+    expect(result.gate).toBeNull();
+    expect(hub.sendDoorOpen).not.toHaveBeenCalled();
+  });
 });
 
 describe('DetectionsService - which camera asked for the approval', () => {

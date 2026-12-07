@@ -154,6 +154,26 @@ describe('PATCH /detections/pending/:id/respond - intento LPR (e2e)', () => {
     });
   });
 
+  it('aprobar sin abrir: Permitido, gate null y ninguna orden de apertura auditada', async () => {
+    const { attemptId } = await createPending();
+
+    const response = await condominium.admin.http.patch(
+      `${API}/detections/pending/${attemptId}/respond`,
+      { decision: 'approved', openGate: false },
+    );
+
+    expect(response.status).toBe(200);
+    const body = asObject(response.json, 'respond');
+    expect(body.decision).toBe('approved');
+    expect(body.gate).toBeNull();
+    const attempt = asObject(body.attempt, 'respond.attempt');
+    expect(attempt.decision).toBe('Permitido');
+    expect(String(attempt.reason)).toContain('sin abrir el portón');
+    expect(await attemptDecision(attemptId)).toBe('Permitido');
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect(await withDb(auditCount(attemptId))).toBe(0);
+  });
+
   it('rechazar: Denegado, gate null y ninguna orden de apertura', async () => {
     const { attemptId } = await createPending();
 
