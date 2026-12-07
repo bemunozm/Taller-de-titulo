@@ -521,6 +521,32 @@ describe('LprSettingsDialog: valores recomendados para patentes', () => {
   })
 })
 
+describe('LprSettingsDialog: la dirección fija condiciona la apertura', () => {
+  it('en control de acceso con Salida explica que solo abre al salir y que lo contrario solo se registra', async () => {
+    await renderDialog({ action: 'access', direction: 'exit' })
+
+    expect(screen.getByText(/con "Salida" solo abre para vehículos que van saliendo/)).toBeInTheDocument()
+    expect(screen.getByText(/la lectura solo se registra: no abre ni consulta al conserje/)).toBeInTheDocument()
+    expect(screen.getByText(/entra y vuelve a salir en cerca de un minuto solo queda registrado en su salida/)).toBeInTheDocument()
+  })
+
+  it('en control de acceso con Entrada explica el caso simétrico', async () => {
+    await renderDialog({ action: 'access', direction: 'entry' })
+
+    expect(screen.getByText(/con "Entrada" solo abre para vehículos que van entrando/)).toBeInTheDocument()
+    expect(screen.getByText(/sale y vuelve a entrar en cerca de un minuto solo queda registrado en su entrada/)).toBeInTheDocument()
+  })
+
+  it.each([
+    ['Ambas en control de acceso', { action: 'access', direction: 'both' }],
+    ['solo registrar con Salida', { action: 'register', direction: 'exit' }],
+  ] as const)('%s: sin aviso de apertura por sentido', async (_label, settings) => {
+    await renderDialog(settings)
+
+    expect(screen.queryByText(/solo abre para vehículos que van/)).not.toBeInTheDocument()
+  })
+})
+
 describe('LprSettingsDialog: la línea manda sobre la dirección fija', () => {
   it('la ayuda de Dirección explica que la línea manda y la dirección es respaldo', async () => {
     await renderDialog(null)

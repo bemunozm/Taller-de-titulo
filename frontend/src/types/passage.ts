@@ -23,6 +23,9 @@ const passageSightingSchema = z.object({
   // (`full_frame_path`, `snapshot_jpeg_b64`) se ignoran.
   hasCrop: z.boolean().catch(false),
   hasFrame: z.boolean().catch(false),
+  // Motivo por el que esta lectura, de una cámara de acceso con sentido fijo, no decidió acceso
+  // (el vehículo iba en el sentido contrario); ausente o null si decidió o es de solo registro.
+  accessSkippedReason: z.string().nullish().catch(null),
 })
 
 const attemptPassageSchema = z.object({
