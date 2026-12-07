@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { LockOpenIcon } from '@heroicons/react/24/outline'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'react-toastify'
@@ -12,6 +11,7 @@ import {
 } from '@/api/PendingDetectionsAPI'
 import { getVehicleByPlate } from '@/api/VehicleAPI'
 import { GateOutcomeNotice, GATE_OPENING_MESSAGE } from '@/components/GateOutcomeNotice'
+import { PendingResponseButtons, type PendingResponseAction } from '@/components/PendingResponseButtons'
 import { LicensePlate } from '@/components/visits/LicensePlate'
 import { getAttemptDirection, getDirectionLabel, getEffectiveDecision } from '@/helpers/accessDecision'
 import { getApiErrorStatus } from '@/helpers/httpErrors'
@@ -31,7 +31,6 @@ import { PassageRoute } from './PassageRoute'
 import { PlateReading } from './PlateReading'
 import { TechnicalData } from './TechnicalData'
 import { DecisionTag } from './TraceTag'
-import { PRIMARY_BUTTON, SECONDARY_BUTTON } from './traceButtons'
 
 const DETAIL_LABEL = 'Detalle del paso de vehículo'
 /** Mientras espera respuesta, se revisa por si otra persona ya respondió. */
@@ -57,22 +56,33 @@ interface PendingActionsProps {
   attempt: AccessAttempt
   canRespond: boolean
   /** Se llama al responder con éxito; al aprobar trae lo que el servidor informó del portón (`null` si nada). */
-  onResponded: (decision: 'approved' | 'denied', gate: PendingGateResult | null) => void
+  onResponded: (action: PendingResponseAction, gate: PendingGateResult | null) => void
 }
 
 function PendingActions({ attempt, canRespond, onResponded }: PendingActionsProps) {
   const queryClient = useQueryClient()
   const mutation = useMutation({
-    mutationFn: (decision: 'approved' | 'denied') =>
-      respondToPendingDetection(attempt.id, decision, decision === 'approved' ? 'Aprobado desde trazabilidad' : 'Rechazado desde trazabilidad'),
-    onSuccess: (result, decision) => {
-      if (decision === 'denied') {
+    mutationFn: (action: PendingResponseAction) =>
+      respondToPendingDetection(
+        attempt.id,
+        action === 'deny' ? 'denied' : 'approved',
+        action === 'deny' ? 'Rechazado desde trazabilidad' : 'Aprobado desde trazabilidad',
+        { openGate: action !== 'approve-only' },
+      ),
+    onSuccess: (result, action) => {
+      if (action === 'deny') {
         toast.success('Paso rechazado')
-        onResponded('denied', null)
+        onResponded('deny', null)
+        return
+      }
+      if (action === 'approve-only') {
+        // Sin abrir: no hay nada que decir del portón.
+        toast.success('Paso aprobado, sin abrir el portón')
+        onResponded('approve-only', null)
         return
       }
       // El aviso de "el portón no respondió" vive en el panel (no en un toast) para que no se pierda.
-      onResponded('approved', result.gate)
+      onResponded('open', result.gate)
       if (result.gate === null) toast.success('Paso aprobado')
       else if (result.gate.opened) toast.success(GATE_OPENING_MESSAGE)
     },
@@ -80,7 +90,7 @@ function PendingActions({ attempt, canRespond, onResponded }: PendingActionsProp
       if (isPendingAlreadyRespondedError(error)) {
         toast.info('Otra persona ya respondió este aviso. Mostramos lo que decidió.')
       } else if (getApiErrorStatus(error) === 403) {
-        // Sin permiso para abrir el portón: el mensaje del servidor (o el de por defecto) y "Rechazar" sigue disponible.
+        // Sin permiso para abrir el portón: el mensaje del servidor (o el de por defecto); "Aprobar sin abrir" y "Rechazar" siguen disponibles.
         toast.error(error instanceof Error ? error.message : PENDING_GATE_FORBIDDEN_MESSAGE)
       } else if (getApiErrorStatus(error) === 400) {
         toast.error('El aviso venció: ya no se puede aprobar ni rechazar.')
@@ -96,29 +106,15 @@ function PendingActions({ attempt, canRespond, onResponded }: PendingActionsProp
     return <p className="text-sm text-fg-muted">Solo portería o la administración pueden responder este aviso.</p>
   }
 
-  const busy = mutation.isPending || mutation.isSuccess
-
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex gap-2.5">
-        <button
-          type="button"
-          className={`${SECONDARY_BUTTON} flex-1`}
-          disabled={busy}
-          onClick={() => mutation.mutate('denied')}
-        >
-          {mutation.isPending && mutation.variables === 'denied' ? 'Rechazando…' : 'Rechazar'}
-        </button>
-        <button
-          type="button"
-          className={`${PRIMARY_BUTTON} flex-1`}
-          disabled={busy}
-          onClick={() => mutation.mutate('approved')}
-        >
-          <LockOpenIcon aria-hidden="true" className="size-5 shrink-0" />
-          {mutation.isPending && mutation.variables === 'approved' ? 'Abriendo…' : 'Dejar entrar'}
-        </button>
-      </div>
+      <PendingResponseButtons
+        pending={mutation.isPending ? (mutation.variables ?? null) : null}
+        disabled={mutation.isSuccess}
+        onOpen={() => mutation.mutate('open')}
+        onApproveOnly={() => mutation.mutate('approve-only')}
+        onDeny={() => mutation.mutate('deny')}
+      />
       <p className="text-xs text-fg-muted">Si nadie responde a tiempo, queda como "Sin respuesta".</p>
     </div>
   )
@@ -281,8 +277,8 @@ export function VehicleDetail({ id, initial, onClose }: VehicleDetailProps) {
               <PendingActions
                 attempt={attempt}
                 canRespond={canRespond}
-                onResponded={(decision, gate) => {
-                  setGateOutcome(decision === 'approved' && gate ? { id: attempt.id, opened: gate.opened } : null)
+                onResponded={(action, gate) => {
+                  setGateOutcome(action === 'open' && gate ? { id: attempt.id, opened: gate.opened } : null)
                   setResponseCount((count) => count + 1)
                 }}
               />

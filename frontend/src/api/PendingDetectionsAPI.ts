@@ -60,7 +60,7 @@ export const PENDING_EXPIRED_MESSAGE = 'La detección venció: ya no se puede ap
 
 /** 403 al aprobar: la cuenta revisa pendientes pero no tiene permiso para abrir el portón. */
 export const PENDING_GATE_FORBIDDEN_MESSAGE =
-  'Tu cuenta no puede abrir el portón. Pídele a la administración que lo apruebe o rechaza el ingreso.'
+  'Tu cuenta no puede abrir el portón. Puedes aprobar sin abrir o rechazar el ingreso.'
 
 /** `true` si el error es el 409 de una detección ya respondida. */
 export function isPendingAlreadyRespondedError(error: unknown): boolean {
@@ -101,17 +101,20 @@ export function parsePendingResponse(data: unknown): PendingResponseResult {
  * Responde una detección pendiente. Errores con su código (`ApiError`):
  * 409 si ya fue respondida (mensaje fijo y claro: la respuesta de la otra
  * persona ya cuenta) y 400 si venció. Al aprobar, `gate` dice si el portón
- * recibió la orden de abrir.
+ * recibió la orden de abrir; con `openGate: false` se aprueba sin tocar el portón.
  */
 export async function respondToPendingDetection(
   attemptId: string,
   decision: 'approved' | 'denied',
-  response?: string
+  response?: string,
+  options: { openGate?: boolean } = {}
 ): Promise<PendingResponseResult> {
   try {
+    // `openGate` solo viaja cuando es `false` (aprobar sin abrir): así un servidor anterior no ve un campo desconocido.
     const { data } = await api.patch<unknown>(`/detections/pending/${attemptId}/respond`, {
       decision,
       response,
+      ...(decision === 'approved' && options.openGate === false ? { openGate: false } : {}),
     })
     return parsePendingResponse(data)
   } catch (error) {

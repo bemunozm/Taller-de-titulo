@@ -526,7 +526,7 @@ describe('VehicleDetail: respuesta del servidor y accesibilidad', () => {
 
     await waitFor(() =>
       expect(toastMock.error).toHaveBeenCalledWith(
-        'Tu cuenta no puede abrir el portón. Pídele a la administración que lo apruebe o rechaza el ingreso.',
+        'Tu cuenta no puede abrir el portón. Puedes aprobar sin abrir o rechazar el ingreso.',
       ),
     )
   })
@@ -543,5 +543,107 @@ describe('VehicleDetail: respuesta del servidor y accesibilidad', () => {
     expect(screen.queryByText(/Orden enviada al portón/)).not.toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(toastMock.success).not.toHaveBeenCalled()
+  })
+})
+
+describe('VehicleDetail: aprobar sin abrir', () => {
+  beforeEach(() => {
+    permissions.granted = ['detections.approve']
+  })
+
+  const pendingAttempt = () => makeAttempt({ decision: 'Pendiente', residente: null, expiresAt: inMinutes(3.2) })
+  const servePending = () => http.get.mockImplementation(routeGet([[`/detections/plates/attempts/${ID}`, () => pendingAttempt()], IMAGE_ROUTE]))
+
+  it('tres acciones: "Dejar entrar" principal, y "Aprobar sin abrir" con "Rechazar" lado a lado debajo', async () => {
+    servePending()
+    renderDetail()
+
+    const open = await screen.findByRole('button', { name: 'Dejar entrar' })
+    const approveOnly = screen.getByRole('button', { name: 'Aprobar sin abrir' })
+    const deny = screen.getByRole('button', { name: 'Rechazar' })
+    expect(screen.getByText('"Aprobar sin abrir" deja el paso como permitido, pero no mueve el portón.')).toBeInTheDocument()
+    expect(open.compareDocumentPosition(approveOnly) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(approveOnly.parentElement).toBe(deny.parentElement)
+    expect(open.parentElement).not.toBe(approveOnly.parentElement)
+  })
+
+  it('"Aprobar sin abrir" envía openGate: false, avisa y no muestra avisos de portón', async () => {
+    const user = userEvent.setup()
+    servePending()
+    http.patch.mockResolvedValue({ data: { decision: 'approved', gate: null } })
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Aprobar sin abrir' }))
+
+    await waitFor(() =>
+      expect(http.patch).toHaveBeenCalledWith(`/detections/pending/${ID}/respond`, {
+        decision: 'approved',
+        response: 'Aprobado desde trazabilidad',
+        openGate: false,
+      }),
+    )
+    await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Paso aprobado, sin abrir el portón'))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('"Dejar entrar" y "Rechazar" no envían openGate', async () => {
+    const user = userEvent.setup()
+    servePending()
+    http.patch.mockResolvedValue({ data: { decision: 'approved', gate: { opened: true, modules: 1 } } })
+    const first = renderDetail()
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+    await waitFor(() => expect(http.patch).toHaveBeenCalledTimes(1))
+    expect(Object.keys(http.patch.mock.calls[0][1] as object)).not.toContain('openGate')
+    first.unmount()
+
+    http.patch.mockClear()
+    renderDetail()
+    await user.click(await screen.findByRole('button', { name: 'Rechazar' }))
+    await waitFor(() => expect(http.patch).toHaveBeenCalledTimes(1))
+    expect(Object.keys(http.patch.mock.calls[0][1] as object)).not.toContain('openGate')
+  })
+
+  it('mientras responde dice "Aprobando…" y bloquea los otros dos', async () => {
+    const user = userEvent.setup()
+    servePending()
+    http.patch.mockReturnValue(new Promise(() => undefined))
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Aprobar sin abrir' }))
+
+    expect(await screen.findByRole('button', { name: 'Aprobando…' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Dejar entrar' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Rechazar' })).toBeDisabled()
+  })
+
+  it('409 y vencido al aprobar sin abrir se comportan como siempre', async () => {
+    const user = userEvent.setup()
+    servePending()
+    http.patch.mockRejectedValueOnce(axiosError(409, 'Ya respondida'))
+    renderDetail()
+    await user.click(await screen.findByRole('button', { name: 'Aprobar sin abrir' }))
+    await waitFor(() => expect(toastMock.info).toHaveBeenCalledWith(expect.stringContaining('Otra persona ya respondió')))
+
+    http.patch.mockRejectedValueOnce(axiosError(400, 'Expirada'))
+    await user.click(screen.getByRole('button', { name: 'Aprobar sin abrir' }))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('El aviso venció: ya no se puede aprobar ni rechazar.'))
+    expect(toastMock.success).not.toHaveBeenCalled()
+  })
+
+  it('403 al dejar entrar: mensaje claro y siguen disponibles las otras dos acciones', async () => {
+    const user = userEvent.setup()
+    servePending()
+    http.patch.mockRejectedValue(axiosError(403, ''))
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+
+    await waitFor(() =>
+      expect(toastMock.error).toHaveBeenCalledWith('Tu cuenta no puede abrir el portón. Puedes aprobar sin abrir o rechazar el ingreso.'),
+    )
+    expect(screen.getByRole('button', { name: 'Aprobar sin abrir' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Rechazar' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Dejar entrar' })).toBeEnabled()
   })
 })

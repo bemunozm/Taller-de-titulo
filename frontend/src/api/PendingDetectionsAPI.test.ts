@@ -104,3 +104,25 @@ describe('respondToPendingDetection: 403 sin permiso de apertura', () => {
     })
   })
 })
+
+describe('respondToPendingDetection: openGate', () => {
+  it('con openGate: false al aprobar lo envía en el cuerpo', async () => {
+    apiMock.patch.mockResolvedValueOnce({ data: { decision: 'approved', gate: null } })
+
+    await respondToPendingDetection(ATTEMPT_ID, 'approved', 'Aprobado', { openGate: false })
+
+    expect(apiMock.patch.mock.calls[0][1]).toEqual({ decision: 'approved', response: 'Aprobado', openGate: false })
+  })
+
+  it.each([
+    ['sin opciones', 'approved', undefined],
+    ['openGate true', 'approved', { openGate: true }],
+    ['rechazar aunque se pida openGate: false', 'denied', { openGate: false }],
+  ] as const)('%s: el campo no viaja', async (_label, decision, options) => {
+    apiMock.patch.mockResolvedValueOnce({ data: {} })
+
+    await respondToPendingDetection(ATTEMPT_ID, decision, 'x', options)
+
+    expect(Object.keys(apiMock.patch.mock.calls[0][1] as object)).not.toContain('openGate')
+  })
+})

@@ -4,7 +4,8 @@ import { toast } from 'react-toastify'
 import { Dialog, DialogActions, DialogBody, DialogDescription, DialogTitle } from '@/components/ui/Dialog'
 import { AuthenticatedImage } from '@/components/media/AuthenticatedImage'
 import { GateOutcomeNotice, GATE_OPENING_MESSAGE } from '@/components/GateOutcomeNotice'
-import { PRIMARY_BUTTON, SECONDARY_BUTTON } from '@/components/traceability/traceButtons'
+import { PendingResponseButtons, type PendingResponseAction } from '@/components/PendingResponseButtons'
+import { PRIMARY_BUTTON } from '@/components/traceability/traceButtons'
 import { plateFramePath } from '@/helpers/mediaPaths'
 import { useNotifications } from '@/hooks/useNotifications'
 import { useNow } from '@/hooks/useNow'
@@ -16,8 +17,8 @@ import {
   ClockIcon,
   CameraIcon,
   ExclamationTriangleIcon,
-  LockOpenIcon,
   ShieldExclamationIcon,
+  XMarkIcon,
 } from '@heroicons/react/24/outline'
 
 /** Texto cuando el aviso no trae el motivo. */
@@ -86,7 +87,7 @@ export function UnknownVehicleApprovalDialog() {
   const [isOpen, setIsOpen] = useState(false)
   const [detectionData, setDetectionData] = useState<PendingDetectionData | null>(null)
   const [isProcessing, setIsProcessing] = useState(false)
-  const [processingDecision, setProcessingDecision] = useState<'approved' | 'denied' | null>(null)
+  const [processingDecision, setProcessingDecision] = useState<PendingResponseAction | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [sessionStatus, setSessionStatus] = useState<{ active: boolean; reason?: string } | null>(null)
   // Se llena solo cuando se aprobó y el portón no respondió: el diálogo se queda abierto con el aviso.
@@ -182,8 +183,9 @@ export function UnknownVehicleApprovalDialog() {
     }
   }
 
-  const respond = async (decision: 'approved' | 'denied') => {
+  const respond = async (action: PendingResponseAction) => {
     if (!detectionData) return
+    const decision = action === 'deny' ? 'denied' : 'approved'
 
     // Verificar que la detección esté activa
     if (!sessionStatus?.active) {
@@ -192,7 +194,7 @@ export function UnknownVehicleApprovalDialog() {
     }
 
     setIsProcessing(true)
-    setProcessingDecision(decision)
+    setProcessingDecision(action)
     setError(null)
 
     // Marcar leída es secundario: si falla, no cambia el resultado que ya devolvió el servidor.
@@ -208,11 +210,12 @@ export function UnknownVehicleApprovalDialog() {
       const result = await PendingDetectionsAPI.respondToPendingDetection(
         detectionData.attemptId,
         decision,
-        decision === 'approved' ? 'Aprobado manualmente por conserje' : 'Rechazado manualmente por conserje'
+        decision === 'approved' ? 'Aprobado manualmente por conserje' : 'Rechazado manualmente por conserje',
+        { openGate: action !== 'approve-only' }
       )
 
       // Primero el resultado de la apertura: es lo que la persona necesita ver.
-      if (decision === 'approved' && result.gate !== null && !result.gate.opened) {
+      if (action === 'open' && result.gate !== null && !result.gate.opened) {
         // El portón no respondió: el diálogo NO se cierra. El aviso queda a la vista hasta que
         // la persona lo vea y pulse "Entendido", así no se pierde como un toast que desaparece.
         setGateNotDelivered(true)
@@ -220,8 +223,9 @@ export function UnknownVehicleApprovalDialog() {
         setSessionStatus({ active: false, reason: 'Ya respondiste este aviso.' })
         await markNotificationRead()
       } else {
-        if (decision === 'approved' && result.gate?.opened) toast.success(GATE_OPENING_MESSAGE)
-        else if (decision === 'approved') toast.success('Paso aprobado')
+        if (action === 'open' && result.gate?.opened) toast.success(GATE_OPENING_MESSAGE)
+        else if (action === 'approve-only') toast.success('Paso aprobado, sin abrir el portón')
+        else if (action === 'open') toast.success('Paso aprobado')
         // Cerrar y limpiar
         closeModal()
         await markNotificationRead()
@@ -237,7 +241,7 @@ export function UnknownVehicleApprovalDialog() {
         setSessionStatus({ active: false, reason: message })
         await markNotificationRead()
       }
-      // Un 403 (sin permiso para abrir el portón) no marca la notificación ni bloquea "Rechazar".
+      // Un 403 (sin permiso para abrir el portón) no marca la notificación: "Aprobar sin abrir" y "Rechazar" siguen disponibles.
       setError(message)
     } finally {
       setIsProcessing(false)
@@ -247,8 +251,6 @@ export function UnknownVehicleApprovalDialog() {
     }
   }
 
-  const handleApprove = () => respond('approved')
-  const handleReject = () => respond('denied')
 
   const closeModal = () => {
     setIsOpen(false)
@@ -281,7 +283,8 @@ export function UnknownVehicleApprovalDialog() {
 
   return (
     <Dialog open={isOpen} onClose={handleClose}>
-      <DialogTitle className="flex items-center gap-3">
+      <div className="flex items-start gap-3">
+      <DialogTitle className="flex min-w-0 flex-1 items-center gap-3">
         <div className="flex size-12 items-center justify-center rounded-full bg-danger/13">
           <ShieldExclamationIcon aria-hidden="true" className="size-6 text-danger" />
         </div>
@@ -295,6 +298,19 @@ export function UnknownVehicleApprovalDialog() {
           </div>
         </div>
       </DialogTitle>
+      {/* Salir sin decidir: la X (o Escape y el fondo). Con el aviso del portón solo cierra "Entendido". */}
+      {!gateNotDelivered && (
+        <button
+          type="button"
+          onClick={handleClose}
+          disabled={isProcessing}
+          aria-label="Cerrar sin responder"
+          className="-mt-1 -mr-2 inline-flex size-11 shrink-0 items-center justify-center rounded-xl text-fg-muted transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50 motion-reduce:transition-none pointer-fine:hover:bg-surface-2"
+        >
+          <XMarkIcon aria-hidden="true" className="size-5" />
+        </button>
+      )}
+      </div>
 
       <DialogDescription>
         {detectionData.reason}
@@ -384,26 +400,23 @@ export function UnknownVehicleApprovalDialog() {
         </div>
       </DialogBody>
 
-      <DialogActions>
-        {gateNotDelivered ? (
+      {gateNotDelivered ? (
+        <DialogActions>
           <button ref={understoodButtonRef} type="button" className={PRIMARY_BUTTON} onClick={closeModal}>
             Entendido
           </button>
-        ) : (
-          <>
-            <button type="button" className={SECONDARY_BUTTON} onClick={handleClose} disabled={isProcessing}>
-              Cancelar
-            </button>
-            <button type="button" className={SECONDARY_BUTTON} onClick={handleReject} disabled={decisionLocked}>
-              {processingDecision === 'denied' ? 'Rechazando…' : 'Rechazar'}
-            </button>
-            <button type="button" className={PRIMARY_BUTTON} onClick={handleApprove} disabled={decisionLocked}>
-              <LockOpenIcon aria-hidden="true" className="size-5 shrink-0" />
-              {processingDecision === 'approved' ? 'Abriendo…' : 'Dejar entrar'}
-            </button>
-          </>
-        )}
-      </DialogActions>
+        </DialogActions>
+      ) : (
+        <div className="mt-6">
+          <PendingResponseButtons
+            pending={processingDecision}
+            disabled={decisionLocked}
+            onOpen={() => respond('open')}
+            onApproveOnly={() => respond('approve-only')}
+            onDeny={() => respond('deny')}
+          />
+        </div>
+      )}
     </Dialog>
   )
 }

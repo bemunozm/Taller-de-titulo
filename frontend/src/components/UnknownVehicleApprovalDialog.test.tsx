@@ -276,7 +276,7 @@ describe('UnknownVehicleApprovalDialog: al rechazar', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Rechazar' })).not.toBeInTheDocument())
     expect(toastMock.success).not.toHaveBeenCalled()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.queryByText(/portón/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Orden enviada|sin abrir el portón|no respondió/)).not.toBeInTheDocument()
   })
 
   it('ignora un gate que llegara en el rechazo', async () => {
@@ -398,7 +398,7 @@ describe('UnknownVehicleApprovalDialog: casos del servidor al aprobar', () => {
     await clickWhenReady('Dejar entrar')
 
     expect(
-      await screen.findByText('Tu cuenta no puede abrir el portón. Pídele a la administración que lo apruebe o rechaza el ingreso.'),
+      await screen.findByText('Tu cuenta no puede abrir el portón. Puedes aprobar sin abrir o rechazar el ingreso.'),
     ).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Rechazar' })).toBeEnabled()
   })
@@ -424,5 +424,133 @@ describe('UnknownVehicleApprovalDialog: reloj', () => {
 
     expect(spy).not.toHaveBeenCalled()
     spy.mockRestore()
+  })
+})
+
+describe('UnknownVehicleApprovalDialog: aprobar sin abrir', () => {
+  it('tres acciones: "Dejar entrar" principal con su línea y las dos secundarias debajo; sin "Cancelar"', async () => {
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    const open = await screen.findByRole('button', { name: 'Dejar entrar' })
+    const approveOnly = screen.getByRole('button', { name: 'Aprobar sin abrir' })
+    const deny = screen.getByRole('button', { name: 'Rechazar' })
+    expect(screen.queryByRole('button', { name: 'Cancelar' })).not.toBeInTheDocument()
+    expect(screen.getByText('"Aprobar sin abrir" deja el paso como permitido, pero no mueve el portón.')).toBeInTheDocument()
+    // Jerarquía: la principal va primero en el orden de lectura y las secundarias comparten fila debajo.
+    expect(open.compareDocumentPosition(approveOnly) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(approveOnly.compareDocumentPosition(deny) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(approveOnly.parentElement).toBe(deny.parentElement)
+    expect(open.parentElement).not.toBe(approveOnly.parentElement)
+  })
+
+  it('"Aprobar sin abrir" envía openGate: false, avisa y cierra sin ningún aviso de portón', async () => {
+    apiMock.patch.mockResolvedValueOnce({ data: { decision: 'approved', gate: null } })
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    await clickWhenReady('Aprobar sin abrir')
+
+    await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Paso aprobado, sin abrir el portón'))
+    expect(apiMock.patch).toHaveBeenCalledWith(`/detections/pending/${ATTEMPT_ID}/respond`, {
+      decision: 'approved',
+      response: 'Aprobado manualmente por conserje',
+      openGate: false,
+    })
+    expect(notificationsState.markAsRead).toHaveBeenCalledWith(NOTIFICATION_ID)
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Aprobar sin abrir' })).not.toBeInTheDocument())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('"Dejar entrar" y "Rechazar" no envían el campo openGate', async () => {
+    apiMock.patch.mockResolvedValue({ data: { decision: 'approved', gate: { opened: true, modules: 1 } } })
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    await clickWhenReady('Dejar entrar')
+
+    await waitFor(() => expect(apiMock.patch).toHaveBeenCalled())
+    expect(apiMock.patch.mock.calls[0][1]).not.toHaveProperty('openGate')
+    apiMock.patch.mockReset()
+  })
+
+  it('"Rechazar" no envía openGate', async () => {
+    apiMock.patch.mockResolvedValueOnce({ data: { decision: 'denied' } })
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    await clickWhenReady('Rechazar')
+
+    await waitFor(() => expect(apiMock.patch).toHaveBeenCalled())
+    expect(Object.keys(apiMock.patch.mock.calls[0][1] as object)).not.toContain('openGate')
+  })
+
+  it('mientras responde dice "Aprobando…" y bloquea los otros dos', async () => {
+    apiMock.patch.mockReturnValueOnce(new Promise(() => undefined))
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    await clickWhenReady('Aprobar sin abrir')
+
+    expect(await screen.findByRole('button', { name: 'Aprobando…' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Dejar entrar' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Rechazar' })).toBeDisabled()
+  })
+
+  it('409 y vencido al aprobar sin abrir: muestran su mensaje y no hablan del portón', async () => {
+    apiMock.patch.mockRejectedValueOnce(httpError(409, { message: 'Conflict' }))
+    const first = renderWithProviders(<UnknownVehicleApprovalDialog />)
+    await clickWhenReady('Aprobar sin abrir')
+    expect((await screen.findAllByText(PENDING_ALREADY_RESPONDED_MESSAGE)).length).toBeGreaterThan(0)
+    expect(toastMock.success).not.toHaveBeenCalled()
+    first.unmount()
+
+    notificationsState.notifications = [unknownVehicleNotification({}, 'notif-expired')]
+    apiMock.patch.mockRejectedValueOnce(httpError(400, { message: 'La detección expiró' }))
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+    await clickWhenReady('Aprobar sin abrir')
+    expect(await screen.findByText('La detección expiró')).toBeInTheDocument()
+    expect(screen.queryByText(GATE_NOT_RESPONDING_MESSAGE)).not.toBeInTheDocument()
+  })
+
+  it('403 al dejar entrar: mensaje claro y siguen disponibles "Aprobar sin abrir" y "Rechazar"', async () => {
+    apiMock.patch.mockRejectedValueOnce(httpError(403, {}))
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    await clickWhenReady('Dejar entrar')
+
+    expect(
+      await screen.findByText('Tu cuenta no puede abrir el portón. Puedes aprobar sin abrir o rechazar el ingreso.'),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Aprobar sin abrir' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Rechazar' })).toBeEnabled()
+    expect(notificationsState.markAsRead).not.toHaveBeenCalled()
+  })
+
+  it('se puede salir sin decidir con la X', async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+    await screen.findByRole('button', { name: 'Dejar entrar' })
+
+    await user.click(screen.getByRole('button', { name: 'Cerrar sin responder' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Dejar entrar' })).not.toBeInTheDocument())
+    expect(apiMock.patch).not.toHaveBeenCalled()
+  })
+
+  it('Escape cierra sin decidir', async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+    await screen.findByRole('button', { name: 'Dejar entrar' })
+
+    await user.keyboard('{Escape}')
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Dejar entrar' })).not.toBeInTheDocument())
+    expect(apiMock.patch).not.toHaveBeenCalled()
+  })
+
+  it('con el aviso del portón sin respuesta no hay X: solo "Entendido"', async () => {
+    apiMock.patch.mockResolvedValueOnce({ data: { decision: 'approved', gate: { opened: false, modules: 0 } } })
+    renderWithProviders(<UnknownVehicleApprovalDialog />)
+
+    await clickWhenReady('Dejar entrar')
+
+    await screen.findByRole('alert')
+    expect(screen.queryByRole('button', { name: 'Cerrar sin responder' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Aprobar sin abrir' })).not.toBeInTheDocument()
   })
 })
