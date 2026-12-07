@@ -33,6 +33,9 @@ export function PassageRoute({ passage }: PassageRouteProps) {
                   {getPassageDirectionLabel(sighting.direction)}, {getDirectionSourceLabel(sighting.directionSource)}
                 </small>
               ) : null}
+              {sighting.accessSkippedReason ? (
+                <small className="block text-xs text-fg-muted">{sighting.accessSkippedReason}</small>
+              ) : null}
             </span>
           </li>
         ))}

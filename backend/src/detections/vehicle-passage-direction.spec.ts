@@ -1,5 +1,7 @@
 import {
   canSplitPassage,
+  contradictsFixedDirection,
+  directionMismatchReason,
   methodForDirection,
   readDirection,
   shouldUpgradeDirection,
@@ -298,5 +300,50 @@ describe('vehicle-passage-direction', () => {
         'Patente - Entrada',
       );
     });
+  });
+});
+
+describe('contradictsFixedDirection', () => {
+  it('pasada contraria medida por línea, movimiento o cámara de otra -> bloquea', () => {
+    for (const source of ['line', 'motion', 'camera'] as const) {
+      expect(contradictsFixedDirection('exit', reading('entry', source))).toBe(
+        true,
+      );
+      expect(contradictsFixedDirection('entry', reading('exit', source))).toBe(
+        true,
+      );
+    }
+  });
+
+  it('misma dirección, desconocida o sin sentido fijo -> no bloquea', () => {
+    expect(contradictsFixedDirection('exit', reading('exit', 'line'))).toBe(
+      false,
+    );
+    expect(contradictsFixedDirection('exit', reading('unknown', 'none'))).toBe(
+      false,
+    );
+    expect(contradictsFixedDirection(null, reading('entry', 'line'))).toBe(
+      false,
+    );
+  });
+
+  it('width (la fuente más débil) no bloquea una salida real', () => {
+    expect(contradictsFixedDirection('exit', reading('entry', 'width'))).toBe(
+      false,
+    );
+    expect(contradictsFixedDirection('exit', reading('entry', 'none'))).toBe(
+      false,
+    );
+  });
+});
+
+describe('directionMismatchReason', () => {
+  it('dice por qué la cámara solo registró', () => {
+    expect(directionMismatchReason('exit')).toContain(
+      'Cámara de salida: el vehículo venía entrando',
+    );
+    expect(directionMismatchReason('entry')).toContain(
+      'Cámara de entrada: el vehículo venía saliendo',
+    );
   });
 });

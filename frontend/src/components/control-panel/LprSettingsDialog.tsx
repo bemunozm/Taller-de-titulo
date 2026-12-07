@@ -298,6 +298,16 @@ function LprSettingsForm({ camera, initial, canEdit, onClose }: LprSettingsFormP
                 Sentido por defecto de esta cámara. Si dibujas una línea de dirección, la línea manda y este valor solo
                 se usa cuando la línea no alcanza a determinar el sentido. "Ambas" lo infiere por el movimiento.
               </Description>
+              {action === 'access' && (cameraRole === 'entry' || cameraRole === 'exit') && (
+                <p
+                  role="status"
+                  className="mt-2 rounded-lg bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-400"
+                >
+                  {cameraRole === 'exit'
+                    ? 'Como esta cámara abre el portón, con "Salida" solo abre para vehículos que van saliendo. Si otra cámara ya vio al vehículo entrando, la lectura solo se registra: no abre ni consulta al conserje. Limitación: un vehículo que entra y vuelve a salir en cerca de un minuto solo queda registrado en su salida.'
+                    : 'Como esta cámara abre el portón, con "Entrada" solo abre para vehículos que van entrando. Si otra cámara ya vio al vehículo saliendo, la lectura solo se registra: no abre ni consulta al conserje. Limitación: un vehículo que sale y vuelve a entrar en cerca de un minuto solo queda registrado en su entrada.'}
+                </p>
+              )}
             </Field>
           </div>
 

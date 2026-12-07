@@ -626,6 +626,180 @@ describe('DetectionsService — pasadas', () => {
     });
   });
 
+  describe('cámara de acceso con sentido fijo', () => {
+    const exitCamera = {
+      action: 'access',
+      direction: 'exit',
+      directionLine: LINE,
+    } as const;
+
+    /** `claim` real devolvería esto: el líder de una pasada cuya dirección sale de otra fuente. */
+    function claimOfPassage(
+      direction: 'entry' | 'exit',
+      directionSource: 'line' | 'camera',
+      decidesAccess: boolean,
+    ): void {
+      passages.claim.mockImplementation((detection) =>
+        Promise.resolve({
+          kind: 'leader',
+          promoted: false,
+          detection: { ...detection, id: 'det-4', createdAt: new Date() },
+          passage: {
+            id: 'passage-5',
+            organizationId: ORG,
+            plate: 'ABCD12',
+            direction,
+            directionSource,
+            firstSeenAt: new Date(),
+            lastSeenAt: new Date(),
+            sightingCount: 2,
+            decidesAccess,
+            leaderToken: 'token-1',
+            methodFollowsDirection: false,
+          } as VehiclePassage,
+        }),
+      );
+    }
+
+    it('informa su sentido fijo al reclamar la pasada', async () => {
+      camera.lprSettings = { action: 'access', direction: 'exit' };
+      await service.createDetection(dto(), ORG);
+
+      expect(passages.claim.mock.calls[0][2]).toEqual({
+        decidesAccess: true,
+        fixedDirection: 'exit',
+      });
+    });
+
+    it.each(['both', undefined] as const)(
+      'direction %s: no informa sentido fijo (comportamiento previo)',
+      async (direction) => {
+        camera.lprSettings = { action: 'access', direction };
+        await service.createDetection(dto(), ORG);
+
+        expect(passages.claim.mock.calls[0][2]).toEqual({
+          decidesAccess: true,
+        });
+      },
+    );
+
+    it('salida normal (la pasada va en su sentido): abre como siempre', async () => {
+      camera.lprSettings = exitCamera;
+
+      const result = await service.createDetection(
+        dto({ direction: 'exit', direction_source: 'camera' }),
+        ORG,
+      );
+
+      expect(hub.sendDoorOpen).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ attempt: { decision: 'Permitido' } });
+    });
+
+    it('INCIDENTE: pasada de entrada por línea de otra cámara -> cámara de salida registra, NO abre ni consulta ni notifica', async () => {
+      camera.lprSettings = exitCamera;
+      claimOfPassage('entry', 'line', false);
+      vehiclesService.findByPlate.mockResolvedValue(null);
+
+      const result = await service.createDetection(
+        dto({ direction: 'exit', direction_source: 'camera' }),
+        ORG,
+      );
+
+      expect(hub.sendDoorOpen).not.toHaveBeenCalled();
+      expect(notifications.notifyByRoleForOrganization).not.toHaveBeenCalled();
+      expect(notifications.create).not.toHaveBeenCalled();
+      expect(vehiclesService.findByPlate).not.toHaveBeenCalled();
+      expect(visits.validateAccess).not.toHaveBeenCalled();
+      expect(visits.checkIn).not.toHaveBeenCalled();
+      expect(visits.checkOut).not.toHaveBeenCalled();
+      expect(passages.saveAttempt).toHaveBeenCalledTimes(1);
+      const [attempt, , options] = passages.saveAttempt.mock.calls[0];
+      expect(attempt).toMatchObject({
+        decision: 'Registrado',
+        reason: expect.stringContaining(
+          'Cámara de salida: el vehículo venía entrando',
+        ) as string,
+        method: 'Patente - Entrada',
+      });
+      expect(options.decidesAccess).toBe(false);
+      expect(passages.release).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        deduplicated: false,
+        passage: { id: 'passage-5', direction: 'entry' },
+      });
+    });
+
+    it('patente desconocida que entra: sin solicitud de aprobación al conserje', async () => {
+      camera.lprSettings = exitCamera;
+      claimOfPassage('entry', 'line', false);
+      vehiclesService.findByPlate.mockResolvedValue(null);
+      visits.validateAccess.mockResolvedValue({ valid: false, message: 'no' });
+
+      await service.createDetection(dto(), ORG);
+
+      expect(notifications.notifyByRoleForOrganization).not.toHaveBeenCalled();
+      expect(attemptsRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({ decision: 'Registrado' }),
+      );
+    });
+
+    it('cámara de entrada simétrica: pasada de salida -> registra sin abrir', async () => {
+      camera.lprSettings = { action: 'access', direction: 'entry' };
+      claimOfPassage('exit', 'line', false);
+
+      await service.createDetection(dto(), ORG);
+
+      expect(hub.sendDoorOpen).not.toHaveBeenCalled();
+      expect(attemptsRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          decision: 'Registrado',
+          reason: expect.stringContaining('Cámara de entrada') as string,
+        }),
+      );
+    });
+
+    it('pasada nueva cuya propia línea mide el sentido contrario: su medición no la bloquea, decide y abre', async () => {
+      camera.lprSettings = exitCamera;
+
+      const result = await service.createDetection(
+        dto({ direction: 'entry', direction_source: 'line' }),
+        ORG,
+      );
+
+      expect(hub.sendDoorOpen).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ attempt: { decision: 'Permitido' } });
+    });
+
+    it('lectura que es evidencia (sighting) de la pasada: no crea intento ni abre', async () => {
+      camera.lprSettings = exitCamera;
+      passages.claim.mockImplementation((detection) =>
+        Promise.resolve({
+          kind: 'sighting',
+          detection: {
+            ...detection,
+            id: 'det-5',
+            meta: { access_skipped_reason: 'Cámara de salida: ...' },
+          },
+          passage: {
+            id: 'passage-5',
+            direction: 'entry',
+            directionSource: 'line',
+            firstSeenAt: new Date(),
+            lastSeenAt: new Date(),
+            sightingCount: 2,
+          } as VehiclePassage,
+          attempt: { id: 'att-1', decision: 'Registrado' } as AccessAttempt,
+        }),
+      );
+
+      const result = await service.createDetection(dto(), ORG);
+
+      expect(result).toMatchObject({ deduplicated: true });
+      expect(passages.saveAttempt).not.toHaveBeenCalled();
+      expect(hub.sendDoorOpen).not.toHaveBeenCalled();
+    });
+  });
+
   describe('listAttempts', () => {
     it('withPassages:false no consulta pasadas y deja passage en null', async () => {
       const rows = [{ id: 'att-1', passageId: 'passage-1' }] as AccessAttempt[];

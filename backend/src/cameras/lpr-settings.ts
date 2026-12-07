@@ -91,3 +91,16 @@ export function isRegisterOnly(settings: unknown): boolean {
   }
   return (settings as { action?: unknown }).action !== 'access';
 }
+
+/**
+ * Sentido fijo de una cámara de ACCESO: `entry`/`exit` solo si la cámara
+ * decide acceso y lo configuró explícitamente. `both`, ausente, valor corrupto
+ * o una cámara de solo registro -> `null` (sin restricción de sentido).
+ */
+export function fixedAccessDirection(
+  settings: unknown,
+): 'entry' | 'exit' | null {
+  if (isRegisterOnly(settings)) return null;
+  const direction = (settings as { direction?: unknown }).direction;
+  return direction === 'entry' || direction === 'exit' ? direction : null;
+}

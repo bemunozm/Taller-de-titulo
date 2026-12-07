@@ -100,4 +100,17 @@ describe('avistamientos', () => {
     expect(sighting).toMatchObject({ hasCrop: false, hasFrame: false })
     expect(sighting).not.toHaveProperty('full_frame_path')
   })
+
+  it('conserva el motivo por el que una cámara de acceso no decidió la lectura; sin él queda vacío', () => {
+    const passage = parseAttemptPassage({
+      ...RAW_PASSAGE,
+      sightings: [
+        { ...RAW_PASSAGE.sightings[0], accessSkippedReason: 'Cámara de salida: el vehículo venía entrando' },
+        RAW_PASSAGE.sightings[1],
+      ],
+    })
+
+    expect(passage?.sightings[0].accessSkippedReason).toBe('Cámara de salida: el vehículo venía entrando')
+    expect(passage?.sightings[1].accessSkippedReason).toBeFalsy()
+  })
 })
