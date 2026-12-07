@@ -1,6 +1,6 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccessAttempt } from '@/api/DetectionsAPI'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { axiosError, IMAGE_ROUTE, makeAttempt, routeGet, type Route } from '@/test/traceFixtures'
@@ -52,7 +52,7 @@ describe('VehicleDetail: resultado', () => {
     expect(within(panel).getByText('Portón principal', { selector: 'dd' })).toBeInTheDocument()
     expect(within(panel).getByText('Sábado 5 de diciembre, 18:04:12')).toBeInTheDocument()
     expect(within(panel).getByText('Camila Rojas')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Aprobar' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dejar entrar' })).not.toBeInTheDocument()
   })
 
   it('tiene lectura letra por letra, recorrido y la foto ampliable', async () => {
@@ -130,33 +130,141 @@ describe('VehicleDetail: por aprobar', () => {
   const pending = (overrides: Partial<AccessAttempt> = {}) =>
     makeAttempt({ decision: 'Pendiente', residente: null, expiresAt: inMinutes(3.2), ...overrides })
 
-  it('cuenta regresiva y las dos acciones: Rechazar y Aprobar, sin "Dejar entrar"', async () => {
+  it('cuenta regresiva y las dos acciones: Rechazar y Dejar entrar, sin "Aprobar" ni la nota del portón', async () => {
     serve(pending())
     renderDetail()
 
     expect(await screen.findByRole('heading', { name: 'Espera en la entrada' })).toBeInTheDocument()
     expect(screen.getByText(/Quedan 3:(1[0-9]|0[0-9]|20) para responder/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Rechazar' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Aprobar' })).toBeInTheDocument()
-    expect(screen.queryByText(/Dejar entrar/)).not.toBeInTheDocument()
-    expect(screen.getByText('Aprobar deja el paso como permitido, pero no abre el portón. Para abrir, usa el botón Abrir.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Dejar entrar' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Aprobar' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/no abre el portón/)).not.toBeInTheDocument()
+    expect(screen.getByText('Si nadie responde a tiempo, queda como "Sin respuesta".')).toBeInTheDocument()
   })
 
-  it('Aprobar envía la decisión y avisa', async () => {
-    const user = userEvent.setup()
-    serve(pending())
-    http.patch.mockResolvedValue({ data: {} })
+  it('el plazo mostrado sale del expiresAt del servidor, no de una constante', async () => {
+    serve(pending({ expiresAt: inMinutes(1.5) }))
     renderDetail()
 
-    await user.click(await screen.findByRole('button', { name: 'Aprobar' }))
+    expect(await screen.findByText(/Quedan 1:(2[0-9]|30) para responder/)).toBeInTheDocument()
+    expect(screen.queryByText(/5 minutos/)).not.toBeInTheDocument()
+  })
 
-    await waitFor(() =>
-      expect(http.patch).toHaveBeenCalledWith(`/detections/pending/${ID}/respond`, {
-        decision: 'approved',
-        response: 'Aprobado desde trazabilidad',
-      }),
-    )
-    await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Paso aprobado'))
+  describe('cámara que pidió la aprobación', () => {
+    it('con requestedByCamera, esa cámara manda sobre la de la lectura', async () => {
+      serve(pending({ requestedByCamera: { id: 'cam-7', name: 'Acceso vehicular' } }))
+      renderDetail()
+
+      expect(await screen.findByText('Pidió aprobación: Acceso vehicular')).toBeInTheDocument()
+      expect(screen.queryByText('Pidió aprobación: Portón principal')).not.toBeInTheDocument()
+    })
+
+    it('sin requestedByCamera usa la cámara de la lectura', async () => {
+      serve(pending())
+      renderDetail()
+
+      expect(await screen.findByText('Pidió aprobación: Portón principal')).toBeInTheDocument()
+    })
+
+    it('requestedByCamera sin nombre cae a la cámara de la lectura', async () => {
+      serve(pending({ requestedByCamera: { id: 'cam-7', name: null } }))
+      renderDetail()
+
+      expect(await screen.findByText('Pidió aprobación: Portón principal')).toBeInTheDocument()
+    })
+
+    it('sin ningún dato de cámara no muestra la línea', async () => {
+      const base = pending()
+      serve({ ...base, requestedByCamera: null, detection: { ...base.detection, cameraName: null } })
+      renderDetail()
+
+      await screen.findByRole('heading', { name: 'Espera en la entrada' })
+      expect(screen.queryByText(/Pidió aprobación/)).not.toBeInTheDocument()
+    })
+
+    it('un paso que ya no está pendiente no muestra la línea', async () => {
+      serve(makeAttempt({ requestedByCamera: { id: 'cam-7', name: 'Acceso vehicular' } }))
+      renderDetail()
+
+      await screen.findByRole('heading', { name: 'Entró a las 18:04' })
+      expect(screen.queryByText(/Pidió aprobación/)).not.toBeInTheDocument()
+    })
+  })
+
+  describe('al dejar entrar', () => {
+    /** El servidor pasa el paso a "Permitido" en cuanto responde; las consultas siguientes lo ven así. */
+    function serveUntilApproved(gate?: unknown) {
+      let current: AccessAttempt = pending()
+      serve(new Error('reemplazado'))
+      http.get.mockImplementation(routeGet([[`/detections/plates/attempts/${ID}`, () => current], IMAGE_ROUTE]))
+      http.patch.mockImplementation(async () => {
+        current = makeAttempt({ decision: 'Permitido', method: 'Manual - Conserje', residente: null, expiresAt: null })
+        return { data: gate === undefined ? { decision: 'approved' } : { decision: 'approved', gate } }
+      })
+    }
+
+    it('envía la decisión; sin dato del portón (servidor anterior) solo dice "Paso aprobado"', async () => {
+      const user = userEvent.setup()
+      serve(pending())
+      http.patch.mockResolvedValue({ data: {} })
+      renderDetail()
+
+      await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+
+      await waitFor(() =>
+        expect(http.patch).toHaveBeenCalledWith(`/detections/pending/${ID}/respond`, {
+          decision: 'approved',
+          response: 'Aprobado desde trazabilidad',
+        }),
+      )
+      await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Paso aprobado'))
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.queryByText('Orden enviada al portón')).not.toBeInTheDocument()
+    })
+
+    it('con gate.opened: confirma "Orden enviada al portón" y se queda aunque el paso ya no esté pendiente', async () => {
+      const user = userEvent.setup()
+      serveUntilApproved({ opened: true, modules: 1 })
+      renderDetail()
+
+      await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+
+      expect(await screen.findByRole('status')).toHaveTextContent('Orden enviada al portón')
+      await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Orden enviada al portón'))
+      // El panel ya pasó a Permitido (sin botones) y la confirmación sigue ahí.
+      expect(await screen.findByRole('heading', { name: 'Entró a las 18:04' })).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Dejar entrar' })).not.toBeInTheDocument()
+      expect(screen.getByRole('status')).toHaveTextContent('Orden enviada al portón')
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+
+    it('con gate.opened en falso: alerta persistente en el panel, no solo un toast', async () => {
+      const user = userEvent.setup()
+      serveUntilApproved({ opened: false, modules: 0 })
+      renderDetail()
+
+      await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('Aprobado, pero el portón no respondió. Ábrelo con el botón Abrir.')
+      // No es un toast que desaparece: el paso ya quedó permitido y el aviso sigue a la vista.
+      expect(await screen.findByRole('heading', { name: 'Entró a las 18:04' })).toBeInTheDocument()
+      expect(screen.getByRole('alert')).toHaveTextContent('el portón no respondió')
+      expect(toastMock.success).not.toHaveBeenCalled()
+      expect(toastMock.error).not.toHaveBeenCalled()
+    })
+
+    it('gate con forma inesperada se trata como sin dato del portón', async () => {
+      const user = userEvent.setup()
+      serveUntilApproved({ opened: 'sí' })
+      renderDetail()
+
+      await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+
+      await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Paso aprobado'))
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
   })
 
   it('Rechazar envía la decisión contraria', async () => {
@@ -171,6 +279,10 @@ describe('VehicleDetail: por aprobar', () => {
       expect(http.patch).toHaveBeenCalledWith(`/detections/pending/${ID}/respond`, expect.objectContaining({ decision: 'denied' })),
     )
     await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Paso rechazado'))
+    // Rechazar no abre nada: ni confirmación ni alerta del portón.
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Orden enviada al portón|el portón no respondió/)).not.toBeInTheDocument()
   })
 
   it('mientras responde, los dos botones se bloquean', async () => {
@@ -179,9 +291,9 @@ describe('VehicleDetail: por aprobar', () => {
     http.patch.mockReturnValue(new Promise(() => undefined))
     renderDetail()
 
-    await user.click(await screen.findByRole('button', { name: 'Aprobar' }))
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
 
-    expect(await screen.findByRole('button', { name: 'Aprobando…' })).toBeDisabled()
+    expect(await screen.findByRole('button', { name: 'Abriendo…' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Rechazar' })).toBeDisabled()
   })
 
@@ -190,7 +302,7 @@ describe('VehicleDetail: por aprobar', () => {
     serve(pending())
     http.patch.mockRejectedValue(axiosError(409, 'Ya respondida'))
     renderDetail()
-    await user.click(await screen.findByRole('button', { name: 'Aprobar' }))
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
 
     await waitFor(() => expect(toastMock.info).toHaveBeenCalledWith(expect.stringContaining('Otra persona ya respondió')))
     expect(toastMock.error).not.toHaveBeenCalled()
@@ -213,7 +325,7 @@ describe('VehicleDetail: por aprobar', () => {
     serve(pending())
     http.patch.mockRejectedValue(axiosError(500, 'Servidor caído'))
     renderDetail()
-    await user.click(await screen.findByRole('button', { name: 'Aprobar' }))
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
 
     await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('Servidor caído'))
   })
@@ -224,7 +336,7 @@ describe('VehicleDetail: por aprobar', () => {
     renderDetail()
 
     expect(await screen.findByText('Solo portería o la administración pueden responder este aviso.')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Aprobar' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dejar entrar' })).not.toBeInTheDocument()
   })
 
   it('al vencer el plazo el panel pasa a "Sin respuesta" y pide el estado real', async () => {
@@ -233,7 +345,7 @@ describe('VehicleDetail: por aprobar', () => {
     expect(await screen.findByRole('heading', { name: 'Espera en la entrada' })).toBeInTheDocument()
 
     expect(await screen.findByRole('heading', { name: 'Nadie respondió' }, { timeout: 4000 })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Aprobar' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dejar entrar' })).not.toBeInTheDocument()
     await waitFor(() => expect(http.get.mock.calls.filter(([url]) => url === `/detections/plates/attempts/${ID}`).length).toBeGreaterThan(1))
   })
 
@@ -298,5 +410,138 @@ describe('VehicleDetail: errores de carga', () => {
     renderDetail()
 
     expect(screen.getByRole('status')).toHaveTextContent('Cargando el detalle')
+  })
+})
+
+describe('VehicleDetail: respuesta del servidor y accesibilidad', () => {
+  beforeEach(() => {
+    permissions.granted = ['detections.approve']
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const pendingAttempt = () => makeAttempt({ decision: 'Pendiente', residente: null, expiresAt: inMinutes(3.2) })
+
+  function serveUntilApproved(gate: unknown) {
+    let current: AccessAttempt = pendingAttempt()
+    http.get.mockImplementation(routeGet([[`/detections/plates/attempts/${ID}`, () => current], IMAGE_ROUTE]))
+    http.patch.mockImplementation(async () => {
+      current = makeAttempt({ decision: 'Permitido', method: 'Manual - Conserje', residente: null, expiresAt: null })
+      return { data: { decision: 'approved', gate } }
+    })
+  }
+
+  it('la confirmación de éxito se oculta sola a los 8 segundos', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    serveUntilApproved({ opened: true, modules: 1 })
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Orden enviada al portón')
+
+    await act(async () => {
+      vi.advanceTimersByTime(7_000)
+    })
+    expect(screen.getByRole('status')).toBeInTheDocument()
+    await act(async () => {
+      vi.advanceTimersByTime(1_500)
+    })
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('el aviso de que el portón no respondió NO se oculta solo', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    serveUntilApproved({ opened: false, modules: 0 })
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('el portón no respondió')
+  })
+
+  it('desmontar con la confirmación a la vista no deja temporizadores colgados', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    serveUntilApproved({ opened: true, modules: 1 })
+    const { unmount } = renderDetail()
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+    await screen.findByRole('status')
+
+    const before = vi.getTimerCount()
+    unmount()
+
+    expect(vi.getTimerCount()).toBeLessThan(before)
+  })
+
+  it('el foco pasa al aviso del portón cuando desaparecen los botones', async () => {
+    const user = userEvent.setup()
+    serveUntilApproved({ opened: false, modules: 0 })
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+
+    const alert = await screen.findByRole('alert')
+    await waitFor(() => expect(alert).toHaveFocus())
+  })
+
+  it('al rechazar el foco pasa al titular del panel', async () => {
+    const user = userEvent.setup()
+    http.get.mockImplementation(routeGet([[`/detections/plates/attempts/${ID}`, () => pendingAttempt()], IMAGE_ROUTE]))
+    http.patch.mockResolvedValue({ data: { decision: 'denied', gate: null } })
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Rechazar' }))
+
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Espera en la entrada' })).toHaveFocus())
+  })
+
+  it('403 al aprobar: muestra el mensaje del servidor y "Rechazar" sigue disponible', async () => {
+    const user = userEvent.setup()
+    http.get.mockImplementation(routeGet([[`/detections/plates/attempts/${ID}`, () => pendingAttempt()], IMAGE_ROUTE]))
+    http.patch.mockRejectedValue(axiosError(403, 'Sin permiso de apertura'))
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('Sin permiso de apertura'))
+    expect(screen.getByRole('button', { name: 'Rechazar' })).toBeEnabled()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('403 sin mensaje: usa el texto por defecto', async () => {
+    const user = userEvent.setup()
+    http.get.mockImplementation(routeGet([[`/detections/plates/attempts/${ID}`, () => pendingAttempt()], IMAGE_ROUTE]))
+    http.patch.mockRejectedValue(axiosError(403, ''))
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+
+    await waitFor(() =>
+      expect(toastMock.error).toHaveBeenCalledWith(
+        'Tu cuenta no puede abrir el portón. Pídele a la administración que lo apruebe o rechaza el ingreso.',
+      ),
+    )
+  })
+
+  it('409 al aprobar no muestra nada de la apertura', async () => {
+    const user = userEvent.setup()
+    http.get.mockImplementation(routeGet([[`/detections/plates/attempts/${ID}`, () => pendingAttempt()], IMAGE_ROUTE]))
+    http.patch.mockRejectedValue(axiosError(409, 'Ya respondida'))
+    renderDetail()
+
+    await user.click(await screen.findByRole('button', { name: 'Dejar entrar' }))
+
+    await waitFor(() => expect(toastMock.info).toHaveBeenCalled())
+    expect(screen.queryByText(/Orden enviada al portón/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(toastMock.success).not.toHaveBeenCalled()
   })
 })

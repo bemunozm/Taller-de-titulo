@@ -1,5 +1,6 @@
 import api from '@/lib/axios'
 import { isAxiosError } from 'axios'
+import { z } from 'zod'
 import { ApiError, getApiErrorStatus, toApiError } from '@/helpers/httpErrors'
 
 export type PendingAttempt = {
@@ -57,29 +58,67 @@ export const PENDING_ALREADY_RESPONDED_MESSAGE =
 /** 400: la espera venció antes de responder. */
 export const PENDING_EXPIRED_MESSAGE = 'La detección venció: ya no se puede aprobar ni rechazar.'
 
+/** 403 al aprobar: la cuenta revisa pendientes pero no tiene permiso para abrir el portón. */
+export const PENDING_GATE_FORBIDDEN_MESSAGE =
+  'Tu cuenta no puede abrir el portón. Pídele a la administración que lo apruebe o rechaza el ingreso.'
+
 /** `true` si el error es el 409 de una detección ya respondida. */
 export function isPendingAlreadyRespondedError(error: unknown): boolean {
   return getApiErrorStatus(error) === 409
 }
 
 /**
+ * Resultado de abrir el portón al aprobar: `opened` es `true` si al menos un módulo
+ * recibió la orden. Solo viene al aprobar; al rechazar (o con un servidor anterior) falta.
+ */
+export interface PendingGateResult {
+  opened: boolean
+  modules: number
+}
+
+export interface PendingResponseResult {
+  /** `null` si el servidor no informó la apertura (rechazo o versión anterior). */
+  gate: PendingGateResult | null
+}
+
+const gateSchema = z.object({
+  opened: z.boolean(),
+  modules: z.number().finite().nonnegative().optional(),
+})
+
+const respondResponseSchema = z.object({ gate: z.unknown().optional() })
+
+/** Lee `gate` de la respuesta sin fallar si falta, es `null` o viene con otra forma. */
+export function parsePendingResponse(data: unknown): PendingResponseResult {
+  const body = respondResponseSchema.safeParse(data)
+  if (!body.success) return { gate: null }
+  const gate = gateSchema.safeParse(body.data.gate)
+  if (!gate.success) return { gate: null }
+  return { gate: { opened: gate.data.opened, modules: gate.data.modules ?? (gate.data.opened ? 1 : 0) } }
+}
+
+/**
  * Responde una detección pendiente. Errores con su código (`ApiError`):
  * 409 si ya fue respondida (mensaje fijo y claro: la respuesta de la otra
- * persona ya cuenta) y 400 si venció.
+ * persona ya cuenta) y 400 si venció. Al aprobar, `gate` dice si el portón
+ * recibió la orden de abrir.
  */
 export async function respondToPendingDetection(
   attemptId: string,
   decision: 'approved' | 'denied',
   response?: string
-): Promise<unknown> {
+): Promise<PendingResponseResult> {
   try {
     const { data } = await api.patch<unknown>(`/detections/pending/${attemptId}/respond`, {
       decision,
       response,
     })
-    return data
+    return parsePendingResponse(data)
   } catch (error) {
-    const apiError = toApiError(error, 'No se pudo responder la detección', { 400: PENDING_EXPIRED_MESSAGE })
+    const apiError = toApiError(error, 'No se pudo responder la detección', {
+      400: PENDING_EXPIRED_MESSAGE,
+      403: PENDING_GATE_FORBIDDEN_MESSAGE,
+    })
     if (apiError.status === 409) {
       throw new ApiError(PENDING_ALREADY_RESPONDED_MESSAGE, 409)
     }

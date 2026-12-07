@@ -4,7 +4,9 @@ import { ApiError } from '@/helpers/httpErrors'
 import {
   PENDING_ALREADY_RESPONDED_MESSAGE,
   PENDING_EXPIRED_MESSAGE,
+  PENDING_GATE_FORBIDDEN_MESSAGE,
   isPendingAlreadyRespondedError,
+  parsePendingResponse,
   respondToPendingDetection,
 } from './PendingDetectionsAPI'
 
@@ -52,5 +54,53 @@ describe('respondToPendingDetection', () => {
 
     expect(error).toMatchObject({ status: 400, message: PENDING_EXPIRED_MESSAGE })
     expect(isPendingAlreadyRespondedError(error)).toBe(false)
+  })
+})
+
+describe('respondToPendingDetection: resultado del portón (gate)', () => {
+  it('al aprobar entrega gate con opened y modules', async () => {
+    apiMock.patch.mockResolvedValueOnce({ data: { attempt: {}, decision: 'approved', gate: { opened: true, modules: 2 } } })
+
+    await expect(respondToPendingDetection(ATTEMPT_ID, 'approved')).resolves.toEqual({ gate: { opened: true, modules: 2 } })
+  })
+
+  it('opened en falso con 0 módulos', async () => {
+    apiMock.patch.mockResolvedValueOnce({ data: { decision: 'approved', gate: { opened: false, modules: 0 } } })
+
+    await expect(respondToPendingDetection(ATTEMPT_ID, 'approved')).resolves.toEqual({ gate: { opened: false, modules: 0 } })
+  })
+
+  it.each([
+    ['sin el campo (servidor anterior)', { decision: 'approved' }],
+    ['gate null (rechazo)', { decision: 'denied', gate: null }],
+    ['gate con otra forma', { decision: 'approved', gate: { opened: 'si' } }],
+    ['gate que no es objeto', { decision: 'approved', gate: 'abierto' }],
+    ['cuerpo vacío', undefined],
+    ['cuerpo que no es objeto', 'ok'],
+  ])('%s: gate es null y no falla', async (_label, body) => {
+    apiMock.patch.mockResolvedValueOnce({ data: body })
+
+    await expect(respondToPendingDetection(ATTEMPT_ID, 'approved')).resolves.toEqual({ gate: null })
+  })
+
+  it('sin modules infiere 1 si abrió y 0 si no', () => {
+    expect(parsePendingResponse({ gate: { opened: true } })).toEqual({ gate: { opened: true, modules: 1 } })
+    expect(parsePendingResponse({ gate: { opened: false } })).toEqual({ gate: { opened: false, modules: 0 } })
+  })
+})
+
+describe('respondToPendingDetection: 403 sin permiso de apertura', () => {
+  it('usa el mensaje del servidor si viene y, si no, el de por defecto', async () => {
+    apiMock.patch.mockRejectedValueOnce(httpError(403, { message: 'Falta el permiso de apertura' }))
+    await expect(respondToPendingDetection(ATTEMPT_ID, 'approved')).rejects.toMatchObject({
+      status: 403,
+      message: 'Falta el permiso de apertura',
+    })
+
+    apiMock.patch.mockRejectedValueOnce(httpError(403, {}))
+    await expect(respondToPendingDetection(ATTEMPT_ID, 'approved')).rejects.toMatchObject({
+      status: 403,
+      message: PENDING_GATE_FORBIDDEN_MESSAGE,
+    })
   })
 })
