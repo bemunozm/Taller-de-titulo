@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { NotFoundException } from '@nestjs/common';
-import type { Repository } from 'typeorm';
+import type { DataSource, Repository } from 'typeorm';
 import { CamerasService } from './cameras.service';
 import { Camera } from './entities/camera.entity';
 import { Role } from '../roles/entities/role.entity';
@@ -215,5 +215,115 @@ describe('CamerasService: vista de GET /cameras según quién llama (H2)', () =>
         actorWith(ADMIN_ROLE, ['cameras.update']),
       ),
     ).rejects.toBeInstanceOf(NotFoundException);
+  });
+});
+
+describe('CamerasService: GET /cameras para el super-admin y lprSettings', () => {
+  const ORG_B = '22222222-2222-4222-8222-222222222222';
+  let stored: Camera[];
+  let query: jest.Mock;
+  let isSuperAdmin: boolean;
+  let service: CamerasService;
+
+  beforeEach(() => {
+    isSuperAdmin = true;
+    stored = [
+      camera(CAM_ASSIGNED, [role(ADMIN_ROLE)], 'Acceso'),
+      camera(CAM_OTHER_ROLE, [role(ADMIN_ROLE)], 'Bodega'),
+      Object.assign(camera(CAM_NO_ROLES, [], 'Huérfana'), {
+        organizationId: ORG_B,
+      }),
+    ];
+    stored[0].encryptedSourceUrl = 'cifrada-secreta';
+    query = jest.fn().mockResolvedValue([
+      { id: ORG_A, name: 'Condominio Alameda' },
+      { id: ORG_B, name: 'Condominio Bosque' },
+    ]);
+    const repo = createMockRepository<Camera>();
+    (repo.find as jest.Mock).mockImplementation(() => Promise.resolve(stored));
+    const tenant = createTenantContextDouble(
+      { organizationId: null, isSuperAdmin: true },
+      [ORG_A, ORG_B],
+    );
+    tenant.getContext.mockImplementation(() =>
+      Promise.resolve({
+        organizationId: isSuperAdmin ? null : ORG_A,
+        isSuperAdmin,
+      }),
+    );
+    service = new CamerasService(
+      repo as unknown as Repository<Camera>,
+      createMockRepository<Role>() as unknown as Repository<Role>,
+      tenant as unknown as TenantContextService,
+      undefined,
+      { query } as unknown as DataSource,
+    );
+  });
+
+  it('el super-admin recibe organizationName por cámara con UNA consulta por lote (sin N+1)', async () => {
+    const list = (await service.findAllForActor(
+      actorWith('super-rol', []),
+    )) as Array<Camera & { organizationName?: string | null }>;
+
+    expect(list.map((c) => c.organizationName)).toEqual([
+      'Condominio Alameda',
+      'Condominio Alameda',
+      'Condominio Bosque',
+    ]);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM organization'),
+      [[ORG_A, ORG_B]],
+    );
+  });
+
+  it('el nombre viaja por la red pero la URL de origen cifrada sigue sin salir', async () => {
+    const list = await service.findAllForActor(actorWith('super-rol', []));
+
+    const body = JSON.stringify(list);
+    expect(body).toContain('Condominio Alameda');
+    expect(body).not.toContain('encryptedSourceUrl');
+    expect(body).not.toContain('cifrada-secreta');
+  });
+
+  it('una cámara sin condominio, o si la consulta falla, sale con organizationName null (la lista no se cae)', async () => {
+    stored[1].organizationId = null;
+    query.mockRejectedValueOnce(new Error('db caída'));
+
+    const list = (await service.findAllForActor(
+      actorWith('super-rol', []),
+    )) as Array<Camera & { organizationName?: string | null }>;
+
+    expect(list).toHaveLength(3);
+    expect(list.every((c) => c.organizationName === null)).toBe(true);
+  });
+
+  it('un administrador de condominio NO recibe organizationName ni consulta organizaciones', async () => {
+    isSuperAdmin = false;
+
+    const list = await service.findAllForActor(
+      actorWith(ADMIN_ROLE, ['cameras.update']),
+    );
+
+    expect(query).not.toHaveBeenCalled();
+    expect(JSON.stringify(list)).not.toContain('organizationName');
+  });
+
+  it('lprSettings viaja con cameras.update y NO con solo cameras.read', async () => {
+    isSuperAdmin = false;
+
+    const withUpdate = (await service.findAllForActor(
+      actorWith(ADMIN_ROLE, ['cameras.read', 'cameras.update']),
+    )) as Camera[];
+    const readOnly = await service.findAllForActor(
+      actorWith(ADMIN_ROLE, ['cameras.read']),
+    );
+
+    expect(withUpdate[0].lprSettings).toEqual({ action: 'register' });
+    expect(readOnly).toHaveLength(2);
+    for (const summary of readOnly) {
+      expect(summary).not.toHaveProperty('lprSettings');
+      expect(summary).not.toHaveProperty('organizationName');
+    }
   });
 });

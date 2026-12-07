@@ -11,6 +11,7 @@ import { AuthModule } from 'src/auth/auth.module';
 import { UsersModule } from 'src/users/users.module';
 import { MediamtxSyncService } from './mediamtx-sync.service';
 import { LprAccessConfigWarner } from './lpr-access-config.warner';
+import { CameraStatusService } from './camera-status.service';
 
 @Module({
   imports: [
@@ -24,6 +25,7 @@ import { LprAccessConfigWarner } from './lpr-access-config.warner';
   // cuando MediaMTX se reinicia (sus paths viven en memoria).
   providers: [
     CamerasService,
+    CameraStatusService,
     CameraViewGuard,
     WorkerNotifierService,
     MediamtxSyncService,

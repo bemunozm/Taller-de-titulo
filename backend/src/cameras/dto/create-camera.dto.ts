@@ -1,5 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import {
+  ArrayNotEmpty,
   IsArray,
   IsBoolean,
   IsNotEmpty,
@@ -82,15 +83,24 @@ export class CreateCameraDto {
   @IsOptional()
   enableLpr?: boolean;
 
+  // Una cámara debe tener al menos un rol (si no, no la ve nadie salvo quien
+  // administra cámaras). Obligatorio al crear; en `PATCH` (PartialType) es
+  // opcional, pero si viaja no puede ser una lista vacía.
   @ApiProperty({
-    description: 'IDs de roles que tendrán acceso a esta cámara',
+    description: 'IDs de roles que tendrán acceso a esta cámara (al menos uno)',
     example: ['role-uuid-1', 'role-uuid-2'],
-    required: false,
+    minItems: 1,
   })
-  @IsArray({ message: 'Los IDs de roles deben ser un arreglo' })
+  @IsArray({ message: 'Asigna al menos un rol a la cámara' })
+  @ArrayNotEmpty({
+    message: 'La cámara debe tener al menos un rol asignado',
+  })
   @ArrayUnique({ message: 'Los IDs de roles deben ser únicos' })
-  @IsOptional()
-  roleIds?: string[];
+  @IsUUID('all', {
+    each: true,
+    message: 'Cada ID de rol debe ser un UUID',
+  })
+  roleIds: string[];
 
   @ApiProperty({
     description: 'Habilitar Guardián Visual (Intrusión) para esta cámara',

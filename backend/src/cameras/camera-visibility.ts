@@ -3,6 +3,14 @@ import type { Camera } from './entities/camera.entity';
 /** Permiso que da la vista COMPLETA (administración) de las cámaras. */
 export const CAMERA_ADMIN_PERMISSION = 'cameras.update';
 
+/** Permiso para ENCENDER o cambiar el análisis (patentes y Guardián) de una cámara. */
+export const CAMERA_ENABLE_IA_PERMISSION = 'cameras.enable-ia';
+
+/** Quien crea o edita una cámara: lo único que hace falta saber es qué permisos tiene. */
+export interface CameraAnalysisActor {
+  permissionNames: ReadonlySet<string>;
+}
+
 /** Roles del usuario autenticado tal como los deja `AuthGuard` (con permisos). */
 export interface CameraActor {
   roles?: Array<

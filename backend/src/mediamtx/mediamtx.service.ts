@@ -395,6 +395,61 @@ export class MediamtxService {
   }
 
   /**
+   * `ready` de TODOS los paths en una sola consulta (`GET /v3/paths/list`,
+   * paginado: `{ pageCount, itemCount, items: [{ name, ready }] }`). Devuelve
+   * `name -> ready`, o `null` si MediaMTX no respondió (nunca lanza ni
+   * loguea el cuerpo: `items` cita la fuente con credenciales).
+   *
+   * Con `sourceOnDemand` un path solo está `ready` mientras alguien mira: es
+   * evidencia positiva, nunca negativa (un `false` no prueba que la cámara
+   * no envíe video).
+   */
+  async listPathReadiness(): Promise<Map<string, boolean> | null> {
+    const url = `${this.controlUrl.replace(/\/$/, '')}${this.controlApiBase}/paths/list`;
+    const itemsPerPage = 500;
+    const maxPages = 20;
+    const readiness = new Map<string, boolean>();
+    try {
+      for (let page = 0; page < maxPages; page++) {
+        const resp = await this.request(
+          this.httpService.get<unknown>(url, {
+            timeout: this.requestTimeoutMs,
+            headers: this.authHeaders(),
+            params: { page, itemsPerPage },
+          }),
+        );
+        const body = resp.data;
+        if (typeof body !== 'object' || body === null) {
+          return null;
+        }
+        const { items, pageCount } = body as {
+          items?: unknown;
+          pageCount?: unknown;
+        };
+        if (!Array.isArray(items)) {
+          return null;
+        }
+        for (const item of items as unknown[]) {
+          if (typeof item !== 'object' || item === null) continue;
+          const { name, ready } = item as { name?: unknown; ready?: unknown };
+          if (typeof name === 'string') {
+            readiness.set(name, ready === true);
+          }
+        }
+        if (typeof pageCount !== 'number' || page + 1 >= pageCount) {
+          break;
+        }
+      }
+      return readiness;
+    } catch (err: unknown) {
+      this.logger.debug(
+        `No se pudo listar los paths de MediaMTX: ${this.failureLogLine(this.describeFailure(err))}`,
+      );
+      return null;
+    }
+  }
+
+  /**
    * Consulta el estado de MediaMTX con `/v3/info` de su Control API (único
    * endpoint canónico de salud). Ante cualquier fallo devuelve `unavailable`
    * con un mensaje genérico. El fallo se loguea en `debug`: lo consulta un

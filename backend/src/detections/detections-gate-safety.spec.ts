@@ -150,6 +150,8 @@ describe('DetectionsService — interlock de la puerta peatonal (apertura por pa
         findOne: jest.fn().mockResolvedValue({
           id: CAMERA_ID,
           organizationId: ORG,
+          active: true,
+          enableLpr: true,
           lprSettings: { action: 'access' },
         }),
       } as unknown as Repository<Camera>,

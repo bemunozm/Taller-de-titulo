@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   InternalServerErrorException,
   Logger,
   Optional,
@@ -41,12 +42,31 @@ import {
 } from 'src/auth/utils/permissions.util';
 import {
   CAMERA_ADMIN_PERMISSION,
+  CAMERA_ENABLE_IA_PERMISSION,
   isCameraAssignedToRoles,
   roleIdsOf,
   toCameraSummary,
   type CameraActor,
+  type CameraAnalysisActor,
   type CameraSummary,
 } from './camera-visibility';
+
+/** Mensajes de error que ve el usuario (el frontend los muestra tal cual). */
+export const CAMERA_NEEDS_ROLE_MESSAGE =
+  'La cámara debe tener al menos un rol asignado para que alguien pueda verla.';
+export const CAMERA_REACTIVATE_FORBIDDEN_MESSAGE =
+  'Reactivar esta cámara vuelve a encender su análisis y tu cuenta no tiene ese permiso. Pídele a un administrador que la active, o que apague Patentes y Guardián primero.';
+export const CAMERA_INACTIVE_REGISTER_REASON =
+  'La cámara está desactivada. Actívala para reconectarla.';
+export const CAMERA_REGISTER_FAILED_REASON =
+  'MediaMTX no aceptó la cámara. Revisa la dirección de video y que el servidor de video esté disponible.';
+export const CAMERA_ANALYSIS_FORBIDDEN_MESSAGE =
+  'No tienes permiso para encender, apagar ni cambiar el análisis de la cámara (patentes o Guardián). Pídele a un administrador que lo haga.';
+
+/** Cámara de la lista de administración; el super-admin recibe además el nombre del condominio. */
+export type CameraWithOrganization = Camera & {
+  organizationName?: string | null;
+};
 
 /**
  * Fase 4 · P5.B (D12): todo método que atiende una request HTTP resuelve la
@@ -179,12 +199,70 @@ export class CamerasService {
     return await this.resolveCameraByIdOrMount(cameraIdOrMount);
   }
 
-  async create(createCameraDto: CreateCameraDto) {
+  /**
+   * Encender o cambiar `enableLpr` / `enableGuardian` exige
+   * `cameras.enable-ia` (la política de apertura del portón depende de
+   * ellos). Enviar el valor que la cámara ya tiene NO es un cambio. Sin
+   * `current` (alta) la cámara parte con ambos apagados. `actor` ausente =
+   * llamador interno de confianza (la ruta HTTP siempre lo pasa).
+   */
+  private assertCanChangeAnalysis(
+    actor: CameraAnalysisActor | undefined,
+    requested: { enableLpr?: boolean; enableGuardian?: boolean },
+    current?: Pick<Camera, 'enableLpr' | 'enableGuardian'>,
+  ): void {
+    if (!actor || actor.permissionNames.has(CAMERA_ENABLE_IA_PERMISSION)) {
+      return;
+    }
+    const changesLpr =
+      requested.enableLpr !== undefined &&
+      requested.enableLpr !== (current?.enableLpr ?? false);
+    const changesGuardian =
+      requested.enableGuardian !== undefined &&
+      requested.enableGuardian !== (current?.enableGuardian ?? false);
+    if (changesLpr || changesGuardian) {
+      throw new ForbiddenException(CAMERA_ANALYSIS_FORBIDDEN_MESSAGE);
+    }
+  }
+
+  private assertCanReactivate(
+    actor: CameraAnalysisActor | undefined,
+    requested: { active?: boolean; enableLpr?: boolean; enableGuardian?: boolean },
+    current: Pick<Camera, 'active' | 'enableLpr' | 'enableGuardian'>,
+  ): void {
+    if (!actor || actor.permissionNames.has(CAMERA_ENABLE_IA_PERMISSION)) {
+      return;
+    }
+    const reactivating = !current.active && requested.active === true;
+    const analysisOn =
+      (requested.enableLpr ?? current.enableLpr) ||
+      (requested.enableGuardian ?? current.enableGuardian);
+    if (reactivating && analysisOn) {
+      throw new ForbiddenException(CAMERA_REACTIVATE_FORBIDDEN_MESSAGE);
+    }
+  }
+
+  /**
+   * Roles de la cámara a partir de `roleIds`: al menos uno y todos
+   * existentes (los roles son del catálogo global, no de un condominio: la
+   * validación de pertenencia que existía era solo de existencia y se
+   * mantiene).
+   */
+  private async resolveCameraRoles(roleIds: string[]): Promise<Role[]> {
+    const roles = await this.roleRepository.findBy({ id: In(roleIds) });
+    if (roles.length !== roleIds.length) {
+      throw new BadRequestException('Algunos roles no existen');
+    }
+    return roles;
+  }
+
+  async create(createCameraDto: CreateCameraDto, actor?: CameraAnalysisActor) {
     const {
       roleIds,
       organizationId: requestedOrganizationId,
       ...data
     } = createCameraDto;
+    this.assertCanChangeAnalysis(actor, data);
     // Fase 4 · P5.C (creación estricta), ANTES del try (que convierte en 500
     // todo lo que no sea 400): el condominio es el del actor; el super-admin
     // debe indicar `organizationId` (400 sin él; 403 si lo envía otro actor o
@@ -194,6 +272,12 @@ export class CamerasService {
         requestedOrganizationId,
       );
     try {
+      // Una cámara sin roles no la ve nadie salvo quien administra cámaras.
+      if (!Array.isArray(roleIds) || roleIds.length === 0) {
+        throw new BadRequestException(CAMERA_NEEDS_ROLE_MESSAGE);
+      }
+      const roles = await this.resolveCameraRoles(roleIds);
+
       const camera = this.cameraRepository.create(data);
       camera.organizationId = organizationId;
 
@@ -206,13 +290,7 @@ export class CamerasService {
       const desired = data.name ? this.slugify(data.name) : uuidv4();
       camera.mountPath = await this.generateUniqueMountPath(desired);
 
-      if (roleIds && Array.isArray(roleIds) && roleIds.length > 0) {
-        const roles = await this.roleRepository.findBy({ id: In(roleIds) });
-        if (roles.length !== roleIds.length) {
-          throw new BadRequestException('Algunos roles no existen');
-        }
-        camera.roles = roles;
-      }
+      camera.roles = roles;
 
       const registerEnabled =
         (process.env.CAMERAS_REGISTER_IN_MEDIAMTX || '').toLowerCase() ===
@@ -417,13 +495,64 @@ export class CamerasService {
    * las cámaras del condominio. Sin él: solo las cámaras asignadas a algún rol
    * del actor (mismo criterio que `CameraViewGuard`), en vista reducida.
    */
-  async findAllForActor(actor: CameraActor): Promise<Camera[] | CameraSummary[]> {
+  async findAllForActor(
+    actor: CameraActor,
+  ): Promise<CameraWithOrganization[] | CameraSummary[]> {
     const cameras = await this.findAll();
-    if (await this.hasFullCameraView(actor)) return cameras;
+    if (await this.hasFullCameraView(actor)) {
+      return (await this.tenantContext.getContext()).isSuperAdmin
+        ? this.withOrganizationNames(cameras)
+        : cameras;
+    }
     const roleIds = roleIdsOf(actor);
     return cameras
       .filter((camera) => isCameraAssignedToRoles(camera, roleIds))
       .map(toCameraSummary);
+  }
+
+  /**
+   * Agrega `organizationName` a cada cámara (solo lo pide el super-admin, que
+   * ve varios condominios). UNA consulta por lote a la tabla `organization`
+   * de better-auth, sin N+1. Se asigna sobre la entidad (no se copia con
+   * spread) para conservar su `toJSON`, que omite la URL de origen cifrada.
+   * Si la consulta falla la lista sale igual, con `organizationName: null`.
+   */
+  private async withOrganizationNames(
+    cameras: Camera[],
+  ): Promise<CameraWithOrganization[]> {
+    const ids = [
+      ...new Set(
+        cameras
+          .map((camera) => camera.organizationId)
+          .filter((id): id is string => typeof id === 'string'),
+      ),
+    ];
+    const names = new Map<string, string>();
+    if (ids.length > 0 && this.dataSource) {
+      try {
+        const rows: unknown = await this.dataSource.query(
+          'SELECT id, name FROM organization WHERE id = ANY($1::uuid[])',
+          [ids],
+        );
+        for (const row of Array.isArray(rows) ? rows : []) {
+          const { id, name } = row as { id?: unknown; name?: unknown };
+          if (typeof id === 'string' && typeof name === 'string') {
+            names.set(id, name);
+          }
+        }
+      } catch (err) {
+        this.logger.warn(
+          `No se pudieron leer los nombres de los condominios: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    const named: CameraWithOrganization[] = cameras;
+    for (const camera of named) {
+      camera.organizationName = camera.organizationId
+        ? (names.get(camera.organizationId) ?? null)
+        : null;
+    }
+    return named;
   }
 
   /**
@@ -442,7 +571,11 @@ export class CamerasService {
     return toCameraSummary(camera);
   }
 
-  async update(id: string, updateCameraDto: UpdateCameraDto) {
+  async update(
+    id: string,
+    updateCameraDto: UpdateCameraDto,
+    actor?: CameraAnalysisActor,
+  ) {
     try {
       const ctx = await this.tenantContext.getContext();
       const camera = await this.cameraRepository.findOne({
@@ -453,6 +586,23 @@ export class CamerasService {
         throw new NotFoundException(`Cámara con ID ${id} no encontrada`);
 
       const { roleIds, ...data } = updateCameraDto;
+
+      // 403 antes de tocar nada: cambiar el análisis exige `cameras.enable-ia`.
+      this.assertCanChangeAnalysis(actor, data, camera);
+      // Desactivar solo pide `cameras.update`; REACTIVAR una cámara con
+      // análisis encendido reanuda el análisis (y la apertura del portón):
+      // exige además `cameras.enable-ia`.
+      this.assertCanReactivate(actor, data, camera);
+      // Una cámara no puede quedar sin roles (sin `roleIds` no se tocan).
+      if (
+        roleIds !== undefined &&
+        (!Array.isArray(roleIds) || roleIds.length === 0)
+      ) {
+        throw new BadRequestException(CAMERA_NEEDS_ROLE_MESSAGE);
+      }
+
+      const wasActive = camera.active;
+      const nameChanged = data.name !== undefined && data.name !== camera.name;
 
       const oldDecrypted = camera.encryptedSourceUrl
         ? decryptString(camera.encryptedSourceUrl)
@@ -474,15 +624,6 @@ export class CamerasService {
       void plainSourceUrl;
       Object.assign(camera, entityFields);
 
-      // Si el nombre cambió y mountPath no está bloqueado explícitamente, regenerar mountPath
-      if (data.name && !data.mountPath) {
-        const desired = this.slugify(data.name);
-        camera.mountPath = await this.generateUniqueMountPath(
-          desired,
-          camera.id,
-        );
-      }
-
       if (data.sourceUrl) {
         // validar sourceUrl antes de guardar
         if (!this.isValidSourceUrl(data.sourceUrl)) {
@@ -493,17 +634,16 @@ export class CamerasService {
         camera.encryptedSourceUrl = encryptString(data.sourceUrl);
       }
 
-      if (roleIds) {
-        const roles = await this.roleRepository.findBy({ id: In(roleIds) });
-        if (roles.length !== roleIds.length) {
-          throw new BadRequestException('Algunos roles no existen');
-        }
-        camera.roles = roles;
+      if (roleIds !== undefined) {
+        camera.roles = await this.resolveCameraRoles(roleIds);
       }
 
-      // detect mountPath change: if name changed, recompute desired slug
+      // El mountPath solo se regenera si el NOMBRE cambió de verdad: reenviar
+      // el mismo nombre (el formulario manda todos los campos) no debe mover
+      // el path de MediaMTX de una cámara cuyo mountPath ya no coincide con
+      // el slug de su nombre.
       let willChangeMount = false;
-      if (data.name) {
+      if (nameChanged && data.name) {
         const desired = this.slugify(data.name);
         const newMountCandidate = await this.generateUniqueMountPath(
           desired,
@@ -521,6 +661,20 @@ export class CamerasService {
       const strict =
         (process.env.CAMERAS_STRICT_REGISTRATION || '').toLowerCase() ===
         'true';
+
+      const reactivated = !wasActive && camera.active;
+
+      // Desactivar corta todo: una cámara que queda inactiva no se vuelve a
+      // registrar en MediaMTX ni se avisa a los workers (analizarla sería
+      // procesar video de una cámara apagada). Si venía activa, se da de baja
+      // lo que tenía; al reactivarla, el flujo normal de abajo lo registra.
+      if (!camera.active) {
+        return await this.saveDeactivatedCamera(camera, {
+          wasActive,
+          oldMount,
+          registerEnabled,
+        });
+      }
 
       // Si strict + registerEnabled, realizar la actualización dentro de una transacción y requerir operaciones en mediamtx
       if (
@@ -555,10 +709,12 @@ export class CamerasService {
               await queryRunner.manager.save(savedTx);
             }
           } else {
-            // mount sin cambios. Si sourceUrl cambió, volver a registrar el mismo mount con la nueva URL
+            // Mount sin cambios: se vuelve a registrar el mismo mount si la
+            // URL cambió O si la cámara se REACTIVA (al desactivarla se dio de
+            // baja su path en MediaMTX).
             const sourceChanged =
               data.sourceUrl && oldDecrypted !== data.sourceUrl;
-            if (sourceChanged && newDecrypted) {
+            if ((sourceChanged || reactivated) && newDecrypted) {
               await this.mediamtxService.registerSource(newMount, newDecrypted);
               savedTx.registeredInMediamtx = true;
               await queryRunner.manager.save(savedTx);
@@ -567,7 +723,6 @@ export class CamerasService {
 
           try {
             await queryRunner.commitTransaction();
-            return savedTx;
           } catch (commitErr) {
             // commit falló después de operaciones en mediamtx; intentar limpiar
             try {
@@ -584,6 +739,12 @@ export class CamerasService {
             }
             throw commitErr;
           }
+          // Reactivada: los workers vuelven según los flags (también en modo
+          // estricto; antes este camino no avisaba a ningún worker).
+          if (reactivated) {
+            await this.syncWorkersAfterUpdate(savedTx, false);
+          }
+          return savedTx;
         } catch (err) {
           await queryRunner.rollbackTransaction();
           this.logger.warn(
@@ -599,49 +760,10 @@ export class CamerasService {
 
       // Comportamiento por defecto (no strict): guardar e intentar registro/deregistro de forma best-effort
       const saved = await this.cameraRepository.save(camera);
-      // notify worker manager about enableLpr changes
-      try {
-        if (this.workerNotifier) {
-          // E10: el manager responde 'already_running' a un register de una
-          // cámara viva y el worker seguiría leyendo la URL vieja; si la URL
-          // cambió, se da de baja el worker antes de registrarlo de nuevo.
-          const sourceChanged =
-            Boolean(data.sourceUrl) && oldDecrypted !== data.sourceUrl;
-          if (saved.enableLpr) {
-            const decrypted = this.decryptSourceOf(saved);
-            if (sourceChanged) {
-              await this.workerNotifier.unregisterCamera(saved.id);
-            }
-            await this.workerNotifier.registerCamera(
-              saved.id,
-              decrypted || '',
-              saved.mountPath,
-            );
-          } else {
-            await this.workerNotifier.unregisterCamera(saved.id);
-          }
-
-          // Notificar sobre cambios en Guardián Visual
-          if (saved.enableGuardian) {
-            const decrypted = this.decryptSourceOf(saved);
-            if (sourceChanged) {
-              await this.workerNotifier.unregisterCamera(`${saved.id}_guardia`);
-            }
-            await this.workerNotifier.registerCamera(
-              `${saved.id}_guardia`,
-              decrypted || '',
-              saved.mountPath,
-              'guardia',
-            );
-          } else {
-            await this.workerNotifier.unregisterCamera(`${saved.id}_guardia`);
-          }
-        }
-      } catch (err) {
-        this.logger.warn(
-          `No se pudo notificar al worker manager tras actualizar cámara: ${err?.message || err}`,
-        );
-      }
+      await this.syncWorkersAfterUpdate(
+        saved,
+        Boolean(data.sourceUrl) && oldDecrypted !== data.sourceUrl,
+      );
       if (registerEnabled && this.mediamtxService) {
         try {
           const newMount =
@@ -682,11 +804,91 @@ export class CamerasService {
     } catch (error) {
       if (
         error instanceof NotFoundException ||
-        error instanceof BadRequestException
+        error instanceof BadRequestException ||
+        error instanceof ForbiddenException
       )
         throw error;
       throw new InternalServerErrorException('Error al actualizar la cámara');
     }
+  }
+
+  /**
+   * Alinea los workers (LPR y Guardián) con los flags de una cámara ACTIVA
+   * recién guardada. E10: el manager responde 'already_running' a un register
+   * de una cámara viva y el worker seguiría leyendo la URL vieja; si la URL
+   * cambió (`sourceChanged`) se da de baja el worker antes de registrarlo de
+   * nuevo. Best-effort: un fallo del manager se loguea y no rompe el guardado.
+   */
+  private async syncWorkersAfterUpdate(
+    saved: Camera,
+    sourceChanged: boolean,
+  ): Promise<void> {
+    try {
+      if (!this.workerNotifier) return;
+      if (saved.enableLpr) {
+        const decrypted = this.decryptSourceOf(saved);
+        if (sourceChanged) {
+          await this.workerNotifier.unregisterCamera(saved.id);
+        }
+        await this.workerNotifier.registerCamera(
+          saved.id,
+          decrypted || '',
+          saved.mountPath,
+        );
+      } else {
+        await this.workerNotifier.unregisterCamera(saved.id);
+      }
+
+      if (saved.enableGuardian) {
+        const decrypted = this.decryptSourceOf(saved);
+        if (sourceChanged) {
+          await this.workerNotifier.unregisterCamera(`${saved.id}_guardia`);
+        }
+        await this.workerNotifier.registerCamera(
+          `${saved.id}_guardia`,
+          decrypted || '',
+          saved.mountPath,
+          'guardia',
+        );
+      } else {
+        await this.workerNotifier.unregisterCamera(`${saved.id}_guardia`);
+      }
+    } catch (err) {
+      this.logger.warn(
+        `No se pudo notificar al worker manager tras actualizar cámara: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /**
+   * Guarda una cámara que queda inactiva. Sin llamadas externas si ya estaba
+   * inactiva. Si estaba activa: se da de baja el worker LPR y el del Guardián
+   * y se desregistra su path de MediaMTX (best-effort: un fallo se loguea y
+   * no revierte el guardado). `oldMount` es el path que estaba registrado
+   * (antes de un posible renombrado en el mismo PATCH).
+   */
+  private async saveDeactivatedCamera(
+    camera: Camera,
+    context: { wasActive: boolean; oldMount: string; registerEnabled: boolean },
+  ): Promise<Camera> {
+    const { wasActive, oldMount, registerEnabled } = context;
+    if (wasActive && registerEnabled) {
+      camera.registeredInMediamtx = false;
+    }
+    const saved = await this.cameraRepository.save(camera);
+    if (!wasActive) return saved;
+
+    await this.unregisterWorkersOf(saved.id, 'tras desactivar');
+    if (registerEnabled && this.mediamtxService) {
+      try {
+        await this.mediamtxService.deregisterSource(oldMount);
+      } catch (err) {
+        this.logger.warn(
+          `Fallo al deregistrar el path '${oldMount}' en MediaMTX tras desactivar la cámara: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return saved;
   }
 
   private isValidSourceUrl(url: string): boolean {
@@ -852,7 +1054,20 @@ export class CamerasService {
 
   /** Reintenta registrar la cámara en MediaMTX (pull). Devuelve true si fue registrado. */
   async registerInMediamtx(cameraId: string): Promise<boolean> {
+    return (await this.registerInMediamtxWithReason(cameraId)).registered;
+  }
+
+  /**
+   * Igual que `registerInMediamtx`, con un motivo legible cuando no se
+   * registró. Una cámara DESACTIVADA no se registra ni avisa a workers.
+   */
+  async registerInMediamtxWithReason(
+    cameraId: string,
+  ): Promise<{ registered: boolean; reason?: string }> {
     const camera = await this.loadScopedOrFail(cameraId);
+    if (!camera.active) {
+      return { registered: false, reason: CAMERA_INACTIVE_REGISTER_REASON };
+    }
     const decrypted = this.decryptSourceOf(camera);
     const mount =
       camera.mountPath && camera.mountPath.length > 0
@@ -878,11 +1093,11 @@ export class CamerasService {
           `No se pudo notificar al worker manager tras registerInMediamtx: ${err?.message || err}`,
         );
       }
-      return true;
-    } catch (err) {
+      return { registered: true };
+    } catch {
       camera.registeredInMediamtx = false;
       await this.cameraRepository.save(camera);
-      return false;
+      return { registered: false, reason: CAMERA_REGISTER_FAILED_REASON };
     }
   }
 
@@ -1022,7 +1237,7 @@ export class CamerasService {
       // Notificar a los workers siguiendo la misma lógica que el método update
       try {
         if (this.workerNotifier) {
-          if (enableLpr) {
+          if (enableLpr && updated.active) {
             // Si se habilita LPR, registrar la cámara en el worker manager
             const decrypted = this.decryptSourceOf(updated);
             await this.workerNotifier.registerCamera(
@@ -1032,6 +1247,12 @@ export class CamerasService {
             );
             this.logger.log(
               `Cámara ${updated.id} registrada en worker manager (LPR habilitado)`,
+            );
+          } else if (enableLpr) {
+            // Cámara DESACTIVADA: el valor queda guardado pero no se registra
+            // ningún worker; al reactivarla se registra según los flags.
+            this.logger.log(
+              `Cámara ${updated.id} desactivada: LPR guardado sin registrar worker`,
             );
           } else {
             // Si se deshabilita LPR, desregistrar la cámara del worker manager
@@ -1080,7 +1301,12 @@ export class CamerasService {
 
       try {
         if (this.workerNotifier) {
-          if (enableGuardian) {
+          if (enableGuardian && !updated.active) {
+            // Cámara DESACTIVADA: guardado sin registrar el worker (ver LPR).
+            this.logger.log(
+              `Cámara ${updated.id} desactivada: Guardián guardado sin registrar worker`,
+            );
+          } else if (enableGuardian) {
             const decrypted = this.decryptSourceOf(updated);
             // El worker manager debe recibir el modo 'guardia' y un ID diferenciado para no colisionar
             await this.workerNotifier.registerCamera(

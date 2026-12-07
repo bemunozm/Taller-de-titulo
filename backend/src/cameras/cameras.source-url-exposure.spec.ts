@@ -9,6 +9,17 @@ import { createMockRepository } from '../test-utils/mock-repository';
 import { createTenantContextDouble } from '../test-utils/tenant-context.double';
 import { decryptString, encryptString } from '../utils/crypto.util';
 
+const ROLE_ID = 'rrrrrrrr-0000-4000-8000-000000000001';
+
+/** Repositorio de roles que conoce `ROLE_ID` (las cámaras exigen al menos un rol). */
+function roleRepository(): Repository<Role> {
+  const repository = createMockRepository<Role>();
+  repository.findBy.mockImplementation(() =>
+    Promise.resolve([Object.assign(new Role(), { id: ROLE_ID })]),
+  );
+  return repository as unknown as Repository<Role>;
+}
+
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const CAM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const SOURCE = 'rtsp://admin:secreto@10.0.0.1/a';
@@ -100,7 +111,7 @@ describe('Camera: encryptedSourceUrl nunca sale hacia el cliente', () => {
     };
     service = new CamerasService(
       repo as unknown as Repository<Camera>,
-      createMockRepository<Role>() as unknown as Repository<Role>,
+      roleRepository(),
       createTenantContextDouble(
         { organizationId: ORG_A, isSuperAdmin: false },
         [ORG_A],
@@ -171,7 +182,11 @@ describe('Camera: encryptedSourceUrl nunca sale hacia el cliente', () => {
 
     it('create (POST /cameras): ni cifrada ni la URL en claro', async () => {
       const body = wire(
-        await service.create({ name: 'Nueva', sourceUrl: SOURCE }),
+        await service.create({
+          name: 'Nueva',
+          sourceUrl: SOURCE,
+          roleIds: [ROLE_ID],
+        }),
       );
 
       expect(body).not.toContain('encryptedSourceUrl');

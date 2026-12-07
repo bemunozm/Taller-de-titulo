@@ -131,6 +131,8 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
       findOne: jest.fn().mockResolvedValue({
         id: CAMERA_ID,
         organizationId: CAMERA_ORG_ID,
+        active: true,
+        enableLpr: true,
         lprSettings: { action: 'access' },
       }),
     };
@@ -891,6 +893,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       findOne: jest.fn().mockResolvedValue({
         id: CAMERA_ID,
         organizationId: ORG,
+        active: true,
+        enableLpr: true,
         lprSettings: { action: 'access' },
       }),
     };
@@ -1953,11 +1957,17 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       } as unknown as Vehicle;
     }
 
-    function cameraWith(lprSettings: unknown): void {
+    function cameraWith(
+      lprSettings: unknown,
+      state: { active?: boolean; enableLpr?: boolean } = {},
+    ): void {
       cameraRepository.findOne.mockResolvedValue({
         id: CAMERA_ID,
         organizationId: ORG,
+        active: true,
+        enableLpr: true,
         lprSettings,
+        ...state,
       } as unknown as Camera);
     }
 
@@ -2035,6 +2045,40 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
         expect.objectContaining({ method: 'Patente - Registro' }),
       );
       expect(result).toEqual(expect.objectContaining({ isExit: false }));
+    });
+
+    it.each([
+      ['desactivada', { active: false }],
+      ['con Patentes apagado', { enableLpr: false }],
+      ['desactivada y con Patentes apagado', { active: false, enableLpr: false }],
+    ])(
+      'cámara en modo acceso %s: solo registra, NUNCA abre ni consulta ni notifica',
+      async (_name, state) => {
+        cameraWith({ action: 'access', direction: 'both' }, state);
+        vehiclesService.findByPlate.mockResolvedValue(activeResident());
+        const visits = visitsSpy();
+
+        const result = await buildService(visits).createDetection(dto, ORG);
+
+        expect(lastDecision()).toBe('Registrado');
+        expect(result).not.toHaveProperty('requiresApproval');
+        expect(attemptsRepo.create.mock.calls[0][0]).toEqual(
+          expect.objectContaining({
+            reason: 'Cámara desactivada o con Patentes apagado: no se evalúa acceso',
+          }),
+        );
+        expectNoAccessEffects(visits);
+      },
+    );
+
+    it('control: la misma cámara activa y con Patentes encendido sí abre', async () => {
+      cameraWith({ action: 'access', direction: 'both' });
+      vehiclesService.findByPlate.mockResolvedValue(activeResident());
+
+      await buildService(visitsSpy()).createDetection(dto, ORG);
+
+      expect(lastDecision()).toBe('Permitido');
+      expect(hubGateway.sendDoorOpen).toHaveBeenCalledTimes(1);
     });
 
     it('register con dirección entry -> Patente - Entrada', async () => {

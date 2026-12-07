@@ -691,6 +691,8 @@ describe('DetectionsService - which camera asked for the approval', () => {
         id: ACCESS_CAMERA_ID,
         name: 'Acceso vehicular',
         organizationId: ORG,
+        active: true,
+        enableLpr: true,
         lprSettings: { action: 'access' },
       };
       const detectionsRepo = {
