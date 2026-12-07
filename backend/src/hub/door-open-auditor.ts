@@ -11,6 +11,8 @@ export type DoorOpenSource =
   | 'manual'
   /** Lectura de patente autorizada por el worker LPR. */
   | 'lpr'
+  /** Conserje aprobó un paso pendiente de patente (`PATCH /detections/pending/:id/respond`). */
+  | 'lpr-approval'
   /** Tool `abrir_acceso` del agente (citófono o conserje). */
   | 'agent_tool'
   /** Respuesta del residente a la visita del citófono/kiosko. */
@@ -34,6 +36,8 @@ export interface DoorOpenAuditEntry {
   sessionId?: string | null;
   visitId?: string | null;
   detectionId?: string | null;
+  /** Intento de acceso aprobado (`lpr-approval`). */
+  attemptId?: string | null;
   /** Patente (se enmascara antes de guardarse, igual que el resto de la auditoría). */
   plate?: string | null;
   /** Actor del agente (usuario o hub) y su canal. */
@@ -92,6 +96,7 @@ export class DoorOpenAuditor {
         sessionId: entry.sessionId ?? undefined,
         visitId: entry.visitId ?? undefined,
         detectionId: entry.detectionId ?? undefined,
+        attemptId: entry.attemptId ?? undefined,
         plate: entry.plate ?? undefined,
         actorId: entry.actorId ?? undefined,
         channel: entry.channel ?? undefined,

@@ -84,6 +84,16 @@ export class AccessAttempt {
   @Column({ type: 'uuid', nullable: true })
   notificationId: string | null; // ID de la notificación enviada al conserje
 
+  /**
+   * Referencia (id o mountPath, como `PlateDetection.cameraId`) de la cámara
+   * cuya lectura pidió la aprobación del conserje. Distinta de
+   * `detection.cameraId` cuando una cámara de acceso promueve una pasada
+   * iniciada por una de solo registro. `null` si el intento no pidió
+   * aprobación (o es anterior a esta columna).
+   */
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  requestedByCameraId: string | null;
+
   // Métrica de rendimiento: tiempo entre detección y decisión
   @Column({ type: 'int', nullable: true })
   responseTimeMs: number | null; // Tiempo de respuesta en milisegundos (T2 - T1)

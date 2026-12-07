@@ -1,6 +1,8 @@
 import { ValidationPipe, type INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
 import { getDataSourceToken, getRepositoryToken } from '@nestjs/typeorm';
 import { AuthService as BetterAuthService } from '@thallesp/nestjs-better-auth';
 import type { Server as HttpServer } from 'node:http';
@@ -284,6 +286,7 @@ async function buildApp() {
   const outbox = { findOne: jest.fn().mockResolvedValue(null) };
 
   const moduleRef = await Test.createTestingModule({
+    imports: [ThrottlerModule.forRoot(THROTTLER_MODULE_OPTIONS)],
     controllers: [DetectionsController],
     providers: [
       AuthGuard,

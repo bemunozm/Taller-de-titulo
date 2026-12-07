@@ -1,4 +1,4 @@
-import { IsEnum, IsOptional, IsString } from 'class-validator';
+import { IsEnum, IsOptional, IsString, MaxLength } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class RespondPendingDetectionDto {
@@ -17,5 +17,6 @@ export class RespondPendingDetectionDto {
   })
   @IsOptional()
   @IsString()
+  @MaxLength(200)
   response?: string;
 }

@@ -570,6 +570,23 @@ describe('VehiclePassagesService', () => {
       expect(manager.save).toHaveBeenCalledTimes(1);
     });
 
+    it('promoción: la cámara que pidió la aprobación queda en el intento (conserva su primera detección)', async () => {
+      const registrado = existingAttempt('Registrado');
+      registrado.requestedByCameraId = null;
+      givenDb(passage({ direction: 'entry' }), registrado);
+
+      await service.saveAttempt(
+        attempt({
+          decision: 'Pendiente',
+          requestedByCameraId: 'camara-de-acceso',
+        }),
+        passage(),
+        { ...options, followsDirection: false },
+      );
+
+      expect(registrado.requestedByCameraId).toBe('camara-de-acceso');
+    });
+
     it.each(['Permitido', 'Denegado', 'Pendiente', 'Duplicado'])(
       'un intento ya %s (decisión de acceso) NO se sobrescribe, aunque el llamador sea el líder vigente',
       async (decision) => {
