@@ -146,6 +146,42 @@ export function shouldUpgradeDirection(
   );
 }
 
+/** Sentido fijo con el que una cámara de ACCESO solo abre (`entry`/`exit`). */
+export type FixedAccessDirection = 'entry' | 'exit';
+
+/**
+ * Motivo (visible en la trazabilidad) de que una cámara de acceso con sentido
+ * fijo no decida un vehículo que va en el sentido contrario.
+ */
+export function directionMismatchReason(fixed: FixedAccessDirection): string {
+  return fixed === 'exit'
+    ? 'Cámara de salida: el vehículo venía entrando - solo se registra, no se evalúa acceso'
+    : 'Cámara de entrada: el vehículo venía saliendo - solo se registra, no se evalúa acceso';
+}
+
+/**
+ * ¿Una cámara de acceso con sentido fijo NO debe decidir esta lectura porque
+ * la pasada ya va en el sentido contrario?
+ *
+ * Bloquea solo si la dirección de la pasada es conocida, opuesta a la fija y
+ * viene de una fuente de al menos la prioridad de `camera` (`line`, `motion`
+ * o `camera`). `width` (tendencia del ancho, la más débil y la que se asigna a
+ * workers sin `direction_source`) no bloquea: es demasiado ruidosa para negar
+ * una salida real. Quien la llama le pasa SOLO la mejor lectura de las OTRAS
+ * cámaras: la medición de la propia cámara nunca la bloquea.
+ */
+export function contradictsFixedDirection(
+  fixed: FixedAccessDirection | null,
+  passage: DirectionReading,
+): boolean {
+  return (
+    fixed !== null &&
+    isKnown(passage.direction) &&
+    passage.direction !== fixed &&
+    sourcePriority(passage.source) >= sourcePriority('camera')
+  );
+}
+
 /** `method` de un intento cuyo método sigue la dirección de la pasada. */
 export function methodForDirection(
   direction: PassageDirection,

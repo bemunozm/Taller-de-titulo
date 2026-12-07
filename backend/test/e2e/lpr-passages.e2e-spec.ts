@@ -196,6 +196,7 @@ describe('POST /detections/plates — pasadas multicámara (e2e)', () => {
         'directionSource',
         'hasCrop',
         'hasFrame',
+        'accessSkippedReason',
       ].sort(),
     );
     // La cámara existe: el nombre sale resuelto (no el id).
@@ -271,6 +272,71 @@ describe('POST /detections/plates — pasadas multicámara (e2e)', () => {
     expect(attempts).toHaveLength(1);
     expect(attempts[0].decision).toBe('Permitido');
     expect(attempts[0].method).toBe('Patente - Entrada');
+  });
+
+  it('cámara de salida fija que ve un auto que ENTRÓ (entrada medida por línea en otra cámara): solo registra, no decide acceso y deja el motivo', async () => {
+    const registerCamera = await scenario.createCamera(
+      condominium.admin,
+      'Pasadas registro entrada',
+    );
+    const exitCamera = await scenario.createCamera(
+      condominium.admin,
+      'Pasadas salida fija',
+    );
+    await configure(registerCamera, {
+      action: 'register',
+      directionLine: LINE,
+    });
+    await configure(exitCamera, { direction: 'exit' });
+    const plate = randomPlate();
+    await registerResidentVehicle(plate);
+
+    await ingest(registerCamera.id, plate, {
+      direction: 'entry',
+      direction_source: 'line',
+    });
+    const second = await ingest(exitCamera.id, plate, {
+      direction: 'exit',
+      direction_source: 'camera',
+    });
+
+    expect(second.status).toBe(201);
+    expect(asObject(second.json, 'respuesta').deduplicated).toBe(true);
+    const attempts = await attemptsOf(plate);
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0].decision).toBe('Registrado');
+    expect(attempts[0].method).toBe('Patente - Entrada');
+    const passage = asObject(attempts[0].passage, 'passage');
+    expect(passage.direction).toBe('entry');
+    const reasons = arrayAt(passage, 'sightings', 'passage').map(
+      (sighting) => asObject(sighting, 'sighting').accessSkippedReason,
+    );
+    // Sin depender del orden de las lecturas (pueden compartir `createdAt`).
+    expect(reasons).toHaveLength(2);
+    expect(reasons.filter((reason) => reason === null)).toHaveLength(1);
+    expect(reasons.filter((reason) => reason !== null)).toEqual([
+      expect.stringContaining('Cámara de salida: el vehículo venía entrando'),
+    ]);
+  });
+
+  it('cámara de salida fija cuya PROPIA línea mide "entrada" en una pasada nueva: su medición no la bloquea, decide', async () => {
+    const exitCamera = await scenario.createCamera(
+      condominium.admin,
+      'Pasadas salida linea invertida',
+    );
+    await configure(exitCamera, { direction: 'exit', directionLine: LINE });
+    const plate = randomPlate();
+    await registerResidentVehicle(plate);
+
+    const response = await ingest(exitCamera.id, plate, {
+      direction: 'entry',
+      direction_source: 'line',
+    });
+
+    expect(response.status).toBe(201);
+    const attempts = await attemptsOf(plate);
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0].decision).toBe('Permitido');
   });
 
   it('una fuente sin respaldo en la cámara (line sin directionLine) se degrada y no parte la pasada', async () => {

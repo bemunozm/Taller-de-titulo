@@ -84,10 +84,11 @@ import {
   type ListAttemptsQueryDto,
 } from './dto/list-attempts-query.dto';
 import { normalizeChileanPlate } from '../common/utils/chilean-format.util';
-import { isRegisterOnly } from '../cameras/lpr-settings';
+import { fixedAccessDirection, isRegisterOnly } from '../cameras/lpr-settings';
 import { VehiclePassage } from './entities/vehicle-passage.entity';
 import { VehiclePassagesService } from './vehicle-passages.service';
 import {
+  directionMismatchReason,
   methodForDirection,
   readDirection,
   verifyReadingSource,
@@ -291,11 +292,15 @@ export class DetectionsService implements OnModuleDestroy {
    * notificación de acceso y sin `sendDoorOpen`. Es la única salida de
    * `createDetection` para estas cámaras y se evalúa antes de cualquier efecto.
    */
-  private async registerOnly(saved: PlateDetection, passage: VehiclePassage) {
+  private async registerOnly(
+    saved: PlateDetection,
+    passage: VehiclePassage,
+    reason = 'Cámara en modo solo registro: no se evalúa acceso',
+  ) {
     const att = this.attemptsRepo.create({
       detection: saved,
       decision: REGISTERED_ACCESS_DECISION,
-      reason: 'Cámara en modo solo registro: no se evalúa acceso',
+      reason,
       // La dirección es la de la PASADA (la mejor fuente de todas las cámaras).
       method: methodForDirection(passage.direction, REGISTER_UNKNOWN_METHOD),
       residente: null,
@@ -562,6 +567,7 @@ export class DetectionsService implements OnModuleDestroy {
     try {
       claim = await this.passages.claim(ent, reading, {
         decidesAccess: !isRegisterOnly(camera.lprSettings),
+        fixedDirection: fixedAccessDirection(camera.lprSettings) ?? undefined,
       });
     } catch (error) {
       this.discardImages(uploads);
@@ -617,6 +623,18 @@ export class DetectionsService implements OnModuleDestroy {
     // `isRegisterOnly`), antes de cualquier búsqueda o efecto de acceso.
     if (isRegisterOnly(camera.lprSettings)) {
       return this.registerOnly(saved, passage);
+    }
+    // Cámara de acceso con sentido fijo (`entry`/`exit`) a la que OTRAS cámaras
+    // le establecieron el sentido contrario en la pasada: `claim` ya la dejó
+    // sin decidir (`passage.decidesAccess = false`, p. ej. una pasada huérfana
+    // tomada sin promover). Solo registra, igual que una de solo registro.
+    const fixedDirection = fixedAccessDirection(camera.lprSettings);
+    if (fixedDirection !== null && !passage.decidesAccess) {
+      return this.registerOnly(
+        saved,
+        passage,
+        directionMismatchReason(fixedDirection),
+      );
     }
 
     const pending = (reason: string) =>

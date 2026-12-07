@@ -92,6 +92,12 @@ export class PlateDetection {
      * patente en claro en `meta`.
      */
     plate_variant_of_passage?: string;
+    /**
+     * Motivo por el que una cámara de acceso con sentido fijo no decidió esta
+     * lectura (el vehículo iba en el sentido contrario). Solo lo escribe el
+     * backend.
+     */
+    access_skipped_reason?: string;
     track?: {
       id: number;
       /** Id del track del VEHÍCULO (ByteTrack) en el worker; opcional. */

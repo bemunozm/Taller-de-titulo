@@ -28,11 +28,14 @@ import {
 } from './plate-variant';
 import { VehiclePassage } from './entities/vehicle-passage.entity';
 import {
+  contradictsFixedDirection,
+  directionMismatchReason,
   methodForDirection,
   readDirection,
   shouldUpgradeDirection,
   startsNewPassage,
   type DirectionReading,
+  type FixedAccessDirection,
   type PassageDirection,
   type PassageDirectionSource,
 } from './vehicle-passage-direction';
@@ -60,6 +63,12 @@ export interface PassageSightingView {
   hasCrop: boolean;
   /** La lectura tiene cuadro completo (`GET /detections/plates/:detectionId/frame`). */
   hasFrame: boolean;
+  /**
+   * Motivo por el que esta lectura, de una cámara de acceso con sentido fijo,
+   * no decidió acceso (el vehículo iba en el sentido contrario); `null` si no
+   * aplica.
+   */
+  accessSkippedReason: string | null;
 }
 
 /** Forma con la que `GET /detections/plates/attempts` expone la pasada de un intento. */
@@ -106,6 +115,14 @@ export type PassageClaim =
 export interface ClaimAccess {
   /** `false` en una cámara de solo registro (`lprSettings.action = register`). */
   decidesAccess: boolean;
+  /**
+   * Sentido fijo (`entry`/`exit`) de una cámara de ACCESO, o `null`/ausente.
+   * Si OTRAS cámaras establecieron en la pasada el sentido contrario (ver
+   * `isBlockedByOtherCameras`), la cámara NO decide: se trata como de solo
+   * registro (no promueve ni lidera con decisión; su lectura es evidencia y
+   * no desliza la ventana). Su propia medición nunca la bloquea.
+   */
+  fixedDirection?: FixedAccessDirection | null;
 }
 
 export interface SaveAttemptOptions {
@@ -144,6 +161,7 @@ interface SightingRow {
   source: string | null;
   hasCrop: boolean;
   hasFrame: boolean;
+  accessSkippedReason: string | null;
 }
 
 /** Máximo de lecturas por pasada que se exponen en la trazabilidad. */
@@ -253,6 +271,7 @@ export class VehiclePassagesService {
       }
       await this.lock(manager, organizationId, detection.plate);
       const now = new Date();
+      const fixed = access.fixedDirection ?? null;
       const open = await this.findCompatibleOpenPassage(
         manager,
         organizationId,
@@ -261,6 +280,10 @@ export class VehiclePassagesService {
         reading,
       );
       if (!open) {
+        // Pasada nueva: la inicia esta cámara y decide como siempre. Su propia
+        // medición nunca la bloquea (la regla de sentido fijo solo usa lo que
+        // midieron OTRAS cámaras, y aquí no hay ninguna). Una cámara de acceso
+        // nunca se suma como variante de OCR.
         const variant = await this.findVariantPassage(
           manager,
           organizationId,
@@ -308,10 +331,28 @@ export class VehiclePassagesService {
         return { kind: 'leader', detection: saved, passage, promoted: false };
       }
       const leaderToken = randomUUID();
-      const takeover = await this.takeLeadership(
+      // Dirección de la pasada TRAS sumar esta lectura (puede mejorarla).
+      const merged = shouldUpgradeDirection(
+        readDirection(open.direction, open.directionSource),
+        reading,
+      )
+        ? reading
+        : readDirection(open.direction, open.directionSource);
+      const blocked = await this.isBlockedByOtherCameras(
         manager,
         open,
         access,
+        fixed,
+        merged,
+        detection,
+      );
+      const effective: ClaimAccess = blocked
+        ? { decidesAccess: false }
+        : access;
+      const takeover = await this.takeLeadership(
+        manager,
+        open,
+        effective,
         now,
         leaderToken,
       );
@@ -321,6 +362,7 @@ export class VehiclePassagesService {
         detection,
         reading,
         now,
+        blocked,
       );
       if (takeover) {
         return {
@@ -329,7 +371,7 @@ export class VehiclePassagesService {
           passage: {
             ...touched.passage,
             decidesAccess:
-              takeover === 'promoted' ? true : access.decidesAccess,
+              takeover === 'promoted' ? true : effective.decidesAccess,
             leaderClaimedAt: now,
             leaderToken,
           },
@@ -338,6 +380,63 @@ export class VehiclePassagesService {
       }
       return { kind: 'sighting', ...touched };
     });
+  }
+
+  /**
+   * ¿Una cámara de ACCESO con sentido fijo debe NO decidir esta lectura
+   * porque OTRAS cámaras establecieron la dirección contraria en la pasada?
+   *
+   * La pasada guarda la dirección ya fusionada, sin la cámara de origen; el
+   * origen sale de sus lecturas (`plate_detections.passageId` + `cameraId` +
+   * `meta.direction/direction_source`, sin migración). Se toma la mejor
+   * lectura (mayor prioridad de fuente) de las demás cámaras, sin contar las
+   * variantes de OCR; las lecturas de ESTA cámara nunca cuentan para bloquearla.
+   * Bloquea solo si esa dirección contradice la fija (ver
+   * `contradictsFixedDirection`) y la dirección fusionada de la pasada sigue
+   * siendo esa (si la medición propia, de mayor prioridad, la corrigió, no hay
+   * contradicción). Deja el motivo en `detection.meta`.
+   */
+  private async isBlockedByOtherCameras(
+    manager: EntityManager,
+    open: VehiclePassage,
+    access: ClaimAccess,
+    fixed: FixedAccessDirection | null,
+    merged: DirectionReading,
+    detection: PlateDetection,
+  ): Promise<boolean> {
+    if (!access.decidesAccess || fixed === null) return false;
+    const rows = await manager.query<
+      Array<{ direction: string | null; source: string | null }>
+    >(
+      `SELECT d."meta" ->> 'direction' AS "direction", d."meta" ->> 'direction_source' AS "source"
+       FROM "plate_detections" d
+       WHERE d."passageId" = $1 AND d."cameraId" <> $2
+         AND (d."meta" ->> 'direction') IN ('entry', 'exit')
+         AND (d."meta" ->> 'plate_variant_of_passage') IS NULL`,
+      [open.id, detection.cameraId],
+    );
+    let others: DirectionReading = { direction: 'unknown', source: 'none' };
+    for (const row of rows) {
+      const candidate = readDirection(
+        row.direction as PassageDirection | null,
+        row.source as PassageDirectionSource | null,
+      );
+      if (shouldUpgradeDirection(others, candidate)) others = candidate;
+    }
+    if (
+      !contradictsFixedDirection(fixed, others) ||
+      merged.direction !== others.direction
+    ) {
+      return false;
+    }
+    detection.meta = {
+      ...(detection.meta ?? {}),
+      access_skipped_reason: directionMismatchReason(fixed),
+    };
+    this.logger.log(
+      `Cámara de acceso con sentido fijo '${fixed}': otra cámara estableció el sentido contrario en la pasada de ${maskPlate(detection.plate)}; la lectura no decide acceso`,
+    );
+    return true;
   }
 
   /**
@@ -510,13 +609,14 @@ export class VehiclePassagesService {
       // el recorte legacy aún en `meta` durante la transición); el frontend las
       // pide a `GET /detections/plates/:id/crop|frame`.
       this.dataSource.query<SightingRow[]>(
-        `SELECT r."id", r."passageId", r."cameraId", r."createdAt", r."direction", r."source", r."hasCrop", r."hasFrame"
+        `SELECT r."id", r."passageId", r."cameraId", r."createdAt", r."direction", r."source", r."hasCrop", r."hasFrame", r."accessSkippedReason"
          FROM (
            SELECT d."id", d."passageId", d."cameraId", d."createdAt",
                   d."meta" ->> 'direction' AS "direction",
                   d."meta" ->> 'direction_source' AS "source",
                   (d."plateCropKey" IS NOT NULL OR (d."meta" ->> 'snapshot_jpeg_b64') IS NOT NULL) AS "hasCrop",
                   (d."fullFrameKey" IS NOT NULL) AS "hasFrame",
+                  d."meta" ->> 'access_skipped_reason' AS "accessSkippedReason",
                   row_number() OVER (PARTITION BY d."passageId" ORDER BY d."createdAt" DESC, d."id" DESC) AS "rn"
            FROM "plate_detections" d
            WHERE d."passageId" = ANY($1::uuid[])
@@ -556,6 +656,7 @@ export class VehiclePassagesService {
       directionSource: reading.source,
       hasCrop: row.hasCrop === true,
       hasFrame: row.hasFrame === true,
+      accessSkippedReason: row.accessSkippedReason ?? null,
     };
   }
 
@@ -791,6 +892,7 @@ export class VehiclePassagesService {
     detection: PlateDetection,
     reading: DirectionReading,
     now: Date,
+    blocked = false,
   ): Promise<{
     detection: PlateDetection;
     passage: VehiclePassage;
@@ -800,8 +902,11 @@ export class VehiclePassagesService {
       readDirection(open.direction, open.directionSource),
       reading,
     );
+    // Una lectura bloqueada por el sentido fijo es evidencia pero NO desliza la
+    // ventana de la pasada: si no, quien entra y sigue a la vista de la cámara
+    // de salida mantendría abierta la pasada de entrada indefinidamente.
     const patch: QueryDeepPartialEntity<VehiclePassage> = {
-      lastSeenAt: now,
+      ...(blocked ? {} : { lastSeenAt: now }),
       sightingCount: () => '"sightingCount" + 1',
     };
     if (upgrade) {
@@ -823,7 +928,7 @@ export class VehiclePassagesService {
     });
     const passage: VehiclePassage = {
       ...open,
-      lastSeenAt: now,
+      lastSeenAt: blocked ? open.lastSeenAt : now,
       sightingCount: open.sightingCount + 1,
       direction: upgrade ? reading.direction : open.direction,
       directionSource: upgrade ? reading.source : open.directionSource,
