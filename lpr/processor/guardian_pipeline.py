@@ -5,6 +5,11 @@
 `FrameResult.decisions` son anomalías; `FrameResult.passages` los pasos de la bitácora
 peatonal (línea de paso), que van por otro camino y nunca por la IA.
 
+Interlock del portón (opcional, `safety=`): con una zona `gate-safety`, cada inferencia
+alimenta un `GateSafetyMonitor` (presencia en la puerta peatonal) y mientras la puerta no esté
+confirmada como libre se INFIERE AUNQUE NO HAYA MOVIMIENTO (una persona quieta se funde con el
+fondo de MOG2). Sin zona `gate-safety`, o sin `safety`, el camino es el de siempre.
+
 El worker (`guardian_worker.py`) solo agrega captura RTSP, hilo de zonas y envío
 al backend; `lpr/tools/guardian_replay.py` agrega lectura de clips y puntaje.
 Ambos llaman a `GuardianPipeline.process(frame, now)`, así que lo que se mide en
@@ -19,12 +24,13 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
 from lpr.detector.runtime import ModelUnavailable
+from lpr.processor.gate_safety import DEFAULT_MIN_OVERLAP, GateSafetyMonitor, zone_occupied
 from lpr.processor.guardian_rules import AnomalyDecision, Detection, PassageDecision, PassageEvent
 
 PERSON_CLASS = 0
@@ -152,6 +158,12 @@ class FrameResult:
     retained: bool = False
     people: int = 0
     inference_ms: float = 0.0
+    # Interlock `gate-safety`: `gate_active` = la cámara tiene la zona y hay monitor;
+    # `gate_state` = presencia CONFIRMADA (True ocupada / False libre / None sin confirmar);
+    # `gate_changed` = este cuadro cambió el estado confirmado.
+    gate_active: bool = False
+    gate_state: Optional[bool] = None
+    gate_changed: bool = False
 
 
 def extract_detections(results: Any) -> List[Detection]:
@@ -171,6 +183,21 @@ def extract_detections(results: Any) -> List[Detection]:
     return out
 
 
+def extract_person_boxes(results: Any) -> List[Tuple[float, float, float, float]]:
+    """TODAS las cajas de personas del resultado, con o sin id de track: el interlock cuenta
+    desde la primera detección (no espera a que el track sea estable)."""
+    out: List[Tuple[float, float, float, float]] = []
+    if not results:
+        return out
+    boxes = results[0].boxes
+    if boxes is None:
+        return out
+    for box in boxes:
+        x1, y1, x2, y2 = box.xyxy[0].tolist()
+        out.append((float(x1), float(y1), float(x2), float(y2)))
+    return out
+
+
 def count_people(results: Any) -> int:
     if not results or results[0].boxes is None:
         return 0
@@ -179,7 +206,11 @@ def count_people(results: Any) -> int:
 
 class GuardianPipeline:
     def __init__(self, model: Any, rules: Any, gate: MotionGate,
-                 device: Optional[str] = None, imgsz: int = DEFAULT_IMGSZ) -> None:
+                 device: Optional[str] = None, imgsz: int = DEFAULT_IMGSZ,
+                 safety: Optional[GateSafetyMonitor] = None,
+                 gate_min_overlap: float = DEFAULT_MIN_OVERLAP) -> None:
+        self.safety = safety
+        self.gate_min_overlap = float(gate_min_overlap)
         self.model = model
         self.rules = rules
         self.gate = gate
@@ -197,11 +228,22 @@ class GuardianPipeline:
         # Solo cuesta CPU; las anomalias siguen decidiendose por sus zonas.
         has_line = getattr(self.rules, 'passage_line', None) is not None
         gate = self.gate.check(frame, now, [] if has_line else self.rules.zone_pixel_polygons((w, h)))
-        if not gate.run:
+        # Interlock del portón: los polígonos de la puerta peatonal de ESTE cuadro.
+        safety = self.safety
+        safety_polys: List[np.ndarray] = []
+        if safety is not None and hasattr(self.rules, 'gate_safety_pixel_polygons'):
+            safety_polys = list(self.rules.gate_safety_pixel_polygons((w, h)))
+        gate_active = safety is not None and bool(safety_polys)
+        if safety is not None and not gate_active:
+            safety.reset()   # zona quitada: ningún estado viejo sobrevive a una zona nueva
+        elif gate_active:
+            safety.touch(now)   # un hueco largo sin cuadros (stream trabado) invalida "libre"
+        if not gate.run and not (gate_active and safety.must_infer()):
             # Sin YOLO no hay evidencia de ausencia, pero la memoria igual se acota.
             self.rules.purge(now)
             return FrameResult(motion=gate.motion, retained=gate.retained,
-                               passage_events=self.rules.take_passage_events())
+                               passage_events=self.rules.take_passage_events(),
+                               gate_active=gate_active, gate_state=safety.state if gate_active else None)
 
         started = time.perf_counter()
         # classes=[0] (solo personas), persist=True (ids entre frames); imgsz=960 es un
@@ -212,14 +254,22 @@ class GuardianPipeline:
         except ModelUnavailable:
             # Modelo inutilizable (el runtime ya registro el error UNA vez): sin inferencia, sin traza por cuadro.
             self.rules.purge(now)
+            changed = safety.mark_blind() if gate_active else False   # sin modelo no se ve a nadie
             return FrameResult(motion=gate.motion, retained=gate.retained,
-                               passage_events=self.rules.take_passage_events())
+                               passage_events=self.rules.take_passage_events(),
+                               gate_active=gate_active, gate_state=None, gate_changed=changed)
         ms = (time.perf_counter() - started) * 1000.0
         people = count_people(results)
         if people:
             self.gate.note_people(now)
         decisions = self.rules.update(now, extract_detections(results), (w, h))
+        gate_changed = False
+        if gate_active:
+            occupied = zone_occupied(extract_person_boxes(results), safety_polys, self.gate_min_overlap)
+            gate_changed = safety.observe(now, occupied)
         return FrameResult(decisions=decisions, passages=self.rules.take_passages(),
                            passage_events=self.rules.take_passage_events(),
                            ran_inference=True, motion=gate.motion,
-                           retained=gate.retained, people=people, inference_ms=ms)
+                           retained=gate.retained, people=people, inference_ms=ms,
+                           gate_active=gate_active, gate_state=safety.state if gate_active else None,
+                           gate_changed=gate_changed)

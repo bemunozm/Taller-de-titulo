@@ -38,6 +38,12 @@ export interface DoorOpenAuditEntry {
   detectionId?: string | null;
   /** Intento de acceso aprobado (`lpr-approval`). */
   attemptId?: string | null;
+  /**
+   * Raw gate-safety interlock status at the moment of a HUMAN-triggered
+   * vehicular opening (`lpr-approval`, `manual`). Informative: those openings
+   * never wait for it.
+   */
+  gateSafetyStatus?: string | null;
   /** Patente (se enmascara antes de guardarse, igual que el resto de la auditoría). */
   plate?: string | null;
   /** Actor del agente (usuario o hub) y su canal. */
@@ -47,6 +53,50 @@ export interface DoorOpenAuditEntry {
 
 /** Tipo de entidad de las filas de auditoría de una orden de apertura. */
 export const DOOR_OPEN_AUDIT_ENTITY_TYPE = 'DoorOpenCommand';
+
+/**
+ * Ciclo de una apertura automática que el interlock de la puerta peatonal
+ * (`gate-safety`) retuvo: `held` al retenerla, `joined` si se unió a otra ya
+ * retenida y luego UNO de los desenlaces (`released` = se abrió, el resto = no
+ * se abrió).
+ */
+export type DoorOpenHoldEvent =
+  | 'held'
+  | 'joined'
+  | 'released'
+  | 'cancelled-timeout'
+  | 'cancelled-no-signal'
+  | 'failed'
+  | 'aborted';
+
+/** Lo que queda en `audit_logs` de una apertura retenida por el interlock. */
+export interface DoorOpenHoldAuditEntry {
+  event: DoorOpenHoldEvent;
+  organizationId: string | null;
+  /** Detección que originó la apertura (es el `entityId` de la fila). */
+  detectionId: string;
+  /** Patente (se enmascara antes de guardarse). */
+  plate?: string | null;
+  /** Milisegundos que esperó (en los desenlaces). */
+  heldMs?: number;
+  /** `commandId` de la orden de apertura (solo `released`). */
+  commandId?: string | null;
+}
+
+/** Tipo de entidad de las filas de auditoría de una apertura retenida. */
+export const DOOR_OPEN_HOLD_AUDIT_ENTITY_TYPE = 'DoorOpenHold';
+
+const HOLD_EVENT_DESCRIPTIONS: Record<DoorOpenHoldEvent, string> = {
+  held: 'apertura retenida: persona en la puerta peatonal',
+  joined: 'apertura unida a otra ya retenida (no se apila otro pulso)',
+  released: 'apertura liberada: la puerta peatonal quedó libre',
+  'cancelled-timeout':
+    'apertura cancelada: persona en la puerta peatonal hasta el límite de espera',
+  'cancelled-no-signal':
+    'apertura cancelada: sin señal de la cámara de seguridad del portón',
+  failed: 'apertura fallida tras la espera: no se pudo emitir la orden',
+  aborted: 'apertura descartada: el servicio se apagó durante la espera',
+};
 
 /**
  * Auditoría de TODA apertura física (relé del portón o la puerta). Se usa
@@ -77,6 +127,38 @@ export class DoorOpenAuditor {
     });
   }
 
+  /**
+   * Auditoría de una apertura retenida por el interlock. Mismas garantías que
+   * `record`: best-effort, no asíncrona para quien la llama y nunca lanza.
+   */
+  recordHold(entry: DoorOpenHoldAuditEntry): void {
+    void this.writeHold(entry).catch((error: unknown) => {
+      this.logger.warn(
+        `No se pudo auditar la apertura retenida (${entry.event}, detectionId=${entry.detectionId}): ${errorMessage(error)}`,
+      );
+    });
+  }
+
+  private async writeHold(entry: DoorOpenHoldAuditEntry): Promise<void> {
+    await this.auditService.log({
+      module: AuditModule.DIGITAL_CONCIERGE,
+      action: AuditAction.CREATE,
+      organizationId: entry.organizationId,
+      entityId: entry.detectionId,
+      entityType: DOOR_OPEN_HOLD_AUDIT_ENTITY_TYPE,
+      newValue: redactPersonalData({
+        event: entry.event,
+        source: 'lpr',
+        accessType: 'vehicular',
+        detectionId: entry.detectionId,
+        plate: entry.plate ?? undefined,
+        heldMs: entry.heldMs,
+        commandId: entry.commandId ?? undefined,
+      }),
+      description: `Interlock del portón (lpr, vehicular): ${HOLD_EVENT_DESCRIPTIONS[entry.event]}`,
+    });
+  }
+
   private async write(entry: DoorOpenAuditEntry): Promise<void> {
     const delivered = entry.modules > 0;
     await this.auditService.log({
@@ -97,6 +179,7 @@ export class DoorOpenAuditor {
         visitId: entry.visitId ?? undefined,
         detectionId: entry.detectionId ?? undefined,
         attemptId: entry.attemptId ?? undefined,
+        gateSafetyStatus: entry.gateSafetyStatus ?? undefined,
         plate: entry.plate ?? undefined,
         actorId: entry.actorId ?? undefined,
         channel: entry.channel ?? undefined,

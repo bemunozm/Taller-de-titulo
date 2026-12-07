@@ -37,4 +37,10 @@ describe('backend/.env.example', () => {
     expect(raw).toContain('HUB_FIRMWARE_DIR');
     expect(raw).toContain('TRUST_PROXY');
   });
+
+  it('documenta las variables del interlock del portón (gate-safety)', () => {
+    expect(raw).toContain('GATE_SAFETY_STALE_MS');
+    expect(raw).toContain('GATE_SAFETY_MAX_HOLD_MS');
+    expect(raw).toContain('GATE_SAFETY_ON_NO_SIGNAL');
+  });
 });

@@ -10,6 +10,9 @@ import {
   LOG_LEVEL_VALUES,
   normalizeIp,
   parseBooleanFlag,
+  parseGateSafetyMaxHoldMs,
+  parseGateSafetyOnNoSignal,
+  parseGateSafetyStaleMs,
   parseLprPassageFuzzySeconds,
   parseLprPassageOrphanSeconds,
   parseLprPassageReverseMinSeconds,
@@ -912,6 +915,54 @@ describe('LOG_LEVEL (Fase 4 · P7)', () => {
       );
     },
   );
+});
+
+describe('GATE_SAFETY_* (interlock del portón)', () => {
+  it.each([
+    [
+      'GATE_SAFETY_STALE_MS',
+      ['1000', '5000', ' 60000 ', '', '  '],
+      ['999', '60001', '0', '-1', '1.5', '5s'],
+    ],
+    [
+      'GATE_SAFETY_MAX_HOLD_MS',
+      ['1000', '30000', '300000', ''],
+      ['999', '300001', 'x', '30 s'],
+    ],
+    [
+      'GATE_SAFETY_ON_NO_SIGNAL',
+      ['block', 'open', ''],
+      ['BLOCK', 'allow', 'true'],
+    ],
+  ])(
+    '%s: acepta lo válido y rechaza lo demás nombrando la variable',
+    (name, good, bad) => {
+      for (const value of good) {
+        expect(() => validateEnv(validEnv({ [name]: value }))).not.toThrow();
+      }
+      for (const value of bad) {
+        expect(() => validateEnv(validEnv({ [name]: value }))).toThrow(
+          new RegExp(name),
+        );
+      }
+    },
+  );
+
+  it('los parsers aplican los defaults y fallan ante un valor inválido', () => {
+    expect(parseGateSafetyStaleMs(undefined)).toBe(5000);
+    expect(parseGateSafetyStaleMs(' 2500 ')).toBe(2500);
+    expect(parseGateSafetyMaxHoldMs('')).toBe(30000);
+    expect(parseGateSafetyMaxHoldMs('45000')).toBe(45000);
+    expect(parseGateSafetyOnNoSignal(undefined)).toBe('block');
+    expect(parseGateSafetyOnNoSignal('open')).toBe('open');
+    expect(() => parseGateSafetyStaleMs('10')).toThrow(/GATE_SAFETY_STALE_MS/);
+    expect(() => parseGateSafetyMaxHoldMs('999999')).toThrow(
+      /GATE_SAFETY_MAX_HOLD_MS/,
+    );
+    expect(() => parseGateSafetyOnNoSignal('maybe')).toThrow(
+      /GATE_SAFETY_ON_NO_SIGNAL/,
+    );
+  });
 });
 
 describe('VISIT_ACTIVE_GRACE_HOURS (Fase 4 · P7, QA A1)', () => {

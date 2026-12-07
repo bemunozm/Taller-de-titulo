@@ -1,6 +1,6 @@
 import clsx from 'clsx'
-import { getAccessDecisionMeta } from '@/helpers/accessDecision'
 import { alertRiskLabel, alertStatusLabel } from '@/helpers/alertLabels'
+import { getAttemptStatusMeta } from '@/helpers/gateSafety'
 import type { TraceTone } from '@/helpers/traceTone'
 import type { AnomalyStatus } from '@/types/anomaly'
 
@@ -35,8 +35,8 @@ export function TraceTag({ label, tone, className }: TraceTagProps) {
 }
 
 /** Resultado de un paso de vehículo (Permitido, Denegado, Por aprobar...). */
-export function DecisionTag({ decision, className }: { decision: string; className?: string }) {
-  const meta = getAccessDecisionMeta(decision)
+export function DecisionTag({ decision, reason, className }: { decision: string; reason?: string | null; className?: string }) {
+  const meta = getAttemptStatusMeta(decision, reason)
   return <TraceTag label={meta.label} tone={meta.tone} className={className} />
 }
 

@@ -1,0 +1,61 @@
+{
+  "contract": "gate-safety",
+  "description": "Interlock del portón vehicular con la puerta peatonal. La hoja del portón corre hacia la puerta peatonal: si el Guardián ve a una persona en ella, la apertura AUTOMÁTICA por patente (LPR) espera a que quede libre; si no queda libre en el plazo, se cancela y se registra. Solo el camino del LPR pasa por el interlock: la apertura manual, el QR del kiosko, el agente y la respuesta del residente no cambian.",
+  "zone": {
+    "description": "Nuevo tipo de zona del Guardián en Camera.guardianZones (PATCH /cameras/:id/zones, GET /anomalies/cameras/:id/zones). Mismo formato que las demás (polígono de 3 a 100 puntos normalizados 0..1). NUNCA genera anomalías de intrusión ni merodeo y no cambia el comportamiento de los otros tipos. Su sola presencia en CUALQUIER cámara del condominio (aunque tenga enableGuardian apagado o esté inactiva) enciende el interlock; sin ninguna zona gate-safety el portón se comporta como siempre. Apagar el Guardián NO desactiva el interlock: esa cámara deja de reportar, la señal vence y manda GATE_SAFETY_ON_NO_SIGNAL (con block, las aperturas automáticas se retienen y cancelan). Para desactivarlo hay que borrar la zona. Validez compartida con el worker: contracts/guardian-zones.cases.json (>= 3 puntos, todos {x,y} numéricos finitos; un punto malformado descarta el polígono entero).",
+    "type": "gate-safety",
+    "example": { "points": [{ "x": 0.4, "y": 0.4 }, { "x": 0.6, "y": 0.4 }, { "x": 0.6, "y": 0.6 }, { "x": 0.4, "y": 0.6 }], "type": "gate-safety" },
+    "notes": "loiterSeconds no aplica y se ignora. El tipo no es el de la bitácora peatonal (passageLine)."
+  },
+  "presence": {
+    "description": "Lo envía el worker Guardián de la cámara que tiene la zona: al instante en cada cambio de estado y como latido de ~1 s mientras procesa cuadros. Sin cuadros procesados (stream caído, Guardián deshabilitado, zona quitada) NO envía nada: el backend ve la señal vencida.",
+    "request": "POST /api/v1/gate-safety/presence",
+    "auth": "API key de servicio (header x-api-key, ServiceApiKeyGuard); la cámara debe ser del condominio de la key",
+    "rateLimit": "gate-safety-presence: 2400 por minuto por API key. Capacidad: cada cámara envía como máximo 4/s (latido mínimo 0,5 s => 2/s, más cambios de estado espaciados >= 0,25 s) = 240/min; 10 cámaras a la tasa máxima caben sin 429 (8 con holgura). El latido por defecto es 1 s y LPR_GATE_SAFETY_HEARTBEAT_SECONDS se acota a 0,5..2 s.",
+    "body": {
+      "cameraId": "string, 1..160 caracteres: UUID o mountPath de la cámara (sin el sufijo _guardia)",
+      "occupied": "boolean: true si al menos una persona toca la zona gate-safety",
+      "observedAt": "entero 1..4102444800000: epoch en milisegundos de la observación. La vigencia se mide con el reloj del backend al recibirlo (receivedAt). Un reporte con observedAt anterior al guardado por menos de 10 s se ignora (llegó desordenado); si es anterior por más se acepta (el reloj del worker retrocedió). No hay rechazo absoluto contra el reloj del servidor (el desfase entre procesos no está acotado)."
+    },
+    "unknownKeys": "400 (whitelist + forbidNonWhitelisted)",
+    "responses": {
+      "200": "{ \"accepted\": true } guardado (también si la cámara tiene la zona pero el Guardián apagado o está inactiva, o si se ignoró por llegar desordenado); { \"accepted\": false } la cámara es del condominio pero no tiene zona gate-safety: se ignora",
+      "400": "cuerpo inválido",
+      "401": "API key inválida",
+      "403": "cámara inexistente o de otro condominio (no se guarda nada)",
+      "429": "tope por minuto"
+    },
+    "storage": "En memoria del proceso del backend, por condominio y cámara ({ occupied, observedAt, receivedAt }). Efímero a propósito; supone UNA instancia del backend."
+  },
+  "status": {
+    "not-configured": "Ninguna cámara del condominio (esté activa o no, con o sin Guardián) tiene zona gate-safety válida (se cachea ~5 s). Si la consulta falla o tarda más de 1,5 s y no hay un último valor con cámaras, NO se asume not-configured: se trata como configurado y no-signal.",
+    "clear": "Hay señal fresca de las cámaras configuradas y ninguna ve a nadie.",
+    "occupied": "Alguna cámara con señal fresca reporta occupied=true; o (política block) una cámara configurada no tiene señal fresca.",
+    "no-signal": "Hay zona pero ninguna cámara reportó dentro de GATE_SAFETY_STALE_MS."
+  },
+  "env": {
+    "GATE_SAFETY_STALE_MS": "default 5000, entero 1000..60000",
+    "GATE_SAFETY_MAX_HOLD_MS": "default 30000, entero 1000..300000",
+    "GATE_SAFETY_ON_NO_SIGNAL": "block (default: sin señal se trata como persona presente) | open (se trata como libre)"
+  },
+  "humanOpenings": {
+    "rule": "La retención aplica SOLO a la apertura AUTOMÁTICA por patente (LPR). Una apertura que dispara una persona (el conserje aprueba un paso pendiente con 'Dejar entrar', o el botón manual 'Abrir' del portón) NUNCA espera: abre de inmediato como antes. En su lugar se anota el estado crudo del interlock y la interfaz avisa antes.",
+    "status": {
+      "request": "GET /api/v1/gate-safety/status",
+      "auth": "Sesión del navegador (AuthGuard + AuthorizationGuard) con 'detections.approve' O 'access.manual-open'. El condominio sale de la sesión (sin parámetros); un usuario sin condominio propio (super-admin) recibe not-configured.",
+      "response": "{ \"status\": \"not-configured\" | \"clear\" | \"occupied\" | \"no-signal\" }",
+      "notes": "Estado CRUDO: no-signal NO se pliega a occupied (la política GATE_SAFETY_ON_NO_SIGNAL solo gobierna la apertura automática). Solo lectura en memoria (más la caché de zonas de ~5 s).",
+      "rateLimit": "gate-safety-status: 300 por minuto por usuario (un panel con sondeo de 2 s = 30/min por pestaña)"
+    },
+    "approval": "PATCH /detections/pending/:id/respond (aprobar abriendo, source 'lpr-approval'): abre siempre. La respuesta suma gate.gateSafety = estado crudo al abrir (aditivo; ausente si no se pudo leer). Con occupied se agrega al reason el sufijo 'Apertura con aviso: había una persona en la puerta peatonal'; con no-signal, 'Apertura con aviso: sin señal de la cámara de seguridad del portón'. La auditoría DoorOpenCommand lleva gateSafetyStatus.",
+    "manualOpen": "POST /access/manual-open con type 'vehicular': abre siempre; la respuesta suma gateSafety (aditivo) y la auditoría lo incluye. 'pedestrian' no cambia.",
+    "unchanged": "QR del kiosko, tool del agente y respuesta del residente no pasan por el interlock ni lo consultan.",
+    "reasonPrefixes": "Prefijos estables de los sufijos que escribe el interlock en access_attempts.reason: 'Apertura retenida', 'Apertura cancelada', 'Apertura fallida', 'Apertura descartada' (el portón NO se abrió) y 'Apertura con aviso' (el portón SÍ se abrió por orden humana con el interlock no libre)."
+  },
+  "heldOpening": {
+    "description": "POST /detections/plates responde normalmente sin esperar la retención. La orden de apertura (hub:door_open) se crea en el instante de abrir. Una segunda lectura Permitido del mismo condominio mientras hay una retención se une a ella (un solo pulso).",
+    "auditLogs": "module DIGITAL_CONCIERGE, action CREATE, entityType DoorOpenHold, entityId = id de la detección; newValue.event = held | joined | released | cancelled-timeout | cancelled-no-signal | failed | aborted. La apertura real sigue auditándose como DoorOpenCommand (source lpr).",
+    "accessAttemptReason": "access_attempts.reason (decision NO cambia, sigue 'Permitido'): Todo sufijo empieza por uno de los prefijos estables 'Apertura retenida', 'Apertura cancelada', 'Apertura fallida', 'Apertura descartada'. Valores: '<motivo original> - Apertura retenida: persona en la puerta peatonal' mientras espera y luego 'Apertura retenida N s: persona en la puerta peatonal' | 'Apertura cancelada: persona en la puerta peatonal durante N s' | 'Apertura cancelada: sin señal de la cámara de seguridad del portón' | 'Apertura retenida: se abrirá junto con la anterior (persona en la puerta peatonal)' | 'Apertura fallida tras la espera: no se pudo emitir la orden al portón' | 'Apertura descartada: el servicio se reinició durante la espera'.",
+    "notification": "Al cancelar, notificación SYSTEM_ALERT de prioridad alta a los conserjes del condominio."
+  }
+}

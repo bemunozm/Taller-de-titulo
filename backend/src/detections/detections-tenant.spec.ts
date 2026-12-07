@@ -13,6 +13,10 @@ import {
   type Repository,
 } from 'typeorm';
 import { DetectionsService } from './detections.service';
+import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+} from './gate-safety.double';
 import { asMediaService, createMediaDouble } from './media.double';
 import {
   asPassagesService,
@@ -139,6 +143,7 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
       asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(createPassagesDouble()),
+      asGateSafetyService(createGateSafetyDouble()),
     );
   });
 
@@ -636,6 +641,7 @@ describe('DetectionsService — SQL del claim de respond (P5.C)', () => {
       asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(createPassagesDouble()),
+      asGateSafetyService(createGateSafetyDouble()),
     );
 
     await service.respondToPendingDetection(

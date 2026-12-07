@@ -28,6 +28,8 @@ import { MANUAL_OPEN_PERMISSION } from '../common/constants/default-permissions.
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import { ManualOpenDto } from './dto/manual-open.dto';
+import { GateSafetyService } from '../gate-safety/gate-safety.service';
+import type { GateSafetyStatus } from '../gate-safety/gate-safety.types';
 import { HubGateway } from './hub.gateway';
 
 /** Respuesta de la apertura manual. */
@@ -36,6 +38,11 @@ export interface ManualOpenResult {
   delivered: boolean;
   /** Cantidad de módulos/hubs físicos que recibieron la orden. */
   modules: number;
+  /**
+   * Estado crudo del interlock del portón al abrir (solo `vehicular`; aditivo,
+   * ausente si no se pudo leer). La apertura manual NUNCA espera al interlock.
+   */
+  gateSafety?: GateSafetyStatus;
 }
 
 interface ManualOpenRequest {
@@ -70,6 +77,7 @@ export class AccessControlController {
   constructor(
     private readonly hubGateway: HubGateway,
     private readonly tenantContext: TenantContextService,
+    private readonly gateSafety: GateSafetyService,
   ) {}
 
   @Post('manual-open')
@@ -98,12 +106,22 @@ export class AccessControlController {
   ): Promise<ManualOpenResult> {
     const organizationId = await this.resolveOrganizationId(dto);
 
+    // Apertura de un humano: nunca espera al interlock; solo se anota su estado.
+    const gateSafety =
+      dto.type === 'vehicular'
+        ? await this.gateSafety.statusForHuman(organizationId)
+        : undefined;
+
     const commandId = randomUUID();
     const modules = this.hubGateway.sendDoorOpen(
       { hubId: null, organizationId },
       { type: dto.type, commandId },
     );
-    const result: ManualOpenResult = { delivered: modules > 0, modules };
+    const result: ManualOpenResult = {
+      delivered: modules > 0,
+      modules,
+      ...(gateSafety ? { gateSafety } : {}),
+    };
 
     // La fila de auditoría la escribe `AuditInterceptor` (con el usuario):
     // lleva el condominio EFECTIVO (el del super-admin que lo indicó) y el

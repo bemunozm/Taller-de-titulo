@@ -7,6 +7,10 @@ import {
   readerFromEnv,
 } from '../database/typeorm-options';
 import { DetectionsService } from './detections.service';
+import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+} from './gate-safety.double';
 import { asMediaService, createMediaDouble } from './media.double';
 import { VehiclePassagesService } from './vehicle-passages.service';
 import { PlateDetection } from './entities/plate-detection.entity';
@@ -172,6 +176,7 @@ suite('Pasadas de vehículos (Postgres real)', () => {
       asMediaService(createMediaDouble()),
       noConfig,
       passages,
+      asGateSafetyService(createGateSafetyDouble()),
     );
   });
 

@@ -1,4 +1,5 @@
 import { getAttemptDirection, getEffectiveDecision, type AttemptDirection } from './accessDecision'
+import { gateDidNotOpen, gateSafetyOutcome, type GateSafetyOutcome } from './gateSafety'
 import { formatClock } from './visitsView'
 
 /**
@@ -64,6 +65,25 @@ function withPeriod(text: string): string {
   return /[.!?]$/.test(text) ? text : `${text}.`
 }
 
+function describeGateOutcome(outcome: GateSafetyOutcome): string {
+  switch (outcome.kind) {
+    case 'held':
+      return outcome.joined
+        ? 'La apertura espera a que se despeje la puerta peatonal y se abrirá junto con la anterior.'
+        : 'La apertura espera a que se despeje la puerta peatonal.'
+    case 'cancelled':
+      if (outcome.cause === 'no-signal') return 'El portón no se abrió: no hay señal de la cámara de seguridad del portón.'
+      if (outcome.cause === 'person') {
+        return `El portón no se abrió: había una persona en la puerta peatonal${outcome.seconds !== null ? ` durante ${outcome.seconds} s` : ''}.`
+      }
+      return 'El portón no se abrió: la apertura se canceló.'
+    case 'failed':
+      return 'El portón no se abrió: hubo un error al enviar la orden.'
+    case 'discarded':
+      return 'El portón no se abrió: la apertura se descartó.'
+  }
+}
+
 export function getVehicleSummary(input: VehicleSummaryInput, now: Date = new Date()): VehicleSummary {
   const decision = getEffectiveDecision({ decision: input.decision, expiresAt: input.expiresAt }, now)
   const direction = getAttemptDirection(input)
@@ -76,12 +96,26 @@ export function getVehicleSummary(input: VehicleSummaryInput, now: Date = new Da
 
   switch (decision) {
     case 'Permitido': {
+      const outcome = gateSafetyOutcome(input.reason)
+      if (outcome && gateDidNotOpen(outcome)) {
+        return {
+          who: vehicle.who,
+          context: outcome.kind === 'held' ? 'espera la puerta peatonal' : 'el portón no se abrió',
+          headline: outcome.kind === 'held' ? 'La apertura está en espera' : 'El portón no se abrió',
+          explanation: `Vehículo autorizado. ${describeGateOutcome(outcome)}`,
+          direction,
+        }
+      }
       const opened = isManual(input.method) ? 'Lo autorizó la portería.' : 'El portón se abrió solo.'
+      const waited =
+        outcome?.kind === 'held' && outcome.seconds !== null
+          ? ` Esperó ${outcome.seconds} s porque había una persona en la puerta peatonal.`
+          : ''
       return {
         who: vehicle.who,
         context: vehicle.place ?? '',
         headline: entryExit(`Entró a las ${time}`, `Salió a las ${time}`, `Pasó a las ${time}`),
-        explanation: `${vehicle.origin}${vehicle.place && !vehicle.origin.startsWith('Visita') ? `, ${vehicle.place}` : ''}. ${opened}`,
+        explanation: `${vehicle.origin}${vehicle.place && !vehicle.origin.startsWith('Visita') ? `, ${vehicle.place}` : ''}. ${opened}${waited}`,
         direction,
       }
     }

@@ -277,6 +277,31 @@ def post_pedestrian_passage(backend_url: str, payload: dict, dry_run: bool = Tru
     return _post_degrading_images(url, dto, dry_run, stages=[[('snapshot_jpeg_b64',)]], what='el paso peatonal')
 
 
+# El latido de presencia del interlock es de alta frecuencia y caduca en segundos: UN intento,
+# timeouts cortos, sin reintentos ni espera (el hilo que lo envía manda el siguiente latido).
+GATE_PRESENCE_TIMEOUT = (1.5, 2.0)
+
+
+def post_gate_safety_presence(backend_url: str, payload: dict, dry_run: bool = True) -> int:
+    """Envía la presencia en la puerta peatonal a `POST /gate-safety/presence`.
+
+    Contrato: `contracts/gate-safety.json`. Cuerpo cerrado `{cameraId, occupied, observedAt}`
+    (el backend rechaza claves extra). Devuelve el código HTTP o `STATUS_NOT_SENT` si no hubo
+    respuesta. NUNCA lanza, no reintenta y no duerme: ver `GATE_PRESENCE_TIMEOUT`."""
+    dto = {key: payload[key] for key in ('cameraId', 'occupied', 'observedAt') if key in payload}
+    if dry_run:
+        logging.debug('DRY RUN - presencia (no enviada): %s', dto)
+        return 200
+    url = f'{backend_base_url(backend_url)}/gate-safety/presence'
+    try:
+        resp = requests.post(url, json=dto, headers={'Content-Type': 'application/json', **service_headers()},
+                             timeout=GATE_PRESENCE_TIMEOUT, allow_redirects=False)
+    except Exception as exc:
+        logging.debug('POST gate-safety/presence falló sin respuesta (%s)', type(exc).__name__)
+        return STATUS_NOT_SENT
+    return resp.status_code
+
+
 def post_anomaly(backend_url: str, payload: dict, dry_run: bool = True) -> int:
     """Envía una anomalía visual (Guardia) al backend."""
     # Asegurar endpoint de anomalías

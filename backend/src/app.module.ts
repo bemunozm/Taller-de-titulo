@@ -36,6 +36,7 @@ import { DashboardModule } from './dashboard/dashboard.module';
 import { HubModule } from './hub/hub.module';
 import { AnomaliesModule } from './anomalies/anomalies.module';
 import { PedestrianPassagesModule } from './pedestrian-passages/pedestrian-passages.module';
+import { GateSafetyModule } from './gate-safety/gate-safety.module';
 import { TenantModule } from './common/tenant/tenant.module';
 import { OnboardingModule } from './onboarding/onboarding.module';
 import { AgentModule } from './agent/agent.module';
@@ -107,6 +108,8 @@ import { MediaBackfillModule } from './media-backfill/media-backfill.module';
     AnomaliesModule,
     // Bitácora peatonal del Guardián: tabla propia, fuera del canal de anomalías.
     PedestrianPassagesModule,
+    // Interlock portón vehicular / puerta peatonal (señal de presencia del Guardián).
+    GateSafetyModule,
     OnboardingModule,
     AgentModule,
     // Fase 4 · P7.R: retención diaria y supresión (Ley 21.719).

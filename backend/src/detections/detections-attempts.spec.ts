@@ -4,6 +4,10 @@ import type { Repository } from 'typeorm';
 import { DetectionsService } from './detections.service';
 import { DetectionsController } from './detections.controller';
 import { asMediaService, createMediaDouble } from './media.double';
+import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+} from './gate-safety.double';
 import { ATTEMPT_DECISIONS } from './access-decision';
 import type { AccessAttempt } from './entities/access-attempt.entity';
 import type { PlateDetection } from './entities/plate-detection.entity';
@@ -161,6 +165,7 @@ describe('DetectionsService — trazabilidad de intentos (listado, detalle, tota
       asMediaService(createMediaDouble()),
       { get: () => undefined } as unknown as ConfigService,
       { attachPassages } as unknown as VehiclePassagesService,
+      asGateSafetyService(createGateSafetyDouble()),
     );
   });
 

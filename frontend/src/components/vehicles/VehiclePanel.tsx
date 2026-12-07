@@ -21,6 +21,7 @@ import { DetailShell } from '@/components/traceability/DetailShell'
 import { DecisionTag } from '@/components/traceability/TraceTag'
 import { LicensePlate } from '@/components/visits/LicensePlate'
 import { PRIMARY_BUTTON, SECONDARY_BUTTON } from '@/components/traceability/traceButtons'
+import { gateDidNotOpen, gateOutcomeNote, gateSafetyOutcome } from '@/helpers/gateSafety'
 import { getVehicleTypeLabel, getAccessLevelLabel } from '@/helpers/vehicleAccess'
 import { formatPassageMoment, formatVehicleMeta, getPassageDirectionLabel } from '@/helpers/vehicleActivity'
 import { getVehicleActions } from '@/helpers/vehicleActions'
@@ -149,7 +150,13 @@ function VehicleFacts({ vehicle, viewerId, canViewAll }: { vehicle: VehicleDetai
 const SECTION_TITLE = 'text-xs font-semibold tracking-[0.06em] text-fg-muted'
 
 function PassageRow({ passage, now, linked }: { passage: VehiclePassage; now: Date; linked: boolean }) {
+  const outcome = passage.decision === 'Permitido' ? gateSafetyOutcome(passage.reason) : null
+  const didNotOpen = gateDidNotOpen(outcome)
+  const note = gateOutcomeNote(outcome)
+  const camera = passage.cameraName ?? 'Cámara sin identificar'
+  const cameraLine = note ? `${camera} · ${note}` : camera
   const DirectionIcon = passage.direction === 'entry' ? ArrowRightIcon : passage.direction === 'exit' ? ArrowLeftIcon : null
+  const directionLabel = didNotOpen ? `Intentó ${passage.direction === 'entry' ? 'entrar' : passage.direction === 'exit' ? 'salir' : 'pasar'}` : getPassageDirectionLabel(passage.direction)
   const rowClass =
     'grid min-h-[52px] grid-cols-[96px_minmax(0,1fr)_auto] items-center gap-x-3 py-1.5 lg:grid-cols-[92px_72px_minmax(0,1fr)_auto]'
 
@@ -160,15 +167,23 @@ function PassageRow({ passage, now, linked }: { passage: VehiclePassage; now: Da
         <span
           className={clsx(
             'inline-flex items-center gap-1.5 text-sm font-medium',
-            passage.direction === 'entry' ? 'text-success' : passage.direction === 'exit' ? 'text-accent' : 'text-fg-muted',
+            didNotOpen
+              ? 'text-fg-muted'
+              : passage.direction === 'entry'
+                ? 'text-success'
+                : passage.direction === 'exit'
+                  ? 'text-accent'
+                  : 'text-fg-muted',
           )}
         >
           {DirectionIcon ? <DirectionIcon aria-hidden="true" className="size-3.5 shrink-0" /> : null}
-          {getPassageDirectionLabel(passage.direction)}
+          {directionLabel}
         </span>
-        <small className="truncate text-xs text-fg-muted lg:text-[13px]">{passage.cameraName ?? 'Cámara sin identificar'}</small>
+        <small title={cameraLine} className="truncate text-xs text-fg-muted lg:text-[13px]">
+          {cameraLine}
+        </small>
       </span>
-      <DecisionTag decision={passage.decision} />
+      <DecisionTag decision={passage.decision} reason={passage.reason} />
     </>
   )
 

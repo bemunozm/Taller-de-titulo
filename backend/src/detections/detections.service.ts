@@ -40,6 +40,16 @@ import {
   DoorOpenAuditor,
   type DoorOpenAuditEntry,
 } from '../hub/door-open-auditor';
+import { GateSafetyService } from '../gate-safety/gate-safety.service';
+import {
+  HELD_START_SUFFIX_PATTERN,
+  heldOpenOutcomeText,
+  approvalGateWarningText,
+  heldOpenStartText,
+  type GateSafetyStatus,
+  type HeldOpenOutcome,
+  type OpenDisposition,
+} from '../gate-safety/gate-safety.types';
 import {
   applyTenantFilter,
   scopeWhere,
@@ -106,6 +116,11 @@ export const APPROVE_WITHOUT_OPEN_PERMISSION_MESSAGE =
 export interface GateOpenResult {
   opened: boolean;
   modules: number;
+  /**
+   * Raw gate-safety interlock status when the order was issued (additive; absent
+   * if it could not be read). A human-triggered opening never waits for it.
+   */
+  gateSafety?: GateSafetyStatus;
 }
 
 /**
@@ -193,6 +208,7 @@ export class DetectionsService implements OnModuleDestroy {
     private readonly media: MediaService,
     configService: ConfigService,
     private readonly passages: VehiclePassagesService,
+    private readonly gateSafety: GateSafetyService,
   ) {
     this.exitCooldownMs =
       parseVisitExitCooldownMinutes(
@@ -845,14 +861,12 @@ export class DetectionsService implements OnModuleDestroy {
       this.logger.log(
         `🚗 Placa autorizada (${maskPlate(dto.plate)}) detectada en la detección ${saved.id}. Enviando comando de apertura al Portón Vehicular...`,
       );
-      // Fase 1, Bloque A1.1 (H2): dirigido por el `organizationId` de la
-      // detección (`saved.organizationId`, tarea #19), nunca un broadcast
-      // global. Fase 4 · P4 (D7): `sendDoorOpen` entrega solo a los hubs
-      // FÍSICOS del condominio, nunca a un kiosko web.
-      this.orderVehicularOpen(saved.organizationId, dto.plate, randomUUID(), {
-        source: 'lpr',
-        detectionId: saved.id,
-      });
+      // Interlock con la puerta peatonal (`gate-safety`): la hoja del portón
+      // corre hacia ella, así que si hay una persona en esa zona la apertura
+      // espera EN SEGUNDO PLANO (la respuesta al worker LPR, con timeout de
+      // 10 s, no la espera). Sin zona configurada, o con la puerta libre, se
+      // abre acá mismo como siempre.
+      await this.openGateWhenSafe(saved, savedAtt, dto.plate);
     }
 
     return {
@@ -877,9 +891,12 @@ export class DetectionsService implements OnModuleDestroy {
     commandId: string,
     audit: Pick<
       DoorOpenAuditEntry,
-      'source' | 'detectionId' | 'userId' | 'attemptId'
+      'source' | 'detectionId' | 'userId' | 'attemptId' | 'gateSafetyStatus'
     >,
   ): number {
+    // Fase 1, Bloque A1.1 (H2): dirigido por el `organizationId` de la
+    // detección, nunca un broadcast global. Fase 4 · P4 (D7): `sendDoorOpen`
+    // entrega solo a los hubs FÍSICOS del condominio, nunca a un kiosko web.
     const modules = this.hubGateway.sendDoorOpen(
       { hubId: null, organizationId },
       { type: 'vehicular', plate, commandId },
@@ -901,11 +918,14 @@ export class DetectionsService implements OnModuleDestroy {
    * Gate order after the concierge APPROVED a pending pass (the atomic claim
    * was already won and persisted). Never throws: a failure to order or audit
    * the opening does not undo the approval; it is logged and `opened` is false.
+   *
+   * A human-triggered opening NEVER waits for the gate-safety interlock: it
+   * opens at once and the raw interlock status is recorded (audit + result).
    */
-  private openGateForApproval(
+  private async openGateForApproval(
     attempt: AccessAttempt,
     responder: PendingDetectionResponder,
-  ): GateOpenResult {
+  ): Promise<GateOpenResult> {
     // Only the attempt's own condominium: a legacy attempt without one opens
     // nothing (no fallback to the detection's).
     const organizationId = attempt.organizationId;
@@ -916,12 +936,14 @@ export class DetectionsService implements OnModuleDestroy {
       );
       return { opened: false, modules: 0 };
     }
+    const gateSafety = await this.gateSafety.statusForHuman(organizationId);
     const commandId = randomUUID();
     const audit = {
       source: 'lpr-approval' as const,
       detectionId: attempt.detection?.id ?? null,
       userId: responder.id,
       attemptId: attempt.id,
+      gateSafetyStatus: gateSafety,
     };
     try {
       const modules = this.orderVehicularOpen(
@@ -930,7 +952,11 @@ export class DetectionsService implements OnModuleDestroy {
         commandId,
         audit,
       );
-      return { opened: modules > 0, modules };
+      return {
+        opened: modules > 0,
+        modules,
+        ...(gateSafety ? { gateSafety } : {}),
+      };
     } catch (error) {
       this.logger.error(
         `No se pudo ordenar la apertura tras aprobar el intento ${attempt.id} (commandId=${commandId}): ${errorMessage(error)}`,
@@ -950,7 +976,153 @@ export class DetectionsService implements OnModuleDestroy {
           `No se pudo auditar la apertura fallida (commandId=${commandId}): ${errorMessage(auditError)}`,
         );
       }
-      return { opened: false, modules: 0 };
+      return {
+        opened: false,
+        modules: 0,
+        ...(gateSafety ? { gateSafety } : {}),
+      };
+    }
+  }
+
+  /**
+   * Abre el portón por una patente autorizada respetando el interlock de la
+   * puerta peatonal. Si tiene que esperar, deja el rastro: auditoría de cada
+   * etapa y el `reason` del intento (sin tocar su `decision`). No lanza: la
+   * decisión de acceso ya está guardada y la respuesta al worker no depende de
+   * este registro.
+   */
+  private async openGateWhenSafe(
+    saved: PlateDetection,
+    attempt: AccessAttempt,
+    plate: string,
+  ): Promise<void> {
+    // Cadena por intento: el texto final nunca se escribe antes que el inicial.
+    let written: Promise<void> = Promise.resolve();
+    let resolved = false;
+    // Si `open()` lanza en la rama inmediata es el mismo fallo que tenía la
+    // apertura directa: se propaga igual.
+    const disposition: OpenDisposition = await this.gateSafety.openWhenClear(
+      saved.organizationId,
+      () => {
+        const commandId = randomUUID();
+        this.orderVehicularOpen(saved.organizationId, plate, commandId, {
+          source: 'lpr',
+          detectionId: saved.id,
+        });
+        return commandId;
+      },
+      (outcome) => {
+        resolved = true;
+        written = written.then(() =>
+          this.recordHeldOpenOutcome(saved, attempt, plate, outcome),
+        );
+        return written;
+      },
+    );
+    if (disposition === 'opened') return;
+
+    const joined = disposition === 'joined';
+    this.doorOpenAuditor.recordHold({
+      event: joined ? 'joined' : 'held',
+      organizationId: saved.organizationId,
+      detectionId: saved.id,
+      plate,
+    });
+    if (!resolved) {
+      written = written.then(() =>
+        this.writeAttemptReason(attempt, heldOpenStartText(joined)),
+      );
+    }
+    await written;
+  }
+
+  /** Desenlace de una apertura retenida: auditoría, texto del intento y aviso. */
+  private async recordHeldOpenOutcome(
+    saved: PlateDetection,
+    attempt: AccessAttempt,
+    plate: string,
+    outcome: HeldOpenOutcome,
+  ): Promise<void> {
+    this.doorOpenAuditor.recordHold({
+      event: outcome.kind,
+      organizationId: saved.organizationId,
+      detectionId: saved.id,
+      plate,
+      heldMs: outcome.heldMs,
+      commandId: outcome.kind === 'released' ? outcome.commandId : undefined,
+    });
+
+    const text = heldOpenOutcomeText(outcome);
+    await this.writeAttemptReason(attempt, text, true);
+
+    if (outcome.kind === 'released') return;
+    await this.notifyGateOpenCancelled(saved.organizationId, plate, text);
+  }
+
+  /**
+   * Agrega `gateText` al FINAL del `reason` del intento con UN solo UPDATE
+   * atómico en SQL (`reason || ' - ' || texto`, acotado por id y condominio):
+   * no reescribe el valor desde una copia vieja, así que un cambio concurrente
+   * del `reason` no se pisa. Con `replaceStart`, si el `reason` termina en el
+   * sufijo de "retenida" que escribió esta misma retención, se quita en la
+   * misma sentencia antes de agregar el desenlace: queda exactamente UN sufijo
+   * del interlock al final (si otro texto se agregó después, el de inicio ya no
+   * es el último, no se toca y el desenlace se agrega igual). La columna es
+   * `text` (sin tope de largo).
+   */
+  private async writeAttemptReason(
+    attempt: AccessAttempt,
+    gateText: string,
+    replaceStart = false,
+  ): Promise<void> {
+    try {
+      const base = replaceStart
+        ? `regexp_replace(COALESCE("reason", ''), CAST(:strip AS text), '')`
+        : `COALESCE("reason", '')`;
+      const qb = this.attemptsRepo
+        .createQueryBuilder()
+        .update(AccessAttempt)
+        .set({
+          reason: () => `${base} || ' - ' || CAST(:suffix AS text)`,
+        })
+        .where('"id" = :attemptId', { attemptId: attempt.id });
+      if (attempt.organizationId) {
+        qb.andWhere('"organizationId" = :organizationId', {
+          organizationId: attempt.organizationId,
+        });
+      }
+      qb.setParameters({ suffix: gateText, strip: HELD_START_SUFFIX_PATTERN });
+      await qb.execute();
+    } catch (error) {
+      this.logger.error(
+        `No se pudo registrar el estado de la apertura en el intento ${attempt.id}: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Aviso a los conserjes del condominio de que una patente autorizada NO abrió
+   * el portón. No hay un evento propio en el feed de seguridad en tiempo real
+   * (`sendToOrganizationSecurity`), así que va por una notificación normal.
+   */
+  private async notifyGateOpenCancelled(
+    organizationId: string | null,
+    plate: string,
+    reason: string,
+  ): Promise<void> {
+    try {
+      await this.notificationsService.notifyByRoleForOrganization(
+        'Conserje',
+        organizationId,
+        NotificationType.SYSTEM_ALERT,
+        'Apertura automática del portón no realizada',
+        `El vehículo con patente ${plate} estaba autorizado, pero el portón no se abrió. ${reason}.`,
+        { priority: NotificationPriority.HIGH },
+      );
+    } catch (error) {
+      this.logger.error(
+        `No se pudo avisar a los conserjes de la apertura no realizada: ${errorMessage(error)}`,
+      );
     }
   }
 
@@ -1780,8 +1952,17 @@ export class DetectionsService implements OnModuleDestroy {
     // with `openGate: false` never does and reports `gate: null` (no order
     // was issued, unlike `{ opened: false }`, which means "no hub answered").
     const gate = opensGate
-      ? this.openGateForApproval(attempt, responder)
+      ? await this.openGateForApproval(attempt, responder)
       : null;
+    if (gate) {
+      const warning = approvalGateWarningText(gate.gateSafety);
+      if (warning) {
+        // The gate opened with a person at the door / no signal: leave it in
+        // the attempt's reason (stable prefix "Apertura con aviso").
+        await this.writeAttemptReason(attempt, warning);
+        attempt.reason = `${attempt.reason} - ${warning}`;
+      }
+    }
 
     return {
       attempt: withDetectionView(attempt),

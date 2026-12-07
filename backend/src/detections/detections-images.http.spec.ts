@@ -28,6 +28,11 @@ import { VehiclesService } from '../vehicles/vehicles.service';
 import { VisitsService } from '../visits/visits.service';
 import { DetectionsController } from './detections.controller';
 import { DetectionsService } from './detections.service';
+import { GateSafetyService } from '../gate-safety/gate-safety.service';
+import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+} from './gate-safety.double';
 import { AccessAttempt } from './entities/access-attempt.entity';
 import { PlateDetection } from './entities/plate-detection.entity';
 import { VehiclePassagesService } from './vehicle-passages.service';
@@ -293,6 +298,10 @@ async function buildApp() {
       AuthorizationGuard,
       TenantContextService,
       DetectionsService,
+      {
+        provide: GateSafetyService,
+        useValue: asGateSafetyService(createGateSafetyDouble()),
+      },
       MediaService,
       StorageService,
       { provide: STORAGE_DRIVER, useValue: storage },

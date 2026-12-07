@@ -58,6 +58,17 @@ export interface RateLimitPolicy {
  *    foto (hasta ~450 KB): un worker con un bug no debe poder llenar la BD. 60
  *    por minuto por key (un condominio) es ~10 veces el pico real de una
  *    portería; `/anomalies` y `/detections/plates` no tienen tope propio.
+ *  - `gate-safety-presence`: latido de presencia en la puerta peatonal que
+ *    envía el Guardián (`POST /gate-safety/presence`, por API key de servicio).
+ *    Cada cámara con zona `gate-safety` manda, como máximo, 2 latidos por
+ *    segundo (latido mínimo 0,5 s) más 2 reportes por segundo por cambios de
+ *    estado (el worker espaciará envíos >= 0,25 s): 4/s = 240 por minuto por
+ *    cámara. 2400 por minuto cubre 10 cámaras a la tasa MÁXIMA (8 con holgura)
+ *    sin 429, y aun así frena un bucle descontrolado.
+ *  - `gate-safety-status`: estado crudo del interlock para la interfaz
+ *    (`GET /gate-safety/status`, por usuario). Un panel que consulta cada 2 s
+ *    son 30 por minuto por pestaña: 300 por minuto cubre ~10 pestañas abiertas
+ *    de un mismo usuario y frena un bucle descontrolado.
  *  - `visits-lookup`: el escáner del conserje busca una visita por código QR o
  *    código corto (`POST /visits/lookup` y `GET /visits/qr/:qrCode`, por
  *    usuario). El código corto tiene ~8,5e11 combinaciones: 60 por minuto cubre
@@ -87,6 +98,8 @@ export const RATE_LIMIT_POLICIES = {
   'access-manual-open': { limit: 6, ttl: MINUTE_MS },
   'detection-approve': { limit: 10, ttl: MINUTE_MS },
   'pedestrian-passage-ingest': { limit: 60, ttl: MINUTE_MS },
+  'gate-safety-presence': { limit: 2400, ttl: MINUTE_MS },
+  'gate-safety-status': { limit: 300, ttl: MINUTE_MS },
   'visits-lookup': { limit: 60, ttl: MINUTE_MS },
   'vehicles-read': { limit: 120, ttl: MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;

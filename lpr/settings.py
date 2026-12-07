@@ -150,6 +150,15 @@ class Settings(BaseSettings):
     # fiable. Sin linea la camara muestrea como siempre. Si la camara ya muestrea mas rapido,
     # se respeta esa cadencia (nunca baja).
     LPR_GUARDIAN_PASSAGE_FPS: float = Field(5.0, ge=1.0, le=15.0)
+    # Interlock del portón (zona "gate-safety" de la camara de la puerta peatonal): la presencia
+    # se informa al backend cada LPR_GATE_SAFETY_HEARTBEAT_SECONDS (y al instante en cada cambio);
+    # pasar a "libre" exige LPR_GATE_SAFETY_CLEAR_SECONDS sostenidos con inferencia y sin personas;
+    # la camara muestrea a >= LPR_GATE_SAFETY_FPS (nunca mas lento); una persona cuenta si sus pies o
+    # su centro caen en la zona o si al menos LPR_GATE_SAFETY_MIN_OVERLAP de su caja la toca.
+    LPR_GATE_SAFETY_CLEAR_SECONDS: float = Field(2.0, ge=0.5, le=30.0)
+    LPR_GATE_SAFETY_HEARTBEAT_SECONDS: float = Field(1.0, ge=0.5, le=2.0)
+    LPR_GATE_SAFETY_FPS: float = Field(2.0, ge=1.0, le=15.0)
+    LPR_GATE_SAFETY_MIN_OVERLAP: float = Field(0.15, gt=0.0, le=1.0)
     # Dispositivo del detector ("cpu", "cuda:0"...). None = automático de
     # ultralytics. Es del HOST (hardware), por eso es global y no por cámara.
     LPR_DEVICE: Optional[str] = None

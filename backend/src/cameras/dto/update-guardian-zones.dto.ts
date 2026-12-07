@@ -32,7 +32,7 @@ import {
  * Acepta dos formas y SIEMPRE guarda/devuelve la NUEVA:
  *   LEGACY: { "zones": [ [ { "x": 0.1, "y": 0.2 }, ... ], ... ] }
  *   NUEVA:  { "zones": [ { "points": [ {x, y}, ... ],
- *                          "type": "intrusion" | "loitering",
+ *                          "type": "intrusion" | "loitering" | "gate-safety",
  *                          "loiterSeconds": 5..600 }, ... ] }
  * Una zona legacy pasa a `{ points, type: 'intrusion' }`.
  * - cada zona es un polígono de 3 a 100 puntos; hasta 20 zonas;
@@ -75,7 +75,7 @@ export class GuardianZoneConfigDto {
   @ApiProperty({
     enum: GUARDIAN_ZONE_TYPES,
     description:
-      'intrusion: alerta al entrar a la zona. loitering: alerta al permanecer loiterSeconds dentro.',
+      'intrusion: alerta al entrar a la zona. loitering: alerta al permanecer loiterSeconds dentro. gate-safety: puerta peatonal junto al portón; no genera alertas, retiene la apertura automática del portón mientras haya una persona.',
   })
   @IsIn(GUARDIAN_ZONE_TYPES, {
     message: `type debe ser uno de: ${GUARDIAN_ZONE_TYPES.join(', ')}`,

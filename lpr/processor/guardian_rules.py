@@ -17,6 +17,10 @@ Reglas:
   ninguna zona configurada se conserva el comportamiento histórico: merodeo =
   más de 20 s visible en el cuadro. Con zonas pero ninguna de merodeo, no hay
   merodeo.
+* `gate-safety` (interlock del portón): marca la puerta peatonal junto al portón vehicular.
+  NO es una zona de anomalías: nunca produce intrusión ni merodeo, no cuenta como "zona
+  configurada" para el merodeo histórico y no se evalúa aquí. Solo la lee
+  `lpr/processor/gate_safety.py` (presencia en vivo). Ver `gate_safety_pixel_polygons`.
 * No re-disparar: cooldown por track (10 s intrusión, 60 s merodeo) y cooldown
   por (zona, tipo) con supresión espacial: si en esa zona/tipo se alertó hace
   poco y la nueva persona está a menos de ~1 alto de caja de la última
@@ -52,6 +56,8 @@ from lpr.utils.zones import point_in_polygon, polygon_to_pixels, valid_polygons
 
 ANOMALY_INTRUSION = 'intrusion'
 ANOMALY_LOITERING = 'loitering'
+# Tipo de zona (no de anomalía): la puerta peatonal del interlock. No genera anomalías.
+ZONE_GATE_SAFETY = 'gate-safety'
 DEFAULT_LOITER_SECONDS = 20.0
 MIN_LOITER_SECONDS = 1.0
 MAX_LOITER_SECONDS = 3600.0
@@ -100,7 +106,7 @@ def parse_guardian_zones(raw: Any) -> List[GuardianZone]:
 
     Acepta los dos formatos del contrato:
     * LEGACY: `[[{x,y},...], ...]` (lista de polígonos) -> todas `intrusion`.
-    * NUEVO: `[{points:[{x,y},...], type:'intrusion'|'loitering', loiterSeconds?}]`.
+    * NUEVO: `[{points:[{x,y},...], type:'intrusion'|'loitering'|'gate-safety', loiterSeconds?}]`.
     Un tipo desconocido cae a `intrusion` (ante la duda, vigilar de más)."""
     if not isinstance(raw, (list, tuple)):
         return []
@@ -116,7 +122,7 @@ def parse_guardian_zones(raw: Any) -> List[GuardianZone]:
             points = _clean_points(item)
         if points is None:
             continue
-        if ztype != ANOMALY_LOITERING:
+        if ztype not in (ANOMALY_LOITERING, ZONE_GATE_SAFETY):
             ztype = ANOMALY_INTRUSION
         seconds = float(loiter) if _is_number(loiter) and loiter > 0 else DEFAULT_LOITER_SECONDS
         seconds = min(max(seconds, MIN_LOITER_SECONDS), MAX_LOITER_SECONDS)
@@ -322,6 +328,9 @@ class _ZoneSet:
     def __init__(self, zones: Sequence[GuardianZone]) -> None:
         self.zones: Tuple[GuardianZone, ...] = tuple(zones)
         self._px: Dict[FrameWH, List[np.ndarray]] = {}
+        # Las `gate-safety` no son zonas de anomalías (ver ZONE_GATE_SAFETY).
+        self.has_anomaly_zones = any(z.type != ZONE_GATE_SAFETY for z in self.zones)
+        self.has_gate_safety = any(z.type == ZONE_GATE_SAFETY for z in self.zones)
 
     def pixels(self, frame_wh: FrameWH) -> List[np.ndarray]:
         cached = self._px.get(frame_wh)
@@ -478,7 +487,26 @@ class GuardianRules:
             return True
 
     def zone_pixel_polygons(self, frame_wh: FrameWH) -> List[np.ndarray]:
-        return list(self._zoneset.pixels(frame_wh))
+        """Polígonos que restringen la máscara de movimiento. Sin zonas de anomalías (aunque
+        haya una `gate-safety`) es la lista vacía = todo el cuadro, como antes de existir el
+        interlock; con ellas, la `gate-safety` se suma para que el movimiento en la puerta
+        peatonal también despierte al detector."""
+        zoneset = self._zoneset
+        if not zoneset.has_anomaly_zones:
+            return []
+        return list(zoneset.pixels(frame_wh))
+
+    @property
+    def has_gate_safety(self) -> bool:
+        return self._zoneset.has_gate_safety
+
+    def gate_safety_pixel_polygons(self, frame_wh: FrameWH) -> List[np.ndarray]:
+        """Polígonos (px) de las zonas `gate-safety` (puerta peatonal del interlock)."""
+        zoneset = self._zoneset
+        if not zoneset.has_gate_safety:
+            return []
+        return [poly for zone, poly in zip(zoneset.zones, zoneset.pixels(frame_wh))
+                if zone.type == ZONE_GATE_SAFETY]
 
     @property
     def active_tracks(self) -> int:
@@ -571,10 +599,12 @@ class GuardianRules:
         zoneset = self._zoneset
         zones = zoneset.zones
         inside: List[int] = []
-        if zones:
+        if zoneset.has_anomaly_zones:
             polys = zoneset.pixels(frame_wh)
             pts = _probe_points(bbox)
-            inside = [i for i, poly in enumerate(polys) if any(point_in_polygon(p, poly) for p in pts)]
+            # La `gate-safety` nunca cuenta: no produce intrusión ni merodeo.
+            inside = [i for i, poly in enumerate(polys)
+                      if zones[i].type != ZONE_GATE_SAFETY and any(point_in_polygon(p, poly) for p in pts)]
             self._accumulate(now, tr, inside)
 
         out: List[AnomalyDecision] = []
@@ -587,7 +617,7 @@ class GuardianRules:
                 out.append(d)
         # -- merodeo
         if stable:
-            if not zones:
+            if not zoneset.has_anomaly_zones:
                 # Sin zonas, "mucho tiempo en el cuadro" es merodeo SOLO si la cámara no es
                 # de bitácora: en una cámara de puerta con línea de paso cualquiera que
                 # espere o entre/salga lo dispararía.
@@ -709,7 +739,8 @@ class LegacyRules:
         return self._zoneset.zones
 
     def set_zones(self, zones: Iterable[GuardianZone]) -> bool:
-        new = tuple(zones)
+        # Las reglas anteriores no conocen la `gate-safety` (no es de anomalías): se ignora.
+        new = tuple(z for z in zones if z.type != ZONE_GATE_SAFETY)
         if new == self._zoneset.zones:
             return False
         self._zoneset = _ZoneSet(new)
@@ -717,6 +748,13 @@ class LegacyRules:
 
     def zone_pixel_polygons(self, frame_wh: FrameWH) -> List[np.ndarray]:
         return list(self._zoneset.pixels(frame_wh))
+
+    @property
+    def has_gate_safety(self) -> bool:
+        return False
+
+    def gate_safety_pixel_polygons(self, frame_wh: FrameWH) -> List[np.ndarray]:
+        return []
 
     @property
     def active_tracks(self) -> int:
