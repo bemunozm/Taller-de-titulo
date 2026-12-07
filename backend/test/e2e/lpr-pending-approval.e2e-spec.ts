@@ -137,7 +137,8 @@ describe('PATCH /detections/pending/:id/respond - intento LPR (e2e)', () => {
     expect(response.status).toBe(200);
     const body = asObject(response.json, 'respond');
     expect(body.decision).toBe('approved');
-    expect(body.gate).toEqual({ opened: false, modules: 0 });
+    // No gate-safety zone in this condominium: the status travels along, the opening is unaffected.
+    expect(body.gate).toEqual({ opened: false, modules: 0, gateSafety: 'not-configured' });
     const attempt = asObject(body.attempt, 'respond.attempt');
     expect(attempt.decision).toBe('Permitido');
     expect(attempt.method).toBe('Manual - Conserje');
