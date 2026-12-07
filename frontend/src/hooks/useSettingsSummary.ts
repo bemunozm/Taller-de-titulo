@@ -1,0 +1,154 @@
+import { useQueries } from '@tanstack/react-query'
+import { z } from 'zod'
+import { getAuditStats } from '@/api/AuditAPI'
+import { getCamerasStatus, listCameras } from '@/api/CameraAPI'
+import { listAnomalies } from '@/api/DetectionsAPI'
+import { getFamilies } from '@/api/FamilyAPI'
+import { getSystemLogStats } from '@/api/LogsAPI'
+import { listRoles } from '@/api/RoleAPI'
+import { getUnitStats } from '@/api/UnitAPI'
+import { getUsers } from '@/api/UserAPI'
+import type { SettingsModule, SettingsModuleId } from '@/components/settings/settingsModules'
+import { usePermissions } from './usePermissions'
+
+/** Dato de una fila: `warning` se muestra aparte, en color de advertencia. */
+export interface SettingsDatum {
+  text: string
+  warning?: string
+}
+
+export type SettingsRowData =
+  | { status: 'loading' }
+  | { status: 'none' }
+  | { status: 'ready'; datum: SettingsDatum }
+
+const STALE_TIME_MS = 60_000
+const NONE: SettingsRowData = { status: 'none' }
+
+const auditTotalSchema = z.object({ totalLogs: z.number() })
+const logErrorsSchema = z.object({ errorCount: z.number() })
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`
+}
+
+function todayRange(): { from: string; to: string; key: string } {
+  const start = new Date()
+  start.setHours(0, 0, 0, 0)
+  const end = new Date(start)
+  end.setDate(end.getDate() + 1)
+  end.setMilliseconds(-1)
+  return { from: start.toISOString(), to: end.toISOString(), key: start.toDateString() }
+}
+
+async function camerasDatum(): Promise<SettingsDatum> {
+  const cameras = await listCameras()
+  const datum: SettingsDatum = { text: String(cameras.length) }
+  try {
+    const { cameras: statuses } = await getCamerasStatus()
+    const failing = statuses.filter((camera) => camera.state === 'degraded' || camera.state === 'unregistered').length
+    if (failing > 0) datum.warning = `${failing} con fallas`
+  } catch {
+    // Sin el estado, la fila muestra solo el total.
+  }
+  return datum
+}
+
+/**
+ * Un dato real por fila de la portada. Cada consulta solo corre si el actor tiene
+ * el permiso de su endpoint; si falla o no hay permiso, la fila queda sin dato
+ * (nunca un error visible).
+ */
+export function useSettingsSummary(modules: ReadonlyArray<SettingsModule>): Partial<Record<SettingsModuleId, SettingsRowData>> {
+  const { hasPermission } = usePermissions()
+  const visible = new Set(modules.map((module) => module.id))
+  const today = todayRange()
+
+  const definitions: Array<{
+    id: SettingsModuleId
+    enabled: boolean
+    queryKey: ReadonlyArray<string>
+    queryFn: () => Promise<SettingsDatum>
+  }> = [
+    {
+      id: 'cameras',
+      enabled: visible.has('cameras'),
+      queryKey: ['settings-summary', 'cameras'],
+      queryFn: camerasDatum,
+    },
+    {
+      id: 'units',
+      enabled: visible.has('units') && hasPermission('units.view-stats'),
+      queryKey: ['settings-summary', 'units'],
+      queryFn: async () => {
+        const stats = await getUnitStats()
+        return { text: `${stats.total} · ${stats.occupied} ocupadas` }
+      },
+    },
+    {
+      id: 'families',
+      enabled: visible.has('families'),
+      queryKey: ['settings-summary', 'families'],
+      queryFn: async () => ({ text: String((await getFamilies()).length) }),
+    },
+    {
+      id: 'users',
+      enabled: visible.has('users'),
+      queryKey: ['settings-summary', 'users'],
+      queryFn: async () => ({ text: String((await getUsers()).length) }),
+    },
+    {
+      id: 'roles',
+      enabled: visible.has('roles'),
+      queryKey: ['settings-summary', 'roles'],
+      queryFn: async () => ({ text: plural((await listRoles()).length, 'rol', 'roles') }),
+    },
+    {
+      id: 'traceability',
+      enabled: visible.has('traceability'),
+      queryKey: ['settings-summary', 'open-alerts'],
+      queryFn: async () => {
+        const { total } = await listAnomalies({ status: 'open', limit: 1 })
+        return { text: total === 0 ? 'Sin alertas abiertas' : plural(total, 'alerta abierta', 'alertas abiertas') }
+      },
+    },
+    {
+      id: 'audit',
+      enabled: visible.has('audit'),
+      queryKey: ['settings-summary', 'audit', today.key],
+      queryFn: async () => {
+        const stats = auditTotalSchema.parse(await getAuditStats(today.from, today.to))
+        return { text: `${stats.totalLogs} hoy` }
+      },
+    },
+    {
+      id: 'logs',
+      enabled: visible.has('logs'),
+      queryKey: ['settings-summary', 'logs', today.key],
+      queryFn: async () => {
+        const stats = logErrorsSchema.parse(await getSystemLogStats(today.from, today.to))
+        return { text: stats.errorCount === 0 ? 'Sin errores hoy' : `${plural(stats.errorCount, 'error', 'errores')} hoy` }
+      },
+    },
+  ]
+
+  const results = useQueries({
+    queries: definitions.map(({ enabled, queryKey, queryFn }) => ({
+      queryKey,
+      queryFn,
+      enabled,
+      staleTime: STALE_TIME_MS,
+      retry: false,
+      refetchOnWindowFocus: false,
+    })),
+  })
+
+  const summary: Partial<Record<SettingsModuleId, SettingsRowData>> = {}
+  definitions.forEach(({ id }, index) => {
+    const result = results[index]
+    if (result.isLoading) summary[id] = { status: 'loading' }
+    else if (result.data) summary[id] = { status: 'ready', datum: result.data }
+    else summary[id] = NONE
+  })
+  return summary
+}

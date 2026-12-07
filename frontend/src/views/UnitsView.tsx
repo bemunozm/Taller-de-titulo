@@ -1,8 +1,7 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
 import { getUnits, getUnitStats, createBulkUnits } from '@/api/UnitAPI'
-import { Heading, Subheading } from '@/components/ui/Heading'
+import { ModuleHeader } from '@/components/settings/ModuleHeader'
 import { Button } from '@/components/ui/Button'
 import { Dialog, DialogBody, DialogDescription, DialogTitle } from '@/components/ui/Dialog'
 import { 
@@ -12,7 +11,6 @@ import {
   CheckCircleIcon,
   XCircleIcon
 } from '@heroicons/react/24/outline'
-import { ChevronLeftIcon } from '@heroicons/react/20/solid'
 import { UnitForm } from '@/components/units/UnitForm'
 import BulkUnitsForm from '@/components/units/BulkUnitsForm'
 import { UnitTable } from '@/components/units/UnitTable'
@@ -22,7 +20,6 @@ import { toast } from 'react-toastify'
 import type { Unit, CreateBulkUnitsPayload } from '@/types/index'
 
 export default function UnitsView() {
-  const navigate = useNavigate()
   const [isDialogOpen, setIsDialogOpen] = useState(false)
   const [isBulkDialogOpen, setIsBulkDialogOpen] = useState(false)
   const [selectedUnit, setSelectedUnit] = useState<Unit | undefined>()
@@ -107,24 +104,11 @@ export default function UnitsView() {
   return (
     <>
       <div>
-        <Button plain onClick={() => navigate('/settings')} className="mb-4 text-zinc-400 hover:text-white">
-          <ChevronLeftIcon className="h-5 w-5" />
-          Volver a Configuraciones
-        </Button>
-
-        {/* Header */}
-        <header className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-3">
-            <HomeModernIcon className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
-            <div>
-              <Heading>Gestión de Unidades</Heading>
-              <Subheading>
-                Administra las unidades (departamentos, casas, etc.) del condominio
-              </Subheading>
-            </div>
-          </div>
-          <Protected permission="units.create">
-            <div className="flex gap-2">
+        <ModuleHeader
+          title="Unidades"
+          subtitle="Administra las unidades (departamentos, casas, etc.) del condominio"
+          actions={
+            <Protected permission="units.create">
               <Button color="zinc" onClick={handleOpenBulkDialog}>
                 <Squares2X2Icon className="w-5 h-5" />
                 Creación Rápida
@@ -133,9 +117,9 @@ export default function UnitsView() {
                 <PlusIcon className="w-5 h-5" />
                 Nueva Unidad
               </Button>
-            </div>
-          </Protected>
-          </header>
+            </Protected>
+          }
+        />
 
         {/* Stats Grid (solo con units.view-stats) */}
         {canViewStats && stats && (
