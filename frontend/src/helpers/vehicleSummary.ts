@@ -1,5 +1,5 @@
 import { getAttemptDirection, getEffectiveDecision, type AttemptDirection } from './accessDecision'
-import { gateDidNotOpen, gateSafetyOutcome, type GateSafetyOutcome } from './gateSafety'
+import { gateDidNotOpen, gateOpenedSentence, gateSafetyOutcome, type GateSafetyOutcome } from './gateSafety'
 import { formatClock } from './visitsView'
 
 /**
@@ -81,6 +81,9 @@ function describeGateOutcome(outcome: GateSafetyOutcome): string {
       return 'El portón no se abrió: hubo un error al enviar la orden.'
     case 'discarded':
       return 'El portón no se abrió: la apertura se descartó.'
+    case 'warned':
+      // Solo se llega aquí si el portón no abrió, y con aviso sí abrió: no ocurre.
+      return gateOpenedSentence(outcome) ?? ''
   }
 }
 
@@ -107,10 +110,8 @@ export function getVehicleSummary(input: VehicleSummaryInput, now: Date = new Da
         }
       }
       const opened = isManual(input.method) ? 'Lo autorizó la portería.' : 'El portón se abrió solo.'
-      const waited =
-        outcome?.kind === 'held' && outcome.seconds !== null
-          ? ` Esperó ${outcome.seconds} s porque había una persona en la puerta peatonal.`
-          : ''
+      const openedSentence = gateOpenedSentence(outcome)
+      const waited = openedSentence ? ` ${openedSentence}` : ''
       return {
         who: vehicle.who,
         context: vehicle.place ?? '',

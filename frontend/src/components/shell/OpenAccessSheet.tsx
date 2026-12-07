@@ -2,9 +2,12 @@ import { useState } from 'react'
 import { ArrowRightEndOnRectangleIcon, TruckIcon } from '@heroicons/react/24/outline'
 import type { ManualOpenType } from '@/api/AccessAPI'
 import { CondominiumSelect } from '@/components/condominiums/CondominiumSelect'
+import { GateSafetyConfirmDialog } from '@/components/GateSafetyConfirmDialog'
+import { GateSafetyNotice } from '@/components/GateSafetyNotice'
 import { BottomSheet, BottomSheetBody, BottomSheetHeader } from '@/components/ui/BottomSheet'
 import { HoldButton } from '@/components/ui/HoldButton'
 import { CONDOMINIUM_HINT_ID, MANUAL_OPEN_TARGETS, useManualOpen } from '@/hooks/useManualOpen'
+import { useManualOpenGuard } from '@/hooks/useManualOpenGuard'
 
 interface OpenAccessSheetProps {
   open: boolean
@@ -26,16 +29,19 @@ const TARGET_ORDER: ReadonlyArray<ManualOpenType> = ['vehicular', 'pedestrian']
 export function OpenAccessSheet({ open, onClose }: OpenAccessSheetProps) {
   const manual = useManualOpen()
   const [lastType, setLastType] = useState<ManualOpenType | null>(null)
+  const guard = useManualOpenGuard({
+    visible: open,
+    enabled: manual.canOpen && !manual.isSuperAdmin,
+    onOpen: (type) => {
+      setLastType(type)
+      manual.open(type)
+    },
+  })
 
   if (!manual.canOpen) return null
 
   const buttonsDisabled = manual.needsCondominium
   const describedBy = manual.needsCondominium ? CONDOMINIUM_HINT_ID : undefined
-
-  const handleConfirm = (type: ManualOpenType) => {
-    setLastType(type)
-    manual.open(type)
-  }
 
   const busyTextFor = (type: ManualOpenType): string => {
     if (manual.pendingType === type) return 'Enviando…'
@@ -95,6 +101,8 @@ export function OpenAccessSheet({ open, onClose }: OpenAccessSheetProps) {
           </div>
         )}
 
+        <GateSafetyNotice status={guard.status} />
+
         {TARGET_ORDER.map((type) => (
           <HoldButton
             key={type}
@@ -105,7 +113,7 @@ export function OpenAccessSheet({ open, onClose }: OpenAccessSheetProps) {
             busyText={busyTextFor(type)}
             statusMessage={statusFor(type)}
             aria-describedby={describedBy}
-            onConfirm={() => handleConfirm(type)}
+            onConfirm={() => guard.requestOpen(type)}
           />
         ))}
 
@@ -117,6 +125,8 @@ export function OpenAccessSheet({ open, onClose }: OpenAccessSheetProps) {
           Cancelar
         </button>
       </BottomSheetBody>
+
+      <GateSafetyConfirmDialog open={guard.confirming} onConfirm={guard.confirm} onCancel={guard.cancel} />
     </BottomSheet>
   )
 }

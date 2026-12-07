@@ -4,6 +4,7 @@ import { toast } from 'react-toastify'
 import { Dialog, DialogActions, DialogBody, DialogDescription, DialogTitle } from '@/components/ui/Dialog'
 import { AuthenticatedImage } from '@/components/media/AuthenticatedImage'
 import { GateOutcomeNotice, GATE_OPENING_MESSAGE } from '@/components/GateOutcomeNotice'
+import { GateSafetyStatusNotice } from '@/components/GateSafetyNotice'
 import { PendingResponseButtons, type PendingResponseAction } from '@/components/PendingResponseButtons'
 import { PRIMARY_BUTTON } from '@/components/traceability/traceButtons'
 import { plateFramePath } from '@/helpers/mediaPaths'
@@ -407,7 +408,8 @@ export function UnknownVehicleApprovalDialog() {
           </button>
         </DialogActions>
       ) : (
-        <div className="mt-6">
+        <div className="mt-6 flex flex-col gap-3">
+          <GateSafetyStatusNotice enabled={isOpen && sessionStatus?.active === true} />
           <PendingResponseButtons
             pending={processingDecision}
             disabled={decisionLocked}

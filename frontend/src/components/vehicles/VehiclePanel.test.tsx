@@ -117,6 +117,22 @@ describe('VehiclePanel: contenido (administración)', () => {
     expect(within(rows[2]!).getByText('Cámara sin identificar · Sin señal de la cámara de seguridad del portón')).toBeInTheDocument()
   })
 
+  it('un paso abierto por una persona con aviso conserva su look y lo aclara', async () => {
+    vehicleApi.getVehiclePassages.mockResolvedValue(
+      makePassages({
+        items: [
+          { attemptId: 'c1', at: '2026-12-05T21:04:00Z', direction: 'entry', cameraName: 'Portón principal', decision: 'Permitido', reason: 'Manual - Apertura con aviso: había una persona en la puerta peatonal' },
+        ],
+      }),
+    )
+    renderPanel()
+
+    const rows = within(await screen.findByRole('list', { name: 'Últimos pasos' })).getAllByRole('listitem')
+    expect(within(rows[0]!).getByText('Permitido')).toBeInTheDocument()
+    expect(within(rows[0]!).getByText('Entró')).toBeInTheDocument()
+    expect(within(rows[0]!).getByText('Portón principal · Se abrió con una persona en la puerta peatonal')).toBeInTheDocument()
+  })
+
   it('"Ver en Trazabilidad" abre los pasos filtrados por esa patente', async () => {
     renderPanel()
 

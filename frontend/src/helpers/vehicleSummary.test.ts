@@ -106,6 +106,33 @@ describe('getVehicleSummary', () => {
       })
     })
 
+    it.each([
+      [
+        'Apertura con aviso: había una persona en la puerta peatonal',
+        'Vehículo de la familia Rojas Pérez, Casa 14. El portón se abrió solo. Se abrió con una persona en la puerta peatonal.',
+      ],
+      [
+        'Apertura con aviso: sin señal de la cámara de seguridad del portón',
+        'Vehículo de la familia Rojas Pérez, Casa 14. El portón se abrió solo. Se abrió sin señal de la cámara de la puerta peatonal.',
+      ],
+    ])('con aviso, abrió: conserva el look de abierto y lo aclara (%s)', (suffix, explanation) => {
+      const input = withSuffix(suffix)
+      const summary = getVehicleSummary(input, NOW)
+
+      expect(summary.headline).toBe('Entró a las 18:04')
+      expect(summary.explanation).toBe(explanation)
+      expect(getAttemptStatusMeta('Permitido', input.reason)).toEqual(getAccessDecisionMeta('Permitido'))
+    })
+
+    it('con aviso abierto por la portería: "Lo autorizó la portería." más la aclaración', () => {
+      const summary = getVehicleSummary(
+        { ...withSuffix('Apertura con aviso: había una persona en la puerta peatonal'), method: 'Manual - Conserje', passage: null },
+        NOW,
+      )
+
+      expect(summary.explanation).toContain('Lo autorizó la portería. Se abrió con una persona en la puerta peatonal.')
+    })
+
     it('un Permitido sin sufijo queda exactamente como antes', () => {
       const summary = getVehicleSummary(base, NOW)
 
@@ -125,6 +152,27 @@ describe('getVehicleSummary', () => {
       expect(gateSafetyOutcome('Apertura fallida: x')).toEqual({ kind: 'failed' })
       expect(gateSafetyOutcome('Apertura descartada: x')).toEqual({ kind: 'discarded' })
       expect(gateSafetyOutcome('a - Apertura retenida 4 s: p')).toEqual({ kind: 'held', seconds: 4, joined: false })
+      expect(gateSafetyOutcome('a - Apertura con aviso: sin señal de la cámara de seguridad del portón')).toEqual({
+        kind: 'warned',
+        cause: 'no-signal',
+      })
+      expect(gateSafetyOutcome('a - Apertura con aviso: había una persona en la puerta peatonal')).toEqual({
+        kind: 'warned',
+        cause: 'person',
+      })
+    })
+
+    it('texto libre con un prefijo en medio no cuenta; solo el último tramo ` - `', () => {
+      expect(gateSafetyOutcome('Visita - Apertura cancelada por el dueño - Entrada autorizada')).toBeNull()
+      expect(gateSafetyOutcome('Nota: Apertura fallida ayer - Entrada autorizada')).toBeNull()
+      expect(gateSafetyOutcome('Entrada autorizada - Apertura cancelada: sin señal de la cámara de seguridad del portón')).toEqual({
+        kind: 'cancelled',
+        cause: 'no-signal',
+        seconds: null,
+      })
+      const free = getVehicleSummary({ ...base, reason: 'Apertura cancelada por el dueño - Entrada autorizada' }, NOW)
+      expect(free.headline).toBe('Entró a las 18:04')
+      expect(free.explanation).toBe('Vehículo de la familia Rojas Pérez, Casa 14. El portón se abrió solo.')
     })
 
     it.each([[null], [undefined], [''], ['Vehículo residente registrado y activo']])('sin sufijo (%j) = null', (reason) => {

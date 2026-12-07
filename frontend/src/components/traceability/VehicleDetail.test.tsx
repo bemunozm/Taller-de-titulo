@@ -631,6 +631,48 @@ describe('VehicleDetail: aprobar sin abrir', () => {
     expect(toastMock.success).not.toHaveBeenCalled()
   })
 
+  describe('aviso de la puerta peatonal', () => {
+    const status = (value: string): ReadonlyArray<Route> => [['/gate-safety/status', () => ({ status: value })]]
+
+    it('con una persona en la puerta avisa sobre los botones y "Dejar entrar" sigue activo', async () => {
+      serve(pendingAttempt(), status('occupied'))
+      renderDetail()
+
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('Hay una persona en la puerta peatonal')
+      expect(alert).toHaveTextContent('El portón se mueve hacia esa puerta. Espera a que se aparte antes de abrir.')
+      expect(screen.getByRole('button', { name: 'Dejar entrar' })).toBeEnabled()
+    })
+
+    it('despejada no muestra nada', async () => {
+      serve(pendingAttempt(), status('clear'))
+      renderDetail()
+
+      await screen.findByRole('button', { name: 'Dejar entrar' })
+      await waitFor(() => expect(http.get).toHaveBeenCalledWith('/gate-safety/status'))
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.queryByText('Hay una persona en la puerta peatonal')).not.toBeInTheDocument()
+    })
+
+    it('quien no puede responder no ve el aviso ni consulta el estado', async () => {
+      permissions.granted = []
+      serve(pendingAttempt(), status('occupied'))
+      renderDetail()
+
+      await screen.findByText('Solo portería o la administración pueden responder este aviso.')
+      expect(http.get).not.toHaveBeenCalledWith('/gate-safety/status')
+      expect(screen.queryByText('Hay una persona en la puerta peatonal')).not.toBeInTheDocument()
+    })
+
+    it('un paso ya aprobado no lo muestra', async () => {
+      serve(makeAttempt(), status('occupied'))
+      renderDetail()
+
+      await screen.findByRole('heading', { name: 'Entró a las 18:04' })
+      expect(screen.queryByText('Hay una persona en la puerta peatonal')).not.toBeInTheDocument()
+    })
+  })
+
   it('403 al dejar entrar: mensaje claro y siguen disponibles las otras dos acciones', async () => {
     const user = userEvent.setup()
     servePending()

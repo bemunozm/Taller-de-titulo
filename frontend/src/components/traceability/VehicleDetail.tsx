@@ -11,6 +11,7 @@ import {
 } from '@/api/PendingDetectionsAPI'
 import { getVehicleByPlate } from '@/api/VehicleAPI'
 import { GateOutcomeNotice, GATE_OPENING_MESSAGE } from '@/components/GateOutcomeNotice'
+import { GateSafetyStatusNotice } from '@/components/GateSafetyNotice'
 import { PendingResponseButtons, type PendingResponseAction } from '@/components/PendingResponseButtons'
 import { LicensePlate } from '@/components/visits/LicensePlate'
 import { getAttemptDirection, getDirectionLabel, getEffectiveDecision } from '@/helpers/accessDecision'
@@ -108,6 +109,7 @@ function PendingActions({ attempt, canRespond, onResponded }: PendingActionsProp
 
   return (
     <div className="flex flex-col gap-2">
+      <GateSafetyStatusNotice enabled={!mutation.isSuccess} />
       <PendingResponseButtons
         pending={mutation.isPending ? (mutation.variables ?? null) : null}
         disabled={mutation.isSuccess}

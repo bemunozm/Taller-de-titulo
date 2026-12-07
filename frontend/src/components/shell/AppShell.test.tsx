@@ -12,6 +12,7 @@ vi.mock('@/hooks/useAuth', () => ({
   useAuth: () => ({ data: authState.user, isLoading: false, isError: false, logout: vi.fn() }),
 }))
 vi.mock('@/api/AccessAPI', () => ({ manualOpen: vi.fn() }))
+vi.mock('@/api/GateSafetyAPI', () => ({ getGateSafetyStatus: vi.fn(async () => 'not-configured') }))
 vi.mock('@/api/OnboardingAPI', () => ({ listCondominiums: vi.fn(async () => []) }))
 vi.mock('@/components/NotificationBell', () => ({ NotificationBell: () => <button type="button">Notificaciones</button> }))
 vi.mock('@/components/profile/ProfileAvatar', () => ({ ProfileAvatar: () => <span>avatar</span> }))

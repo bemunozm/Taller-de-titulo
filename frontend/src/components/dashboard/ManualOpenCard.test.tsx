@@ -1,8 +1,9 @@
 import { AxiosError, type AxiosResponse } from 'axios'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, screen, waitFor } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ManualOpenResult, ManualOpenType } from '@/api/AccessAPI'
+import type { GateSafetyStatus } from '@/api/GateSafetyAPI'
 import type { CondominiumOption } from '@/types/index'
 import { holdPointer } from '@/test/holdPress'
 import { renderWithProviders } from '@/test/renderWithProviders'
@@ -17,6 +18,11 @@ const onboardingApi = vi.hoisted(() => ({
   listCondominiums: vi.fn<() => Promise<CondominiumOption[]>>(),
 }))
 vi.mock('@/api/OnboardingAPI', () => onboardingApi)
+
+const gateSafetyApi = vi.hoisted(() => ({
+  getGateSafetyStatus: vi.fn<() => Promise<GateSafetyStatus>>(),
+}))
+vi.mock('@/api/GateSafetyAPI', () => gateSafetyApi)
 
 const permissionsState = vi.hoisted(() => ({ permissions: [] as string[], isSuperAdmin: false }))
 vi.mock('@/hooks/usePermissions', () => ({
@@ -41,6 +47,82 @@ beforeEach(() => {
   permissionsState.permissions = ['access.manual-open']
   permissionsState.isSuperAdmin = false
   onboardingApi.listCondominiums.mockResolvedValue([])
+  gateSafetyApi.getGateSafetyStatus.mockResolvedValue('not-configured')
+})
+
+describe('ManualOpenCard: puerta peatonal junto al portón', () => {
+  const OCCUPIED_TITLE = 'Hay una persona en la puerta peatonal'
+
+  it('ocupada: avisa, pide confirmación al abrir el portón y "Cancelar" no envía nada', async () => {
+    gateSafetyApi.getGateSafetyStatus.mockResolvedValue('occupied')
+    const user = userEvent.setup()
+    renderWithProviders(<ManualOpenCard />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(OCCUPIED_TITLE)
+    holdPointer(gate())
+
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText(OCCUPIED_TITLE)).toBeTruthy()
+    expect(within(dialog).getByText('El portón se mueve hacia esa puerta. ¿Abrir de todos modos?')).toBeTruthy()
+    expect(accessApi.manualOpen).not.toHaveBeenCalled()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Cancelar' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(accessApi.manualOpen).not.toHaveBeenCalled()
+  })
+
+  it('ocupada: "Abrir de todos modos" envía la orden del portón', async () => {
+    gateSafetyApi.getGateSafetyStatus.mockResolvedValue('occupied')
+    accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
+    const user = userEvent.setup()
+    renderWithProviders(<ManualOpenCard />)
+
+    await screen.findByRole('alert')
+    holdPointer(gate())
+    await user.click(await screen.findByRole('button', { name: 'Abrir de todos modos' }))
+
+    await waitFor(() => expect(accessApi.manualOpen).toHaveBeenCalledTimes(1))
+    expect(accessApi.manualOpen.mock.calls[0][0]).toBe('vehicular')
+  })
+
+  it('ocupada: la puerta peatonal abre sin confirmación', async () => {
+    gateSafetyApi.getGateSafetyStatus.mockResolvedValue('occupied')
+    accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
+    renderWithProviders(<ManualOpenCard />)
+
+    await screen.findByRole('alert')
+    holdPointer(door())
+
+    await waitFor(() => expect(accessApi.manualOpen).toHaveBeenCalledTimes(1))
+    expect(accessApi.manualOpen.mock.calls[0][0]).toBe('pedestrian')
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('sin señal: solo avisa y el portón abre directo', async () => {
+    gateSafetyApi.getGateSafetyStatus.mockResolvedValue('no-signal')
+    accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
+    renderWithProviders(<ManualOpenCard />)
+
+    expect(await screen.findByText('Sin señal de la cámara de la puerta peatonal')).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+    holdPointer(gate())
+
+    await waitFor(() => expect(accessApi.manualOpen).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('despejada: sin aviso y el portón abre directo', async () => {
+    gateSafetyApi.getGateSafetyStatus.mockResolvedValue('clear')
+    accessApi.manualOpen.mockResolvedValue({ delivered: true, modules: 1 })
+    renderWithProviders(<ManualOpenCard />)
+
+    await waitFor(() => expect(gateSafetyApi.getGateSafetyStatus).toHaveBeenCalled())
+    expect(screen.queryByText(OCCUPIED_TITLE)).toBeNull()
+    holdPointer(gate())
+
+    await waitFor(() => expect(accessApi.manualOpen).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
 })
 
 describe('ManualOpenCard', () => {
