@@ -12,7 +12,7 @@ interface ListDetailLayoutProps {
 }
 
 /**
- * Lista y detalle. PC: el panel va al lado y nunca es más alto que la lista (la lista no se estira por él):
+ * Lista y detalle. PC: el panel va al lado con el alto que cabe en la ventana (o el de la lista, si es más larga) y la lista no se estira por él:
  * si el contenido no cabe, el cuerpo del panel hace scroll y las acciones del pie siguen a la vista. Celular:
  * el detalle es una página completa debajo de la cabecera.
  */
