@@ -10,6 +10,7 @@ import { ForbiddenView } from "@/views/errors/ForbiddenView";
 import { NotFoundView } from "@/views/errors/NotFoundView";
 import { TraceabilityView } from "./views/TraceabilityView";
 import { StackedLayout } from "./layouts/StackedLayout";
+import { AppUpdateNotice } from './components/AppUpdateNotice'
 import { GlobalApprovalDialogs } from './components/GlobalApprovalDialogs'
 import { RealtimeConnection } from './components/RealtimeConnection'
 import DashboardView from "./views/DashboardView";
@@ -359,6 +360,9 @@ export default function Router() {
 
       {/* Componentes globales para aprobaciones (no en el kiosko) */}
       <GlobalApprovalDialogs />
+
+      {/* Aviso de versión nueva y recarga al cambiar de ruta (no en el kiosko) */}
+      <AppUpdateNotice />
     </BrowserRouter>
   );
 }
