@@ -26,7 +26,7 @@ import {
   toVehiclePayload,
   toVehicleTypeFieldValue,
 } from '@/helpers/vehicleAccess'
-import { getAccessChoiceSentence } from '@/helpers/vehicleGate'
+import { getAccessChoiceSentence, getUnownedResidentWarning } from '@/helpers/vehicleGate'
 import { normalizePlate } from '@/helpers/visitsView'
 import { useCondominiumScope } from '@/hooks/useCondominiumScope'
 import { usePermissions } from '@/hooks/usePermissions'
@@ -299,6 +299,8 @@ function VehicleFormBody({ target, savingRef, onSavingChange, onClose, onSaved, 
 
   const yearError = errors.year ? 'Ingresa un año válido' : undefined
   const ownerId = watch('ownerId') ?? ''
+  // No bloquea el guardado: solo explica que el portón pedirá aprobación en cada pasada.
+  const unownedResidentWarning = getUnownedResidentWarning({ accessLevel, hasOwner: ownerId !== '' })
 
   return (
     <form onSubmit={handleSubmit(onValid)} noValidate aria-label={TITLES[mode]} className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -377,6 +379,7 @@ function VehicleFormBody({ target, savingRef, onSavingChange, onClose, onSaved, 
               id={fieldId('owner')}
               value={ownerId}
               onChange={(event) => setValue('ownerId', event.target.value, { shouldDirty: true })}
+              aria-describedby={unownedResidentWarning ? fieldId('owner-warning') : undefined}
               className={fieldClasses(false)}
             >
               <option value="">Sin propietario</option>
@@ -386,6 +389,11 @@ function VehicleFormBody({ target, savingRef, onSavingChange, onClose, onSaved, 
                 </option>
               ))}
             </select>
+            {unownedResidentWarning ? (
+              <small id={fieldId('owner-warning')} className="text-xs leading-snug text-warning">
+                {unownedResidentWarning}
+              </small>
+            ) : null}
           </FormField>
         ) : null}
 

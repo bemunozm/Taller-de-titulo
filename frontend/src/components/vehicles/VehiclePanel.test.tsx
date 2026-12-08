@@ -185,6 +185,25 @@ describe('VehiclePanel: contenido (administración)', () => {
     expect(screen.getByText('El portón no abre solo: llega un aviso a portería para aprobar o rechazar.')).toBeInTheDocument()
   })
 
+  it('residente activo sin propietario: la frase del portón dice que no abre solo', async () => {
+    renderPanel(makeDetail({ accessLevel: 'residente', active: true, owner: null, ownerId: null, household: null }))
+
+    expect(screen.getByText('No abre solo: falta el propietario')).toBeInTheDocument()
+    expect(screen.getByText(/sin propietario cada pasada pide aprobación/)).toBeInTheDocument()
+    expect(screen.queryByText('El portón abre solo')).not.toBeInTheDocument()
+  })
+
+  it('residente con propietario, inactivo o de otro nivel: sin aviso', async () => {
+    const { rerender } = renderPanel(makeDetail({ accessLevel: 'residente', active: true }))
+    expect(screen.queryByText('No abre solo: falta el propietario')).not.toBeInTheDocument()
+
+    rerender(<Harness vehicle={makeDetail({ accessLevel: 'residente', active: false, owner: null, ownerId: null })} viewerId={null} />)
+    expect(screen.queryByText('No abre solo: falta el propietario')).not.toBeInTheDocument()
+
+    rerender(<Harness vehicle={makeDetail({ accessLevel: 'servicio', active: true, owner: null, ownerId: null })} viewerId={null} />)
+    expect(screen.queryByText('No abre solo: falta el propietario')).not.toBeInTheDocument()
+  })
+
   it('cerrar el detalle', async () => {
     const user = userEvent.setup()
     renderPanel()

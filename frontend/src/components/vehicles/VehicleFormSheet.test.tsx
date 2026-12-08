@@ -482,3 +482,57 @@ describe('VehicleFormSheet: celular', () => {
     expect(within(dialog).getByRole('button', { name: 'Registrar vehículo' })).toBeInTheDocument()
   })
 })
+
+describe('VehicleFormSheet: aviso de residente sin propietario', () => {
+  const WARNING = 'Sin propietario, el portón no abrirá solo: cada pasada pedirá aprobación.'
+
+  it('Residente sin propietario avisa bajo el selector, sin bloquear el guardado', async () => {
+    const user = userEvent.setup()
+    renderSheet()
+    await screen.findByRole('option', { name: 'Rosa Residente · Familia Rojas' })
+
+    const warning = screen.getByText(WARNING)
+    expect(screen.getByRole('combobox', { name: 'Propietario' })).toHaveAccessibleDescription(WARNING)
+    expect(warning).toHaveClass('text-warning')
+
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+    await waitFor(() => expect(vehicleApi.createVehicle).toHaveBeenCalledTimes(1))
+  })
+
+  it('el aviso desaparece al elegir un propietario y vuelve al quitarlo', async () => {
+    const user = userEvent.setup()
+    renderSheet()
+    await screen.findByRole('option', { name: 'Rosa Residente · Familia Rojas' })
+
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Propietario' }), OWNER.id)
+    expect(screen.queryByText(WARNING)).not.toBeInTheDocument()
+
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Propietario' }), '')
+    expect(screen.getByText(WARNING)).toBeInTheDocument()
+  })
+
+  it.each(['Visitante', 'Servicio'])('con nivel %s no avisa', async (level) => {
+    const user = userEvent.setup()
+    renderSheet()
+    await screen.findByRole('option', { name: 'Rosa Residente · Familia Rojas' })
+
+    await user.click(screen.getByRole('button', { name: level }))
+
+    expect(screen.queryByText(WARNING)).not.toBeInTheDocument()
+  })
+
+  it('sin elegir nivel (patente desde un enlace) no avisa', async () => {
+    renderSheet({ mode: 'create', plate: 'KJTR42' })
+    await screen.findByRole('option', { name: 'Rosa Residente · Familia Rojas' })
+
+    expect(screen.queryByText(WARNING)).not.toBeInTheDocument()
+  })
+
+  it('quien no ve todo el condominio no tiene el campo ni el aviso', () => {
+    renderSheet(CREATE, 'residente')
+
+    expect(screen.queryByRole('combobox', { name: 'Propietario' })).not.toBeInTheDocument()
+    expect(screen.queryByText(WARNING)).not.toBeInTheDocument()
+  })
+})

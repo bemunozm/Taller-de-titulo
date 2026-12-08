@@ -2,10 +2,28 @@ import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react-swc'
 import tailwindcss from '@tailwindcss/vite'
 import { fileURLToPath } from 'url'
+import type { Plugin } from 'vite'
+
+/**
+ * Identifica cada build: define `__APP_VERSION__` en el bundle y emite `version.json` con el mismo id.
+ * La app abierta lo compara con el archivo desplegado para saber que hay una versión nueva.
+ * Solo en build: en dev y en tests la constante no existe y el chequeo queda inerte.
+ */
+function appVersionPlugin(): Plugin {
+  const version = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  return {
+    name: 'vigilia-app-version',
+    apply: 'build',
+    config: () => ({ define: { __APP_VERSION__: JSON.stringify(version) } }),
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'version.json', source: JSON.stringify({ version }) })
+    },
+  }
+}
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), appVersionPlugin()],
   resolve: {
         alias: {
           // Se define un alias para el directorio src
