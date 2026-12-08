@@ -108,17 +108,18 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
     );
   });
 
-  it('familias: los miembros van resumidos sin users.update (también para el Residente)', async () => {
-    const findAll = jest.fn(() =>
-      Promise.resolve([
-        { id: 'fam-1', members: [fullUser('m-1'), fullUser('m-2')] } as Family,
-      ]),
+  it('familias: los miembros del detalle van resumidos sin users.update (también para el Residente)', async () => {
+    const findOneDetailed = jest.fn(() =>
+      Promise.resolve({
+        id: 'fam-1',
+        members: [fullUser('m-1'), fullUser('m-2')],
+      } as Family),
     );
     const controller = new FamiliesController({
-      findAll,
+      findOneDetailed,
     } as unknown as FamiliesService);
 
-    const [family] = await controller.findAll(RESIDENT);
+    const family = await controller.findOne('fam-1', RESIDENT);
 
     expect(family.members).toEqual([
       { id: 'm-1', name: 'Nombre m-1' },
@@ -134,10 +135,10 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
       getAvailableUsers,
     } as unknown as FamiliesService);
 
-    await expect(controller.getAvailableUsers(CONCIERGE)).resolves.toEqual([
+    await expect(controller.getAvailableUsers({}, CONCIERGE)).resolves.toEqual([
       { id: 'libre-1', name: 'Nombre libre-1' },
     ]);
-    const [forAdmin] = await controller.getAvailableUsers(ADMIN);
+    const [forAdmin] = await controller.getAvailableUsers({}, ADMIN);
     expect(forAdmin).toEqual(
       expect.objectContaining({ email: 'libre-1@x.cl' }),
     );
@@ -152,33 +153,51 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
     }
 
     it('sin condominium.view-all: no se cargan los miembros', async () => {
-      const findOne = jest.fn(() =>
+      const findOneDetailed = jest.fn(() =>
         Promise.resolve({ id: 'unit-1', families: [] } as unknown as Unit),
       );
       const findByIdentifier = jest.fn(() => Promise.resolve(null));
       const controller = new UnitsController({
-        findOne,
+        findOneDetailed,
         findByIdentifier,
       } as unknown as UnitsService);
 
       await controller.findOne('unit-1', RESIDENT);
       await controller.findByIdentifier('A-101', RESIDENT);
 
-      expect(findOne).toHaveBeenCalledWith('unit-1', { includeMembers: false });
-      expect(findByIdentifier).toHaveBeenCalledWith('A-101', {
-        includeMembers: false,
-      });
+      expect(findOneDetailed).toHaveBeenCalledWith(
+        'unit-1',
+        {
+          includeMembers: false,
+          includeActorNames: false,
+          includeDeleted: false,
+        },
+        expect.objectContaining({ userId: RESIDENT.userId }),
+      );
+      expect(findByIdentifier).toHaveBeenCalledWith(
+        'A-101',
+        { includeMembers: false },
+        expect.objectContaining({ userId: RESIDENT.userId }),
+      );
     });
 
     it('con condominium.view-all: se cargan, resumidos para el Conserje', async () => {
-      const findOne = jest.fn(() => Promise.resolve(unitWithMembers()));
+      const findOneDetailed = jest.fn(() => Promise.resolve(unitWithMembers()));
       const controller = new UnitsController({
-        findOne,
+        findOneDetailed,
       } as unknown as UnitsService);
 
       const unit = await controller.findOne('unit-1', CONCIERGE);
 
-      expect(findOne).toHaveBeenCalledWith('unit-1', { includeMembers: true });
+      expect(findOneDetailed).toHaveBeenCalledWith(
+        'unit-1',
+        {
+          includeMembers: true,
+          includeActorNames: true,
+          includeDeleted: false,
+        },
+        null,
+      );
       expect(unit.families[0].members).toEqual([
         { id: 'm-1', name: 'Nombre m-1' },
       ]);

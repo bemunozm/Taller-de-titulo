@@ -1,14 +1,60 @@
 import { OmitType, PartialType } from '@nestjs/swagger';
 import { CreateUserDto } from './create-user.dto';
-import { IsArray, IsOptional, IsUUID, ValidateIf } from 'class-validator';
+import {
+  IsArray,
+  IsInt,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Max,
+  MaxLength,
+  Min,
+  ValidateIf,
+} from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
+import { USER_AGE_MAX, USER_AGE_MIN } from './create-user.dto';
 
-// Omitir password del DTO de actualización por seguridad. Corrección P5
-// (cyber B2): tampoco `emailVerified` — un actor no marca como verificado un
-// email que no verificó el dueño (con `forbidNonWhitelisted`, enviarlo -> 400).
+/**
+ * Body de `PATCH /users/:id` (todo opcional). `phone`, `age` y `familyId`
+ * aceptan `null` para VACIAR el dato (`familyId` también `""`): se declaran
+ * aparte de `PartialType(CreateUserDto)` para que el tipo admita `null`.
+ */
 export class UpdateUserDto extends PartialType(
-  OmitType(CreateUserDto, ['password', 'emailVerified'] as const),
+  OmitType(CreateUserDto, [
+    'password',
+    'emailVerified',
+    'phone',
+    'age',
+  ] as const),
 ) {
+  @ApiProperty({
+    description: 'Teléfono del usuario. `null` lo quita.',
+    example: '+56912345678',
+    maxLength: 15,
+    type: 'string',
+    nullable: true,
+    required: false,
+  })
+  @IsOptional()
+  @IsString({ message: 'El teléfono debe ser una cadena de texto' })
+  @MaxLength(15, { message: 'El teléfono no puede exceder los 15 caracteres' })
+  phone?: string | null;
+
+  @ApiProperty({
+    description: `Edad del usuario (${USER_AGE_MIN}-${USER_AGE_MAX}). \`null\` la quita.`,
+    example: 22,
+    minimum: USER_AGE_MIN,
+    maximum: USER_AGE_MAX,
+    type: 'integer',
+    nullable: true,
+    required: false,
+  })
+  @IsOptional()
+  @IsInt({ message: 'La edad debe ser un número entero' })
+  @Min(USER_AGE_MIN, { message: `La edad mínima es ${USER_AGE_MIN} años` })
+  @Max(USER_AGE_MAX, { message: `La edad máxima es ${USER_AGE_MAX} años` })
+  age?: number | null;
+
   @ApiProperty({
     description: 'IDs de los roles a asignar al usuario',
     example: ['role-uuid-123', 'role-uuid-456'],
@@ -25,15 +71,11 @@ export class UpdateUserDto extends PartialType(
       'ID de la familia a la que pertenece el usuario (opcional; null o "" la quita). Debe ser del condominio del usuario.',
     example: 'family-uuid-123',
     type: 'string',
+    nullable: true,
     required: false,
   })
   @ValidateIf((_dto: unknown, value: unknown) => value !== '')
   @IsUUID('all', { message: 'El ID de familia debe ser un ID válido' })
   @IsOptional()
   familyId?: string | null;
-
-  // Fase 4 · P7 (corrección cyber B1): sin `profilePicture`. La foto se sube
-  // por `POST /auth/upload-profile-picture` (objeto en R2); tampoco se acepta
-  // `profilePictureKey`: una clave arbitraria apuntaría a la foto de otro
-  // usuario (y se borraría al anonimizarlo). Con `forbidNonWhitelisted`, enviarla responde 400.
 }

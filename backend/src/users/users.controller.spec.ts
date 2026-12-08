@@ -10,6 +10,9 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import type { Observable } from 'rxjs';
 import { UsersController } from './users.controller';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
+import { UsersQueryService } from './users-query.service';
 import { UsersService } from './users.service';
 import { MediaService } from '../storage/media.service';
 import { Readable } from 'node:stream';
@@ -58,9 +61,11 @@ describe('UsersController (HTTP)', () => {
     removeForActor: jest.Mock;
     disableForActor: jest.Mock;
     enableForActor: jest.Mock;
-    createAccountByAdmin: jest.Mock;
+    createAccountByAdminWithStatus: jest.Mock;
+    resendActivationForActor: jest.Mock;
     findProfilePictureKeyForActor: jest.Mock;
   };
+  let usersQuery: { list: jest.Mock };
   let media: { readImage: jest.Mock };
 
   beforeEach(async () => {
@@ -71,10 +76,19 @@ describe('UsersController (HTTP)', () => {
       removeForActor: jest.fn().mockResolvedValue({ affected: 1 }),
       disableForActor: jest.fn().mockResolvedValue({ affected: 1 }),
       enableForActor: jest.fn().mockResolvedValue({ affected: 1 }),
-      createAccountByAdmin: jest.fn().mockResolvedValue({ id: USER_ID }),
+      createAccountByAdminWithStatus: jest.fn().mockResolvedValue({
+        user: { id: USER_ID },
+        activationEmailSent: true,
+      }),
+      resendActivationForActor: jest.fn().mockResolvedValue({
+        activationEmailSent: true,
+      }),
       findProfilePictureKeyForActor: jest
         .fn()
         .mockResolvedValue('users/k/profile/p.png'),
+    };
+    usersQuery = {
+      list: jest.fn().mockResolvedValue({ items: [], total: 0 }),
     };
     media = {
       readImage: jest.fn().mockResolvedValue({
@@ -85,9 +99,11 @@ describe('UsersController (HTTP)', () => {
     };
 
     const moduleRef: TestingModule = await Test.createTestingModule({
+      imports: [ThrottlerModule.forRoot(THROTTLER_MODULE_OPTIONS)],
       controllers: [UsersController],
       providers: [
         { provide: UsersService, useValue: usersService },
+        { provide: UsersQueryService, useValue: usersQuery },
         { provide: MediaService, useValue: media },
       ],
     })
@@ -134,12 +150,22 @@ describe('UsersController (HTTP)', () => {
       .expect(404);
   });
 
-  it('GET /users pasa el actor (usuario + tenantContext) a findAllForActor', async () => {
-    await request(server()).get('/api/v1/users').expect(200);
+  it('GET /users pasa la query y el actor (usuario + tenantContext) al listado paginado', async () => {
+    await request(server())
+      .get('/api/v1/users?search=ana&status=pending&page=2&limit=10')
+      .expect(200);
 
-    const [[actor]] = usersService.findAllForActor.mock.calls as Array<
-      [TenantActor]
+    const [[query, actor]] = usersQuery.list.mock.calls as Array<
+      [Record<string, unknown>, TenantActor]
     >;
+    expect(query).toEqual(
+      expect.objectContaining({
+        search: 'ana',
+        status: 'pending',
+        page: 2,
+        limit: 10,
+      }),
+    );
     expect(actor).toEqual({
       userId: 'admin-a',
       organizationId: ORG_A,
@@ -147,6 +173,30 @@ describe('UsersController (HTTP)', () => {
       permissionNames: new Set(['users.read', 'condominium.view-all']),
       familyId: null,
     });
+  });
+
+  it('GET /users con filtros inválidos -> 400 sin llegar al servicio', async () => {
+    await request(server()).get('/api/v1/users?status=borrado').expect(400);
+    await request(server()).get('/api/v1/users?limit=1000').expect(400);
+    await request(server()).get('/api/v1/users?role=no-uuid').expect(400);
+    expect(usersQuery.list).not.toHaveBeenCalled();
+  });
+
+  it('GET /users/options conserva el listado completo de antes (findAllForActor)', async () => {
+    await request(server()).get('/api/v1/users/options').expect(200);
+    expect(usersService.findAllForActor).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'admin-a' }),
+    );
+  });
+
+  it('POST /users/:id/resend-activation usa resendActivationForActor', async () => {
+    await request(server())
+      .post(`/api/v1/users/${USER_ID}/resend-activation`)
+      .expect(200);
+    expect(usersService.resendActivationForActor).toHaveBeenCalledWith(
+      USER_ID,
+      expect.objectContaining({ userId: 'admin-a' }),
+    );
   });
 
   it('PATCH, DELETE, disable y enable usan las variantes *ForActor', async () => {
@@ -243,14 +293,30 @@ describe('UsersController (HTTP)', () => {
       email: 'pedro@correo.cl',
       organizationId: ORG_A,
     };
-    await request(server())
+    const created = await request(server())
       .post('/api/v1/users/create-by-admin')
       .send(body)
       .expect(201);
-    expect(usersService.createAccountByAdmin).toHaveBeenCalledWith(
+    expect(usersService.createAccountByAdminWithStatus).toHaveBeenCalledWith(
       body,
       expect.objectContaining({ userId: 'admin-a' }),
     );
+    expect(
+      (created.body as { activationEmailSent: boolean }).activationEmailSent,
+    ).toBe(true);
+
+    // Si el correo falla, la cuenta se crea igual y la respuesta lo dice.
+    usersService.createAccountByAdminWithStatus.mockResolvedValueOnce({
+      user: { id: USER_ID },
+      activationEmailSent: false,
+    });
+    const noMail = await request(server())
+      .post('/api/v1/users/create-by-admin')
+      .send({ ...body, email: 'otro@correo.cl' })
+      .expect(201);
+    expect(
+      (noMail.body as { activationEmailSent: boolean }).activationEmailSent,
+    ).toBe(false);
 
     await request(server())
       .post('/api/v1/users/create-by-admin')
@@ -264,9 +330,11 @@ describe('GET /users/:id/profile-picture sin sesión', () => {
     const service = { findProfilePictureKeyForActor: jest.fn() };
     const media = { readImage: jest.fn() };
     const moduleRef = await Test.createTestingModule({
+      imports: [ThrottlerModule.forRoot(THROTTLER_MODULE_OPTIONS)],
       controllers: [UsersController],
       providers: [
         { provide: UsersService, useValue: service },
+        { provide: UsersQueryService, useValue: { list: jest.fn() } },
         { provide: MediaService, useValue: media },
       ],
     })

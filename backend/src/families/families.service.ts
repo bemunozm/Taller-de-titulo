@@ -7,10 +7,22 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import {
+  DataSource,
+  EntityManager,
+  FindOptionsWhere,
+  In,
+  Repository,
+  SelectQueryBuilder,
+} from 'typeorm';
 import { Family } from './entities/family.entity';
 import { CreateFamilyDto } from './dto/create-family.dto';
 import { UpdateFamilyDto } from './dto/update-family.dto';
+import {
+  AvailableUsersQueryDto,
+  ListFamiliesQueryDto,
+  type FamilyListStatus,
+} from './dto/list-families-query.dto';
 import { User } from '../users/entities/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -18,6 +30,8 @@ import {
   NotificationPriority,
 } from '../notifications/entities/notification.entity';
 import { UnitsService } from '../units/units.service';
+import { UnitOccupancyService } from '../units/unit-occupancy.service';
+import type { FamilyUnitRecord } from '../units/unit-occupancy.service';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import {
   applyTenantFilter,
@@ -27,6 +41,13 @@ import {
 import type { FamilyScope } from '../common/tenant/tenant-actor';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { Unit } from '../units/entities/unit.entity';
+import { containsPattern } from '../common/utils/like-pattern.util';
+import { resolvePaging } from '../common/validation/paged-query.dto';
+import {
+  loadMemberPreviews,
+  previewOf,
+  type MemberPreviewEntry,
+} from './family-member-preview';
 import {
   activeFamilyOf,
   matchUnitByIdentifier,
@@ -34,6 +55,71 @@ import {
   normalizeHouseTerm,
   type HouseResolution,
 } from './house-resolution';
+
+export const FAMILY_WITHOUT_UNIT_CONCIERGE_MESSAGE =
+  'La familia no tiene unidad asignada: el conserje digital atiende por unidad. Asígnale una unidad primero.';
+
+export interface FamilyCounts {
+  /** Familias no eliminadas (= withUnit + withoutUnit). */
+  all: number;
+  withUnit: number;
+  withoutUnit: number;
+  /** Desactivadas (se solapa con withUnit/withoutUnit). */
+  inactive: number;
+  deleted: number;
+}
+
+export interface FamilyListItem extends Family {
+  memberCount: number;
+  /** Hasta 4 miembros `{ id, name }`. */
+  memberPreview: MemberPreviewEntry[];
+  deletedBy: { id: string; name: string } | null;
+}
+
+export interface FamilyListResult {
+  items: FamilyListItem[];
+  total: number;
+  /** Totales del alcance del actor; NO dependen de `search`. */
+  counts: FamilyCounts;
+  page: number;
+  limit: number;
+}
+
+export interface FamilyDetail extends Family {
+  /** Unidades donde vivió antes (ocupaciones cerradas), la más reciente primero. */
+  previousUnits: FamilyUnitRecord[];
+  /** Desde cuándo vive en su unidad actual (`null` sin unidad o inactiva). */
+  unitSince: Date | null;
+  deletedBy: { id: string; name: string } | null;
+}
+
+export interface FamilyOption {
+  id: string;
+  organizationId: string | null;
+  name: string;
+  active: boolean;
+  unit: { id: string; identifier: string } | null;
+}
+
+const NO_FAMILY_ID = '00000000-0000-0000-0000-000000000000';
+
+export const FAMILY_DELETED_FORBIDDEN_MESSAGE =
+  'No tienes permiso para ver las familias eliminadas';
+
+export interface FamilyListOptions {
+  includeActorNames: boolean;
+  /**
+   * Ver las familias eliminadas (`status=deleted` y `counts.deleted`): solo con
+   * `families.delete`. Sin él, `status=deleted` responde 403 y el conteo es 0.
+   */
+  includeDeleted: boolean;
+}
+
+export interface FamilyDetailOptions {
+  includeActorNames: boolean;
+  /** Abrir una familia eliminada: solo con `families.delete` (quien puede restaurarla). */
+  includeDeleted: boolean;
+}
 
 @Injectable()
 export class FamiliesService {
@@ -48,81 +134,340 @@ export class FamiliesService {
     private readonly unitsService: UnitsService,
     // Tarea #19 (docs/modulos/auth-multitenant.md §7): scoping por tenant.
     private readonly tenantContext: TenantContextService,
-    // P5.B: membresía del usuario que entra a una familia.
+    // P5.B: membresía del usuario que entra a una familia; y transacciones.
     @InjectDataSource()
     private readonly dataSource: DataSource,
+    private readonly occupancy: UnitOccupancyService,
   ) {}
+
+  /**
+   * Valida que `unitId` pueda recibir a la familia y deja la fila de la
+   * unidad bloqueada (`FOR UPDATE`, el mismo lock que toman desactivar y
+   * eliminar la unidad). Debe ser una unidad del condominio de la familia y no
+   * estar eliminada (404); si la familia quedará ACTIVA, además la unidad debe
+   * estar activa y sin otra familia viva (409).
+   */
+  private async assertUnitAssignable(
+    manager: EntityManager,
+    input: {
+      unitId: string;
+      organizationId: string | null;
+      familyId: string | null;
+      familyWillBeActive: boolean;
+    },
+  ): Promise<void> {
+    const unit = await manager.getRepository(Unit).findOne({
+      where: { id: input.unitId },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!unit) {
+      throw new NotFoundException(
+        `Unidad con ID ${input.unitId} no encontrada`,
+      );
+    }
+    if (unit.organizationId !== input.organizationId) {
+      throw new BadRequestException(
+        'La unidad no pertenece al condominio de la familia',
+      );
+    }
+    if (!input.familyWillBeActive) {
+      return;
+    }
+    if (!unit.active) {
+      throw new ConflictException(
+        `La unidad ${unit.identifier} está desactivada. Actívala antes de asignarle una familia.`,
+      );
+    }
+    const occupant = await manager.getRepository(Family).findOne({
+      where: { unit: { id: unit.id }, active: true },
+      loadEagerRelations: false,
+      select: { id: true, name: true },
+    });
+    if (occupant && occupant.id !== input.familyId) {
+      throw new ConflictException(
+        `La unidad ${unit.identifier} ya tiene asignada la familia activa "${occupant.name}". ` +
+          `Desactiva la familia actual o quítale la unidad antes de asignarla.`,
+      );
+    }
+  }
 
   /**
    * Alta de una familia. Fase 4 · P5.C (creación estricta): el condominio es
    * el del actor; el super-admin debe indicar `organizationId` (400 sin él;
-   * 403 si lo envía otro actor o si el actor no tiene condominio).
+   * 403 si lo envía otro actor o si el actor no tiene condominio). Con unidad,
+   * la ocupación queda registrada en la misma transacción.
    */
-  async create(createFamilyDto: CreateFamilyDto): Promise<Family> {
+  async create(
+    createFamilyDto: CreateFamilyDto,
+    actorId: string | null = null,
+  ): Promise<Family> {
     const organizationId =
       await this.tenantContext.resolveCreationOrganizationId(
         createFamilyDto.organizationId,
       );
 
-    // Si se proporciona un unitId, verificar que la unidad existe y está disponible
-    // (UnitsService.findOne ya está scopeado por tenant — tarea #19 — así que
-    // esto además impide asignar una unidad de OTRO condominio). P5.C: y debe
-    // ser del condominio de la familia (el super-admin ve todas las unidades).
+    // Scoped por tenant (404 si es de otro condominio); la validación con
+    // lock y disponibilidad corre dentro de la transacción.
     if (createFamilyDto.unitId) {
-      const unit = await this.unitsService.findOne(createFamilyDto.unitId);
-      if (unit.organizationId !== organizationId) {
-        throw new BadRequestException(
-          'La unidad no pertenece al condominio de la familia',
-        );
-      }
-
-      // Verificar que no haya otra familia ACTIVA en esa unidad
-      const activeFamily = await this.familyRepository.findOne({
-        where: {
-          unit: { id: createFamilyDto.unitId },
-          active: true,
-        },
-      });
-
-      if (activeFamily) {
-        throw new ConflictException(
-          `La unidad ${unit.identifier} ya tiene asignada la familia activa "${activeFamily.name}". ` +
-            `Desactiva la familia actual antes de asignar una nueva.`,
-        );
-      }
+      await this.unitsService.findOne(createFamilyDto.unitId);
     }
+    const active = createFamilyDto.active ?? true;
 
-    const family = this.familyRepository.create({
-      name: createFamilyDto.name,
-      description: createFamilyDto.description,
-      active: createFamilyDto.active ?? true,
-      unit: createFamilyDto.unitId ? { id: createFamilyDto.unitId } : null,
+    const savedId = await this.dataSource.transaction(async (manager) => {
+      if (createFamilyDto.unitId) {
+        await this.assertUnitAssignable(manager, {
+          unitId: createFamilyDto.unitId,
+          organizationId,
+          familyId: null,
+          familyWillBeActive: active,
+        });
+      }
+      const repo = manager.getRepository(Family);
+      const family = repo.create({
+        name: createFamilyDto.name,
+        description: createFamilyDto.description?.trim() || null,
+        active,
+        unit: createFamilyDto.unitId ? { id: createFamilyDto.unitId } : null,
+      });
+      family.organizationId = organizationId;
+      const saved = await repo.save(family);
+      await this.occupancy.sync(manager, {
+        familyId: saved.id,
+        organizationId,
+        desiredUnitId: active ? (createFamilyDto.unitId ?? null) : null,
+        actorId,
+      });
+      return saved.id;
     });
-    family.organizationId = organizationId;
 
-    return await this.familyRepository.save(family);
+    return this.findOne(savedId);
+  }
+
+  // ===========================================================================
+  // Listado paginado
+  // ===========================================================================
+
+  private applyFamilyScope(
+    qb: SelectQueryBuilder<Family>,
+    scope: FamilyScope | null,
+  ): void {
+    if (!scope) {
+      return;
+    }
+    qb.andWhere('f."id" = :scopeFamilyId', {
+      scopeFamilyId: scope.familyId ?? NO_FAMILY_ID,
+    });
+  }
+
+  private applyStatusFilter(
+    qb: SelectQueryBuilder<Family>,
+    status: FamilyListStatus,
+  ): void {
+    switch (status) {
+      case 'deleted':
+        qb.withDeleted().andWhere('f."deletedAt" IS NOT NULL');
+        return;
+      case 'with-unit':
+        qb.andWhere('f."unit_id" IS NOT NULL');
+        return;
+      case 'without-unit':
+        qb.andWhere('f."unit_id" IS NULL');
+        return;
+      case 'inactive':
+        qb.andWhere('f."active" = false');
+        return;
+      default:
+        return;
+    }
   }
 
   /**
-   * Familias del condominio del actor (super-admin: todas). Fase 4 · P5.C:
-   * con `scope` (actor sin `condominium.view-all`), solo la suya; sin
-   * familia, ninguna.
+   * `GET /families`: familias paginadas con búsqueda (nombre, unidad o nombre
+   * de un miembro) y filtro de estado en el servidor, por nombre. Sin
+   * `condominium.view-all` (`scope`), solo la propia. Cada fila trae su unidad
+   * (si tiene), cuántos miembros vivos tiene y un adelanto de hasta 4.
    */
-  async findAll(scope: FamilyScope | null = null): Promise<Family[]> {
+  async list(
+    query: ListFamiliesQueryDto,
+    scope: FamilyScope | null,
+    options: FamilyListOptions,
+  ): Promise<FamilyListResult> {
+    const status: FamilyListStatus = query.status ?? 'all';
+    if (status === 'deleted' && !options.includeDeleted) {
+      throw new ForbiddenException(FAMILY_DELETED_FORBIDDEN_MESSAGE);
+    }
+    const ctx = await this.tenantContext.getContext();
+    const { page, limit, offset } = resolvePaging(query);
+    const pattern = containsPattern(query.search);
+
+    const rowsQb = this.familyRepository
+      .createQueryBuilder('f')
+      .select('f.id', 'id');
+    applyTenantFilter(rowsQb, 'f', ctx);
+    this.applyFamilyScope(rowsQb, scope);
+    this.applyStatusFilter(rowsQb, status);
+    if (pattern) {
+      rowsQb.andWhere(
+        `(f."name" ILIKE :pattern
+          OR EXISTS (SELECT 1 FROM "units" su WHERE su."id" = f."unit_id" AND su."deletedAt" IS NULL AND su."identifier" ILIKE :pattern)
+          OR EXISTS (SELECT 1 FROM "user" sm WHERE sm."familyId" = f."id" AND sm."deletedAt" IS NULL AND sm."name" ILIKE :pattern))`,
+        { pattern },
+      );
+    }
+    const total = await rowsQb.getCount();
+    const idRows = await rowsQb
+      .orderBy('LOWER(f.name)', 'ASC')
+      .addOrderBy('f.id', 'ASC')
+      .offset(offset)
+      .limit(limit)
+      .getRawMany<{ id: string }>();
+
+    const [families, counts] = await Promise.all([
+      this.loadFamiliesInOrder(idRows.map((row) => row.id)),
+      this.countByStatus(ctx, scope),
+    ]);
+    const items = await this.toListItems(families, options.includeActorNames);
+    return {
+      items,
+      total,
+      counts: options.includeDeleted ? counts : { ...counts, deleted: 0 },
+      page,
+      limit,
+    };
+  }
+
+  private async countByStatus(
+    ctx: TenantContext,
+    scope: FamilyScope | null,
+  ): Promise<FamilyCounts> {
+    const qb = this.familyRepository
+      .createQueryBuilder('f')
+      .withDeleted()
+      .select(`COUNT(*) FILTER (WHERE f."deletedAt" IS NULL)`, 'all')
+      .addSelect(
+        `COUNT(*) FILTER (WHERE f."deletedAt" IS NULL AND f."unit_id" IS NOT NULL)`,
+        'withUnit',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE f."deletedAt" IS NULL AND f."unit_id" IS NULL)`,
+        'withoutUnit',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE f."deletedAt" IS NULL AND f."active" = false)`,
+        'inactive',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE f."deletedAt" IS NOT NULL)`,
+        'deleted',
+      );
+    applyTenantFilter(qb, 'f', ctx);
+    this.applyFamilyScope(qb, scope);
+    const row = await qb.getRawOne<Record<keyof FamilyCounts, string>>();
+    return {
+      all: Number(row?.all ?? 0),
+      withUnit: Number(row?.withUnit ?? 0),
+      withoutUnit: Number(row?.withoutUnit ?? 0),
+      inactive: Number(row?.inactive ?? 0),
+      deleted: Number(row?.deleted ?? 0),
+    };
+  }
+
+  private async loadFamiliesInOrder(ids: string[]): Promise<Family[]> {
+    if (ids.length === 0) {
+      return [];
+    }
+    const families = await this.familyRepository.find({
+      where: { id: In(ids) },
+      withDeleted: true,
+    });
+    const byId = new Map(families.map((family) => [family.id, family]));
+    return ids
+      .map((id) => byId.get(id))
+      .filter((family): family is Family => family !== undefined);
+  }
+
+  private async toListItems(
+    families: Family[],
+    includeActorNames: boolean,
+  ): Promise<FamilyListItem[]> {
+    const previews = await loadMemberPreviews(
+      this.dataSource,
+      families.map((family) => family.id),
+    );
+    const names = includeActorNames
+      ? await this.loadUserNames(
+          families
+            .map((family) => family.deletedById)
+            .filter((id): id is string => id !== null),
+        )
+      : new Map<string, string>();
+    return families.map((family) => {
+      const preview = previewOf(previews, family.id);
+      const deletedName =
+        family.deletedById === null ? undefined : names.get(family.deletedById);
+      return Object.assign(family, {
+        memberCount: preview.memberCount,
+        memberPreview: preview.memberPreview,
+        deletedBy:
+          family.deletedById !== null && deletedName !== undefined
+            ? { id: family.deletedById, name: deletedName }
+            : null,
+      });
+    });
+  }
+
+  private async loadUserNames(
+    ids: readonly string[],
+  ): Promise<Map<string, string>> {
+    const unique = [...new Set(ids)];
+    const names = new Map<string, string>();
+    if (unique.length === 0) {
+      return names;
+    }
+    const rows = await this.dataSource.query<
+      Array<{ id: string; name: string }>
+    >(`SELECT "id", "name" FROM "user" WHERE "id" = ANY($1::uuid[])`, [unique]);
+    for (const row of rows) {
+      names.set(row.id, row.name);
+    }
+    return names;
+  }
+
+  /**
+   * `GET /families/options`: todas las familias no eliminadas del alcance del
+   * actor en su forma mínima, para los selectores (p. ej. "Familia" al crear
+   * un usuario). No pagina: es el reemplazo liviano del listado completo que
+   * antes devolvía `GET /families`.
+   */
+  async options(scope: FamilyScope | null): Promise<FamilyOption[]> {
     const ctx = await this.tenantContext.getContext();
     if (scope && !scope.familyId) {
       return [];
     }
-    return await this.familyRepository.find({
-      where: scopeWhere(scope?.familyId ? { id: scope.familyId } : {}, ctx),
-      relations: ['members'],
+    const families = await this.familyRepository.find({
+      where: scopeWhere(
+        (scope?.familyId
+          ? { id: scope.familyId }
+          : {}) as FindOptionsWhere<Family>,
+        ctx,
+      ) as FindOptionsWhere<Family>,
+      order: { name: 'ASC' },
     });
+    return families.map((family) => ({
+      id: family.id,
+      organizationId: family.organizationId,
+      name: family.name,
+      active: family.active,
+      unit: family.unit
+        ? { id: family.unit.id, identifier: family.unit.identifier }
+        : null,
+    }));
   }
 
   /**
-   * Familia por id del condominio del actor. Fase 4 · P5.C: con `scope`, solo
-   * la suya (otra → 404). Los callers internos (`findByDepartment`) no pasan
-   * `scope`.
+   * Familia por id del condominio del actor (no eliminada). Fase 4 · P5.C:
+   * con `scope`, solo la suya (otra → 404). Los callers internos
+   * (`findByDepartment`) no pasan `scope`.
    */
   async findOne(id: string, scope: FamilyScope | null = null): Promise<Family> {
     const notFound = new NotFoundException(
@@ -144,71 +489,259 @@ export class FamiliesService {
     return family;
   }
 
+  /**
+   * `GET /families/:id`: la familia con sus miembros, las unidades donde vivió
+   * antes (`previousUnits`) y desde cuándo vive en la actual. Quien tiene
+   * `families.delete` (`includeDeleted`) también puede abrir una familia
+   * eliminada.
+   *
+   * `withDeleted` aplica SOLO a la familia: los miembros se cargan aparte, sin
+   * las cuentas deshabilitadas o anonimizadas (con `withDeleted` en el `find`
+   * TypeORM las arrastraba por la relación y el detalle no coincidía con
+   * `memberCount`).
+   */
+  async findOneDetailed(
+    id: string,
+    scope: FamilyScope | null,
+    options: FamilyDetailOptions,
+  ): Promise<FamilyDetail> {
+    const notFound = new NotFoundException(
+      `Familia con ID ${id} no encontrada`,
+    );
+    if (scope && scope.familyId !== id) {
+      throw notFound;
+    }
+    const ctx = await this.tenantContext.getContext();
+    const family = await this.familyRepository.findOne({
+      where: scopeWhere({ id }, ctx),
+      withDeleted: options.includeDeleted,
+    });
+    if (!family) {
+      throw notFound;
+    }
+    family.members = await this.userRepository.find({
+      where: { family: { id } },
+    });
+    const history = await this.occupancy.historyOfFamily(id);
+    const names = options.includeActorNames
+      ? await this.loadUserNames(family.deletedById ? [family.deletedById] : [])
+      : new Map<string, string>();
+    const deletedName = family.deletedById
+      ? names.get(family.deletedById)
+      : undefined;
+    return Object.assign(family, {
+      previousUnits: history.filter((entry) => entry.endedAt !== null),
+      unitSince:
+        history.find((entry) => entry.endedAt === null)?.startedAt ?? null,
+      deletedBy:
+        family.deletedById && deletedName !== undefined
+          ? { id: family.deletedById, name: deletedName }
+          : null,
+    });
+  }
+
+  /**
+   * Actualiza la familia. Cambiar o quitar la unidad (`unitId: null`),
+   * desactivar y reactivar reconcilian el historial de ocupación en la misma
+   * transacción. Asignar una unidad, o reactivar una familia con unidad,
+   * exige que la unidad exista, esté activa y libre (409 si no).
+   */
   async update(
     id: string,
     updateFamilyDto: UpdateFamilyDto,
     scope: FamilyScope | null = null,
+    actorId: string | null = null,
   ): Promise<Family> {
-    const family = await this.findOne(id, scope);
+    await this.findOne(id, scope);
+    if (updateFamilyDto.unitId) {
+      // Scoped por tenant (404 si es de otro condominio).
+      await this.unitsService.findOne(updateFamilyDto.unitId);
+    }
 
-    // Si se actualiza el unitId, verificar disponibilidad
-    if (updateFamilyDto.unitId !== undefined) {
-      if (updateFamilyDto.unitId) {
-        const unit = await this.unitsService.findOne(updateFamilyDto.unitId);
-        // P5.C: la unidad debe ser del condominio de la familia (el
-        // super-admin ve las unidades de todos).
-        if (unit.organizationId !== family.organizationId) {
-          throw new BadRequestException(
-            'La unidad no pertenece al condominio de la familia',
-          );
-        }
-
-        // Verificar que no haya otra familia ACTIVA en esa unidad (excepto esta si está activa)
-        const activeFamily = await this.familyRepository.findOne({
-          where: {
-            unit: { id: updateFamilyDto.unitId },
-            active: true,
-          },
-        });
-
-        if (activeFamily && activeFamily.id !== id) {
-          throw new ConflictException(
-            `La unidad ${unit.identifier} ya tiene asignada la familia activa "${activeFamily.name}". ` +
-              `Desactiva la familia actual antes de asignar esta unidad.`,
-          );
-        }
-
-        family.unit = unit;
-      } else {
-        // Si se pasa null, remover la asignación
-        family.unit = null;
+    await this.dataSource.transaction(async (manager) => {
+      const repo = manager.getRepository(Family);
+      // Sin relaciones: `FOR UPDATE` no admite el LEFT JOIN de la unidad (eager).
+      const family = await repo.findOne({
+        where: { id },
+        loadEagerRelations: false,
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!family) {
+        throw new NotFoundException(`Familia con ID ${id} no encontrada`);
       }
-    }
+      const [{ unitId: lockedUnitId }] = await manager.query<
+        Array<{ unitId: string | null }>
+      >(`SELECT "unit_id" AS "unitId" FROM "families" WHERE "id" = $1`, [id]);
 
-    if (updateFamilyDto.name !== undefined) {
-      family.name = updateFamilyDto.name;
-    }
+      const currentUnitId = lockedUnitId;
+      const nextUnitId =
+        updateFamilyDto.unitId !== undefined
+          ? updateFamilyDto.unitId
+          : currentUnitId;
+      const nextActive = updateFamilyDto.active ?? family.active;
+      const activeChanged = nextActive !== family.active;
+      const reactivated = !family.active && nextActive;
 
-    if (updateFamilyDto.description !== undefined) {
-      family.description = updateFamilyDto.description || null;
-    }
+      if (nextUnitId && (nextUnitId !== currentUnitId || reactivated)) {
+        await this.assertUnitAssignable(manager, {
+          unitId: nextUnitId,
+          organizationId: family.organizationId,
+          familyId: id,
+          familyWillBeActive: nextActive,
+        });
+      }
+      if (updateFamilyDto.digitalConciergeEnabled === true && !nextUnitId) {
+        throw new ConflictException(FAMILY_WITHOUT_UNIT_CONCIERGE_MESSAGE);
+      }
 
-    if (updateFamilyDto.active !== undefined) {
-      family.active = updateFamilyDto.active;
-    }
+      if (updateFamilyDto.name !== undefined) {
+        family.name = updateFamilyDto.name;
+      }
+      if (updateFamilyDto.description !== undefined) {
+        family.description = updateFamilyDto.description?.trim() || null;
+      }
+      family.active = nextActive;
+      if (updateFamilyDto.digitalConciergeEnabled !== undefined) {
+        family.digitalConciergeEnabled =
+          updateFamilyDto.digitalConciergeEnabled;
+      }
+      family.unit = nextUnitId ? ({ id: nextUnitId } as Unit) : null;
+      await repo.save(family);
 
-    // Corrección P5 (QA A3): el Conserje Digital de la familia (lo lee el hub
-    // en `GET /units/ai-enabled`).
-    if (updateFamilyDto.digitalConciergeEnabled !== undefined) {
-      family.digitalConciergeEnabled = updateFamilyDto.digitalConciergeEnabled;
-    }
+      // Solo si cambia la unidad o `active`: renombrar o cambiar el conserje
+      // digital no toca la ocupación (una familia legacy que comparte unidad
+      // con otra sigue editable).
+      if (nextUnitId !== currentUnitId || activeChanged) {
+        await this.occupancy.sync(manager, {
+          familyId: id,
+          organizationId: family.organizationId,
+          desiredUnitId: nextActive ? nextUnitId : null,
+          actorId,
+        });
+      }
+    });
 
-    return await this.familyRepository.save(family);
+    return this.findOne(id, scope);
   }
 
-  async remove(id: string, scope: FamilyScope | null = null): Promise<void> {
+  /**
+   * Elimina la familia (borrado lógico, restaurable), en una transacción:
+   * cierra su ocupación, suelta la unidad, deja a sus miembros sin familia
+   * (`familyId = NULL`) y marca quién la eliminó. NO toca visitas ni
+   * vehículos. Después avisa a los miembros que quedaron sin familia.
+   */
+  async remove(
+    id: string,
+    scope: FamilyScope | null = null,
+    actorId: string | null = null,
+  ): Promise<void> {
     const family = await this.findOne(id, scope);
-    await this.familyRepository.remove(family);
+
+    // Mismo bloqueo (`FOR UPDATE` sobre la familia) que toman `addMember` y
+    // `addMembers`: o entran antes (y los suelta este borrado) o encuentran la
+    // familia eliminada (404); nunca queda un usuario apuntando a una familia
+    // eliminada. Los miembros a avisar se leen bajo el lock.
+    const memberIds = await this.dataSource.transaction(async (manager) => {
+      const locked = await this.lockFamily(manager, id);
+      const members = await manager.query<Array<{ id: string }>>(
+        `SELECT "id" FROM "user" WHERE "familyId" = $1 AND "deletedAt" IS NULL`,
+        [id],
+      );
+      await this.occupancy.sync(manager, {
+        familyId: id,
+        organizationId: locked.organizationId,
+        desiredUnitId: null,
+        actorId,
+      });
+      // También las cuentas deshabilitadas: la FK no debe seguir apuntando a
+      // una familia eliminada.
+      await manager.query(
+        `UPDATE "user" SET "familyId" = NULL WHERE "familyId" = $1`,
+        [id],
+      );
+      await manager.query(
+        `UPDATE "families" SET "unit_id" = NULL, "deletedAt" = now(), "deletedById" = $2, "updatedAt" = now() WHERE "id" = $1`,
+        [id, actorId],
+      );
+      return members.map((member) => member.id);
+    });
+
+    this.logger.log(
+      `Familia ${id} eliminada (${memberIds.length} miembros liberados)`,
+    );
+    for (const memberId of memberIds) {
+      await this.notifySafely({
+        recipientId: memberId,
+        type: NotificationType.FAMILY_UPDATE,
+        title: 'Removido de Familia',
+        message: `La familia "${family.name}" fue eliminada y ya no perteneces a ella`,
+        priority: NotificationPriority.NORMAL,
+        data: { familyId: id, familyName: family.name },
+      });
+    }
+  }
+
+  /**
+   * Familia (no eliminada) bloqueada con `FOR UPDATE` hasta el fin de la
+   * transacción, SIN cargar relaciones: `FOR UPDATE` no admite el LEFT JOIN de
+   * la unidad (eager) ni el de los miembros. 404 si no existe o está eliminada.
+   */
+  private async lockFamily(
+    manager: EntityManager,
+    id: string,
+  ): Promise<Family> {
+    const locked = await manager.getRepository(Family).findOne({
+      where: { id },
+      loadEagerRelations: false,
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!locked) {
+      throw new NotFoundException(`Familia con ID ${id} no encontrada`);
+    }
+    return locked;
+  }
+
+  /** Notificación de mejor esfuerzo: un fallo se registra y NUNCA revierte ni interrumpe la operación ya confirmada. */
+  private async notifySafely(
+    input: Parameters<NotificationsService['create']>[0],
+  ): Promise<void> {
+    try {
+      await this.notificationsService.create(input);
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo enviar la notificación "${input.title}" al usuario ${input.recipientId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Restaura una familia eliminada: vuelve sin unidad y sin miembros, con el
+   * estado (activa/inactiva) y el conserje digital que tenía. 400 si no está
+   * eliminada.
+   */
+  async restore(id: string, scope: FamilyScope | null = null): Promise<Family> {
+    if (scope) {
+      throw new NotFoundException(`Familia con ID ${id} no encontrada`);
+    }
+    const ctx = await this.tenantContext.getContext();
+    await this.dataSource.transaction(async (manager) => {
+      const family = await manager.getRepository(Family).findOne({
+        where: scopeWhere({ id }, ctx),
+        withDeleted: true,
+        loadEagerRelations: false,
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!family) {
+        throw new NotFoundException(`Familia con ID ${id} no encontrada`);
+      }
+      if (!family.deletedAt) {
+        throw new BadRequestException('La familia no está eliminada');
+      }
+      await manager
+        .getRepository(Family)
+        .update({ id }, { deletedAt: null, deletedById: null });
+    });
+    return this.findOne(id);
   }
 
   /**
@@ -235,6 +768,120 @@ export class FamiliesService {
     }
   }
 
+  /**
+   * Núcleo atómico de `addMember` y `addMembers`. En UNA transacción: bloquea
+   * la familia (`lockFamily`, el mismo lock que `remove`; 404 si ya fue
+   * eliminada), valida a TODOS los usuarios (existen y no están en otra
+   * familia) y los asigna con un UPDATE condicionado a `familyId IS NULL`: si
+   * otra asignación simultánea (a otra familia) ganó una fila, el conteo no
+   * coincide y se revierte todo (409). Devuelve solo los usuarios que
+   * realmente entraron (los que ya eran miembros no cuentan). Las
+   * notificaciones NO van aquí: se envían después del commit.
+   */
+  private async attachMembers(
+    familyId: string,
+    userIds: readonly string[],
+  ): Promise<User[]> {
+    return this.dataSource.transaction(async (manager) => {
+      await this.lockFamily(manager, familyId);
+      const users = await manager.getRepository(User).find({
+        where: { id: In([...userIds]) },
+        relations: ['family'],
+      });
+      const toAttach: User[] = [];
+      for (const userId of userIds) {
+        const user = users.find((candidate) => candidate.id === userId);
+        if (!user) {
+          throw new NotFoundException(`Usuario con ID ${userId} no encontrado`);
+        }
+        if (user.family && user.family.id !== familyId) {
+          throw new BadRequestException(
+            `El usuario ya pertenece a la familia "${user.family.name}". Debe ser removido primero.`,
+          );
+        }
+        if (!user.family) {
+          toAttach.push(user);
+        }
+      }
+      if (toAttach.length === 0) {
+        return [];
+      }
+
+      const attachIds = toAttach.map((user) => user.id);
+      await manager.query(
+        `UPDATE "user" SET "familyId" = $1, "updatedAt" = now()
+          WHERE "id" = ANY($2::uuid[]) AND "familyId" IS NULL AND "deletedAt" IS NULL`,
+        [familyId, attachIds],
+      );
+      const [{ attached }] = await manager.query<Array<{ attached: string }>>(
+        `SELECT COUNT(*)::text AS "attached" FROM "user" WHERE "id" = ANY($1::uuid[]) AND "familyId" = $2`,
+        [attachIds, familyId],
+      );
+      if (Number(attached) !== attachIds.length) {
+        throw new ConflictException(
+          'Algún usuario cambió de familia o de estado mientras se agregaba. No se agregó a nadie: vuelve a intentarlo.',
+        );
+      }
+      return toAttach;
+    });
+  }
+
+  /**
+   * Avisos de "agregado" (al que entra) y de "nuevo miembro" (a quienes ya
+   * eran miembros). Va DESPUÉS del commit y es de mejor esfuerzo: un fallo se
+   * registra y no revierte ni interrumpe lo ya confirmado.
+   */
+  private async notifyMembersAdded(
+    family: Family,
+    added: readonly User[],
+  ): Promise<void> {
+    if (added.length === 0) {
+      return;
+    }
+    const addedIds = new Set(added.map((user) => user.id));
+    for (const user of added) {
+      await this.notifySafely({
+        recipientId: user.id,
+        type: NotificationType.FAMILY_UPDATE,
+        title: 'Agregado a Familia',
+        message: `Has sido agregado a la familia "${family.name}"`,
+        priority: NotificationPriority.NORMAL,
+        data: {
+          familyId: family.id,
+          familyName: family.name,
+          unitIdentifier: family.unit?.identifier || null,
+        },
+      });
+    }
+    let existingMembers: User[] = [];
+    try {
+      existingMembers = (await this.findOne(family.id)).members.filter(
+        (member) => !addedIds.has(member.id),
+      );
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo leer a los miembros de la familia ${family.id} para avisarles: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    for (const member of existingMembers) {
+      for (const user of added) {
+        await this.notifySafely({
+          recipientId: member.id,
+          type: NotificationType.FAMILY_UPDATE,
+          title: 'Nuevo Miembro en la Familia',
+          message: `${user.name} ha sido agregado a tu familia`,
+          priority: NotificationPriority.NORMAL,
+          data: {
+            familyId: family.id,
+            familyName: family.name,
+            newMemberId: user.id,
+            newMemberName: user.name,
+          },
+        });
+      }
+    }
+  }
+
   // Agregar un miembro a la familia
   async addMember(
     familyId: string,
@@ -244,68 +891,15 @@ export class FamiliesService {
     const family = await this.findOne(familyId, scope);
     await this.assertUserIsMemberOfFamilyOrganization(family, userId);
 
-    const user = await this.userRepository.findOne({
-      where: { id: userId },
-      relations: ['family'],
-    });
-
-    if (!user) {
-      throw new NotFoundException(`Usuario con ID ${userId} no encontrado`);
-    }
-
-    // Verificar si el usuario ya pertenece a otra familia
-    if (user.family && user.family.id !== familyId) {
-      throw new BadRequestException(
-        `El usuario ya pertenece a la familia "${user.family.name}". Debe ser removido primero.`,
-      );
-    }
-
-    // Si ya pertenece a esta familia, no hacer nada
-    if (user.family && user.family.id === familyId) {
+    const added = await this.attachMembers(familyId, [userId]);
+    if (added.length === 0) {
+      // Ya pertenecía a esta familia: nada que hacer.
       return family;
     }
-
-    user.family = family;
-    await this.userRepository.save(user);
-
     // Fase 4 · P7.L: ids, no nombres (el de la familia suele ser un apellido).
-    this.logger.log(`Usuario ${user.id} agregado a la familia ${family.id}`);
-
-    // Enviar notificación al usuario agregado
-    await this.notificationsService.create({
-      recipientId: userId,
-      type: NotificationType.FAMILY_UPDATE,
-      title: 'Agregado a Familia',
-      message: `Has sido agregado a la familia "${family.name}"`,
-      priority: NotificationPriority.NORMAL,
-      data: {
-        familyId: family.id,
-        familyName: family.name,
-        unitIdentifier: family.unit?.identifier || null,
-      },
-    });
-
-    // Notificar a todos los demás miembros de la familia
-    const updatedFamily = await this.findOne(familyId);
-    const otherMembers = updatedFamily.members.filter((m) => m.id !== userId);
-
-    for (const member of otherMembers) {
-      await this.notificationsService.create({
-        recipientId: member.id,
-        type: NotificationType.FAMILY_UPDATE,
-        title: 'Nuevo Miembro en la Familia',
-        message: `${user.name} ha sido agregado a tu familia`,
-        priority: NotificationPriority.NORMAL,
-        data: {
-          familyId: family.id,
-          familyName: family.name,
-          newMemberId: userId,
-          newMemberName: user.name,
-        },
-      });
-    }
-
-    return updatedFamily;
+    this.logger.log(`Usuario ${userId} agregado a la familia ${family.id}`);
+    await this.notifyMembersAdded(family, added);
+    return this.findOne(familyId);
   }
 
   // Remover un miembro de la familia
@@ -370,60 +964,81 @@ export class FamiliesService {
     return updatedFamily;
   }
 
-  // Agregar múltiples miembros a la familia
+  /**
+   * Agregar varios miembros en una llamada (el DTO acota a 1..50 ids únicos).
+   * Atómico: se valida a TODOS (condominio, existencia y que no estén en otra
+   * familia) y se asignan en una sola transacción: un usuario inválido no
+   * deja la familia a medio actualizar. Las notificaciones salen después del
+   * commit y su fallo no deshace nada.
+   */
   async addMembers(
     familyId: string,
     userIds: string[],
     scope: FamilyScope | null = null,
   ): Promise<Family> {
     const family = await this.findOne(familyId, scope);
+    const uniqueIds = [...new Set(userIds)];
 
-    // P5.B: se validan TODOS antes de agregar a nadie (un usuario ajeno no
-    // deja la familia a medio actualizar).
-    for (const userId of userIds) {
+    for (const userId of uniqueIds) {
       await this.assertUserIsMemberOfFamilyOrganization(family, userId);
     }
-
-    for (const userId of userIds) {
-      await this.addMember(familyId, userId, scope);
-    }
-
-    return await this.findOne(familyId);
+    const added = await this.attachMembers(familyId, uniqueIds);
+    this.logger.log(
+      `${added.length} usuarios agregados a la familia ${family.id}`,
+    );
+    await this.notifyMembersAdded(family, added);
+    return this.findOne(familyId);
   }
 
   /**
-   * Usuarios disponibles (sin familia asignada) del condominio del actor.
+   * Candidatos a miembro: personas del condominio del actor sin familia.
    *
-   * Fase 4 · P5.B: antes devolvía id, nombre, email y RUT de TODOS los
-   * usuarios sin familia de la plataforma. Ahora solo los que tienen
-   * membresía (`member`) en el condominio del actor; el super-admin ve todos
-   * y un actor sin condominio, ninguno.
+   * Fase 4 · P5.B: solo las que tienen membresía (`member`) en el condominio
+   * del actor; el super-admin ve todas y un actor sin condominio, ninguna.
+   * Fase 4 · P5.C: un actor acotado a su familia (`scope`) no ve a nadie.
    *
-   * Fase 4 · P5.C: un actor acotado a su familia (`scope`, sin
-   * `condominium.view-all`) no ve a nadie: son usuarios de otras familias
-   * (con email y RUT).
+   * `search`: por nombre; con `canSearchContact` (ve el detalle de usuarios)
+   * también por correo y RUT (sin él sería un oráculo sobre datos que no ve).
+   * Excluye cuentas deshabilitadas y anonimizadas. `limit` por defecto 50.
    */
-  async getAvailableUsers(scope: FamilyScope | null = null): Promise<User[]> {
+  async getAvailableUsers(
+    scope: FamilyScope | null = null,
+    query: AvailableUsersQueryDto = {},
+    canSearchContact = false,
+  ): Promise<User[]> {
     if (scope) {
       return [];
     }
     const ctx = await this.tenantContext.getContext();
-    const query = this.userRepository
+    const builder = this.userRepository
       .createQueryBuilder('u')
       .where('u.familyId IS NULL')
-      .select(['u.id', 'u.name', 'u.email', 'u.rut']);
+      .select(['u.id', 'u.name', 'u.email', 'u.rut'])
+      .orderBy('LOWER(u.name)', 'ASC')
+      .addOrderBy('u.id', 'ASC')
+      .limit(query.limit ?? 50);
 
     if (!ctx.isSuperAdmin) {
       if (!ctx.organizationId) {
         return [];
       }
-      query.andWhere(
+      builder.andWhere(
         'EXISTS (SELECT 1 FROM member m WHERE m."userId" = u.id AND m."organizationId" = :memberOrgId)',
         { memberOrgId: ctx.organizationId },
       );
     }
 
-    return await query.getMany();
+    const pattern = containsPattern(query.search);
+    if (pattern) {
+      builder.andWhere(
+        canSearchContact
+          ? '(u.name ILIKE :pattern OR u.email ILIKE :pattern OR u.rut ILIKE :pattern)'
+          : 'u.name ILIKE :pattern',
+        { pattern },
+      );
+    }
+
+    return await builder.getMany();
   }
 
   /**
@@ -433,9 +1048,8 @@ export class FamiliesService {
    * si es ÚNICO en el condominio; (c) si hay varias, `ambiguous` con sus
    * identificadores (sin nombres ni datos de familias).
    *
-   * Antes, sin calce exacto caía a `LIKE %x%`: marcar "10" entregaba la
-   * familia de la "101" y se podía notificar a la familia equivocada. Los
-   * términos van como parámetro de una igualdad: `%` y `_` son literales.
+   * Solo cuentan las unidades ACTIVAS y no eliminadas y las familias activas
+   * y no eliminadas.
    */
   async resolveHouse(searchTerm: string): Promise<HouseResolution> {
     const term = normalizeHouseTerm(searchTerm);
@@ -486,9 +1100,10 @@ export class FamiliesService {
   }
 
   /**
-   * Unidades del condominio del contexto cuyo `identifier` o `number` es
-   * EXACTAMENTE `term` (trim, sin distinguir mayúsculas), con sus familias
-   * activas. `column` es una unión cerrada (no viene del usuario).
+   * Unidades ACTIVAS del condominio del contexto cuyo `identifier` o `number`
+   * es EXACTAMENTE `term` (trim, sin distinguir mayúsculas), con sus familias
+   * activas y no eliminadas. `column` es una unión cerrada (no viene del
+   * usuario). TypeORM excluye las unidades eliminadas del SELECT.
    */
   private async findUnitsMatching(
     column: 'identifier' | 'number',
@@ -498,10 +1113,14 @@ export class FamiliesService {
     const query = this.dataSource
       .getRepository(Unit)
       .createQueryBuilder('unit')
-      .leftJoinAndSelect('unit.families', 'family', 'family.active = :active', {
-        active: true,
-      })
+      .leftJoinAndSelect(
+        'unit.families',
+        'family',
+        'family.active = :active AND family."deletedAt" IS NULL',
+        { active: true },
+      )
       .where(`UPPER(TRIM(unit.${column})) = UPPER(:term)`, { term })
+      .andWhere('unit.active = :unitActive', { unitActive: true })
       .orderBy('unit.identifier', 'ASC')
       .addOrderBy('family.createdAt', 'ASC');
     applyTenantFilter(query, 'unit', ctx);

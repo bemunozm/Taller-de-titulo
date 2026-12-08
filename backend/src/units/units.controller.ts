@@ -23,19 +23,51 @@ import { UnitsService } from './units.service';
 import { CreateUnitDto } from './dto/create-unit.dto';
 import { UpdateUnitDto } from './dto/update-unit.dto';
 import { CreateBulkUnitsDto } from './dto/create-bulk-units.dto';
+import { ListUnitsQueryDto } from './dto/list-units-query.dto';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { Public } from '../auth/decorators/public.decorator';
+import { Auditable } from '../audit/decorators/auditable.decorator';
+import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { HubAuthGuard } from '../hub/guards/hub-auth.guard';
 import type { AuthenticatedHub } from '../hub/guards/hub-auth.guard';
 import {
   CurrentActor,
   canViewWholeCondominium,
+  familyScopeOf,
+  hasActorPermission,
   type TenantActor,
 } from '../common/tenant/tenant-actor';
 import { embeddedUserFor } from '../users/user-summary';
 import type { Unit } from './entities/unit.entity';
+
+/** Permiso que habilita ver, abrir y restaurar unidades eliminadas. */
+const UNITS_DELETE_PERMISSION = 'units.delete';
+
+/** La request tal como la lee la auditoría: `oldValue` es el estado previo de `@Auditable({ captureOldValue })`. */
+interface AuditedRequest {
+  oldValue?: unknown;
+}
+
+/**
+ * Estado previo de una unidad para la auditoría: solo los campos de la ficha
+ * (la unidad no lleva datos personales; no se copian familias ni miembros).
+ */
+function unitAuditSnapshot(unit: Unit): Record<string, unknown> {
+  return {
+    id: unit.id,
+    organizationId: unit.organizationId,
+    block: unit.block,
+    number: unit.number,
+    identifier: unit.identifier,
+    floor: unit.floor,
+    type: unit.type,
+    active: unit.active,
+    deactivatedAt: unit.deactivatedAt,
+    deactivatedById: unit.deactivatedById,
+  };
+}
 
 /** Request de `GET /units/ai-enabled` tras `HubAuthGuard`. */
 interface HubRequest {
@@ -47,7 +79,7 @@ interface HubRequest {
  * solo se cargan con `condominium.view-all` y, para quien no ve el detalle
  * de usuarios (sin `users.update`), van como `{ id, name }`.
  */
-function presentUnit(unit: Unit, actor: TenantActor): Unit {
+function presentUnit<T extends Unit>(unit: T, actor: TenantActor): T {
   for (const family of unit.families ?? []) {
     if (family.members) {
       family.members = family.members.map((member) =>
@@ -59,11 +91,9 @@ function presentUnit(unit: Unit, actor: TenantActor): Unit {
 }
 
 /**
- * Fase 4 · P5.B: antes la clase solo tenía `AuthGuard`, así que los
- * `@RequirePermissions` NO se evaluaban (y además nombraban permisos
- * inexistentes: `manage_units`/`view_units`). Ahora `AuthorizationGuard` y
- * los permisos reales `units.*` de `DEFAULT_PERMISSIONS`. Las lecturas y
- * escrituras se acotan al condominio del actor en `UnitsService`.
+ * Unidades. Todas las lecturas se acotan al condominio del actor y, sin
+ * `condominium.view-all` (el Residente), a SU propia unidad. Las escrituras
+ * son auditadas (`AuditModule.UNITS`).
  */
 @ApiTags('Units')
 @ApiBearerAuth()
@@ -74,18 +104,35 @@ export class UnitsController {
 
   @Post()
   @RequirePermissions('units.create')
+  @Auditable({
+    module: AuditModule.UNITS,
+    action: AuditAction.CREATE,
+    entityType: 'Unit',
+    description: 'Unidad creada',
+    captureResponse: true,
+  })
   @ApiOperation({ summary: 'Crear nueva unidad' })
   @ApiResponse({ status: 201, description: 'Unidad creada exitosamente' })
   @ApiResponse({
     status: 409,
     description: 'Identificador de unidad duplicado',
   })
-  create(@Body() createUnitDto: CreateUnitDto) {
-    return this.unitsService.create(createUnitDto);
+  create(
+    @Body() createUnitDto: CreateUnitDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.unitsService.create(createUnitDto, actor.userId);
   }
 
   @Post('bulk')
   @RequirePermissions('units.create')
+  @Auditable({
+    module: AuditModule.UNITS,
+    action: AuditAction.CREATE,
+    entityType: 'Unit',
+    description: 'Unidades creadas en rango',
+    captureResponse: false,
+  })
   @ApiOperation({ summary: 'Crear múltiples unidades en rango' })
   @ApiResponse({
     status: 201,
@@ -101,17 +148,30 @@ export class UnitsController {
     },
   })
   @ApiResponse({ status: 400, description: 'Rango inválido' })
-  createBulk(@Body() createBulkUnitsDto: CreateBulkUnitsDto) {
-    return this.unitsService.createBulk(createBulkUnitsDto);
+  createBulk(
+    @Body() createBulkUnitsDto: CreateBulkUnitsDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.unitsService.createBulk(createBulkUnitsDto, actor.userId);
   }
 
   @Get()
   @RequirePermissions('units.read')
-  @ApiOperation({ summary: 'Obtener todas las unidades' })
-  @ApiQuery({ name: 'includeInactive', required: false, type: Boolean })
-  @ApiResponse({ status: 200, description: 'Lista de unidades' })
-  findAll(@Query('includeInactive') includeInactive?: string) {
-    return this.unitsService.findAll(includeInactive === 'true');
+  @ApiOperation({
+    summary: 'Listar unidades (paginado, con búsqueda y filtro de estado)',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '{ items, total, counts, page, limit }',
+  })
+  findAll(
+    @Query() query: ListUnitsQueryDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.unitsService.listForActor(query, familyScopeOf(actor), {
+      includeActorNames: canViewWholeCondominium(actor),
+      includeDeleted: hasActorPermission(actor, UNITS_DELETE_PERMISSION),
+    });
   }
 
   @Get('available')
@@ -133,16 +193,9 @@ export class UnitsController {
   }
 
   /**
-   * Endpoint para sincronización de cache del Hub (Raspberry Pi).
-   *
-   * Fase 1, Bloque A1.1 (docs/modulos/agente-cerebro.md §7/§11 — hallazgo H1
-   * de la auditoría): antes validaba el header `X-Hub-Secret` a mano contra
-   * un `HUB_SECRET` global compartido (sin `X-Hub-Id`, así que ni siquiera
-   * sabía QUÉ hub llamaba). Ahora reusa `HubAuthGuard` — mismo mecanismo de
-   * credenciales por-hub que `/concierge/*` — para consistencia (un solo
-   * guard de credenciales de máquina de hub, no dos implementaciones
-   * distintas del mismo concepto). `@Public()` sigue siendo necesario para
-   * que el `AuthGuard` de clase (sesión humana) no bloquee esta ruta.
+   * Endpoint para sincronización de cache del Hub (Raspberry Pi), con
+   * `HubAuthGuard` (credenciales por-hub, igual que `/concierge/*`).
+   * `@Public()` evita que el `AuthGuard` de clase (sesión humana) lo bloquee.
    */
   @Public()
   @UseGuards(HubAuthGuard)
@@ -182,24 +235,37 @@ export class UnitsController {
   @ApiOperation({ summary: 'Buscar unidades por término' })
   @ApiQuery({ name: 'term', required: true, type: String })
   @ApiResponse({ status: 200, description: 'Resultados de búsqueda' })
-  search(@Query('term') term: string) {
-    return this.unitsService.search(term);
+  async search(
+    @Query('term') term: string,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    const units = await this.unitsService.search(term, familyScopeOf(actor));
+    return units.map((unit) => presentUnit(unit, actor));
   }
 
   @Get('block/:block')
   @RequirePermissions('units.read')
   @ApiOperation({ summary: 'Obtener unidades por bloque' })
   @ApiResponse({ status: 200, description: 'Unidades del bloque especificado' })
-  findByBlock(@Param('block') block: string) {
-    return this.unitsService.findByBlock(block);
+  findByBlock(
+    @Param('block') block: string,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.unitsService.findByBlock(block, familyScopeOf(actor));
   }
 
   @Get('floor/:floor')
   @RequirePermissions('units.read')
   @ApiOperation({ summary: 'Obtener unidades por piso' })
   @ApiResponse({ status: 200, description: 'Unidades del piso especificado' })
-  findByFloor(@Param('floor') floor: string) {
-    return this.unitsService.findByFloor(parseInt(floor, 10));
+  findByFloor(
+    @Param('floor') floor: string,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.unitsService.findByFloor(
+      parseInt(floor, 10),
+      familyScopeOf(actor),
+    );
   }
 
   @Get('identifier/:identifier')
@@ -211,55 +277,115 @@ export class UnitsController {
     @Param('identifier') identifier: string,
     @CurrentActor() actor: TenantActor,
   ) {
-    const unit = await this.unitsService.findByIdentifier(identifier, {
-      includeMembers: canViewWholeCondominium(actor),
-    });
+    const unit = await this.unitsService.findByIdentifier(
+      identifier,
+      { includeMembers: canViewWholeCondominium(actor) },
+      familyScopeOf(actor),
+    );
     return unit ? presentUnit(unit, actor) : unit;
   }
 
   @Get(':id')
   @RequirePermissions('units.read')
-  @ApiOperation({ summary: 'Obtener unidad por ID' })
+  @ApiOperation({
+    summary: 'Obtener unidad por ID (con su historial de ocupación)',
+  })
   @ApiResponse({ status: 200, description: 'Unidad encontrada' })
   @ApiResponse({ status: 404, description: 'Unidad no encontrada' })
   async findOne(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
+    const wholeCondominium = canViewWholeCondominium(actor);
     return presentUnit(
-      await this.unitsService.findOne(id, {
-        includeMembers: canViewWholeCondominium(actor),
-      }),
+      await this.unitsService.findOneDetailed(
+        id,
+        {
+          includeMembers: wholeCondominium,
+          includeActorNames: wholeCondominium,
+          includeDeleted: hasActorPermission(actor, UNITS_DELETE_PERMISSION),
+        },
+        familyScopeOf(actor),
+      ),
       actor,
     );
   }
 
   @Patch(':id')
   @RequirePermissions('units.update')
-  @ApiOperation({ summary: 'Actualizar unidad' })
+  @Auditable({
+    module: AuditModule.UNITS,
+    action: AuditAction.UPDATE,
+    entityType: 'Unit',
+    description: 'Unidad actualizada (incluye desactivar y activar)',
+    captureOldValue: true,
+    captureResponse: true,
+  })
+  @ApiOperation({ summary: 'Actualizar unidad (incluye desactivar y activar)' })
   @ApiResponse({ status: 200, description: 'Unidad actualizada' })
   @ApiResponse({ status: 404, description: 'Unidad no encontrada' })
   @ApiResponse({
     status: 409,
-    description: 'Identificador de unidad duplicado',
+    description:
+      'Identificador duplicado, o desactivar una unidad donde vive una familia',
   })
-  update(
+  async update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateUnitDto: UpdateUnitDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditedRequest,
   ) {
-    return this.unitsService.update(id, updateUnitDto);
+    request.oldValue = unitAuditSnapshot(
+      await this.unitsService.findOne(id, { includeMembers: false }),
+    );
+    return this.unitsService.update(id, updateUnitDto, actor.userId);
   }
 
   @Delete(':id')
   @RequirePermissions('units.delete')
-  @ApiOperation({ summary: 'Eliminar (desactivar) unidad' })
-  @ApiResponse({ status: 200, description: 'Unidad desactivada' })
+  @Auditable({
+    module: AuditModule.UNITS,
+    action: AuditAction.DELETE,
+    entityType: 'Unit',
+    description: 'Unidad eliminada (borrado lógico)',
+    captureOldValue: true,
+  })
+  @ApiOperation({ summary: 'Eliminar unidad (borrado lógico, restaurable)' })
+  @ApiResponse({ status: 200, description: 'Unidad eliminada' })
   @ApiResponse({ status: 404, description: 'Unidad no encontrada' })
   @ApiResponse({
     status: 409,
-    description: 'No se puede eliminar unidad con familia asignada',
+    description: 'No se puede eliminar una unidad donde vive una familia',
   })
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.unitsService.remove(id);
+  async remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditedRequest,
+  ) {
+    request.oldValue = unitAuditSnapshot(
+      await this.unitsService.findOne(id, { includeMembers: false }),
+    );
+    await this.unitsService.remove(id, actor.userId);
+    return { message: 'Unidad eliminada exitosamente' };
+  }
+
+  @Post(':id/restore')
+  @RequirePermissions('units.delete')
+  @Auditable({
+    module: AuditModule.UNITS,
+    action: AuditAction.UPDATE,
+    entityType: 'Unit',
+    description: 'Unidad restaurada',
+    captureResponse: true,
+  })
+  @ApiOperation({ summary: 'Restaurar una unidad eliminada' })
+  @ApiResponse({ status: 201, description: 'Unidad restaurada' })
+  @ApiResponse({ status: 400, description: 'La unidad no está eliminada' })
+  @ApiResponse({
+    status: 409,
+    description: 'El identificador ya lo tomó otra unidad',
+  })
+  restore(@Param('id', ParseUUIDPipe) id: string) {
+    return this.unitsService.restore(id);
   }
 }

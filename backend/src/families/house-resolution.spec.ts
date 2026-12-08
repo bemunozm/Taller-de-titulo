@@ -11,6 +11,7 @@ import type { Unit } from '../units/entities/unit.entity';
 import type { User } from '../users/entities/user.entity';
 import type { NotificationsService } from '../notifications/notifications.service';
 import type { UnitsService } from '../units/units.service';
+import type { UnitOccupancyService } from '../units/unit-occupancy.service';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 
@@ -238,6 +239,7 @@ describe('FamiliesService.resolveHouse / findByDepartment (consulta)', () => {
           createQueryBuilder: () => fakeUnitQueryBuilder(),
         }),
       } as unknown as DataSource,
+      {} as UnitOccupancyService,
     );
   });
 
@@ -256,6 +258,8 @@ describe('FamiliesService.resolveHouse / findByDepartment (consulta)', () => {
       { term: 'A-303' },
     ]);
     expect(queries[0].andWhere).toEqual([
+      // Solo unidades activas (una desactivada no atiende el citófono).
+      ['unit.active = :unitActive', { unitActive: true }],
       ['unit."organizationId" = :tenantOrgId', { tenantOrgId: ORG_A }],
     ]);
     expect(JSON.stringify(queries)).not.toMatch(/LIKE/i);
@@ -334,6 +338,9 @@ describe('FamiliesService.resolveHouse / findByDepartment (consulta)', () => {
 
     await service.resolveHouse('A-303');
 
-    expect(queries[0].andWhere).toEqual([['1 = 0']]);
+    expect(queries[0].andWhere).toEqual([
+      ['unit.active = :unitActive', { unitActive: true }],
+      ['1 = 0'],
+    ]);
   });
 });

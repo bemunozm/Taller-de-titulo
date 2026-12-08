@@ -713,7 +713,8 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       expect(userRepository.delete).not.toHaveBeenCalled();
 
       await service.removeForActor('root-member', SUPER_ADMIN);
-      expect(userRepository.delete).toHaveBeenCalledWith('root-member');
+      expect(userRepository.softDelete).toHaveBeenCalledWith('root-member');
+      expect(userRepository.delete).not.toHaveBeenCalled();
     });
 
     it('admin de A borra y deshabilita usuarios de A', async () => {
@@ -722,8 +723,27 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       await service.disableForActor('user-a', ADMIN_A);
       await service.removeForActor('user-a', ADMIN_A);
 
+      expect(userRepository.softDelete).toHaveBeenCalledTimes(2);
       expect(userRepository.softDelete).toHaveBeenCalledWith('user-a');
-      expect(userRepository.delete).toHaveBeenCalledWith('user-a');
+      // DELETE ya no borra la fila: es la misma baja lógica que disable.
+      expect(userRepository.delete).not.toHaveBeenCalled();
+    });
+
+    it('la baja guarda quién deshabilitó; habilitar lo limpia', async () => {
+      existingUser('user-a', ORG_A);
+      await service.removeForActor('user-a', ADMIN_A);
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'user-a' },
+        { deletedById: ADMIN_A.userId },
+      );
+
+      const disabled = existingUser('user-b', ORG_A);
+      disabled.deletedAt = new Date();
+      await service.enableForActor('user-b', ADMIN_A);
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'user-b' },
+        { deletedById: null },
+      );
     });
 
     it('enable: usuario de B -> 404; usuario de A deshabilitado -> se habilita', async () => {
@@ -810,6 +830,52 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       );
     });
 
+    it('deshabilitar borra los enlaces de restablecimiento/activación pendientes de la cuenta', async () => {
+      existingUser('user-a', ORG_A);
+
+      await service.disableForActor('user-a', ADMIN_A);
+
+      const call = managerQuery.mock.calls.find(([sql]: [string]) =>
+        sql.includes('DELETE FROM "verification"'),
+      ) as [string, string[]];
+      expect(call[0]).toContain(`"identifier" LIKE 'reset-password:%'`);
+      expect(call[1]).toEqual(['user-a']);
+      // Después del soft-delete.
+      expect(
+        userRepository.softDelete.mock.invocationCallOrder[0],
+      ).toBeLessThan(managerQuery.mock.invocationCallOrder[0]);
+    });
+
+    it('los enlaces se borran aunque no se puedan cerrar las sesiones; y un fallo del borrado no tumba la baja', async () => {
+      existingUser('user-a', ORG_A);
+      deleteUserSessions.mockRejectedValue(new Error('adapter down'));
+      managerQuery.mockImplementation((sql: string) =>
+        sql.includes('"verification"')
+          ? Promise.reject(new Error('db down'))
+          : Promise.resolve([]),
+      );
+
+      await expect(service.disableForActor('user-a', ADMIN_A)).resolves.toEqual(
+        expect.objectContaining({ affected: 1 }),
+      );
+
+      deleteUserSessions.mockRejectedValue(new Error('adapter down'));
+      managerQuery.mockReset();
+      managerQuery.mockImplementation((sql: string) =>
+        sql.includes('"session"')
+          ? Promise.reject(new Error('db down'))
+          : Promise.resolve([]),
+      );
+      await expect(service.disableForActor('user-a', ADMIN_A)).rejects.toThrow(
+        InternalServerErrorException,
+      );
+      expect(
+        managerQuery.mock.calls.some(([sql]: [string]) =>
+          sql.includes('DELETE FROM "verification"'),
+        ),
+      ).toBe(true);
+    });
+
     it('sin better-auth disponible: cierra las sesiones con SQL (sin hook; cae en la revalidación del socket)', async () => {
       existingUser('user-a', ORG_A);
       deleteUserSessions.mockRejectedValue(new Error('adapter down'));
@@ -873,7 +939,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       expect(userRepository.restore).not.toHaveBeenCalled();
     });
 
-    it('DELETE /users/:id: cierra las sesiones (revoked al gateway) ANTES de borrar', async () => {
+    it('DELETE /users/:id: da de baja (soft delete) y cierra las sesiones (revoked al gateway)', async () => {
       existingUser('user-a', ORG_A);
       const session = login('user-a');
 
@@ -883,9 +949,10 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       expect(ended).toEqual([
         { sessionId: session, userId: 'user-a', reason: 'revoked' },
       ]);
-      expect(deleteUserSessions.mock.invocationCallOrder[0]).toBeLessThan(
-        userRepository.delete.mock.invocationCallOrder[0],
-      );
+      expect(
+        userRepository.softDelete.mock.invocationCallOrder[0],
+      ).toBeLessThan(deleteUserSessions.mock.invocationCallOrder[0]);
+      expect(userRepository.delete).not.toHaveBeenCalled();
     });
 
     it('DELETE de alguien fuera del alcance no toca sus sesiones', async () => {
@@ -998,28 +1065,13 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
     });
   });
 
-  it('P5.C: DELETE de un usuario con registros asociados (FK) -> 409 que sugiere deshabilitarlo, no 500', async () => {
+  it('DELETE de un usuario con registros asociados ya no es un 409: nunca borra la fila (la baja es lógica)', async () => {
     existingUser('user-a', ORG_A);
-    userRepository.delete.mockRejectedValueOnce(
-      new QueryFailedError(
-        'DELETE FROM "user"',
-        [],
-        Object.assign(new Error('fk'), { code: '23503' }),
-      ),
+
+    await expect(service.removeForActor('user-a', ADMIN_A)).resolves.toEqual(
+      expect.objectContaining({ affected: 1 }),
     );
-
-    const attempt = service.removeForActor('user-a', ADMIN_A);
-    await expect(attempt).rejects.toThrow(ConflictException);
-    await expect(attempt).rejects.toThrow(/Deshabilítalo/);
-  });
-
-  it('P5.C: otros errores del DELETE siguen siendo 500', async () => {
-    existingUser('user-a', ORG_A);
-    userRepository.delete.mockRejectedValueOnce(new Error('db down'));
-
-    await expect(service.removeForActor('user-a', ADMIN_A)).rejects.toThrow(
-      InternalServerErrorException,
-    );
+    expect(userRepository.delete).not.toHaveBeenCalled();
   });
 
   describe('corrección P5 (cyber B2): cambio de email de OTRO usuario', () => {
@@ -1323,7 +1375,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
 
         expect(userRepository.save).toHaveBeenCalled();
         expect(userRepository.softDelete).toHaveBeenCalledWith('target');
-        expect(userRepository.delete).toHaveBeenCalledWith('target');
+        expect(userRepository.delete).not.toHaveBeenCalled();
       },
     );
 

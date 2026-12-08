@@ -323,6 +323,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'gate-safety-status': { limit: 300, ttl: minute },
       'visits-lookup': { limit: 60, ttl: minute },
       'vehicles-read': { limit: 120, ttl: minute },
+      'users-resend-activation': { limit: 10, ttl: 15 * minute },
     });
   });
 

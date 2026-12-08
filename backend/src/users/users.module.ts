@@ -1,5 +1,6 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { UsersService } from './users.service';
+import { UsersQueryService } from './users-query.service';
 import { UsersController } from './users.controller';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { User } from './entities/user.entity';
@@ -17,7 +18,7 @@ import { OrganizationMembershipModule } from '../organization-membership/organiz
     OrganizationMembershipModule,
   ],
   controllers: [UsersController],
-  providers: [UsersService],
+  providers: [UsersService, UsersQueryService],
   exports: [UsersService, TypeOrmModule.forFeature([User])],
 })
 export class UsersModule {}

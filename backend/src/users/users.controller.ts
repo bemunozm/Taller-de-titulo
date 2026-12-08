@@ -6,6 +6,9 @@ import {
   Patch,
   Param,
   Delete,
+  HttpCode,
+  HttpStatus,
+  Query,
   UseGuards,
   ParseUUIDPipe,
   Res,
@@ -25,6 +28,9 @@ import {
   ApiBadRequestResponse,
 } from '@nestjs/swagger';
 import { UsersService } from './users.service';
+import { UsersQueryService } from './users-query.service';
+import { ListUsersQueryDto } from './dto/list-users-query.dto';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { MediaService } from '../storage/media.service';
 import { imageResponse } from '../storage/send-image';
 import { CreateAccountByAdminDto } from './dto/create-account-by-admin.dto';
@@ -57,6 +63,7 @@ import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
 export class UsersController {
   constructor(
     private readonly usersService: UsersService,
+    private readonly usersQuery: UsersQueryService,
     private readonly mediaService: MediaService,
   ) {}
 
@@ -119,22 +126,27 @@ export class UsersController {
     @Body() createAccountByAdminDto: CreateAccountByAdminDto,
     @CurrentActor() actor: TenantActor,
   ) {
-    const newUser = await this.usersService.createAccountByAdmin(
-      createAccountByAdminDto,
-      actor,
-    );
+    const { user, activationEmailSent } =
+      await this.usersService.createAccountByAdminWithStatus(
+        createAccountByAdminDto,
+        actor,
+      );
     return {
-      message: 'Account created successfully. Email sent to user.',
-      user: newUser,
+      message: activationEmailSent
+        ? 'Account created successfully. Email sent to user.'
+        : 'Account created, but the activation email could not be sent. Use POST /users/:id/resend-activation.',
+      activationEmailSent,
+      user,
     };
   }
 
   @Get()
   @RequirePermissions('users.read')
   @ApiOperation({
-    summary: 'Obtener todos los usuarios',
+    summary:
+      'Listar usuarios (paginado, con búsqueda y filtros de estado y rol)',
     description:
-      'Super-admin: todos los usuarios. Con "condominium.view-all": los usuarios con membresía en su condominio. Sin él: solo el propio. Requiere permiso "users.read". Fase 4 · P5.C: con "users.update" (o super-admin) cada usuario va completo; sin él, cada usuario que no es el propio va como { id, name, family: { id, name } | null }.',
+      'Respuesta { items, total, counts, page, limit, view }. Super-admin: todos los usuarios. Con "condominium.view-all": los usuarios con membresía en su condominio. Sin él: solo el propio. Requiere permiso "users.read". Fase 4 · P5.C: con "users.update" (o super-admin) cada usuario va completo; sin él, cada usuario que no es el propio va como { id, name, family: { id, name } | null }.',
   })
   @ApiResponse({
     status: 200,
@@ -168,7 +180,21 @@ export class UsersController {
       },
     },
   })
-  findAll(@CurrentActor() actor: TenantActor) {
+  findAll(
+    @Query() query: ListUsersQueryDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.usersQuery.list(query, actor);
+  }
+
+  @Get('options')
+  @RequirePermissions('users.read')
+  @ApiOperation({
+    summary: 'Usuarios del alcance del actor, sin paginar (para selectores)',
+    description:
+      'Es el listado que antes devolvía GET /users: array completo, con el detalle si el actor tiene "users.update" o la proyección { id, name, family } si no. Lo usan los selectores de anfitrión y propietario. Requiere permiso "users.read".',
+  })
+  options(@CurrentActor() actor: TenantActor) {
     return this.usersService.findAllForActor(actor);
   }
 
@@ -314,13 +340,13 @@ export class UsersController {
     module: AuditModule.USERS,
     action: AuditAction.DELETE,
     entityType: 'User',
-    description: 'Usuario eliminado del sistema',
+    description: 'Usuario deshabilitado (baja lógica) por DELETE',
     captureOldValue: true,
   })
   @ApiOperation({
-    summary: 'Eliminar usuario',
+    summary: 'Eliminar usuario (baja lógica)',
     description:
-      'Elimina definitivamente al usuario (para suspenderlo usar PATCH /:id/disable). Nadie se elimina a sí mismo; solo el super-admin elimina a otro super-admin (403). Si tiene registros asociados (visitas, vehículos...) responde 409: deshabilitarlo. Requiere permiso "users.delete".',
+      'Ya no borra la fila: es la misma baja lógica que PATCH /:id/disable (cuenta deshabilitada y sesiones cerradas), restaurable con PATCH /:id/enable hasta que la retención la anonimice. Nadie se elimina a sí mismo; solo el super-admin toca a otro super-admin (403). Requiere permiso "users.delete".',
   })
   @ApiParam({
     name: 'id',
@@ -334,20 +360,16 @@ export class UsersController {
     schema: {
       type: 'object',
       properties: {
+        message: { type: 'string' },
         affected: {
           type: 'number',
           example: 1,
-          description: 'Número de registros eliminados',
+          description: 'Cuentas deshabilitadas',
         },
       },
     },
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado o ya eliminado' })
-  @ApiResponse({
-    status: 409,
-    description:
-      'El usuario tiene registros asociados: deshabilitarlo (PATCH /:id/disable) en vez de eliminarlo',
-  })
   remove(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
@@ -390,6 +412,30 @@ export class UsersController {
     @CurrentActor() actor: TenantActor,
   ) {
     return this.usersService.disableForActor(id, actor);
+  }
+
+  @Post(':id/resend-activation')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit('users-resend-activation')
+  @RequirePermissions('users.update')
+  @Auditable({
+    module: AuditModule.USERS,
+    action: AuditAction.UPDATE,
+    entityType: 'User',
+    description: 'Correo de activación reenviado',
+    captureResponse: true,
+  })
+  @ApiOperation({
+    summary: 'Reenviar el correo de activación',
+    description:
+      'Solo para cuentas pendientes (creadas por un administrador y sin activar). Guarda activationEmailSentAt. 409 si ya está activa o deshabilitada, 429 si el último envío fue hace menos de 60 s (o por límite de la ruta), 503 si no se pudo enviar. Requiere permiso "users.update".',
+  })
+  @ApiParam({ name: 'id', description: 'ID único del usuario', type: String })
+  resendActivation(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.usersService.resendActivationForActor(id, actor);
   }
 
   @Patch(':id/enable')

@@ -8,10 +8,15 @@ import {
   Delete,
   UseGuards,
   ParseUUIDPipe,
+  Query,
 } from '@nestjs/common';
 import { FamiliesService } from './families.service';
 import { CreateFamilyDto } from './dto/create-family.dto';
 import { UpdateFamilyDto } from './dto/update-family.dto';
+import {
+  AvailableUsersQueryDto,
+  ListFamiliesQueryDto,
+} from './dto/list-families-query.dto';
 import type { Family } from './entities/family.entity';
 import { embeddedUserFor } from '../users/user-summary';
 import { AddMemberDto, AddMembersDto } from './dto/manage-members.dto';
@@ -32,11 +37,17 @@ import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
+import { canSeeUserDetail } from '../users/user-summary';
 import {
   CurrentActor,
+  canViewWholeCondominium,
   familyScopeOf,
+  hasActorPermission,
   type TenantActor,
 } from '../common/tenant/tenant-actor';
+
+/** Permiso que habilita ver, abrir y restaurar familias eliminadas. */
+const FAMILIES_DELETE_PERMISSION = 'families.delete';
 
 /**
  * Corrección P5 (cyber B3): los miembros van como `{ id, name }` para quien no
@@ -100,7 +111,7 @@ export class FamiliesController {
     @CurrentActor() actor: TenantActor,
   ) {
     return presentFamily(
-      await this.familiesService.create(createFamilyDto),
+      await this.familiesService.create(createFamilyDto, actor.userId),
       actor,
     );
   }
@@ -137,9 +148,25 @@ export class FamiliesController {
       },
     },
   })
-  async findAll(@CurrentActor() actor: TenantActor) {
-    const families = await this.familiesService.findAll(familyScopeOf(actor));
-    return families.map((family) => presentFamily(family, actor));
+  async findAll(
+    @Query() query: ListFamiliesQueryDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.familiesService.list(query, familyScopeOf(actor), {
+      includeActorNames: canViewWholeCondominium(actor),
+      includeDeleted: hasActorPermission(actor, FAMILIES_DELETE_PERMISSION),
+    });
+  }
+
+  @Get('options')
+  @RequirePermissions('families.read')
+  @ApiOperation({
+    summary: 'Familias en forma mínima para selectores (sin paginar)',
+    description:
+      'Todas las familias no eliminadas del alcance del actor: { id, organizationId, name, active, unit }. Requiere permiso "families.read".',
+  })
+  options(@CurrentActor() actor: TenantActor) {
+    return this.familiesService.options(familyScopeOf(actor));
   }
 
   @Get('available-users')
@@ -165,9 +192,14 @@ export class FamiliesController {
       },
     },
   })
-  async getAvailableUsers(@CurrentActor() actor: TenantActor) {
+  async getAvailableUsers(
+    @Query() query: AvailableUsersQueryDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
     const users = await this.familiesService.getAvailableUsers(
       familyScopeOf(actor),
+      query,
+      canSeeUserDetail(actor),
     );
     // Corrección P5 (QA R3): `{ id, name }` (sin email ni RUT) para quien no
     // ve el detalle de usuarios (sin `users.update`, p. ej. Conserje).
@@ -200,7 +232,10 @@ export class FamiliesController {
     @CurrentActor() actor: TenantActor,
   ) {
     return presentFamily(
-      await this.familiesService.findOne(id, familyScopeOf(actor)),
+      await this.familiesService.findOneDetailed(id, familyScopeOf(actor), {
+        includeActorNames: canViewWholeCondominium(actor),
+        includeDeleted: hasActorPermission(actor, FAMILIES_DELETE_PERMISSION),
+      }),
       actor,
     );
   }
@@ -245,6 +280,7 @@ export class FamiliesController {
         id,
         updateFamilyDto,
         familyScopeOf(actor),
+        actor.userId,
       ),
       actor,
     );
@@ -262,7 +298,7 @@ export class FamiliesController {
   @ApiOperation({
     summary: 'Eliminar familia',
     description:
-      'Elimina una familia del sistema. Los usuarios miembros quedarán sin familia asignada. Requiere permiso "families.delete".',
+      'Elimina (borrado lógico, restaurable) una familia: cierra su ocupación, libera la unidad y deja a sus miembros sin familia. No toca visitas ni vehículos. Requiere permiso "families.delete".',
   })
   @ApiParam({ name: 'id', description: 'ID único de la familia', type: String })
   @ApiResponse({
@@ -276,11 +312,39 @@ export class FamiliesController {
     },
   })
   @ApiNotFoundResponse({ description: 'Familia no encontrada' })
-  remove(
+  async remove(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
-    return this.familiesService.remove(id, familyScopeOf(actor));
+    await this.familiesService.remove(id, familyScopeOf(actor), actor.userId);
+    return { message: 'Familia eliminada exitosamente' };
+  }
+
+  @Post(':id/restore')
+  @RequirePermissions('families.delete')
+  @Auditable({
+    module: AuditModule.FAMILIES,
+    action: AuditAction.UPDATE,
+    entityType: 'Family',
+    description: 'Familia restaurada',
+    captureResponse: true,
+  })
+  @ApiOperation({
+    summary: 'Restaurar una familia eliminada',
+    description:
+      'Vuelve sin unidad y sin miembros. Requiere permiso "families.delete".',
+  })
+  @ApiParam({ name: 'id', description: 'ID único de la familia', type: String })
+  @ApiNotFoundResponse({ description: 'Familia no encontrada' })
+  @ApiBadRequestResponse({ description: 'La familia no está eliminada' })
+  async restore(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return presentFamily(
+      await this.familiesService.restore(id, familyScopeOf(actor)),
+      actor,
+    );
   }
 
   @Post(':id/members')

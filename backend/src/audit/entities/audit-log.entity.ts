@@ -80,6 +80,8 @@ export enum AuditModule {
   MEDIAMTX = 'MEDIAMTX',
   // Fase 4 · P7.R: exportación, supresión y retención de datos personales.
   PRIVACY = 'PRIVACY',
+  // Rediseño de Unidades: alta, edición, desactivación, eliminación lógica y restauración.
+  UNITS = 'UNITS',
 }
 
 @Entity('audit_logs')
