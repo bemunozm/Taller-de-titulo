@@ -1,19 +1,25 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
   ValidationPipe,
 } from '@nestjs/common';
 import { UpdateFamilyDto } from './dto/update-family.dto';
 import { FamiliesController } from './families.controller';
+import { AddMembersDto } from './dto/manage-members.dto';
+import type { TenantActor } from '../common/tenant/tenant-actor';
 import { PERMISSIONS_KEY } from '../auth/decorators/permissions.decorator';
 import { handlerMetadata } from '../test-utils/handler-metadata';
 import type { DataSource, Repository } from 'typeorm';
 import { FamiliesService } from './families.service';
 import type { Family } from './entities/family.entity';
-import type { User } from '../users/entities/user.entity';
+import { User } from '../users/entities/user.entity';
 import type { NotificationsService } from '../notifications/notifications.service';
 import type { UnitsService } from '../units/units.service';
+import type { UnitOccupancyService } from '../units/unit-occupancy.service';
+import { Unit } from '../units/entities/unit.entity';
+
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import type { FamilyScope } from '../common/tenant/tenant-actor';
@@ -35,11 +41,16 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
   let ctx: TenantContext;
   let familyRepository: { findOne: jest.Mock };
   let userRepository: {
+    find: jest.Mock;
     findOne: jest.Mock;
     save: jest.Mock;
     createQueryBuilder: jest.Mock;
   };
-  let dataSource: { query: jest.Mock };
+  let dataSource: { query: jest.Mock; transaction: jest.Mock };
+  let manager: {
+    getRepository: jest.Mock;
+    query: jest.Mock;
+  };
   let notificationsService: { create: jest.Mock };
   let service: FamiliesService;
 
@@ -54,6 +65,11 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
       }),
     };
     userRepository = {
+      find: jest
+        .fn()
+        .mockResolvedValue([
+          { id: 'user-a', name: 'Residente A', family: null },
+        ]),
       findOne: jest.fn().mockResolvedValue({
         id: 'user-a',
         name: 'Residente A',
@@ -62,8 +78,23 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
       save: jest.fn((user: User) => Promise.resolve(user)),
       createQueryBuilder: jest.fn(),
     };
+    // Transacción de `attachMembers`: bloquea la familia, lee a los usuarios y
+    // asigna con un UPDATE condicionado (el COUNT confirma cuántos entraron).
+    manager = {
+      getRepository: jest.fn((entity: unknown) =>
+        entity === User ? { find: userRepository.find } : familyRepository,
+      ),
+      query: jest.fn((sql: string) =>
+        Promise.resolve(sql.includes('COUNT(*)') ? [{ attached: '1' }] : []),
+      ),
+    };
     // isActiveMemberOfOrganization: [] = no es miembro activo.
-    dataSource = { query: jest.fn().mockResolvedValue([]) };
+    dataSource = {
+      query: jest.fn().mockResolvedValue([]),
+      transaction: jest.fn((work: (m: typeof manager) => Promise<unknown>) =>
+        work(manager),
+      ),
+    };
     notificationsService = { create: jest.fn().mockResolvedValue({}) };
     service = new FamiliesService(
       familyRepository as unknown as Repository<Family>,
@@ -74,6 +105,7 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
         getContext: () => Promise.resolve(ctx),
       } as unknown as TenantContextService,
       dataSource as unknown as DataSource,
+      {} as UnitOccupancyService,
     );
   });
 
@@ -86,8 +118,7 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
         'user-de-b',
         ORG_A,
       ]);
-      expect(userRepository.findOne).not.toHaveBeenCalled();
-      expect(userRepository.save).not.toHaveBeenCalled();
+      expect(dataSource.transaction).not.toHaveBeenCalled();
       expect(notificationsService.create).not.toHaveBeenCalled();
     });
 
@@ -96,9 +127,12 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
 
       await service.addMember(FAMILY_ID, 'user-a');
 
-      const [saved] = userRepository.save.mock.calls[0] as [User];
-      expect(saved.id).toBe('user-a');
-      expect(saved.family?.id).toBe(FAMILY_ID);
+      const [updateSql, updateParams] = manager.query.mock.calls[0] as [
+        string,
+        unknown[],
+      ];
+      expect(updateSql).toContain('UPDATE "user" SET "familyId" = $1');
+      expect(updateParams).toEqual([FAMILY_ID, ['user-a']]);
     });
 
     it('familia sin condominio (hasta P5.C) no admite miembros -> 403', async () => {
@@ -123,7 +157,7 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
       await expect(
         service.addMembers(FAMILY_ID, ['user-a', 'user-de-b']),
       ).rejects.toThrow(ForbiddenException);
-      expect(userRepository.save).not.toHaveBeenCalled();
+      expect(dataSource.transaction).not.toHaveBeenCalled();
     });
   });
 
@@ -133,6 +167,9 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
       where: jest.Mock;
       select: jest.Mock;
       andWhere: jest.Mock;
+      orderBy: jest.Mock;
+      addOrderBy: jest.Mock;
+      limit: jest.Mock;
       getMany: jest.Mock;
     }
 
@@ -142,10 +179,16 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
         where: jest.fn(),
         select: jest.fn(),
         andWhere: jest.fn(),
+        orderBy: jest.fn(),
+        addOrderBy: jest.fn(),
+        limit: jest.fn(),
         getMany: jest.fn().mockResolvedValue([]),
       };
       qb.where.mockReturnValue(qb);
       qb.select.mockReturnValue(qb);
+      qb.orderBy.mockReturnValue(qb);
+      qb.addOrderBy.mockReturnValue(qb);
+      qb.limit.mockReturnValue(qb);
       qb.andWhere.mockImplementation(
         (sql: string, params?: Record<string, unknown>) => {
           qb.andWhereCalls.push([sql, params]);
@@ -177,6 +220,26 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
       expect(qb.getMany).toHaveBeenCalled();
     });
 
+    it('search: por nombre; con permiso de detalle también por correo y RUT', async () => {
+      const byName = recordingQb();
+      userRepository.createQueryBuilder.mockReturnValue(byName);
+      await service.getAvailableUsers(null, { search: 'ana_%' }, false);
+      const nameClause = byName.andWhereCalls.find(([sql]) =>
+        sql.includes('ILIKE'),
+      );
+      expect(nameClause?.[0]).toBe('u.name ILIKE :pattern');
+      expect(nameClause?.[1]).toEqual({ pattern: '%ana\\_\\%%' });
+
+      const byContact = recordingQb();
+      userRepository.createQueryBuilder.mockReturnValue(byContact);
+      await service.getAvailableUsers(null, { search: 'ana' }, true);
+      expect(
+        byContact.andWhereCalls.find(([sql]) =>
+          sql.includes('u.email ILIKE'),
+        )?.[0],
+      ).toContain('u.rut ILIKE');
+    });
+
     it('actor sin condominio: ninguno', async () => {
       ctx = { organizationId: null, isSuperAdmin: false };
       const qb = recordingQb();
@@ -203,8 +266,11 @@ describe('FamiliesService — alcance por familia y creación estricta (P5.C)', 
     findOne: jest.Mock;
     create: jest.Mock;
     save: jest.Mock;
-    remove: jest.Mock;
+    update: jest.Mock;
   };
+  let unitRepository: { findOne: jest.Mock };
+  let occupancy: { sync: jest.Mock };
+  let dataSource: { query: jest.Mock; transaction: jest.Mock };
   let unitsService: { findOne: jest.Mock };
   let userRepository: { createQueryBuilder: jest.Mock };
   let service: FamiliesService;
@@ -223,7 +289,27 @@ describe('FamiliesService — alcance por familia y creación estricta (P5.C)', 
       ),
       create: jest.fn((data: Partial<Family>) => ({ ...data }) as Family),
       save: jest.fn((family: Family) => Promise.resolve(family)),
-      remove: jest.fn().mockResolvedValue(undefined),
+      update: jest.fn().mockResolvedValue(undefined),
+    };
+    unitRepository = {
+      findOne: jest.fn().mockResolvedValue({
+        id: 'unit-1',
+        identifier: 'A-101',
+        organizationId: ORG_A,
+        active: true,
+      }),
+    };
+    occupancy = { sync: jest.fn().mockResolvedValue(undefined) };
+    const manager = {
+      getRepository: (entity: unknown) =>
+        entity === Unit ? unitRepository : familyRepository,
+      query: jest.fn().mockResolvedValue([]),
+    };
+    dataSource = {
+      query: jest.fn().mockResolvedValue([]),
+      transaction: jest.fn((work: (m: typeof manager) => Promise<unknown>) =>
+        work(manager),
+      ),
     };
     unitsService = {
       findOne: jest.fn().mockResolvedValue({
@@ -239,32 +325,33 @@ describe('FamiliesService — alcance por familia y creación estricta (P5.C)', 
       { create: jest.fn() } as unknown as NotificationsService,
       unitsService as unknown as UnitsService,
       tenantContext as unknown as TenantContextService,
-      { query: jest.fn().mockResolvedValue([]) } as unknown as DataSource,
+      dataSource as unknown as DataSource,
+      occupancy as unknown as UnitOccupancyService,
     );
   });
 
-  it('GET /families de un residente: solo su familia', async () => {
-    await service.findAll(RESIDENT);
+  it('GET /families/options de un residente: solo su familia', async () => {
+    await service.options(RESIDENT);
 
     expect(familyRepository.find).toHaveBeenCalledWith({
       where: { id: OWN_FAMILY, organizationId: ORG_A },
-      relations: ['members'],
+      order: { name: 'ASC' },
     });
   });
 
-  it('GET /families de un residente sin familia: vacío, sin consultar', async () => {
+  it('GET /families/options de un residente sin familia: vacío, sin consultar', async () => {
     await expect(
-      service.findAll({ userId: 'res-solo', familyId: null }),
+      service.options({ userId: 'res-solo', familyId: null }),
     ).resolves.toEqual([]);
     expect(familyRepository.find).not.toHaveBeenCalled();
   });
 
-  it('GET /families con condominium.view-all: todas las del condominio', async () => {
-    await service.findAll(null);
+  it('GET /families/options con condominium.view-all: todas las del condominio', async () => {
+    await service.options(null);
 
     expect(familyRepository.find).toHaveBeenCalledWith({
       where: { organizationId: ORG_A },
-      relations: ['members'],
+      order: { name: 'ASC' },
     });
   });
 
@@ -286,7 +373,7 @@ describe('FamiliesService — alcance por familia y creación estricta (P5.C)', 
       NotFoundException,
     );
     expect(familyRepository.save).not.toHaveBeenCalled();
-    expect(familyRepository.remove).not.toHaveBeenCalled();
+    expect(dataSource.transaction).not.toHaveBeenCalled();
   });
 
   it('available-users para un residente: vacío (son usuarios de otras familias, con email y RUT)', async () => {
@@ -395,30 +482,21 @@ describe('UpdateFamilyDto y digitalConciergeEnabled (corrección P5)', () => {
     );
   });
 
-  it('el servicio guarda digitalConciergeEnabled (lo lee el hub en /units/ai-enabled)', async () => {
-    const save = jest.fn((family: Family) => Promise.resolve(family));
-    const service = new FamiliesService(
-      {
-        findOne: jest.fn().mockResolvedValue({
-          id: FAMILY_ID,
-          organizationId: ORG_A,
-          name: 'Familia A',
-          digitalConciergeEnabled: false,
-          members: [],
-        }),
-        save,
-      } as unknown as Repository<Family>,
-      {} as Repository<User>,
-      {} as NotificationsService,
-      {} as UnitsService,
-      createTenantContextDouble(CTX_A) as unknown as TenantContextService,
-      {} as DataSource,
+  it('unitId: null y description: null se aceptan (quitar unidad / vaciar); name: null no', async () => {
+    await expect(
+      validate({ unitId: null, description: null }),
+    ).resolves.toEqual(
+      expect.objectContaining({ unitId: null, description: null }),
     );
-
-    await service.update(FAMILY_ID, { digitalConciergeEnabled: true });
-
-    expect(save).toHaveBeenCalledWith(
-      expect.objectContaining({ id: FAMILY_ID, digitalConciergeEnabled: true }),
+    await expect(validate({ name: null })).rejects.toThrow(BadRequestException);
+    await expect(validate({ name: '   ' })).rejects.toThrow(
+      BadRequestException,
+    );
+    await expect(validate({ name: 'x'.repeat(129) })).rejects.toThrow(
+      BadRequestException,
+    );
+    await expect(validate({ active: null })).rejects.toThrow(
+      BadRequestException,
     );
   });
 
@@ -426,5 +504,696 @@ describe('UpdateFamilyDto y digitalConciergeEnabled (corrección P5)', () => {
     expect(
       handlerMetadata(FamiliesController, 'update', PERMISSIONS_KEY),
     ).toEqual(['families.update']);
+  });
+});
+
+/**
+ * Rediseño de Familias: toda vía que cambia la unidad, el estado o la
+ * existencia de la familia reconcilia el historial de ocupación en la MISMA
+ * transacción, y las reglas de asignación responden 409 con mensaje claro.
+ */
+describe('FamiliesService — ocupación, borrado lógico y conserje digital', () => {
+  const ORG = ORG_A;
+  const UNIT_ID = 'unit-1';
+  const OTHER_UNIT = 'unit-2';
+  let family: Record<string, unknown>;
+  let familyRepo: {
+    findOne: jest.Mock;
+    create: jest.Mock;
+    save: jest.Mock;
+    update: jest.Mock;
+  };
+  let unitRepo: { findOne: jest.Mock };
+  let occupancy: { sync: jest.Mock };
+  let manager: { getRepository: jest.Mock; query: jest.Mock };
+  let notifications: { create: jest.Mock };
+  let service: FamiliesService;
+  let unit: Record<string, unknown>;
+  let occupant: { id: string; name: string } | null;
+
+  beforeEach(() => {
+    family = {
+      id: FAMILY_ID,
+      organizationId: ORG,
+      name: 'Familia A',
+      active: true,
+      digitalConciergeEnabled: false,
+      unit: { id: UNIT_ID },
+      members: [{ id: 'm-1' }, { id: 'm-2' }],
+    };
+    unit = {
+      id: OTHER_UNIT,
+      identifier: 'B-2',
+      organizationId: ORG,
+      active: true,
+    };
+    occupant = null;
+    familyRepo = {
+      // El lookup de ocupante (select id,name + where unit) responde `occupant`.
+      findOne: jest.fn((options: { select?: unknown }) =>
+        Promise.resolve(options.select ? occupant : { ...family }),
+      ),
+      create: jest.fn((data: Partial<Family>) => ({ ...data }) as Family),
+      save: jest.fn((entity: Family) =>
+        Promise.resolve({ ...entity, id: entity.id ?? FAMILY_ID }),
+      ),
+      update: jest.fn().mockResolvedValue(undefined),
+    };
+    unitRepo = { findOne: jest.fn(() => Promise.resolve(unit)) };
+    occupancy = { sync: jest.fn().mockResolvedValue(undefined) };
+    manager = {
+      getRepository: jest.fn((entity: unknown) =>
+        entity === Unit ? unitRepo : familyRepo,
+      ),
+      query: jest.fn((sql: string) => {
+        if (sql.includes('SELECT "unit_id"')) {
+          return Promise.resolve([
+            { unitId: (family.unit as { id: string } | null)?.id ?? null },
+          ]);
+        }
+        if (sql.includes('SELECT "id" FROM "user"')) {
+          return Promise.resolve([{ id: 'm-1' }, { id: 'm-2' }]);
+        }
+        return Promise.resolve([]);
+      }),
+    };
+    notifications = { create: jest.fn().mockResolvedValue({}) };
+    service = new FamiliesService(
+      familyRepo as unknown as Repository<Family>,
+      {} as Repository<User>,
+      notifications as unknown as NotificationsService,
+      {
+        findOne: jest.fn().mockResolvedValue({ id: OTHER_UNIT }),
+      } as unknown as UnitsService,
+      createTenantContextDouble(CTX_A) as unknown as TenantContextService,
+      {
+        query: jest.fn().mockResolvedValue([]),
+        transaction: jest.fn((work: (m: typeof manager) => Promise<unknown>) =>
+          work(manager),
+        ),
+      } as unknown as DataSource,
+      occupancy as unknown as UnitOccupancyService,
+    );
+  });
+
+  it('crear con unidad: registra la ocupación en la transacción', async () => {
+    await service.create({ name: 'Nueva', unitId: OTHER_UNIT }, 'actor-1');
+
+    expect(occupancy.sync).toHaveBeenCalledWith(manager, {
+      familyId: FAMILY_ID,
+      organizationId: ORG,
+      desiredUnitId: OTHER_UNIT,
+      actorId: 'actor-1',
+    });
+  });
+
+  it('crear inactiva con unidad: no ocupa (sin fila vigente)', async () => {
+    await service.create(
+      { name: 'Nueva', unitId: OTHER_UNIT, active: false },
+      'actor-1',
+    );
+
+    expect(occupancy.sync).toHaveBeenCalledWith(
+      manager,
+      expect.objectContaining({ desiredUnitId: null }),
+    );
+  });
+
+  it('asignar una unidad con otra familia viva -> 409 con el nombre y sin tocar nada', async () => {
+    occupant = { id: 'otra', name: 'Familia Rojas' };
+
+    await expect(
+      service.create({ name: 'Nueva', unitId: OTHER_UNIT }),
+    ).rejects.toThrow(/ya tiene asignada la familia activa "Familia Rojas"/);
+    expect(familyRepo.save).not.toHaveBeenCalled();
+    expect(occupancy.sync).not.toHaveBeenCalled();
+  });
+
+  it('asignar una unidad desactivada -> 409', async () => {
+    unit.active = false;
+
+    await expect(
+      service.update(FAMILY_ID, { unitId: OTHER_UNIT }),
+    ).rejects.toThrow(ConflictException);
+    expect(familyRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('asignar una unidad eliminada (el lookup no la encuentra) -> 404', async () => {
+    unitRepo.findOne.mockResolvedValue(null);
+
+    await expect(
+      service.update(FAMILY_ID, { unitId: OTHER_UNIT }),
+    ).rejects.toThrow(NotFoundException);
+  });
+
+  it('cambiar de unidad: guarda y reconcilia la ocupación hacia la nueva', async () => {
+    await service.update(FAMILY_ID, { unitId: OTHER_UNIT }, null, 'actor-1');
+
+    expect(familyRepo.save).toHaveBeenCalledWith(
+      expect.objectContaining({ unit: { id: OTHER_UNIT } }),
+    );
+    expect(occupancy.sync).toHaveBeenCalledWith(manager, {
+      familyId: FAMILY_ID,
+      organizationId: ORG,
+      desiredUnitId: OTHER_UNIT,
+      actorId: 'actor-1',
+    });
+  });
+
+  it('unitId: null quita la unidad y cierra la ocupación', async () => {
+    await service.update(FAMILY_ID, { unitId: null }, null, 'actor-1');
+
+    expect(familyRepo.save).toHaveBeenCalledWith(
+      expect.objectContaining({ unit: null }),
+    );
+    expect(occupancy.sync).toHaveBeenCalledWith(
+      manager,
+      expect.objectContaining({ desiredUnitId: null, actorId: 'actor-1' }),
+    );
+    expect(unitRepo.findOne).not.toHaveBeenCalled();
+  });
+
+  it('desactivar: conserva la unidad pero cierra la ocupación', async () => {
+    await service.update(FAMILY_ID, { active: false });
+
+    expect(familyRepo.save).toHaveBeenCalledWith(
+      expect.objectContaining({ active: false, unit: { id: UNIT_ID } }),
+    );
+    expect(occupancy.sync).toHaveBeenCalledWith(
+      manager,
+      expect.objectContaining({ desiredUnitId: null }),
+    );
+  });
+
+  it('reactivar con la unidad ya tomada por otra familia -> 409', async () => {
+    family.active = false;
+    unit = {
+      id: UNIT_ID,
+      identifier: 'A-101',
+      organizationId: ORG,
+      active: true,
+    };
+    occupant = { id: 'otra', name: 'Familia Rojas' };
+
+    await expect(service.update(FAMILY_ID, { active: true })).rejects.toThrow(
+      ConflictException,
+    );
+    expect(familyRepo.save).not.toHaveBeenCalled();
+  });
+
+  it('reactivar con la unidad libre: reabre la ocupación', async () => {
+    family.active = false;
+    unit = {
+      id: UNIT_ID,
+      identifier: 'A-101',
+      organizationId: ORG,
+      active: true,
+    };
+
+    await service.update(FAMILY_ID, { active: true });
+
+    expect(occupancy.sync).toHaveBeenCalledWith(
+      manager,
+      expect.objectContaining({ desiredUnitId: UNIT_ID }),
+    );
+  });
+
+  it('conserje digital sin unidad -> 409 claro; apagarlo siempre se puede', async () => {
+    family.unit = null;
+
+    await expect(
+      service.update(FAMILY_ID, { digitalConciergeEnabled: true }),
+    ).rejects.toThrow(/no tiene unidad asignada/);
+    expect(familyRepo.save).not.toHaveBeenCalled();
+
+    await service.update(FAMILY_ID, { digitalConciergeEnabled: false });
+    expect(familyRepo.save).toHaveBeenCalledWith(
+      expect.objectContaining({ digitalConciergeEnabled: false }),
+    );
+  });
+
+  it('conserje digital junto con una unidad en la misma petición: se acepta', async () => {
+    family.unit = null;
+
+    await service.update(FAMILY_ID, {
+      unitId: OTHER_UNIT,
+      digitalConciergeEnabled: true,
+    });
+
+    expect(familyRepo.save).toHaveBeenCalledWith(
+      expect.objectContaining({ digitalConciergeEnabled: true }),
+    );
+  });
+
+  it('eliminar: cierra la ocupación, suelta a los miembros y marca quién, todo en una transacción; avisa después', async () => {
+    await service.remove(FAMILY_ID, null, 'actor-1');
+
+    expect(occupancy.sync).toHaveBeenCalledWith(manager, {
+      familyId: FAMILY_ID,
+      organizationId: ORG,
+      desiredUnitId: null,
+      actorId: 'actor-1',
+    });
+    const statements = manager.query.mock.calls.map(([sql]: [string]) => sql);
+    // Los miembros a avisar se leen bajo el lock de la familia.
+    expect(statements[0]).toContain('SELECT "id" FROM "user"');
+    expect(statements[1]).toContain('UPDATE "user" SET "familyId" = NULL');
+    expect(statements[2]).toContain('"deletedAt" = now()');
+    expect((manager.query.mock.calls[2] as unknown[])[1]).toEqual([
+      FAMILY_ID,
+      'actor-1',
+    ]);
+    expect(notifications.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('un fallo al avisar a un miembro no deshace la eliminación', async () => {
+    notifications.create.mockRejectedValue(new Error('push caído'));
+
+    await expect(
+      service.remove(FAMILY_ID, null, 'actor-1'),
+    ).resolves.toBeUndefined();
+  });
+
+  it('restaurar una familia que no está eliminada -> 400; eliminada -> vuelve sin unidad', async () => {
+    familyRepo.findOne.mockResolvedValueOnce({ ...family, deletedAt: null });
+    await expect(service.restore(FAMILY_ID)).rejects.toThrow(
+      BadRequestException,
+    );
+
+    familyRepo.findOne.mockResolvedValueOnce({
+      ...family,
+      deletedAt: new Date(),
+    });
+    await service.restore(FAMILY_ID);
+    expect(familyRepo.update).toHaveBeenCalledWith(
+      { id: FAMILY_ID },
+      { deletedAt: null, deletedById: null },
+    );
+    expect(occupancy.sync).not.toHaveBeenCalled();
+  });
+
+  it('un actor acotado a su familia no restaura (404)', async () => {
+    await expect(
+      service.restore(FAMILY_ID, { userId: 'r', familyId: FAMILY_ID }),
+    ).rejects.toThrow(NotFoundException);
+  });
+});
+
+describe('FamiliesService — corrección de revisión (miembros, detalle, eliminadas, ocupación)', () => {
+  const OTHER_USER = 'user-b';
+  let family: Record<string, unknown>;
+  let familyRepo: { findOne: jest.Mock; save: jest.Mock; find: jest.Mock };
+  let userRepo: { find: jest.Mock };
+  let txUserRepo: { find: jest.Mock };
+  let occupancy: { sync: jest.Mock; historyOfFamily: jest.Mock };
+  let manager: { getRepository: jest.Mock; query: jest.Mock };
+  let notifications: { create: jest.Mock };
+  let dataSource: { query: jest.Mock; transaction: jest.Mock };
+  let attached: string;
+  let events: string[];
+  let service: FamiliesService;
+
+  beforeEach(() => {
+    family = {
+      id: FAMILY_ID,
+      organizationId: ORG_A,
+      name: 'Familia A',
+      active: true,
+      digitalConciergeEnabled: false,
+      unit: { id: 'unit-1', identifier: 'A-1' },
+      members: [{ id: 'm-1', name: 'Existente' }],
+    };
+    events = [];
+    attached = '1';
+    familyRepo = {
+      findOne: jest.fn(() => Promise.resolve({ ...family })),
+      save: jest.fn((entity: unknown) => Promise.resolve(entity)),
+      find: jest.fn().mockResolvedValue([]),
+    };
+    userRepo = { find: jest.fn().mockResolvedValue([]) };
+    txUserRepo = {
+      find: jest.fn().mockResolvedValue([
+        { id: 'user-a', name: 'Ana', family: null },
+        { id: OTHER_USER, name: 'Beto', family: null },
+      ]),
+    };
+    occupancy = {
+      sync: jest.fn().mockResolvedValue(undefined),
+      historyOfFamily: jest.fn().mockResolvedValue([]),
+    };
+    manager = {
+      getRepository: jest.fn((entity: unknown) =>
+        entity === User ? txUserRepo : familyRepo,
+      ),
+      query: jest.fn((sql: string) => {
+        if (sql.includes('SELECT "unit_id"')) {
+          return Promise.resolve([{ unitId: 'unit-1' }]);
+        }
+        if (sql.includes('COUNT(*)')) {
+          return Promise.resolve([{ attached }]);
+        }
+        return Promise.resolve([]);
+      }),
+    };
+    notifications = { create: jest.fn().mockResolvedValue({}) };
+    dataSource = {
+      // Todos son miembros activos del condominio.
+      query: jest.fn().mockResolvedValue([{ ok: 1 }]),
+      transaction: jest.fn(
+        async (work: (m: typeof manager) => Promise<unknown>) => {
+          events.push('begin');
+          const result = await work(manager);
+          events.push('commit');
+          return result;
+        },
+      ),
+    };
+    service = new FamiliesService(
+      familyRepo as unknown as Repository<Family>,
+      userRepo as unknown as Repository<User>,
+      notifications as unknown as NotificationsService,
+      {} as UnitsService,
+      createTenantContextDouble(CTX_A) as unknown as TenantContextService,
+      dataSource as unknown as DataSource,
+      occupancy as unknown as UnitOccupancyService,
+    );
+  });
+
+  describe('POST /families/:id/members/bulk', () => {
+    const validate = async (body: unknown): Promise<string> => {
+      try {
+        await new ValidationPipe({
+          transform: true,
+          whitelist: true,
+        }).transform(body, { type: 'body', metatype: AddMembersDto });
+        return 'ok';
+      } catch (error) {
+        const response = (error as BadRequestException).getResponse() as {
+          message: string[];
+        };
+        return response.message.join(' | ');
+      }
+    };
+    const uuid = (n: number) =>
+      `aaaaaaaa-0000-4000-8000-${String(n).padStart(12, '0')}`;
+
+    it('el DTO exige entre 1 y 50 ids, sin repetidos', async () => {
+      expect(await validate({ userIds: [] })).toMatch(/al menos un usuario/);
+      expect(
+        await validate({
+          userIds: Array.from({ length: 51 }, (_, k) => uuid(k)),
+        }),
+      ).toMatch(/hasta 50 usuarios/);
+      expect(await validate({ userIds: [uuid(1), uuid(1)] })).toMatch(
+        /repetidos/,
+      );
+      expect(await validate({ userIds: ['no-uuid'] })).toMatch(/UUID/);
+      expect(
+        await validate({
+          userIds: Array.from({ length: 50 }, (_, k) => uuid(k)),
+        }),
+      ).toBe('ok');
+    });
+
+    it('agrega a todos en UNA transacción bloqueando la familia (FOR UPDATE, sin relaciones)', async () => {
+      attached = '2';
+      await service.addMembers(FAMILY_ID, ['user-a', OTHER_USER]);
+
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      const [lockOptions] = familyRepo.findOne.mock.calls
+        .map(([options]) => options as Record<string, unknown>)
+        .filter((options) => options.lock !== undefined);
+      expect(lockOptions).toEqual(
+        expect.objectContaining({
+          where: { id: FAMILY_ID },
+          loadEagerRelations: false,
+          lock: { mode: 'pessimistic_write' },
+        }),
+      );
+      expect(lockOptions.relations).toBeUndefined();
+      const update = manager.query.mock.calls.find(([sql]: [string]) =>
+        sql.includes('UPDATE "user" SET "familyId" = $1'),
+      ) as [string, unknown[]];
+      expect(update[1]).toEqual([FAMILY_ID, ['user-a', OTHER_USER]]);
+    });
+
+    it('si uno ya está en OTRA familia: 400 y no se actualiza a nadie (todo o nada)', async () => {
+      txUserRepo.find.mockResolvedValue([
+        { id: 'user-a', name: 'Ana', family: null },
+        { id: OTHER_USER, name: 'Beto', family: { id: 'otra', name: 'Rojas' } },
+      ]);
+
+      await expect(
+        service.addMembers(FAMILY_ID, ['user-a', OTHER_USER]),
+      ).rejects.toThrow(BadRequestException);
+      expect(
+        manager.query.mock.calls.some(([sql]: [string]) =>
+          sql.includes('UPDATE "user"'),
+        ),
+      ).toBe(false);
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+
+    it('una asignación simultánea ganó una fila (el conteo no coincide): 409 y se revierte', async () => {
+      attached = '1';
+
+      await expect(
+        service.addMembers(FAMILY_ID, ['user-a', OTHER_USER]),
+      ).rejects.toThrow(ConflictException);
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+
+    it('familia eliminada entre medio (el lock no la encuentra): 404 sin tocar usuarios', async () => {
+      familyRepo.findOne
+        .mockResolvedValueOnce({ ...family })
+        .mockResolvedValueOnce(null);
+
+      await expect(service.addMember(FAMILY_ID, 'user-a')).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(
+        manager.query.mock.calls.some(([sql]: [string]) =>
+          sql.includes('UPDATE "user"'),
+        ),
+      ).toBe(false);
+    });
+
+    it('las notificaciones salen DESPUÉS del commit y su fallo no revierte ni interrumpe', async () => {
+      notifications.create.mockImplementation(() => {
+        events.push('notify');
+        return Promise.reject(new Error('push caído'));
+      });
+      attached = '2';
+
+      await expect(
+        service.addMembers(FAMILY_ID, ['user-a', OTHER_USER]),
+      ).resolves.toBeDefined();
+
+      expect(events.indexOf('commit')).toBeLessThan(events.indexOf('notify'));
+      // 2 "agregado a familia" + 1 miembro existente x 2 nuevos; todas intentadas.
+      expect(notifications.create).toHaveBeenCalledTimes(4);
+    });
+
+    it('un usuario que ya era miembro no se notifica ni se vuelve a asignar', async () => {
+      txUserRepo.find.mockResolvedValue([
+        {
+          id: 'user-a',
+          name: 'Ana',
+          family: { id: FAMILY_ID, name: 'Familia A' },
+        },
+      ]);
+
+      await service.addMember(FAMILY_ID, 'user-a');
+
+      expect(
+        manager.query.mock.calls.some(([sql]: [string]) =>
+          sql.includes('UPDATE "user"'),
+        ),
+      ).toBe(false);
+      expect(notifications.create).not.toHaveBeenCalled();
+    });
+  });
+
+  it('eliminar toma el MISMO bloqueo que agregar miembros (FOR UPDATE sin relaciones) y avisa a los miembros leídos bajo el lock', async () => {
+    manager.query.mockImplementation((sql: string) =>
+      Promise.resolve(
+        sql.includes('SELECT "id" FROM "user"') ? [{ id: 'm-1' }] : [],
+      ),
+    );
+
+    await service.remove(FAMILY_ID, null, 'actor-1');
+
+    const lockOptions = familyRepo.findOne.mock.calls
+      .map(([options]) => options as Record<string, unknown>)
+      .find((options) => options.lock !== undefined);
+    expect(lockOptions).toEqual(
+      expect.objectContaining({
+        loadEagerRelations: false,
+        lock: { mode: 'pessimistic_write' },
+      }),
+    );
+    expect(notifications.create).toHaveBeenCalledTimes(1);
+    expect(notifications.create).toHaveBeenCalledWith(
+      expect.objectContaining({ recipientId: 'm-1' }),
+    );
+  });
+
+  describe('GET /families/:id (withDeleted solo para la raíz)', () => {
+    it('sin families.delete: no abre eliminadas y los miembros salen de una consulta aparte (solo cuentas vivas)', async () => {
+      userRepo.find.mockResolvedValue([{ id: 'm-1', name: 'Vivo' }]);
+
+      const detail = await service.findOneDetailed(FAMILY_ID, null, {
+        includeActorNames: false,
+        includeDeleted: false,
+      });
+
+      const [rootOptions] = familyRepo.findOne.mock.calls[0] as [
+        Record<string, unknown>,
+      ];
+      expect(rootOptions.withDeleted).toBe(false);
+      // Sin `relations: ['members']`: ahí `withDeleted` arrastraba cuentas deshabilitadas.
+      expect(rootOptions.relations).toBeUndefined();
+      const [memberOptions] = userRepo.find.mock.calls[0] as [
+        Record<string, unknown>,
+      ];
+      expect(memberOptions.withDeleted).toBeUndefined();
+      expect(memberOptions.where).toEqual({ family: { id: FAMILY_ID } });
+      expect(detail.members).toEqual([{ id: 'm-1', name: 'Vivo' }]);
+    });
+
+    it('con families.delete: abre eliminadas (withDeleted solo en la familia)', async () => {
+      await service.findOneDetailed(FAMILY_ID, null, {
+        includeActorNames: true,
+        includeDeleted: true,
+      });
+
+      const [rootOptions] = familyRepo.findOne.mock.calls[0] as [
+        Record<string, unknown>,
+      ];
+      expect(rootOptions.withDeleted).toBe(true);
+      const [memberOptions] = userRepo.find.mock.calls[0] as [
+        Record<string, unknown>,
+      ];
+      expect(memberOptions).not.toHaveProperty('withDeleted');
+    });
+  });
+
+  describe('familias eliminadas solo con families.delete', () => {
+    function listService(raw: Record<string, string>): FamiliesService {
+      const qb: Record<string, jest.Mock> = {};
+      for (const method of [
+        'select',
+        'addSelect',
+        'andWhere',
+        'withDeleted',
+        'orderBy',
+        'addOrderBy',
+        'offset',
+        'limit',
+      ]) {
+        qb[method] = jest.fn(() => qb);
+      }
+      qb.getCount = jest.fn().mockResolvedValue(0);
+      qb.getRawMany = jest.fn().mockResolvedValue([]);
+      qb.getRawOne = jest.fn().mockResolvedValue(raw);
+      familyRepo.find.mockResolvedValue([]);
+      return new FamiliesService(
+        {
+          createQueryBuilder: jest.fn(() => qb),
+          find: familyRepo.find,
+        } as unknown as Repository<Family>,
+        userRepo as unknown as Repository<User>,
+        notifications as unknown as NotificationsService,
+        {} as UnitsService,
+        createTenantContextDouble(CTX_A) as unknown as TenantContextService,
+        dataSource as unknown as DataSource,
+        occupancy as unknown as UnitOccupancyService,
+      );
+    }
+    const raw = {
+      all: '5',
+      withUnit: '3',
+      withoutUnit: '2',
+      inactive: '1',
+      deleted: '4',
+    };
+
+    it('status=deleted sin permiso -> 403 sin consultar', async () => {
+      const svc = listService(raw);
+      await expect(
+        svc.list({ status: 'deleted' }, null, {
+          includeActorNames: true,
+          includeDeleted: false,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('counts.deleted es 0 sin permiso y real con él', async () => {
+      const svc = listService(raw);
+      const without = await svc.list({}, null, {
+        includeActorNames: true,
+        includeDeleted: false,
+      });
+      const withPermission = await svc.list({}, null, {
+        includeActorNames: true,
+        includeDeleted: true,
+      });
+      expect(without.counts).toEqual({
+        all: 5,
+        withUnit: 3,
+        withoutUnit: 2,
+        inactive: 1,
+        deleted: 0,
+      });
+      expect(withPermission.counts.deleted).toBe(4);
+      await expect(
+        svc.list({ status: 'deleted' }, null, {
+          includeActorNames: true,
+          includeDeleted: true,
+        }),
+      ).resolves.toMatchObject({ items: [] });
+    });
+
+    it('el controlador deriva includeDeleted de families.delete (el super-admin siempre)', async () => {
+      const list = jest.fn().mockResolvedValue({});
+      const controller = new FamiliesController({
+        list,
+      } as unknown as FamiliesService);
+      const actor = (names: string[], isSuperAdmin = false): TenantActor => ({
+        userId: 'u',
+        organizationId: ORG_A,
+        isSuperAdmin,
+        permissionNames: new Set(names),
+        familyId: null,
+      });
+
+      await controller.findAll({}, actor(['condominium.view-all']));
+      await controller.findAll(
+        {},
+        actor(['condominium.view-all', 'families.delete']),
+      );
+      await controller.findAll({}, actor([], true));
+
+      expect(
+        list.mock.calls.map(
+          ([, , o]) => (o as { includeDeleted: boolean }).includeDeleted,
+        ),
+      ).toEqual([false, true, true]);
+    });
+  });
+
+  describe('sincronización de la ocupación en PATCH', () => {
+    it('renombrar o cambiar el conserje digital NO toca la ocupación (familia legacy que comparte unidad)', async () => {
+      await service.update(FAMILY_ID, { name: 'Renombrada' });
+      await service.update(FAMILY_ID, { digitalConciergeEnabled: true });
+
+      expect(occupancy.sync).not.toHaveBeenCalled();
+      expect(familyRepo.save).toHaveBeenCalledTimes(2);
+    });
+
+    it('cambiar la unidad o active sí la reconcilia', async () => {
+      await service.update(FAMILY_ID, { active: false });
+      expect(occupancy.sync).toHaveBeenCalledTimes(1);
+    });
   });
 });

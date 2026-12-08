@@ -20,6 +20,8 @@ export const AuditModule = {
   MEDIAMTX: 'MEDIAMTX',
   // Fase 4 · P7.R: exportación, supresión y retención de datos personales.
   PRIVACY: 'PRIVACY',
+  // Unidades del condominio (crear, editar, desactivar, eliminar y restaurar).
+  UNITS: 'UNITS',
 } as const;
 
 export type AuditModule = typeof AuditModule[keyof typeof AuditModule];
@@ -95,6 +97,7 @@ export const AUDIT_MODULE_LABELS: Record<AuditModule, string> = {
   DIGITAL_CONCIERGE: 'Conserje digital',
   MEDIAMTX: 'Servidor de video',
   PRIVACY: 'Privacidad',
+  UNITS: 'Unidades',
 };
 
 export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {

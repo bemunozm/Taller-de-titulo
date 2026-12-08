@@ -17,12 +17,14 @@ import ResidentDashboardView from "./views/ResidentDashboardView";
 import { SettingsView } from "./views/SettingsView";
 import { SETTINGS_ENTRY_PERMISSIONS } from "@/helpers/settingsAccess";
 import NotificationTestView from "./views/NotificationTestView";
-import FamiliesView from "./views/FamiliesView";
+import { FamiliesView } from "./views/FamiliesView";
+import { FamiliesRedirect } from "./views/FamiliesRedirect";
 import { VehiclesView } from "./views/VehiclesView";
 import { VisitsView } from "./views/VisitsView";
 import { QRScannerView } from "./views/QRScannerView";
 import { DigitalConciergeView } from "./views/DigitalConciergeView";
 import { UsersView } from "./views/UsersView";
+import { UsersRedirect } from "./views/UsersRedirect";
 import { RolesView } from "./views/RolesView";
 import { CreateRoleView } from "./views/CreateRoleView";
 import MetricsView from "./views/MetricsView";
@@ -31,7 +33,7 @@ import { CamerasSettingsView } from "./views/CamerasSettingsView";
 import AuditLogsView from "./views/AuditLogsView";
 import SystemLogsView from "./views/SystemLogsView";
 import ProfileView from "./views/ProfileView";
-import UnitsView from "./views/UnitsView";
+import { UnitsView } from "./views/UnitsView";
 import CamerasView from "./views/CamerasView";
 import { PrivacyPolicyView } from "./views/PrivacyPolicyView";
 import ShareFeedbackView from "./views/ShareFeedbackView";
@@ -73,15 +75,8 @@ export default function Router() {
             element={<ResidentDashboardView />} 
           />
           
-          {/* Gestión de Familias */}
-          <Route 
-            path="/families" 
-            element={
-              <ProtectedRoute permission="families.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
-                <FamiliesView />
-              </ProtectedRoute>
-            } 
-          />
+          {/* Gestión de Familias: la canónica es /settings/families (cualquiera con families.read la abre) */}
+          <Route path="/families" element={<FamiliesRedirect />} />
           <Route 
             path="/settings/families" 
             element={
@@ -120,15 +115,8 @@ export default function Router() {
               </ProtectedRoute>
             }
           />
-          {/* Antigua ruta de usuarios */}
-          <Route
-            path="/users"
-            element={
-              <ProtectedRoute allPermissions={['users.read', 'users.update']}>
-                <UsersView />
-              </ProtectedRoute>
-            }
-          />
+          {/* Antigua ruta de usuarios: la canónica es /settings/users */}
+          <Route path="/users" element={<UsersRedirect />} />
 
           {/* Gestión de Roles: leer con roles.read; crear/editar solo el super-admin (P5 · D10) */}
           <Route

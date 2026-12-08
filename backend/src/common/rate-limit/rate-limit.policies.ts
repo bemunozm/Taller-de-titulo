@@ -77,6 +77,11 @@ export interface RateLimitPolicy {
  *    pasos de un vehículo, por usuario). Cada consulta cruza varias tablas
  *    (pasadas, visitas, unidades): 120 por minuto es holgado para una persona
  *    navegando y frena un script que raspe el padrón.
+ *  - `users-resend-activation`: reenvío del correo de activación de una cuenta
+ *    pendiente (`POST /users/:id/resend-activation`, por usuario). Cada envío
+ *    sale por correo y la ruta ya impone 60 s entre envíos a una misma cuenta:
+ *    10 cada 15 min cubre a un administrador dando de alta a varias personas y
+ *    frena un bucle.
  */
 export const RATE_LIMIT_POLICIES = {
   'concierge-session-start': { limit: 6, ttl: MINUTE_MS },
@@ -102,6 +107,7 @@ export const RATE_LIMIT_POLICIES = {
   'gate-safety-status': { limit: 300, ttl: MINUTE_MS },
   'visits-lookup': { limit: 60, ttl: MINUTE_MS },
   'vehicles-read': { limit: 120, ttl: MINUTE_MS },
+  'users-resend-activation': { limit: 10, ttl: 15 * MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

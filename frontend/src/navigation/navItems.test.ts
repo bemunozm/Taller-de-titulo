@@ -93,3 +93,24 @@ describe('isNavItemActive', () => {
     expect(isNavItemActive('/cameras', '/more')).toBe(false)
   })
 })
+
+describe('isNavItemActive con entradas vecinas', () => {
+  const entries = ['/settings', '/settings/families']
+
+  it('con dos entradas que coinciden gana solo la de la ruta más larga', () => {
+    expect(isNavItemActive('/settings/families', '/settings/families', entries)).toBe(true)
+    expect(isNavItemActive('/settings', '/settings/families', entries)).toBe(false)
+    expect(isNavItemActive('/settings/families', '/settings/families/abc', entries)).toBe(true)
+    expect(isNavItemActive('/settings', '/settings/families/abc', entries)).toBe(false)
+  })
+
+  it('una ruta sin entrada más específica sigue activando su sección', () => {
+    expect(isNavItemActive('/settings', '/settings/users', entries)).toBe(true)
+    expect(isNavItemActive('/settings/families', '/settings/users', entries)).toBe(false)
+    expect(isNavItemActive('/settings', '/settings', entries)).toBe(true)
+  })
+
+  it('un prefijo de texto no cuenta como sección más específica', () => {
+    expect(isNavItemActive('/settings', '/settings/families-old', entries)).toBe(true)
+  })
+})

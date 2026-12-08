@@ -13,6 +13,8 @@ interface AccountInfoSectionProps {
 }
 
 export function AccountInfoSection({ user }: AccountInfoSectionProps) {
+  // Quien está viendo su perfil ya entró: solo está pendiente si el servidor dice que no verificó su correo.
+  const confirmed = user.emailVerified !== false && user.status !== 'pending';
   return (
     <div className="space-y-6">
       <div>
@@ -28,7 +30,7 @@ export function AccountInfoSection({ user }: AccountInfoSectionProps) {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="bg-zinc-50 dark:bg-zinc-900 rounded-lg p-4">
           <div className="flex items-center gap-3 mb-2">
-            {user.confirmed ? (
+            {confirmed ? (
               <CheckBadgeIcon className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
             ) : (
               <XCircleIcon className="w-6 h-6 text-amber-600 dark:text-amber-400" />
@@ -38,7 +40,7 @@ export function AccountInfoSection({ user }: AccountInfoSectionProps) {
             </div>
           </div>
           <div className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-            {user.confirmed ? (
+            {confirmed ? (
               <Badge color="lime">Confirmada</Badge>
             ) : (
               <Badge color="amber">Pendiente de Confirmación</Badge>

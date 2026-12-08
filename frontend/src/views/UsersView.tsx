@@ -1,180 +1,309 @@
-import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import { getUsers } from '@/api/UserAPI'
-import type { UserWithFamily } from '@/types/index'
-import { UserForm } from '@/components/users/UserForm'
-import { UserTable } from '@/components/users/UserTable'
-import { Protected } from '@/components/auth/Protected'
-import { Dialog, DialogTitle, DialogDescription, DialogBody } from '@/components/ui/Dialog'
-import { Button } from '@/components/ui/Button'
+import { MagnifyingGlassIcon, PlusIcon } from '@heroicons/react/24/outline'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { toast } from 'react-toastify'
+import { ListDetailLayout } from '@/components/household/ListDetailLayout'
 import { ModuleHeader } from '@/components/settings/ModuleHeader'
-import { 
-  PlusIcon,
-  UserGroupIcon,
-  CheckCircleIcon,
-  XCircleIcon,
-} from '@heroicons/react/24/outline'
+import { DetailFailure, DetailLoading } from '@/components/traceability/DetailStates'
+import { TraceSearch } from '@/components/traceability/TraceSearch'
+import { Button } from '@/components/ui/Button'
+import { UserDisableSheet, UserEraseSheet } from '@/components/users/UserAccountSheets'
+import { UserFilterBar } from '@/components/users/UserFilterBar'
+import { UserFormSheet, type UserFormMode, type UserFormTarget } from '@/components/users/UserFormSheet'
+import { UserList } from '@/components/users/UserList'
+import { UserPanel, USER_DETAIL_LABEL, type ResendState } from '@/components/users/UserPanel'
+import { UserNotFound, UsersEmpty, UsersLoadError, UsersNoResults, UsersSkeleton } from '@/components/users/UsersPageStates'
+import { BRAND_BUTTON_FIT } from '@/components/visits/visitButtonStyles'
+import {
+  DEFAULT_USER_FILTERS,
+  hasActiveUserFilters,
+  readUserFilters,
+  readUserSearch,
+  toUserListParams,
+  USER_PARAMS,
+  USER_SEARCH_MAX_LENGTH,
+  userFilterChanges,
+  type UserFilters,
+} from '@/helpers/userFilters'
+import { familyLinkFor } from '@/helpers/userRow'
+import { useDebouncedValue } from '@/hooks/useDebouncedValue'
+import { useIsDesktop } from '@/hooks/useMediaQuery'
+import { useMissingParam } from '@/hooks/useMissingParam'
+import { useNow } from '@/hooks/useNow'
+import { usePermissions } from '@/hooks/usePermissions'
+import { useUserAccountActions } from '@/hooks/useUserAccountActions'
+import { useUserDetail, useUserList } from '@/hooks/useUserList'
+import { useUpdateSearchParams } from '@/hooks/useUpdateSearchParams'
+import { useUserPermissions } from '@/hooks/useUserPermissions'
+import type { UserListItem } from '@/types/userAdmin'
 
+const SEARCH_DEBOUNCE_MS = 250
+const SEARCH_LABEL = 'Buscar por nombre, correo o RUT'
+const MISSING_MESSAGE = 'No encontramos esa cuenta.'
+
+interface OpenedFromList {
+  userOpened?: boolean
+}
+
+/** Devuelve el foco a la fila de la cuenta que se cerró (la fila ya está pintada cuando corre el temporizador). */
+function focusRow(id: string): void {
+  const row = Array.from(document.querySelectorAll<HTMLElement>('[data-row-id]')).find((element) => element.dataset.rowId === id)
+  row?.focus()
+}
+
+/**
+ * Usuarios de Configuración: una lista que dice quién es cada persona, qué puede hacer, dónde vive y en qué
+ * estado está su cuenta, con un panel de detalle al lado (en celular, una página completa). Búsqueda, filtros,
+ * totales y paginación son del servidor. Todo el estado vive en la URL: `?user=`, `?status=`, `?role=`, `?q=`,
+ * `?new=1` y `?edit=`.
+ */
 export function UsersView() {
-  const [isDialogOpen, setIsDialogOpen] = useState(false)
-  const [selectedUser, setSelectedUser] = useState<UserWithFamily | null>(null)
+  const { params, update: updateParams, open: openParams, dismiss: dismissParams, pushed } = useUpdateSearchParams()
+  const location = useLocation()
+  const navigate = useNavigate()
+  const isDesktop = useIsDesktop()
+  const now = useNow(60_000)
+  const { hasPermission } = usePermissions()
+  const permissions = useUserPermissions()
+  const { canCreate, canUpdate, viewerId } = permissions
+  const actionsApi = useUserAccountActions()
 
-  const { data: users = [], isLoading } = useQuery({
-    queryKey: ['users'],
-    queryFn: getUsers,
-  })
+  // --- Filtros y búsqueda ---
+  const filters = useMemo(() => readUserFilters(params), [params])
+  const urlSearch = readUserSearch(params)
+  const [search, setSearch] = useState(urlSearch)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const debouncedSearch = useDebouncedValue(search.trim().slice(0, USER_SEARCH_MAX_LENGTH), SEARCH_DEBOUNCE_MS)
+  const syncedSearchRef = useRef(urlSearch)
 
-  const handleEdit = (user: UserWithFamily) => {
-    setSelectedUser(user)
-    setIsDialogOpen(true)
+  // URL -> campo (atrás del navegador, "Limpiar"); campo -> URL (al escribir, con pausa).
+  useEffect(() => {
+    if (urlSearch !== syncedSearchRef.current) {
+      syncedSearchRef.current = urlSearch
+      setSearch(urlSearch)
+    }
+  }, [urlSearch])
+  useEffect(() => {
+    if (debouncedSearch !== syncedSearchRef.current) {
+      syncedSearchRef.current = debouncedSearch
+      updateParams({ [USER_PARAMS.search]: debouncedSearch || null })
+    }
+  }, [debouncedSearch, updateParams])
+
+  const listParams = useMemo(() => toUserListParams(filters, urlSearch), [filters, urlSearch])
+  const hasFilters = hasActiveUserFilters(filters, urlSearch)
+  const list = useUserList(listParams)
+
+  const userId = params.get(USER_PARAMS.user)
+  const editId = params.get(USER_PARAMS.edit)
+  const wantsCreate = params.get(USER_PARAMS.create) === '1'
+  const openedFromList = (location.state as OpenedFromList | null)?.userOpened === true
+
+  const hrefFor = useCallback(
+    (id: string) => {
+      const next = new URLSearchParams(params)
+      next.set(USER_PARAMS.user, id)
+      next.delete(USER_PARAMS.edit)
+      return `?${next.toString()}`
+    },
+    [params],
+  )
+
+  const changeFilters = (next: UserFilters) => updateParams({ ...userFilterChanges(next), [USER_PARAMS.user]: null })
+  const clearFilters = () => {
+    setSearch('')
+    syncedSearchRef.current = ''
+    updateParams({ ...userFilterChanges(DEFAULT_USER_FILTERS), [USER_PARAMS.search]: null })
   }
 
-  const handleCreate = () => {
-    setSelectedUser(null)
-    setIsDialogOpen(true)
+  // --- Detalle ---
+  const listItem = list.users.find((user) => user.id === userId)
+  const detail = useUserDetail(userId, listItem, list.isLoading)
+  const selected: UserListItem | undefined = detail.user
+
+  // Un `?user=` que no existe, que no es un UUID o que no está a la vista se avisa y se quita de la URL.
+  const clearUser = useCallback(() => updateParams({ [USER_PARAMS.user]: null }), [updateParams])
+  const missing = useMissingParam(userId, detail.isMissing, clearUser)
+
+  const closeDetail = () => {
+    const closing = userId
+    // Si el detalle se abrió desde esta lista, cerrar es volver atrás: así "atrás" del navegador y "Volver"
+    // del celular hacen lo mismo y no quedan entradas repetidas. Con un enlace directo no hay a dónde volver.
+    if (openedFromList) navigate(-1)
+    else updateParams({ [USER_PARAMS.user]: null })
+    if (closing) window.setTimeout(() => focusRow(closing), 0)
   }
 
-  const handleCloseDialog = () => {
-    setIsDialogOpen(false)
-    setSelectedUser(null)
+  // --- Formulario ---
+  const createTarget = useMemo<UserFormTarget | null>(() => (wantsCreate && canCreate ? { mode: 'create' } : null), [wantsCreate, canCreate])
+  const editListItem = list.users.find((user) => user.id === editId)
+  const editDetail = useUserDetail(editId, editListItem, list.isLoading)
+  const editUserId = editDetail.user?.id
+  // El formulario necesita un destino estable: un refetch de la lista no debe reiniciarlo mientras se escribe.
+  const editTarget = useMemo<UserFormTarget | null>(
+    () => (canUpdate && editDetail.user ? { mode: 'edit', user: editDetail.user } : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [canUpdate, editUserId],
+  )
+  const formTarget = editTarget ?? createTarget
+
+  // Abrir el formulario apila una entrada del historial: "Atrás" lo cierra en vez de salir de la pantalla.
+  const closeForm = () => dismissParams({ [USER_PARAMS.create]: null, [USER_PARAMS.edit]: null })
+
+  // La entrada del formulario pasa a ser la del detalle: cerrarlo vuelve a la lista.
+  const detailState = pushed ? ({ userOpened: true } satisfies OpenedFromList) : undefined
+
+  const handleSaved = (savedId: string, mode: UserFormMode) => {
+    if (mode === 'create') updateParams({ [USER_PARAMS.create]: null, [USER_PARAMS.user]: savedId }, { state: detailState })
+    else dismissParams({ [USER_PARAMS.edit]: null })
   }
 
-  // Calcular estadísticas
-  const stats = {
-    total: users.length,
-    confirmed: users.filter((u) => u.confirmed).length,
-    pending: users.filter((u) => !u.confirmed).length,
-    withRoles: users.filter((u) => u.roles && u.roles.length > 0).length,
+  const handleViewExisting = (id: string) =>
+    updateParams(
+      { [USER_PARAMS.create]: null, [USER_PARAMS.edit]: null, [USER_PARAMS.user]: id, [USER_PARAMS.search]: null },
+      { state: detailState },
+    )
+
+  // Un `?edit=` a una cuenta que no existe (o que no está a la vista de quien mira): avisa y limpia el parámetro.
+  useEffect(() => {
+    if (editId && editDetail.isMissing) {
+      toast.info(MISSING_MESSAGE)
+      updateParams({ [USER_PARAMS.edit]: null })
+    }
+  }, [editId, editDetail.isMissing, updateParams])
+
+  // --- Acciones sobre la cuenta ---
+  const [disableTarget, setDisableTarget] = useState<UserListItem | null>(null)
+  const [eraseTarget, setEraseTarget] = useState<UserListItem | null>(null)
+  const { disable, enable, resend, erase } = actionsApi
+
+  const openDisable = (user: UserListItem) => {
+    disable.reset()
+    setDisableTarget(user)
+  }
+  const openErase = (user: UserListItem) => {
+    erase.reset()
+    setEraseTarget(user)
   }
 
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center min-h-[400px]">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600" />
-        <span className="ml-3 text-zinc-600 dark:text-zinc-400">
-          Cargando usuarios...
-        </span>
-      </div>
+  const resendState = (user: UserListItem): ResendState => {
+    const forThisUser = resend.variables?.id === user.id
+    return {
+      pending: resend.isPending && forThisUser,
+      sent: resend.isSuccess && forThisUser,
+      error: resend.isError && forThisUser ? resend.error.message : null,
+    }
+  }
+
+  // --- Contenido ---
+  const openCreate = () => openParams({ [USER_PARAMS.create]: '1' })
+
+  let content: ReactNode
+  if (missing.missing || (userId && detail.isMissing)) {
+    content = <UserNotFound onBack={missing.dismiss} />
+  } else if (list.isLoading) {
+    content = <UsersSkeleton />
+  } else if (list.isError) {
+    content = <UsersLoadError onRetry={list.refetch} />
+  } else if (list.users.length === 0) {
+    content = hasFilters ? <UsersNoResults query={urlSearch} onClear={clearFilters} /> : <UsersEmpty canCreate={canCreate} onCreate={openCreate} />
+  } else {
+    content = (
+      <UserList
+        users={list.users}
+        total={list.total}
+        selectedId={userId}
+        hrefFor={hrefFor}
+        viewerId={viewerId}
+        stale={list.isStale}
+        hasMore={list.hasMore}
+        isFetchingMore={list.isFetchingMore}
+        onMore={list.fetchMore}
+      />
     )
   }
 
-  return (
-    <>
-      <div>
-        <ModuleHeader
-          title="Usuarios"
-          subtitle="Administra los usuarios registrados en el sistema"
-          actions={
-            <Protected permission="users.create">
-              <Button color="indigo" onClick={handleCreate}>
-                <PlusIcon className="w-5 h-5" />
-                Nuevo Usuario
-              </Button>
-            </Protected>
-          }
+  let detailContent: ReactNode = null
+  if (userId && !detail.isMissing) {
+    if (selected) {
+      detailContent = (
+        <UserPanel
+          user={selected}
+          actions={permissions.actionsFor(selected)}
+          now={now}
+          familyHref={hasPermission('families.read') ? familyLinkFor(selected) : null}
+          resend={resendState(selected)}
+          enabling={enable.isPending && enable.variables?.id === selected.id}
+          onClose={closeDetail}
+          onEdit={(user) => openParams({ [USER_PARAMS.edit]: user.id })}
+          onDisable={openDisable}
+          onEnable={(user) => enable.mutate(user)}
+          onResend={(user) => resend.mutate(user)}
+          onErase={openErase}
         />
+      )
+    } else if (detail.isLoading) {
+      detailContent = <DetailLoading label={USER_DETAIL_LABEL} onClose={closeDetail} />
+    } else if (detail.error) {
+      detailContent = <DetailFailure label={USER_DETAIL_LABEL} error={detail.error} onRetry={detail.refetch} onClose={closeDetail} />
+    }
+  }
 
-      {/* Stats Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        {/* Total */}
-        <div className="bg-white dark:bg-zinc-800 rounded-lg p-4 border border-zinc-200 dark:border-zinc-700">
-          <div className="flex items-center gap-3 mb-2">
-            <UserGroupIcon className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
-            <div className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
-              Total de Usuarios
-            </div>
-          </div>
-          <div className="text-3xl font-bold text-zinc-900 dark:text-zinc-100">
-            {stats.total}
-          </div>
-        </div>
-
-        {/* Confirmed */}
-        <div className="bg-white dark:bg-zinc-800 rounded-lg p-4 border border-zinc-200 dark:border-zinc-700">
-          <div className="flex items-center gap-3 mb-2">
-            <CheckCircleIcon className="w-6 h-6 text-lime-600 dark:text-lime-400" />
-            <div className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
-              Usuarios Confirmados
-            </div>
-          </div>
-          <div className="text-3xl font-bold text-lime-600 dark:text-lime-400">
-            {stats.confirmed}
-          </div>
-          <div className="text-xs text-zinc-500 mt-1">
-            {stats.total > 0
-              ? `${Math.round((stats.confirmed / stats.total) * 100)}% del total`
-              : '0% del total'}
-          </div>
-        </div>
-
-        {/* Pending */}
-        <div className="bg-white dark:bg-zinc-800 rounded-lg p-4 border border-zinc-200 dark:border-zinc-700">
-          <div className="flex items-center gap-3 mb-2">
-            <XCircleIcon className="w-6 h-6 text-amber-600 dark:text-amber-400" />
-            <div className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
-              Pendientes de Confirmar
-            </div>
-          </div>
-          <div className="text-3xl font-bold text-amber-600 dark:text-amber-400">
-            {stats.pending}
-          </div>
-          <div className="text-xs text-zinc-500 mt-1">
-            Requieren verificación de email
-          </div>
-        </div>
-
-        {/* With Roles */}
-        <div className="bg-white dark:bg-zinc-800 rounded-lg p-4 border border-zinc-200 dark:border-zinc-700">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-6 h-6 text-sky-600 dark:text-sky-400">
-              <svg
-                fill="none"
-                viewBox="0 0 24 24"
-                strokeWidth={1.5}
-                stroke="currentColor"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285Z"
-                />
-              </svg>
-            </div>
-            <div className="text-sm font-medium text-zinc-600 dark:text-zinc-400">
-              Con Roles Asignados
-            </div>
-          </div>
-          <div className="text-3xl font-bold text-sky-600 dark:text-sky-400">
-            {stats.withRoles}
-          </div>
-          <div className="text-xs text-zinc-500 mt-1">
-            {stats.total > 0
-              ? `${Math.round((stats.withRoles / stats.total) * 100)}% del total`
-              : '0% del total'}
-          </div>
-        </div>
-      </div>
-
-      {/* Table */}
-      <div className="rounded-lg bg-white dark:bg-zinc-900 shadow-sm ring-1 ring-zinc-950/5 dark:ring-white/10 p-6">
-        <UserTable users={users} onEdit={handleEdit} />
-      </div>
-    </div>
-
-      {/* Dialog for Create/Edit */}
-      <Dialog open={isDialogOpen} onClose={handleCloseDialog} size="2xl">
-        <DialogTitle>
-          {selectedUser ? 'Editar Usuario' : 'Nuevo Usuario'}
-        </DialogTitle>
-        <DialogDescription>
-          {selectedUser
-            ? 'Modifica la información del usuario. La contraseña no se puede cambiar desde aquí.'
-            : 'Completa el formulario para registrar un nuevo usuario en el sistema'}
-        </DialogDescription>
-        <DialogBody>
-          <UserForm user={selectedUser || undefined} onSuccess={handleCloseDialog} />
-        </DialogBody>
-      </Dialog>
+  const headerActions = (
+    <>
+      {isDesktop ? <TraceSearch value={search} onChange={setSearch} label={SEARCH_LABEL} className="lg:w-80" /> : null}
+      {isDesktop ? null : (
+        <button
+          type="button"
+          aria-label="Buscar usuario"
+          aria-expanded={searchOpen || search !== ''}
+          onClick={() => setSearchOpen((open) => !open)}
+          className="flex size-11 items-center justify-center rounded-xl text-fg transition-[background-color,scale] duration-150 ease-(--ease-out) active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent pointer-fine:hover:bg-surface-2 motion-reduce:transition-none motion-reduce:active:scale-100"
+        >
+          <MagnifyingGlassIcon aria-hidden="true" className="size-5" />
+        </button>
+      )}
+      {canCreate ? (
+        <Button color="brand" aria-label="Nuevo usuario" className={BRAND_BUTTON_FIT} onClick={openCreate}>
+          <PlusIcon aria-hidden="true" className="size-[18px]" />
+          <span aria-hidden="true" className="lg:hidden">
+            Nuevo
+          </span>
+          <span aria-hidden="true" className="max-lg:hidden">
+            Nuevo usuario
+          </span>
+        </Button>
+      ) : null}
     </>
+  )
+
+  return (
+    <div>
+      <ModuleHeader title="Usuarios" actions={headerActions} />
+
+      <div className="flex flex-col gap-5 lg:gap-[22px]">
+        {!isDesktop && (searchOpen || search !== '') ? <TraceSearch value={search} onChange={setSearch} label={SEARCH_LABEL} className="w-full" /> : null}
+
+        <UserFilterBar filters={filters} counts={list.counts} roles={permissions.roles} onChange={changeFilters} />
+
+        <ListDetailLayout list={content} detail={detailContent} placeholder="Elige una persona para ver su detalle." isDesktop={isDesktop} />
+      </div>
+
+      <UserFormSheet target={formTarget} onClose={closeForm} onSaved={handleSaved} onViewExisting={handleViewExisting} />
+      <UserDisableSheet
+        user={disableTarget}
+        busy={disable.isPending}
+        error={disable.isError ? disable.error.message : null}
+        onConfirm={(user) => disable.mutate(user, { onSuccess: () => setDisableTarget(null) })}
+        onClose={() => setDisableTarget(null)}
+      />
+      <UserEraseSheet
+        user={eraseTarget}
+        busy={erase.isPending}
+        error={erase.isError ? erase.error.message : null}
+        onConfirm={(user) => erase.mutate(user, { onSuccess: () => setEraseTarget(null) })}
+        onClose={() => setEraseTarget(null)}
+      />
+    </div>
   )
 }

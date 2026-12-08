@@ -40,7 +40,7 @@ function sessionUser(...permissions: string[]) {
     name: 'Ana',
     email: 'ana@example.com',
     phone: null,
-    confirmed: true,
+    emailVerified: true,
     createdAt: now,
     updatedAt: now,
     deletedAt: null,

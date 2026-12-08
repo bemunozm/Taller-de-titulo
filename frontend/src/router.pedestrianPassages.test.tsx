@@ -28,7 +28,7 @@ const axiosMock = vi.hoisted(() => {
           name: 'Persona de prueba',
           email: 'prueba@example.cl',
           phone: null,
-          confirmed: true,
+          emailVerified: true,
           createdAt: stamp,
           updatedAt: stamp,
           deletedAt: null,

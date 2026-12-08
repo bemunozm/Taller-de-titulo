@@ -1,5 +1,9 @@
-import { IsBoolean, IsEmail, IsNotEmpty, IsNumber, IsOptional, IsString, MaxLength } from "class-validator";
+import { IsBoolean, IsEmail, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min } from "class-validator";
 import { ApiProperty } from '@nestjs/swagger';
+
+/** Rango de edad válido (el formulario del front ya lo exige). */
+export const USER_AGE_MIN = 16;
+export const USER_AGE_MAX = 100;
 
 export class CreateUserDto {
 
@@ -66,7 +70,9 @@ export class CreateUserDto {
         type: 'integer',
         required: false
     })
-    @IsNumber({}, { message: 'La edad debe ser un número' })
+    @IsInt({ message: 'La edad debe ser un número entero' })
+    @Min(USER_AGE_MIN, { message: `La edad mínima es ${USER_AGE_MIN} años` })
+    @Max(USER_AGE_MAX, { message: `La edad máxima es ${USER_AGE_MAX} años` })
     @IsOptional()
     age?: number;
 

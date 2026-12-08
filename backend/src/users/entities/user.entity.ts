@@ -109,6 +109,28 @@ export class User {
   @Column({ type: 'timestamptz', nullable: true })
   anonymizedAt: Date | null;
 
+  /**
+   * Quién deshabilitó la cuenta (`null` si está habilitada o si se deshabilitó
+   * antes de esta columna). Sin FK: dato de trazabilidad que no debe impedir
+   * borrar al usuario; se limpia al habilitarla de nuevo.
+   */
+  @Column({ type: 'uuid', nullable: true })
+  deletedById: string | null;
+
+  /**
+   * Último correo de activación enviado a una cuenta creada por un
+   * administrador (alta o reenvío). `null` si nunca se envió con éxito.
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  activationEmailSentAt: Date | null;
+
+  /**
+   * Cuándo la persona definió su contraseña y activó la cuenta. `null` en las
+   * cuentas activadas antes de existir esta columna (no se puede reconstruir).
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  activatedAt: Date | null;
+
   @ManyToMany(() => Role, (role) => role.users, { eager: true })
   @JoinTable()
   roles: Role[];
@@ -132,10 +154,39 @@ export class User {
     > & { profilePictureKey: string | null };
     delete rest.profilePicture;
     delete rest.image;
+    const status = userStatusOf(this);
     return {
       ...rest,
       hasProfilePicture:
         typeof profilePictureKey === 'string' && profilePictureKey.length > 0,
+      // Solo con los campos de los que se deriva cargados (una entidad
+      // parcial no debe aparecer como `pending` por falta de `emailVerified`).
+      ...(status === null ? {} : { status }),
     };
   }
+}
+
+/**
+ * Estado derivado de una cuenta (el que muestran el listado y el detalle):
+ *  - `anonymized`: `anonymizedAt` (Ley 21.719; sin identidad, no se rehabilita);
+ *  - `disabled`: `deletedAt` (baja lógica; se anonimiza tras el plazo de retención);
+ *  - `active`: correo verificado (la persona ya definió su contraseña);
+ *  - `pending`: creada por un administrador, aún sin activar.
+ */
+export type UserStatus = 'active' | 'pending' | 'disabled' | 'anonymized';
+
+/** `null` si la entidad no trae `emailVerified` (carga parcial). */
+export function userStatusOf(
+  user: Pick<User, 'emailVerified' | 'deletedAt' | 'anonymizedAt'>,
+): UserStatus | null {
+  if (user.anonymizedAt) {
+    return 'anonymized';
+  }
+  if (user.deletedAt) {
+    return 'disabled';
+  }
+  if (typeof user.emailVerified !== 'boolean') {
+    return null;
+  }
+  return user.emailVerified ? 'active' : 'pending';
 }

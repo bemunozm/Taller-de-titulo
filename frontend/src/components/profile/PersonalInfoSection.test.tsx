@@ -24,7 +24,7 @@ const ME: User = {
   email: 'ana@example.com',
   phone: '+56911111111',
   age: 30,
-  confirmed: true,
+  emailVerified: true,
   createdAt: new Date('2026-10-01T00:00:00Z'),
   updatedAt: new Date('2026-10-01T00:00:00Z'),
   deletedAt: null,

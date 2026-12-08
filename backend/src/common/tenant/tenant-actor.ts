@@ -109,6 +109,14 @@ export function canViewWholeCondominium(
   );
 }
 
+/** ¿El actor tiene el permiso `name`? El super-admin (plataforma) los tiene todos. */
+export function hasActorPermission(
+  actor: Pick<TenantActor, 'isSuperAdmin' | 'permissionNames'>,
+  name: string,
+): boolean {
+  return actor.isSuperAdmin || actor.permissionNames.has(name);
+}
+
 /**
  * Alcance por familia de un actor SIN `condominium.view-all` (Fase 4 · P5.C,
  * reemplaza al `UserFilterInterceptor`, que decidía por nombre de rol): solo

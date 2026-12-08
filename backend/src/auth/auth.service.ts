@@ -246,7 +246,15 @@ export class AuthService {
    * simula el trabajo y responde igual en ambos casos.
    */
   async forgotPassword(forgotPasswordDto: ForgotPasswordDto) {
+    const message =
+      'Si el correo existe en nuestro sistema, revisa tu email para restablecer tu contraseña de forma segura.';
     try {
+      // Una cuenta deshabilitada o anonimizada no recibe el correo, pero la
+      // respuesta es la MISMA (sin enumeración): better-auth no conoce la baja
+      // lógica y le enviaría un enlace que no debe poder usar.
+      if (await this.isDisabledAccountEmail(forgotPasswordDto.email)) {
+        return message;
+      }
       await this.betterAuthService.api.requestPasswordReset({
         body: {
           email: forgotPasswordDto.email,
@@ -254,7 +262,7 @@ export class AuthService {
         },
       });
 
-      return 'Si el correo existe en nuestro sistema, revisa tu email para restablecer tu contraseña de forma segura.';
+      return message;
     } catch (error) {
       this.logger.error(
         'Error al solicitar el reset de contraseña',
@@ -264,6 +272,18 @@ export class AuthService {
         'Error al procesar recuperación de password',
       );
     }
+  }
+
+  /** ¿El correo es el de una cuenta con baja lógica (deshabilitada o anonimizada)? */
+  private async isDisabledAccountEmail(email: string): Promise<boolean> {
+    const user = await this.userRepository.findOne({
+      // better-auth guarda y busca el correo en minúsculas.
+      where: { email: email.trim().toLowerCase() },
+      withDeleted: true,
+      loadEagerRelations: false,
+      select: { id: true, deletedAt: true },
+    });
+    return Boolean(user?.deletedAt);
   }
 
   /**
@@ -321,6 +341,20 @@ export class AuthService {
       }
       const userId = verificationRows[0].value;
 
+      // Una cuenta deshabilitada (o anonimizada) no cambia su contraseña ni se
+      // marca activada con un enlace anterior a la baja: se trata como un
+      // token inválido (no revela el estado de la cuenta). Al deshabilitar se
+      // borran estos tokens; esta guarda cubre uno emitido en medio.
+      const owner = await this.userRepository.findOne({
+        where: { id: userId },
+        withDeleted: true,
+        loadEagerRelations: false,
+        select: { id: true, deletedAt: true },
+      });
+      if (!owner || owner.deletedAt) {
+        throw new NotFoundException('Token no válido');
+      }
+
       try {
         await this.betterAuthService.api.resetPassword({
           body: { newPassword: password, token },
@@ -338,7 +372,7 @@ export class AuthService {
 
       await this.userRepository.update(
         { id: userId, emailVerified: false },
-        { emailVerified: true },
+        { emailVerified: true, activatedAt: new Date() },
       );
 
       return '¡Contraseña actualizada exitosamente! Ya puedes iniciar sesión con tu nueva contraseña.';

@@ -17,10 +17,12 @@ const TAB_CLASS =
 interface TabLinkProps {
   item: Pick<NavItem, 'label' | 'to' | 'icon'>
   pathname: string
+  /** Destinos de las demás pestañas de la barra: la ruta más específica es la única activa. */
+  siblings: ReadonlyArray<string>
 }
 
-function TabLink({ item, pathname }: TabLinkProps) {
-  const active = isNavItemActive(item.to, pathname)
+function TabLink({ item, pathname, siblings }: TabLinkProps) {
+  const active = isNavItemActive(item.to, pathname, siblings)
   return (
     <Link
       to={item.to}
@@ -41,6 +43,7 @@ export function MobileTabBar({ onOpenAccess }: MobileTabBarProps) {
   const { data: user } = useAuth()
   const { pathname } = useLocation()
   const { home, sides, center } = selectTabBar(user)
+  const tabPaths = [home?.to, sides[0]?.to, sides[1]?.to, MORE_PATH].filter((path): path is string => path !== undefined)
 
   return (
     <nav
@@ -48,8 +51,8 @@ export function MobileTabBar({ onOpenAccess }: MobileTabBarProps) {
       className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-surface pb-[env(safe-area-inset-bottom)] lg:hidden"
     >
       <div className="grid h-[76px] grid-cols-5 items-center">
-        {home ? <TabLink item={home} pathname={pathname} /> : <span aria-hidden="true" />}
-        {sides[0] ? <TabLink item={sides[0]} pathname={pathname} /> : <span aria-hidden="true" />}
+        {home ? <TabLink item={home} pathname={pathname} siblings={tabPaths} /> : <span aria-hidden="true" />}
+        {sides[0] ? <TabLink item={sides[0]} pathname={pathname} siblings={tabPaths} /> : <span aria-hidden="true" />}
 
         {center.kind === 'open' ? (
           <button
@@ -72,8 +75,8 @@ export function MobileTabBar({ onOpenAccess }: MobileTabBarProps) {
           </Link>
         )}
 
-        {sides[1] ? <TabLink item={sides[1]} pathname={pathname} /> : <span aria-hidden="true" />}
-        <TabLink item={{ label: 'Más', to: MORE_PATH, icon: Bars3Icon }} pathname={pathname} />
+        {sides[1] ? <TabLink item={sides[1]} pathname={pathname} siblings={tabPaths} /> : <span aria-hidden="true" />}
+        <TabLink item={{ label: 'Más', to: MORE_PATH, icon: Bars3Icon }} pathname={pathname} siblings={tabPaths} />
       </div>
     </nav>
   )

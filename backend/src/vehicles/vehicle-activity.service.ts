@@ -213,8 +213,8 @@ export class VehicleActivityService {
     >(
       `SELECT u."id" AS "userId", un."identifier" AS "household"
            FROM "user" u
-          INNER JOIN "families" f ON f."id" = u."familyId"
-          INNER JOIN "units" un ON un."id" = f."unit_id"
+          INNER JOIN "families" f ON f."id" = u."familyId" AND f."deletedAt" IS NULL
+          INNER JOIN "units" un ON un."id" = f."unit_id" AND un."deletedAt" IS NULL
           WHERE u."id" = ANY($1::uuid[])`,
       [ownerIds],
     );

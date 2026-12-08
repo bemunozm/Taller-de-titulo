@@ -13,7 +13,10 @@ import { AuthService } from './auth.service';
 import { UsersService } from '../users/users.service';
 import { StorageService } from '../storage/storage.service';
 import { MediaService } from '../storage/media.service';
-import { createMockRepository } from '../test-utils/mock-repository';
+import {
+  createMockRepository,
+  type MockRepository,
+} from '../test-utils/mock-repository';
 import { ConfirmAccountDto } from './dto/confirm-account.dto';
 import { RequestConfirmationCodeDto } from './dto/request-confirmation-code.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
@@ -57,6 +60,8 @@ describe('AuthService', () => {
   const findByEmail = jest.fn();
   const findOne = jest.fn();
   let service: AuthService;
+  let userRepository: MockRepository<User>;
+  const managerQuery = jest.fn();
 
   const mockUser: Partial<User> = {
     id: '1',
@@ -90,6 +95,8 @@ describe('AuthService', () => {
     }).compile();
 
     service = module.get<AuthService>(AuthService);
+    userRepository = module.get<MockRepository<User>>(getRepositoryToken(User));
+    Object.assign(userRepository, { manager: { query: managerQuery } });
     jest.clearAllMocks();
   });
 
@@ -181,8 +188,97 @@ describe('AuthService', () => {
     });
   });
 
+  describe('updatePasswordWithToken', () => {
+    const dto = { token: 'tok-1', password: 'Nueva-clave-1' };
+    const resetPassword = jest.fn();
+
+    beforeEach(() => {
+      Object.assign(betterAuth.api, { resetPassword });
+      resetPassword.mockResolvedValue({ status: true });
+      managerQuery.mockResolvedValue([{ value: 'u-1' }]);
+    });
+
+    it('cuenta pendiente: cambia la clave y la marca activada (flujo normal de activación)', async () => {
+      userRepository.findOne.mockResolvedValue({ id: 'u-1', deletedAt: null });
+      userRepository.update.mockResolvedValue({ affected: 1 });
+
+      await service.updatePasswordWithToken(dto);
+
+      expect(resetPassword).toHaveBeenCalledWith({
+        body: { newPassword: dto.password, token: dto.token },
+      });
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'u-1', emailVerified: false },
+        { emailVerified: true, activatedAt: expect.any(Date) as Date },
+      );
+    });
+
+    it('cuenta deshabilitada: 404 "Token no válido", no cambia la clave ni marca activada ni verificada', async () => {
+      userRepository.findOne.mockResolvedValue({
+        id: 'u-1',
+        deletedAt: new Date(),
+      });
+
+      await expect(service.updatePasswordWithToken(dto)).rejects.toThrow(
+        new NotFoundException('Token no válido'),
+      );
+      expect(resetPassword).not.toHaveBeenCalled();
+      expect(userRepository.update).not.toHaveBeenCalled();
+      expect(
+        (userRepository.findOne.mock.calls[0] as [{ withDeleted: boolean }])[0]
+          .withDeleted,
+      ).toBe(true);
+    });
+
+    it('token de un usuario que ya no existe: 404', async () => {
+      userRepository.findOne.mockResolvedValue(null);
+
+      await expect(service.updatePasswordWithToken(dto)).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(resetPassword).not.toHaveBeenCalled();
+    });
+  });
+
   describe('forgotPassword', () => {
     const dto: ForgotPasswordDto = { email: 'test@example.com' };
+
+    it('cuenta deshabilitada: NO se envía el correo y la respuesta externa es la misma', async () => {
+      betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });
+      userRepository.findOne.mockResolvedValueOnce(null);
+      const unknown = await service.forgotPassword(dto);
+      userRepository.findOne.mockResolvedValueOnce({
+        id: 'u-1',
+        deletedAt: new Date(),
+      });
+      betterAuth.api.requestPasswordReset.mockClear();
+
+      const disabled = await service.forgotPassword({
+        email: ' Test@Example.COM ',
+      });
+
+      expect(betterAuth.api.requestPasswordReset).not.toHaveBeenCalled();
+      expect(disabled).toBe(unknown);
+      const [lookup] = userRepository.findOne.mock.calls[1] as [
+        { where: { email: string }; withDeleted: boolean },
+      ];
+      expect(lookup.where.email).toBe('test@example.com');
+      expect(lookup.withDeleted).toBe(true);
+    });
+
+    it('cuenta habilitada o inexistente: se pide el restablecimiento como siempre', async () => {
+      betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });
+      userRepository.findOne.mockResolvedValueOnce({
+        id: 'u-1',
+        deletedAt: null,
+      });
+
+      await service.forgotPassword(dto);
+      userRepository.findOne.mockResolvedValueOnce(null);
+      await service.forgotPassword(dto);
+
+      expect(betterAuth.api.requestPasswordReset).toHaveBeenCalledTimes(2);
+    });
 
     it('should request the password reset through better-auth without checking the user', async () => {
       betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });

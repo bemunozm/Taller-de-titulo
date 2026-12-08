@@ -105,7 +105,7 @@ const NAV_DEFINITIONS: ReadonlyArray<NavItemDefinition> = [
   {
     id: 'families',
     label: 'Familias',
-    to: '/families',
+    to: '/settings/families',
     icon: HomeModernIcon,
     placement: 'secondary',
     requires: { permission: 'families.read', anyRole: STAFF_ROLES },
@@ -153,7 +153,16 @@ export function visibleNavItems(user: AccessUser | null | undefined): NavItem[] 
   return [home, ...rest]
 }
 
-/** ¿`pathname` está dentro de la sección `to`? (`/settings/users` cuenta para `/settings`). */
-export function isNavItemActive(to: string, pathname: string): boolean {
+function isInsideSection(to: string, pathname: string): boolean {
   return pathname === to || pathname.startsWith(`${to}/`)
+}
+
+/**
+ * ¿`pathname` está dentro de la sección `to`? (`/settings/users` cuenta para `/settings`). `siblings` son los
+ * destinos de las demás entradas que se muestran junto a esta: si alguna coincide con una ruta más específica
+ * (`/settings/families` frente a `/settings`), gana la más larga y solo esa queda activa.
+ */
+export function isNavItemActive(to: string, pathname: string, siblings: ReadonlyArray<string> = []): boolean {
+  if (!isInsideSection(to, pathname)) return false
+  return !siblings.some((other) => other.length > to.length && isInsideSection(other, pathname))
 }

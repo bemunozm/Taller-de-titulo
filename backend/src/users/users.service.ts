@@ -5,7 +5,9 @@ import {
   ConflictException,
   ForbiddenException,
   HttpException,
+  HttpStatus,
   InternalServerErrorException,
+  ServiceUnavailableException,
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -33,7 +35,6 @@ import {
   type AssignableRole,
   type PolicyTarget,
 } from '../roles/role-assignment.policy';
-import { isForeignKeyViolation } from '../common/utils/unique-violation.util';
 import { canSeeUserDetail } from './user-summary';
 import {
   userFieldConflict,
@@ -107,6 +108,9 @@ export const ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED =
 
 export const ANONYMIZED_USER_CANNOT_BE_ENABLED =
   'La cuenta fue anonimizada (Ley 21.719) y no se puede volver a habilitar: crea una cuenta nueva';
+
+/** Espera mínima entre dos correos de activación a la misma cuenta. */
+export const ACTIVATION_RESEND_COOLDOWN_MS = 60_000;
 
 /** Usuario completo o su proyección mínima, según el actor. */
 export type UserView = User | UserDirectoryEntry;
@@ -192,6 +196,22 @@ export class UsersService {
     createAccountByAdminDto: CreateAccountByAdminDto,
     actor: TenantActor,
   ): Promise<User> {
+    const { user } = await this.createAccountByAdminWithStatus(
+      createAccountByAdminDto,
+      actor,
+    );
+    return user;
+  }
+
+  /**
+   * Igual que `createAccountByAdmin`, pero dice si el correo de activación
+   * salió: la cuenta se crea aunque el envío falle (`activationEmailSent:
+   * false`; se reenvía con `POST /users/:id/resend-activation`).
+   */
+  async createAccountByAdminWithStatus(
+    createAccountByAdminDto: CreateAccountByAdminDto,
+    actor: TenantActor,
+  ): Promise<{ user: User; activationEmailSent: boolean }> {
     try {
       const {
         organizationId: requestedOrganizationId,
@@ -220,8 +240,8 @@ export class UsersService {
       if (organizationId) {
         await this.addMembershipOrDiscard(savedUser, organizationId);
       }
-      await this.sendActivationEmail(savedUser);
-      return savedUser;
+      const activationEmailSent = await this.sendActivationEmail(savedUser);
+      return { user: savedUser, activationEmailSent };
     } catch (error) {
       if (error instanceof HttpException) {
         throw error;
@@ -299,7 +319,9 @@ export class UsersService {
    * todavía) y manda el copy de bienvenida. No lanza: un fallo de envío no
    * aborta el alta (el usuario puede usar "olvidé mi contraseña").
    */
-  async sendActivationEmail(user: Pick<User, 'email'>): Promise<void> {
+  async sendActivationEmail(
+    user: Pick<User, 'email'> & { id?: string },
+  ): Promise<boolean> {
     try {
       const frontendUrl =
         this.configService.get<string>('FRONTEND_URL') ||
@@ -315,7 +337,15 @@ export class UsersService {
         'Error al enviar email de activación de cuenta (better-auth)',
         error instanceof Error ? error.stack : String(error),
       );
+      return false;
     }
+    if (user.id) {
+      await this.userRepository.update(
+        { id: user.id },
+        { activationEmailSentAt: new Date() },
+      );
+    }
+    return true;
   }
 
   /** Roles por id con sus permisos; 400 si alguno no existe. */
@@ -648,61 +678,6 @@ export class UsersService {
   }
 
   /**
-   * Borrado definitivo. Corrección P6: ANTES de borrar cierra todas las
-   * sesiones con better-auth, para que el hook de borrado de sesión corte sus
-   * sockets al instante (`revoked`). La FK `session.userId` es `ON DELETE
-   * CASCADE`: si solo se borrara el usuario, Postgres eliminaría las sesiones
-   * sin pasar por el hook y el socket seguiría hasta la revalidación (≤5 min).
-   * Si el borrado falla después (409 por registros asociados), el usuario
-   * sigue existiendo pero tiene que volver a iniciar sesión.
-   */
-  async remove(id: string) {
-    await this.revokeUserSessions(
-      id,
-      'No se pudieron cerrar las sesiones del usuario; no se eliminó. Vuelve a intentarlo.',
-    );
-    // La foto vive en R2, no en la fila: la clave se lee ANTES del DELETE y el
-    // objeto se borra después (si no, quedaría huérfano para siempre).
-    const picture = await this.userRepository.findOne({
-      where: { id },
-      select: { id: true, profilePictureKey: true },
-      withDeleted: true,
-    });
-    try {
-      const result = await this.userRepository.delete(id);
-      if (result.affected === 0) {
-        throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
-      }
-      if (picture?.profilePictureKey) {
-        // Best-effort: la cuenta ya no existe; si R2 falla el objeto queda
-        // huérfano (lifecycle del bucket / limpieza manual) y se registra.
-        await this.discardProfilePictureObject(picture.profilePictureKey);
-      }
-      return result;
-    } catch (error) {
-      if (error instanceof NotFoundException) {
-        throw error;
-      }
-      // Fase 4 · P5.C: un usuario con registros asociados (visitas como
-      // anfitrión, vehículos, auditoría...) no se puede borrar: antes 500.
-      if (isForeignKeyViolation(error)) {
-        throw new ConflictException(
-          'No se puede eliminar el usuario porque tiene registros asociados (visitas, vehículos u otros). Deshabilítalo en su lugar.',
-        );
-      }
-      throw new InternalServerErrorException('Error al eliminar el usuario');
-    }
-  }
-
-  private async discardProfilePictureObject(key: string): Promise<void> {
-    if (!(await this.media.deleteImage(key))) {
-      this.logger.warn(
-        'No se pudo borrar la foto de perfil de una cuenta eliminada: queda huérfana en el almacenamiento',
-      );
-    }
-  }
-
-  /**
    * Deshabilita la cuenta (soft-delete) y cierra TODAS sus sesiones.
    *
    * Corrección P6 (cyber+QA): antes solo hacía el soft-delete; el socket de
@@ -713,7 +688,7 @@ export class UsersService {
    * (la API y el WebSocket rechazan al usuario deshabilitado) y `enable` la
    * cierra igual.
    */
-  async disable(id: string) {
+  async disable(id: string, actorId: string | null = null) {
     let affected: number | undefined;
     try {
       const user = await this.userRepository.findOne({ where: { id } });
@@ -725,6 +700,8 @@ export class UsersService {
       if (result.affected === 0) {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
       }
+      // Quién la deshabilitó ("Deshabilitada el … por …"); se limpia al habilitar.
+      await this.userRepository.update({ id }, { deletedById: actorId });
       affected = result.affected;
     } catch (error) {
       if (error instanceof NotFoundException) {
@@ -735,14 +712,42 @@ export class UsersService {
       );
     }
 
-    await this.revokeUserSessions(
-      id,
-      'El usuario quedó deshabilitado, pero no se pudieron cerrar sus sesiones abiertas. No puede usarlas mientras esté deshabilitado y se cerrarán al volver a habilitarlo.',
-    );
+    try {
+      await this.revokeUserSessions(
+        id,
+        'El usuario quedó deshabilitado, pero no se pudieron cerrar sus sesiones abiertas. No puede usarlas mientras esté deshabilitado y se cerrarán al volver a habilitarlo.',
+      );
+    } finally {
+      // Aunque falle el cierre de sesiones, los enlaces pendientes se invalidan.
+      await this.purgePendingResetTokens(id);
+    }
     return {
       message: 'Usuario deshabilitado exitosamente',
       affected,
     };
+  }
+
+  /**
+   * Borra los tokens pendientes de restablecimiento/activación de contraseña
+   * (`verification`, identifier `reset-password:<token>`, `value` = id del
+   * usuario): una cuenta deshabilitada no debe poder activarse ni cambiar su
+   * clave con un enlace enviado antes de la baja. Al habilitarla se pide uno
+   * nuevo (`resend-activation` / "olvidé mi contraseña"). Un fallo se registra
+   * (la cuenta ya está deshabilitada y `updatePasswordWithToken` rechaza el
+   * token de una cuenta con baja).
+   */
+  private async purgePendingResetTokens(userId: string): Promise<void> {
+    try {
+      await this.userRepository.manager.query(
+        `DELETE FROM "verification" WHERE "value" = $1 AND "identifier" LIKE 'reset-password:%'`,
+        [userId],
+      );
+    } catch (error) {
+      this.logger.error(
+        `No se pudieron borrar los tokens de restablecimiento pendientes de ${userId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
   }
 
   async enable(id: string) {
@@ -780,6 +785,7 @@ export class UsersService {
       if (result.affected === 0) {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
       }
+      await this.userRepository.update({ id }, { deletedById: null });
       return {
         message: 'Usuario habilitado exitosamente',
         affected: result.affected,
@@ -1169,18 +1175,72 @@ export class UsersService {
     return updated;
   }
 
-  /** `DELETE /users/:id` (borrado definitivo). */
+  /**
+   * `DELETE /users/:id`: ya NO borra la fila. Es la misma baja lógica que
+   * `PATCH /users/:id/disable` (una sola implementación): la cuenta queda
+   * deshabilitada, sin sesiones, y se puede habilitar de nuevo hasta que la
+   * retención la anonimice (RETENTION_DISABLED_USERS_DAYS).
+   */
   async removeForActor(id: string, actor: TenantActor) {
-    await this.assertVisibleToActor(id, actor);
-    await this.assertCanDeactivate(id, actor, 'eliminar');
-    return this.remove(id);
+    return this.disableForActor(id, actor);
   }
 
   /** `PATCH /users/:id/disable`. */
   async disableForActor(id: string, actor: TenantActor) {
     await this.assertVisibleToActor(id, actor);
     await this.assertCanDeactivate(id, actor, 'deshabilitar');
-    return this.disable(id);
+    return this.disable(id, actor.userId);
+  }
+
+  /**
+   * `POST /users/:id/resend-activation`: reenvía el correo de activación de
+   * una cuenta `pending` (creada por un administrador y sin activar). Mismo
+   * alcance y jerarquía que habilitar. 409 si la cuenta ya está activa o está
+   * deshabilitada; 429 si el último envío fue hace menos de 60 s; 503 si
+   * better-auth no pudo enviarlo. Guarda `activationEmailSentAt`.
+   */
+  async resendActivationForActor(
+    id: string,
+    actor: TenantActor,
+  ): Promise<{
+    message: string;
+    activationEmailSent: true;
+    activationEmailSentAt: Date;
+  }> {
+    await this.assertVisibleToActor(id, actor);
+    await this.assertNotPlatformAccount(id, actor, 'reenviar la activación de');
+    const user = await this.userRepository.findOne({
+      where: { id },
+      withDeleted: true,
+    });
+    if (!user) {
+      throw userNotFound(id);
+    }
+    if (user.anonymizedAt || user.deletedAt) {
+      throw new ConflictException(
+        'La cuenta está deshabilitada: habilítala antes de reenviar la activación',
+      );
+    }
+    if (user.emailVerified) {
+      throw new ConflictException('La cuenta ya está activa');
+    }
+    const lastSent = user.activationEmailSentAt?.getTime() ?? 0;
+    if (Date.now() - lastSent < ACTIVATION_RESEND_COOLDOWN_MS) {
+      throw new HttpException(
+        'Ya se envió un correo de activación hace instantes. Espera un minuto antes de reenviarlo.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (!(await this.sendActivationEmail(user))) {
+      throw new ServiceUnavailableException(
+        'No se pudo enviar el correo de activación. Inténtalo de nuevo en unos minutos.',
+      );
+    }
+    return {
+      message: 'Correo de activación enviado',
+      activationEmailSent: true,
+      activationEmailSentAt: new Date(),
+    };
   }
 
   /** `PATCH /users/:id/enable`. */
