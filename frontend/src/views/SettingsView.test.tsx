@@ -23,8 +23,8 @@ vi.mock('@/hooks/usePermissions', () => ({
 const api = vi.hoisted(() => ({
   listCameras: vi.fn(),
   getCamerasStatus: vi.fn(),
-  getUnitStats: vi.fn(),
-  getFamilies: vi.fn(),
+  listUnits: vi.fn(),
+  listFamilies: vi.fn(),
   getUsers: vi.fn(),
   listRoles: vi.fn(),
   listAnomalies: vi.fn(),
@@ -32,8 +32,8 @@ const api = vi.hoisted(() => ({
   getSystemLogStats: vi.fn(),
 }))
 vi.mock('@/api/CameraAPI', () => ({ listCameras: api.listCameras, getCamerasStatus: api.getCamerasStatus }))
-vi.mock('@/api/UnitAPI', () => ({ getUnitStats: api.getUnitStats }))
-vi.mock('@/api/FamilyAPI', () => ({ getFamilies: api.getFamilies }))
+vi.mock('@/api/UnitAPI', () => ({ listUnits: api.listUnits }))
+vi.mock('@/api/FamilyAPI', () => ({ listFamilies: api.listFamilies }))
 vi.mock('@/api/UserAPI', () => ({ getUsers: api.getUsers }))
 vi.mock('@/api/RoleAPI', () => ({ listRoles: api.listRoles }))
 vi.mock('@/api/DetectionsAPI', () => ({ listAnomalies: api.listAnomalies }))
@@ -49,7 +49,6 @@ const ADMIN_PERMISSIONS = [
   'users.update',
   'families.read',
   'units.read',
-  'units.view-stats',
   'roles.read',
   'audit.read',
   'detections.read',
@@ -77,9 +76,28 @@ beforeEach(() => {
       { id: '2', state: 'idle' },
     ],
   })
-  api.getUnitStats.mockResolvedValue({ total: 64, occupied: 58, available: 5, inactive: 1 })
-  api.getFamilies.mockResolvedValue(new Array(58).fill({}))
-  api.getUsers.mockResolvedValue(new Array(142).fill({}))
+  api.listUnits.mockResolvedValue({
+    items: [],
+    total: 64,
+    counts: { all: 64, occupied: 58, available: 5, inactive: 1, deleted: 0 },
+    page: 1,
+    limit: 1,
+  })
+  api.listFamilies.mockResolvedValue({
+    items: [],
+    total: 58,
+    counts: { all: 58, withUnit: 56, withoutUnit: 2, inactive: 1, deleted: 3 },
+    page: 1,
+    limit: 1,
+  })
+  api.getUsers.mockResolvedValue({
+    items: [],
+    total: 142,
+    counts: { all: 142, active: 128, pending: 9, disabled: 4, anonymized: 1 },
+    page: 1,
+    limit: 1,
+    view: 'detail',
+  })
   api.listRoles.mockResolvedValue(new Array(6).fill({}))
   api.listAnomalies.mockResolvedValue({ items: [], total: 2 })
   api.getAuditStats.mockResolvedValue({ totalLogs: 312 })
@@ -210,7 +228,7 @@ describe('SettingsView: dato real por fila', () => {
   })
 
   it('mientras carga muestra un marcador y no un dato inventado', async () => {
-    api.getFamilies.mockReturnValue(new Promise(() => undefined))
+    api.listFamilies.mockReturnValue(new Promise(() => undefined))
     sessionAs(ADMIN_PERMISSIONS, ADMIN_ROLES)
     renderWithProviders(<SettingsView />)
 
@@ -218,11 +236,11 @@ describe('SettingsView: dato real por fila', () => {
   })
 
   it('si una consulta falla la fila sigue funcionando, sin dato, sin alerta y sin aviso', async () => {
-    api.getFamilies.mockRejectedValue(new Error('boom'))
+    api.listFamilies.mockRejectedValue(new Error('boom'))
     sessionAs(ADMIN_PERMISSIONS, ADMIN_ROLES)
     renderWithProviders(<SettingsView />)
 
-    await waitFor(() => expect(api.getFamilies).toHaveBeenCalled())
+    await waitFor(() => expect(api.listFamilies).toHaveBeenCalled())
     await within(row(/Usuarios/)).findByText('142')
     const families = row(/Familias/)
     expect(families).toHaveAttribute('href', '/settings/families')
@@ -230,12 +248,21 @@ describe('SettingsView: dato real por fila', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
-  it('no pide un dato sin el permiso de su endpoint (Unidades sin units.view-stats)', async () => {
-    sessionAs(ADMIN_PERMISSIONS.filter((permission) => permission !== 'units.view-stats'), ADMIN_ROLES)
+  it('Unidades y Familias leen los conteos del listado con una sola fila (limit=1)', async () => {
+    sessionAs(ADMIN_PERMISSIONS, ADMIN_ROLES)
     renderWithProviders(<SettingsView />)
 
     await within(row(/Familias/)).findByText('58')
-    expect(api.getUnitStats).not.toHaveBeenCalled()
+    expect(api.listUnits).toHaveBeenCalledWith({ limit: 1 })
+    expect(api.listFamilies).toHaveBeenCalledWith({ limit: 1 })
+  })
+
+  it('no pide un dato sin el permiso de su endpoint (Unidades sin units.read)', async () => {
+    sessionAs(ADMIN_PERMISSIONS.filter((permission) => permission !== 'units.read'), ADMIN_ROLES)
+    renderWithProviders(<SettingsView />)
+
+    await within(row(/Familias/)).findByText('58')
+    expect(api.listUnits).not.toHaveBeenCalled()
     expect(api.getSystemLogStats).not.toHaveBeenCalled()
   })
 

@@ -27,6 +27,7 @@ import { AuditLogsTable } from './AuditLogsTable'
 const BACKEND_MODULES = [
   'AUTH', 'USERS', 'ROLES', 'PERMISSIONS', 'FAMILIES', 'CAMERAS', 'STREAMS', 'VISITS',
   'VEHICLES', 'DETECTIONS', 'NOTIFICATIONS', 'DIGITAL_CONCIERGE', 'MEDIAMTX', 'PRIVACY',
+  'UNITS',
 ]
 const BACKEND_ACTIONS = [
   'CREATE', 'READ', 'UPDATE', 'DELETE',
@@ -87,6 +88,12 @@ describe('AuditLogsTable', () => {
     expect(screen.getByText('Sistema')).toBeInTheDocument()
   })
 
+  it('muestra el módulo Unidades con su etiqueta en español', () => {
+    renderWithProviders(<AuditLogsTable logs={[makeLog({ module: AuditModule.UNITS, action: AuditAction.CREATE })]} />)
+
+    expect(screen.getByText('Unidades')).toBeInTheDocument()
+  })
+
   it('no muestra el email marcador de una cuenta anonimizada', () => {
     renderWithProviders(
       <AuditLogsTable
@@ -110,6 +117,7 @@ describe('AuditLogsTable', () => {
 
     const [moduleSelect, actionSelect] = screen.getAllByRole('combobox')
     expect(within(moduleSelect).getByRole('option', { name: 'Privacidad' })).toHaveValue('PRIVACY')
+    expect(within(moduleSelect).getByRole('option', { name: 'Unidades' })).toHaveValue('UNITS')
     for (const action of ['DATA_EXPORT', 'DATA_ERASURE', 'RETENTION_SWEEP'] as const) {
       expect(within(actionSelect).getByRole('option', { name: AUDIT_ACTION_LABELS[action] })).toHaveValue(action)
     }

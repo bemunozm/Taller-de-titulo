@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { isValidChileanId, isValidRUT } from '@/helpers/index'
+import { isValidChileanId } from '@/helpers/index'
 
 // Define el esquema de un permiso
 // Sirve para validar los datos de un permiso antes de enviarlos al servidor o de mostrarlos en la aplicación
@@ -118,7 +118,10 @@ export const userSchema = z.object({
     // La foto se pide a `GET /users/:id/profile-picture` solo si este flag es `true`
     // (contracts/media-storage.json); el campo antiguo `profilePicture` (URL) se ignora.
     hasProfilePicture: z.boolean().optional().catch(undefined),
-    confirmed: z.boolean().default(false),
+    /** Correo verificado (el dato real del servidor; `confirmed` no existe). */
+    emailVerified: z.boolean().optional().catch(undefined),
+    /** Estado de la cuenta; los resúmenes mínimos (sin `users.update`) no lo traen. */
+    status: z.enum(['active', 'pending', 'disabled', 'anonymized']).optional().catch(undefined),
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),
     deletedAt: z.string().transform((date) => new Date(date)).nullable(),
@@ -154,9 +157,12 @@ export interface UserUpdateData {
     name?: string
     email?: string
     rut?: string
-    phone?: string
+    /** `null` vacía el teléfono. */
+    phone?: string | null
+    /** `null` vacía la edad (16..100). */
     age?: number | null
     roleIds?: string[]
+    /** `null` quita la familia. */
     familyId?: string | null
 }
 export type UserLoginData = Pick<User, 'email' | 'password'>
@@ -198,23 +204,7 @@ export interface CondominiumOption {
 // Un <select> sin elección envía '': se acepta aquí y se limpia al enviar.
 export const optionalUuidField = z.union([z.literal(''), z.string().uuid()]).optional()
 
-// User Admin Form Data - Para creación de cuentas por admin
-export const userAdminFormSchema = z.object({
-    name: z.string().min(1, 'El nombre es obligatorio').max(100, 'El nombre no puede exceder 100 caracteres'),
-    email: z.string().email('Correo electrónico inválido'),
-    rut: z.string().min(1, 'El RUT es obligatorio').refine(
-        (val) => isValidRUT(val),
-        { message: 'Ingrese un RUT válido (Ej: 12345678-9)' }
-    ),
-    phone: z.string().max(15).optional(),
-    age: z.number().int().min(16, 'La edad mínima es 16 años').max(100, 'La edad máxima es 100 años').optional(),
-    roleIds: z.array(z.string().uuid()).min(1, 'Debe seleccionar al menos un rol'),
-    familyId: optionalUuidField,
-    // Solo lo usa el super-admin (el backend responde 403 a cualquier otro).
-    organizationId: optionalUuidField,
-})
-
-export type UserAdminFormData = z.infer<typeof userAdminFormSchema>
+// El formulario de alta/edición de usuarios vive en `@/helpers/userForm` (esquema y valores).
 
 /** Body de `POST /users/create-by-admin`. */
 export interface CreateUserByAdminPayload {
@@ -563,142 +553,35 @@ export const notificationSchema = z.object({
 
 export type AppNotification = z.infer<typeof notificationSchema>
 
-// Family schemas and types
+// Unidades y familias del condominio: ver ./unitsFamilies
+export * from './unitsFamilies'
 
-// Unit Schema
-export const unitSchema = z.object({
+// Familia embebida en una visita (con la unidad que muestra la lista de visitas).
+const visitUnitSchema = z.object({
     id: z.string().uuid(),
     organizationId: organizationIdSchema,
     block: z.string().max(16).nullable().optional(),
     number: z.string().max(16),
-    identifier: z.string().max(32),
+    identifier: z.string().max(40),
     floor: z.number().int().nullable().optional(),
-    type: z.string().max(32).nullable().optional(),
+    type: z.string().max(50).nullable().optional(),
     active: z.boolean().default(true),
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),
 })
 
-export type Unit = z.infer<typeof unitSchema>
-
-export const createUnitSchema = z.object({
-    block: z.string().max(16).optional(),
-    number: z.string().min(1, 'El número es requerido').max(16),
-    floor: z.number().int().optional().nullable().transform((val) => val ?? undefined),
-    type: z.string().max(32).optional(),
-    active: z.boolean().default(true).optional(),
-})
-
-export type CreateUnitFormData = z.infer<typeof createUnitSchema>
-export type UpdateUnitFormData = Partial<CreateUnitFormData>
-/** Body de `POST /units` (el super-admin indica el condominio). */
-export type CreateUnitPayload = CreateUnitFormData & OrganizationScoped
-
-export const createBulkUnitsSchema = z.object({
-    block: z.string().max(16).optional(),
-    numberFrom: z.number().int().min(1, 'El número inicial debe ser mayor a 0'),
-    numberTo: z.number().int().min(1, 'El número final debe ser mayor a 0'),
-    floor: z.number().int().optional(),
-    type: z.string().max(32).optional(),
-    active: z.boolean().default(true).optional(),
-    // Solo el super-admin (ver OrganizationScoped); se limpia al enviar.
-    organizationId: optionalUuidField,
-}).refine(data => data.numberFrom <= data.numberTo, {
-    message: 'El número inicial debe ser menor o igual al número final',
-    path: ['numberFrom'],
-})
-
-export type CreateBulkUnitsFormData = z.infer<typeof createBulkUnitsSchema>
-/** Body de `POST /units/bulk`. */
-export type CreateBulkUnitsPayload = Omit<CreateBulkUnitsFormData, 'organizationId'> & OrganizationScoped
-
-export const bulkUnitsResultSchema = z.object({
-    created: z.array(unitSchema),
-    skipped: z.array(z.string()),
-    total: z.number(),
-})
-
-export type BulkUnitsResult = z.infer<typeof bulkUnitsResultSchema>
-
-export const unitStatsSchema = z.object({
-    total: z.number(),
-    occupied: z.number(),
-    available: z.number(),
-    inactive: z.number(),
-})
-
-export type UnitStats = z.infer<typeof unitStatsSchema>
-
-// Family Schema actualizado para usar unit
-export const familySchema = z.object({
+const visitFamilySchema = z.object({
     id: z.string().uuid(),
     organizationId: organizationIdSchema,
     name: z.string().max(128),
     description: z.string().max(256).nullable().optional(),
-    unit: unitSchema.nullable().optional(),
+    unit: visitUnitSchema.nullable().optional(),
     active: z.boolean().default(true),
-    // Conserje Digital (IA del citófono) habilitado para la unidad de la familia.
     digitalConciergeEnabled: z.boolean().optional(),
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),
     members: z.array(embeddedUserSchema).optional(),
 })
-
-export type Family = z.infer<typeof familySchema>
-
-export const createFamilySchema = z.object({
-    name: z.string().min(1, 'El nombre es requerido').max(128),
-    description: z.string().max(256).optional(),
-    // '' = "Sin unidad asignada"; el formulario lo limpia antes de enviar.
-    unitId: optionalUuidField,
-    active: z.boolean().default(true).optional(),
-    // Solo el super-admin al crear (ver OrganizationScoped).
-    organizationId: optionalUuidField,
-    // Solo al editar y con families.update (no existe en CreateFamilyDto).
-    digitalConciergeEnabled: z.boolean().optional(),
-})
-
-export type CreateFamilyFormData = z.infer<typeof createFamilySchema>
-/** Body de `POST /families`. */
-export interface CreateFamilyPayload extends OrganizationScoped {
-    name: string
-    description?: string
-    unitId?: string
-    active?: boolean
-}
-/**
- * Body de `PATCH /families/:id` (`UpdateFamilyDto`): un campo extra o
- * `organizationId` → 400. `digitalConciergeEnabled` exige families.update.
- */
-export interface UpdateFamilyFormData {
-    name?: string
-    description?: string
-    unitId?: string
-    active?: boolean
-    digitalConciergeEnabled?: boolean
-}
-
-// Add/Remove members from family
-export const addMemberSchema = z.object({
-    userId: z.string().uuid('Debe seleccionar un usuario válido'),
-})
-
-export const addMembersSchema = z.object({
-    userIds: z.array(z.string().uuid()).min(1, 'Debe seleccionar al menos un usuario'),
-})
-
-export type AddMemberFormData = z.infer<typeof addMemberSchema>
-export type AddMembersFormData = z.infer<typeof addMembersSchema>
-
-// Available user (user without family)
-export const availableUserSchema = z.object({
-    id: z.string().uuid(),
-    name: z.string(),
-    email: z.string().email(),
-    rut: z.string().nullable().optional(),
-})
-
-export type AvailableUser = z.infer<typeof availableUserSchema>
 
 // Vehicle schemas and types
 
@@ -898,7 +781,7 @@ export const visitSchema = z.object({
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),
     host: embeddedUserSchema.optional(),
-    family: familySchema.nullable().optional(),
+    family: visitFamilySchema.nullable().optional(),
     vehicle: vehicleSchema.nullable().optional(),
     // Patente de una solicitud sin `vehicle` aún (el backend lo crea al aprobar).
     requestedPlate: z.string().max(16).nullable().optional(),

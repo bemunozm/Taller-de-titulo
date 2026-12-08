@@ -26,6 +26,7 @@ export function DesktopTopBar({ onOpenAccess }: DesktopTopBarProps) {
   const primary = items.filter((item) => item.placement === 'primary')
   const secondary = items.filter((item) => item.placement === 'secondary')
   const home = items[0]?.to ?? '/'
+  const primaryPaths = primary.map((item) => item.to)
 
   return (
     <header className="hidden shrink-0 border-b border-border bg-surface lg:block">
@@ -34,7 +35,7 @@ export function DesktopTopBar({ onOpenAccess }: DesktopTopBarProps) {
 
         <nav aria-label="Navegación principal" className="flex flex-1 items-center gap-1">
           {primary.map((item) => {
-            const active = isNavItemActive(item.to, pathname)
+            const active = isNavItemActive(item.to, pathname, primaryPaths)
             return (
               <Link
                 key={item.id}

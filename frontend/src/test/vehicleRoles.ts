@@ -36,7 +36,7 @@ export function userFor(key: VehicleRoleKey): User {
     name: 'Camila Rojas',
     email: 'camila@example.com',
     phone: '+56911111111',
-    confirmed: true,
+    emailVerified: true,
     createdAt: new Date('2026-01-01T00:00:00Z'),
     updatedAt: new Date('2026-01-01T00:00:00Z'),
     deletedAt: null,

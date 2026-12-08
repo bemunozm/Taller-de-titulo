@@ -80,6 +80,7 @@ export function AuditLogsTable({ logs }: AuditLogsTableProps) {
       STREAMS: 'indigo',
       DETECTIONS: 'sky',
       PRIVACY: 'violet',
+      UNITS: 'emerald',
     };
     return <Badge color={colors[module] ?? 'sky'}>{getAuditModuleLabel(module)}</Badge>;
   };

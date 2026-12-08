@@ -73,7 +73,7 @@ describe('MoreView', () => {
       ['Vehículos', '/vehicles'],
       ['Escanear QR', '/qr-scanner'],
       ['Trazabilidad', '/traceability'],
-      ['Familias', '/families'],
+      ['Familias', '/settings/families'],
       ['Métricas', '/metrics'],
       ['Configuración', '/settings'],
     ])

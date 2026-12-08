@@ -3,10 +3,10 @@ import { z } from 'zod'
 import { getAuditStats } from '@/api/AuditAPI'
 import { getCamerasStatus, listCameras } from '@/api/CameraAPI'
 import { listAnomalies } from '@/api/DetectionsAPI'
-import { getFamilies } from '@/api/FamilyAPI'
+import { listFamilies } from '@/api/FamilyAPI'
 import { getSystemLogStats } from '@/api/LogsAPI'
 import { listRoles } from '@/api/RoleAPI'
-import { getUnitStats } from '@/api/UnitAPI'
+import { listUnits } from '@/api/UnitAPI'
 import { getUsers } from '@/api/UserAPI'
 import type { SettingsModule, SettingsModuleId } from '@/components/settings/settingsModules'
 import { usePermissions } from './usePermissions'
@@ -78,24 +78,31 @@ export function useSettingsSummary(modules: ReadonlyArray<SettingsModule>): Part
     },
     {
       id: 'units',
-      enabled: visible.has('units') && hasPermission('units.view-stats'),
+      enabled: visible.has('units') && hasPermission('units.read'),
       queryKey: ['settings-summary', 'units'],
       queryFn: async () => {
-        const stats = await getUnitStats()
-        return { text: `${stats.total} · ${stats.occupied} ocupadas` }
+        // Los conteos del listado no dependen de la página: basta una unidad.
+        const { counts } = await listUnits({ limit: 1 })
+        return { text: `${counts.all} · ${counts.occupied} ocupadas` }
       },
     },
     {
       id: 'families',
-      enabled: visible.has('families'),
+      enabled: visible.has('families') && hasPermission('families.read'),
       queryKey: ['settings-summary', 'families'],
-      queryFn: async () => ({ text: String((await getFamilies()).length) }),
+      queryFn: async () => {
+        const { counts } = await listFamilies({ limit: 1 })
+        return { text: String(counts.all) }
+      },
     },
     {
       id: 'users',
       enabled: visible.has('users'),
       queryKey: ['settings-summary', 'users'],
-      queryFn: async () => ({ text: String((await getUsers()).length) }),
+      queryFn: async () => {
+        const page = await getUsers({ limit: 1 })
+        return { text: String(page.counts?.all ?? page.total) }
+      },
     },
     {
       id: 'roles',
