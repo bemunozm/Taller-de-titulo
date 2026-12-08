@@ -287,7 +287,7 @@ function VehiclePassagesSection({ vehicle, now, canTrace }: { vehicle: VehicleDe
 function VehicleBody({ vehicle, now, permissions, viewerId }: Pick<VehiclePanelProps, 'vehicle' | 'now' | 'permissions' | 'viewerId'>) {
   const owner = describeVehicleOwner(vehicle, { viewerId, canViewAll: permissions.canViewAll })
   const sentence = getGateSentence(
-    vehicle,
+    { ...vehicle, hasOwner: owner.hasOwner },
     {
       ownerName: owner.hasOwner ? vehicle.owner?.name : null,
       ownerIsViewer: owner.isViewer,

@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { getAccessChoiceSentence, getGateLabel, getGateSentence } from './vehicleGate'
+import {
+  RESIDENT_WITHOUT_OWNER_WARNING,
+  getAccessChoiceSentence,
+  getGateLabel,
+  getGateSentence,
+  getUnownedResidentWarning,
+} from './vehicleGate'
 
 // Sábado 5 de diciembre de 2026, 17:42 (hora local).
 const NOW = new Date(2026, 11, 5, 17, 42)
@@ -110,5 +116,47 @@ describe('getAccessChoiceSentence', () => {
     ['', 'Sin nivel: el portón no abre solo y portería decide cada ingreso.'],
   ])('%s', (level, expected) => {
     expect(getAccessChoiceSentence(level)).toBe(expected)
+  })
+})
+
+describe('getUnownedResidentWarning', () => {
+  it('residente activo sin propietario: avisa que cada pasada pedirá aprobación', () => {
+    expect(getUnownedResidentWarning({ accessLevel: 'residente', active: true, hasOwner: false })).toBe(RESIDENT_WITHOUT_OWNER_WARNING)
+    expect(RESIDENT_WITHOUT_OWNER_WARNING).toBe('Sin propietario, el portón no abrirá solo: cada pasada pedirá aprobación.')
+  })
+
+  it('sin dato de activo se trata como activo (el formulario no lo conoce)', () => {
+    expect(getUnownedResidentWarning({ accessLevel: 'residente', hasOwner: false })).toBe(RESIDENT_WITHOUT_OWNER_WARNING)
+  })
+
+  it('con propietario no avisa', () => {
+    expect(getUnownedResidentWarning({ accessLevel: 'residente', active: true, hasOwner: true })).toBeNull()
+  })
+
+  it('inactivo no avisa: el portón ya lo trata como desconocido', () => {
+    expect(getUnownedResidentWarning({ accessLevel: 'residente', active: false, hasOwner: false })).toBeNull()
+  })
+
+  it.each(['visitante', 'servicio', '', null, undefined, 'otro'])('nivel %j no avisa', (accessLevel) => {
+    expect(getUnownedResidentWarning({ accessLevel, active: true, hasOwner: false })).toBeNull()
+  })
+})
+
+describe('residente sin propietario', () => {
+  it('la etiqueta de la lista no dice "Abre solo"', () => {
+    expect(getGateLabel({ accessLevel: 'residente', active: true, hasOwner: false })).toEqual({ kind: 'desk', label: 'Sin propietario', tone: 'warning' })
+    expect(getGateLabel({ accessLevel: 'residente', active: true, hasOwner: true }).label).toBe('Abre solo')
+    expect(getGateLabel({ accessLevel: 'residente', active: true }).label).toBe('Abre solo')
+  })
+
+  it('la frase del panel explica que falta el propietario', () => {
+    const sentence = getGateSentence({ accessLevel: 'residente', active: true, hasOwner: false })
+    expect(sentence.kind).toBe('desk')
+    expect(sentence.tone).toBe('warning')
+    expect(sentence.title).toBe('No abre solo: falta el propietario')
+  })
+
+  it('inactivo sigue siendo inactivo aunque no tenga propietario', () => {
+    expect(getGateLabel({ accessLevel: 'residente', active: false, hasOwner: false }).kind).toBe('inactive')
   })
 })

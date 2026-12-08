@@ -67,7 +67,7 @@ function VehicleRowView({ vehicle, href, selected, replace, now, gateView, canVi
   const car = describeCar(vehicle)
   const details = describeCarDetails(vehicle)
   const owner = describeVehicleOwner(vehicle, { canViewAll, viewerId })
-  const gate = getGateLabel(vehicle, gateView)
+  const gate = getGateLabel({ ...vehicle, hasOwner: owner.hasOwner }, gateView)
   const last = vehicle.lastPassage
   const DirectionIcon = last?.direction === 'entry' ? ArrowRightIcon : last?.direction === 'exit' ? ArrowLeftIcon : null
 

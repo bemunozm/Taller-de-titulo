@@ -1,4 +1,5 @@
 import { formatClock, formatDayAndClock } from '@/helpers/visitsView'
+import type { VehicleAccessLevel } from '@/types/index'
 
 /**
  * Qué hace el portón con una patente registrada. La etiqueta de la lista dice la
@@ -13,6 +14,8 @@ export interface GateVehicle {
   active?: boolean | null
   accessLevel?: string | null
   hasActiveVisit?: boolean
+  /** `false` = sin propietario: un vehículo de residente así no abre solo. Sin dato se asume que tiene. */
+  hasOwner?: boolean
 }
 
 export interface GateLabel {
@@ -29,6 +32,8 @@ export function getGateLabel(vehicle: GateVehicle, view: GateView = 'all'): Gate
 
   switch (vehicle.accessLevel) {
     case 'residente':
+      // Sin propietario activo el backend lo deja pendiente de aprobación: no es "Abre solo".
+      if (vehicle.hasOwner === false) return { kind: 'desk', label: 'Sin propietario', tone: 'warning' }
       return { kind: 'opens', label: 'Abre solo', tone: 'muted' }
     case 'visitante':
       if (view === 'visits') {
@@ -114,6 +119,14 @@ export function getGateSentence(
 
   switch (vehicle.accessLevel) {
     case 'residente': {
+      if (vehicle.hasOwner === false) {
+        return {
+          kind: 'desk',
+          tone: 'warning',
+          title: 'No abre solo: falta el propietario',
+          description: 'Es de residente, pero sin propietario cada pasada pide aprobación. Asígnale uno para que el portón abra solo.',
+        }
+      }
       const who = context.ownerIsViewer ? 'sigas' : context.ownerName ? `${context.ownerName} siga` : null
       return {
         kind: 'opens',
@@ -143,4 +156,26 @@ export function getGateSentence(
         description: 'El portón no abre solo: llega un aviso a portería para aprobar o rechazar.',
       }
   }
+}
+
+/** Nivel de acceso que abre solo; es el único que depende de tener un propietario activo. */
+const RESIDENT_ACCESS_LEVEL: VehicleAccessLevel = 'residente'
+
+/**
+ * Aviso para un vehículo de residente sin propietario. El backend deja pendiente de aprobación a todo
+ * vehículo de residente sin propietario activo: la pantalla debe decirlo, no guardarlo en silencio.
+ */
+export const RESIDENT_WITHOUT_OWNER_WARNING = 'Sin propietario, el portón no abrirá solo: cada pasada pedirá aprobación.'
+
+export interface UnownedResidentSource {
+  accessLevel?: string | null
+  /** `false` = inactivo: el portón ya lo trata como desconocido, el aviso sobra. */
+  active?: boolean | null
+  hasOwner: boolean
+}
+
+/** El aviso a mostrar, o `null` si no corresponde (otro nivel, inactivo o con propietario). */
+export function getUnownedResidentWarning(vehicle: UnownedResidentSource): string | null {
+  const applies = vehicle.accessLevel === RESIDENT_ACCESS_LEVEL && vehicle.active !== false && !vehicle.hasOwner
+  return applies ? RESIDENT_WITHOUT_OWNER_WARNING : null
 }
