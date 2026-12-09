@@ -121,7 +121,7 @@ export async function updateCameraGuardianPassageLine(id: string, passageLine: D
 }
 
 /**
- * Nivel de rostro del Guardián (`PATCH /cameras/:id/guardian-face`, permiso `cameras.update`): `bestshot` guarda el
+ * Nivel de rostro del Guardián (`PATCH /cameras/:id/guardian-face`, permiso `cameras.enable-ia`): `bestshot` guarda el
  * mejor recorte del rostro de cada persona que pasa; no identifica a nadie. Devuelve el modo ya guardado.
  */
 export async function updateCameraGuardianFace(id: string, faceMode: GuardianFaceMode): Promise<GuardianFaceMode> {

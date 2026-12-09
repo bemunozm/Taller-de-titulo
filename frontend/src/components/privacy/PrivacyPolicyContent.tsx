@@ -109,7 +109,7 @@ const DATA_CATEGORIES: readonly { title: string; detail: string }[] = [
   {
     title: 'Imagen',
     detail:
-      'Video de las cámaras del acceso y los espacios comunes, fotos de las alertas de seguridad, recortes y fotos completas de las patentes, la foto de quien cruza una puerta con registro de personas y, si la subes, tu foto de perfil.',
+      'Video de las cámaras del acceso y los espacios comunes, fotos de las alertas de seguridad, recortes y fotos completas de las patentes, la foto de quien cruza una puerta con registro de personas (y, si se activa, el recorte de su rostro) y, si la subes, tu foto de perfil.',
   },
   {
     title: 'Voz y transcripción',
@@ -543,6 +543,13 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
           reconocimiento facial. La foto y el registro se guardan en Cloudflare, el proveedor de almacenamiento de la
           aplicación; no se envían a la inteligencia artificial ni se usan para otros fines. La foto se elimina a los{' '}
           {RETENTION_DAYS.images} días y el registro, a los {RETENTION_DAYS.pedestrianLog} días.
+        </p>
+        <p>
+          <Strong>Recorte del rostro.</Strong> Esta opción está apagada por defecto. Si la administración la activa en una
+          cámara de acceso peatonal, además de la foto del paso se guarda un recorte del rostro de quien cruza, para que
+          la foto sea útil al revisar un paso. Ese recorte <Strong>no se usa para identificar a nadie</Strong> ni se
+          convierte en una plantilla biométrica. Se almacena en Cloudflare, igual que la foto del paso, y se elimina a los{' '}
+          {RETENTION_DAYS.images} días, el mismo plazo que la foto.
         </p>
       </PolicySection>
 

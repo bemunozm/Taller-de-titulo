@@ -16,7 +16,7 @@ const KEY_FACTS: readonly { value: string; label: string }[] = [
   { value: formatRetention(RETENTION_DAYS.images), label: 'se guardan las imágenes de cámaras y patentes' },
   { value: formatRetention(RETENTION_DAYS.visits), label: 'se guardan los datos de visitas y llamadas' },
   { value: 'Sin audio', label: 'la voz se procesa en vivo y no se graba' },
-  { value: 'Sin biometría', label: 'no hay reconocimiento facial ni de voz' },
+  { value: 'Sin reconocimiento', label: 'no se identifica a nadie por su rostro ni por su voz' },
 ]
 
 /** Lleva al ancla del hash al llegar (p. ej. `/privacy-policy#derechos` desde el perfil). */
