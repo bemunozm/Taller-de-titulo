@@ -26,6 +26,8 @@ import {
   ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { Auditable } from '../audit/decorators/auditable.decorator';
+import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { AuthGuard } from '../auth/auth.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
@@ -170,10 +172,20 @@ export class PedestrianPassagesController {
   }
 
   // Recorte del rostro (nivel bestshot): mismos permisos y alcance que el snapshot.
+  // Dato biométrico: cada lectura queda en la bitácora y el ritmo se acota por usuario.
+  // `@RateLimit` ARRIBA de `@UseGuards`: el throttler corre después de la autenticación.
   @Get(':id/face')
+  @RateLimit('pedestrian-passage-face-read')
   @UseGuards(AuthGuard, AuthorizationGuard)
   @RequirePermissions('detections.read')
+  @Auditable({
+    module: AuditModule.DETECTIONS,
+    action: AuditAction.READ,
+    description: 'Consulta del recorte del rostro de un paso peatonal',
+    captureResponse: false,
+  })
   @ApiBearerAuth('JWT-auth')
+  @ApiTooManyRequestsResponse({ description: 'Demasiadas lecturas del rostro' })
   @ApiOperation({
     summary: 'Recorte del rostro de un paso peatonal',
     description:
