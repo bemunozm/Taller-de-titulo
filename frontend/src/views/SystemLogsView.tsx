@@ -246,7 +246,7 @@ export function SystemLogsView() {
         {isDesktop ? (
           <LogFilters filters={filters} onChange={changeFilters} onClear={clearFilters} now={now} />
         ) : (
-          <PeriodControl value={filters.range} onChange={(next) => changeFilters({ ...filters, range: next })} now={now} />
+          <PeriodControl layout="inline" value={filters.range} onChange={(next) => changeFilters({ ...filters, range: next })} now={now} />
         )}
 
         {stats.data ? <LogInsights stats={stats.data} onPickError={pickError} /> : null}

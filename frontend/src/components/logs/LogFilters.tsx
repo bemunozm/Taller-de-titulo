@@ -1,4 +1,6 @@
+import { ServerStackIcon, TagIcon } from '@heroicons/react/24/outline'
 import { PeriodControl } from '@/components/records/PeriodControl'
+import { FILTER_PRIMARY_ROW, FILTER_ROW, FILTER_STACK, filterGridClass } from '@/components/records/filterLayout'
 import { FilterSelect } from '@/components/traceability/TraceFilters'
 import { PRIMARY_BUTTON, TEXT_BUTTON } from '@/components/traceability/traceButtons'
 import { BottomSheet, BottomSheetBody, BottomSheetFooter, BottomSheetHeader } from '@/components/ui/BottomSheet'
@@ -37,8 +39,10 @@ function selects(filters: LogFilterValues, onChange: (filters: LogFilterValues) 
   return (
     <>
       <FilterSelect
+        block={pill}
         variant={variant}
         label="Servicio"
+        icon={pill ? ServerStackIcon : undefined}
         value={filters.service}
         options={services}
         onChange={(service) => onChange({ ...filters, service })}
@@ -46,8 +50,10 @@ function selects(filters: LogFilterValues, onChange: (filters: LogFilterValues) 
         onClear={() => onChange({ ...filters, service: '' })}
       />
       <FilterSelect
+        block={pill}
         variant={variant}
         label="Tipo"
+        icon={pill ? TagIcon : undefined}
         value={filters.type}
         options={types}
         onChange={(type) => onChange({ ...filters, type })}
@@ -58,18 +64,22 @@ function selects(filters: LogFilterValues, onChange: (filters: LogFilterValues) 
   )
 }
 
-/** Filtros en línea (PC): nivel, servicio, tipo y período. */
+/** Filtros en PC, con la misma distribución que Auditoría: período y nivel; servicio y tipo en columnas iguales. */
 export function LogFilters({ filters, onChange, onClear, now }: LogFilterProps & { onClear: () => void }) {
   return (
-    <div role="group" aria-label="Filtros" className="flex flex-wrap items-start gap-x-3 gap-y-3">
-      <LevelControl filters={filters} onChange={onChange} wide={false} />
-      {selects(filters, onChange, 'pill')}
-      <PeriodControl value={filters.range} onChange={(range) => onChange({ ...filters, range })} now={now} />
-      {hasActiveLogFilters(filters) ? (
-        <button type="button" className={TEXT_BUTTON} onClick={onClear}>
-          Limpiar
-        </button>
-      ) : null}
+    <div role="group" aria-label="Filtros" className={FILTER_STACK}>
+      <div className={FILTER_PRIMARY_ROW}>
+        <PeriodControl value={filters.range} onChange={(range) => onChange({ ...filters, range })} now={now} />
+        <LevelControl filters={filters} onChange={onChange} wide={false} />
+      </div>
+      <div className={FILTER_ROW}>
+        <div className={filterGridClass(2)}>{selects(filters, onChange, 'pill')}</div>
+        {hasActiveLogFilters(filters) ? (
+          <button type="button" className={TEXT_BUTTON} onClick={onClear}>
+            Limpiar
+          </button>
+        ) : null}
+      </div>
     </div>
   )
 }
@@ -93,7 +103,7 @@ export function LogFilterSheet({
         {selects(filters, onChange, 'field')}
         <div className="flex flex-col gap-1.5">
           <span className="text-sm font-medium text-fg">Período</span>
-          <PeriodControl value={filters.range} onChange={(range) => onChange({ ...filters, range })} now={now} />
+          <PeriodControl layout="inline" value={filters.range} onChange={(range) => onChange({ ...filters, range })} now={now} />
         </div>
       </BottomSheetBody>
       <BottomSheetFooter className="flex gap-2.5">

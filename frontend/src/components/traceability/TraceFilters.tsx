@@ -23,16 +23,24 @@ export interface FilterSelectProps {
   onClear?: () => void
   /** `pill`: en línea en PC; `field`: ancho completo con nombre visible, en la hoja del celular. */
   variant: 'pill' | 'field'
+  /**
+   * Solo con `pill`: llena el espacio que le da su contenedor (una rejilla de columnas iguales) en
+   * vez de medirse por su texto, y el botón de quitar va dentro del campo, sobre la flecha, para
+   * que el ancho no cambie al activarse.
+   */
+  block?: boolean
 }
 
-export function FilterSelect({ label, value, options, onChange, icon: Icon, active, onClear, variant }: FilterSelectProps) {
+export function FilterSelect({ label, value, options, onChange, icon: Icon, active, onClear, variant, block = false }: FilterSelectProps) {
+  const fill = variant === 'field' || block
+  const clearInside = block && active && onClear !== undefined
   const current = options.find((option) => option.value === value)
   const select = (
     <span
       className={clsx(
         'relative inline-flex h-11 items-center rounded-xl border bg-surface transition-[border-color,background-color] duration-150 ease-(--ease-out) motion-reduce:transition-none',
         'focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent',
-        variant === 'field' && 'w-full',
+        fill && 'w-full',
         active ? 'border-accent bg-selected text-accent' : 'border-border text-fg',
       )}
     >
@@ -44,7 +52,7 @@ export function FilterSelect({ label, value, options, onChange, icon: Icon, acti
         className={clsx(
           'h-full min-w-0 cursor-pointer appearance-none rounded-xl bg-transparent pr-9 text-base font-medium outline-none sm:text-sm',
           Icon ? 'pl-10' : 'pl-3.5',
-          variant === 'field' && 'w-full',
+          fill && 'w-full',
         )}
       >
         {options.map((option) => (
@@ -53,7 +61,18 @@ export function FilterSelect({ label, value, options, onChange, icon: Icon, acti
           </option>
         ))}
       </select>
-      <ChevronDownIcon aria-hidden="true" className="pointer-events-none absolute right-3 size-4" />
+      {clearInside ? (
+        <button
+          type="button"
+          aria-label={`Quitar el filtro ${label.toLowerCase()}: ${current?.label ?? ''}`}
+          onClick={onClear}
+          className="absolute inset-y-0 right-0 flex w-10 items-center justify-center rounded-r-xl text-accent transition-colors duration-150 ease-(--ease-out) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent pointer-fine:hover:bg-surface-2 motion-reduce:transition-none"
+        >
+          <XMarkIcon aria-hidden="true" className="size-4" />
+        </button>
+      ) : (
+        <ChevronDownIcon aria-hidden="true" className="pointer-events-none absolute right-3 size-4" />
+      )}
     </span>
   )
 
@@ -65,6 +84,8 @@ export function FilterSelect({ label, value, options, onChange, icon: Icon, acti
       </div>
     )
   }
+
+  if (block) return select
 
   return (
     <span className="inline-flex items-center gap-1">

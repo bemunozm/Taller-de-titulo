@@ -304,7 +304,7 @@ export function AuditLogsView() {
             now={now}
           />
         ) : (
-          <PeriodControl value={filters.range} onChange={(next) => changeFilters({ ...filters, range: next })} now={now} />
+          <PeriodControl layout="inline" value={filters.range} onChange={(next) => changeFilters({ ...filters, range: next })} now={now} />
         )}
 
         <ListDetailLayout list={body} detail={detail} placeholder="Elige un registro para ver su detalle." isDesktop={isDesktop} />
