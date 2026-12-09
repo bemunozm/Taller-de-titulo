@@ -9,6 +9,9 @@ import { Equal, IsNull, Or, Repository } from 'typeorm';
 import type { PersistenceRepositoryMock } from '../../test-utils/mock-repository';
 import {
   DigitalConciergeService,
+  MAX_INTERCOM_RESENDS,
+  RESEND_COOLDOWN_MESSAGE,
+  RESEND_LIMIT_MESSAGE,
   REQUEST_ALREADY_AWAITING_MESSAGE,
   intercomCallExpiresAt,
 } from './digital-concierge.service';
@@ -361,6 +364,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
   let notificationsService: {
     notify: jest.Mock;
     resolveByRef: jest.Mock;
+    countSendsByRef: jest.Mock;
   };
   let hubGateway: {
     sendDoorOpen: jest.Mock<number, [unknown, unknown]>;
@@ -495,6 +499,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
     notificationsService = {
       notify: jest.fn().mockResolvedValue([{ id: 'notif-1' }]),
       resolveByRef: jest.fn().mockResolvedValue(1),
+      countSendsByRef: jest.fn().mockResolvedValue(1),
     };
     doorOpenAuditor = { record: jest.fn() };
     hubGateway = {
@@ -2255,6 +2260,63 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
           }) as unknown,
         }),
       );
+    });
+
+    it('el aviso lleva una clave de dedupe de 60 s por solicitud (también el primero, que no se omite)', async () => {
+      await service.resendNotification(
+        makeSession({ createdVisit: makeVisit() }),
+      );
+
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dedupe: { key: `intercom-call:${VISIT_ID}`, windowSeconds: 60 },
+        }),
+      );
+    });
+
+    it('dentro del enfriamiento (el pipeline no crea filas) responde sin error que ya se avisó', async () => {
+      notificationsService.notify.mockResolvedValue([]);
+
+      const result = await service.resendNotification(
+        makeSession({ createdVisit: makeVisit() }),
+      );
+
+      expect(result).toEqual({
+        reenviado: false,
+        mensaje: RESEND_COOLDOWN_MESSAGE,
+      });
+    });
+
+    it('pasado el tope de reenvíos no avisa de nuevo y responde sin error', async () => {
+      // 1 envío original + MAX_INTERCOM_RESENDS reenvíos ya hechos.
+      notificationsService.countSendsByRef.mockResolvedValue(
+        MAX_INTERCOM_RESENDS + 1,
+      );
+
+      const result = await service.resendNotification(
+        makeSession({ createdVisit: makeVisit() }),
+      );
+
+      expect(result).toEqual({
+        reenviado: false,
+        mensaje: RESEND_LIMIT_MESSAGE,
+      });
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+      expect(notificationsService.countSendsByRef).toHaveBeenCalledWith(
+        { type: 'concierge-request', id: VISIT_ID },
+        'intercom.call',
+      );
+    });
+
+    it('con el original y un reenvío hechos todavía permite el segundo reenvío', async () => {
+      notificationsService.countSendsByRef.mockResolvedValue(2);
+
+      const result = await service.resendNotification(
+        makeSession({ createdVisit: makeVisit() }),
+      );
+
+      expect(result.reenviado).toBe(true);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
     });
 
     it.each([

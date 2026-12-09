@@ -265,15 +265,28 @@ export class PushDispatcher {
       );
       return;
     }
-    for (const device of devices) {
-      const result = await this.sendWithRetry(
-        device,
-        delivery.message,
-        delivery.options,
-        job.expiresAt,
-      );
-      await this.recordOutcome(device, result);
-    }
+    // Los equipos de un mismo aviso se envían en paralelo: un servicio de push
+    // lento no hace esperar al resto. Cada uno cuenta su resultado por
+    // separado (`recordOutcome` no lanza), igual que en serie.
+    await Promise.allSettled(
+      devices.map(async (device) => {
+        // El primer envío también respeta el vencimiento (la consulta de
+        // equipos pudo tardar): un aviso vencido ya no sirve.
+        if (
+          job.expiresAt &&
+          this.clock.now().getTime() >= job.expiresAt.getTime()
+        ) {
+          return;
+        }
+        const result = await this.sendWithRetry(
+          device,
+          delivery.message,
+          delivery.options,
+          job.expiresAt,
+        );
+        await this.recordOutcome(device, result);
+      }),
+    );
   }
 
   /** Reintenta solo lo transitorio, con pausas cortas y mientras el aviso siga vigente. */

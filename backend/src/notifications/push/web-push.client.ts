@@ -46,7 +46,7 @@ export abstract class WebPushClient {
 }
 
 /** Tiempo máximo de espera de una respuesta del servicio de push. */
-export const PUSH_REQUEST_TIMEOUT_MS = 10_000;
+export const PUSH_REQUEST_TIMEOUT_MS = 5_000;
 
 /** Clasifica una respuesta de error del servicio de push. */
 export function classifyPushFailure(

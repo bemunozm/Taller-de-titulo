@@ -10,6 +10,7 @@ import * as webpush from 'web-push';
 import { PushConfigService } from './push-config.service';
 import {
   LibWebPushClient,
+  PUSH_REQUEST_TIMEOUT_MS,
   classifyPushFailure,
   type PushSubscriptionData,
 } from './web-push.client';
@@ -79,6 +80,12 @@ function makeCertificate(): { key: string; cert: string } | null {
 
 const tls = makeCertificate();
 const describeWithTls = tls ? describe : describe.skip;
+
+describe('PUSH_REQUEST_TIMEOUT_MS', () => {
+  it('es corto (5 s): un servicio de push degradado no retiene el turno de los demás avisos', () => {
+    expect(PUSH_REQUEST_TIMEOUT_MS).toBeLessThanOrEqual(5_000);
+  });
+});
 
 describe('classifyPushFailure', () => {
   it.each([

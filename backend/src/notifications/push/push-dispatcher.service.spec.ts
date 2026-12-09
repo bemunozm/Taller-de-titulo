@@ -169,6 +169,51 @@ describe('PushDispatcher', () => {
       expect(devices.findDeliverableDevices).not.toHaveBeenCalled();
     });
 
+    it('si la consulta de equipos hizo vencer la espera, tampoco hace el primer envío', async () => {
+      devices.findDeliverableDevices.mockImplementation(() => {
+        nowMs += 60_000;
+        return Promise.resolve([DEVICE]);
+      });
+      dispatcher.enqueue([pendingJob({ expiresAt: new Date(nowMs + 30_000) })]);
+      await dispatcher.whenIdle();
+      expect(client.send).not.toHaveBeenCalled();
+      expect(devices.recordSuccess).not.toHaveBeenCalled();
+    });
+
+    it('un equipo lento no retrasa a los demás: los envíos del aviso arrancan a la vez y cada resultado se cuenta aparte', async () => {
+      devices.findDeliverableDevices.mockResolvedValue([
+        DEVICE,
+        { ...DEVICE, id: 'device-2' },
+        { ...DEVICE, id: 'device-3' },
+      ]);
+      let releaseFirst: (() => void) | undefined;
+      client.send.mockImplementation((device) => {
+        if (device.id === 'device-1') {
+          return new Promise((resolve) => {
+            releaseFirst = () => resolve({ status: 'sent' });
+          });
+        }
+        return Promise.resolve(
+          device.id === 'device-2'
+            ? { status: 'gone' as const }
+            : { status: 'sent' as const },
+        );
+      });
+
+      dispatcher.enqueue([pendingJob()]);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      // El primero sigue colgado y los otros dos ya se enviaron y se contaron.
+      expect(client.send).toHaveBeenCalledTimes(3);
+      expect(devices.deactivate).toHaveBeenCalledWith('device-2');
+      expect(devices.recordSuccess).toHaveBeenCalledWith('device-3');
+      expect(devices.recordSuccess).not.toHaveBeenCalledWith('device-1');
+
+      releaseFirst?.();
+      await dispatcher.whenIdle();
+      expect(devices.recordSuccess).toHaveBeenCalledWith('device-1');
+    });
+
     it('envía a todos los equipos del usuario', async () => {
       devices.findDeliverableDevices.mockResolvedValue([
         DEVICE,

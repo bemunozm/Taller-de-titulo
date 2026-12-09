@@ -40,6 +40,7 @@ emisor (visits, detections, families...)
 5. socket .......... `notification` + contadores a la sala `user:<id>`
 6. app cerrada ..... PushDispatcher (cola en memoria, mejor esfuerzo); NO se
                      envía a quien tiene la app VISIBLE en alguna conexión
+                     (salvo lo urgente, que se envía siempre)
 ```
 
 `notify` **nunca lanza**: un fallo se registra y devuelve `[]`. La operación que
@@ -182,7 +183,10 @@ cruzar la medianoche; "lo urgente suena igual" por defecto verdadero).
   CONEXIÓN (`notification-presence.ts`), empieza en "no visible", se limpia al
   desconectar y la identidad sale del socket (un cliente no puede marcar a otro
   usuario; cuerpos con claves de más se ignoran). Si el usuario tiene al menos
-  una conexión visible, NO se encola el aviso externo (el pop-up lo cubre). Vive
+  una conexión visible, NO se encola el aviso externo (el pop-up lo cubre),
+  salvo en lo urgente (`isUrgentPush`: pide respuesta o no se puede apagar):
+  ese se envía siempre, así que con la app abierta puede verse el pop-up y la
+  notificación del sistema (decisión de producto). Vive
   en la memoria del proceso: con varias instancias del backend cada una conoce
   solo sus sockets (si el usuario está visible en otra instancia se envía igual:
   el lado seguro, nunca se pierde un aviso).

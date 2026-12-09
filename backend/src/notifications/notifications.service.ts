@@ -28,7 +28,11 @@ import {
   type DoNotDisturbSettings,
 } from './preferences/effective-preferences';
 import { NotificationPreferencesService } from './preferences/notification-preferences.service';
-import { PushDispatcher, type PushJob } from './push/push-dispatcher.service';
+import {
+  PushDispatcher,
+  isUrgentPush,
+  type PushJob,
+} from './push/push-dispatcher.service';
 import {
   RecipientResolver,
   type RecipientContext,
@@ -202,7 +206,7 @@ export class NotificationsService {
         .execute();
 
       const rows = rawRows(result.raw);
-      await this.announceResolution(rows, outcome, now);
+      await this.announceResolution(rows, outcome, now, true);
       return rows.length;
     } catch (error) {
       this.logger.error(
@@ -210,6 +214,26 @@ export class NotificationsService {
       );
       return 0;
     }
+  }
+
+  /**
+   * Cuántas veces se avisó (`eventKey`) por lo indicado (`ref`): cada envío
+   * comparte `groupId` entre sus destinatarios, así que cuenta envíos, no
+   * filas. Incluye los avisos que el residente ya borró.
+   */
+  async countSendsByRef(
+    ref: { type: ResponseRefType; id: string },
+    eventKey: string,
+  ): Promise<number> {
+    const row = await this.notifications
+      .createQueryBuilder('n')
+      .withDeleted()
+      .select('COUNT(DISTINCT n."groupId")', 'count')
+      .where('n."responseRefType" = :type', { type: ref.type })
+      .andWhere('n."responseRefId" = :id', { id: ref.id })
+      .andWhere('n."eventKey" = :eventKey', { eventKey })
+      .getRawOne<{ count: string }>();
+    return Number(row?.count ?? 0);
   }
 
   /**
@@ -237,7 +261,12 @@ export class NotificationsService {
         .returning(['id', 'recipientId'])
         .execute();
       const rows = rawRows(result.raw);
-      await this.announceResolution(rows, { resolution: 'expired' }, now);
+      await this.announceResolution(
+        rows,
+        { resolution: 'expired' },
+        now,
+        false,
+      );
       return rows.length;
     } catch (error) {
       this.logger.error(
@@ -511,9 +540,12 @@ export class NotificationsService {
     }
     try {
       // Quien tiene la app VISIBLE en alguna conexión ya ve el pop-up dentro de
-      // la app: no se le manda el aviso externo (sería un doble aviso).
+      // la app: no se le manda el aviso externo (sería un doble aviso). Lo
+      // urgente se envía siempre (decisión de producto): el celular debe sonar
+      // aunque haya una pestaña visible en otro equipo; el doble aviso se acepta.
+      const urgent = isUrgentPush(definition);
       const external = [...context.pushRecipients].filter(
-        (userId) => !this.gateway.hasVisibleConnection(userId),
+        (userId) => urgent || !this.gateway.hasVisibleConnection(userId),
       );
       if (external.length === 0) {
         return;
@@ -552,6 +584,7 @@ export class NotificationsService {
       resolvedById?: string | null;
     },
     now: Date,
+    markedRead: boolean,
   ): Promise<void> {
     if (rows.length === 0) {
       return;
@@ -569,9 +602,9 @@ export class NotificationsService {
         outcome.resolvedById && resolvedByName !== undefined
           ? { id: outcome.resolvedById, name: resolvedByName }
           : null,
-      ...(outcome.resolution === 'expired'
-        ? {}
-        : { read: true, readAt: now.toISOString() }),
+      // Refleja lo escrito: `resolveByRef` marca leído (también al vencer);
+      // el barrido de vencimiento no toca `read`.
+      ...(markedRead ? { read: true, readAt: now.toISOString() } : {}),
     };
     const idsByUser = new Map<string, string[]>();
     for (const row of rows) {

@@ -593,12 +593,16 @@ describe('NotificationsService: tubería única de entrega', () => {
       expect(dispatcher.enqueue).not.toHaveBeenCalled();
     });
 
-    it('vale también para lo urgente: con la app visible el pop-up ya lo muestra', async () => {
+    it('lo urgente se envía siempre, aunque la app esté visible (el doble aviso se acepta)', async () => {
       visibleUsers.add('gate-1').add('gate-2');
 
       await service.notify(pendingVehicle());
 
-      expect(dispatcher.enqueue).not.toHaveBeenCalled();
+      const [jobs] = dispatcher.enqueue.mock.calls[0];
+      expect(jobs.map((job) => job.recipientId).sort()).toEqual([
+        'gate-1',
+        'gate-2',
+      ]);
     });
 
     it('sin nadie visible se envía a todos (comportamiento anterior)', async () => {
@@ -814,6 +818,21 @@ describe('NotificationsService: tubería única de entrega', () => {
         resolvedBy: null,
       });
       expect(event.patch.read).toBeUndefined();
+    });
+
+    it('resolveByRef con "expired" marca leído en la base y por eso el parche de socket también lo lleva', async () => {
+      await service.resolveByRef(
+        { type: 'concierge-request', id: 'v-1' },
+        { resolution: 'expired' },
+      );
+
+      const set = updateCalls().set[0][0] as Record<string, unknown>;
+      expect(set).toMatchObject({ resolution: 'expired', read: true });
+      const event = emitted(NOTIFICATION_SOCKET_EVENTS.updated)[0][2] as {
+        patch: Record<string, unknown>;
+      };
+      expect(event.patch).toMatchObject({ status: 'expired', read: true });
+      expect(event.patch.readAt).toEqual(expect.any(String));
     });
 
     it('si falla la base resolveByRef no lanza (la respuesta ya se procesó) y devuelve 0', async () => {

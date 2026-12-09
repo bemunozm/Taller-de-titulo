@@ -233,6 +233,14 @@ const ENTRY_ALREADY_REGISTERED_ALERT: ConserjeAlert = {
     'El residente aprobó la visita, pero su ingreso ya estaba registrado por otra vía (p. ej. el LPR o un registro manual) y no se ordenó la apertura. Verifica al visitante en portería.',
 };
 
+/** Reenvíos máximos del aviso de una solicitud (además del envío original). */
+export const MAX_INTERCOM_RESENDS = 2;
+/** Mientras dure, un reenvío de la misma solicitud no crea otro aviso. */
+export const INTERCOM_RESEND_COOLDOWN_SECONDS = 60;
+export const RESEND_LIMIT_MESSAGE =
+  'Los residentes ya fueron avisados varias veces. No se enviarán más avisos: pídele al visitante que espere la respuesta o que intente más tarde.';
+export const RESEND_COOLDOWN_MESSAGE =
+  'Los residentes ya fueron avisados hace un momento. Dile al visitante que espere unos segundos la respuesta.';
 /** Mensaje para el agente cuando ya hay una solicitud esperando al residente. */
 export const REQUEST_ALREADY_AWAITING_MESSAGE =
   'Ya hay una solicitud en espera; usa reenviar_notificacion';
@@ -1639,6 +1647,12 @@ export class DigitalConciergeService {
         ),
         ref: { type: 'concierge-request', id: request.id },
       },
+      // Mismo hecho = misma solicitud: un reenvío dentro de la ventana no
+      // vuelve a sonar. El primer aviso no tiene antecedente, no se omite.
+      dedupe: {
+        key: `intercom-call:${request.id}`,
+        windowSeconds: INTERCOM_RESEND_COOLDOWN_SECONDS,
+      },
     });
     return created.length;
   }
@@ -1677,12 +1691,25 @@ export class DigitalConciergeService {
       if (!organizationId) {
         throw new Error('La sesión no tiene condominio');
       }
-      await this.sendIntercomCall(
+      // `intercom.call` es urgente y salta "no molestar": el visitante (sin
+      // cuenta) no puede hacer sonar a la familia sin tope. Los envíos
+      // previos de esta solicitud incluyen el original (por eso `+ 1`).
+      const sends = await this.notificationsService.countSendsByRef(
+        { type: 'concierge-request', id: request.id },
+        'intercom.call',
+      );
+      if (sends >= MAX_INTERCOM_RESENDS + 1) {
+        return { reenviado: false, mensaje: RESEND_LIMIT_MESSAGE };
+      }
+      const created = await this.sendIntercomCall(
         organizationId,
         session.residentsNotified.map((resident) => resident.id),
         session.sessionId,
         request,
       );
+      if (created === 0) {
+        return { reenviado: false, mensaje: RESEND_COOLDOWN_MESSAGE };
+      }
 
       this.logger.log(
         `📬 Notificaciones reenviadas a ${session.residentsNotified.length} residentes`,
