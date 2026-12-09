@@ -1,6 +1,6 @@
 import api from '@/lib/axios'
-import type { Camera, DirectionLine, GuardianZone, CameraLprSettingsResponse, CreateCameraPayload, LprSettings, UpdateCameraFormData } from '@/types/index'
-import { cameraLprSettingsResponseSchema, passageLineSchema, serializeGuardianZones } from '@/types/index'
+import type { Camera, DirectionLine, GuardianFaceMode, GuardianZone, CameraLprSettingsResponse, CreateCameraPayload, LprSettings, UpdateCameraFormData } from '@/types/index'
+import { cameraLprSettingsResponseSchema, parseGuardianFaceMode, passageLineSchema, serializeGuardianZones } from '@/types/index'
 import { toApiError } from '@/helpers/httpErrors'
 import { z } from 'zod'
 
@@ -117,6 +117,19 @@ export async function updateCameraGuardianPassageLine(id: string, passageLine: D
     await api.patch(`/cameras/${id}/guardian-passage-line`, { passageLine })
   } catch (error) {
     throw toApiError(error, 'Error al guardar la línea de paso')
+  }
+}
+
+/**
+ * Nivel de rostro del Guardián (`PATCH /cameras/:id/guardian-face`, permiso `cameras.update`): `bestshot` guarda el
+ * mejor recorte del rostro de cada persona que pasa; no identifica a nadie. Devuelve el modo ya guardado.
+ */
+export async function updateCameraGuardianFace(id: string, faceMode: GuardianFaceMode): Promise<GuardianFaceMode> {
+  try {
+    const { data } = await api.patch<unknown>(`/cameras/${id}/guardian-face`, { faceMode })
+    return parseGuardianFaceMode((data as { guardianFaceMode?: unknown } | null)?.guardianFaceMode ?? faceMode)
+  } catch (error) {
+    throw toApiError(error, 'No se pudo guardar la mejor foto del rostro')
   }
 }
 

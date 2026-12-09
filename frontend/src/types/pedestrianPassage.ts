@@ -18,6 +18,10 @@ const baseShape = {
   // (contracts/media-storage.json). Sin flag o con la foto ya eliminada es `false`; el campo
   // antiguo con la foto en base64 se ignora.
   hasSnapshot: z.boolean().catch(false),
+  // Mejor captura del rostro (nivel `bestshot` de la cámara): `GET /pedestrian-passages/:id/face`. Sin flag = sin rostro.
+  hasFace: z.boolean().catch(false),
+  // Calidad del rostro (0-1); `null` si no hay rostro o el backend aún no la manda. Solo informativa.
+  faceQuality: z.number().finite().nullable().catch(null),
 }
 
 /** Fila del listado (`GET /pedestrian-passages`): nunca trae la foto, solo el flag. */
