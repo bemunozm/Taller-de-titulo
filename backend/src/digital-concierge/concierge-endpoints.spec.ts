@@ -283,9 +283,8 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
       execute: jest.fn().mockResolvedValue({ ok: true }),
     };
     const notificationsService = {
-      findAll: jest.fn().mockResolvedValue({ notifications: [] }),
-      markVisitorActionTaken: jest.fn(),
-      notifyByRoleForOrganization: jest.fn().mockResolvedValue([]),
+      notify: jest.fn().mockResolvedValue([]),
+      resolveByRef: jest.fn().mockResolvedValue(1),
     };
 
     usersService = {

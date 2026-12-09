@@ -40,5 +40,7 @@ export default defineConfig({
     // de la política verifica qué fuentes externas carga (P7.F).
     css: { include: [/index\.css\?raw$/] },
     restoreMocks: true,
+    // Los formularios de cámara y usuario rozan los 5 s por defecto bajo la carga de la suite completa.
+    testTimeout: 15_000,
   },
 })

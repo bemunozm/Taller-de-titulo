@@ -1,5 +1,6 @@
 import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import api from '@/lib/axios';
+import { syncServerClockFrom } from '@/helpers/serverClock';
 import { kioskCredentialStore, type KioskCredential } from '@/services/kioskCredentialStore';
 
 export interface ConciergeSessionResponse {
@@ -80,6 +81,45 @@ export interface RespondToVisitorResponse {
   success: boolean;
   message: string;
   entryRegistered: boolean;
+}
+
+/**
+ * `GET /concierge/session/:id/request` (solo sesión humana): lo que necesita quien debe responder el
+ * citófono para saber quién llama. Nunca trae RUT, teléfono ni motivo.
+ */
+export interface SessionRequestDetail {
+  sessionId: string;
+  visitId: string | null;
+  /** `false`: ya se respondió o venció. */
+  awaitingResponse: boolean;
+  visitorName: string;
+  /** Patente completa que declaró el visitante; `null` si no dio una. */
+  plate: string | null;
+  unitIdentifier: string | null;
+  requestedAt: string | null;
+  expiresAt: string | null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+
+/** Valida la respuesta del detalle de la solicitud; `null` si no sirve. */
+export function parseSessionRequest(raw: unknown): SessionRequestDetail | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const data = raw as Record<string, unknown>;
+  const sessionId = nonEmptyString(data.sessionId);
+  if (!sessionId) return null;
+  return {
+    sessionId,
+    visitId: nonEmptyString(data.visitId),
+    awaitingResponse: data.awaitingResponse !== false,
+    visitorName: nonEmptyString(data.visitorName) ?? 'Visitante',
+    plate: nonEmptyString(data.plate),
+    unitIdentifier: nonEmptyString(data.unitIdentifier),
+    requestedAt: nonEmptyString(data.requestedAt),
+    expiresAt: nonEmptyString(data.expiresAt),
+  };
 }
 
 export type KioskDeviceType = 'physical-hub' | 'web-kiosk';
@@ -350,6 +390,15 @@ export class ConciergeAPI {
   static async checkSessionStatus(sessionId: string): Promise<SessionStatusResponse> {
     const response = await api.post<SessionStatusResponse>(sessionPath(sessionId, 'status'));
     return response.data;
+  }
+
+  /** Quién llama y a qué casa, para quien debe responder (cookie). Lanza si no se puede leer. */
+  static async getSessionRequest(sessionId: string): Promise<SessionRequestDetail> {
+    const response = await api.get<unknown>(sessionPath(sessionId, 'request'));
+    syncServerClockFrom(response.data);
+    const detail = parseSessionRequest(response.data);
+    if (!detail) throw new Error('Respuesta inválida del detalle de la solicitud');
+    return detail;
   }
 
   /**

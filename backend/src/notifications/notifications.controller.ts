@@ -1,345 +1,336 @@
 import {
-  Controller,
-  Get,
-  Post,
   Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Put,
   Query,
+  Req,
   UseGuards,
-  Request,
-  Logger,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiUnauthorizedResponse, ApiQuery, ApiBody } from '@nestjs/swagger';
+import {
+  ApiBearerAuth,
+  ApiForbiddenResponse,
+  ApiNotFoundResponse,
+  ApiOperation,
+  ApiResponse,
+  ApiTags,
+  ApiUnauthorizedResponse,
+} from '@nestjs/swagger';
+import { Auditable } from '../audit/decorators/auditable.decorator';
+import {
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { notificationPreferencesAuditSnapshot } from '../audit/audit-snapshots';
+import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
+import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { AuthGuard } from '../auth/auth.guard';
-import { NotificationsService } from './notifications.service';
-import { ListMyNotificationsDto } from './dto/list-my-notifications.dto';
+import { AuthorizationGuard } from '../auth/guards/authorization.guard';
+import { NOTIFICATION_RECIPIENTS_VIEW_PERMISSION } from '../common/constants/default-permissions.constant';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
+import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
+import { GetNotificationsDto } from './dto/get-notifications.dto';
 import { MarkAsReadDto } from './dto/mark-as-read.dto';
+import {
+  DELETE_OLD_DEFAULT_DAYS,
+  DeleteOldNotificationsDto,
+  SendTestNotificationDto,
+} from './dto/notification-actions.dto';
+import { UpdateNotificationPreferencesDto } from './dto/update-notification-preferences.dto';
+import { NotificationsQueryService } from './notifications-query.service';
+import { NotificationsService } from './notifications.service';
+import { NotificationPreferencesService } from './preferences/notification-preferences.service';
+import { NotificationType } from './entities/notification.entity';
 
+/** Mensajes de los avisos de prueba, por tipo legado (el resto usa el genérico). */
+const TEST_MESSAGES: Readonly<
+  Partial<Record<NotificationType, { title: string; message: string }>>
+> = {
+  [NotificationType.VISITOR_ARRIVAL]: {
+    title: 'Visitante en portería',
+    message: 'Hay un visitante de prueba esperando en la entrada.',
+  },
+  [NotificationType.VISIT_CHECK_IN]: {
+    title: 'Llegó la visita',
+    message: 'Una visita de prueba llegó al condominio.',
+  },
+  [NotificationType.UNKNOWN_VEHICLE]: {
+    title: 'Vehículo no autorizado',
+    message: 'Un vehículo de prueba intentó entrar.',
+  },
+  [NotificationType.SYSTEM_ALERT]: {
+    title: 'Alerta de prueba',
+    message: 'Esta es una alerta de prueba del sistema.',
+  },
+};
+const DEFAULT_TEST_MESSAGE = {
+  title: 'Aviso de prueba',
+  message: 'Esta es una notificación de prueba del sistema.',
+};
+/** Un aviso de prueba que "pide respuesta" vence a los 5 minutos (nadie lo resuelve). */
+const TEST_RESPONSE_MINUTES = 5;
+
+/** `AuditSnapshotter` no admite instantáneas ya armadas: se pasan tal cual. */
+const asSnapshot = (value: unknown): Record<string, unknown> | null =>
+  typeof value === 'object' && value !== null
+    ? (value as Record<string, unknown>)
+    : null;
+
+/**
+ * Avisos del usuario autenticado. Todo se acota a SUS avisos (nunca hay un
+ * parámetro de destinatario). La bandeja propia (listar, resumen, detalle,
+ * leer, eliminar, restaurar, preferencias y equipos) solo exige SESIÓN: un
+ * rol personalizado creado a futuro también tiene su campana sin que nadie le
+ * dé permisos. Los permisos quedan para lo administrativo: `create` para el
+ * aviso de prueba y `delete` para el borrado masivo por antigüedad.
+ *
+ * Las rutas fijas (`summary`, `preferences`...) van ANTES de `:id`.
+ */
 @ApiTags('Gestión de Notificaciones')
 @ApiBearerAuth('JWT-auth')
-@UseGuards(AuthGuard)
-@ApiUnauthorizedResponse({ description: 'Token JWT inválido o expirado' })
+@UseGuards(AuthGuard, AuthorizationGuard)
+@ApiUnauthorizedResponse({ description: 'Sesión inválida o ausente' })
+@ApiForbiddenResponse({ description: 'Falta el permiso de la ruta' })
 @Controller('notifications')
 export class NotificationsController {
-  private readonly logger = new Logger(NotificationsController.name);
+  constructor(
+    private readonly query: NotificationsQueryService,
+    private readonly notifications: NotificationsService,
+    private readonly preferences: NotificationPreferencesService,
+  ) {}
 
-  constructor(private readonly notificationsService: NotificationsService) {}
-
-  /**
-   * GET /notifications
-   * Obtener notificaciones del usuario autenticado
-   * NOTA: No requiere permisos específicos - cualquier usuario autenticado puede ver SUS PROPIAS notificaciones
-   */
   @Get()
-  @ApiOperation({ 
-    summary: 'Obtener notificaciones del usuario', 
-    description: 'Retorna las notificaciones del usuario autenticado. Soporta filtros por estado (leído/no leído) y paginación. Solo muestra notificaciones del usuario actual.'
+  @ApiOperation({
+    summary: 'Listar mis avisos',
+    description:
+      'Avisos del usuario autenticado, del más nuevo al más antiguo. Filtros: `unread`, `needsResponse` (pendientes vigentes), `topic`, `q`. Paginación por `cursor` (recomendada) o `page`. Incluye los contadores REALES (`unreadCount`, `pendingResponseCount`).',
   })
-  @ApiQuery({ name: 'page', required: false, type: Number, description: 'Número de página (default: 1)' })
-  @ApiQuery({ name: 'limit', required: false, type: Number, description: 'Cantidad de notificaciones por página (default: 20)' })
-  @ApiQuery({ name: 'unreadOnly', required: false, type: Boolean, description: 'Mostrar solo notificaciones no leídas' })
-  @ApiResponse({ 
-    status: 200, 
-    description: 'Lista de notificaciones obtenida exitosamente',
-    schema: {
-      type: 'object',
-      properties: {
-        notifications: { 
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              id: { type: 'string', format: 'uuid' },
-              type: { type: 'string' },
-              title: { type: 'string' },
-              message: { type: 'string' },
-              priority: { type: 'string', enum: ['low', 'normal', 'high', 'urgent'] },
-              read: { type: 'boolean' },
-              requiresAction: { type: 'boolean' },
-              createdAt: { type: 'string', format: 'date-time' }
-            }
-          }
-        },
-        total: { type: 'number', description: 'Total de notificaciones' },
-        unreadCount: { type: 'number', description: 'Cantidad de notificaciones no leídas' },
-        currentPage: { type: 'number' },
-        totalPages: { type: 'number' }
-      }
-    }
+  @ApiResponse({
+    status: 200,
+    description:
+      '{ notifications, total, unreadCount, pendingResponseCount, nextCursor, hasMore }',
   })
-  async getNotifications(
-    @Request() req: any,
-    // P5.B (IDOR): sin `recipientId`; siempre las del usuario de la sesión.
-    @Query() dto: ListMyNotificationsDto,
-  ) {
-    const userId = req.user.id;
-    this.logger.log(`📬 Obteniendo notificaciones para usuario ${userId}`);
-    this.logger.debug(`Query params: ${JSON.stringify(dto)}`);
-    
-    try {
-      const result = await this.notificationsService.findAll(dto, userId);
-      this.logger.log(`✅ Retornando ${result.notifications.length} notificaciones, ${result.unreadCount} sin leer`);
-      return result;
-    } catch (error) {
-      this.logger.error(`❌ Error obteniendo notificaciones: ${error.message}`);
-      throw error;
-    }
+  list(@CurrentActor() actor: TenantActor, @Query() dto: GetNotificationsDto) {
+    return this.query.list(actor.userId, dto);
   }
 
-  /**
-   * POST /notifications/mark-as-read
-   * Marcar notificaciones como leídas
-   * NOTA: No requiere permisos específicos - cualquier usuario puede marcar SUS PROPIAS notificaciones
-   */
-  @Post('mark-as-read')
-  @ApiOperation({ 
-    summary: 'Marcar notificaciones como leídas', 
-    description: 'Marca las notificaciones especificadas como leídas. Solo puede marcar sus propias notificaciones.'
+  @Get('summary')
+  @ApiOperation({
+    summary: 'Contadores reales de mis avisos',
+    description:
+      'No leídos y avisos que piden respuesta y siguen pendientes (vigentes), contados en la base de datos.',
   })
-  @ApiBody({ type: MarkAsReadDto })
-  @ApiResponse({ 
-    status: 200, 
-    description: 'Notificaciones marcadas como leídas exitosamente',
-    schema: {
-      type: 'object',
-      properties: {
-        success: { type: 'boolean' },
-        message: { type: 'string' }
-      }
-    }
+  @ApiResponse({ status: 200, description: '{ unread, pendingResponses }' })
+  summary(@CurrentActor() actor: TenantActor) {
+    return this.query.summary(actor.userId);
+  }
+
+  @Get('preferences')
+  @ApiOperation({
+    summary: 'Mis preferencias de avisos',
+    description:
+      'Catálogo de avisos que le corresponden al usuario según sus permisos, con el valor efectivo de cada canal (dentro de Vigilia y con la app cerrada), los bloqueados marcados y los ajustes de "No molestar".',
+  })
+  getPreferences(@CurrentActor() actor: TenantActor) {
+    return this.preferences.getView(actor);
+  }
+
+  @Put('preferences')
+  @Auditable({
+    module: AuditModule.NOTIFICATIONS,
+    action: AuditAction.UPDATE,
+    entityType: 'NotificationPreferences',
+    description: 'Cambio de preferencias de avisos',
+    captureOldValue: true,
+    // La respuesta es el catálogo completo: se audita la instantánea acotada.
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Cambiar mis preferencias de avisos',
+    description:
+      'Fija el canal dentro de Vigilia y/o con la app cerrada de cada aviso (`null` = valor de fábrica) y el horario de "No molestar". 400 si el aviso no existe o no le corresponde al usuario, si se intenta apagar uno bloqueado o si se pide el canal con la app cerrada en un aviso que no lo admite.',
+  })
+  @ApiResponse({ status: 200, description: 'Las preferencias ya actualizadas' })
+  async updatePreferences(
+    @CurrentActor() actor: TenantActor,
+    @Body() dto: UpdateNotificationPreferencesDto,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    await captureOldValue(
+      request,
+      () => this.preferences.snapshot(actor.userId),
+      asSnapshot,
+    );
+    const view = await this.preferences.update(actor, dto);
+    request.auditNewValue = notificationPreferencesAuditSnapshot(
+      await this.preferences.snapshot(actor.userId),
+    );
+    return view;
+  }
+
+  @Post('mark-as-read')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Marcar avisos como leídos',
+    description:
+      'Marca como leídos los avisos propios indicados (hasta 100). Los ids ajenos se ignoran.',
   })
   async markAsRead(
-    @Request() req: any,
+    @CurrentActor() actor: TenantActor,
     @Body() dto: MarkAsReadDto,
   ) {
-    const userId = req.user.id;
-    this.logger.log(`📖 Marcando ${dto.notificationIds.length} notificaciones como leídas para usuario ${userId}`);
-    this.logger.debug(`IDs: ${JSON.stringify(dto.notificationIds)}`);
-    
-    await this.notificationsService.markAsRead(dto, userId);
-    
-    this.logger.log(`✅ Notificaciones marcadas exitosamente`);
-    return { success: true, message: `${dto.notificationIds.length} notificaciones marcadas como leídas` };
+    const updated = await this.query.markAsRead(
+      actor.userId,
+      dto.notificationIds,
+    );
+    return {
+      success: true,
+      updated,
+      message: `${updated} avisos marcados como leídos`,
+    };
   }
 
-  /**
-   * POST /notifications/mark-all-as-read
-   * Marcar todas las notificaciones como leídas
-   * NOTA: No requiere permisos específicos - cualquier usuario puede marcar todas SUS notificaciones
-   */
   @Post('mark-all-as-read')
-  @ApiOperation({ 
-    summary: 'Marcar todas las notificaciones como leídas', 
-    description: 'Marca todas las notificaciones del usuario como leídas de una vez.'
-  })
-  @ApiResponse({ 
-    status: 200, 
-    description: 'Todas las notificaciones marcadas como leídas',
-    schema: {
-      type: 'object',
-      properties: {
-        success: { type: 'boolean' },
-        message: { type: 'string' }
-      }
-    }
-  })
-  async markAllAsRead(@Request() req: any) {
-    const userId = req.user.id;
-    this.logger.log(`📖 Marcando todas las notificaciones como leídas para usuario ${userId}`);
-    
-    await this.notificationsService.markAllAsRead(userId);
-    
-    this.logger.log(`✅ Todas las notificaciones marcadas como leídas`);
-    return { success: true, message: 'Todas las notificaciones marcadas como leídas' };
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Marcar todos mis avisos como leídos' })
+  async markAllAsRead(@CurrentActor() actor: TenantActor) {
+    const updated = await this.query.markAllAsRead(actor.userId);
+    return {
+      success: true,
+      updated,
+      message: 'Todos los avisos marcados como leídos',
+    };
   }
 
-  /**
-   * POST /notifications/delete-all
-   * Eliminar todas las notificaciones del usuario (soft delete)
-   * NOTA: No requiere permisos específicos - cualquier usuario puede eliminar SUS notificaciones
-   */
   @Post('delete-all')
-  @ApiOperation({ 
-    summary: 'Eliminar todas las notificaciones', 
-    description: 'Elimina (soft delete) todas las notificaciones del usuario autenticado.'
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Eliminar todos mis avisos',
+    description:
+      'Borrado lógico de todos los avisos, salvo los que piden respuesta y siguen pendientes.',
   })
-  @ApiResponse({ 
-    status: 200, 
-    description: 'Todas las notificaciones eliminadas',
-    schema: {
-      type: 'object',
-      properties: {
-        success: { type: 'boolean' },
-        message: { type: 'string' }
-      }
-    }
-  })
-  async deleteAll(@Request() req: any) {
-    const userId = req.user.id;
-    this.logger.log(`🗑️ Eliminando todas las notificaciones para usuario ${userId}`);
-    
-    await this.notificationsService.deleteAll(userId);
-    
-    this.logger.log(`✅ Todas las notificaciones eliminadas`);
-    return { success: true, message: 'Todas las notificaciones eliminadas' };
+  async deleteAll(@CurrentActor() actor: TenantActor) {
+    const deleted = await this.query.removeAll(actor.userId);
+    return { success: true, deleted, message: 'Avisos eliminados' };
   }
 
-  /**
-   * POST /notifications/delete-old
-   * Eliminar notificaciones antiguas leídas
-   * NOTA: No requiere permisos específicos - cualquier usuario puede limpiar SUS notificaciones antiguas
-   */
   @Post('delete-old')
-  @ApiOperation({ 
-    summary: 'Eliminar notificaciones antiguas', 
-    description: 'Elimina notificaciones leídas con más de X días de antigüedad (por defecto 30 días). Útil para mantener limpio el buzón de notificaciones.'
-  })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        daysOld: { type: 'number', description: 'Días de antigüedad (default: 30)', example: 30 }
-      }
-    }
-  })
-  @ApiResponse({ 
-    status: 200, 
-    description: 'Notificaciones antiguas eliminadas',
-    schema: {
-      type: 'object',
-      properties: {
-        success: { type: 'boolean' },
-        message: { type: 'string' }
-      }
-    }
+  @HttpCode(200)
+  @RequirePermissions('notifications.delete')
+  @ApiOperation({
+    summary: 'Eliminar mis avisos leídos antiguos (administrativo)',
+    description: `Requiere el permiso notifications.delete. Borrado lógico de los avisos leídos con más de \`daysOld\` días (entero entre 7 y 365; por defecto ${DELETE_OLD_DEFAULT_DAYS}).`,
   })
   async deleteOld(
-    @Request() req: any,
-    @Body() body: { daysOld?: number },
+    @CurrentActor() actor: TenantActor,
+    @Body() dto: DeleteOldNotificationsDto,
   ) {
-    const userId = req.user.id;
-    const daysOld = body.daysOld || 30;
-    this.logger.log(`🗑️ Eliminando notificaciones de más de ${daysOld} días para usuario ${userId}`);
-    
-    await this.notificationsService.deleteOld(userId, daysOld);
-    
-    this.logger.log(`✅ Notificaciones antiguas eliminadas`);
-    return { success: true, message: `Notificaciones de más de ${daysOld} días eliminadas` };
+    const daysOld = dto.daysOld ?? DELETE_OLD_DEFAULT_DAYS;
+    const deleted = await this.query.removeOld(actor.userId, daysOld);
+    return {
+      success: true,
+      deleted,
+      message: `Avisos leídos de más de ${daysOld} días eliminados`,
+    };
   }
 
-  /**
-   * POST /notifications/test
-   * Enviar una notificación de prueba (solo para desarrollo/testing)
-   * NOTA: No requiere permisos - cualquier usuario puede enviarse una notificación de prueba a sí mismo
-   */
   @Post('test')
-  @ApiOperation({ 
-    summary: 'Enviar notificación de prueba', 
-    description: 'Envía una notificación de prueba al usuario autenticado. Útil para testing y demostración del sistema de notificaciones.'
+  @HttpCode(200)
+  @RateLimit('notifications-test')
+  @RequirePermissions('notifications.create')
+  @ApiOperation({
+    summary: 'Enviarme un aviso de prueba',
+    description:
+      'Crea un aviso de prueba para el propio usuario (no para otros). Requiere `notifications.create`; 10 por minuto. El tipo y la prioridad se validan (un valor inválido responde 400).',
   })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        type: { 
-          type: 'string', 
-          enum: ['VISITOR_ARRIVAL', 'VISIT_CHECK_IN', 'VISIT_APPROVED', 'VEHICLE_DETECTED', 'UNKNOWN_VEHICLE', 'SYSTEM_ALERT', 'SYSTEM_INFO'],
-          description: 'Tipo de notificación de prueba',
-          example: 'SYSTEM_INFO'
-        },
-        requiresAction: { type: 'boolean', description: 'Si requiere acción del usuario', example: false },
-        priority: { 
-          type: 'string', 
-          enum: ['low', 'normal', 'high', 'urgent'],
-          description: 'Prioridad de la notificación',
-          example: 'normal'
-        }
-      }
-    }
-  })
-  @ApiResponse({ 
-    status: 200, 
-    description: 'Notificación de prueba enviada exitosamente',
-    schema: {
-      type: 'object',
-      properties: {
-        success: { type: 'boolean' },
-        message: { type: 'string' },
-        notification: {
-          type: 'object',
-          properties: {
-            title: { type: 'string' },
-            message: { type: 'string' }
-          }
-        }
-      }
-    }
-  })
-  async sendTestNotification(
-    @Request() req: any,
-    @Body() body: { 
-      type?: string;
-      requiresAction?: boolean;
-      priority?: string;
-    },
+  async sendTest(
+    @CurrentActor() actor: TenantActor,
+    @Body() dto: SendTestNotificationDto,
   ) {
-    const userId = req.user.id;
-    const { type = 'SYSTEM_INFO', requiresAction = false, priority = 'normal' } = body;
-
-    this.logger.log(`🧪 Enviando notificación de prueba tipo "${type}" a usuario ${userId}`);
-
-    // Mapeo de tipos a mensajes
-    const messages: Record<string, { title: string; message: string }> = {
-      'VISITOR_ARRIVAL': {
-        title: 'Visitante en Portería',
-        message: 'Juan Pérez está esperando en la entrada (Patente: ABC123)',
+    const type = dto.type ?? NotificationType.SYSTEM_INFO;
+    const copy = TEST_MESSAGES[type] ?? DEFAULT_TEST_MESSAGE;
+    const created = await this.notifications.notify({
+      eventKey: 'system.test',
+      recipients: {
+        organizationId: actor.organizationId,
+        userIds: [actor.userId],
       },
-      'VISIT_CHECK_IN': {
-        title: 'Visita Registrada',
-        message: 'María González ha ingresado al condominio',
-      },
-      'VISIT_APPROVED': {
-        title: 'Visita Aprobada',
-        message: 'Has aprobado la visita de Carlos Rodríguez',
-      },
-      'VEHICLE_DETECTED': {
-        title: 'Vehículo Detectado',
-        message: 'Se detectó el vehículo con patente XYZ789 en la entrada',
-      },
-      'UNKNOWN_VEHICLE': {
-        title: 'Vehículo Desconocido',
-        message: 'Vehículo no registrado detectado: DEF456',
-      },
-      'SYSTEM_ALERT': {
-        title: 'Alerta del Sistema',
-        message: 'Se requiere atención en la cámara 2',
-      },
-      'SYSTEM_INFO': {
-        title: 'Información del Sistema',
-        message: 'Esta es una notificación de prueba del sistema',
-      },
-    };
-
-    const notification = messages[type] || messages['SYSTEM_INFO'];
-    
-    await this.notificationsService.create({
-      recipientId: userId,
-      type: type as any,
-      title: notification.title,
-      message: notification.message,
-      priority: priority as any,
-      requiresAction,
-      data: {
-        test: true,
-        timestamp: new Date().toISOString(),
-      },
+      title: copy.title,
+      message: copy.message,
+      legacyType: type,
+      priority: dto.priority,
+      data: { test: true },
+      response: dto.requiresAction
+        ? {
+            expiresAt: new Date(Date.now() + TEST_RESPONSE_MINUTES * 60_000),
+          }
+        : undefined,
     });
-
-    this.logger.log(`✅ Notificación de prueba enviada exitosamente`);
-
-    return { 
-      success: true, 
+    return {
+      success: true,
       message: 'Notificación de prueba enviada',
-      notification,
+      created: created.length,
+      notification: copy,
     };
+  }
+
+  @Get(':id')
+  @ApiOperation({
+    summary: 'Detalle de un aviso',
+    description:
+      'Un aviso propio, con cuántas otras personas lo recibieron (`alsoReceivedBy.count`). Los nombres (`people`) solo los ve quien puede ver a los usuarios del condominio (`users.read`).',
+  })
+  @ApiNotFoundResponse({
+    description: 'El aviso no existe o no es del usuario',
+  })
+  detail(
+    @CurrentActor() actor: TenantActor,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.query.detail(
+      actor.userId,
+      id,
+      actor.permissionNames.has(NOTIFICATION_RECIPIENTS_VIEW_PERMISSION),
+    );
+  }
+
+  @Delete(':id')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Eliminar un aviso',
+    description:
+      'Borrado lógico de un aviso propio. Se puede deshacer con `POST /notifications/:id/restore` durante 15 minutos.',
+  })
+  @ApiNotFoundResponse({
+    description: 'El aviso no existe o no es del usuario',
+  })
+  async remove(
+    @CurrentActor() actor: TenantActor,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    await this.query.remove(actor.userId, id);
+    return { success: true };
+  }
+
+  @Post(':id/restore')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Deshacer la eliminación de un aviso',
+    description:
+      'Restaura un aviso propio borrado hace menos de 15 minutos y lo devuelve.',
+  })
+  @ApiNotFoundResponse({
+    description: 'El aviso no existe, no es del usuario o no está eliminado',
+  })
+  restore(
+    @CurrentActor() actor: TenantActor,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.query.restore(actor.userId, id);
   }
 }

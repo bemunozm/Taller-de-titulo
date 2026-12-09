@@ -29,10 +29,7 @@ import {
 import { User } from '../users/entities/user.entity';
 import { UsersService } from '../users/users.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import {
-  NotificationType,
-  NotificationPriority,
-} from '../notifications/entities/notification.entity';
+import { NotificationType } from '../notifications/entities/notification.entity';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import {
   applyTenantFilter,
@@ -215,8 +212,9 @@ export class VehiclesService {
         ownerWithFamily,
         savedVehicle,
         NotificationType.VEHICLE_REGISTERED,
-        'Vehículo Registrado',
+        'Vehículo registrado',
         'registrado',
+        savedVehicle.organizationId,
       );
     }
 
@@ -387,8 +385,9 @@ export class VehiclesService {
         ownerWithFamily,
         savedVehicle,
         NotificationType.VEHICLE_UPDATED,
-        'Vehículo Actualizado',
+        'Vehículo actualizado',
         'actualizado',
+        savedVehicle.organizationId,
       );
     }
 
@@ -447,8 +446,9 @@ export class VehiclesService {
         ownerWithFamily,
         vehicleData,
         NotificationType.VEHICLE_REMOVED,
-        'Vehículo Eliminado',
+        'Vehículo eliminado',
         'eliminado',
+        vehicle.organizationId,
       );
     }
 
@@ -456,7 +456,10 @@ export class VehiclesService {
   }
 
   /**
-   * Notifica al propietario y su familia sobre una acción en un vehículo
+   * Avisa (`vehicle.changed`) al propietario y a su familia de una acción sobre
+   * un vehículo: dos textos (al propietario "tu vehículo...", a la familia
+   * "X ... el vehículo"). Mejor esfuerzo: la tubería no lanza. La patente va
+   * enmascarada (el aviso se guarda 90 días); el detalle se ve en Vehículos.
    */
   private async notifyVehicleAction(
     owner: User,
@@ -464,50 +467,40 @@ export class VehiclesService {
     type: NotificationType,
     title: string,
     action: string,
+    organizationId: string | null,
   ) {
+    const maskedPlate = maskPlate(vehicle.plate);
     const vehicleDesc =
       vehicle.brand && vehicle.model
-        ? `${vehicle.brand} ${vehicle.model} (${vehicle.plate})`
-        : `patente ${vehicle.plate}`;
+        ? `${vehicle.brand} ${vehicle.model} (${maskedPlate})`
+        : `patente ${maskedPlate}`;
 
-    // Notificar al propietario
-    await this.notificationsService.create({
-      recipientId: owner.id,
-      type,
+    // Al propietario
+    await this.notificationsService.notify({
+      eventKey: 'vehicle.changed',
+      legacyType: type,
+      recipients: { organizationId, userIds: [owner.id] },
       title,
-      message: `Tu vehículo ${vehicleDesc} ha sido ${action} exitosamente`,
-      priority: NotificationPriority.NORMAL,
-      data: {
-        vehicleId: vehicle.id,
-        plate: vehicle.plate,
-        brand: vehicle.brand,
-        model: vehicle.model,
-        color: vehicle.color,
-        year: vehicle.year,
-      },
+      message: `Tu vehículo ${vehicleDesc} fue ${action}.`,
+      data: { vehicleId: vehicle.id, plate: maskedPlate },
     });
 
-    // Notificar a la familia si existe
+    // A la familia, si existe
     if (owner.family?.members) {
-      const familyMembers = owner.family.members.filter(
-        (m) => m.id !== owner.id,
-      );
-
-      for (const member of familyMembers) {
-        await this.notificationsService.create({
-          recipientId: member.id,
-          type,
-          title: `Vehículo ${action.charAt(0).toUpperCase() + action.slice(1)} en la Familia`,
-          message: `${owner.name} ha ${action} el vehículo ${vehicleDesc}`,
-          priority: NotificationPriority.NORMAL,
+      const familyMemberIds = owner.family.members
+        .filter((member) => member.id !== owner.id)
+        .map((member) => member.id);
+      if (familyMemberIds.length > 0) {
+        await this.notificationsService.notify({
+          eventKey: 'vehicle.changed',
+          legacyType: type,
+          recipients: { organizationId, userIds: familyMemberIds },
+          title: `${title} en tu familia`,
+          message: `${owner.name} ${action === 'eliminado' ? 'eliminó' : action === 'registrado' ? 'registró' : 'actualizó'} el vehículo ${vehicleDesc}.`,
           data: {
             vehicleId: vehicle.id,
-            plate: vehicle.plate,
-            brand: vehicle.brand,
-            model: vehicle.model,
+            plate: maskedPlate,
             ownerId: owner.id,
-            ownerName: owner.name,
-            familyId: owner.family.id,
           },
         });
       }

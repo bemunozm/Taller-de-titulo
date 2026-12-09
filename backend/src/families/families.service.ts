@@ -25,10 +25,7 @@ import {
 } from './dto/list-families-query.dto';
 import { User } from '../users/entities/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
-import {
-  NotificationType,
-  NotificationPriority,
-} from '../notifications/entities/notification.entity';
+import type { NotificationData } from '../notifications/entities/notification.entity';
 import { UnitsService } from '../units/units.service';
 import { UnitOccupancyService } from '../units/unit-occupancy.service';
 import type { FamilyUnitRecord } from '../units/unit-occupancy.service';
@@ -558,6 +555,7 @@ export class FamiliesService {
       await this.unitsService.findOne(updateFamilyDto.unitId);
     }
 
+    let unitChanged = false;
     await this.dataSource.transaction(async (manager) => {
       const repo = manager.getRepository(Family);
       // Sin relaciones: `FOR UPDATE` no admite el LEFT JOIN de la unidad (eager).
@@ -581,6 +579,7 @@ export class FamiliesService {
       const nextActive = updateFamilyDto.active ?? family.active;
       const activeChanged = nextActive !== family.active;
       const reactivated = !family.active && nextActive;
+      unitChanged = nextUnitId !== currentUnitId;
 
       if (nextUnitId && (nextUnitId !== currentUnitId || reactivated)) {
         await this.assertUnitAssignable(manager, {
@@ -621,7 +620,35 @@ export class FamiliesService {
       }
     });
 
-    return this.findOne(id, scope);
+    const updated = await this.findOne(id, scope);
+    if (unitChanged) {
+      await this.notifyUnitChanged(updated, actorId);
+    }
+    return updated;
+  }
+
+  /**
+   * Avisa a los miembros de una familia que cambió su unidad (`account.changed`),
+   * salvo a quien hizo el cambio. Va después del commit y es de mejor esfuerzo.
+   */
+  private async notifyUnitChanged(
+    family: Family,
+    actorId: string | null,
+  ): Promise<void> {
+    const unit = family.unit?.identifier;
+    await this.notifyFamilyChange(
+      'account.changed',
+      family.organizationId,
+      (family.members ?? []).map((member) => member.id),
+      {
+        title: 'Cambió la unidad de tu familia',
+        message: unit
+          ? `Tu familia "${family.name}" ahora está en la unidad ${unit}.`
+          : `Tu familia "${family.name}" ya no tiene una unidad asignada.`,
+        data: { familyId: family.id, unitIdentifier: unit ?? null },
+      },
+      actorId,
+    );
   }
 
   /**
@@ -669,16 +696,17 @@ export class FamiliesService {
     this.logger.log(
       `Familia ${id} eliminada (${memberIds.length} miembros liberados)`,
     );
-    for (const memberId of memberIds) {
-      await this.notifySafely({
-        recipientId: memberId,
-        type: NotificationType.FAMILY_UPDATE,
-        title: 'Removido de Familia',
-        message: `La familia "${family.name}" fue eliminada y ya no perteneces a ella`,
-        priority: NotificationPriority.NORMAL,
-        data: { familyId: id, familyName: family.name },
-      });
-    }
+    await this.notifyFamilyChange(
+      'account.changed',
+      family.organizationId,
+      memberIds,
+      {
+        title: 'Tu familia fue eliminada',
+        message: `La familia "${family.name}" fue eliminada y ya no perteneces a ella.`,
+        data: { familyId: id },
+      },
+      actorId,
+    );
   }
 
   /**
@@ -701,15 +729,39 @@ export class FamiliesService {
     return locked;
   }
 
-  /** Notificación de mejor esfuerzo: un fallo se registra y NUNCA revierte ni interrumpe la operación ya confirmada. */
-  private async notifySafely(
-    input: Parameters<NotificationsService['create']>[0],
+  /**
+   * Aviso de cambio de familia, de mejor esfuerzo: un fallo se registra y
+   * NUNCA revierte ni interrumpe la operación ya confirmada.
+   *  - `account.changed`: a la persona afectada;
+   *  - `family.member-changed`: al resto de la familia.
+   * Una sola llamada por mensaje (los destinatarios comparten el texto).
+   */
+  private async notifyFamilyChange(
+    eventKey: 'account.changed' | 'family.member-changed',
+    organizationId: string | null,
+    userIds: readonly string[],
+    notice: { title: string; message: string; data: NotificationData },
+    actorId: string | null = null,
   ): Promise<void> {
+    // Un cambio que la persona se hace a sí misma no se le avisa.
+    const targets =
+      eventKey === 'account.changed' && actorId
+        ? userIds.filter((userId) => userId !== actorId)
+        : userIds;
+    if (targets.length === 0) {
+      return;
+    }
     try {
-      await this.notificationsService.create(input);
+      await this.notificationsService.notify({
+        eventKey,
+        recipients: { organizationId, userIds: targets },
+        title: notice.title,
+        message: notice.message,
+        data: notice.data,
+      });
     } catch (error) {
       this.logger.warn(
-        `No se pudo enviar la notificación "${input.title}" al usuario ${input.recipientId}: ${error instanceof Error ? error.message : String(error)}`,
+        `No se pudo enviar el aviso "${notice.title}": ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
@@ -834,25 +886,26 @@ export class FamiliesService {
   private async notifyMembersAdded(
     family: Family,
     added: readonly User[],
+    actorId: string | null = null,
   ): Promise<void> {
     if (added.length === 0) {
       return;
     }
     const addedIds = new Set(added.map((user) => user.id));
-    for (const user of added) {
-      await this.notifySafely({
-        recipientId: user.id,
-        type: NotificationType.FAMILY_UPDATE,
-        title: 'Agregado a Familia',
-        message: `Has sido agregado a la familia "${family.name}"`,
-        priority: NotificationPriority.NORMAL,
+    await this.notifyFamilyChange(
+      'account.changed',
+      family.organizationId,
+      [...addedIds],
+      {
+        title: 'Te agregaron a una familia',
+        message: `Te agregaron a la familia "${family.name}".`,
         data: {
           familyId: family.id,
-          familyName: family.name,
           unitIdentifier: family.unit?.identifier || null,
         },
-      });
-    }
+      },
+      actorId,
+    );
     let existingMembers: User[] = [];
     try {
       existingMembers = (await this.findOne(family.id)).members.filter(
@@ -863,22 +916,17 @@ export class FamiliesService {
         `No se pudo leer a los miembros de la familia ${family.id} para avisarles: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    for (const member of existingMembers) {
-      for (const user of added) {
-        await this.notifySafely({
-          recipientId: member.id,
-          type: NotificationType.FAMILY_UPDATE,
-          title: 'Nuevo Miembro en la Familia',
-          message: `${user.name} ha sido agregado a tu familia`,
-          priority: NotificationPriority.NORMAL,
-          data: {
-            familyId: family.id,
-            familyName: family.name,
-            newMemberId: user.id,
-            newMemberName: user.name,
-          },
-        });
-      }
+    for (const user of added) {
+      await this.notifyFamilyChange(
+        'family.member-changed',
+        family.organizationId,
+        existingMembers.map((member) => member.id),
+        {
+          title: 'Nuevo miembro en tu familia',
+          message: `${user.name} se sumó a tu familia.`,
+          data: { familyId: family.id, memberId: user.id },
+        },
+      );
     }
   }
 
@@ -887,6 +935,7 @@ export class FamiliesService {
     familyId: string,
     userId: string,
     scope: FamilyScope | null = null,
+    actorId: string | null = null,
   ): Promise<Family> {
     const family = await this.findOne(familyId, scope);
     await this.assertUserIsMemberOfFamilyOrganization(family, userId);
@@ -898,7 +947,7 @@ export class FamiliesService {
     }
     // Fase 4 · P7.L: ids, no nombres (el de la familia suele ser un apellido).
     this.logger.log(`Usuario ${userId} agregado a la familia ${family.id}`);
-    await this.notifyMembersAdded(family, added);
+    await this.notifyMembersAdded(family, added, actorId);
     return this.findOne(familyId);
   }
 
@@ -907,6 +956,7 @@ export class FamiliesService {
     familyId: string,
     userId: string,
     scope: FamilyScope | null = null,
+    actorId: string | null = null,
   ): Promise<Family> {
     const family = await this.findOne(familyId, scope);
 
@@ -929,37 +979,31 @@ export class FamiliesService {
 
     this.logger.log(`Usuario ${user.id} removido de la familia ${family.id}`);
 
-    // Enviar notificación al usuario removido
-    await this.notificationsService.create({
-      recipientId: userId,
-      type: NotificationType.FAMILY_UPDATE,
-      title: 'Removido de Familia',
-      message: `Has sido removido de la familia "${family.name}"`,
-      priority: NotificationPriority.NORMAL,
-      data: {
-        familyId: family.id,
-        familyName: family.name,
+    // Aviso a la persona removida (de mejor esfuerzo: el cambio ya está hecho).
+    await this.notifyFamilyChange(
+      'account.changed',
+      family.organizationId,
+      [userId],
+      {
+        title: 'Ya no estás en una familia',
+        message: `Te quitaron de la familia "${family.name}".`,
+        data: { familyId: family.id },
       },
-    });
+      actorId,
+    );
 
-    // Notificar a los miembros restantes de la familia
+    // Aviso a los miembros que quedan
     const updatedFamily = await this.findOne(familyId);
-
-    for (const member of updatedFamily.members) {
-      await this.notificationsService.create({
-        recipientId: member.id,
-        type: NotificationType.FAMILY_UPDATE,
-        title: 'Miembro Removido de la Familia',
-        message: `${userName} ha sido removido de tu familia`,
-        priority: NotificationPriority.NORMAL,
-        data: {
-          familyId: family.id,
-          familyName: family.name,
-          removedMemberId: userId,
-          removedMemberName: userName,
-        },
-      });
-    }
+    await this.notifyFamilyChange(
+      'family.member-changed',
+      family.organizationId,
+      updatedFamily.members.map((member) => member.id),
+      {
+        title: 'Un miembro dejó tu familia',
+        message: `${userName} dejó tu familia.`,
+        data: { familyId: family.id, memberId: userId },
+      },
+    );
 
     return updatedFamily;
   }
@@ -975,6 +1019,7 @@ export class FamiliesService {
     familyId: string,
     userIds: string[],
     scope: FamilyScope | null = null,
+    actorId: string | null = null,
   ): Promise<Family> {
     const family = await this.findOne(familyId, scope);
     const uniqueIds = [...new Set(userIds)];
@@ -986,7 +1031,7 @@ export class FamiliesService {
     this.logger.log(
       `${added.length} usuarios agregados a la familia ${family.id}`,
     );
-    await this.notifyMembersAdded(family, added);
+    await this.notifyMembersAdded(family, added, actorId);
     return this.findOne(familyId);
   }
 

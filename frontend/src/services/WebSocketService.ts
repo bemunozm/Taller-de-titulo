@@ -29,6 +29,10 @@ export interface RealtimeSession {
 }
 
 export const NOTIFICATION_EVENT = 'notification'
+export const NOTIFICATION_UPDATED_EVENT = 'notification:updated'
+export const NOTIFICATION_COUNTERS_EVENT = 'notification:counters'
+/** Cliente -> servidor: `{ visible }`. Con la app visible el servidor no manda el aviso con la app cerrada. */
+export const PRESENCE_EVENT = 'presence:visible'
 export const ANOMALY_HIGHLIGHT_EVENT = 'security:anomaly_highlight'
 export const ANOMALY_UPDATED_EVENT = 'security:anomaly_updated'
 
@@ -52,6 +56,11 @@ function resolveSocketUrl(): string | null {
   return raw.trim().replace(/\/+$/, '')
 }
 
+/** La pestaña está a la vista: visible y con el foco puesto. */
+function isAppVisible(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'visible' && document.hasFocus()
+}
+
 async function isSessionStillValid(session: RealtimeSession): Promise<boolean> {
   try {
     return await session.verifySession()
@@ -65,8 +74,9 @@ async function isSessionStillValid(session: RealtimeSession): Promise<boolean> {
  * el handshake por la cookie de sesión de better-auth (`withCredentials`).
  * Hay un solo socket por pestaña y lo gobierna `RealtimeConnection` según el
  * estado de login: conecta con un usuario autenticado y se cierra en logout.
- * El servidor asigna las salas; el cliente no emite nada (sin `register` ni
- * `join_room`).
+ * El servidor asigna las salas; el único mensaje que el cliente emite es
+ * `presence:visible` (si la app está a la vista), al conectar, al cambiar la
+ * visibilidad o el foco, y `false` antes de cerrar.
  *
  * Ante un rechazo del middleware (`connect_error` con el socket inactivo,
  * p. ej. `unauthorized`) o un `io server disconnect` (sesión expirada,
@@ -86,7 +96,10 @@ export class WebSocketService {
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null
   private stableTimer: ReturnType<typeof setTimeout> | null = null
   private isVerifying = false
+  private stopPresence: (() => void) | null = null
   private readonly notificationHandlers = new Set<NotificationHandler>()
+  private readonly notificationUpdatedHandlers = new Set<NotificationHandler>()
+  private readonly notificationCounterHandlers = new Set<NotificationHandler>()
   private readonly anomalyHandlers = new Set<AnomalyHighlightHandler>()
   private readonly anomalyUpdateHandlers = new Set<AnomalyUpdateHandler>()
   private readonly statusListeners = new Set<StatusListener>()
@@ -124,8 +137,11 @@ export class WebSocketService {
     this.socket = socket
     this.setStatus('connecting')
 
+    this.stopPresence = this.watchPresence()
+
     socket.on('connect', () => {
       this.setStatus('connected')
+      this.emitPresence()
       this.clearStableTimer()
       this.stableTimer = setTimeout(() => {
         this.stableTimer = null
@@ -162,6 +178,14 @@ export class WebSocketService {
       })
     })
 
+    socket.on(NOTIFICATION_UPDATED_EVENT, (payload: unknown) => {
+      this.dispatch(this.notificationUpdatedHandlers, payload)
+    })
+
+    socket.on(NOTIFICATION_COUNTERS_EVENT, (payload: unknown) => {
+      this.dispatch(this.notificationCounterHandlers, payload)
+    })
+
     socket.on(ANOMALY_HIGHLIGHT_EVENT, (payload: unknown) => {
       const highlight = parseAnomalyHighlight(payload)
       if (!highlight) {
@@ -191,6 +215,33 @@ export class WebSocketService {
     })
   }
 
+  /**
+   * Dice al servidor si esta pestaña está a la vista (visible y con foco). Solo viaja por un socket
+   * conectado; una conexión nueva empieza como "no visible" hasta que informe.
+   */
+  emitPresence(visible: boolean = isAppVisible()): void {
+    if (!this.socket || this.status !== 'connected') {
+      return
+    }
+    this.socket.emit(PRESENCE_EVENT, { visible })
+  }
+
+  /** Reenvía la presencia en cada cambio de visibilidad o foco; devuelve cómo soltar los oyentes. */
+  private watchPresence(): () => void {
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+      return () => undefined
+    }
+    const report = () => this.emitPresence()
+    document.addEventListener('visibilitychange', report)
+    window.addEventListener('focus', report)
+    window.addEventListener('blur', report)
+    return () => {
+      document.removeEventListener('visibilitychange', report)
+      window.removeEventListener('focus', report)
+      window.removeEventListener('blur', report)
+    }
+  }
+
   /** Cierre intencional (logout, sin sesión, kiosko). Los handlers suscritos se conservan. */
   disconnect(): void {
     this.teardown()
@@ -204,6 +255,22 @@ export class WebSocketService {
     this.notificationHandlers.add(handler)
     return () => {
       this.notificationHandlers.delete(handler)
+    }
+  }
+
+  /** `notification:updated`: cambió algo de avisos que el usuario ya tiene (payload sin validar). */
+  onNotificationUpdated(handler: NotificationHandler): () => void {
+    this.notificationUpdatedHandlers.add(handler)
+    return () => {
+      this.notificationUpdatedHandlers.delete(handler)
+    }
+  }
+
+  /** `notification:counters`: contadores reales (payload sin validar). */
+  onNotificationCounters(handler: NotificationHandler): () => void {
+    this.notificationCounterHandlers.add(handler)
+    return () => {
+      this.notificationCounterHandlers.delete(handler)
     }
   }
 
@@ -283,6 +350,16 @@ export class WebSocketService {
     this.setStatus('session-ended')
   }
 
+  private dispatch(handlers: ReadonlySet<NotificationHandler>, payload: unknown): void {
+    handlers.forEach((handler) => {
+      try {
+        handler(payload)
+      } catch {
+        // Aislado a propósito: el error es del handler, no del socket.
+      }
+    })
+  }
+
   private teardown(): void {
     this.clearStableTimer()
     if (this.recoveryTimer) {
@@ -290,6 +367,11 @@ export class WebSocketService {
       this.recoveryTimer = null
     }
     this.isVerifying = false
+
+    // Antes de cerrar, la app deja de estar a la vista: así el servidor vuelve a mandar los avisos externos.
+    this.emitPresence(false)
+    this.stopPresence?.()
+    this.stopPresence = null
 
     const socket = this.socket
     this.socket = null

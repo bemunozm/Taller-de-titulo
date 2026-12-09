@@ -1,8 +1,11 @@
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { QueryClient } from '@tanstack/react-query'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AppNotification } from '@/types/index'
+import type { NotificationItem } from '@/types/notifications'
+import { notificationKeys } from '@/helpers/notificationsCache'
+import { makeIntercomCall } from '@/test/notificationFixtures'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { ArrivalRequestCard } from './ArrivalRequestCard'
 
@@ -10,10 +13,10 @@ const apiMock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), request: vi.fn(
 vi.mock('@/lib/axios', () => ({ default: apiMock }))
 
 const notificationsMock = vi.hoisted(() => ({
-  notifications: [] as AppNotification[],
-  markAsRead: vi.fn(),
+  notifications: [] as NotificationItem[],
 }))
-vi.mock('@/hooks/useNotifications', () => ({ useNotifications: () => notificationsMock }))
+vi.mock('@/hooks/useNotifications', () => ({ usePendingResponses: () => ({ items: notificationsMock.notifications }) }))
+vi.mock('@/hooks/useAuth', () => ({ useAuth: () => ({ data: { id: 'user-1', name: 'Ana' } }) }))
 
 const toastMock = vi.hoisted(() => ({ success: vi.fn(), info: vi.fn(), error: vi.fn() }))
 vi.mock('react-toastify', () => ({ toast: toastMock }))
@@ -31,27 +34,39 @@ function httpError(status: number, data: unknown = {}): AxiosError {
 
 function arrivalNotification(
   data: Record<string, unknown> = {},
-  timestamp: Date = new Date(Date.now() - 2 * 60 * 1000),
-): AppNotification {
-  return {
-    id: 'notif-1',
-    read: false,
-    receivedAt: new Date(),
-    payload: {
-      title: 'Visitante en Portería',
-      message: 'Hay alguien esperando',
-      type: 'VISITOR_ARRIVAL',
-      requiresAction: true,
-      timestamp,
-      data: {
-        sessionId: SESSION_ID,
-        visitId: VISIT_ID,
-        expiresAt: new Date(Date.now() + 28 * 60 * 1000).toISOString(),
-        visitor: { name: 'Repartidor', plate: 'PLHS90', reason: 'Entrega de paquete' },
-        ...data,
-      },
+  createdAt: Date = new Date(Date.now() - 2 * 60 * 1000),
+): NotificationItem {
+  const { expiresAt, ...rest } = data
+  return makeIntercomCall(
+    {
+      id: 'notif-1',
+      createdAt: createdAt.toISOString(),
+      ...(typeof expiresAt === 'string' ? { expiresAt } : {}),
     },
-  }
+    { visitor: { name: 'Repartidor', plate: 'PL**90' }, ...rest },
+  )
+}
+
+const REQUEST_URL = `/concierge/session/${SESSION_ID}/request`
+
+function mockRequestDetail(overrides: Record<string, unknown> = {}) {
+  apiMock.get.mockImplementation((url: string) =>
+    url === REQUEST_URL
+      ? Promise.resolve({
+          data: {
+            sessionId: SESSION_ID,
+            visitId: VISIT_ID,
+            awaitingResponse: true,
+            visitorName: 'Repartidor',
+            plate: 'PLHS90',
+            unitIdentifier: 'A-303',
+            requestedAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 28 * 60_000).toISOString(),
+            ...overrides,
+          },
+        })
+      : Promise.reject(new Error(`URL inesperada: ${url}`)),
+  )
 }
 
 function mockBackend(respond: () => Promise<unknown> = () => Promise.resolve({ data: { entryRegistered: true } })) {
@@ -70,8 +85,14 @@ function respondCalls(): unknown[][] {
   return apiMock.post.mock.calls.filter(([url]) => url === RESPOND_URL)
 }
 
+function cachedStatus(queryClient: QueryClient) {
+  return queryClient.getQueryData<NotificationItem[]>(notificationKeys.pending('user-1'))?.[0]?.status
+}
+
 async function renderReady() {
-  const result = renderWithProviders(<ArrivalRequestCard />)
+  const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } })
+  const result = renderWithProviders(<ArrivalRequestCard />, { queryClient })
+  result.queryClient.setQueryData(notificationKeys.pending('user-1'), notificationsMock.notifications)
   const accept = await screen.findByRole('button', { name: 'Dejar entrar' })
   await waitFor(() => expect(accept).toBeEnabled())
   return result
@@ -153,27 +174,39 @@ describe('ArrivalRequestCard', () => {
     expect(container).toBeEmptyDOMElement()
   })
 
-  it('ignora las solicitudes vencidas, leídas o de otro tipo', () => {
+  it('ignora las solicitudes vencidas o ya resueltas', () => {
     notificationsMock.notifications = [
       arrivalNotification({ expiresAt: new Date(Date.now() - 1000).toISOString() }),
-      { ...arrivalNotification(), id: 'notif-2', read: true },
+      { ...arrivalNotification(), id: 'notif-2', status: 'resolved' },
     ]
     const { container } = renderWithProviders(<ArrivalRequestCard />)
 
     expect(container).toBeEmptyDOMElement()
   })
 
-  it('muestra quién está en la entrada, el motivo, el tiempo restante y los dos botones', async () => {
+  it('muestra quién está en la entrada, su patente completa y la casa, el tiempo restante y los dos botones', async () => {
     mockBackend()
+    mockRequestDetail()
     await renderReady()
 
     const card = screen.getByRole('region', { name: 'Hay alguien en la entrada' })
     expect(within(card).getByText('Repartidor')).toBeInTheDocument()
-    expect(within(card).getByText('PL·HS·90')).toBeInTheDocument()
-    expect(card).toHaveTextContent('dice que viene a tu casa.')
-    expect(card).toHaveTextContent('Motivo: Entrega de paquete.')
+    expect(await within(card).findByText('PL·HS·90')).toBeInTheDocument()
+    expect(card).toHaveTextContent('dice que viene a tu casa (unidad A-303).')
+    expect(card).not.toHaveTextContent('Motivo')
     expect(card).toHaveTextContent('Llegó hace 2 minutos · quedan 28 min para responder')
     expect(within(card).getByRole('button', { name: 'Rechazar' })).toBeEnabled()
+    expect(within(card).getByRole('button', { name: 'Dejar entrar' })).toBeEnabled()
+  })
+
+  it('si no se puede pedir el detalle, muestra la patente enmascarada tal cual y no la deforma', async () => {
+    mockBackend()
+    apiMock.get.mockRejectedValue(new Error('sin red'))
+    await renderReady()
+
+    const card = screen.getByRole('region', { name: 'Hay alguien en la entrada' })
+    expect(card).toHaveTextContent('PL••90')
+    expect(card).not.toHaveTextContent('PL90')
     expect(within(card).getByRole('button', { name: 'Dejar entrar' })).toBeEnabled()
   })
 
@@ -189,8 +222,8 @@ describe('ArrivalRequestCard', () => {
       arrivalNotification(),
       { ...arrivalNotification({ sessionId: 'session-2', visitor: { name: 'Otra Visita' } }), id: 'notif-2' },
       { ...arrivalNotification({ sessionId: 'session-3', visitor: { name: 'Tercera Visita' } }), id: 'notif-3' },
-      // Leída o vencida no cuentan.
-      { ...arrivalNotification({ sessionId: 'session-4' }), id: 'notif-4', read: true },
+      // Resuelta o vencida no cuentan.
+      { ...arrivalNotification({ sessionId: 'session-4' }), id: 'notif-4', status: 'resolved' },
       {
         ...arrivalNotification({ sessionId: 'session-5', expiresAt: new Date(Date.now() - 1000).toISOString() }),
         id: 'notif-5',
@@ -226,7 +259,7 @@ describe('ArrivalRequestCard', () => {
     await waitFor(() => expect(respondCalls()).toHaveLength(1))
     expect(respondCalls()[0]?.[1]).toStrictEqual({ approved: true, visitId: VISIT_ID })
     expect(await screen.findByText('Listo, la visita puede entrar.')).toBeInTheDocument()
-    expect(notificationsMock.markAsRead).toHaveBeenCalledWith('notif-1')
+    expect(cachedStatus(queryClient)).toBe('resolved')
     expect(toastMock.success).toHaveBeenCalledWith('Visita aprobada. El acceso quedó habilitado.')
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['visits'] })
     expect(screen.queryByRole('button', { name: 'Dejar entrar' })).not.toBeInTheDocument()
@@ -308,14 +341,14 @@ describe('ArrivalRequestCard', () => {
   it('ya respondida (409): lo dice, quita los botones y no ofrece reintentar', async () => {
     mockBackend(() => Promise.reject(httpError(409, { statusCode: 409, message: 'Conflict' })))
     const user = userEvent.setup()
-    await renderReady()
+    const { queryClient } = await renderReady()
 
     await user.click(screen.getByRole('button', { name: 'Dejar entrar' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('La solicitud ya fue respondida o expiró.')
     expect(screen.queryByRole('button', { name: 'Dejar entrar' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Rechazar' })).not.toBeInTheDocument()
-    expect(notificationsMock.markAsRead).toHaveBeenCalledWith('notif-1')
+    expect(cachedStatus(queryClient)).toBe('resolved')
   })
 
   it('un error que se puede reintentar deja los botones activos', async () => {

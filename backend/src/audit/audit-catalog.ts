@@ -66,7 +66,7 @@ export const EMITTED_AUDIT_ACTIONS: readonly AuditAction[] = [
   AuditAction.RETENTION_SWEEP,
 ];
 
-/** Módulos con al menos un emisor (`NOTIFICATIONS` y `MEDIAMTX` no tienen). */
+/** Módulos con al menos un emisor (`MEDIAMTX` no tiene). */
 export const EMITTED_AUDIT_MODULES: readonly AuditModule[] = [
   AuditModule.AUTH,
   AuditModule.USERS,
@@ -78,6 +78,7 @@ export const EMITTED_AUDIT_MODULES: readonly AuditModule[] = [
   AuditModule.VISITS,
   AuditModule.VEHICLES,
   AuditModule.DETECTIONS,
+  AuditModule.NOTIFICATIONS,
   AuditModule.DIGITAL_CONCIERGE,
   AuditModule.PRIVACY,
   AuditModule.UNITS,
@@ -109,6 +110,8 @@ export const AUDIT_ENTITY_TYPES: readonly string[] = [
   'DoorOpenHold',
   'DoorOpenRejected',
   'RetentionRun',
+  'NotificationPreferences',
+  'PushDevice',
 ];
 
 export interface AuditCatalog {

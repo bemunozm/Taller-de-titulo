@@ -1263,3 +1263,106 @@ describe('Cloudflare R2 (contracts/media-storage.json -> config)', () => {
     ).toThrow(/MEDIA_BACKFILL_ENABLED/);
   });
 });
+
+/**
+ * Rediseño de Notificaciones: claves VAPID de los avisos con la app cerrada
+ * (Web Push). Las tres van juntas; sin ellas el canal queda desactivado.
+ */
+describe('VAPID_* (avisos con la app cerrada)', () => {
+  const PUBLIC_KEY = `B${'a'.repeat(86)}`;
+  const PRIVATE_KEY = 'b'.repeat(43);
+  const VAPID = {
+    VAPID_PUBLIC_KEY: PUBLIC_KEY,
+    VAPID_PRIVATE_KEY: PRIVATE_KEY,
+    VAPID_SUBJECT: 'mailto:avisos@vigilia.example.cl',
+  };
+
+  function issuesOf(env: Record<string, unknown>): string {
+    try {
+      validateEnv(env);
+      return '';
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+
+  it('son opcionales: sin ninguna el arranque es válido (canal desactivado)', () => {
+    expect(() => validateEnv(validEnv())).not.toThrow();
+    expect(() =>
+      validateEnv(
+        validEnv({
+          VAPID_PUBLIC_KEY: '',
+          VAPID_PRIVATE_KEY: ' ',
+          VAPID_SUBJECT: '',
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it('las tres juntas y bien formadas son válidas', () => {
+    expect(() => validateEnv(validEnv(VAPID))).not.toThrow();
+    expect(() =>
+      validateEnv(
+        validEnv({
+          ...VAPID,
+          VAPID_SUBJECT: 'https://vigilia.example.cl/contacto',
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it.each(['VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY', 'VAPID_SUBJECT'])(
+    'si falta %s pero hay otra, el arranque falla nombrando la variable que falta',
+    (missing) => {
+      const env = validEnv({ ...VAPID, [missing]: undefined });
+      const message = issuesOf(env);
+      expect(message).toContain(
+        `${missing}: es obligatoria cuando se define otra variable VAPID`,
+      );
+    },
+  );
+
+  it('rechaza claves con formato inválido sin imprimir su valor', () => {
+    const secretLooking = 'clave-privada-con-guiones_y_símbolos!';
+    const message = issuesOf(
+      validEnv({ ...VAPID, VAPID_PRIVATE_KEY: secretLooking }),
+    );
+    expect(message).toContain('VAPID_PRIVATE_KEY');
+    expect(message).toContain('43 caracteres');
+    expect(message).not.toContain(secretLooking);
+
+    expect(
+      issuesOf(validEnv({ ...VAPID, VAPID_PUBLIC_KEY: 'corta' })),
+    ).toContain('VAPID_PUBLIC_KEY');
+  });
+
+  it.each([
+    'avisos@vigilia.cl',
+    'mailto:sin-arroba.cl',
+    'mailto:a@b',
+    'http://vigilia.example.cl',
+    'https://localhost/contacto',
+    'https://127.0.0.1/contacto',
+    'https://user:pass@vigilia.example.cl',
+    'ftp://vigilia.example.cl',
+    `mailto:${'a'.repeat(300)}@x.cl`,
+  ])('el contacto %s no es válido (mailto: o URL https pública)', (subject) => {
+    expect(issuesOf(validEnv({ ...VAPID, VAPID_SUBJECT: subject }))).toContain(
+      'VAPID_SUBJECT',
+    );
+  });
+
+  it('backend/.env.example documenta las tres variables, vacías (sin claves reales)', () => {
+    const example = readFileSync(
+      join(__dirname, '..', '..', '.env.example'),
+      'utf8',
+    );
+    for (const name of [
+      'VAPID_PUBLIC_KEY',
+      'VAPID_PRIVATE_KEY',
+      'VAPID_SUBJECT',
+    ]) {
+      expect(example).toMatch(new RegExp(`^${name}=$`, 'm'));
+    }
+  });
+});

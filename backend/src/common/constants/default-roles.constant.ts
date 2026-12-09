@@ -15,6 +15,8 @@
 import {
   CONDOMINIUM_VIEW_ALL_PERMISSION,
   MANUAL_OPEN_PERMISSION,
+  NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION,
+  NOTIFICATIONS_RECEIVE_GATE_PERMISSION,
   PRIVACY_MANAGE_PERMISSION,
 } from './default-permissions.constant';
 
@@ -123,11 +125,12 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Guardián: revisar/descartar anomalías
       'anomalies.resolve',
 
-      // Notificaciones
+      // Notificaciones (propias) y avisos de administración
       'notifications.read',
       'notifications.create',
       'notifications.mark-read',
       'notifications.delete',
+      NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION,
 
       // Conserje Digital
       'digital-concierge.access',
@@ -206,10 +209,12 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Guardián: revisar/descartar anomalías (sin conserje humano lo hace el Administrador)
       'anomalies.resolve',
 
-      // Notificaciones
+      // Notificaciones (propias) y avisos operativos de portería
       'notifications.read',
       'notifications.create',
       'notifications.mark-read',
+      'notifications.delete',
+      NOTIFICATIONS_RECEIVE_GATE_PERMISSION,
 
       // Conserje Digital
       'digital-concierge.access',
@@ -259,9 +264,10 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Unidad propia - Solo lectura
       'units.read',
 
-      // Notificaciones
+      // Notificaciones (propias)
       'notifications.read',
       'notifications.mark-read',
+      'notifications.delete',
 
       // Detecciones - Solo ver las propias
       'detections.read',
@@ -334,6 +340,11 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'detections.update',
       'detections.delete',
 
+      // Notificaciones (propias)
+      'notifications.read',
+      'notifications.mark-read',
+      'notifications.delete',
+
       // Tokens
       'tokens.read',
       'tokens.create',
@@ -381,10 +392,11 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Alcance: todo el condominio (P5)
       CONDOMINIUM_VIEW_ALL_PERMISSION,
 
-      // Notificaciones
+      // Notificaciones (propias)
       'notifications.read',
       'notifications.create',
       'notifications.mark-read',
+      'notifications.delete',
 
       // Conserje Digital
       'digital-concierge.access',

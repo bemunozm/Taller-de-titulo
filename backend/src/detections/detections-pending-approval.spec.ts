@@ -60,7 +60,7 @@ interface ChainQb {
 /** QueryBuilder that returns itself for every chained call. */
 function chainQb(affected: number): ChainQb {
   const qb: ChainQb = { execute: jest.fn().mockResolvedValue({ affected }) };
-  for (const method of ['update', 'set', 'where', 'andWhere']) {
+  for (const method of ['update', 'set', 'where', 'andWhere', 'returning']) {
     qb[method] = jest.fn(() => qb);
   }
   return qb;
@@ -76,6 +76,7 @@ describe('DetectionsService - approving a pending pass opens the gate', () => {
   };
   let hub: { sendDoorOpen: jest.Mock };
   let auditor: { record: jest.Mock };
+  let notificationsService: { notify: jest.Mock; resolveByRef: jest.Mock };
   let claim: ChainQb;
   let errorLog: jest.SpyInstance;
   let service: DetectionsService;
@@ -106,12 +107,16 @@ describe('DetectionsService - approving a pending pass opens the gate', () => {
     };
     hub = { sendDoorOpen: jest.fn().mockReturnValue(1) };
     auditor = { record: jest.fn() };
+    notificationsService = {
+      notify: jest.fn().mockResolvedValue([]),
+      resolveByRef: jest.fn().mockResolvedValue(1),
+    };
     service = new DetectionsService(
       {} as Repository<PlateDetection>,
       attemptsRepo as unknown as Repository<AccessAttempt>,
       {} as Repository<Camera>,
       {} as VehiclesService,
-      {} as NotificationsService,
+      notificationsService as unknown as NotificationsService,
       {} as UsersService,
       hub as unknown as HubGateway,
       auditor as unknown as DoorOpenAuditor,
@@ -283,7 +288,10 @@ describe('DetectionsService - approving a pending pass opens the gate', () => {
         attemptsRepo as unknown as Repository<AccessAttempt>,
         {} as Repository<Camera>,
         {} as VehiclesService,
-        {} as NotificationsService,
+        {
+          notify: jest.fn().mockResolvedValue([]),
+          resolveByRef: jest.fn().mockResolvedValue(1),
+        } as unknown as NotificationsService,
         {} as UsersService,
         hub as unknown as HubGateway,
         auditor as unknown as DoorOpenAuditor,
@@ -344,6 +352,136 @@ describe('DetectionsService - approving a pending pass opens the gate', () => {
     expect(auditor.record).not.toHaveBeenCalled();
     expect(result.attempt.decision).toBe('Denegado');
     expect(result.gate).toBeNull();
+  });
+
+  describe('checkPendingDetectionStatus: el vencimiento no pisa una respuesta (carrera)', () => {
+    const expiredAttempt = () =>
+      pendingAttempt({ expiresAt: new Date(Date.now() - 1_000) });
+
+    beforeEach(() => {
+      (attemptsRepo as unknown as { find: jest.Mock }).find = jest
+        .fn()
+        .mockResolvedValue([
+          {
+            id: ATTEMPT_ID,
+            organizationId: ORG,
+            detection: { id: DETECTION_ID, plate: 'ABCD12' },
+          },
+        ]);
+    });
+
+    it('vence con un UPDATE condicionado a que siga Pendiente y avisa que el portón no se abrió', async () => {
+      attemptsRepo.findOne.mockResolvedValue(expiredAttempt());
+
+      const result = await service.checkPendingDetectionStatus(ATTEMPT_ID, CTX);
+
+      expect(result).toEqual({ active: false, reason: 'Detección expirada' });
+      expect(attemptsRepo.update).toHaveBeenCalledWith(
+        { id: ATTEMPT_ID, decision: 'Pendiente' },
+        { decision: 'Expirado', reason: 'Tiempo de decisión expirado' },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({ eventKey: 'vehicle.pending-expired' }),
+      );
+    });
+
+    it('si un conserje respondió entre la lectura y el UPDATE: su decisión no se pisa y NO se avisa "no se abrió"', async () => {
+      attemptsRepo.findOne
+        .mockResolvedValueOnce(expiredAttempt())
+        .mockResolvedValueOnce(pendingAttempt({ decision: 'Permitido' }));
+      attemptsRepo.update.mockResolvedValue({ affected: 0 });
+
+      const result = await service.checkPendingDetectionStatus(ATTEMPT_ID, CTX);
+
+      expect(result).toEqual({
+        active: false,
+        reason: 'Intento ya procesado: Permitido',
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+
+    it('el aviso no demora la respuesta (corre en segundo plano)', async () => {
+      attemptsRepo.findOne.mockResolvedValue(expiredAttempt());
+      notificationsService.notify.mockImplementation(
+        () => new Promise(() => undefined),
+      );
+
+      await expect(
+        service.checkPendingDetectionStatus(ATTEMPT_ID, CTX),
+      ).resolves.toEqual({ active: false, reason: 'Detección expirada' });
+    });
+
+    it('un intento vigente sigue activo y no escribe nada', async () => {
+      attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+
+      await expect(
+        service.checkPendingDetectionStatus(ATTEMPT_ID, CTX),
+      ).resolves.toEqual({ active: true });
+      expect(attemptsRepo.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('the first response resolves the "vehicle.pending" notice for everyone', () => {
+    const ref = { type: 'detection-attempt', id: ATTEMPT_ID };
+
+    it('approve: resolves the notice linked to the attempt as approved, by the responder', async () => {
+      attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+      givenClaim(1);
+
+      await service.respondToPendingDetection(
+        ATTEMPT_ID,
+        responder,
+        { decision: 'approved' },
+        CTX,
+      );
+
+      expect(notificationsService.resolveByRef).toHaveBeenCalledTimes(1);
+      expect(notificationsService.resolveByRef).toHaveBeenCalledWith(ref, {
+        resolution: 'approved',
+        resolvedById: 'conserje-1',
+      });
+      // Se resuelve cuando la decisión ya está escrita.
+      expect(claim.execute.mock.invocationCallOrder[0]).toBeLessThan(
+        notificationsService.resolveByRef.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('deny: resolves it as rejected', async () => {
+      attemptsRepo.findOne.mockResolvedValue(pendingAttempt());
+      givenClaim(1);
+
+      await service.respondToPendingDetection(
+        ATTEMPT_ID,
+        responder,
+        { decision: 'denied' },
+        CTX,
+      );
+
+      expect(notificationsService.resolveByRef).toHaveBeenCalledWith(ref, {
+        resolution: 'rejected',
+        resolvedById: 'conserje-1',
+      });
+    });
+
+    it('a lost claim (another response won) or an expired attempt leaves the notice alone', async () => {
+      attemptsRepo.findOne
+        .mockResolvedValueOnce(pendingAttempt())
+        .mockResolvedValueOnce(pendingAttempt({ decision: 'Permitido' }));
+      givenClaim(0);
+
+      await expect(
+        service.respondToPendingDetection(
+          ATTEMPT_ID,
+          responder,
+          { decision: 'approved' },
+          CTX,
+        ),
+      ).rejects.toThrow(ConflictException);
+
+      expect(notificationsService.resolveByRef).not.toHaveBeenCalled();
+    });
   });
 
   it('lost claim (another response won): 409 and nothing opens', async () => {
@@ -683,7 +821,7 @@ describe('DetectionsService - which camera asked for the approval', () => {
   describe('notification and attempt written when a pending pass is created', () => {
     let passages: PassagesDouble;
     let attemptsRepo: { create: jest.Mock; save: jest.Mock };
-    let notifications: { notifyByRoleForOrganization: jest.Mock };
+    let notifications: { notify: jest.Mock; resolveByRef: jest.Mock };
     let service: DetectionsService;
 
     beforeEach(() => {
@@ -712,7 +850,8 @@ describe('DetectionsService - which camera asked for the approval', () => {
         ),
       };
       notifications = {
-        notifyByRoleForOrganization: jest.fn().mockResolvedValue([]),
+        notify: jest.fn().mockResolvedValue([]),
+        resolveByRef: jest.fn().mockResolvedValue(1),
       };
       passages = createPassagesDouble({
         saveDetection: (d) => detectionsRepo.save(d) as Promise<PlateDetection>,
@@ -749,16 +888,19 @@ describe('DetectionsService - which camera asked for the approval', () => {
         ORG,
       );
 
-      expect(notifications.notifyByRoleForOrganization).toHaveBeenCalledTimes(
-        1,
-      );
-      const calls = notifications.notifyByRoleForOrganization.mock
-        .calls as unknown[][];
-      const options = calls[0][5] as { data: Record<string, unknown> };
-      expect(options.data).toMatchObject({
+      expect(notifications.notify).toHaveBeenCalledTimes(1);
+      const calls = notifications.notify.mock.calls as unknown[][];
+      const notice = calls[0][0] as {
+        eventKey: string;
+        data: Record<string, unknown>;
+        response: { ref: { type: string } };
+      };
+      expect(notice.eventKey).toBe('vehicle.pending');
+      // Pide respuesta: se resuelve para todos por el vínculo con el intento.
+      expect(notice.response.ref.type).toBe('detection-attempt');
+      expect(notice.data).toMatchObject({
         cameraId: ACCESS_CAMERA_ID,
         cameraName: 'Acceso vehicular',
-        requiresAction: true,
       });
     });
 
@@ -813,6 +955,7 @@ describe('DetectionsService - which camera asked for the approval', () => {
       qb.getMany = jest.fn().mockResolvedValue([attempt]);
       qb.update = jest.fn(() => qb);
       qb.set = jest.fn(() => qb);
+      qb.returning = jest.fn(() => qb);
       qb.execute = jest.fn().mockResolvedValue({ affected: 0 });
       const cameras = {
         find: jest.fn(() =>
@@ -828,7 +971,10 @@ describe('DetectionsService - which camera asked for the approval', () => {
         } as unknown as Repository<AccessAttempt>,
         cameras as unknown as Repository<Camera>,
         {} as VehiclesService,
-        {} as NotificationsService,
+        {
+          notify: jest.fn().mockResolvedValue([]),
+          resolveByRef: jest.fn().mockResolvedValue(1),
+        } as unknown as NotificationsService,
         {} as UsersService,
         {} as HubGateway,
         { record: jest.fn() } as unknown as DoorOpenAuditor,

@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { join } from 'path';
 import {
@@ -7,15 +8,15 @@ import {
   SelectQueryBuilder,
   UpdateQueryBuilder,
 } from 'typeorm';
+import { intercomCallExpiresAt } from '../../digital-concierge/services/digital-concierge.service';
 import { EXPIRATION_CRON_JOBS, ExpirationService } from './expiration.service';
 import { ConciergeSession } from '../../digital-concierge/entities/concierge-session.entity';
 import type { TokensService } from '../../tokens/tokens.service';
-import type { NotificationsService } from '../../notifications/notifications.service';
+import type {
+  NotificationsService,
+  NotifyInput,
+} from '../../notifications/notifications.service';
 import { AccessAttempt } from '../../detections/entities/access-attempt.entity';
-import {
-  NotificationType,
-  type Notification,
-} from '../../notifications/entities/notification.entity';
 import {
   Visit,
   VisitStatus,
@@ -63,10 +64,13 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
   let staleReads: Map<string, Partial<Visit>>;
   let visitRepo: {
     update: jest.Mock;
+    find: jest.Mock;
     createQueryBuilder: jest.Mock<FakeVisitQueryBuilder, []>;
   };
+  let sessionRepo: { find: jest.Mock };
   let notificationsService: {
-    create: jest.Mock<Promise<unknown>, [{ type: NotificationType }]>;
+    notify: jest.Mock<Promise<unknown>, [NotifyInput]>;
+    expirePendingResponses: jest.Mock<Promise<number>, []>;
   };
   let sweptStatuses: VisitStatus[];
 
@@ -128,25 +132,35 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
       {} as TokensService,
       notificationsService as unknown as NotificationsService,
       {} as Repository<AccessAttempt>,
-      {} as Repository<Notification>,
       visitRepo as unknown as Repository<Visit>,
-      {} as Repository<ConciergeSession>,
+      sessionRepo as unknown as Repository<ConciergeSession>,
       configService as unknown as ConfigService,
     );
   }
 
   beforeEach(() => {
     jest.useFakeTimers().setSystemTime(NOW);
+    sessionRepo = { find: jest.fn().mockResolvedValue([]) };
     rows = new Map();
     staleReads = new Map();
     sweptStatuses = [];
     notificationsService = {
-      create: jest
-        .fn<Promise<unknown>, [{ type: NotificationType }]>()
-        .mockResolvedValue({}),
+      notify: jest.fn<Promise<unknown>, [NotifyInput]>().mockResolvedValue([]),
+      expirePendingResponses: jest
+        .fn<Promise<number>, []>()
+        .mockResolvedValue(0),
     };
 
     visitRepo = {
+      find: jest.fn(
+        (options: { where: Record<string, unknown>; take?: number }) =>
+          Promise.resolve(
+            [...rows.values()]
+              .filter((row) => matches(row, options.where))
+              .slice(0, options.take)
+              .map((row) => ({ ...row })),
+          ),
+      ),
       update: jest.fn(
         (criteria: Record<string, unknown>, patch: Partial<Visit>) => {
           let affected = 0;
@@ -205,7 +219,7 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
       expect(statusOf('fresh')).toBe(VisitStatus.AWAITING_APPROVAL);
     });
 
-    it('es un UPDATE condicionado a AWAITING_APPROVAL: no pisa una solicitud ya aprobada o rechazada', async () => {
+    it('es un UPDATE condicionado a AWAITING_APPROVAL: no pisa una solicitud ya aprobada o rechazada y no avisa', async () => {
       const longAgo = new Date(NOW.getTime() - 120 * MINUTE);
       seed(
         makeVisit('approved', {
@@ -213,19 +227,35 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
           createdAt: longAgo,
         }),
         makeVisit('denied', { status: VisitStatus.DENIED, createdAt: longAgo }),
+        makeVisit('raced', {
+          status: VisitStatus.AWAITING_APPROVAL,
+          createdAt: longAgo,
+        }),
       );
+      // El residente aprueba justo después de que el barrido leyó la solicitud.
+      const stale = { ...rows.get('raced') };
+      visitRepo.find.mockImplementationOnce(() => {
+        const row = rows.get('raced');
+        if (row) {
+          row.status = VisitStatus.PENDING;
+        }
+        return Promise.resolve([stale]);
+      });
 
       const expired = await buildService().expireAwaitingApprovalVisits();
 
       expect(expired).toBe(0);
       expect(statusOf('approved')).toBe(VisitStatus.PENDING);
       expect(statusOf('denied')).toBe(VisitStatus.DENIED);
+      expect(statusOf('raced')).toBe(VisitStatus.PENDING);
       const [criteria, patch] = visitRepo.update.mock.calls[0] as [
         Record<string, unknown>,
         Partial<Visit>,
       ];
       expect(criteria.status).toBe(VisitStatus.AWAITING_APPROVAL);
+      expect(criteria.id).toBe('raced');
       expect(patch).toEqual({ status: VisitStatus.EXPIRED });
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('no toca una solicitud eliminada (borrado lógico), aunque ya pasó el TTL', async () => {
@@ -241,6 +271,190 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
 
       expect(expired).toBe(0);
       expect(statusOf('deleted')).toBe(VisitStatus.AWAITING_APPROVAL);
+    });
+
+    describe('el aviso "Llaman del citófono" vence EXACTAMENTE cuando vence la solicitud', () => {
+      it.each(['7', '15', '30', '120', undefined])(
+        'con VISIT_APPROVAL_TTL_MINUTES=%s: un instante antes del vencimiento del aviso la solicitud sigue esperando, y un instante después el barrido la vence',
+        async (ttl) => {
+          const minutes = ttl === undefined ? 30 : Number(ttl);
+          const justBefore = new Date(NOW.getTime() - minutes * MINUTE + 1);
+          const justAfter = new Date(NOW.getTime() - minutes * MINUTE - 1);
+          // El aviso vence en `createdAt + TTL`: el mismo instante que el barrido usa.
+          expect(intercomCallExpiresAt(justBefore, minutes).getTime()).toBe(
+            NOW.getTime() + 1,
+          );
+          expect(intercomCallExpiresAt(justAfter, minutes).getTime()).toBe(
+            NOW.getTime() - 1,
+          );
+          seed(
+            makeVisit('still-waiting', {
+              status: VisitStatus.AWAITING_APPROVAL,
+              createdAt: justBefore,
+            }),
+            makeVisit('overdue', {
+              status: VisitStatus.AWAITING_APPROVAL,
+              createdAt: justAfter,
+            }),
+          );
+
+          await buildService(ttl).expireAwaitingApprovalVisits();
+
+          expect(statusOf('still-waiting')).toBe(VisitStatus.AWAITING_APPROVAL);
+          expect(statusOf('overdue')).toBe(VisitStatus.EXPIRED);
+        },
+      );
+    });
+
+    describe('aviso de llamada del citófono sin atender (intercom.missed)', () => {
+      const longAgo = new Date(NOW.getTime() - 120 * MINUTE);
+
+      function seedRequest(id: string, organizationId: string | null): void {
+        seed(
+          makeVisit(id, {
+            status: VisitStatus.AWAITING_APPROVAL,
+            createdAt: longAgo,
+            organizationId,
+          }),
+        );
+      }
+
+      function sessionOf(
+        visitId: string,
+        residentIds: string[],
+      ): { createdVisit: { id: string }; residentsNotified: unknown[] } {
+        return {
+          createdVisit: { id: visitId },
+          residentsNotified: residentIds.map((id) => ({ id, name: null })),
+        };
+      }
+
+      it('avisa UNA vez por solicitud vencida: a la familia llamada (explícitos) en su condominio, con dedupe', async () => {
+        seedRequest('req-1', 'org-a');
+        sessionRepo.find.mockResolvedValue([
+          sessionOf('req-1', ['res-1', 'res-2']),
+        ]);
+
+        await buildService().expireAwaitingApprovalVisits();
+
+        expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.eventKey).toBe('intercom.missed');
+        expect(input.recipients).toEqual({
+          organizationId: 'org-a',
+          userIds: ['res-1', 'res-2'],
+        });
+        expect(input.message).toContain('Visitante req-1');
+        expect(input.data).toEqual({ visitId: 'req-1' });
+        expect(input.dedupe).toEqual({
+          key: 'intercom-missed:req-1',
+          windowSeconds: 24 * 60 * 60,
+        });
+      });
+
+      it('portería recibe la unidad (casa) llamada en el texto y en los datos', async () => {
+        seedRequest('req-1', 'org-a');
+        sessionRepo.find.mockResolvedValue([sessionOf('req-1', ['res-1'])]);
+        const chain: unknown = new Proxy(
+          {},
+          {
+            get: (_target, property: string) =>
+              property === 'getRawOne'
+                ? () => Promise.resolve({ identifier: 'Casa-5' })
+                : () => chain,
+          },
+        );
+        (visitRepo as unknown as { manager: object }).manager = {
+          createQueryBuilder: jest.fn(() => chain),
+        };
+
+        await buildService().expireAwaitingApprovalVisits();
+
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.message).toContain('Unidad Casa-5.');
+        expect(input.data).toEqual({
+          visitId: 'req-1',
+          unitIdentifier: 'Casa-5',
+        });
+      });
+
+      it('si no se puede leer la unidad, el aviso sale igual', async () => {
+        seedRequest('req-1', 'org-a');
+        sessionRepo.find.mockResolvedValue([sessionOf('req-1', ['res-1'])]);
+        (visitRepo as unknown as { manager: object }).manager = {
+          createQueryBuilder: jest.fn(() => {
+            throw new Error('db caída');
+          }),
+        };
+
+        await buildService().expireAwaitingApprovalVisits();
+
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.message).not.toContain('Unidad');
+      });
+
+      it('una segunda pasada del barrido no repite el aviso (la solicitud ya no está esperando)', async () => {
+        seedRequest('req-1', 'org-a');
+        const service = buildService();
+
+        await service.expireAwaitingApprovalVisits();
+        await service.expireAwaitingApprovalVisits();
+
+        expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      });
+
+      it('sin sesión o sin residentes avisados igual le llega a portería (userIds vacío)', async () => {
+        seedRequest('req-1', 'org-a');
+
+        await buildService().expireAwaitingApprovalVisits();
+
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.recipients.userIds).toEqual([]);
+      });
+
+      it('cada condominio recibe lo suyo: un aviso por solicitud, con su propio condominio', async () => {
+        seedRequest('req-a', 'org-a');
+        seedRequest('req-b', 'org-b');
+        sessionRepo.find.mockResolvedValue([
+          sessionOf('req-a', ['res-a']),
+          sessionOf('req-b', ['res-b']),
+        ]);
+
+        await buildService().expireAwaitingApprovalVisits();
+
+        const calls = notificationsService.notify.mock.calls;
+        expect(calls.map(([input]) => input.recipients)).toEqual(
+          expect.arrayContaining([
+            { organizationId: 'org-a', userIds: ['res-a'] },
+            { organizationId: 'org-b', userIds: ['res-b'] },
+          ]),
+        );
+        expect(calls).toHaveLength(2);
+      });
+
+      it('una solicitud sin condominio no avisa a nadie', async () => {
+        seedRequest('req-1', null);
+
+        await buildService().expireAwaitingApprovalVisits();
+
+        expect(notificationsService.notify).not.toHaveBeenCalled();
+      });
+
+      it('si no se puede leer la sesión, avisa igual a portería; si notify falla, la expiración se mantiene', async () => {
+        seedRequest('req-1', 'org-a');
+        seedRequest('req-2', 'org-a');
+        sessionRepo.find.mockRejectedValue(new Error('BD caída'));
+        notificationsService.notify.mockRejectedValueOnce(
+          new Error('cae el aviso'),
+        );
+
+        const expired = await buildService().expireAwaitingApprovalVisits();
+
+        expect(expired).toBe(2);
+        expect(statusOf('req-1')).toBe(VisitStatus.EXPIRED);
+        expect(statusOf('req-2')).toBe(VisitStatus.EXPIRED);
+        expect(notificationsService.notify).toHaveBeenCalledTimes(2);
+      });
     });
 
     it('respeta VISIT_APPROVAL_TTL_MINUTES', async () => {
@@ -314,7 +528,7 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
 
       expect(closed).toBe(0);
       expect(statusOf('raced')).toBe(VisitStatus.ACTIVE);
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('notifica al host el cierre (expirada / completada)', async () => {
@@ -329,15 +543,10 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
 
       await buildService().expireVisits();
 
-      const types = notificationsService.create.mock.calls.map(
-        ([notification]) => notification.type,
+      const events = notificationsService.notify.mock.calls.map(
+        ([notice]) => notice.eventKey,
       );
-      expect(types.sort()).toEqual(
-        [
-          NotificationType.VISIT_COMPLETED,
-          NotificationType.VISIT_EXPIRED,
-        ].sort(),
-      );
+      expect(events.sort()).toEqual(['visit.completed', 'visit.expired']);
     });
   });
 
@@ -443,7 +652,7 @@ describe('ExpirationService — visitas (Fase 4 · P3)', () => {
 
       await buildService().expireAbandonedActiveVisits();
 
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
   });
 });
@@ -476,7 +685,6 @@ describe('ExpirationService — visitas eliminadas (borrado lógico)', () => {
       {} as TokensService,
       {} as NotificationsService,
       {} as Repository<AccessAttempt>,
-      {} as Repository<Notification>,
       dataSource.getRepository(Visit),
       {} as Repository<ConciergeSession>,
       { get: () => undefined } as unknown as ConfigService,
@@ -514,6 +722,12 @@ describe('ExpirationService — visitas eliminadas (borrado lógico)', () => {
 
   it('los UPDATE masivos agregan deletedAt IS NULL (update no filtra solo)', async () => {
     const sqls: string[] = [];
+    // Una solicitud candidata: el claim por id es el UPDATE que se revisa.
+    jest
+      .spyOn(SelectQueryBuilder.prototype, 'getMany')
+      .mockResolvedValue([
+        Object.assign(new Visit(), { id: 'v1', organizationId: 'org-a' }),
+      ]);
     jest
       .spyOn(UpdateQueryBuilder.prototype, 'execute')
       .mockImplementation(function (this: UpdateQueryBuilder<Visit>) {
@@ -559,7 +773,6 @@ describe('ExpirationService.closeAbandonedSessions (Fase 4 · P7, QA A2)', () =>
       {} as TokensService,
       {} as NotificationsService,
       {} as Repository<AccessAttempt>,
-      {} as Repository<Notification>,
       {} as Repository<Visit>,
       dataSource.getRepository(ConciergeSession),
       { get: () => undefined } as unknown as ConfigService,
@@ -643,7 +856,6 @@ describe('ExpirationService - pending attempts without expiresAt', () => {
       {} as TokensService,
       {} as NotificationsService,
       dataSource.getRepository(AccessAttempt),
-      {} as Repository<Notification>,
       {} as Repository<Visit>,
       {} as Repository<ConciergeSession>,
       { get: () => undefined } as unknown as ConfigService,
@@ -657,5 +869,55 @@ describe('ExpirationService - pending attempts without expiresAt', () => {
       '("expiresAt" IS NULL OR "expiresAt" < :now)',
     );
     expect(executed[0]).not.toContain('IS NOT NULL');
+  });
+});
+
+/**
+ * Rediseño de Notificaciones: el cron de avisos ya NO borra los avisos con
+ * `expiresAt` vencido (el citófono desaparecía del historial aunque se
+ * hubiera leído): los deja como VENCIDOS para que sigan en el historial.
+ */
+describe('ExpirationService — avisos que piden respuesta (rediseño de Notificaciones)', () => {
+  let expirePendingResponses: jest.Mock<Promise<number>, []>;
+  let service: ExpirationService;
+
+  beforeEach(() => {
+    expirePendingResponses = jest
+      .fn<Promise<number>, []>()
+      .mockResolvedValue(3);
+    service = new ExpirationService(
+      {} as TokensService,
+      { expirePendingResponses } as unknown as NotificationsService,
+      {} as Repository<AccessAttempt>,
+      {} as Repository<Visit>,
+      {} as Repository<ConciergeSession>,
+      { get: () => undefined } as unknown as ConfigService,
+    );
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('cleanupExpiredNotifications los deja vencidos en vez de borrarlos', async () => {
+    await service.cleanupExpiredNotifications();
+    expect(expirePendingResponses).toHaveBeenCalledTimes(1);
+  });
+
+  it('el barrido corre cada minuto (para que el estado persistido siga de cerca al derivado)', () => {
+    const handler = (
+      ExpirationService.prototype as unknown as Record<string, object>
+    ).cleanupExpiredNotifications;
+    const cron = Reflect.getMetadata('SCHEDULE_CRON_OPTIONS', handler) as {
+      name?: string;
+    };
+    expect(cron.name).toBe('expiration.notifications');
+  });
+
+  it('un error del barrido no rompe el cron (sigue en la próxima corrida)', async () => {
+    expirePendingResponses.mockRejectedValue(new Error('db'));
+    await expect(
+      service.cleanupExpiredNotifications(),
+    ).resolves.toBeUndefined();
   });
 });

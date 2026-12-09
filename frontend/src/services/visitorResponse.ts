@@ -2,7 +2,7 @@ import { isAxiosError } from 'axios'
 import { ConciergeAPI } from '@/api/ConciergeAPI'
 import { RATE_LIMIT_MESSAGE } from '@/helpers/httpErrors'
 
-/** Datos de una notificación `VISITOR_ARRIVAL` (`notification.payload.data`). */
+/** Datos de un aviso `intercom.call` (`data`): solo identificadores y lo mínimo del visitante. */
 export interface VisitorArrivalData {
   sessionId: string
   /** Puede faltar en notificaciones anteriores a la P4: se obtiene de `/status`. */
@@ -10,10 +10,8 @@ export interface VisitorArrivalData {
   expiresAt: Date | null
   visitor: {
     name: string
-    rut?: string
-    phone?: string
+    /** Enmascarada (`AB**12`): la completa se pide aparte a quien debe responder. */
     plate?: string
-    reason?: string
   }
 }
 
@@ -67,7 +65,7 @@ export function readVisitId(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value : null
 }
 
-/** Valida `notification.payload.data` de un `VISITOR_ARRIVAL`; `null` si no sirve. */
+/** Valida los datos de un aviso `intercom.call`; `null` si no sirve. */
 export function parseVisitorArrivalData(data: unknown): VisitorArrivalData | null {
   if (!isRecord(data)) {
     return null
@@ -86,10 +84,7 @@ export function parseVisitorArrivalData(data: unknown): VisitorArrivalData | nul
     expiresAt: expiresAt && !Number.isNaN(expiresAt.getTime()) ? expiresAt : null,
     visitor: {
       name: optionalString(visitor.name) ?? 'Visitante',
-      rut: optionalString(visitor.rut),
-      phone: optionalString(visitor.phone),
       plate: optionalString(visitor.plate),
-      reason: optionalString(visitor.reason),
     },
   }
 }

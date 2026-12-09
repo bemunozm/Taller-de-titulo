@@ -29,10 +29,14 @@ describe('KioskQrService', () => {
   const QR = 'SECRETQRCODE1234';
   const KIOSK: KioskRedeemer = { hubId: 'kiosk-1', organizationId: ORG };
 
-  let visitsService: { validateAccess: jest.Mock; checkIn: jest.Mock };
+  let visitsService: {
+    validateAccess: jest.Mock;
+    checkIn: jest.Mock;
+    unitIdentifierOfUser: jest.Mock;
+  };
   let usersService: { isActiveMemberOfOrganization: jest.Mock };
   let hubGateway: { sendDoorOpen: jest.Mock };
-  let notificationsService: { notifyByRoleForOrganization: jest.Mock };
+  let notificationsService: { notify: jest.Mock };
   let auditService: {
     log: jest.Mock<Promise<unknown>, [Record<string, unknown>]>;
   };
@@ -72,13 +76,14 @@ describe('KioskQrService', () => {
     visitsService = {
       validateAccess: jest.fn().mockResolvedValue(valid(makeVisit())),
       checkIn: jest.fn().mockResolvedValue(makeVisit()),
+      unitIdentifierOfUser: jest.fn().mockResolvedValue(null),
     };
     usersService = {
       isActiveMemberOfOrganization: jest.fn().mockResolvedValue(true),
     };
     hubGateway = { sendDoorOpen: jest.fn().mockReturnValue(1) };
     notificationsService = {
-      notifyByRoleForOrganization: jest.fn().mockResolvedValue([]),
+      notify: jest.fn().mockResolvedValue([]),
     };
     auditService = {
       log: jest
@@ -128,9 +133,7 @@ describe('KioskQrService', () => {
           commandId: anyString(),
         },
       );
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
       expect(JSON.stringify(result)).not.toContain('Juan');
     });
 
@@ -203,16 +206,31 @@ describe('KioskQrService', () => {
         doorOpened: false,
       });
       expect(visitsService.checkIn).toHaveBeenCalledTimes(1);
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledWith(
-        'Conserje',
-        ORG,
-        expect.anything(),
-        expect.any(String),
-        expect.any(String),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
         expect.objectContaining({
+          eventKey: 'gate.not-opened',
+          recipients: { organizationId: ORG },
           data: { visitId: VISIT_ID, hubId: 'kiosk-1' },
+        }),
+      );
+    });
+
+    it('portería necesita saber a qué casa va: la unidad del anfitrión va en el texto y en los datos', async () => {
+      hubGateway.sendDoorOpen.mockReturnValue(0);
+      visitsService.unitIdentifierOfUser.mockResolvedValue('A-303');
+
+      await service.redeem(KIOSK, QR);
+
+      expect(visitsService.unitIdentifierOfUser).toHaveBeenCalledWith(HOST_ID);
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventKey: 'gate.not-opened',
+          message: expect.stringContaining('Unidad A-303.') as unknown,
+          data: {
+            visitId: VISIT_ID,
+            hubId: 'kiosk-1',
+            unitIdentifier: 'A-303',
+          },
         }),
       );
     });
@@ -225,16 +243,12 @@ describe('KioskQrService', () => {
       const result = await service.redeem(KIOSK, QR);
 
       expect(result).toMatchObject({ status: 'granted', doorOpened: false });
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalled();
+      expect(notificationsService.notify).toHaveBeenCalled();
     });
 
     it('si la alerta falla, el canje igual responde concedido', async () => {
       hubGateway.sendDoorOpen.mockReturnValue(0);
-      notificationsService.notifyByRoleForOrganization.mockRejectedValue(
-        new Error('boom'),
-      );
+      notificationsService.notify.mockRejectedValue(new Error('boom'));
 
       await expect(service.redeem(KIOSK, QR)).resolves.toMatchObject({
         status: 'granted',
@@ -538,9 +552,7 @@ describe('KioskQrService', () => {
       await expect(service.redeem(KIOSK, QR, TYPED)).resolves.toMatchObject({
         status: 'granted',
       });
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('el QR largo sigue concediendo durante la pausa del código corto', async () => {
@@ -582,23 +594,22 @@ describe('KioskQrService', () => {
 
     it('al iniciar la pausa avisa a conserjería UNA vez, sin código ni PII', async () => {
       for (let i = 0; i < 4; i += 1) await failOnce();
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
 
       await failOnce();
       await failOnce();
       await failOnce();
 
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledTimes(1);
-      const call = notificationsService.notifyByRoleForOrganization.mock
-        .calls[0] as unknown[];
-      expect(call[0]).toBe('Conserje');
-      expect(call[1]).toBe(ORG);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      const call = notificationsService.notify.mock.calls[0] as unknown[];
+      expect(call[0]).toEqual(
+        containing({
+          eventKey: 'kiosk.codes-blocked',
+          recipients: { organizationId: ORG },
+          data: { hubId: 'kiosk-1' },
+        }),
+      );
       expect(JSON.stringify(call)).not.toContain(SHORT);
-      expect(call[5]).toEqual(containing({ data: { hubId: 'kiosk-1' } }));
     });
 
     describe('fatiga de alertas: una por kiosko cada 15 minutos', () => {
@@ -622,7 +633,7 @@ describe('KioskQrService', () => {
       }
 
       it('una segunda pausa dentro de 15 min no vuelve a alertar; pasada la ventana, sí', async () => {
-        const notify = notificationsService.notifyByRoleForOrganization;
+        const notify = notificationsService.notify;
 
         await pauseKiosk();
         expect(notify).toHaveBeenCalledTimes(1);
@@ -637,7 +648,7 @@ describe('KioskQrService', () => {
       });
 
       it('el límite es por kiosko', async () => {
-        const notify = notificationsService.notifyByRoleForOrganization;
+        const notify = notificationsService.notify;
 
         await pauseKiosk('kiosk-1');
         await pauseKiosk('kiosk-2');
@@ -646,7 +657,7 @@ describe('KioskQrService', () => {
       });
 
       it('un canje exitoso no reabre la ventana de alertas', async () => {
-        const notify = notificationsService.notifyByRoleForOrganization;
+        const notify = notificationsService.notify;
         await pauseKiosk();
 
         now += 61_000;
@@ -659,9 +670,7 @@ describe('KioskQrService', () => {
     });
 
     it('un fallo del aviso no cambia la respuesta de la pausa', async () => {
-      notificationsService.notifyByRoleForOrganization.mockRejectedValue(
-        new Error('BD'),
-      );
+      notificationsService.notify.mockRejectedValue(new Error('BD'));
       for (let i = 0; i < 4; i += 1) await failOnce();
 
       await expect(failOnce()).resolves.toMatchObject({

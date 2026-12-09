@@ -9,6 +9,7 @@ import { Family } from '../families/entities/family.entity';
 import { TokensModule } from '../tokens/tokens.module';
 import { AuthModule } from '../auth/auth.module';
 import { OrganizationMembershipModule } from '../organization-membership/organization-membership.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
@@ -16,6 +17,7 @@ import { OrganizationMembershipModule } from '../organization-membership/organiz
     forwardRef(() => TokensModule),
     forwardRef(() => AuthModule),
     OrganizationMembershipModule,
+    NotificationsModule,
   ],
   controllers: [UsersController],
   providers: [UsersService, UsersQueryService],

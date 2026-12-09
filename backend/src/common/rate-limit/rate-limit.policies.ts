@@ -86,6 +86,20 @@ export interface RateLimitPolicy {
  *    sale por correo y la ruta ya impone 60 s entre envíos a una misma cuenta:
  *    10 cada 15 min cubre a un administrador dando de alta a varias personas y
  *    frena un bucle.
+ *  - `notifications-test` (rediseño de Notificaciones): aviso de prueba que el
+ *    propio usuario se envía (`POST /notifications/test`, por usuario). Llena su
+ *    bandeja y dispara el socket: 10 por minuto.
+ *  - `notifications-push-register`: alta o refresco de un equipo de avisos con
+ *    la app cerrada (`POST /notifications/push/devices`, por usuario). El
+ *    navegador lo repite al abrir la app; 30 por minuto frena un bucle sin
+ *    estorbar a un usuario con varios equipos.
+ *  - `notifications-push-release`: baja de un equipo SIN sesión por prueba de
+ *    posesión (`POST /notifications/push/devices/release`, por IP). Es el
+ *    único endpoint de avisos sin autenticación: 20 por minuto cubre un equipo
+ *    compartido que cierra varias sesiones y frena a quien pruebe endpoints.
+ *  - `notifications-push-test`: aviso de prueba a un equipo propio (`POST
+ *    /notifications/push/devices/:id/test`, por usuario). Sale hacia un
+ *    servicio externo de push: 5 por minuto.
  */
 export const RATE_LIMIT_POLICIES = {
   'concierge-session-start': { limit: 6, ttl: MINUTE_MS },
@@ -113,6 +127,10 @@ export const RATE_LIMIT_POLICIES = {
   'vehicles-read': { limit: 120, ttl: MINUTE_MS },
   'pedestrian-passage-face-read': { limit: 120, ttl: MINUTE_MS },
   'users-resend-activation': { limit: 10, ttl: 15 * MINUTE_MS },
+  'notifications-test': { limit: 10, ttl: MINUTE_MS },
+  'notifications-push-register': { limit: 30, ttl: MINUTE_MS },
+  'notifications-push-test': { limit: 5, ttl: MINUTE_MS },
+  'notifications-push-release': { limit: 20, ttl: MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

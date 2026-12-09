@@ -5,6 +5,7 @@ import {
   ANOMALY_HIGHLIGHT_EVENT,
   ANOMALY_UPDATED_EVENT,
   NOTIFICATION_EVENT,
+  PRESENCE_EVENT,
   REALTIME_RECOVERY_MAX_ATTEMPTS,
   REALTIME_STABLE_CONNECTION_MS,
   WebSocketService,
@@ -97,7 +98,7 @@ describe('WebSocketService: conexión ligada a la sesión', () => {
     expect(service.isConnected()).toBe(true)
   })
 
-  it('no emite nada al servidor: sin register, join_room ni leave_room', () => {
+  it('solo emite la presencia: sin register, join_room ni leave_room', () => {
     const { service, sockets } = setup()
 
     service.connect(session())
@@ -106,7 +107,7 @@ describe('WebSocketService: conexión ligada a la sesión', () => {
     sockets[0].fire('connect')
     service.disconnect()
 
-    expect(sockets[0].emit).not.toHaveBeenCalled()
+    expect(sockets[0].emit.mock.calls.every(([event]) => event === PRESENCE_EVENT)).toBe(true)
   })
 
   it('no escucha los eventos retirados (visitor:arrival, security:anomaly_detected)', () => {
@@ -418,5 +419,126 @@ describe('WebSocketService: eventos', () => {
     off()
     sockets[0].fire(ANOMALY_UPDATED_EVENT, { anomalyId: 'anom-2' })
     expect(handler).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('WebSocketService: presencia (presence:visible)', () => {
+  let visibility: DocumentVisibilityState
+  let focused: boolean
+
+  beforeEach(() => {
+    visibility = 'visible'
+    focused = true
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility)
+    vi.spyOn(document, 'hasFocus').mockImplementation(() => focused)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  const presenceCalls = (socket: FakeSocket) => socket.emit.mock.calls.filter(([event]) => event === PRESENCE_EVENT)
+
+  it('al conectar informa { visible: true } con el cuerpo exacto, y nada antes de conectar', () => {
+    const { service, sockets } = setup()
+    service.connect(session())
+
+    expect(presenceCalls(sockets[0])).toHaveLength(0)
+    sockets[0].fire('connect')
+
+    expect(presenceCalls(sockets[0])).toEqual([[PRESENCE_EVENT, { visible: true }]])
+  })
+
+  it('visible solo si la pestaña es visible Y tiene el foco', () => {
+    const { service, sockets } = setup()
+    service.connect(session())
+    sockets[0].fire('connect')
+
+    focused = false
+    window.dispatchEvent(new Event('blur'))
+    visibility = 'hidden'
+    document.dispatchEvent(new Event('visibilitychange'))
+    focused = true
+    window.dispatchEvent(new Event('focus'))
+    visibility = 'visible'
+    document.dispatchEvent(new Event('visibilitychange'))
+
+    expect(presenceCalls(sockets[0]).map(([, body]) => body)).toEqual([
+      { visible: true },
+      { visible: false },
+      { visible: false },
+      { visible: false },
+      { visible: true },
+    ])
+  })
+
+  it('al reconectar vuelve a informar el estado actual', () => {
+    const { service, sockets } = setup()
+    service.connect(session())
+    sockets[0].fire('connect')
+    sockets[0].fire('disconnect', 'transport close')
+    focused = false
+
+    sockets[0].fire('connect')
+
+    expect(presenceCalls(sockets[0]).map(([, body]) => body)).toEqual([{ visible: true }, { visible: false }])
+  })
+
+  it('un cambio de visibilidad con el socket caído no emite nada', () => {
+    const { service, sockets } = setup()
+    service.connect(session())
+    sockets[0].fire('connect')
+    sockets[0].fire('disconnect', 'transport close')
+    sockets[0].emit.mockClear()
+
+    document.dispatchEvent(new Event('visibilitychange'))
+
+    expect(sockets[0].emit).not.toHaveBeenCalled()
+  })
+
+  it('antes de desconectar informa { visible: false } y suelta los oyentes (sin fugas)', () => {
+    const { service, sockets } = setup()
+    service.connect(session())
+    sockets[0].fire('connect')
+    sockets[0].emit.mockClear()
+
+    service.disconnect()
+
+    expect(sockets[0].emit).toHaveBeenCalledWith(PRESENCE_EVENT, { visible: false })
+    expect(sockets[0].emit.mock.invocationCallOrder[0]).toBeLessThan(sockets[0].disconnect.mock.invocationCallOrder[0])
+
+    sockets[0].emit.mockClear()
+    window.dispatchEvent(new Event('focus'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(sockets[0].emit).not.toHaveBeenCalled()
+  })
+
+  it('cambiar de usuario cierra el socket anterior con { visible: false } y el nuevo informa por su cuenta', () => {
+    const { service, sockets } = setup()
+    service.connect(session('user-1'))
+    sockets[0].fire('connect')
+
+    service.connect(session('user-2'))
+    sockets[1].fire('connect')
+
+    expect(presenceCalls(sockets[0]).map(([, body]) => body)).toEqual([{ visible: true }, { visible: false }])
+    expect(presenceCalls(sockets[1]).map(([, body]) => body)).toEqual([{ visible: true }])
+    // Un solo juego de oyentes activo: un evento emite una sola vez en el socket nuevo.
+    sockets[1].emit.mockClear()
+    window.dispatchEvent(new Event('focus'))
+    expect(presenceCalls(sockets[1])).toHaveLength(1)
+    expect(presenceCalls(sockets[0]).length).toBe(2)
+  })
+
+  it('si el servidor termina la sesión no intenta emitir por un socket que ya no está conectado', async () => {
+    const { service, sockets } = setup()
+    service.connect(session('user-1', false))
+    sockets[0].fire('connect')
+    sockets[0].emit.mockClear()
+
+    sockets[0].rejectHandshake()
+    await flushVerification()
+
+    expect(sockets[0].emit).not.toHaveBeenCalled()
   })
 })

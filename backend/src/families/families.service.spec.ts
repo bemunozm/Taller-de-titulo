@@ -51,7 +51,7 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
     getRepository: jest.Mock;
     query: jest.Mock;
   };
-  let notificationsService: { create: jest.Mock };
+  let notificationsService: { notify: jest.Mock };
   let service: FamiliesService;
 
   beforeEach(() => {
@@ -95,7 +95,7 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
         work(manager),
       ),
     };
-    notificationsService = { create: jest.fn().mockResolvedValue({}) };
+    notificationsService = { notify: jest.fn().mockResolvedValue([]) };
     service = new FamiliesService(
       familyRepository as unknown as Repository<Family>,
       userRepository as unknown as Repository<User>,
@@ -119,7 +119,7 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
         ORG_A,
       ]);
       expect(dataSource.transaction).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('miembro activo del condominio: se agrega', async () => {
@@ -322,7 +322,7 @@ describe('FamiliesService — alcance por familia y creación estricta (P5.C)', 
     service = new FamiliesService(
       familyRepository as unknown as Repository<Family>,
       userRepository as unknown as Repository<User>,
-      { create: jest.fn() } as unknown as NotificationsService,
+      { notify: jest.fn() } as unknown as NotificationsService,
       unitsService as unknown as UnitsService,
       tenantContext as unknown as TenantContextService,
       dataSource as unknown as DataSource,
@@ -526,7 +526,7 @@ describe('FamiliesService — ocupación, borrado lógico y conserje digital', (
   let unitRepo: { findOne: jest.Mock };
   let occupancy: { sync: jest.Mock };
   let manager: { getRepository: jest.Mock; query: jest.Mock };
-  let notifications: { create: jest.Mock };
+  let notifications: { notify: jest.Mock };
   let service: FamiliesService;
   let unit: Record<string, unknown>;
   let occupant: { id: string; name: string } | null;
@@ -577,7 +577,7 @@ describe('FamiliesService — ocupación, borrado lógico y conserje digital', (
         return Promise.resolve([]);
       }),
     };
-    notifications = { create: jest.fn().mockResolvedValue({}) };
+    notifications = { notify: jest.fn().mockResolvedValue([]) };
     service = new FamiliesService(
       familyRepo as unknown as Repository<Family>,
       {} as Repository<User>,
@@ -763,11 +763,18 @@ describe('FamiliesService — ocupación, borrado lógico y conserje digital', (
       FAMILY_ID,
       'actor-1',
     ]);
-    expect(notifications.create).toHaveBeenCalledTimes(2);
+    // Un solo aviso a los dos miembros (mismo texto), dentro del condominio de la familia.
+    expect(notifications.notify).toHaveBeenCalledTimes(1);
+    expect(notifications.notify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventKey: 'account.changed',
+        recipients: expect.objectContaining({ organizationId: ORG }) as unknown,
+      }),
+    );
   });
 
   it('un fallo al avisar a un miembro no deshace la eliminación', async () => {
-    notifications.create.mockRejectedValue(new Error('push caído'));
+    notifications.notify.mockRejectedValue(new Error('push caído'));
 
     await expect(
       service.remove(FAMILY_ID, null, 'actor-1'),
@@ -807,7 +814,7 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
   let txUserRepo: { find: jest.Mock };
   let occupancy: { sync: jest.Mock; historyOfFamily: jest.Mock };
   let manager: { getRepository: jest.Mock; query: jest.Mock };
-  let notifications: { create: jest.Mock };
+  let notifications: { notify: jest.Mock };
   let dataSource: { query: jest.Mock; transaction: jest.Mock };
   let attached: string;
   let events: string[];
@@ -855,7 +862,7 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
         return Promise.resolve([]);
       }),
     };
-    notifications = { create: jest.fn().mockResolvedValue({}) };
+    notifications = { notify: jest.fn().mockResolvedValue([]) };
     dataSource = {
       // Todos son miembros activos del condominio.
       query: jest.fn().mockResolvedValue([{ ok: 1 }]),
@@ -951,7 +958,7 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
           sql.includes('UPDATE "user"'),
         ),
       ).toBe(false);
-      expect(notifications.create).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
     });
 
     it('una asignación simultánea ganó una fila (el conteo no coincide): 409 y se revierte', async () => {
@@ -960,7 +967,7 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
       await expect(
         service.addMembers(FAMILY_ID, ['user-a', OTHER_USER]),
       ).rejects.toThrow(ConflictException);
-      expect(notifications.create).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
     });
 
     it('familia eliminada entre medio (el lock no la encuentra): 404 sin tocar usuarios', async () => {
@@ -979,7 +986,7 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
     });
 
     it('las notificaciones salen DESPUÉS del commit y su fallo no revierte ni interrumpe', async () => {
-      notifications.create.mockImplementation(() => {
+      notifications.notify.mockImplementation(() => {
         events.push('notify');
         return Promise.reject(new Error('push caído'));
       });
@@ -990,8 +997,9 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
       ).resolves.toBeDefined();
 
       expect(events.indexOf('commit')).toBeLessThan(events.indexOf('notify'));
-      // 2 "agregado a familia" + 1 miembro existente x 2 nuevos; todas intentadas.
-      expect(notifications.create).toHaveBeenCalledTimes(4);
+      // 1 "te agregaron" (a los dos nuevos juntos) + 1 "nuevo miembro" por
+      // cada uno de los 2 nuevos (al miembro existente); todas intentadas.
+      expect(notifications.notify).toHaveBeenCalledTimes(3);
     });
 
     it('un usuario que ya era miembro no se notifica ni se vuelve a asignar', async () => {
@@ -1010,7 +1018,7 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
           sql.includes('UPDATE "user"'),
         ),
       ).toBe(false);
-      expect(notifications.create).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
     });
   });
 
@@ -1032,9 +1040,11 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
         lock: { mode: 'pessimistic_write' },
       }),
     );
-    expect(notifications.create).toHaveBeenCalledTimes(1);
-    expect(notifications.create).toHaveBeenCalledWith(
-      expect.objectContaining({ recipientId: 'm-1' }),
+    expect(notifications.notify).toHaveBeenCalledTimes(1);
+    expect(notifications.notify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        recipients: expect.objectContaining({ userIds: ['m-1'] }) as unknown,
+      }),
     );
   });
 
@@ -1194,6 +1204,84 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
     it('cambiar la unidad o active sí la reconcilia', async () => {
       await service.update(FAMILY_ID, { active: false });
       expect(occupancy.sync).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('aviso account.changed sin avisar a quien hizo el cambio', () => {
+    function accountNotices(): Array<{
+      recipients: { userIds: string[] };
+      message: string;
+    }> {
+      return notifications.notify.mock.calls
+        .map(
+          ([input]) =>
+            input as {
+              eventKey: string;
+              recipients: { userIds: string[] };
+              message: string;
+            },
+        )
+        .filter((input) => input.eventKey === 'account.changed');
+    }
+
+    it('al agregar varios miembros no se le avisa a la persona que se agregó a sí misma', async () => {
+      attached = '2';
+
+      await service.addMembers(
+        FAMILY_ID,
+        ['user-a', OTHER_USER],
+        null,
+        'user-a',
+      );
+
+      const [notice] = accountNotices();
+      expect(notice.recipients.userIds).toEqual([OTHER_USER]);
+    });
+
+    it('si solo se agregó a sí misma no hay aviso account.changed', async () => {
+      txUserRepo.find.mockResolvedValue([
+        { id: 'user-a', name: 'Ana', family: null },
+      ]);
+      attached = '1';
+
+      await service.addMember(FAMILY_ID, 'user-a', null, 'user-a');
+
+      expect(accountNotices()).toHaveLength(0);
+    });
+
+    it('al eliminar la familia no se le avisa a quien la eliminó', async () => {
+      manager.query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          sql.includes('SELECT "id" FROM "user"')
+            ? [{ id: 'm-1' }, { id: 'actor-1' }]
+            : [],
+        ),
+      );
+
+      await service.remove(FAMILY_ID, null, 'actor-1');
+
+      expect(accountNotices()[0].recipients.userIds).toEqual(['m-1']);
+    });
+
+    it('cambiar la unidad avisa a los miembros (salvo a quien la cambió) y la ocupación se reconcilia', async () => {
+      family.members = [
+        { id: 'm-1', name: 'Existente' },
+        { id: 'actor-1', name: 'Quien cambia' },
+      ];
+      family.unit = null;
+
+      await service.update(FAMILY_ID, { unitId: null }, null, 'actor-1');
+
+      const notices = accountNotices();
+      expect(notices).toHaveLength(1);
+      expect(notices[0].recipients.userIds).toEqual(['m-1']);
+      expect(notices[0].message).toContain('ya no tiene una unidad');
+    });
+
+    it('renombrar la familia o cambiar su conserje digital no avisa nada', async () => {
+      await service.update(FAMILY_ID, { name: 'Renombrada' }, null, 'actor-1');
+
+      expect(accountNotices()).toHaveLength(0);
     });
   });
 });

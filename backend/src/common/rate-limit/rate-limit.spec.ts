@@ -98,6 +98,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'concierge-session',
     ],
     [
+      'GET /concierge/session/:id/request',
+      ConciergeResponseController,
+      'requestDetail',
+      'concierge-status',
+    ],
+    [
       'POST /concierge/session/:id/respond',
       ConciergeResponseController,
       'respond',
@@ -331,6 +337,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'vehicles-read': { limit: 120, ttl: minute },
       'pedestrian-passage-face-read': { limit: 120, ttl: minute },
       'users-resend-activation': { limit: 10, ttl: 15 * minute },
+      'notifications-test': { limit: 10, ttl: minute },
+      'notifications-push-register': { limit: 30, ttl: minute },
+      'notifications-push-test': { limit: 5, ttl: minute },
+      'notifications-push-release': { limit: 20, ttl: minute },
     });
   });
 

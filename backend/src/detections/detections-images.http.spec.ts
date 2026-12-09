@@ -169,6 +169,7 @@ class EvaluatingQb<T> {
       'skip',
       'update',
       'set',
+      'returning',
     ]) {
       (this as unknown as Record<string, unknown>)[method] = () => this;
     }

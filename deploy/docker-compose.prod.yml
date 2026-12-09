@@ -94,6 +94,12 @@ services:
       # when the directory is set).
       HUB_FIRMWARE_DIR: /data/firmware
       HUB_FIRMWARE_PUBLIC_KEYS: ${HUB_FIRMWARE_PUBLIC_KEYS:?HUB_FIRMWARE_PUBLIC_KEYS is required (P-256 public keys, hex)}
+      # Web Push (avisos con la app cerrada). The three go together; empty =
+      # channel disabled (notices still arrive inside Vigilia). Generate with
+      # `npm run vapid:generate` in backend/; VAPID_PRIVATE_KEY is a secret.
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
       # Optional tuning
       LOG_LEVEL: ${LOG_LEVEL:-}
       RETENTION_ENABLED: ${RETENTION_ENABLED:-}

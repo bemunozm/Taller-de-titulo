@@ -32,7 +32,9 @@ import {
   parseAiVisionDailyCap,
   parseAiVisionRatePerMinute,
 } from '../config/env.validation';
+import { createHash } from 'node:crypto';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
+import { NotificationsService } from '../notifications/notifications.service';
 import {
   canViewWholeCondominium,
   type TenantActor,
@@ -279,6 +281,11 @@ export class AnomaliesService
     @Optional()
     @InjectRepository(User)
     private readonly userRepository?: Repository<User>,
+    // Opcional y al final para no cambiar la forma de construir el servicio en
+    // los tests; en la app SIEMPRE está (NotificationsModule). Sin él el
+    // Guardián solo emite el evento en vivo, como antes.
+    @Optional()
+    private readonly notificationsService?: NotificationsService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -614,6 +621,32 @@ export class AnomaliesService
       ANOMALY_HIGHLIGHT_EVENT,
       highlight,
     );
+
+    // Además del evento en vivo (que se pierde si nadie mira la pantalla), la
+    // alerta se GUARDA como aviso (`guardian.alert`) para portería y
+    // administración del condominio de la cámara. No bloquea al worker: sin
+    // `await` (`notify` no lanza) y con deduplicación por cámara y tipo, así un
+    // re-disparo del tracker no llena la bandeja. El texto no repite el
+    // razonamiento de la IA (texto libre): el detalle se ve por id.
+    void this.notificationsService?.notify({
+      eventKey: 'guardian.alert',
+      recipients: { organizationId: keyOrganizationId },
+      title: 'Alerta del Guardián',
+      message: `El Guardián detectó una situación sospechosa en la cámara "${camera.name}". Revísala.`,
+      data: {
+        anomalyId: saved.id,
+        cameraId: camera.id,
+        cameraName: camera.name,
+        anomalyType: saved.anomalyType,
+        // Para pedir la imagen (`GET /anomalies/:id/snapshot`) solo si existe.
+        hasSnapshot: Boolean(saved.snapshotKey || saved.snapshotJpegB64),
+      },
+      routeParams: { anomalyId: saved.id },
+      dedupe: {
+        key: `guardian:${createHash('sha256').update(`${camera.id}:${saved.anomalyType}`).digest('hex').slice(0, 32)}`,
+        windowSeconds: 60,
+      },
+    });
 
     return saved;
   }

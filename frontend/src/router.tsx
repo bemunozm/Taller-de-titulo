@@ -17,7 +17,8 @@ import DashboardView from "./views/DashboardView";
 import ResidentDashboardView from "./views/ResidentDashboardView";
 import { SettingsView } from "./views/SettingsView";
 import { SETTINGS_ENTRY_PERMISSIONS } from "@/helpers/settingsAccess";
-import NotificationTestView from "./views/NotificationTestView";
+import { NotificationTestView } from "./views/NotificationTestView";
+import { NotificationsView } from "./views/NotificationsView";
 import { FamiliesView } from "./views/FamiliesView";
 import { FamiliesRedirect } from "./views/FamiliesRedirect";
 import { VehiclesView } from "./views/VehiclesView";
@@ -33,6 +34,9 @@ import { CamerasSettingsView } from "./views/CamerasSettingsView";
 import { AuditLogsView } from './views/AuditLogsView'
 import { SystemLogsView } from './views/SystemLogsView'
 import ProfileView from "./views/ProfileView";
+import { NotificationSettingsView } from "./views/NotificationSettingsView";
+import { NotificationDevicesView } from "./views/NotificationDevicesView";
+import { PwaRuntime } from "./components/pwa/PwaRuntime";
 import { UnitsView } from "./views/UnitsView";
 import CamerasView from "./views/CamerasView";
 import { PrivacyPolicyView } from "./views/PrivacyPolicyView";
@@ -218,9 +222,27 @@ export default function Router() {
             } 
           />
           
+          {/* Avisos de Mi perfil: qué me avisan y dónde recibo avisos (todos los usuarios autenticados) */}
+          <Route
+            path="/profile/notifications"
+            element={
+              <ProtectedRoute>
+                <NotificationSettingsView />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/profile/notifications/devices"
+            element={
+              <ProtectedRoute>
+                <NotificationDevicesView />
+              </ProtectedRoute>
+            }
+          />
+
           {/* Trazabilidad */}
-          <Route 
-            path="/traceability" 
+          <Route
+            path="/traceability"
             element={
               <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
                 <TraceabilityView />
@@ -264,8 +286,25 @@ export default function Router() {
             } 
           />
           
-          {/* Testing (sin protección) */}
-          <Route path="/notifications-test" element={<NotificationTestView />} />
+          {/* Centro de avisos: lista y detalle (?filter=&topic=&q=&item=). Todos los roles con sesión. */}
+          <Route
+            path="/notifications"
+            element={
+              <ProtectedRoute>
+                <NotificationsView />
+              </ProtectedRoute>
+            }
+          />
+
+          {/* Prueba de avisos: solo quien puede crearlos (notifications.create) */}
+          <Route
+            path="/notifications-test"
+            element={
+              <ProtectedRoute permission="notifications.create">
+                <NotificationTestView />
+              </ProtectedRoute>
+            }
+          />
           
           {/* Menú "Más" del celular - Accesible para todos los usuarios autenticados */}
           <Route
@@ -327,6 +366,9 @@ export default function Router() {
 
       {/* Aviso de versión nueva y recarga al cambiar de ruta (no en el kiosko) */}
       <AppUpdateNotice />
+
+      {/* Service worker de avisos, insignia del icono e invitación a activar avisos (no en el kiosko) */}
+      <PwaRuntime />
     </BrowserRouter>
   );
 }

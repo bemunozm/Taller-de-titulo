@@ -22,7 +22,7 @@ import {
 } from '@/helpers/visitsView'
 import { canCancelVisit, canDeleteVisit, canEditVisit, canShowVisitQr } from '@/helpers/visitStatus'
 import { findPendingArrival } from '@/hooks/useArrivalRequest'
-import { useNotifications } from '@/hooks/useNotifications'
+import { usePendingResponses } from '@/hooks/useNotifications'
 import { useNow } from '@/hooks/useNow'
 import { usePermissions } from '@/hooks/usePermissions'
 import { useVisitPermissions } from '@/hooks/useVisitPermissions'
@@ -68,7 +68,7 @@ export function ResidentVisits({
   const now = useNow()
   const { user } = usePermissions()
   const { canCreate } = useVisitPermissions()
-  const { notifications } = useNotifications()
+  const { items: notifications } = usePendingResponses()
   const [segment, setSegment] = useState<Segment>('current')
   const [query, setQuery] = useState('')
 

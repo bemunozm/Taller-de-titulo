@@ -31,7 +31,8 @@
     "migration:revert": "npm run typeorm -- migration:revert -d src/database/data-source.ts",
     "migration:show": "npm run typeorm -- migration:show -d src/database/data-source.ts",
     "migration:check": "npm run typeorm -- migration:generate src/migrations/DriftCheck --check -d src/database/data-source.ts",
-    "create-ingress": "node scripts/create_ingress.mjs"
+    "create-ingress": "node scripts/create_ingress.mjs",
+    "vapid:generate": "node scripts/generate-vapid-keys.js"
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.11",
@@ -68,6 +69,7 @@
     "rxjs": "^7.8.1",
     "socket.io": "^4.8.1",
     "typeorm": "^0.3.26",
+    "web-push": "3.6.7",
     "zod": "^4.4.3"
   },
   "devDependencies": {
@@ -83,6 +85,7 @@
     "@types/pg": "^8.23.1",
     "@types/qrcode": "^1.5.5",
     "@types/supertest": "^6.0.2",
+    "@types/web-push": "3.6.4",
     "@types/ws": "^8.18.2",
     "eslint": "^9.18.0",
     "eslint-config-prettier": "^10.0.1",

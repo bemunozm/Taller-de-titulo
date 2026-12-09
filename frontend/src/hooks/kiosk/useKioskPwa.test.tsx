@@ -25,6 +25,24 @@ describe('useKioskPwa', () => {
     expect(document.head.querySelector('link[rel="manifest"]')).toBeNull()
   })
 
+  it('con el manifest de la app ya enlazado (index.html) lo cambia por el del kiosko y lo restaura al salir', () => {
+    const appLink = document.createElement('link')
+    appLink.rel = 'manifest'
+    appLink.href = '/manifest.webmanifest'
+    document.head.appendChild(appLink)
+
+    const { unmount } = renderHook(() => useKioskPwa({ registerServiceWorker: false }))
+
+    // Un solo manifest en la página, y es el del kiosko: no se instala como la app de gestión.
+    const links = document.head.querySelectorAll('link[rel="manifest"]')
+    expect(links).toHaveLength(1)
+    expect(links[0]).toHaveAttribute('href', KIOSK_MANIFEST_URL)
+
+    unmount()
+    expect(document.head.querySelectorAll('link[rel="manifest"]')).toHaveLength(1)
+    expect(document.head.querySelector('link[rel="manifest"]')).toHaveAttribute('href', '/manifest.webmanifest')
+  })
+
   it('registra el service worker con alcance /digital-concierge', () => {
     renderHook(() => useKioskPwa({ registerServiceWorker: true }))
 

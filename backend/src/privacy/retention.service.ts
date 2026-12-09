@@ -247,6 +247,7 @@ export class RetentionService {
       setBased('anomalies'),
       setBased('pedestrianPassages'),
       setBased('notifications'),
+      setBased('pushDevices'),
       setBased('pendingActions'),
       setBased('auditLogs'),
       {

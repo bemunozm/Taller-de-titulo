@@ -1,5 +1,8 @@
 import { ForbiddenException } from '@nestjs/common';
-import { isPlatformPermission } from '../common/constants/default-permissions.constant';
+import {
+  isAudiencePermission,
+  isPlatformPermission,
+} from '../common/constants/default-permissions.constant';
 import { PLATFORM_SUPER_ADMIN_ROLE } from '../common/tenant/tenant-context.types';
 
 /**
@@ -148,6 +151,19 @@ export function evaluateTargetUser(
   return ALLOWED;
 }
 
+/**
+ * ¿El rol tiene permisos que el actor no tiene? El de audiencia de portería
+ * (`notifications.receive-gate`) no cuenta (ver `isAudiencePermission`).
+ */
+function exceedsActorPermissions(
+  actor: PolicyActor,
+  role: AssignableRole,
+): boolean {
+  return role.permissionNames.some(
+    (name) => !isAudiencePermission(name) && !actor.permissionNames.has(name),
+  );
+}
+
 /** Reglas (a) y (b) sobre un rol: ¿el actor (no super-admin) puede otorgarlo? */
 function evaluateGrantableRole(
   actor: PolicyActor,
@@ -165,7 +181,7 @@ function evaluateGrantableRole(
       `No puedes asignar el rol "${role.name}": tiene permisos de plataforma`,
     );
   }
-  if (role.permissionNames.some((name) => !actor.permissionNames.has(name))) {
+  if (exceedsActorPermissions(actor, role)) {
     return deny(
       'permissions-not-subset',
       `No puedes asignar el rol "${role.name}": tiene permisos que tú no tienes`,
@@ -194,7 +210,7 @@ export function evaluateTargetHierarchy(
     const outranks =
       role.name === PLATFORM_SUPER_ADMIN_ROLE ||
       platformPermissionsOf(role).length > 0 ||
-      role.permissionNames.some((name) => !actor.permissionNames.has(name));
+      exceedsActorPermissions(actor, role);
     if (outranks) {
       return deny(
         'target-outranks-actor',

@@ -339,6 +339,62 @@ describe('RoleAssignmentPolicy con los DEFAULT_ROLES reales (corrección P5)', (
     );
   });
 
+  describe('permisos de audiencia de avisos: solo receive-gate está exento', () => {
+    // Un sub-administrador sin `receive-admin` (con lo demás del Administrador).
+    const withoutReceiveAdmin: PolicyActor = {
+      ...ADMIN_REAL,
+      permissionNames: new Set(
+        (administrador?.permissions ?? []).filter(
+          (name) => name !== 'notifications.receive-admin',
+        ),
+      ),
+    };
+    const customRole = (permissions: string[]): AssignableRole => ({
+      id: 'role-custom',
+      name: 'Personalizado',
+      permissionNames: permissions,
+    });
+    const grant = (actor: PolicyActor, role: AssignableRole) =>
+      evaluateRoleAssignment({
+        actor,
+        target: NEW_ACCOUNT_IN_A,
+        rolesToGrant: [role],
+        changesRoles: true,
+      });
+
+    it('puede dar un rol con receive-gate aunque no lo tenga (el Administrador asigna Conserje)', () => {
+      expect(
+        grant(
+          ADMIN_REAL,
+          customRole(['visits.read', 'notifications.receive-gate']),
+        ),
+      ).toEqual({ allowed: true });
+    });
+
+    it('NO puede dar un rol con receive-admin si no lo tiene', () => {
+      expect(
+        grant(
+          withoutReceiveAdmin,
+          customRole(['visits.read', 'notifications.receive-admin']),
+        ),
+      ).toEqual(
+        expect.objectContaining({
+          allowed: false,
+          reason: 'permissions-not-subset',
+        }),
+      );
+    });
+
+    it('con receive-admin sí puede darlo (el Administrador real lo tiene)', () => {
+      expect(
+        grant(
+          ADMIN_REAL,
+          customRole(['visits.read', 'notifications.receive-admin']),
+        ),
+      ).toEqual({ allowed: true });
+    });
+  });
+
   describe('evaluateTargetHierarchy (corrección P5, cyber N1)', () => {
     const developer = roleByName.get('Desarrollador');
     const DEVELOPER: PolicyActor = {

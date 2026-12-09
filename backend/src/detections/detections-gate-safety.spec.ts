@@ -6,7 +6,6 @@ import type { Camera } from '../cameras/entities/camera.entity';
 import { GateSafetyService } from '../gate-safety/gate-safety.service';
 import type { HubGateway } from '../hub/hub.gateway';
 import type { DoorOpenAuditor } from '../hub/door-open-auditor';
-import { NotificationType } from '../notifications/entities/notification.entity';
 import type { NotificationsService } from '../notifications/notifications.service';
 import { anyString } from '../test-utils/matchers';
 import {
@@ -68,7 +67,7 @@ describe('DetectionsService — interlock de la puerta peatonal (apertura por pa
     update: jest.Mock;
     createQueryBuilder: jest.Mock;
   };
-  let notifications: { notifyByRoleForOrganization: jest.Mock };
+  let notifications: { notify: jest.Mock; resolveByRef: jest.Mock };
 
   const reportPresence = (occupied: boolean) =>
     gateSafety.recordPresence(ORG, {
@@ -127,7 +126,8 @@ describe('DetectionsService — interlock de la puerta peatonal (apertura por pa
     hubGateway = { sendDoorOpen: jest.fn().mockReturnValue(1) };
     doorOpenAuditor = { record: jest.fn(), recordHold: jest.fn() };
     notifications = {
-      notifyByRoleForOrganization: jest.fn().mockResolvedValue([]),
+      notify: jest.fn().mockResolvedValue([]),
+      resolveByRef: jest.fn().mockResolvedValue(1),
     };
     const visit = {
       id: 'visit-1',
@@ -265,7 +265,7 @@ describe('DetectionsService — interlock de la puerta peatonal (apertura por pa
     gateCameras = [GATE_CAMERA];
     await reportPresence(true);
     await service.createDetection(dto, ORG);
-    notifications.notifyByRoleForOrganization.mockClear();
+    notifications.notify.mockClear();
 
     await advanceWithHeartbeat(true, 29500);
     await reportPresence(true);
@@ -280,13 +280,13 @@ describe('DetectionsService — interlock de la puerta peatonal (apertura por pa
     expect(writes[writes.length - 1]).toMatch(
       /Apertura cancelada: persona en la puerta peatonal durante 30 s$/,
     );
-    expect(notifications.notifyByRoleForOrganization).toHaveBeenCalledWith(
-      'Conserje',
-      ORG,
-      NotificationType.SYSTEM_ALERT,
-      expect.any(String),
-      expect.stringContaining('ABCD12'),
-      expect.objectContaining({ priority: expect.anything() as unknown }),
+    // A portería del condominio, con la patente enmascarada (AB**12).
+    expect(notifications.notify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventKey: 'gate.not-opened',
+        recipients: { organizationId: ORG },
+        message: expect.stringContaining('AB**12') as unknown,
+      }),
     );
   });
 

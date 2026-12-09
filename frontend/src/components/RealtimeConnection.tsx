@@ -1,10 +1,31 @@
-import { useEffect } from 'react'
-import { useLocation } from 'react-router-dom'
+import { useCallback, useEffect, useRef } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { getUser } from '@/api/AuthAPI'
 import { useAuth } from '@/hooks/useAuth'
 import { isKioskRoute } from '@/helpers/kiosk'
+import { ApiError } from '@/helpers/httpErrors'
+import { notificationPanel } from '@/components/notifications/responseDialogStore'
+import { showNotificationToast } from '@/services/notificationToast'
+import { shouldToastNotification } from '@/helpers/notifications'
+import { startNotificationsRealtime } from '@/services/notificationsRealtime'
 import { webSocketService } from '@/services/WebSocketService'
+
+/** 401: no hay sesión (venció o la revocaron). Un 403 es de permisos, no de sesión. */
+function isSessionGone(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 401
+}
+
+/**
+ * La sesión terminó sin que la persona cerrara sesión: se da de baja ESTE equipo de los avisos con la
+ * app cerrada (por prueba de posesión, sin sesión) para que no sigan llegando a nombre de quien ya no
+ * está. Carga perezosa y sin esperar: nunca retrasa la redirección al inicio de sesión.
+ */
+function releaseDeviceInBackground(): void {
+  void import('@/services/pushDeviceSession')
+    .then((session) => session.releaseDeviceAfterSessionEnded())
+    .catch(() => undefined)
+}
 
 /** Revalida por HTTP que la sesión siga siendo de `userId` (actualiza el caché `['user']`). */
 async function isSessionOwnedBy(queryClient: QueryClient, userId: string): Promise<boolean> {
@@ -16,47 +37,13 @@ async function isSessionOwnedBy(queryClient: QueryClient, userId: string): Promi
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
-
-/**
- * Notificación del navegador para un `notification` del socket, si el
- * usuario la permitió. El payload trae datos del visitante: no va a consola.
- */
-function showBrowserNotification(payload: unknown): void {
-  const BrowserNotification = typeof window !== 'undefined' ? window.Notification : undefined
-  if (!BrowserNotification || BrowserNotification.permission !== 'granted' || !isRecord(payload)) {
-    return
-  }
-  const { title, message, type } = payload
-  if (typeof title !== 'string' || title.trim() === '') {
-    return
-  }
-
-  try {
-    const notification = new BrowserNotification(title, {
-      body: typeof message === 'string' ? message : undefined,
-      icon: '/favicon.ico',
-      badge: '/favicon.ico',
-      tag: typeof type === 'string' ? type : undefined,
-    })
-    setTimeout(() => notification.close(), 5_000)
-    notification.onclick = () => {
-      window.focus()
-      notification.close()
-    }
-  } catch {
-    // Sin notificación del navegador; la notificación igual llega a la app.
-  }
-}
-
 /**
  * Único dueño del socket de la sesión humana (`webSocketService`): conecta
  * cuando hay un usuario autenticado, desconecta sin sesión (logout, sesión
  * caída) y en el kiosko, y reconecta tras un nuevo login. También es el único
- * suscriptor de `notification`: muestra la notificación del navegador y
- * refresca la lista, una sola vez por evento.
+ * suscriptor de los eventos de avisos: mantiene al día la caché del centro de
+ * avisos y muestra el aviso flotante de los informativos, una sola vez por
+ * evento. Los avisos con la app cerrada los maneja el service worker.
  */
 export function RealtimeConnection() {
   const { pathname } = useLocation()
@@ -73,8 +60,42 @@ function RealtimeOff() {
 
 function SessionRealtimeConnection() {
   const queryClient = useQueryClient()
-  const { data: user, isError } = useAuth()
+  const { data: user, error, isError } = useAuth()
   const sessionUserId = user && !isError ? user.id : undefined
+  const navigate = useNavigate()
+  const { pathname } = useLocation()
+  const navigateRef = useRef(navigate)
+  const pathnameRef = useRef(pathname)
+  useEffect(() => {
+    navigateRef.current = navigate
+    pathnameRef.current = pathname
+  })
+
+  // Una sola baja por sesión terminada, venga del 401 al leer el usuario o del cierre del socket.
+  const releasedRef = useRef(false)
+  const releaseOnce = useCallback(() => {
+    if (releasedRef.current) return
+    releasedRef.current = true
+    releaseDeviceInBackground()
+  }, [])
+
+  const sessionGone = isError && isSessionGone(error)
+  useEffect(() => {
+    if (sessionUserId !== undefined) {
+      releasedRef.current = false
+    } else if (sessionGone) {
+      releaseOnce()
+    }
+  }, [sessionUserId, sessionGone, releaseOnce])
+
+  useEffect(() => {
+    if (sessionUserId === undefined) {
+      return
+    }
+    return webSocketService.onStatusChange(() => {
+      if (webSocketService.getStatus() === 'session-ended') releaseOnce()
+    })
+  }, [sessionUserId, releaseOnce])
 
   useEffect(() => {
     if (sessionUserId === undefined) {
@@ -91,9 +112,14 @@ function SessionRealtimeConnection() {
     if (sessionUserId === undefined) {
       return
     }
-    return webSocketService.onNotification((payload) => {
-      showBrowserNotification(payload)
-      void queryClient.invalidateQueries({ queryKey: ['notifications', sessionUserId] })
+    return startNotificationsRealtime({
+      queryClient,
+      userId: sessionUserId,
+      onNewItem: (item) => {
+        const lookingAtList = pathnameRef.current.startsWith('/notifications') || notificationPanel.isOpen()
+        if (!shouldToastNotification(item, lookingAtList)) return
+        showNotificationToast(item, (opened) => navigateRef.current(`/notifications?item=${encodeURIComponent(opened.id)}`))
+      },
     })
   }, [sessionUserId, queryClient])
 

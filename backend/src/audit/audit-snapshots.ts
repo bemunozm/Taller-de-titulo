@@ -468,3 +468,44 @@ export function hubChangesAuditSnapshot(
     return { ...pick(source, ['hubId']), changes: pick(source, tracked) };
   };
 }
+
+/**
+ * Equipo suscrito a los avisos con la app cerrada: solo `id` y la etiqueta
+ * legible. NUNCA el endpoint ni las claves de la suscripción (son la
+ * capacidad de enviarle avisos a ese equipo).
+ */
+export const pushDeviceAuditSnapshot: AuditSnapshotter = (value) => {
+  const source = asRecord(value);
+  return source ? pick(source, ['id', 'label']) : null;
+};
+
+/**
+ * Preferencias de avisos de un usuario: por aviso, lo que cambió en cada canal
+ * (`null` = valor de fábrica) y el horario de "No molestar". Son claves del
+ * catálogo y banderas: sin datos personales.
+ */
+export const notificationPreferencesAuditSnapshot: AuditSnapshotter = (
+  value,
+) => {
+  const source = asRecord(value);
+  if (!source) {
+    return null;
+  }
+  const snapshot: Record<string, unknown> = {};
+  const overrides = asRecord(source.overrides);
+  if (overrides) {
+    const channels: Record<string, unknown> = {};
+    for (const [eventKey, entry] of Object.entries(overrides).slice(0, 60)) {
+      const channel = asRecord(entry);
+      if (channel) {
+        channels[eventKey] = pick(channel, ['inApp', 'push']);
+      }
+    }
+    snapshot.overrides = channels;
+  }
+  const dnd = asRecord(source.doNotDisturb);
+  if (dnd) {
+    snapshot.doNotDisturb = pick(dnd, ['enabled', 'from', 'to', 'allowUrgent']);
+  }
+  return snapshot;
+};

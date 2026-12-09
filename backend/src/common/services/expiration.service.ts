@@ -2,17 +2,21 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { IsNull, LessThan, Repository } from 'typeorm';
+import { In, IsNull, LessThan, Repository } from 'typeorm';
 import { TokensService } from '../../tokens/tokens.service';
 import { AccessAttempt } from '../../detections/entities/access-attempt.entity';
-import { Notification } from '../../notifications/entities/notification.entity';
+import { expirePendingAttempts } from '../../detections/pending-attempt-expiry';
+import { findUnitIdentifierOfUsers } from '../../units/unit-identifier.lookup';
 import { Visit, VisitStatus } from '../../visits/entities/visit.entity';
 import {
   ConciergeSession,
   SessionStatus,
 } from '../../digital-concierge/entities/concierge-session.entity';
 import { NotificationsService } from '../../notifications/notifications.service';
-import { NotificationType } from '../../notifications/entities/notification.entity';
+import {
+  formatNoticeDateTime,
+  visitExpiredMessage,
+} from '../../notifications/notification-format';
 import {
   CLOSES_WITH_WINDOW,
   canTransition,
@@ -54,6 +58,12 @@ export const EXPIRATION_CRON_JOBS = {
   expiringSoonVisits: 'expiration.expiring-soon-visits',
 } as const;
 
+/** Tope de solicitudes que un barrido hace vencer (el resto sale en el siguiente minuto). */
+const MAX_EXPIRED_REQUESTS_PER_SWEEP = 200;
+
+/** Ventana del aviso de llamada sin atender: un solo aviso por solicitud. */
+const INTERCOM_MISSED_DEDUPE_SECONDS = 24 * 60 * 60;
+
 /**
  * Edad (desde `startTime`) desde la que una sesión del conserje que sigue
  * ACTIVE se da por abandonada (Fase 4 · P7, QA A2): el kiosko o el hub se
@@ -79,8 +89,6 @@ export class ExpirationService {
     private readonly notificationsService: NotificationsService,
     @InjectRepository(AccessAttempt)
     private readonly accessAttemptRepo: Repository<AccessAttempt>,
-    @InjectRepository(Notification)
-    private readonly notificationRepo: Repository<Notification>,
     @InjectRepository(Visit)
     private readonly visitRepo: Repository<Visit>,
     @InjectRepository(ConciergeSession)
@@ -128,26 +136,20 @@ export class ExpirationService {
     this.logger.log('🧹 Verificando detecciones pendientes expiradas...');
 
     try {
-      const now = new Date();
-
-      const result = await this.accessAttemptRepo
-        .createQueryBuilder()
-        .update(AccessAttempt)
-        .set({
-          decision: 'Expirado',
+      const expired = await expirePendingAttempts(
+        this.accessAttemptRepo,
+        this.notificationsService,
+        {
+          now: new Date(),
           reason:
             'Tiempo de decisión expirado - No se recibió respuesta del conserje',
-          updatedAt: now,
-        })
-        .where('decision = :decision', { decision: 'Pendiente' })
-        // A pending attempt without `expiresAt` can never be answered (see
-        // `respondToPendingDetection`): it is expired too, not left alive.
-        .andWhere('("expiresAt" IS NULL OR "expiresAt" < :now)', { now })
-        .execute();
+          touchUpdatedAt: true,
+        },
+      );
 
-      if (result.affected && result.affected > 0) {
+      if (expired > 0) {
         this.logger.log(
-          `✅ Detecciones: ${result.affected} detecciones pendientes marcadas como expiradas`,
+          `✅ Detecciones: ${expired} detecciones pendientes marcadas como expiradas`,
         );
       }
     } catch (error) {
@@ -158,35 +160,30 @@ export class ExpirationService {
   }
 
   /**
-   * Eliminar notificaciones expiradas - Ejecuta cada 30 minutos
-   * Las notificaciones con expiresAt son soft-deleted después de expirar
+   * Deja como VENCIDOS los avisos que piden respuesta y cuya espera ya pasó -
+   * cada minuto. Antes este cron BORRABA (soft delete) cualquier aviso con
+   * `expiresAt` vencido (los del citófono desaparecían del historial aunque se
+   * hubieran leído); ahora quedan en el historial como vencidos y se avisa por
+   * socket a quienes tienen la pantalla abierta. El estado "vencido" igual se
+   * deriva al leer: este barrido solo lo persiste.
+   *
+   * Singleton con `@Cron` a propósito (un provider con dependencias
+   * request-scoped perdería el cron en silencio).
    */
-  @Cron(CronExpression.EVERY_30_MINUTES, {
+  @Cron(CronExpression.EVERY_MINUTE, {
     name: EXPIRATION_CRON_JOBS.notifications,
   })
   async cleanupExpiredNotifications() {
-    this.logger.log('🧹 Limpiando notificaciones expiradas...');
-
     try {
-      const now = new Date();
-
-      // Soft delete de notificaciones expiradas que no han sido eliminadas
-      const result = await this.notificationRepo
-        .createQueryBuilder()
-        .softDelete()
-        .where('expiresAt IS NOT NULL')
-        .andWhere('expiresAt < :now', { now })
-        .andWhere('deletedAt IS NULL')
-        .execute();
-
-      if (result.affected && result.affected > 0) {
+      const expired = await this.notificationsService.expirePendingResponses();
+      if (expired > 0) {
         this.logger.log(
-          `✅ Notificaciones: ${result.affected} notificaciones expiradas eliminadas`,
+          `✅ Notificaciones: ${expired} avisos sin respuesta quedaron como vencidos`,
         );
       }
     } catch (error) {
       this.logger.error(
-        `❌ Error al limpiar notificaciones expiradas: ${errorMessage(error)}`,
+        `❌ Error al vencer avisos sin respuesta: ${errorMessage(error)}`,
       );
     }
   }
@@ -210,22 +207,43 @@ export class ExpirationService {
       const cutoff = new Date(
         Date.now() - this.visitApprovalTtlMinutes * 60 * 1000,
       );
-      const result = await this.visitRepo.update(
-        {
+      const candidates = await this.visitRepo.find({
+        where: {
           status: VisitStatus.AWAITING_APPROVAL,
           createdAt: LessThan(cutoff),
-          // `update` no aplica el filtro de borrado lógico: una visita
-          // eliminada no se modifica.
+          // `find` ya excluye lo eliminado; se explicita igual que en el claim.
           deletedAt: IsNull(),
         },
-        { status: VisitStatus.EXPIRED },
-      );
-      const expired = result.affected ?? 0;
+        select: { id: true, organizationId: true, visitorName: true },
+        take: MAX_EXPIRED_REQUESTS_PER_SWEEP,
+      });
+
+      const expiredRequests: Visit[] = [];
+      for (const candidate of candidates) {
+        // Claim condicionado al estado: si el residente aprueba o rechaza al
+        // mismo tiempo, solo una de las dos transiciones afecta la fila (nunca
+        // se pisa una aprobación) y solo quien gana avisa (un aviso por solicitud).
+        const result = await this.visitRepo.update(
+          {
+            id: candidate.id,
+            status: VisitStatus.AWAITING_APPROVAL,
+            // `update` no aplica el filtro de borrado lógico: una visita
+            // eliminada no se modifica.
+            deletedAt: IsNull(),
+          },
+          { status: VisitStatus.EXPIRED },
+        );
+        if ((result.affected ?? 0) > 0) {
+          expiredRequests.push(candidate);
+        }
+      }
+      const expired = expiredRequests.length;
 
       if (expired > 0) {
         this.logger.log(
           `✅ Visitas: ${expired} solicitudes sin respuesta del residente expiradas (TTL ${this.visitApprovalTtlMinutes} min)`,
         );
+        await this.notifyMissedIntercomCalls(expiredRequests);
       }
       return expired;
     } catch (error) {
@@ -234,6 +252,97 @@ export class ExpirationService {
       );
       return 0;
     }
+  }
+
+  /**
+   * Avisa `intercom.missed` (a la familia llamada y a portería) por cada
+   * solicitud del citófono que venció sin respuesta. Un solo aviso por
+   * solicitud: solo llegan acá las que ESTE barrido hizo vencer y, además,
+   * `dedupe` cubre un reintento. Nunca lanza: la expiración ya está hecha.
+   */
+  private async notifyMissedIntercomCalls(
+    requests: readonly Visit[],
+  ): Promise<void> {
+    let residentsByVisit = new Map<string, string[]>();
+    try {
+      residentsByVisit = await this.residentsNotifiedBy(requests);
+    } catch (error) {
+      // Sin la lista, el aviso igual le llega a portería.
+      this.logger.warn(
+        `No se pudo leer a quién se llamó en el citófono: ${errorMessage(error)}`,
+      );
+    }
+    for (const request of requests) {
+      if (!request.organizationId) {
+        continue;
+      }
+      try {
+        const calledResidents = residentsByVisit.get(request.id) ?? [];
+        // Portería necesita saber a QUÉ CASA se llamó: la unidad va en el
+        // texto y en los datos (solo dentro de Vigilia).
+        const unit = await this.unitOfResidents(calledResidents);
+        await this.notificationsService.notify({
+          eventKey: 'intercom.missed',
+          recipients: {
+            organizationId: request.organizationId,
+            userIds: calledResidents,
+          },
+          message: `Nadie respondió la llamada del citófono de ${request.visitorName || 'una visita'}.${unit ? ` Unidad ${unit}.` : ''}`,
+          data: {
+            visitId: request.id,
+            ...(unit ? { unitIdentifier: unit } : {}),
+          },
+          dedupe: {
+            key: `intercom-missed:${request.id}`,
+            windowSeconds: INTERCOM_MISSED_DEDUPE_SECONDS,
+          },
+        });
+      } catch (error) {
+        this.logger.warn(
+          `No se pudo avisar la llamada sin atender de la solicitud ${request.id}: ${errorMessage(error)}`,
+        );
+      }
+    }
+  }
+
+  /** Unidad de los residentes llamados (para el texto del aviso); `null` si no se sabe. */
+  private async unitOfResidents(
+    residentIds: readonly string[],
+  ): Promise<string | null> {
+    try {
+      return await findUnitIdentifierOfUsers(
+        this.visitRepo.manager,
+        residentIds,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo leer la unidad de la llamada del citófono: ${errorMessage(error)}`,
+      );
+      return null;
+    }
+  }
+
+  /** Residentes a los que el conserje digital avisó, por solicitud (visita). */
+  private async residentsNotifiedBy(
+    requests: readonly Visit[],
+  ): Promise<Map<string, string[]>> {
+    const sessions = await this.sessionRepo.find({
+      where: { createdVisit: { id: In(requests.map((visit) => visit.id)) } },
+      relations: { createdVisit: true },
+    });
+    const byVisit = new Map<string, string[]>();
+    for (const session of sessions) {
+      const visitId = session.createdVisit?.id;
+      if (!visitId) {
+        continue;
+      }
+      const ids = new Set(byVisit.get(visitId) ?? []);
+      for (const resident of session.residentsNotified ?? []) {
+        ids.add(resident.id);
+      }
+      byVisit.set(visitId, [...ids]);
+    }
+    return byVisit;
   }
 
   /**
@@ -419,17 +528,25 @@ export class ExpirationService {
 
       for (const visit of toNotify) {
         try {
-          await this.notificationsService.create({
-            recipientId: visit.host.id,
-            type: NotificationType.VISIT_EXPIRING_SOON,
-            title: 'Visita Próxima a Expirar',
-            message: `La visita de ${visit.visitorName} expirará pronto. Válida hasta ${visit.validUntil.toLocaleString('es-CL')}.`,
+          await this.notificationsService.notify({
+            eventKey: 'visit.expiring',
+            recipients: {
+              organizationId: visit.organizationId,
+              hostId: visit.host.id,
+            },
+            title: 'Visita por vencer',
+            message: `La visita de ${visit.visitorName} vence pronto. Es válida hasta ${formatNoticeDateTime(visit.validUntil)}.`,
             data: {
               visitId: visit.id,
-              visitorName: visit.visitorName,
               type: visit.type,
-              validUntil: visit.validUntil,
-              plate: visit.vehicle?.plate,
+              validUntil: visit.validUntil.toISOString(),
+            },
+            routeParams: { visitId: visit.id },
+            // Una visita por vencer se avisa una sola vez, aunque el cron
+            // corra varias veces dentro de la ventana de 1 a 2 horas.
+            dedupe: {
+              key: `visit-expiring:${visit.id}`,
+              windowSeconds: 6 * 3600,
             },
           });
         } catch (notifError) {
@@ -476,33 +593,20 @@ export class ExpirationService {
 
       // Detecciones
       const now = new Date();
-      const detectionsResult = await this.accessAttemptRepo
-        .createQueryBuilder()
-        .update(AccessAttempt)
-        .set({
-          decision: 'Expirado',
+      results.detections = await expirePendingAttempts(
+        this.accessAttemptRepo,
+        this.notificationsService,
+        {
+          now,
           reason:
             'Tiempo de decisión expirado - No se recibió respuesta del conserje',
-          updatedAt: now,
-        })
-        .where('decision = :decision', { decision: 'Pendiente' })
-        // A pending attempt without `expiresAt` can never be answered (see
-        // `respondToPendingDetection`): it is expired too, not left alive.
-        .andWhere('("expiresAt" IS NULL OR "expiresAt" < :now)', { now })
-        .execute();
-
-      results.detections = detectionsResult.affected || 0;
+          touchUpdatedAt: true,
+        },
+      );
 
       // Notificaciones
-      const notificationsResult = await this.notificationRepo
-        .createQueryBuilder()
-        .softDelete()
-        .where('expiresAt IS NOT NULL')
-        .andWhere('expiresAt < :now', { now })
-        .andWhere('deletedAt IS NULL')
-        .execute();
-
-      results.notifications = notificationsResult.affected || 0;
+      results.notifications =
+        await this.notificationsService.expirePendingResponses(now);
 
       // Visitas: solicitudes sin respuesta (TTL) + misma lógica que
       // expireVisits() (sin notificar)
@@ -582,37 +686,39 @@ export class ExpirationService {
     status: VisitStatus,
   ): Promise<void> {
     try {
+      const recipients = {
+        organizationId: visit.organizationId,
+        hostId: visit.host.id,
+      };
       if (status === VisitStatus.COMPLETED) {
-        await this.notificationsService.create({
-          recipientId: visit.host.id,
-          type: NotificationType.VISIT_COMPLETED,
-          title: 'Visita Completada',
-          message: `La visita de ${visit.visitorName} ha finalizado. Usos registrados: ${visit.usedCount}${visit.maxUses ? `/${visit.maxUses}` : ''}. Período válido hasta ${visit.validUntil.toLocaleString('es-CL')}.`,
+        await this.notificationsService.notify({
+          eventKey: 'visit.completed',
+          recipients,
+          title: 'Visita finalizada',
+          message: `La visita de ${visit.visitorName} terminó. Ingresos usados: ${visit.usedCount}${visit.maxUses ? ` de ${visit.maxUses}` : ''}. Era válida hasta ${formatNoticeDateTime(visit.validUntil)}.`,
           data: {
             visitId: visit.id,
-            visitorName: visit.visitorName,
             type: visit.type,
-            validUntil: visit.validUntil,
+            validUntil: visit.validUntil.toISOString(),
             usedCount: visit.usedCount,
             maxUses: visit.maxUses,
-            plate: visit.vehicle?.plate,
           },
+          routeParams: { visitId: visit.id },
         });
         return;
       }
 
-      await this.notificationsService.create({
-        recipientId: visit.host.id,
-        type: NotificationType.VISIT_EXPIRED,
-        title: 'Visita Expiró',
-        message: `La visita de ${visit.visitorName} ha expirado sin que ingresara. Período válido hasta ${visit.validUntil.toLocaleString('es-CL')}.`,
+      await this.notificationsService.notify({
+        eventKey: 'visit.expired',
+        recipients,
+        title: 'Visita vencida',
+        message: visitExpiredMessage(visit.visitorName, visit.validUntil),
         data: {
           visitId: visit.id,
-          visitorName: visit.visitorName,
           type: visit.type,
-          validUntil: visit.validUntil,
-          plate: visit.vehicle?.plate,
+          validUntil: visit.validUntil.toISOString(),
         },
+        routeParams: { visitId: visit.id },
       });
     } catch (notifError) {
       this.logger.warn(

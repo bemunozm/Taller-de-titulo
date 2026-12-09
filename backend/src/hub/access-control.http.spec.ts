@@ -33,6 +33,7 @@ import {
   GateSafetyService,
 } from '../gate-safety/gate-safety.service';
 import { HubGateway } from './hub.gateway';
+import { NotificationsService } from '../notifications/notifications.service';
 import { anyString } from '../test-utils/matchers';
 
 const FRONTEND_URL = 'https://app.vigilia.test';
@@ -86,6 +87,7 @@ describe('POST /access/manual-open', () => {
   let auditLog: jest.Mock;
   let gateStatus: jest.Mock;
   let dataSourceQuery: jest.Mock;
+  let notify: jest.Mock;
 
   const fakeAuthGuard = {
     canActivate(context: ExecutionContext): boolean {
@@ -100,6 +102,7 @@ describe('POST /access/manual-open', () => {
       }
       req.user = {
         id: actor.id,
+        name: `Nombre ${actor.id}`,
         roles: [
           {
             name: 'Rol',
@@ -115,6 +118,7 @@ describe('POST /access/manual-open', () => {
 
   beforeEach(async () => {
     sendDoorOpen = jest.fn().mockReturnValue(1);
+    notify = jest.fn().mockResolvedValue([]);
     gateStatus = jest.fn().mockResolvedValue('clear');
     auditLog = jest.fn().mockResolvedValue(undefined);
     // `organizationExists`: ORG_A y ORG_B existen; cualquier otro, no.
@@ -136,6 +140,7 @@ describe('POST /access/manual-open', () => {
         },
         { provide: DataSource, useValue: { query: dataSourceQuery } },
         { provide: HubGateway, useValue: { sendDoorOpen } },
+        { provide: NotificationsService, useValue: { notify } },
         {
           provide: GateSafetyService,
           useValue: { statusForHuman: gateStatus },
@@ -324,6 +329,94 @@ describe('POST /access/manual-open', () => {
 
     expect(response.status).toBe(400);
     expect(sendDoorOpen).not.toHaveBeenCalled();
+  });
+
+  describe('aviso a administración (gate.manual-open)', () => {
+    /** El aviso sale sin esperar la respuesta: se da un turno al event loop. */
+    async function flush(): Promise<void> {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    it('avisa quién abrió y qué acceso, a administración del condominio y sin avisarle al autor', async () => {
+      const response = await open('conserje', { type: 'vehicular' });
+      await flush();
+
+      expect(response.status).toBe(200);
+      expect(notify).toHaveBeenCalledTimes(1);
+      const [input] = notify.mock.calls[0] as [
+        {
+          eventKey: string;
+          recipients: { organizationId: string; excludeUserIds: string[] };
+          message: string;
+          data: Record<string, unknown>;
+          dedupe: { key: string; windowSeconds: number };
+        },
+      ];
+      expect(input.eventKey).toBe('gate.manual-open');
+      expect(input.recipients).toEqual({
+        organizationId: ORG_A,
+        excludeUserIds: ['conserje-a'],
+      });
+      expect(input.message).toContain('Nombre conserje-a');
+      expect(input.message).toContain('portón vehicular');
+      expect(input.data).toEqual({
+        accessType: 'vehicular',
+        userId: 'conserje-a',
+        commandId: anyString(),
+      });
+      expect(input.dedupe.key).toBe('manual-open:conserje-a:vehicular');
+    });
+
+    it('la puerta peatonal se nombra como tal', async () => {
+      await open('conserje', { type: 'pedestrian' });
+      await flush();
+
+      expect(
+        (notify.mock.calls[0] as [{ message: string }])[0].message,
+      ).toContain('puerta peatonal');
+    });
+
+    it('super-admin: avisa al condominio donde abrió', async () => {
+      await open('superadmin', { type: 'vehicular', organizationId: ORG_B });
+      await flush();
+
+      const [input] = notify.mock.calls[0] as [
+        { recipients: { organizationId: string; excludeUserIds: string[] } },
+      ];
+      expect(input.recipients).toEqual({
+        organizationId: ORG_B,
+        excludeUserIds: ['root'],
+      });
+    });
+
+    it('si ningún módulo recibió la orden no se abrió nada: no se avisa', async () => {
+      sendDoorOpen.mockReturnValue(0);
+
+      await open('conserje', { type: 'vehicular' });
+      await flush();
+
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it('rechazos (sin permiso, otro condominio, cuerpo inválido) no avisan', async () => {
+      await open('sinPermiso', { type: 'vehicular' });
+      await open('conserje', { type: 'vehicular', organizationId: ORG_B });
+      await open('conserje', { type: 'garage' });
+      await flush();
+
+      expect(notify).not.toHaveBeenCalled();
+    });
+
+    it('un fallo del aviso no rompe la apertura: 200 y la orden ya salió', async () => {
+      notify.mockRejectedValue(new Error('cae el aviso'));
+
+      const response = await open('conserje', { type: 'vehicular' });
+      await flush();
+
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ delivered: true });
+      expect(sendDoorOpen).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('ningún módulo conectado: 200 con delivered=false', async () => {

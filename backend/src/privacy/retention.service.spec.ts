@@ -148,6 +148,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       'anomalies',
       'pedestrianPassages',
       'notifications',
+      'pushDevices',
       'pendingActions',
       'auditLogs',
       'disabledUsers',
@@ -297,12 +298,13 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
     });
   });
 
-  it('RETENTION_ENABLED=false: solo corre la limpieza técnica (system_logs y better-auth)', async () => {
+  it('RETENTION_ENABLED=false: solo corre la limpieza técnica (push_devices, system_logs y better-auth)', async () => {
     const summary = await build({ RETENTION_ENABLED: 'false' }).run();
 
     expect(summary.status).toBe('completed');
     expect(summary.personalDataEnabled).toBe(false);
     expect(Object.keys(summary.categories)).toEqual([
+      'pushDevices',
       'systemLogs',
       'authSessions',
       'authVerifications',
@@ -311,6 +313,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
     expect(
       repository.runSetBasedBatch.mock.calls.map(([sweep]) => sweep.category),
     ).toEqual([
+      'pushDevices',
       'systemLogs',
       'authSessions',
       'authVerifications',
