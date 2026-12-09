@@ -14,7 +14,6 @@ export const permissionSchema = z.object({
 
 // Define el tipo Permission que es el tipo inferido del esquema permissionSchema
 export type Permission = z.infer<typeof permissionSchema>
-export type PermissionFormData = Pick<Permission, 'name' | 'description' | 'module' | 'action'>
 
 // Define el esquema de un rol
 // Sirve para validar los datos de un rol antes de enviarlos al servidor o de mostrarlos en la aplicación
@@ -22,20 +21,16 @@ export type PermissionFormData = Pick<Permission, 'name' | 'description' | 'modu
 export const roleSchema = z.object({
     id: z.string().uuid(),
     name: z.string().max(100),
-    description: z.string().optional(),
+    // `GET /roles` entrega `null` cuando el rol no tiene descripción.
+    description: z.string().nullable().optional(),
     permissions: z.array(permissionSchema).optional(),
     // Rol de sistema (DEFAULT_ROLES del backend): inmutable por la API (403).
     isSystem: z.boolean().optional(),
 })
 
 // Define el tipo Role que es el tipo inferido del esquema roleSchema
+// (la forma completa de `GET /roles`, con conteos, es `RoleView` en `types/roles.ts`)
 export type Role = z.infer<typeof roleSchema>
-export type RoleFormData = Pick<Role, 'name' | 'description'> & {
-    permissionIds?: string[]
-}
-export type RoleUpdateData = Pick<Role, 'name' | 'description'> & {
-    permissionIds?: string[]
-}
 
 // Define el esquema de un token
 // Sirve para validar los datos de un token antes de enviarlos al servidor o de mostrarlos en la aplicación
