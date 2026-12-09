@@ -24,6 +24,7 @@ const permissions = vi.hoisted(() => ({ granted: [] as string[] }))
 vi.mock('@/hooks/usePermissions', () => ({
   usePermissions: () => ({
     hasPermission: (permission: string) => permissions.granted.includes(permission),
+    hasAnyPermission: (...wanted: string[]) => wanted.some((permission) => permissions.granted.includes(permission)),
     isSuperAdmin: false,
   }),
 }))
@@ -182,6 +183,27 @@ describe('TraceabilityView: encabezado y vehículos', () => {
     expect(screen.queryByText(/Volver a Configuraciones/)).not.toBeInTheDocument()
     expect(screen.queryByText('Total de Intentos')).not.toBeInTheDocument()
     expect(screen.queryByText('Accesos Aprobados')).not.toBeInTheDocument()
+  })
+
+  it('con acceso a Configuración muestra la ruta "Configuración › Trazabilidad" sobre el título', async () => {
+    permissions.granted = ['audit.read']
+    renderView()
+
+    const route = screen.getByRole('navigation', { name: 'Ruta' })
+    expect(within(route).getByRole('link', { name: 'Configuración' })).toHaveAttribute('href', '/settings')
+    expect(within(route).getByText('Trazabilidad')).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('heading', { level: 1, name: 'Trazabilidad' })).toBeInTheDocument()
+    await screen.findAllByRole('link', { name: /./ })
+  })
+
+  it('sin acceso a Configuración (portería) no muestra la ruta, solo el título', async () => {
+    permissions.granted = ['access-attempts.read']
+    renderView()
+
+    expect(screen.queryByRole('navigation', { name: 'Ruta' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Configuración' })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1, name: 'Trazabilidad' })).toBeInTheDocument()
+    await screen.findAllByRole('link')
   })
 
   it('la pestaña Alertas lleva el contador de alertas abiertas y lo anuncia', async () => {
