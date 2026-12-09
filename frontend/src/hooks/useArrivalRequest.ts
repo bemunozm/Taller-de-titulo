@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { ConciergeAPI } from '@/api/ConciergeAPI'
-import { useNotifications } from '@/hooks/useNotifications'
+import { useAuth } from '@/hooks/useAuth'
 import {
   parseVisitorArrivalData,
   readVisitId,
@@ -8,42 +9,50 @@ import {
   type VisitorArrivalData,
   type VisitorResponseResult,
 } from '@/services/visitorResponse'
-import type { AppNotification } from '@/types/index'
+import { isActionable } from '@/helpers/notifications'
+import { applyNotificationPatch, notificationKeys } from '@/helpers/notificationsCache'
+import { serverNowIso, serverNowMs } from '@/helpers/serverClock'
+import type { NotificationItem, NotificationPatch } from '@/types/notifications'
 
-/** Solicitud de acceso del citófono pendiente de respuesta (una notificación `VISITOR_ARRIVAL`). */
+/** Solicitud de acceso del citófono pendiente de respuesta (un aviso `intercom.call`). */
 export interface PendingArrival extends VisitorArrivalData {
   notificationId: string
   timestamp: Date
 }
 
+/** La solicitud del citófono que trae un aviso `intercom.call`; `null` si no lo es o le faltan datos. */
+export function toPendingArrival(item: NotificationItem): PendingArrival | null {
+  if (item.eventKey !== 'intercom.call') {
+    return null
+  }
+  const data = parseVisitorArrivalData(item.data)
+  if (!data) {
+    return null
+  }
+  const expiresAt = item.expiresAt ? new Date(item.expiresAt) : data.expiresAt
+  return {
+    ...data,
+    expiresAt: expiresAt && !Number.isNaN(expiresAt.getTime()) ? expiresAt : null,
+    notificationId: item.id,
+    timestamp: new Date(item.createdAt),
+  }
+}
+
 function listPendingArrivals(
-  notifications: ReadonlyArray<AppNotification>,
+  items: ReadonlyArray<NotificationItem>,
   dismissedIds: ReadonlySet<string>,
   now: number,
 ): PendingArrival[] {
   const pending: PendingArrival[] = []
 
-  for (const notification of notifications) {
-    if (
-      notification.payload.type !== 'VISITOR_ARRIVAL' ||
-      !notification.payload.requiresAction ||
-      notification.read ||
-      dismissedIds.has(notification.id)
-    ) {
+  for (const item of items) {
+    if (dismissedIds.has(item.id) || !isActionable(item, now)) {
       continue
     }
-
-    const data = parseVisitorArrivalData(notification.payload.data)
-    // Solo solicitudes no expiradas
-    if (!data?.expiresAt || data.expiresAt.getTime() <= now) {
-      continue
+    const arrival = toPendingArrival(item)
+    if (arrival) {
+      pending.push(arrival)
     }
-
-    pending.push({
-      ...data,
-      notificationId: notification.id,
-      timestamp: notification.payload.timestamp ?? new Date(),
-    })
   }
 
   return pending
@@ -55,20 +64,20 @@ function listPendingArrivals(
  * tarjeta de la vista de visitas.
  */
 export function findPendingArrival(
-  notifications: ReadonlyArray<AppNotification>,
+  items: ReadonlyArray<NotificationItem>,
   dismissedIds: ReadonlySet<string> = new Set(),
-  now: number = Date.now(),
+  now: number = serverNowMs(),
 ): PendingArrival | null {
-  return listPendingArrivals(notifications, dismissedIds, now)[0] ?? null
+  return listPendingArrivals(items, dismissedIds, now)[0] ?? null
 }
 
 /** Cuántas solicitudes pendientes hay (mismo criterio que `findPendingArrival`). */
 export function countPendingArrivals(
-  notifications: ReadonlyArray<AppNotification>,
+  items: ReadonlyArray<NotificationItem>,
   dismissedIds: ReadonlySet<string> = new Set(),
-  now: number = Date.now(),
+  now: number = serverNowMs(),
 ): number {
-  return listPendingArrivals(notifications, dismissedIds, now).length
+  return listPendingArrivals(items, dismissedIds, now).length
 }
 
 export interface ArrivalSessionStatus {
@@ -97,7 +106,10 @@ export interface ArrivalRequestState {
  * `key={arrival.notificationId}` para que cada solicitud tenga el suyo.
  */
 export function useArrivalRequest(arrival: PendingArrival): ArrivalRequestState {
-  const { markAsRead } = useNotifications()
+  const { data: user } = useAuth()
+  const queryClient = useQueryClient()
+  const userId = user?.id
+  const userName = user?.name ?? ''
   const { sessionId, notificationId } = arrival
   const notificationVisitId = arrival.visitId
 
@@ -155,20 +167,34 @@ export function useArrivalRequest(arrival: PendingArrival): ArrivalRequestState 
 
       setPendingAnswer(null)
 
+      // La tarjeta pasa a su resultado sin esperar al evento del servidor.
+      const settle = (patch: NotificationPatch) => {
+        applyNotificationPatch(queryClient, userId, [notificationId], { read: true, ...patch })
+        void queryClient.invalidateQueries({ queryKey: notificationKeys.summary(userId) })
+      }
+      const answeredByMe = (resolution: 'approved' | 'rejected'): NotificationPatch => ({
+        status: 'resolved',
+        resolution,
+        resolvedAt: serverNowIso(),
+        resolvedBy: userId ? { id: userId, name: userName } : null,
+      })
+
       switch (result.status) {
         case 'approved':
+          settle(answeredByMe('approved'))
+          break
         case 'denied':
-          markAsRead(notificationId)
+          settle(answeredByMe('rejected'))
           break
         case 'approved-not-opened':
-          markAsRead(notificationId)
+          settle(answeredByMe('approved'))
           setNotOpenedNotice(result.message)
           setIsResolved(true)
           break
         case 'error':
           // 409/404: otra respuesta la resolvió, expiró o ya no existe; no requiere acción.
           if (result.reason === 'conflict' || result.reason === 'not-found') {
-            markAsRead(notificationId)
+            settle({ status: 'resolved' })
           }
           setError(result.message)
           if (result.terminal) {
@@ -179,7 +205,7 @@ export function useArrivalRequest(arrival: PendingArrival): ArrivalRequestState 
 
       return result
     },
-    [markAsRead, notificationId, notificationVisitId, pendingAnswer, sessionId, sessionStatus, statusVisitId],
+    [notificationId, notificationVisitId, pendingAnswer, queryClient, sessionId, sessionStatus, statusVisitId, userId, userName],
   )
 
   return {

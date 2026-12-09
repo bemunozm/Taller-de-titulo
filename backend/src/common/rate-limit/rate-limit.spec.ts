@@ -98,6 +98,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'concierge-session',
     ],
     [
+      'GET /concierge/session/:id/request',
+      ConciergeResponseController,
+      'requestDetail',
+      'concierge-status',
+    ],
+    [
       'POST /concierge/session/:id/respond',
       ConciergeResponseController,
       'respond',
@@ -250,7 +256,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     VehiclesController,
   ];
 
-  it('exactamente estas 33 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 34 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -269,7 +275,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(33);
+    expect(limited).toHaveLength(34);
   });
 
   it.each(ROUTES)(
@@ -324,6 +330,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'visits-lookup': { limit: 60, ttl: minute },
       'vehicles-read': { limit: 120, ttl: minute },
       'users-resend-activation': { limit: 10, ttl: 15 * minute },
+      'notifications-test': { limit: 10, ttl: minute },
+      'notifications-push-register': { limit: 30, ttl: minute },
+      'notifications-push-test': { limit: 5, ttl: minute },
+      'notifications-push-release': { limit: 20, ttl: minute },
     });
   });
 

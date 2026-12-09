@@ -73,7 +73,7 @@ describe('DetectionsService — ingesta de imágenes a R2', () => {
   let outbox: ReturnType<typeof fakeOutbox>;
   let saved: PlateDetection[];
   let service: DetectionsService;
-  let notifications: { notifyByRoleForOrganization: jest.Mock };
+  let notifications: { notify: jest.Mock; resolveByRef: jest.Mock };
   let vehicles: { findByPlate: jest.Mock };
   let detectionsRepoDouble: { save: jest.Mock; update: jest.Mock };
 
@@ -118,9 +118,8 @@ describe('DetectionsService — ingesta de imágenes a R2', () => {
       ),
     };
     notifications = {
-      notifyByRoleForOrganization: jest
-        .fn()
-        .mockResolvedValue([{ id: 'notif-1' } as Notification]),
+      notify: jest.fn().mockResolvedValue([{ id: 'notif-1' } as Notification]),
+      resolveByRef: jest.fn().mockResolvedValue(1),
     };
     vehicles = { findByPlate: jest.fn().mockResolvedValue(null) };
     service = new DetectionsService(
@@ -416,15 +415,11 @@ describe('DetectionsService — ingesta de imágenes a R2', () => {
       ORG,
     );
 
-    const call = notifications.notifyByRoleForOrganization.mock.calls[0] as [
-      string,
-      string,
-      unknown,
-      string,
-      string,
-      { data: Record<string, unknown> },
+    const call = notifications.notify.mock.calls[0] as [
+      { eventKey: string; data: Record<string, unknown> },
     ];
-    const data = call[5].data;
+    expect(call[0].eventKey).toBe('vehicle.pending');
+    const data = call[0].data;
     expect(data.detectionId).toBe('detection-1');
     expect(data.hasFrame).toBe(true);
     expect(JSON.stringify(data)).not.toContain('fullFramePath');

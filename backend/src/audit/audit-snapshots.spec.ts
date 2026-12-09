@@ -7,6 +7,8 @@ import {
   userAuditSnapshot,
   vehicleAuditSnapshot,
   visitAuditSnapshot,
+  notificationPreferencesAuditSnapshot,
+  pushDeviceAuditSnapshot,
 } from './audit-snapshots';
 
 describe('instantáneas de auditoría', () => {
@@ -381,5 +383,67 @@ describe('instantáneas de auditoría', () => {
     expect(vehicleAuditSnapshot(entity)).toEqual(
       vehicleAuditSnapshot(presented),
     );
+  });
+});
+
+describe('instantáneas de avisos con la app cerrada y preferencias (rediseño de Notificaciones)', () => {
+  it('el equipo suscrito solo deja su id y su etiqueta: nunca el endpoint ni las claves', () => {
+    const snapshot = pushDeviceAuditSnapshot({
+      id: 'd-1',
+      label: 'Chrome en Windows',
+      endpoint: 'https://fcm.googleapis.com/fcm/send/secreto',
+      p256dh: 'clave-publica',
+      auth: 'secreto-auth',
+      userId: 'u-1',
+    });
+
+    expect(snapshot).toEqual({ id: 'd-1', label: 'Chrome en Windows' });
+    expect(JSON.stringify(snapshot)).not.toMatch(/fcm|secreto|clave/);
+    expect(pushDeviceAuditSnapshot(null)).toBeNull();
+  });
+
+  it('las preferencias dejan lo que cambió por aviso y el horario de no molestar, acotado', () => {
+    const snapshot = notificationPreferencesAuditSnapshot({
+      overrides: {
+        'visit.arrived': {
+          inApp: false,
+          push: null,
+          userId: 'u-1',
+          extra: 'x',
+        },
+      },
+      doNotDisturb: {
+        enabled: true,
+        from: '22:00',
+        to: '07:00',
+        allowUrgent: true,
+        zona: 'x',
+      },
+    });
+
+    expect(snapshot).toEqual({
+      overrides: { 'visit.arrived': { inApp: false, push: null } },
+      doNotDisturb: {
+        enabled: true,
+        from: '22:00',
+        to: '07:00',
+        allowUrgent: true,
+      },
+    });
+  });
+
+  it('acota la cantidad de avisos de la instantánea', () => {
+    const overrides = Object.fromEntries(
+      Array.from({ length: 200 }, (_value, index) => [
+        `evento-${index}`,
+        { inApp: true, push: null },
+      ]),
+    );
+    const snapshot = notificationPreferencesAuditSnapshot({
+      overrides,
+    });
+    expect(
+      Object.keys((snapshot as { overrides: object }).overrides),
+    ).toHaveLength(60);
   });
 });

@@ -109,6 +109,7 @@ export type SetBasedCategory =
   | 'anomalies'
   | 'pedestrianPassages'
   | 'notifications'
+  | 'pushDevices'
   | 'pendingActions'
   | 'auditLogs'
   | 'systemLogs'
@@ -257,6 +258,20 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     where: `"createdAt" < ${cutoff('$1')}`,
     params: DAYS_PARAM,
     orderBy: '"createdAt"',
+  },
+  {
+    // Equipos de avisos con la app cerrada YA dados de baja (borrado lógico):
+    // guardan el endpoint y las claves de la suscripción, que no sirven de
+    // nada y no deben quedarse. La baja por inactividad (60 días sin actividad)
+    // la hace `PushDevicesService`; acá se borra lo dado de baja hace > 30 días.
+    category: 'pushDevices',
+    kind: 'technical',
+    action: 'delete',
+    period: null,
+    table: 'push_devices',
+    where: `"deletedAt" IS NOT NULL AND "deletedAt" < now() - interval '30 days'`,
+    params: () => [],
+    orderBy: '"deletedAt"',
   },
   {
     category: 'pendingActions',

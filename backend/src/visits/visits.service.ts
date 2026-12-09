@@ -24,7 +24,13 @@ import { User } from '../users/entities/user.entity';
 import { FamiliesService } from '../families/families.service';
 import { VehiclesService } from '../vehicles/vehicles.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { NotificationType } from '../notifications/entities/notification.entity';
+import type { NotificationEventKey } from '../notifications/catalog/notification-catalog';
+import {
+  formatNoticeDateTime,
+  visitExpiredMessage,
+} from '../notifications/notification-format';
+import type { NotificationData } from '../notifications/entities/notification.entity';
+import { maskPlate } from '../common/privacy/pii-mask';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { VehicleAccessLevel } from '../vehicles/vehicle-access';
 import {
@@ -68,6 +74,7 @@ import { MAX_VISIT_WINDOW_MS } from './visits.constants';
 import { VisitEntryAlreadyRegisteredException } from './visit-entry-already-registered.exception';
 import { VisitExitAlreadyRegisteredException } from './visit-exit-already-registered.exception';
 import { errorMessage } from '../common/utils/error-message.util';
+import { findUnitIdentifierOfUsers } from '../units/unit-identifier.lookup';
 import * as crypto from 'crypto';
 
 /**
@@ -185,9 +192,6 @@ export interface ResolveRequestOptions {
   hostId?: string;
 }
 
-/** Payload de `NotificationsService.create`. */
-type HostNotification = Parameters<NotificationsService['create']>[0];
-
 /** Datos del vehículo temporal de un visitante. */
 interface VisitorVehicleData {
   plate: string;
@@ -222,6 +226,12 @@ const INVALID_STATUS_MESSAGES: Partial<Record<VisitStatus, string>> = {
   [VisitStatus.DENIED]: 'Visita rechazada',
   [VisitStatus.EXPIRED]: 'Visita expirada',
 };
+
+/** Avisos de visitas que llegan a portería: llevan la unidad (casa) en el texto y los datos. */
+const GATE_VISIT_EVENTS: ReadonlySet<NotificationEventKey> = new Set([
+  'visit.arrived',
+  'visit.cancelled',
+]);
 
 @Injectable()
 export class VisitsService {
@@ -692,21 +702,35 @@ export class VisitsService {
 
     if (!awaitingApproval) {
       // Notificar al host sobre la creación de la visita
-      await this.notifyHostBestEffort(savedVisit, 'la creación', {
-        type: NotificationType.VISIT_APPROVED,
-        title: 'Visita Creada',
-        message: `Has creado una visita ${type === VisitType.VEHICULAR ? 'vehicular' : 'peatonal'} para ${createVisitDto.visitorName}. Válida desde ${from.toLocaleString('es-CL')} hasta ${until.toLocaleString('es-CL')}.`,
+      await this.notifyVisitEvent(savedVisit, 'visit.created', {
+        message: `Se registró una visita ${type === VisitType.VEHICULAR ? 'vehicular' : 'peatonal'} para ${createVisitDto.visitorName}. Es válida desde ${formatNoticeDateTime(from)} hasta ${formatNoticeDateTime(until)}.`,
         data: {
           visitId: savedVisit.id,
-          visitorName: savedVisit.visitorName,
           type: savedVisit.type,
-          validFrom: savedVisit.validFrom,
-          validUntil: savedVisit.validUntil,
+          validFrom: savedVisit.validFrom.toISOString(),
+          validUntil: savedVisit.validUntil.toISOString(),
         },
       });
     }
 
     return savedVisit;
+  }
+
+  /** Unidad de una persona para el texto del aviso; `null` si no se sabe (nunca lanza). */
+  async unitIdentifierOfUser(userId: string | null): Promise<string | null> {
+    if (!userId) {
+      return null;
+    }
+    try {
+      return await findUnitIdentifierOfUsers(this.visitRepository.manager, [
+        userId,
+      ]);
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo leer la unidad para el aviso de la visita: ${errorMessage(error)}`,
+      );
+      return null;
+    }
   }
 
   /**
@@ -719,23 +743,52 @@ export class VisitsService {
    * notificación se omite con un log: la transición ya está hecha y no debe
    * terminar en una excepción.
    */
-  private async notifyHostBestEffort(
+  private async notifyVisitEvent(
     visit: Visit,
-    event: string,
-    notification: Omit<HostNotification, 'recipientId'>,
+    eventKey: NotificationEventKey,
+    notice: {
+      message: string;
+      data: NotificationData;
+      title?: string;
+      /** Quien ejecutó la acción: no se le avisa de lo que él mismo hizo. */
+      excludeUserIds?: readonly string[];
+      /**
+       * Persona cuya unidad se nombra si la visita no tiene anfitrión (p. ej.
+       * el residente que rechazó la solicitud del citófono).
+       */
+      unitOfUserId?: string;
+    },
   ): Promise<void> {
-    const recipientId = this.hostIdOf(visit);
-    if (!recipientId) {
+    const hostId = this.hostIdOf(visit);
+    if (!hostId) {
+      // Sin anfitrión activo los destinatarios que dependen de él (él y su
+      // familia) no existen; los que no (portería) igual reciben el aviso.
       this.logger.warn(
-        `Visita ${visit.id} sin anfitrión activo: se omite la notificación de ${event}`,
+        `Visita ${visit.id} sin anfitrión activo: el aviso "${eventKey}" no le llega a nadie de su familia`,
       );
-      return;
     }
     try {
-      await this.notificationsService.create({ ...notification, recipientId });
+      // Portería (y administración) necesita saber a QUÉ CASA corresponde: la
+      // unidad va en el texto y en los datos del aviso DENTRO de Vigilia (el
+      // aviso externo con la app cerrada sigue genérico).
+      const unit = GATE_VISIT_EVENTS.has(eventKey)
+        ? await this.unitIdentifierOfUser(hostId ?? notice.unitOfUserId ?? null)
+        : null;
+      await this.notificationsService.notify({
+        eventKey,
+        recipients: {
+          organizationId: visit.organizationId,
+          hostId,
+          excludeUserIds: notice.excludeUserIds,
+        },
+        message: unit ? `${notice.message} Unidad ${unit}.` : notice.message,
+        title: notice.title,
+        data: unit ? { ...notice.data, unitIdentifier: unit } : notice.data,
+        routeParams: { visitId: visit.id },
+      });
     } catch (error) {
       this.logger.warn(
-        `No se pudo notificar ${event} de la visita ${visit.id}: ${errorMessage(error)}`,
+        `No se pudo avisar "${eventKey}" de la visita ${visit.id}: ${errorMessage(error)}`,
       );
     }
   }
@@ -801,16 +854,14 @@ export class VisitsService {
       }),
     );
 
-    await this.notifyHostBestEffort(approved, 'la aprobación', {
-      type: NotificationType.VISIT_APPROVED,
-      title: 'Visita Aprobada',
-      message: `Se aprobó la visita ${approved.type === VisitType.VEHICULAR ? 'vehicular' : 'peatonal'} de ${approved.visitorName}. Válida hasta ${approved.validUntil.toLocaleString('es-CL')}.`,
+    await this.notifyVisitEvent(approved, 'visit.created', {
+      title: 'Visita aprobada',
+      message: `Se aprobó la visita ${approved.type === VisitType.VEHICULAR ? 'vehicular' : 'peatonal'} de ${approved.visitorName}. Es válida hasta ${formatNoticeDateTime(approved.validUntil)}.`,
       data: {
         visitId: approved.id,
-        visitorName: approved.visitorName,
         type: approved.type,
-        validFrom: approved.validFrom,
-        validUntil: approved.validUntil,
+        validFrom: approved.validFrom.toISOString(),
+        validUntil: approved.validUntil.toISOString(),
       },
     });
 
@@ -870,19 +921,36 @@ export class VisitsService {
   ): Promise<Visit> {
     // Fase 4 · P4 (M1): claim y relectura en la misma transacción, igual que
     // `approve`.
-    return this.visitRepository.manager.transaction(async (manager) => {
-      const visits = manager.getRepository(Visit);
-      await this.claimTransition(
-        visits,
-        visitId,
-        VisitStatus.AWAITING_APPROVAL,
-        VisitStatus.DENIED,
-        tenantScope,
-        'denegar',
-        this.responderPatch(options),
-      );
-      return this.readResolvedRequest(visits, visitId, tenantScope);
+    const denied = await this.visitRepository.manager.transaction(
+      async (manager) => {
+        const visits = manager.getRepository(Visit);
+        await this.claimTransition(
+          visits,
+          visitId,
+          VisitStatus.AWAITING_APPROVAL,
+          VisitStatus.DENIED,
+          tenantScope,
+          'denegar',
+          this.responderPatch(options),
+        );
+        return this.readResolvedRequest(visits, visitId, tenantScope);
+      },
+    );
+
+    // Después del commit y sin poder revertirlo: quien rechazó ya lo sabe.
+    await this.notifyVisitEvent(denied, 'visit.cancelled', {
+      title: 'Visita rechazada',
+      message: `Se rechazó la solicitud de visita de ${denied.visitorName}.`,
+      data: {
+        visitId: denied.id,
+        type: denied.type,
+        status: denied.status,
+      },
+      excludeUserIds: [options.respondedById],
+      unitOfUserId: options.respondedById,
     });
+
+    return denied;
   }
 
   /**
@@ -1211,7 +1279,7 @@ export class VisitsService {
   /** `POST /visits/:id/cancel`. */
   async cancelForActor(id: string, actor: TenantActor): Promise<Visit> {
     await this.loadVisitForActor(id, actor);
-    return this.presentForViewer(await this.cancel(id), actor);
+    return this.presentForViewer(await this.cancel(id, actor.userId), actor);
   }
 
   /** `DELETE /visits/:id`. */
@@ -1662,18 +1730,15 @@ export class VisitsService {
         ? ` (Uso ${visit.usedCount}/${visit.maxUses})`
         : '';
 
-    await this.notifyHostBestEffort(savedVisit, 'la entrada', {
-      type: NotificationType.VISIT_CHECK_IN,
-      title: 'Visita Arribó',
-      message: `${savedVisit.visitorName} ha llegado${usageInfo}. ${savedVisit.type === VisitType.VEHICULAR ? `Patente: ${savedVisit.vehicle?.plate || 'N/A'}` : 'Visita peatonal'}.${entry?.channel === 'kiosk' ? ' Ingresó con su código QR en el kiosco de la entrada.' : ''}`,
+    await this.notifyVisitEvent(savedVisit, 'visit.arrived', {
+      title: 'Llegó la visita',
+      message: `Llegó ${savedVisit.visitorName}${usageInfo}. ${savedVisit.type === VisitType.VEHICULAR ? `Patente: ${maskPlate(savedVisit.vehicle?.plate)}` : 'Visita peatonal'}.${entry?.channel === 'kiosk' ? ' Ingresó con su código QR en el kiosco de la entrada.' : ''}`,
       data: {
         visitId: savedVisit.id,
-        visitorName: savedVisit.visitorName,
-        entryTime: savedVisit.entryTime,
+        entryTime: savedVisit.entryTime?.toISOString() ?? null,
         type: savedVisit.type,
         usedCount: savedVisit.usedCount,
         maxUses: savedVisit.maxUses,
-        plate: savedVisit.vehicle?.plate,
         ...(entry?.channel ? { channel: entry.channel } : {}),
       },
     });
@@ -1737,18 +1802,16 @@ export class VisitsService {
     // Notificar al host sobre la salida de la visita
     const statusInfo =
       savedVisit.status === VisitStatus.COMPLETED
-        ? 'Visita completada (sin usos disponibles).'
-        : 'Podrá reingresar si está dentro del período válido.';
+        ? 'Ya no le quedan ingresos.'
+        : 'Puede volver a ingresar mientras la visita siga vigente.';
 
-    await this.notifyHostBestEffort(savedVisit, 'la salida', {
-      type: NotificationType.VISIT_CHECK_OUT,
-      title: 'Visita Se Retiró',
-      message: `${savedVisit.visitorName} se ha retirado. ${statusInfo}`,
+    await this.notifyVisitEvent(savedVisit, 'visit.left', {
+      title: 'Se retiró la visita',
+      message: `Se retiró ${savedVisit.visitorName}. ${statusInfo}`,
       data: {
         visitId: savedVisit.id,
-        visitorName: savedVisit.visitorName,
-        entryTime: savedVisit.entryTime,
-        exitTime: savedVisit.exitTime,
+        entryTime: savedVisit.entryTime?.toISOString() ?? null,
+        exitTime: savedVisit.exitTime?.toISOString() ?? null,
         usedCount: savedVisit.usedCount,
         maxUses: savedVisit.maxUses,
         status: savedVisit.status,
@@ -1762,8 +1825,12 @@ export class VisitsService {
    * Cancelar una visita. Solo una visita programada sin usos (`PENDING`):
    * una solicitud sin aprobar se rechaza (`deny`), no se cancela. Todo
    * problema de estado responde 409 (QA B6).
+   *
+   * Avisa (`visit.cancelled`) a quien registró la visita y a portería, salvo a
+   * `cancelledById` (quien canceló). El aviso va después de confirmar y no
+   * puede deshacer la cancelación.
    */
-  async cancel(id: string): Promise<Visit> {
+  async cancel(id: string, cancelledById?: string): Promise<Visit> {
     const visit = await this.loadVisitEntity(id);
 
     if (!canTransition(visit.status, VisitStatus.CANCELLED)) {
@@ -1790,6 +1857,14 @@ export class VisitsService {
     }
 
     visit.status = VisitStatus.CANCELLED;
+
+    await this.notifyVisitEvent(visit, 'visit.cancelled', {
+      title: 'Visita cancelada',
+      message: `Se canceló la visita de ${visit.visitorName}.`,
+      data: { visitId: visit.id, type: visit.type, status: visit.status },
+      excludeUserIds: cancelledById ? [cancelledById] : undefined,
+    });
+
     return visit;
   }
 
@@ -1961,16 +2036,13 @@ export class VisitsService {
     }
     visit.status = VisitStatus.EXPIRED;
 
-    await this.notifyHostBestEffort(visit, 'la expiración', {
-      type: NotificationType.VISIT_EXPIRED,
-      title: 'Visita Expiró',
-      message: `La visita de ${visit.visitorName} ha expirado. Período válido hasta ${visit.validUntil.toLocaleString('es-CL')}.`,
+    await this.notifyVisitEvent(visit, 'visit.expired', {
+      title: 'Visita vencida',
+      message: visitExpiredMessage(visit.visitorName, visit.validUntil),
       data: {
         visitId: visit.id,
-        visitorName: visit.visitorName,
         type: visit.type,
-        validUntil: visit.validUntil,
-        plate: visit.vehicle?.plate,
+        validUntil: visit.validUntil.toISOString(),
       },
     });
   }

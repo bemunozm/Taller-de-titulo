@@ -417,6 +417,7 @@ export class FamiliesController {
         id,
         addMemberDto.userId,
         familyScopeOf(actor),
+        actor.userId,
       ),
       actor,
     );
@@ -472,7 +473,12 @@ export class FamiliesController {
       familyAuditSnapshot,
     );
     return presentFamily(
-      await this.familiesService.removeMember(id, userId, familyScopeOf(actor)),
+      await this.familiesService.removeMember(
+        id,
+        userId,
+        familyScopeOf(actor),
+        actor.userId,
+      ),
       actor,
     );
   }
@@ -527,6 +533,7 @@ export class FamiliesController {
         id,
         addMembersDto.userIds,
         familyScopeOf(actor),
+        actor.userId,
       ),
       actor,
     );

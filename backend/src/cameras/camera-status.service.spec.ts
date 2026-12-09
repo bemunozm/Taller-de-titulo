@@ -406,4 +406,75 @@ describe('CameraStatusService', () => {
       expect(listPathReadiness).toHaveBeenCalledTimes(2);
     });
   });
+  describe('readPlateReaders (señal fiable para el monitor de avisos)', () => {
+    function lprCamera(id: string, extra: Partial<Camera> = {}): Camera {
+      return camera({
+        id,
+        name: `Cámara ${id.slice(0, 4)}`,
+        enableLpr: true,
+        organizationId: ORG_A,
+        ...extra,
+      });
+    }
+
+    it('worker corriendo = up; detenido, fallido o ausente = down', async () => {
+      rows = [lprCamera(CAM_1), lprCamera(CAM_2), lprCamera(CAM_3)];
+      managerHealth.mockResolvedValue(
+        managerOk([
+          { cameraId: CAM_1, status: 'running' },
+          { cameraId: CAM_2, status: 'failed', alive: false },
+        ]),
+      );
+
+      const readings = await service.readPlateReaders();
+
+      expect(readings?.map((r) => [r.cameraId, r.state])).toEqual([
+        [CAM_1, 'up'],
+        [CAM_2, 'down'],
+        [CAM_3, 'down'],
+      ]);
+      expect(readings?.[0]).toMatchObject({ organizationId: ORG_A });
+    });
+
+    it('restarting cuenta como caído; starting y pending, como sano', async () => {
+      rows = [lprCamera(CAM_1), lprCamera(CAM_2), lprCamera(CAM_3)];
+      managerHealth.mockResolvedValue(
+        managerOk([
+          { cameraId: CAM_1, status: 'restarting' },
+          { cameraId: CAM_2, status: 'starting' },
+          { cameraId: CAM_3, status: 'pending' },
+        ]),
+      );
+
+      const readings = await service.readPlateReaders();
+
+      expect(readings?.map((r) => r.state)).toEqual(['down', 'up', 'up']);
+    });
+
+    it('sin lectura del manager (caído o sin configurar) devuelve null: no se puede afirmar nada', async () => {
+      rows = [lprCamera(CAM_1)];
+      managerHealth.mockRejectedValue(new Error('timeout'));
+      expect(await service.readPlateReaders()).toBeNull();
+
+      service.invalidate();
+      managerHealth.mockResolvedValue({ ok: false, status: 'disabled' });
+      expect(await service.readPlateReaders()).toBeNull();
+    });
+
+    it('solo cámaras activas con Patentes y con condominio; el video no interviene', async () => {
+      rows = [lprCamera(CAM_1), lprCamera(CAM_2, { organizationId: null })];
+      managerHealth.mockResolvedValue(
+        managerOk([{ cameraId: CAM_1, status: 'running' }]),
+      );
+      // MediaMTX sin paths "ready" (nadie mira): jamás produce una caída.
+      listPathReadiness.mockResolvedValue(new Map([['porton', false]]));
+
+      const readings = await service.readPlateReaders();
+
+      expect(readings?.map((r) => r.cameraId)).toEqual([CAM_1]);
+      expect(find).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { active: true, enableLpr: true } }),
+      );
+    });
+  });
 });

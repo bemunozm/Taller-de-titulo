@@ -43,6 +43,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       anomalies: 'RETENTION_ANOMALIES_DAYS',
       pedestrianPassages: 'RETENTION_ANOMALIES_DAYS',
       notifications: 'RETENTION_NOTIFICATIONS_DAYS',
+      pushDevices: null,
       pendingActions: 'RETENTION_PENDING_ACTIONS_DAYS',
       auditLogs: 'RETENTION_AUDIT_DAYS',
       systemLogs: 'RETENTION_SYSTEM_LOGS_DAYS',
@@ -64,6 +65,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       anomalies: 'delete',
       pedestrianPassages: 'delete',
       notifications: 'delete',
+      pushDevices: 'delete',
       pendingActions: 'delete',
       auditLogs: 'delete',
       systemLogs: 'delete',
@@ -73,12 +75,13 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
     });
   });
 
-  it('RETENTION_ENABLED solo gobierna los datos personales: la limpieza técnica es system_logs y better-auth', () => {
+  it('RETENTION_ENABLED solo gobierna los datos personales: la limpieza técnica es push_devices, system_logs y better-auth', () => {
     expect(
       SET_BASED_SWEEPS.filter((s) => s.kind === 'technical').map(
         (s) => s.category,
       ),
     ).toEqual([
+      'pushDevices',
       'systemLogs',
       'authSessions',
       'authVerifications',

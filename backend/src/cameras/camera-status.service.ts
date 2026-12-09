@@ -16,6 +16,7 @@ import { Camera } from './entities/camera.entity';
 import {
   WORKER_MISSING,
   deriveCameraState,
+  judgeWorker,
   summarizeFunction,
   type CameraState,
   type FunctionReport,
@@ -30,6 +31,14 @@ export interface CameraStatusEntry {
   video: { registered: boolean; ready: boolean | null };
   plates: FunctionReport;
   guardian: FunctionReport;
+}
+
+/** Lectura del lector de patentes de una cámara (ver `readPlateReaders`). */
+export interface PlateReaderReading {
+  cameraId: string;
+  cameraName: string;
+  organizationId: string;
+  state: 'up' | 'down';
 }
 
 export interface CamerasStatusResponse {
@@ -154,6 +163,51 @@ export class CameraStatusService {
       },
       cameras: entries,
     };
+  }
+
+  /**
+   * Lectura del lector de patentes de cada cámara activa con Patentes
+   * encendido, de TODOS los condominios (la usa el monitor de avisos, no un
+   * actor). Solo informa lo que se sabe de forma FIABLE:
+   *  - `down`: el manager respondió y su worker de la cámara no corre
+   *    (`restarting|failed|stopped|stopping`) o no existe (`missing`).
+   *  - `up`: el worker corre (`running|starting|pending`).
+   *  - Estado desconocido: la cámara no aparece en la lectura.
+   * Devuelve `null` si el manager no respondió o no está configurado: sin
+   * lectura fiable no se puede afirmar que algo cayó (y nunca se usa el video:
+   * MediaMTX conecta bajo demanda, así que "sin video" no se puede distinguir
+   * de "nadie está mirando").
+   */
+  async readPlateReaders(): Promise<PlateReaderReading[] | null> {
+    const [cameras, external] = await Promise.all([
+      this.cameraRepository.find({
+        where: { active: true, enableLpr: true },
+        select: { id: true, name: true, organizationId: true },
+      }),
+      this.externalSnapshot(),
+    ]);
+    if (external.manager !== 'ok') {
+      return null;
+    }
+    const readings: PlateReaderReading[] = [];
+    for (const camera of cameras) {
+      if (!camera.organizationId) {
+        continue;
+      }
+      const verdict = judgeWorker(
+        external.workers.get(camera.id) ?? WORKER_MISSING,
+      );
+      if (verdict === 'unknown') {
+        continue;
+      }
+      readings.push({
+        cameraId: camera.id,
+        cameraName: camera.name,
+        organizationId: camera.organizationId,
+        state: verdict === 'healthy' ? 'up' : 'down',
+      });
+    }
+    return readings;
   }
 
   private loadCameras(tenant: TenantContext): Promise<StatusCamera[]> {

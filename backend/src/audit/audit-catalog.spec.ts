@@ -74,7 +74,7 @@ describe('catálogo de la bitácora', () => {
     );
     expect(
       catalog.modules.filter((entry) => !entry.emitted).map((e) => e.module),
-    ).toEqual([AuditModule.NOTIFICATIONS, AuditModule.MEDIAMTX]);
+    ).toEqual([AuditModule.MEDIAMTX]);
   });
 
   it('agrupaciones: all, changes, gate, sessions y privacy', () => {

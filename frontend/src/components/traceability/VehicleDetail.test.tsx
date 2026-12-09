@@ -357,10 +357,13 @@ describe('VehicleDetail: por aprobar', () => {
 
     await screen.findByRole('heading', { name: 'Nadie respondió' }, { timeout: 4000 })
 
-    const keys = invalidate.mock.calls.map(([filters]) => filters?.queryKey)
-    expect(keys).toContainEqual(['detections', 'attempt', ID])
-    expect(keys).toContainEqual(['detections', 'stats'])
-    expect(keys).not.toContainEqual(['detections'])
+    // The heading flips on the clock tick; the refetch follows in an effect.
+    const keys = () => invalidate.mock.calls.map(([filters]) => filters?.queryKey)
+    await waitFor(() => {
+      expect(keys()).toContainEqual(['detections', 'attempt', ID])
+      expect(keys()).toContainEqual(['detections', 'stats'])
+    })
+    expect(keys()).not.toContainEqual(['detections'])
   })
 })
 

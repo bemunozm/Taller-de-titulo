@@ -1,30 +1,24 @@
 import { useLocation } from 'react-router-dom'
-import { VisitorApprovalDialog } from '@/components/VisitorApprovalDialog'
-import { UnknownVehicleApprovalDialog } from '@/components/UnknownVehicleApprovalDialog'
-import { useIsArrivalCardMounted } from '@/hooks/arrivalCardPresence'
+import { ResponseDialogs } from '@/components/notifications/ResponseDialogs'
+import { useAuth } from '@/hooks/useAuth'
 import { isKioskRoute } from '@/helpers/kiosk'
 
 /**
- * Diálogos globales de aprobación (residentes y conserjes). No se montan en
- * el kiosko: es un dispositivo público frente al visitante y, aunque el
- * navegador tuviera una sesión humana abierta, ahí no se aprueba nada.
+ * Pop-ups globales de los avisos que piden respuesta (vehículo esperando en el portón, visita en la
+ * portería). No se montan en el kiosko: es un dispositivo público frente al visitante y, aunque el
+ * navegador tuviera una sesión humana abierta, ahí no se responde nada. Se montan por usuario: un
+ * login nuevo no hereda qué avisos ya saltaron en la sesión anterior.
  *
- * La vista de visitas del residente atiende las solicitudes de llegada con su
- * propia tarjeta (`ArrivalRequestCard`): mientras esté montada, el diálogo de
- * visitantes se aparta para no mostrar la misma solicitud dos veces.
+ * La vista de visitas del residente atiende las llamadas del citófono con su propia tarjeta
+ * (`ArrivalRequestCard`): mientras esté montada, el pop-up no repite esa llamada.
  */
 export function GlobalApprovalDialogs() {
   const { pathname } = useLocation()
-  const isArrivalCardMounted = useIsArrivalCardMounted()
+  const { data: user } = useAuth()
 
-  if (isKioskRoute(pathname)) {
+  if (isKioskRoute(pathname) || !user) {
     return null
   }
 
-  return (
-    <>
-      {isArrivalCardMounted ? null : <VisitorApprovalDialog />}
-      <UnknownVehicleApprovalDialog />
-    </>
-  )
+  return <ResponseDialogs key={user.id} />
 }

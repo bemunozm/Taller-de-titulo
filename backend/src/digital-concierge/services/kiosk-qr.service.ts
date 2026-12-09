@@ -12,10 +12,6 @@ import {
 } from '../../audit/entities/audit-log.entity';
 import { HubGateway } from '../../hub/hub.gateway';
 import { errorMessage } from '../../common/utils/error-message.util';
-import {
-  NotificationPriority,
-  NotificationType,
-} from '../../notifications/entities/notification.entity';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { UsersService } from '../../users/users.service';
 import {
@@ -46,10 +42,10 @@ export interface KioskRedeemer {
 
 const DOOR_NOT_ORDERED_TITLE = 'Visita con QR sin apertura automática';
 const DOOR_NOT_ORDERED_MESSAGE =
-  'Una visita canjeó su QR en el kiosko y el ingreso quedó registrado, pero ningún hub físico del condominio recibió la orden de apertura. Abre el acceso manualmente.';
+  'Una visita usó su código QR en el kiosco y su ingreso quedó registrado, pero el portón no recibió la orden de abrir. Ábrelo a mano.';
 
-const TYPED_PAUSE_TITLE = 'Códigos escritos fallidos en el kiosko';
-const TYPED_PAUSE_MESSAGE = `Alguien probó ${KIOSK_TYPED_MAX_FAILURES} códigos de visita inválidos seguidos en el kiosko. Se pausó el ingreso por código corto por un minuto (el QR largo por cámara sigue funcionando). Revisa el kiosko.`;
+const TYPED_PAUSE_TITLE = 'Códigos fallidos en el kiosco';
+const TYPED_PAUSE_MESSAGE = `Alguien probó ${KIOSK_TYPED_MAX_FAILURES} códigos de visita inválidos seguidos en el kiosco. Se pausó el ingreso por código escrito por un minuto (el código QR sigue funcionando). Revisa el kiosco.`;
 
 /** Contexto de un canje: el `source` es solo informativo (lo declara el cliente). */
 interface RedeemAttempt {
@@ -138,7 +134,7 @@ export class KioskQrService {
     );
     // A lo más una alerta cada 15 min por kiosko (fatiga de alertas).
     if (this.typedCodeLimiter.claimPauseAlert(kiosk.hubId)) {
-      await this.alertConserjes(kiosk, {
+      await this.alertGateStaff(kiosk, 'kiosk.codes-blocked', {
         title: TYPED_PAUSE_TITLE,
         message: TYPED_PAUSE_MESSAGE,
         data: { hubId: kiosk.hubId },
@@ -212,10 +208,20 @@ export class KioskQrService {
     const commandId = randomUUID();
     const doorOpened = this.openDoor(kiosk, visit, access, commandId);
     if (!doorOpened) {
-      await this.alertConserjes(kiosk, {
+      // Portería necesita saber a qué casa va el visitante (solo dentro de Vigilia).
+      const unit = await this.visitsService.unitIdentifierOfUser(
+        visit.host?.id ?? null,
+      );
+      await this.alertGateStaff(kiosk, 'gate.not-opened', {
         title: DOOR_NOT_ORDERED_TITLE,
-        message: DOOR_NOT_ORDERED_MESSAGE,
-        data: { visitId: visit.id, hubId: kiosk.hubId },
+        message: unit
+          ? `${DOOR_NOT_ORDERED_MESSAGE} Unidad ${unit}.`
+          : DOOR_NOT_ORDERED_MESSAGE,
+        data: {
+          visitId: visit.id,
+          hubId: kiosk.hubId,
+          ...(unit ? { unitIdentifier: unit } : {}),
+        },
       });
     }
 
@@ -285,11 +291,13 @@ export class KioskQrService {
   }
 
   /**
-   * Alerta (best-effort) a conserjería: ingreso registrado sin apertura, o
-   * pausa del código escrito por fallos seguidos.
+   * Alerta (best-effort) al personal de portería del condominio: ingreso
+   * registrado sin apertura (`gate.not-opened`), o pausa del código escrito por
+   * fallos seguidos (`kiosk.codes-blocked`).
    */
-  private async alertConserjes(
+  private async alertGateStaff(
     kiosk: KioskRedeemer,
+    eventKey: 'gate.not-opened' | 'kiosk.codes-blocked',
     alert: {
       title: string;
       message: string;
@@ -297,17 +305,16 @@ export class KioskQrService {
     },
   ): Promise<void> {
     try {
-      await this.notificationsService.notifyByRoleForOrganization(
-        'Conserje',
-        kiosk.organizationId,
-        NotificationType.SYSTEM_ALERT,
-        alert.title,
-        alert.message,
-        { priority: NotificationPriority.HIGH, data: alert.data },
-      );
+      await this.notificationsService.notify({
+        eventKey,
+        recipients: { organizationId: kiosk.organizationId },
+        title: alert.title,
+        message: alert.message,
+        data: alert.data,
+      });
     } catch (error) {
       this.logger.warn(
-        `No se pudo alertar a los conserjes (kiosko ${kiosk.hubId}): ${errorMessage(error)}`,
+        `No se pudo avisar a portería (kiosco ${kiosk.hubId}): ${errorMessage(error)}`,
       );
     }
   }

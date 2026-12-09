@@ -121,7 +121,7 @@ describe('VehiclesService — aislamiento por condominio (P5.B) y por familia (P
     findByFamily: jest.Mock;
     findOneWithFamily: jest.Mock;
   };
-  let notificationsService: { create: jest.Mock };
+  let notificationsService: { notify: jest.Mock };
   let service: VehiclesService;
 
   /** Residente de la familia 1 (sin `condominium.view-all`). */
@@ -190,7 +190,7 @@ describe('VehiclesService — aislamiento por condominio (P5.B) y por familia (P
         .fn()
         .mockResolvedValue({ id: 'owner', name: 'Propietario', family: null }),
     };
-    notificationsService = { create: jest.fn().mockResolvedValue({}) };
+    notificationsService = { notify: jest.fn().mockResolvedValue([]) };
 
     service = new VehiclesService(
       repo as unknown as Repository<Vehicle>,
@@ -199,6 +199,60 @@ describe('VehiclesService — aislamiento por condominio (P5.B) y por familia (P
       tenantContext as unknown as TenantContextService,
       dataSource as unknown as DataSource,
     );
+  });
+
+  describe('aviso de cambio de vehículo (vehicle.changed) por la tubería de avisos', () => {
+    const OWNER_WITH_FAMILY = {
+      id: 'res-2',
+      name: 'Rosa Residente',
+      family: { id: 'fam-1', members: [{ id: 'res-2' }, { id: 'res-1' }] },
+    };
+
+    it('eliminar: avisa al propietario ("tu vehículo...") y a su familia, dentro del condominio del vehículo, con la patente enmascarada', async () => {
+      usersService.findOneWithFamily.mockResolvedValue(OWNER_WITH_FAMILY);
+
+      await service.remove('veh-fam', null);
+
+      expect(notificationsService.notify).toHaveBeenCalledTimes(2);
+      const [toOwner, toFamily] = notificationsService.notify.mock.calls.map(
+        ([notice]) => notice as Record<string, unknown>,
+      );
+      expect(toOwner).toMatchObject({
+        eventKey: 'vehicle.changed',
+        legacyType: 'VEHICLE_REMOVED',
+        recipients: { organizationId: ORG_A, userIds: ['res-2'] },
+        data: { vehicleId: 'veh-fam', plate: 'FA**11' },
+      });
+      expect(String(toOwner.message)).toContain('Tu vehículo');
+      expect(toFamily).toMatchObject({
+        eventKey: 'vehicle.changed',
+        recipients: { organizationId: ORG_A, userIds: ['res-1'] },
+      });
+      expect(String(toFamily.message)).toContain(
+        'Rosa Residente eliminó el vehículo',
+      );
+      // La patente completa no se guarda en ningún aviso.
+      expect(
+        JSON.stringify(notificationsService.notify.mock.calls),
+      ).not.toContain('FAMI11');
+    });
+
+    it('un propietario sin familia solo avisa a sí mismo', async () => {
+      usersService.findOneWithFamily.mockResolvedValue({
+        id: 'res-2',
+        name: 'Rosa',
+        family: null,
+      });
+
+      await service.remove('veh-fam', null);
+
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+    });
+
+    it('un vehículo sin propietario no avisa a nadie', async () => {
+      await service.remove('veh-a', null);
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
   });
 
   describe('findByPlate sin condominio explícito (GET /vehicles/plate/:plate, consultar_vehiculo)', () => {

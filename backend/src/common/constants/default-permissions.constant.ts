@@ -35,6 +35,50 @@ export const PRIVACY_MANAGE_PERMISSION = 'privacy.manage';
  */
 export const MANUAL_OPEN_PERMISSION = 'access.manual-open';
 
+/**
+ * Recibir los avisos operativos de portería (vehículo esperando respuesta,
+ * vehículo no autorizado, portón que no abrió, alertas del Guardián...). Es el
+ * criterio de destinatarios 'personal de portería' del catálogo de avisos
+ * (carpeta `notifications/catalog`). No existe otro permiso que distinga al Conserje
+ * del Administrador (el Administrador tiene todo lo del Conserje), por eso es
+ * un permiso propio: el super-admin puede dárselo a un rol personalizado.
+ */
+export const NOTIFICATIONS_RECEIVE_GATE_PERMISSION =
+  'notifications.receive-gate';
+
+/**
+ * Recibir los avisos de administración (vehículo de residente sin propietario,
+ * portón abierto a mano, cámara caída, alertas del Guardián...). Criterio de
+ * destinatarios 'administración' del catálogo de avisos. NO da acceso a nada
+ * más (ver los nombres de los demás destinatarios de un aviso depende de
+ * `users.read`, el criterio de administración que ya existía).
+ */
+export const NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION =
+  'notifications.receive-admin';
+
+/**
+ * Quién puede ver los NOMBRES de las demás personas que recibieron un aviso
+ * (`GET /notifications/:id`, `alsoReceivedBy.people`): quien ya puede ver a los
+ * usuarios del condominio. Sin él solo se informa cuántas.
+ */
+export const NOTIFICATION_RECIPIENTS_VIEW_PERMISSION = 'users.read';
+
+/**
+ * Permiso de AUDIENCIA exento de las reglas de no-escalamiento de roles
+ * (`RoleAssignmentPolicy`): SOLO `receive-gate`. Sin la excepción el
+ * Administrador no podría asignar el rol Conserje (tiene `receive-gate`, que el
+ * Administrador no tiene a propósito: no recibe los avisos de portería).
+ * `receive-admin` NO está exento: un rol que no lo tiene no puede dar a otros
+ * los avisos de administración.
+ */
+const AUDIENCE_PERMISSION_NAMES: ReadonlySet<string> = new Set([
+  NOTIFICATIONS_RECEIVE_GATE_PERMISSION,
+]);
+
+export function isAudiencePermission(name: string): boolean {
+  return AUDIENCE_PERMISSION_NAMES.has(name);
+}
+
 /** Prefijo de los permisos exclusivos de la plataforma (super-admin). */
 export const PLATFORM_PERMISSION_PREFIX = 'platform.';
 
@@ -546,6 +590,18 @@ export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
     description: 'Eliminar notificaciones',
     module: 'notifications',
     action: 'delete',
+  },
+  {
+    name: NOTIFICATIONS_RECEIVE_GATE_PERMISSION,
+    description: 'Recibir los avisos operativos de portería',
+    module: 'notifications',
+    action: 'receive-gate',
+  },
+  {
+    name: NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION,
+    description: 'Recibir los avisos de administración del condominio',
+    module: 'notifications',
+    action: 'receive-admin',
   },
 
   // ============================================
