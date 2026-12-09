@@ -27,6 +27,7 @@ import { UpdateCameraDto } from './dto/update-camera.dto';
 import { UpdateGuardianZonesDto } from './dto/update-guardian-zones.dto';
 import { UpdateLprSettingsDto } from './dto/lpr-settings.dto';
 import { UpdateGuardianPassageLineDto } from './dto/update-guardian-passage-line.dto';
+import { UpdateGuardianFaceDto } from './dto/update-guardian-face.dto';
 import {
   ApiTags,
   ApiBearerAuth,
@@ -54,6 +55,7 @@ import {
   cameraLprSettingsAuditSnapshot,
   cameraLprToggleAuditSnapshot,
   cameraPassageLineAuditSnapshot,
+  cameraGuardianFaceAuditSnapshot,
 } from '../audit/audit-snapshots';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 
@@ -520,6 +522,46 @@ export class CamerasController {
       cameraPassageLineAuditSnapshot,
     );
     return this.camerasService.updateGuardianPassageLine(id, dto.passageLine);
+  }
+
+  // Modulo de rostro del Guardian: nivel por camara (contrato
+  // `contracts/pedestrian-passage.json`). Misma politica que la linea de paso.
+  @Patch(':id/guardian-face')
+  @RequirePermissions('cameras.enable-ia')
+  @Auditable({
+    module: AuditModule.CAMERAS,
+    action: AuditAction.UPDATE,
+    entityType: 'Camera',
+    description: 'Nivel del módulo de rostro del Guardián actualizado',
+    captureOldValue: true,
+    captureResponse: true,
+    snapshot: cameraGuardianFaceAuditSnapshot,
+  })
+  @ApiOperation({
+    summary: 'Fijar el nivel del módulo de rostro del Guardián',
+    description:
+      '"off" apaga el rostro; "bestshot" hace que el worker adjunte al paso peatonal la mejor foto del rostro de cada persona seguida (no identifica a nadie ni calcula vectores). El worker lo recoge por pull, sin reiniciar. Requiere "cameras.enable-ia" (como los demás interruptores de análisis).',
+  })
+  @ApiParam({ name: 'id', description: 'ID único de la cámara' })
+  @ApiBody({ type: UpdateGuardianFaceDto })
+  @ApiBadRequestResponse({
+    description:
+      'faceMode ausente o fuera de los niveles permitidos, propiedad desconocida o id no UUID',
+  })
+  @ApiNotFoundResponse({
+    description: 'Cámara inexistente o de otro condominio',
+  })
+  async updateGuardianFace(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateGuardianFaceDto,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    await captureOldValue(
+      request,
+      () => this.camerasService.findOne(id),
+      cameraGuardianFaceAuditSnapshot,
+    );
+    return this.camerasService.updateGuardianFace(id, dto.faceMode);
   }
 
   @Get(':id/lpr-settings')

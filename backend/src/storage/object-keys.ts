@@ -51,6 +51,20 @@ export function pedestrianPassageSnapshotKey(
   return `org/${organizationId}/pedestrian-passages/${datePath(at)}/${uuid()}.jpg`;
 }
 
+/**
+ * Recorte del rostro adjunto a un paso peatonal (modulo de rostro, nivel
+ * `bestshot`). Cuelga del mismo prefijo que la foto del paso; el sufijo
+ * `-face` la distingue.
+ */
+export function pedestrianPassageFaceKey(
+  organizationId: string,
+  at: Date,
+  uuid: UuidSource = randomUUID,
+): string {
+  assertId('organizationId', organizationId);
+  return `org/${organizationId}/pedestrian-passages/${datePath(at)}/${uuid()}-face.jpg`;
+}
+
 export function plateCropKey(
   organizationId: string,
   at: Date,
@@ -85,6 +99,9 @@ export function profilePictureKey(
 const KEY_PATTERNS: readonly RegExp[] = [
   new RegExp(
     `^org/${UUID}/(anomalies|pedestrian-passages)/\\d{4}/\\d{2}/\\d{2}/${UUID}\\.jpg$`,
+  ),
+  new RegExp(
+    `^org/${UUID}/pedestrian-passages/\\d{4}/\\d{2}/\\d{2}/${UUID}-face\\.jpg$`,
   ),
   new RegExp(
     `^org/${UUID}/plates/\\d{4}/\\d{2}/\\d{2}/${UUID}-(crop|frame)\\.jpg$`,

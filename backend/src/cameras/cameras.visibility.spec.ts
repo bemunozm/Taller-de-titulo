@@ -57,6 +57,7 @@ function camera(id: string, roles: Role[], name = id): Camera {
       exitSide: 'left',
     },
     lprSettings: { action: 'register' },
+    guardianFaceMode: 'off',
     active: true,
     roles,
   });

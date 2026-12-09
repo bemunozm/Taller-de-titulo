@@ -51,6 +51,8 @@ const SNAPSHOT = '/9j/AAAA';
 const JPEG = '/9j/AAAA';
 const KEY_A = `org/${ORG_A}/pedestrian-passages/2026/12/04/aaaaaaaa-0000-4000-8000-00000000000a.jpg`;
 const KEY_B = `org/${ORG_B}/pedestrian-passages/2026/12/04/bbbbbbbb-0000-4000-8000-00000000000b.jpg`;
+const FACE_KEY_A = `org/${ORG_A}/pedestrian-passages/2026/12/04/aaaaaaaa-0000-4000-8000-00000000000a-face.jpg`;
+const FACE_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
 const STORED_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7]);
 
 /** Recorre el JSON: ni base64 de JPEG, ni claves de objeto, ni columnas de imagen. */
@@ -60,6 +62,8 @@ function expectNoImageLeak(body: unknown): void {
   expect(text).not.toMatch(/org\/[0-9a-f-]{36}\//);
   expect(text).not.toContain('snapshotKey');
   expect(text).not.toContain('snapshotJpegB64');
+  expect(text).not.toContain('faceKey');
+  expect(text).not.toContain('face.jpg');
 }
 
 function user(id: string, permissions: string[], role = 'Rol de prueba') {
@@ -104,6 +108,8 @@ function seedPassages(): PedestrianPassage[] {
       confidence: 0.9,
       snapshotKey: KEY_A,
       snapshotJpegB64: null,
+      faceKey: null,
+      faceQuality: null,
       createdAt: new Date('2026-12-04T10:00:01.000Z'),
     },
     {
@@ -116,6 +122,8 @@ function seedPassages(): PedestrianPassage[] {
       confidence: 0.8,
       snapshotKey: KEY_B,
       snapshotJpegB64: null,
+      faceKey: null,
+      faceQuality: null,
       createdAt: new Date('2026-12-04T11:00:01.000Z'),
     },
   ];
@@ -158,6 +166,7 @@ async function buildApp(options: { withThrottler: boolean }) {
       name: 'Acceso HD',
       mountPath: 'acceso-hd',
       organizationId: ORG_A,
+      guardianFaceMode: 'bestshot',
     },
     {
       id: CAM_B,
@@ -320,6 +329,26 @@ describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)
       });
     });
 
+    it('con face_jpeg_b64 y face_quality: 201, sube el rostro a R2 y guarda su clave y calidad', async () => {
+      const before = ctx.driver.objects.size;
+      await post(
+        ingestBody({ face_jpeg_b64: JPEG, face_quality: 0.62 }),
+      ).expect(201);
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const row = ctx.passages.rows[2];
+      expect(row.faceKey).toMatch(/-face.jpg$/);
+      expect(row.faceQuality).toBe(0.62);
+      expect(ctx.driver.objects.size).toBe(before + 2);
+      expect(JSON.stringify(row)).not.toContain('/9j/');
+    });
+
+    it('un face_quality fuera de 0..1 o un rostro que no es JPEG: 400 y no se guarda', async () => {
+      await post(ingestBody({ face_quality: 1.5 })).expect(400);
+      await post(ingestBody({ face_jpeg_b64: 'AAAA' })).expect(400);
+      expect(ctx.passages.rows).toHaveLength(2);
+    });
+
     it('sube el JPEG a R2 y guarda SOLO la clave (sin base64 en la fila)', async () => {
       const before = ctx.driver.objects.size;
       await post(ingestBody()).expect(201);
@@ -427,6 +456,8 @@ describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)
             direction: 'entry',
             crossedAt: '2026-12-04T10:00:00.000Z',
             hasSnapshot: true,
+            hasFace: false,
+            faceQuality: null,
           },
         ],
         total: 1,
@@ -526,8 +557,25 @@ describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)
         direction: 'entry',
         crossedAt: '2026-12-04T10:00:00.000Z',
         hasSnapshot: true,
+        hasFace: false,
+        faceQuality: null,
       });
       expectNoImageLeak(response.body);
+    });
+
+    it('detalle con rostro: hasFace true + faceQuality, sin la imagen ni la clave', async () => {
+      ctx.passages.rows[0].faceKey = FACE_KEY_A;
+      ctx.passages.rows[0].faceQuality = 0.62;
+
+      const response = await get(`/${PASSAGE_A}`, 'conserje-a').expect(200);
+
+      expect(response.body).toMatchObject({ hasFace: true, faceQuality: 0.62 });
+      expectNoImageLeak(response.body);
+      const list = await get('', 'conserje-a').expect(200);
+      expect(list.body).toMatchObject({
+        items: [{ hasFace: true, faceQuality: 0.62 }],
+      });
+      expectNoImageLeak(list.body);
     });
 
     it('detalle sin imagen: hasSnapshot false; con la columna legacy: true', async () => {
@@ -674,6 +722,77 @@ describe('GET /pedestrian-passages/:id/snapshot (guards reales)', () => {
 
   it('el super-admin lee la de cualquier condominio', async () => {
     await snapshot(PASSAGE_B, 'super-admin').expect(200);
+  });
+});
+
+describe('GET /pedestrian-passages/:id/face (guards reales)', () => {
+  let ctx: Awaited<ReturnType<typeof buildApp>>;
+
+  beforeEach(async () => {
+    ctx = await buildApp({ withThrottler: false });
+    ctx.driver.objects.set(FACE_KEY_A, {
+      body: FACE_BYTES,
+      contentType: 'image/jpeg',
+    });
+    ctx.passages.rows[0].faceKey = FACE_KEY_A;
+    ctx.passages.rows[0].faceQuality = 0.62;
+  });
+
+  afterEach(async () => {
+    await ctx.app?.close();
+  });
+
+  function face(id: string, userId?: string) {
+    const req = request(ctx.app.getHttpServer() as HttpServer)
+      .get(`/api/v1/pedestrian-passages/${id}/face`)
+      .buffer(true)
+      .parse((res, callback) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => callback(null, Buffer.concat(chunks)));
+      });
+    return userId ? req.set('Cookie', `session=${userId}`) : req;
+  }
+
+  it('200 con los bytes del rostro (no los del snapshot) y las cabeceras del contrato', async () => {
+    const response = await face(PASSAGE_A, 'conserje-a').expect(200);
+
+    expect(response.headers['content-type']).toBe('image/jpeg');
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(response.headers['x-content-type-options']).toBe('nosniff');
+    expect((response.body as Buffer).equals(FACE_BYTES)).toBe(true);
+  });
+
+  it('sin rostro: 404', async () => {
+    ctx.passages.rows[0].faceKey = null;
+    await face(PASSAGE_A, 'conserje-a').expect(404);
+  });
+
+  it('de OTRO condominio o inexistente: 404 (igual)', async () => {
+    await face(PASSAGE_A, 'conserje-b').expect(404);
+    await face('dddddddd-0000-4000-8000-0000000000ff', 'conserje-a').expect(
+      404,
+    );
+  });
+
+  it('residente (sin condominium.view-all): 404', async () => {
+    await face(PASSAGE_A, 'residente-a').expect(404);
+  });
+
+  it('sin detections.read: 403; sin sesión: 401; id inválido: 400', async () => {
+    await face(PASSAGE_A, 'sin-permiso-a').expect(403);
+    await face(PASSAGE_A).expect(401);
+    await face('no-es-uuid', 'conserje-a').expect(400);
+  });
+
+  it('R2 caído: 503 (no un 404 que oculte la falla)', async () => {
+    ctx.driver.failing = true;
+    await face(PASSAGE_A, 'conserje-a').expect(503);
+  });
+
+  it('el super-admin lee el de cualquier condominio', async () => {
+    ctx.passages.rows[1].faceKey = FACE_KEY_A;
+    await face(PASSAGE_B, 'super-admin').expect(200);
   });
 });
 

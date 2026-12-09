@@ -14,6 +14,7 @@ import {
 import {
   MAX_CROSSED_AT_FUTURE_SKEW_MS,
   MAX_CROSSED_AT_PAST_AGE_MS,
+  MAX_PASSAGE_FACE_B64_LENGTH,
   MAX_PASSAGE_SNAPSHOT_B64_LENGTH,
   MAX_TRACK_ID,
   PASSAGE_DIRECTIONS,
@@ -59,6 +60,23 @@ function IsJpegBase64(): PropertyDecorator {
       },
       validator: {
         validate: (value: unknown): boolean => isJpegBase64(value),
+      },
+    });
+  };
+}
+
+function IsFaceJpegBase64(): PropertyDecorator {
+  return (target: object, propertyKey: string | symbol): void => {
+    registerDecorator({
+      name: 'isFaceJpegBase64',
+      target: target.constructor,
+      propertyName: String(propertyKey),
+      options: {
+        message: `face_jpeg_b64 debe ser un JPEG en base64 sin prefijo data: (máx. ${MAX_PASSAGE_FACE_B64_LENGTH} caracteres)`,
+      },
+      validator: {
+        validate: (value: unknown): boolean =>
+          isJpegBase64(value, MAX_PASSAGE_FACE_B64_LENGTH),
       },
     });
   };
@@ -128,4 +146,23 @@ export class CreatePedestrianPassageDto {
   @IsOptional()
   @IsJpegBase64()
   snapshot_jpeg_b64?: string | null;
+
+  @ApiPropertyOptional({
+    description: `Recorte del rostro (JPEG en base64 sin prefijo data:, lado mayor <= 320 px, máx. ${MAX_PASSAGE_FACE_B64_LENGTH} caracteres). Solo con el nivel bestshot.`,
+    maxLength: MAX_PASSAGE_FACE_B64_LENGTH,
+  })
+  @IsOptional()
+  @IsFaceJpegBase64()
+  face_jpeg_b64?: string | null;
+
+  @ApiPropertyOptional({
+    description: 'Calidad 0..1 del rostro adjunto',
+    minimum: 0,
+    maximum: 1,
+  })
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(0)
+  @Max(1)
+  face_quality?: number | null;
 }

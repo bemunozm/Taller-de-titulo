@@ -11,6 +11,7 @@ import { classMetadata, handlerMetadata } from '../test-utils/handler-metadata';
 import { UpdateGuardianZonesDto } from './dto/update-guardian-zones.dto';
 import { UpdateLprSettingsDto } from './dto/lpr-settings.dto';
 import { UpdateGuardianPassageLineDto } from './dto/update-guardian-passage-line.dto';
+import { UpdateGuardianFaceDto } from './dto/update-guardian-face.dto';
 import { AUDITABLE_KEY } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 
@@ -145,6 +146,65 @@ describe('CamerasController', () => {
       await zonesController.updateZones(CAMERA_ID, dto, {});
 
       expect(updateGuardianZones).toHaveBeenCalledWith(CAMERA_ID, dto.zones);
+    });
+  });
+
+  describe('PATCH /cameras/:id/guardian-face (módulo de rostro)', () => {
+    it('exige cameras.enable-ia, valida el id (UUID) y el body (UpdateGuardianFaceDto)', () => {
+      expect(
+        handlerMetadata(
+          CamerasController,
+          'updateGuardianFace',
+          PERMISSIONS_KEY,
+        ),
+      ).toEqual(['cameras.enable-ia']);
+      const args = Reflect.getMetadata(
+        ROUTE_ARGS_METADATA,
+        CamerasController,
+        'updateGuardianFace',
+      ) as Record<string, { index: number; data?: string; pipes?: unknown[] }>;
+      const idArg = Object.values(args).find((arg) => arg.data === 'id');
+      expect(idArg?.pipes).toEqual([ParseUUIDPipe]);
+      const paramTypes = Reflect.getMetadata(
+        'design:paramtypes',
+        CamerasController.prototype,
+        'updateGuardianFace',
+      ) as unknown[];
+      expect(paramTypes[1]).toBe(UpdateGuardianFaceDto);
+    });
+
+    it('está auditado (módulo cámaras, UPDATE) con instantánea acotada', () => {
+      expect(
+        handlerMetadata(CamerasController, 'updateGuardianFace', AUDITABLE_KEY),
+      ).toEqual(
+        expect.objectContaining({
+          module: AuditModule.CAMERAS,
+          action: AuditAction.UPDATE,
+          entityType: 'Camera',
+          captureOldValue: true,
+          captureResponse: true,
+          snapshot: expect.any(Function) as unknown,
+        }),
+      );
+    });
+
+    it('delega en el servicio (acotado al tenant) con el nivel', async () => {
+      const updateGuardianFace = jest.fn().mockResolvedValue({ id: CAMERA_ID });
+      const faceController = new CamerasController(
+        {
+          updateGuardianFace,
+          findOne: jest.fn().mockResolvedValue({}),
+        } as unknown as CamerasService,
+        noStatus,
+      );
+
+      await faceController.updateGuardianFace(
+        CAMERA_ID,
+        { faceMode: 'bestshot' },
+        {},
+      );
+
+      expect(updateGuardianFace).toHaveBeenCalledWith(CAMERA_ID, 'bestshot');
     });
   });
 

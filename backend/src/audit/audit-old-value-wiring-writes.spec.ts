@@ -54,6 +54,7 @@ describe('captureOldValue en las escrituras auditadas que faltaban', () => {
       enableGuardian: false,
       guardianZones: [{ type: 'intrusion', points: [{ x: 0, y: 0 }] }],
       guardianPassageLine: null,
+      guardianFaceMode: 'off',
       lprSettings: null,
     };
 
@@ -84,6 +85,11 @@ describe('captureOldValue en las escrituras auditadas que faltaban', () => {
             to: { x: 0.9, y: 0.1 },
             exitSide: 'right',
           },
+        }),
+        updateGuardianFace: jest.fn().mockResolvedValue({
+          id: ID,
+          name: 'Portón 1',
+          guardianFaceMode: 'bestshot',
         }),
         updateLprSettings: jest.fn().mockResolvedValue({
           id: ID,
@@ -185,6 +191,28 @@ describe('captureOldValue en las escrituras auditadas que faltaban', () => {
       });
       expect(service.findOne.mock.invocationCallOrder[0]).toBeLessThan(
         service.updateGuardianPassageLine.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('guardian-face: nivel anterior -> nuevo (solo el nivel)', async () => {
+      const { service, controller } = build();
+      const request: AuditCaptureRequest = {};
+      const response = await controller.updateGuardianFace(
+        ID,
+        { faceMode: 'bestshot' },
+        request,
+      );
+
+      expect(request.oldValue).toEqual({
+        id: ID,
+        name: 'Portón 1',
+        guardianFaceMode: 'off',
+      });
+      expect(
+        newValueOf(CamerasController, 'updateGuardianFace', response),
+      ).toEqual({ id: ID, name: 'Portón 1', guardianFaceMode: 'bestshot' });
+      expect(service.findOne.mock.invocationCallOrder[0]).toBeLessThan(
+        service.updateGuardianFace.mock.invocationCallOrder[0],
       );
     });
 

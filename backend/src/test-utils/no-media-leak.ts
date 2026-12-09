@@ -13,6 +13,8 @@ const KEY_PATTERNS: readonly RegExp[] = [
 
 const FORBIDDEN_FIELDS = [
   'snapshotKey',
+  'faceKey',
+  'face_jpeg_b64',
   'plateCropKey',
   'fullFrameKey',
   'profilePictureKey',

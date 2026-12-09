@@ -9,6 +9,7 @@ import {
 import {
   MAX_CROSSED_AT_FUTURE_SKEW_MS,
   MAX_CROSSED_AT_PAST_AGE_MS,
+  MAX_PASSAGE_FACE_B64_LENGTH,
   MAX_PASSAGE_SNAPSHOT_B64_LENGTH,
 } from '../pedestrian-passage.types';
 
@@ -328,5 +329,86 @@ describe('CreatePedestrianPassageDto (contrato pedestrian-passage.json)', () => 
       const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
       expect(elapsedMs).toBeLessThan(200);
     });
+  });
+});
+
+describe('CreatePedestrianPassageDto: rostro (face_jpeg_b64 / face_quality)', () => {
+  const EXAMPLE_CROSSED_AT = EXAMPLE.crossedAt as number;
+  let now: jest.SpyInstance<number, []>;
+
+  beforeEach(() => {
+    now = jest.spyOn(Date, 'now').mockReturnValue(EXAMPLE_CROSSED_AT + 1_000);
+  });
+
+  afterEach(() => {
+    now.mockRestore();
+  });
+
+  it('el contrato declara las dos claves nuevas y el example las trae', () => {
+    expect(ingest.keys).toEqual(
+      expect.arrayContaining(['face_jpeg_b64', 'face_quality']),
+    );
+    expect(ingest.required).not.toContain('face_jpeg_b64');
+    expect(ingest.required).not.toContain('face_quality');
+  });
+
+  it('son opcionales: un paso sin rostro (worker con el rostro apagado) se acepta', async () => {
+    const rest: Record<string, unknown> = { ...EXAMPLE };
+    delete rest.face_jpeg_b64;
+    delete rest.face_quality;
+
+    await expect(validate(rest)).resolves.toBeDefined();
+  });
+
+  it.each(['face_jpeg_b64', 'face_quality'])('%s acepta null', async (key) => {
+    await expect(validate({ ...EXAMPLE, [key]: null })).resolves.toBeDefined();
+  });
+
+  it('acepta un rostro justo en su tope y rechaza uno de más', async () => {
+    await expect(
+      validate({
+        ...EXAMPLE,
+        face_jpeg_b64: jpegOfLength(MAX_PASSAGE_FACE_B64_LENGTH),
+      }),
+    ).resolves.toBeDefined();
+    expect(
+      await messagesFor({
+        ...EXAMPLE,
+        face_jpeg_b64: jpegOfLength(MAX_PASSAGE_FACE_B64_LENGTH + 4),
+      }),
+    ).toMatch(/face_jpeg_b64/);
+  });
+
+  it('el tope del rostro es menor que el de la foto del cuadro', () => {
+    expect(MAX_PASSAGE_FACE_B64_LENGTH).toBeLessThan(
+      MAX_PASSAGE_SNAPSHOT_B64_LENGTH,
+    );
+  });
+
+  it.each([
+    ['con elipsis', '/9j/4AAQ...'],
+    ['con prefijo data:', 'data:image/jpeg;base64,/9j/AAAA'],
+    ['no JPEG (PNG en base64)', 'iVBORw0KGgo='],
+    ['largo no múltiplo de 4', '/9j/AAA'],
+    ['número', 5],
+  ])('rechaza un rostro %s', async (_name, value) => {
+    expect(await messagesFor({ ...EXAMPLE, face_jpeg_b64: value })).toMatch(
+      /face_jpeg_b64/,
+    );
+  });
+
+  it.each([-0.1, 1.01, 'alto', NaN, Infinity])(
+    'rechaza face_quality %p',
+    async (value) => {
+      await expect(
+        validate({ ...EXAMPLE, face_quality: value }),
+      ).rejects.toThrow(BadRequestException);
+    },
+  );
+
+  it.each([0, 0.25, 1])('acepta face_quality %p', async (value) => {
+    await expect(
+      validate({ ...EXAMPLE, face_quality: value }),
+    ).resolves.toBeDefined();
   });
 });

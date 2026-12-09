@@ -323,13 +323,15 @@ export class RetentionService {
         RETENTION_BATCH_SIZE,
         kept,
       );
-      const keys = candidates
-        .map((row) => row.mediaKey)
-        .filter((key): key is string => key !== null);
+      const keysOf = (row: MediaRow): string[] =>
+        [row.mediaKey, ...(row.extraKeys ?? [])].filter(
+          (key): key is string => key !== null,
+        );
+      const keys = candidates.flatMap(keysOf);
       const failed = await this.deleteObjects(keys);
       const clearable: MediaRow[] = [];
       for (const row of candidates) {
-        if (row.mediaKey !== null && failed.has(row.mediaKey)) {
+        if (keysOf(row).some((key) => failed.has(key))) {
           kept.push(row.id);
         } else {
           clearable.push(row);

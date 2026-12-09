@@ -5,6 +5,7 @@ import {
   cameraLprSettingsAuditSnapshot,
   cameraLprToggleAuditSnapshot,
   cameraPassageLineAuditSnapshot,
+  cameraGuardianFaceAuditSnapshot,
   hubChangesAuditSnapshot,
 } from './audit-snapshots';
 
@@ -135,6 +136,23 @@ describe('instantáneas acotadas de cámara', () => {
     });
   });
 
+  it('módulo de rostro: solo el nivel', () => {
+    expect(
+      cameraGuardianFaceAuditSnapshot({
+        ...entity,
+        guardianFaceMode: 'bestshot',
+        sourceUrl: SOURCE_URL,
+      }),
+    ).toEqual({ id: 'cam-1', name: 'Portón 1', guardianFaceMode: 'bestshot' });
+    expect(
+      cameraGuardianFaceAuditSnapshot({
+        id: 'cam-1',
+        name: 'Portón 1',
+        guardianFaceMode: 'off',
+      }),
+    ).toEqual({ id: 'cam-1', name: 'Portón 1', guardianFaceMode: 'off' });
+  });
+
   it('ajustes LPR: escalares, resumen de zona y línea; sin listas de puntos', () => {
     const snapshot = cameraLprSettingsAuditSnapshot(entity);
     expect(snapshot).toEqual({
@@ -166,6 +184,7 @@ describe('instantáneas acotadas de cámara', () => {
       cameraGuardianToggleAuditSnapshot,
       cameraGuardianZonesAuditSnapshot,
       cameraPassageLineAuditSnapshot,
+      cameraGuardianFaceAuditSnapshot,
       cameraLprSettingsAuditSnapshot,
     ]) {
       const result = snapshot({ ...entity, sourceUrl: SOURCE_URL });
@@ -184,6 +203,7 @@ describe('instantáneas acotadas de cámara', () => {
       cameraGuardianToggleAuditSnapshot,
       cameraGuardianZonesAuditSnapshot,
       cameraPassageLineAuditSnapshot,
+      cameraGuardianFaceAuditSnapshot,
       cameraLprSettingsAuditSnapshot,
     ]) {
       expect(snapshot(undefined)).toBeNull();

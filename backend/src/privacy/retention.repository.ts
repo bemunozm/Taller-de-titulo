@@ -32,6 +32,8 @@ export interface MediaRow {
   id: string;
   /** Clave en R2; null si la fila solo tenía la columna legacy. */
   mediaKey: string | null;
+  /** Claves de las columnas extra de la categoría (p. ej. `faceKey`), si las tiene. */
+  extraKeys?: (string | null)[];
 }
 
 /**
@@ -168,9 +170,17 @@ export class RetentionRepository {
     const rows = rowsOf(
       await this.dataSource.query(statement.sql, [...statement.params]),
     );
+    const extraCount = sweep.extraMediaKeyColumns?.length ?? 0;
     return rows.map((row) => ({
       id: requiredString(row.id, 'id'),
       mediaKey: stringOrNull(row.mediaKey),
+      ...(extraCount > 0
+        ? {
+            extraKeys: Array.from({ length: extraCount }, (_unused, index) =>
+              stringOrNull(row[`extraKey${index}`]),
+            ),
+          }
+        : {}),
     }));
   }
 

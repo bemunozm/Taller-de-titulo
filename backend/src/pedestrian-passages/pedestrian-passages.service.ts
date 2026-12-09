@@ -17,6 +17,7 @@ import {
 } from 'typeorm';
 import { Camera } from '../cameras/entities/camera.entity';
 import { loadCameraNames } from '../cameras/camera-names';
+import { guardianFaceModeCapturesFace } from '../cameras/guardian-face-mode';
 import {
   canViewWholeCondominium,
   type TenantActor,
@@ -32,8 +33,12 @@ import {
 import { PedestrianPassage } from './entities/pedestrian-passage.entity';
 import { MediaService, type MediaImage } from '../storage/media.service';
 import { decodeOptionalJpegBase64 } from '../storage/jpeg-image';
-import { pedestrianPassageSnapshotKey } from '../storage/object-keys';
+import {
+  pedestrianPassageFaceKey,
+  pedestrianPassageSnapshotKey,
+} from '../storage/object-keys';
 import { loadSnapshotPresence } from '../storage/snapshot-presence';
+import { MAX_PASSAGE_FACE_B64_LENGTH } from './pedestrian-passage.types';
 import type {
   PedestrianPassageDetail,
   PedestrianPassageListItem,
@@ -54,6 +59,8 @@ const PASSAGE_SUMMARY_SELECT: FindOptionsSelect<PedestrianPassage> = {
   cameraId: true,
   direction: true,
   crossedAt: true,
+  faceKey: true,
+  faceQuality: true,
 };
 
 /**
@@ -81,12 +88,13 @@ export class PedestrianPassagesService {
    * Resuelve la cámara del paso (UUID o mountPath, con o sin `_guardia`)
    * ACOTADA al condominio de la API key: la cámara de otro condominio, la
    * inexistente y la legacy sin condominio responden igual (403, sin revelar
-   * qué cámaras existen en otros condominios). Devuelve solo el id real.
+   * qué cámaras existen en otros condominios). Devuelve el id real y si la
+   * cámara tiene el rostro encendido (`guardianFaceMode`).
    */
-  private async resolveCameraId(
+  private async resolveCamera(
     rawCameraId: string,
     keyOrganizationId: string,
-  ): Promise<string> {
+  ): Promise<{ id: string; capturesFace: boolean }> {
     const cleanId = rawCameraId.replace(GUARDIAN_WORKER_SUFFIX, '');
     const where: FindOptionsWhere<Camera>[] = [];
     if (UUID_PATTERN.test(cleanId)) {
@@ -94,10 +102,10 @@ export class PedestrianPassagesService {
     }
     where.push({ mountPath: cleanId, organizationId: keyOrganizationId });
 
-    // Solo el id: la entidad Camera trae la URL RTSP cifrada.
+    // Solo id, condominio y nivel de rostro: la entidad Camera trae la URL RTSP cifrada.
     const camera = await this.cameraRepository.findOne({
       where,
-      select: { id: true, organizationId: true },
+      select: { id: true, organizationId: true, guardianFaceMode: true },
     });
     if (!camera || camera.organizationId !== keyOrganizationId) {
       this.logger.warn(
@@ -107,7 +115,10 @@ export class PedestrianPassagesService {
         'La cámara no pertenece al condominio de la API key de servicio',
       );
     }
-    return camera.id;
+    return {
+      id: camera.id,
+      capturesFace: guardianFaceModeCapturesFace(camera.guardianFaceMode),
+    };
   }
 
   /**
@@ -120,7 +131,7 @@ export class PedestrianPassagesService {
     dto: CreatePedestrianPassageDto,
     keyOrganizationId: string,
   ): Promise<{ id: string }> {
-    const cameraId = await this.resolveCameraId(
+    const { id: cameraId, capturesFace } = await this.resolveCamera(
       dto.cameraId,
       keyOrganizationId,
     );
@@ -134,6 +145,26 @@ export class PedestrianPassagesService {
       ? pedestrianPassageSnapshotKey(keyOrganizationId, new Date(dto.crossedAt))
       : null;
 
+    // Recorte del rostro (nivel bestshot del Guardián): misma ruta que la foto,
+    // con su propia clave y su propio tope de tamaño. El apagado vale en el
+    // servidor: si la cámara no tiene el rostro encendido se descarta en
+    // silencio (el paso se registra igual) y ni se decodifica.
+    if (!capturesFace && dto.face_jpeg_b64) {
+      this.logger.debug(
+        `Rostro descartado en un paso de la cámara ${cameraId}: el módulo de rostro está apagado`,
+      );
+    }
+    const faceBytes = capturesFace
+      ? decodeOptionalJpegBase64(
+          dto.face_jpeg_b64,
+          'face_jpeg_b64',
+          MAX_PASSAGE_FACE_B64_LENGTH,
+        )
+      : null;
+    const faceKey = faceBytes
+      ? pedestrianPassageFaceKey(keyOrganizationId, new Date(dto.crossedAt))
+      : null;
+
     const passage = this.passagesRepository.create({
       organizationId: keyOrganizationId,
       cameraId,
@@ -142,6 +173,8 @@ export class PedestrianPassagesService {
       trackId: dto.trackId ?? null,
       confidence: dto.confidence ?? null,
       snapshotKey,
+      faceKey,
+      faceQuality: faceKey ? (dto.face_quality ?? null) : null,
     });
     const saved = await this.passagesRepository.save(passage);
     // La subida corre en segundo plano, ya con la fila guardada: responder no
@@ -151,6 +184,14 @@ export class PedestrianPassagesService {
         await this.passagesRepository.update(
           { snapshotKey },
           { snapshotKey: null },
+        );
+      });
+    }
+    if (faceKey && faceBytes) {
+      void this.media.storeImageInBackground(faceKey, faceBytes, async () => {
+        await this.passagesRepository.update(
+          { faceKey },
+          { faceKey: null, faceQuality: null },
         );
       });
     }
@@ -251,6 +292,28 @@ export class PedestrianPassagesService {
     });
   }
 
+  /**
+   * `GET /pedestrian-passages/:id/face`: los bytes del recorte del rostro, con
+   * el MISMO alcance que el detalle y el snapshot. Ajeno, inexistente, sin
+   * permiso o sin rostro: `null` (el controller responde el mismo 404).
+   */
+  async findFaceForActor(
+    id: string,
+    actor: TenantActor,
+  ): Promise<MediaImage | null> {
+    const passage = await this.loadVisible(id, actor).catch(
+      (error: unknown) => {
+        if (error instanceof NotFoundException) return null;
+        throw error;
+      },
+    );
+    if (!passage?.faceKey) return null;
+    return await this.media.resolveImage({
+      key: passage.faceKey,
+      legacyBase64: null,
+    });
+  }
+
   /** El paso completo si el actor lo ve (404 si no). */
   private async loadVisible(
     id: string,
@@ -300,7 +363,7 @@ export class PedestrianPassagesService {
 function toListItem(
   passage: Pick<
     PedestrianPassage,
-    'id' | 'cameraId' | 'direction' | 'crossedAt'
+    'id' | 'cameraId' | 'direction' | 'crossedAt' | 'faceKey' | 'faceQuality'
   >,
   names: ReadonlyMap<string, string>,
   hasSnapshot: boolean,
@@ -312,6 +375,8 @@ function toListItem(
     direction: passage.direction,
     crossedAt: new Date(passage.crossedAt).toISOString(),
     hasSnapshot,
+    hasFace: Boolean(passage.faceKey),
+    faceQuality: passage.faceKey ? (passage.faceQuality ?? null) : null,
   };
 }
 

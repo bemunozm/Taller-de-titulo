@@ -22,6 +22,7 @@ import {
 import { AnomalyEvent } from './entities/anomaly-event.entity';
 import { Camera } from '../cameras/entities/camera.entity';
 import { loadCameraNames } from '../cameras/camera-names';
+import { DEFAULT_GUARDIAN_FACE_MODE } from '../cameras/guardian-face-mode';
 import { dateRangeFilter } from '../common/utils/date-range.util';
 import { containsPattern } from '../common/utils/like-pattern.util';
 import { VisionAnalysisService } from './services/vision-analysis.service';
@@ -796,6 +797,9 @@ export class AnomaliesService
         // Bitácora peatonal (contracts/pedestrian-passage.json): la línea de
         // paso o null = la cámara no lleva bitácora.
         passageLine: camera.guardianPassageLine ?? null,
+        // Módulo de rostro (contracts/pedestrian-passage.json): nivel por
+        // cámara; un registro anterior a la columna cuenta como `off`.
+        faceMode: camera.guardianFaceMode ?? DEFAULT_GUARDIAN_FACE_MODE,
       };
     } catch (error) {
       if (error instanceof HttpException) throw error;

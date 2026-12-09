@@ -73,6 +73,16 @@ export class PedestrianPassage {
   @Column({ type: 'varchar', length: 512, nullable: true })
   snapshotKey: string | null;
 
+  // Clave del recorte del rostro en R2 (modulo de rostro, nivel `bestshot`),
+  // distinta de `snapshotKey`. Nunca sale en una respuesta HTTP. La retencion la
+  // borra junto con `snapshotKey` (RETENTION_IMAGES_DAYS).
+  @Column({ type: 'varchar', length: 512, nullable: true })
+  faceKey: string | null;
+
+  // Calidad 0..1 del rostro elegido (metadato del recorte; null sin rostro).
+  @Column({ type: 'float', nullable: true })
+  faceQuality: number | null;
+
   /**
    * @deprecated LEGACY: JPEG en base64 sin prefijo `data:`. Ya no se escribe: el
    * traspaso (media-backfill) lo mueve a R2 y lo deja en null; las lecturas lo
