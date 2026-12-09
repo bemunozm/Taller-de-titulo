@@ -4,6 +4,7 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
+import type { NotificationsService } from '../notifications/notifications.service';
 import type { ConfigService } from '@nestjs/config';
 import type { AuthService as BetterAuthService } from '@thallesp/nestjs-better-auth';
 import type { Repository } from 'typeorm';
@@ -111,6 +112,9 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       {
         deleteImage: jest.fn().mockResolvedValue(true),
       } as unknown as MediaService,
+      {
+        notify: jest.fn().mockResolvedValue([]),
+      } as unknown as NotificationsService,
     );
   });
 

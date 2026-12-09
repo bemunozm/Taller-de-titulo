@@ -47,10 +47,7 @@ describe('DetectionsService — pasadas', () => {
   let detectionsRepo: { create: jest.Mock; save: jest.Mock };
   let cameraRepository: { findOne: jest.Mock };
   let vehiclesService: { findByPlate: jest.Mock };
-  let notifications: {
-    notifyByRoleForOrganization: jest.Mock;
-    create: jest.Mock;
-  };
+  let notifications: { notify: jest.Mock; resolveByRef: jest.Mock };
   let hub: { sendDoorOpen: jest.Mock };
   let visits: {
     validateAccess: jest.Mock;
@@ -100,8 +97,8 @@ describe('DetectionsService — pasadas', () => {
       findByPlate: jest.fn().mockResolvedValue(residentVehicle),
     };
     notifications = {
-      notifyByRoleForOrganization: jest.fn().mockResolvedValue([]),
-      create: jest.fn(),
+      notify: jest.fn().mockResolvedValue([]),
+      resolveByRef: jest.fn().mockResolvedValue(1),
     };
     hub = { sendDoorOpen: jest.fn().mockReturnValue(1) };
     visits = {
@@ -182,7 +179,7 @@ describe('DetectionsService — pasadas', () => {
       expect(visits.validateAccess).not.toHaveBeenCalled();
       expect(visits.checkIn).not.toHaveBeenCalled();
       expect(visits.checkOut).not.toHaveBeenCalled();
-      expect(notifications.notifyByRoleForOrganization).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
       expect(hub.sendDoorOpen).not.toHaveBeenCalled();
       expect(passages.release).not.toHaveBeenCalled();
     });
@@ -445,7 +442,7 @@ describe('DetectionsService — pasadas', () => {
       const result = await service.createDetection(dto(), ORG);
 
       expect(hub.sendDoorOpen).not.toHaveBeenCalled();
-      expect(notifications.notifyByRoleForOrganization).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
       expect(result).toMatchObject({
         deduplicated: true,
         attempt: previo,
@@ -459,7 +456,7 @@ describe('DetectionsService — pasadas', () => {
 
       const result = await service.createDetection(dto(), ORG);
 
-      expect(notifications.notifyByRoleForOrganization).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
       expect(result).toMatchObject({ deduplicated: true, attempt: previo });
       expect(result).not.toHaveProperty('requiresApproval');
     });
@@ -605,9 +602,7 @@ describe('DetectionsService — pasadas', () => {
         method: 'Patente - Requiere Aprobación',
       });
       expect(options.followsDirection).toBe(false);
-      expect(notifications.notifyByRoleForOrganization).toHaveBeenCalledTimes(
-        1,
-      );
+      expect(notifications.notify).toHaveBeenCalledTimes(1);
       expect(hub.sendDoorOpen).not.toHaveBeenCalled();
       expect(result).toMatchObject({
         requiresApproval: true,
@@ -725,8 +720,8 @@ describe('DetectionsService — pasadas', () => {
       );
 
       expect(hub.sendDoorOpen).not.toHaveBeenCalled();
-      expect(notifications.notifyByRoleForOrganization).not.toHaveBeenCalled();
-      expect(notifications.create).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
       expect(vehiclesService.findByPlate).not.toHaveBeenCalled();
       expect(visits.validateAccess).not.toHaveBeenCalled();
       expect(visits.checkIn).not.toHaveBeenCalled();
@@ -756,7 +751,7 @@ describe('DetectionsService — pasadas', () => {
 
       await service.createDetection(dto(), ORG);
 
-      expect(notifications.notifyByRoleForOrganization).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
       expect(attemptsRepo.create).toHaveBeenCalledWith(
         expect.objectContaining({ decision: 'Registrado' }),
       );

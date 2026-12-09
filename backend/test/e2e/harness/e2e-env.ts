@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import * as webpush from 'web-push';
 import type { E2eDatabaseConfig } from './run-state';
 
 /**
@@ -31,6 +32,9 @@ export interface E2eSecrets {
   betterAuthSecret: string;
   camerasEncryptionKey: string;
   openAiApiKey: string;
+  /** Par VAPID de los avisos con la app cerrada (solo de esta corrida). */
+  vapidPublicKey: string;
+  vapidPrivateKey: string;
 }
 
 /**
@@ -39,7 +43,10 @@ export interface E2eSecrets {
  * bytes.
  */
 export function generateE2eSecrets(): E2eSecrets {
+  const vapid = webpush.generateVAPIDKeys();
   return {
+    vapidPublicKey: vapid.publicKey,
+    vapidPrivateKey: vapid.privateKey,
     betterAuthSecret: randomBytes(32).toString('hex'),
     camerasEncryptionKey: randomBytes(32).toString('base64'),
     openAiApiKey: `sk-e2e-${randomBytes(16).toString('hex')}`,
@@ -84,6 +91,14 @@ export function buildE2eEnv(
 
     RETENTION_ENABLED: 'false',
     VISITOR_QR_SMS_ENABLED: 'false',
+
+    // Avisos con la app cerrada ACTIVADOS (claves de esta corrida). Los e2e
+    // registran equipos con un endpoint de un servicio de push conocido pero
+    // NO envían a servicios reales: ningún usuario con equipo registrado
+    // recibe avisos mientras dura el equipo (se quita al terminar el caso).
+    VAPID_PUBLIC_KEY: secrets.vapidPublicKey,
+    VAPID_PRIVATE_KEY: secrets.vapidPrivateKey,
+    VAPID_SUBJECT: 'mailto:e2e@vigilia.example.cl',
   };
 }
 

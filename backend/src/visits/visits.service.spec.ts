@@ -25,7 +25,6 @@ import { VehiclesService } from '../vehicles/vehicles.service';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { VehicleAccessLevel } from '../vehicles/vehicle-access';
 import { NotificationsService } from '../notifications/notifications.service';
-import { NotificationType } from '../notifications/entities/notification.entity';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { resolveTenantContext } from '../common/tenant/tenant-context.util';
@@ -55,7 +54,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
   let vehiclesService: jest.Mocked<
     Pick<VehiclesService, 'findByPlate' | 'update' | 'create'>
   >;
-  let notificationsService: jest.Mocked<Pick<NotificationsService, 'create'>>;
+  let notificationsService: jest.Mocked<Pick<NotificationsService, 'notify'>>;
   let tenantContext: jest.Mocked<Pick<TenantContextService, 'getContext'>>;
 
   const buildHost = (organizationId: string | null): User =>
@@ -94,7 +93,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
       update: jest.fn(),
       create: jest.fn(),
     };
-    notificationsService = { create: jest.fn().mockResolvedValue({}) };
+    notificationsService = { notify: jest.fn().mockResolvedValue([]) };
     tenantContext = { getContext: jest.fn() };
 
     service = new VisitsService(
@@ -117,7 +116,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
         ForbiddenException,
       );
       expect(visitRepository.save).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('permite crear la visita cuando el host pertenece al mismo condominio que el creador', async () => {
@@ -166,7 +165,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
           expect(usersService.findOne).not.toHaveBeenCalled();
           expect(vehicleRepository.save).not.toHaveBeenCalled();
           expect(visitRepository.save).not.toHaveBeenCalled();
-          expect(notificationsService.create).not.toHaveBeenCalled();
+          expect(notificationsService.notify).not.toHaveBeenCalled();
         },
       );
 
@@ -475,7 +474,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
     save: jest.Mock;
   };
   let usersService: jest.Mocked<Pick<UsersService, 'findOne'>>;
-  let notificationsService: jest.Mocked<Pick<NotificationsService, 'create'>>;
+  let notificationsService: jest.Mocked<Pick<NotificationsService, 'notify'>>;
   let tenantContext: jest.Mocked<Pick<TenantContextService, 'getContext'>>;
   let service: VisitsService;
 
@@ -613,7 +612,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
     usersService = {
       findOne: jest.fn().mockResolvedValue(HOST),
     };
-    notificationsService = { create: jest.fn().mockResolvedValue({}) };
+    notificationsService = { notify: jest.fn().mockResolvedValue([]) };
     tenantContext = {
       getContext: jest
         .fn()
@@ -655,7 +654,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expect(visit.vehicle).toBeUndefined();
       expect(vehicleRepository.findOne).not.toHaveBeenCalled();
       expect(vehicleRepository.save).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('sin opciones (HTTP) nace PENDING, crea el Vehicle temporal y notifica al host', async () => {
@@ -671,8 +670,8 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           accessLevel: 'visitante',
         }),
       );
-      expect(notificationsService.create).toHaveBeenCalledWith(
-        expect.objectContaining({ type: NotificationType.VISIT_APPROVED }),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({ eventKey: 'visit.created' }),
       );
     });
 
@@ -744,10 +743,10 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           respondedAt: expect.any(Date) as Date,
         },
       );
-      expect(notificationsService.create).toHaveBeenCalledWith(
+      expect(notificationsService.notify).toHaveBeenCalledWith(
         expect.objectContaining({
-          recipientId: 'host-1',
-          type: NotificationType.VISIT_APPROVED,
+          eventKey: 'visit.created',
+          recipients: expect.objectContaining({ hostId: 'host-1' }) as unknown,
         }),
       );
     });
@@ -767,7 +766,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expect(rejected).toHaveLength(1);
       expect(rejected[0].reason).toBeInstanceOf(ConflictException);
       expect(statusOf('visit-1')).toBe(VisitStatus.PENDING);
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
     });
 
     it.each([
@@ -784,7 +783,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           service.approve('visit-1', SCOPE, RESPONDER),
         ).rejects.toThrow(ConflictException);
         expect(statusOf('visit-1')).toBe(status);
-        expect(notificationsService.create).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
       },
     );
 
@@ -865,7 +864,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       await expect(
         service.approve('visit-1', SCOPE, RESPONDER),
       ).rejects.toThrow('unique_violation');
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('peatonal: no crea ningún Vehicle', async () => {
@@ -909,8 +908,45 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           ConflictException,
         );
         expect(statusOf('visit-1')).toBe(status);
+        expect(notificationsService.notify).not.toHaveBeenCalled();
       },
     );
+
+    it('avisa visit.cancelled (quien la registró y portería) sin avisarle a quien rechazó', async () => {
+      seed(makeVisit());
+
+      await service.deny('visit-1', SCOPE, {
+        respondedById: 'resident-1',
+        hostId: 'resident-1',
+      });
+
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      const [input] = notificationsService.notify.mock.calls[0];
+      expect(input.eventKey).toBe('visit.cancelled');
+      expect(input.recipients).toEqual({
+        organizationId: ORG,
+        hostId: 'resident-1',
+        excludeUserIds: ['resident-1'],
+      });
+      expect(input.title).toBe('Visita rechazada');
+      expect(input.message).toContain('Visitante Test');
+      expect(input.data).toEqual({
+        visitId: 'visit-1',
+        type: VisitType.PEDESTRIAN,
+        status: VisitStatus.DENIED,
+      });
+      expect(input.routeParams).toEqual({ visitId: 'visit-1' });
+    });
+
+    it('un fallo del aviso no deshace el rechazo', async () => {
+      seed(makeVisit());
+      notificationsService.notify.mockRejectedValue(new Error('cae el aviso'));
+
+      await expect(service.deny('visit-1', SCOPE, RESPONDER)).resolves.toEqual(
+        expect.objectContaining({ status: VisitStatus.DENIED }),
+      );
+      expect(statusOf('visit-1')).toBe(VisitStatus.DENIED);
+    });
   });
 
   describe('checkIn', () => {
@@ -930,7 +966,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           ConflictException,
         );
         expect(visitRepository.update).not.toHaveBeenCalled();
-        expect(notificationsService.create).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
         expect(statusOf('visit-1')).toBe(status);
       },
     );
@@ -967,7 +1003,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         }),
       ).rejects.toThrow(ConflictException);
       expect(visitRepository.update).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('channel kiosk: el aviso al anfitrión indica el canal', async () => {
@@ -978,8 +1014,8 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         onlyFromStatus: VisitStatus.PENDING,
       });
 
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
-      const payload = JSON.stringify(notificationsService.create.mock.calls[0]);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      const payload = JSON.stringify(notificationsService.notify.mock.calls[0]);
       expect(payload).toContain('kiosco');
       expect(payload).toContain('"channel":"kiosk"');
     });
@@ -989,7 +1025,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
 
       await service.checkIn('visit-1');
 
-      const payload = JSON.stringify(notificationsService.create.mock.calls[0]);
+      const payload = JSON.stringify(notificationsService.notify.mock.calls[0]);
       expect(payload).not.toContain('kiosco');
       expect(payload).not.toContain('channel');
     });
@@ -1154,7 +1190,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expect(error).toBeInstanceOf(VisitEntryAlreadyRegisteredException);
       expect(error).toBeInstanceOf(ConflictException);
       expect(visitRepository.update).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('check-in concurrente: el perdedor recibe 409 (entrada ya registrada) y solo se envía UNA notificación', async () => {
@@ -1175,7 +1211,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       );
       expect(rejected[0].reason).toBeInstanceOf(ConflictException);
       expect(rows.get('visit-1')?.usedCount).toBe(1);
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -1239,7 +1275,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       );
       expect(rejected[0].reason).toBeInstanceOf(ConflictException);
       expect(statusOf('visit-1')).toBe(VisitStatus.READY_FOR_REENTRY);
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
     });
 
     it.each([VisitStatus.READY_FOR_REENTRY, VisitStatus.COMPLETED])(
@@ -1272,7 +1308,143 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
 
       expect(error).toBeInstanceOf(ConflictException);
       expect(error).not.toBeInstanceOf(VisitExitAlreadyRegisteredException);
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('cancel: aviso visit.cancelled', () => {
+    it('avisa al anfitrión y a portería, sin avisarle a quien canceló', async () => {
+      seed(makeVisit({ status: VisitStatus.PENDING }));
+
+      await service.cancel('visit-1', 'host-1');
+
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      const [input] = notificationsService.notify.mock.calls[0];
+      expect(input.eventKey).toBe('visit.cancelled');
+      expect(input.recipients).toEqual({
+        organizationId: ORG,
+        hostId: 'host-1',
+        excludeUserIds: ['host-1'],
+      });
+      expect(input.title).toBe('Visita cancelada');
+      expect(input.message).toContain('Visitante Test');
+    });
+
+    it('cancelada por otra persona (portería): excluye a esa persona, el anfitrión sí recibe', async () => {
+      seed(makeVisit({ status: VisitStatus.PENDING }));
+
+      await service.cancel('visit-1', 'conserje-1');
+
+      const [input] = notificationsService.notify.mock.calls[0];
+      expect(input.recipients.hostId).toBe('host-1');
+      expect(input.recipients.excludeUserIds).toEqual(['conserje-1']);
+    });
+
+    describe('unidad (casa) en el aviso: portería necesita saber a cuál corresponde', () => {
+      const withUnit = (identifier: string | null) => {
+        const chain: unknown = new Proxy(
+          {},
+          {
+            get: (_target, property: string) =>
+              property === 'getRawOne'
+                ? () => Promise.resolve(identifier ? { identifier } : undefined)
+                : () => chain,
+          },
+        );
+        (
+          visitRepository.manager as unknown as {
+            createQueryBuilder: jest.Mock;
+          }
+        ).createQueryBuilder = jest.fn(() => chain);
+      };
+
+      it('la unidad del anfitrión va en el texto y en los datos', async () => {
+        withUnit('A-303');
+        seed(makeVisit({ status: VisitStatus.PENDING }));
+
+        await service.cancel('visit-1', 'conserje-1');
+
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.message).toContain('Visitante Test');
+        expect(input.message).toContain('Unidad A-303.');
+        expect(input.data).toMatchObject({
+          visitId: 'visit-1',
+          unitIdentifier: 'A-303',
+        });
+      });
+
+      it('sin unidad conocida el aviso sale igual, sin la frase', async () => {
+        withUnit(null);
+        seed(makeVisit({ status: VisitStatus.PENDING }));
+
+        await service.cancel('visit-1', 'conserje-1');
+
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.message).not.toContain('Unidad');
+        expect(input.data).not.toHaveProperty('unitIdentifier');
+      });
+
+      it('si la consulta de la unidad falla, el aviso igual se envía', async () => {
+        (
+          visitRepository.manager as unknown as {
+            createQueryBuilder: jest.Mock;
+          }
+        ).createQueryBuilder = jest.fn(() => {
+          throw new Error('db caída');
+        });
+        seed(makeVisit({ status: VisitStatus.PENDING }));
+
+        await service.cancel('visit-1', 'conserje-1');
+
+        expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      });
+
+      it('los avisos de visita que NO van a portería no llevan unidad ni consultan', async () => {
+        const lookup = jest.fn();
+        (
+          visitRepository.manager as unknown as {
+            createQueryBuilder: jest.Mock;
+          }
+        ).createQueryBuilder = lookup;
+        seed(
+          makeVisit({ status: VisitStatus.ACTIVE, usedCount: 1, maxUses: 1 }),
+        );
+
+        await service.checkOut('visit-1');
+
+        expect(lookup).not.toHaveBeenCalled();
+      });
+
+      it('al rechazar la solicitud del citófono usa la unidad de quien la rechazó (la solicitud aún no tiene anfitrión)', async () => {
+        withUnit('B-12');
+        seed(makeVisit());
+
+        await service.deny('visit-1', SCOPE, {
+          respondedById: 'resident-1',
+        });
+
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.message).toContain('Unidad B-12.');
+      });
+    });
+
+    it('un cancel que falla (409) no avisa nada', async () => {
+      seed(makeVisit({ status: VisitStatus.ACTIVE, usedCount: 1 }));
+
+      await expect(service.cancel('visit-1', 'host-1')).rejects.toThrow(
+        ConflictException,
+      );
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+
+    it('un fallo del aviso no deshace la cancelación', async () => {
+      seed(makeVisit({ status: VisitStatus.PENDING }));
+      notificationsService.notify.mockRejectedValue(new Error('cae el aviso'));
+
+      await expect(service.cancel('visit-1', 'host-1')).resolves.toEqual(
+        expect.objectContaining({ status: VisitStatus.CANCELLED }),
+      );
+      expect(statusOf('visit-1')).toBe(VisitStatus.CANCELLED);
     });
   });
 
@@ -1623,7 +1795,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         );
 
         await service.update('visit-1', {
-          maxUses: null as unknown as number,
+          maxUses: null,
         });
 
         expect(rows.get('visit-1')?.maxUses).toBeNull();
@@ -2126,7 +2298,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         service.approve('visit-1', SCOPE, RESPONDER),
       ).rejects.toThrow('lectura falló');
       expect(failedInTransaction).toBe(true);
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('findResolution: estado y quién respondió, acotado al tenant', async () => {
@@ -2199,7 +2371,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
 
   describe('notificaciones best-effort (QA M2 / seguridad B3)', () => {
     beforeEach(() => {
-      notificationsService.create.mockRejectedValue(new Error('smtp caído'));
+      notificationsService.notify.mockRejectedValue(new Error('smtp caído'));
     });
 
     it('approve: la aprobación se confirma aunque falle la notificación', async () => {
@@ -2259,7 +2431,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         expect.objectContaining({ valid: false, message: 'Visita expirada' }),
       );
       expect(statusOf('visit-1')).toBe(VisitStatus.EXPIRED);
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -2282,14 +2454,21 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       warn.mockRestore();
     });
 
+    /**
+     * Sin anfitrión activo el aviso se pide SIN `hostId`: la tubería no le
+     * resuelve a nadie de su familia (los eventos solo de anfitrión no llegan
+     * a nadie; los que también van a portería, sí).
+     */
     function expectNotificationSkipped(): void {
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      for (const [notice] of notificationsService.notify.mock.calls) {
+        expect(notice.recipients.hostId).toBeNull();
+      }
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining('sin anfitrión activo'),
       );
     }
 
-    it('checkIn: la entrada queda registrada, sin excepción ni notificación', async () => {
+    it('checkIn: la entrada queda registrada, sin excepción ni aviso al anfitrión', async () => {
       seed(makeVisit({ status: VisitStatus.PENDING, host: disabledHost }));
 
       await expect(service.checkIn('visit-1')).resolves.toEqual(
@@ -2299,7 +2478,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expectNotificationSkipped();
     });
 
-    it('checkOut: la salida queda registrada, sin excepción ni notificación', async () => {
+    it('checkOut: la salida queda registrada, sin excepción ni aviso al anfitrión', async () => {
       seed(
         makeVisit({
           status: VisitStatus.ACTIVE,
@@ -2316,7 +2495,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expectNotificationSkipped();
     });
 
-    it('markExpired: queda EXPIRED, sin excepción ni notificación', async () => {
+    it('markExpired: queda EXPIRED, sin excepción ni aviso al anfitrión', async () => {
       seed(
         makeVisit({
           status: VisitStatus.PENDING,
@@ -2333,7 +2512,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expectNotificationSkipped();
     });
 
-    it('approve: la aprobación queda hecha, sin excepción ni notificación', async () => {
+    it('approve: la aprobación queda hecha, sin excepción ni aviso al anfitrión', async () => {
       seed(makeVisit({ host: disabledHost }));
 
       await expect(

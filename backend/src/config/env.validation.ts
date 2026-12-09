@@ -608,6 +608,63 @@ const httpUrl = (name: string) =>
       { message: `${name} debe ser una URL http(s) válida` },
     );
 
+/**
+ * VAPID (avisos con la app cerrada, Web Push): claves de un par ECDSA P-256 en
+ * base64url sin relleno (generadas con `npm run vapid:generate`). La pública
+ * mide 65 bytes (87 caracteres) y la privada 32 bytes (43). Los mensajes nunca
+ * incluyen el valor: la privada es un secreto.
+ */
+const VAPID_PUBLIC_KEY_PATTERN = /^[A-Za-z0-9_-]{87}$/;
+const VAPID_PRIVATE_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const VAPID_SUBJECT_MESSAGE =
+  'debe ser un mailto: con un correo (mailto:avisos@tu-dominio.cl) o una URL https pública';
+const MAILTO_PATTERN = /^mailto:[^\s@:]{1,64}@[^\s@:]{1,190}\.[^\s@:]{1,20}$/;
+
+function vapidSubjectIssue(value: string): string | null {
+  if (value.length > 255) {
+    return VAPID_SUBJECT_MESSAGE;
+  }
+  if (value.startsWith('mailto:')) {
+    return MAILTO_PATTERN.test(value) ? null : VAPID_SUBJECT_MESSAGE;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return VAPID_SUBJECT_MESSAGE;
+  }
+  const host = url.hostname.toLowerCase();
+  const isLocal =
+    host === 'localhost' || host.endsWith('.localhost') || isIP(host) !== 0;
+  return url.protocol === 'https:' && !isLocal && url.username === ''
+    ? null
+    : VAPID_SUBJECT_MESSAGE;
+}
+
+const vapidPublicKey = z.string().trim().regex(VAPID_PUBLIC_KEY_PATTERN, {
+  message:
+    'debe ser una clave pública VAPID en base64url de 87 caracteres (genérala con "npm run vapid:generate")',
+});
+const vapidPrivateKey = z.string().trim().regex(VAPID_PRIVATE_KEY_PATTERN, {
+  message:
+    'debe ser una clave privada VAPID en base64url de 43 caracteres (genérala con "npm run vapid:generate")',
+});
+const vapidSubject = z
+  .string()
+  .trim()
+  .superRefine((value, ctx) => {
+    const issue = vapidSubjectIssue(value);
+    if (issue) {
+      ctx.addIssue({ code: 'custom', message: issue });
+    }
+  });
+
+const VAPID_VARIABLES = [
+  'VAPID_PUBLIC_KEY',
+  'VAPID_PRIVATE_KEY',
+  'VAPID_SUBJECT',
+] as const;
+
 const envFieldsSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).optional(),
 
@@ -785,6 +842,13 @@ const envFieldsSchema = z.object({
   // de acceso). Apagado por defecto; ver common/services/sms.service.ts.
   VISITOR_QR_SMS_ENABLED: optionalNonBlank(booleanString),
 
+  // Avisos con la app cerrada (Web Push con VAPID, sin Firebase). Las tres van
+  // juntas; sin ellas el canal queda DESACTIVADO (los avisos siguen llegando
+  // dentro de Vigilia). Ver notifications/README.md.
+  VAPID_PUBLIC_KEY: optionalNonBlank(vapidPublicKey),
+  VAPID_PRIVATE_KEY: optionalNonBlank(vapidPrivateKey),
+  VAPID_SUBJECT: optionalNonBlank(vapidSubject),
+
   // Retención (Fase 4 · P7.R): barrido diario de RetentionService.
   RETENTION_ENABLED: optionalNonBlank(booleanString),
   RETENTION_DRY_RUN: optionalNonBlank(booleanString),
@@ -871,6 +935,20 @@ export const envSchema = envFieldsSchema.superRefine((env, ctx) => {
       message:
         'debe ser https:// en producción (cada request lleva las credenciales de R2)',
     });
+  }
+  // VAPID: las tres o ninguna (una clave sin su par rompería el envío en silencio).
+  const missingVapid = VAPID_VARIABLES.filter(
+    (name) => env[name] === undefined,
+  );
+  if (missingVapid.length > 0 && missingVapid.length < VAPID_VARIABLES.length) {
+    for (const name of missingVapid) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [name],
+        message:
+          'es obligatoria cuando se define otra variable VAPID (las tres VAPID_* van juntas; sin ellas los avisos con la app cerrada quedan desactivados)',
+      });
+    }
   }
   if (env.WORKER_MANAGER_URL && !env.WORKER_MANAGER_SECRET) {
     ctx.addIssue({

@@ -69,7 +69,7 @@ function recordingQb(): RecordingQb {
     addSelectCalls: [],
     joins: [],
   };
-  for (const method of ['orderBy', 'take', 'update', 'set']) {
+  for (const method of ['orderBy', 'take', 'update', 'set', 'returning']) {
     qb[method] = jest.fn(() => qb);
   }
   for (const join of ['leftJoin', 'leftJoinAndSelect']) {
@@ -139,7 +139,10 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
       attemptsRepo as unknown as Repository<AccessAttempt>,
       {} as Repository<Camera>,
       vehiclesService as unknown as VehiclesService,
-      {} as NotificationsService,
+      {
+        notify: jest.fn().mockResolvedValue([]),
+        resolveByRef: jest.fn().mockResolvedValue(1),
+      } as unknown as NotificationsService,
       usersService as unknown as UsersService,
       {} as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
@@ -640,7 +643,10 @@ describe('DetectionsService — SQL del claim de respond (P5.C)', () => {
       dataSource.getRepository(AccessAttempt),
       {} as Repository<Camera>,
       {} as VehiclesService,
-      {} as NotificationsService,
+      {
+        notify: jest.fn().mockResolvedValue([]),
+        resolveByRef: jest.fn().mockResolvedValue(1),
+      } as unknown as NotificationsService,
       {} as UsersService,
       {} as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,

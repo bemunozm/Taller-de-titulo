@@ -22,11 +22,7 @@ import {
   type TenantScopeOptions,
 } from '../../visits/visits.service';
 import { NotificationsService } from '../../notifications/notifications.service';
-import {
-  NotificationPriority,
-  NotificationType,
-  type Notification,
-} from '../../notifications/entities/notification.entity';
+import { maskPlate } from '../../common/privacy/pii-mask';
 import { NotificationsGateway } from '../../notifications/notifications.gateway';
 import {
   VisitType,
@@ -53,7 +49,10 @@ import {
   type HouseContext,
 } from '../house-context';
 import type { TenantScope } from '../../common/tenant/tenant-context.types';
-import { parseVisitConciergeValidityHours } from '../../config/env.validation';
+import {
+  parseVisitApprovalTtlMinutes,
+  parseVisitConciergeValidityHours,
+} from '../../config/env.validation';
 import {
   formatRut,
   isValidChileanPhone,
@@ -65,6 +64,7 @@ import {
   normalizeChileanPlate,
 } from '../../common/utils/chilean-format.util';
 import { isInTenantScope } from '../../common/tenant/tenant-context.util';
+import { findUnitIdentifierOfUsers } from '../../units/unit-identifier.lookup';
 
 /**
  * Origen de una sesión, resuelto por el controller a partir de
@@ -179,6 +179,27 @@ export interface SessionStatusResult {
   entryRegistered: boolean | null;
 }
 
+/**
+ * Lo que ve el residente (o quien gestiona la conserjería) al abrir el aviso
+ * "Llaman del citófono": quién es el visitante y su patente. NUNCA lleva RUT
+ * ni teléfono ni el motivo (no se mostraban y no se exponen).
+ */
+export interface ConciergeRequestDetail {
+  sessionId: string;
+  visitId: string;
+  /** `true` mientras la solicitud espera respuesta y no ha vencido. */
+  awaitingResponse: boolean;
+  visitorName: string;
+  /** Patente completa que declaró el visitante; `null` si no dio una. */
+  plate: string | null;
+  /** Unidad (casa) a la que se llamó; `null` si no se sabe. */
+  unitIdentifier: string | null;
+  requestedAt: string;
+  /** Cuándo vence la solicitud (el mismo instante que el aviso). */
+  expiresAt: string;
+  serverNow: string;
+}
+
 /** Actividad de una sesión (vigente y sin respuesta). */
 interface SessionActivity {
   active: boolean;
@@ -217,24 +238,19 @@ export const REQUEST_ALREADY_AWAITING_MESSAGE =
   'Ya hay una solicitud en espera; usa reenviar_notificacion';
 
 /**
- * Notificación de "visitante en portería" de ESTA sesión que todavía espera
- * respuesta del residente. `Notification.data` es jsonb sin tipo: se lee como
- * `unknown` y se valida antes de comparar.
+ * Hasta cuándo vale el aviso "Llaman del citófono": EXACTAMENTE cuando vence la
+ * solicitud de visita (`ExpirationService` la vence al pasar
+ * `VISIT_APPROVAL_TTL_MINUTES` desde que se creó). Un solo valor para las dos
+ * cosas: si el aviso vencía antes, la tarjeta decía "vencido" con la visita
+ * aún esperando; si después, el residente respondía algo ya vencido.
  */
-function findPendingSessionNotification(
-  notifications: readonly Notification[],
-  sessionId: string,
-): Notification | undefined {
-  return notifications.find((notification) => {
-    const data: unknown = notification.data;
-    return (
-      typeof data === 'object' &&
-      data !== null &&
-      (data as { sessionId?: unknown }).sessionId === sessionId &&
-      notification.requiresAction &&
-      !notification.actionTaken
-    );
-  });
+export function intercomCallExpiresAt(
+  requestCreatedAt: Date | null | undefined,
+  approvalTtlMinutes: number,
+  now: Date = new Date(),
+): Date {
+  const start = requestCreatedAt ?? now;
+  return new Date(start.getTime() + approvalTtlMinutes * 60_000);
 }
 
 @Injectable()
@@ -242,6 +258,8 @@ export class DigitalConciergeService {
   private readonly logger = new Logger(DigitalConciergeService.name);
   /** Validez de la visita que crea el conserje (ms, VISIT_CONCIERGE_VALIDITY_HOURS). */
   private readonly requestValidityMs: number;
+  /** Minutos que vale una solicitud del citófono (VISIT_APPROVAL_TTL_MINUTES). */
+  private readonly visitApprovalTtlMinutes: number;
 
   constructor(
     @InjectRepository(ConciergeSession)
@@ -265,6 +283,9 @@ export class DigitalConciergeService {
       60 *
       60 *
       1000;
+    this.visitApprovalTtlMinutes = parseVisitApprovalTtlMinutes(
+      configService.get<string>('VISIT_APPROVAL_TTL_MINUTES'),
+    );
   }
 
   /**
@@ -357,38 +378,9 @@ export class DigitalConciergeService {
         `Sesión terminada sin respuesta de los residentes. Marcando notificaciones como expiradas...`,
       );
 
-      try {
-        // Marcar notificaciones de TODOS los residentes
-        for (const resident of session.residentsNotified) {
-          const notifications = await this.notificationsService.findAll(
-            {
-              read: false,
-            },
-            resident.id,
-          );
-
-          const relevantNotification = findPendingSessionNotification(
-            notifications.notifications,
-            sessionId,
-          );
-
-          if (relevantNotification) {
-            await this.notificationsService.markVisitorActionTaken(
-              relevantNotification.id,
-              false, // No aprobada (sesión terminada sin respuesta)
-              'session_ended', // Razón adicional
-            );
-            this.logger.log(
-              `✅ Notificación ${relevantNotification.id} marcada como expirada para el residente ${resident.id}`,
-            );
-          }
-        }
-      } catch (error) {
-        this.logger.warn(
-          `⚠️ No se pudo marcar las notificaciones como expiradas: ${errorMessage(error)}`,
-        );
-        // No es crítico, continuar
-      }
+      // La solicitud queda resuelta (cancelada) para TODOS los residentes
+      // notificados. Best-effort: `resolveByRef` no lanza.
+      await this.resolveRequestNotifications(session, 'cancelled');
     }
 
     const duration = Math.floor(
@@ -446,43 +438,8 @@ export class DigitalConciergeService {
         // QA B4: la solicitud sin respuesta expira con la sesión.
         await this.expireAwaitingRequest(session, 'timeout de la sesión');
 
-        // Si los residentes no respondieron, marcar las notificaciones como expiradas
-        if (
-          session.residentsNotified &&
-          session.residentsNotified.length > 0 &&
-          session.residentResponse === 'pending'
-        ) {
-          try {
-            for (const resident of session.residentsNotified) {
-              const notifications = await this.notificationsService.findAll(
-                {
-                  read: false,
-                },
-                resident.id,
-              );
-
-              const relevantNotification = findPendingSessionNotification(
-                notifications.notifications,
-                sessionId,
-              );
-
-              if (relevantNotification) {
-                await this.notificationsService.markVisitorActionTaken(
-                  relevantNotification.id,
-                  false,
-                  'session_timeout',
-                );
-                this.logger.log(
-                  `⏱️ Notificación ${relevantNotification.id} marcada como expirada por timeout para el residente ${resident.id}`,
-                );
-              }
-            }
-          } catch (error) {
-            this.logger.warn(
-              `⚠️ No se pudo marcar las notificaciones como expiradas: ${errorMessage(error)}`,
-            );
-          }
-        }
+        // Si los residentes no respondieron, el aviso queda vencido para todos.
+        await this.resolveRequestNotifications(session, 'expired');
 
         return {
           active: false,
@@ -698,7 +655,11 @@ export class DigitalConciergeService {
     if (approvedVisit) {
       this.sendAccessQRInBackground(approvedVisit);
     }
-    await this.markResidentNotificationsProcessed(session, approved);
+    await this.resolveRequestNotifications(
+      session,
+      approved ? 'approved' : 'rejected',
+      responder.userId,
+    );
 
     return {
       success: true,
@@ -799,6 +760,54 @@ export class DigitalConciergeService {
         residentResponse === 'approved'
           ? (session.entryRegistered ?? null)
           : null,
+    };
+  }
+
+  /**
+   * Detalle de la solicitud del citófono para el aviso `intercom.call`
+   * (`GET /concierge/session/:id/request`): nombre del visitante, patente y
+   * unidad. Autoriza igual que responder: residente notificado que sigue
+   * activo en el condominio o quien gestiona la conserjería (si no → 403). Es
+   * de solo lectura (no expira ni cambia nada).
+   */
+  async getRequestDetail(
+    sessionId: string,
+    actor: HumanConciergeActor,
+  ): Promise<ConciergeRequestDetail> {
+    const session = await this.findSessionById(sessionId);
+    if (!(await this.canReadSession(session, actor))) {
+      throw new ForbiddenException(
+        'No estás autorizado para ver esta solicitud de visita',
+      );
+    }
+    const request = session.createdVisit;
+    if (!request) {
+      throw new NotFoundException(
+        'Esta sesión no tiene una solicitud de visita',
+      );
+    }
+    const now = new Date();
+    const expiresAt = intercomCallExpiresAt(
+      request.createdAt,
+      this.visitApprovalTtlMinutes,
+      now,
+    );
+    const unitIdentifier = await findUnitIdentifierOfUsers(
+      this.sessionRepository.manager,
+      (session.residentsNotified ?? []).map((resident) => resident.id),
+    ).catch(() => null);
+    return {
+      sessionId: session.sessionId,
+      visitId: request.id,
+      awaitingResponse:
+        request.status === VisitStatus.AWAITING_APPROVAL &&
+        expiresAt.getTime() > now.getTime(),
+      visitorName: request.visitorName || 'Visitante',
+      plate: request.requestedPlate ?? null,
+      unitIdentifier,
+      requestedAt: request.createdAt.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+      serverNow: now.toISOString(),
     };
   }
 
@@ -1104,42 +1113,27 @@ export class DigitalConciergeService {
   }
 
   /**
-   * Marca como procesadas las notificaciones de "visitante en portería" de
-   * esta sesión para TODOS los residentes notificados. Best-effort.
+   * Resuelve el aviso "Llaman del citófono" (`intercom.call`) de la solicitud
+   * de esta sesión para TODOS los residentes notificados: el primero que
+   * responde gana y el resto lo ve resuelto, con quién y cuándo (antes cada
+   * residente seguía viéndolo pendiente, y si ya lo había abierto la campana no
+   * se encontraba y quedaba "requiere acción"). El vínculo es la visita que se
+   * responde (`session.createdVisit`), no una búsqueda en las bandejas.
+   * Best-effort: `resolveByRef` no lanza.
    */
-  private async markResidentNotificationsProcessed(
+  private async resolveRequestNotifications(
     session: ConciergeSession,
-    approved: boolean,
+    resolution: 'approved' | 'rejected' | 'expired' | 'cancelled',
+    resolvedById?: string,
   ): Promise<void> {
-    try {
-      for (const resident of session.residentsNotified ?? []) {
-        const notifications = await this.notificationsService.findAll(
-          {
-            read: false,
-          },
-          resident.id,
-        );
-
-        const relevantNotification = findPendingSessionNotification(
-          notifications.notifications,
-          session.sessionId,
-        );
-
-        if (relevantNotification) {
-          await this.notificationsService.markVisitorActionTaken(
-            relevantNotification.id,
-            approved,
-          );
-          this.logger.log(
-            `Notificación ${relevantNotification.id} marcada como procesada para el residente ${resident.id}`,
-          );
-        }
-      }
-    } catch (error) {
-      this.logger.warn(
-        `No se pudo marcar las notificaciones como procesadas: ${errorMessage(error)}`,
-      );
+    const requestId = session.createdVisit?.id;
+    if (!requestId) {
+      return;
     }
+    await this.notificationsService.resolveByRef(
+      { type: 'concierge-request', id: requestId },
+      { resolution, resolvedById: resolvedById ?? null },
+    );
   }
 
   /**
@@ -1187,17 +1181,22 @@ export class DigitalConciergeService {
       return;
     }
     try {
-      await this.notificationsService.notifyByRoleForOrganization(
-        'Conserje',
-        session.organizationId,
-        NotificationType.SYSTEM_ALERT,
-        alert.title,
-        alert.message,
-        {
-          priority: NotificationPriority.HIGH,
-          data: { visitId, sessionId: session.sessionId },
+      // Portería necesita saber a qué casa va el visitante (solo dentro de Vigilia).
+      const unit = await findUnitIdentifierOfUsers(
+        this.sessionRepository.manager,
+        (session.residentsNotified ?? []).map((resident) => resident.id),
+      ).catch(() => null);
+      await this.notificationsService.notify({
+        eventKey: 'gate.not-opened',
+        recipients: { organizationId: session.organizationId },
+        title: alert.title,
+        message: unit ? `${alert.message} Unidad ${unit}.` : alert.message,
+        data: {
+          visitId,
+          sessionId: session.sessionId,
+          ...(unit ? { unitIdentifier: unit } : {}),
         },
-      );
+      });
     } catch (error) {
       this.logger.warn(
         `No se pudo alertar a los conserjes por la visita ${visitId}: ${errorMessage(error)}`,
@@ -1546,21 +1545,17 @@ export class DigitalConciergeService {
         `Visita ${visit.id} creada en estado AWAITING_APPROVAL (host temporal ${temporaryHost.id})`,
       );
 
-      // NUEVO: Enviar notificación a TODOS los residentes de la familia, con
-      // los datos de la SOLICITUD (lo que el residente aprueba), no de la
-      // sesión.
-      const notifications = await Promise.all(
-        validResidents.map((resident) =>
-          this.notificationsService.notifyVisitorArrival(
-            resident.id,
-            { sessionId: session.sessionId, visitId: visit.id },
-            this.requestNotificationData(visit),
-          ),
-        ),
+      // Aviso que PIDE RESPUESTA a TODOS los residentes elegidos, con los
+      // datos de la SOLICITUD (lo que el residente aprueba), no de la sesión.
+      const notifications = await this.sendIntercomCall(
+        organizationId,
+        validResidents.map((resident) => resident.id),
+        session.sessionId,
+        visit,
       );
 
       this.logger.log(
-        `📬 ${notifications.length} notificaciones creadas para todos los miembros de la familia`,
+        `📬 ${notifications} avisos creados para los residentes de la familia`,
       );
 
       return {
@@ -1609,24 +1604,43 @@ export class DigitalConciergeService {
   }
 
   /**
-   * Datos del visitante que ve el residente en la notificación: los de la
-   * SOLICITUD (`requestedPlate` es la patente que `approve` asocia), nunca
-   * los de la sesión, que el agente puede seguir editando (seguridad M2).
+   * Crea el aviso "Llaman del citófono" (`intercom.call`, pide respuesta) a los
+   * residentes indicados y devuelve cuántos avisos se crearon. Usa los datos
+   * de la SOLICITUD (`requestedPlate` es la patente que `approve` asocia),
+   * nunca los de la sesión, que el agente puede seguir editando (seguridad
+   * M2). Sin RUT ni teléfono del visitante y con la patente enmascarada: el
+   * detalle lo obtiene el residente por id al abrir el aviso.
    */
-  private requestNotificationData(visit: Visit): {
-    name: string;
-    rut?: string;
-    phone?: string;
-    plate?: string;
-    reason?: string;
-  } {
-    return {
-      name: visit.visitorName || 'Visitante',
-      rut: visit.visitorRut ?? undefined,
-      phone: visit.visitorPhone ?? undefined,
-      plate: visit.requestedPlate ?? undefined,
-      reason: visit.reason ?? undefined,
-    };
+  private async sendIntercomCall(
+    organizationId: string,
+    residentIds: readonly string[],
+    sessionId: string,
+    request: Visit,
+  ): Promise<number> {
+    const visitorName = request.visitorName || 'Visitante';
+    const plate = request.requestedPlate
+      ? maskPlate(request.requestedPlate)
+      : null;
+    const created = await this.notificationsService.notify({
+      eventKey: 'intercom.call',
+      recipients: { organizationId, userIds: residentIds },
+      title: 'Visitante en portería',
+      message: `${visitorName} está esperando en la entrada${plate ? ` (patente ${plate})` : ''}.`,
+      data: {
+        sessionId,
+        visitId: request.id,
+        visitor: { name: visitorName, ...(plate ? { plate } : {}) },
+      },
+      routeParams: { sessionId },
+      response: {
+        expiresAt: intercomCallExpiresAt(
+          request.createdAt,
+          this.visitApprovalTtlMinutes,
+        ),
+        ref: { type: 'concierge-request', id: request.id },
+      },
+    });
+    return created.length;
   }
 
   /**
@@ -1659,14 +1673,15 @@ export class DigitalConciergeService {
     }
 
     try {
-      await Promise.all(
-        session.residentsNotified.map((resident) =>
-          this.notificationsService.notifyVisitorArrival(
-            resident.id,
-            { sessionId: session.sessionId, visitId: request.id },
-            this.requestNotificationData(request),
-          ),
-        ),
+      const organizationId = session.organizationId;
+      if (!organizationId) {
+        throw new Error('La sesión no tiene condominio');
+      }
+      await this.sendIntercomCall(
+        organizationId,
+        session.residentsNotified.map((resident) => resident.id),
+        session.sessionId,
+        request,
       );
 
       this.logger.log(

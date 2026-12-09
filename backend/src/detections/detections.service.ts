@@ -10,7 +10,7 @@ import {
   type OnModuleDestroy,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { hasActiveVisitHost } from '../visits/visit-host';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, type SelectQueryBuilder } from 'typeorm';
@@ -31,10 +31,6 @@ import { VisitsService } from '../visits/visits.service';
 import { User } from '../users/entities/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UsersService } from '../users/users.service';
-import {
-  NotificationType,
-  NotificationPriority,
-} from '../notifications/entities/notification.entity';
 import { HubGateway } from '../hub/hub.gateway';
 import {
   DoorOpenAuditor,
@@ -70,6 +66,10 @@ import { VisitEntryAlreadyRegisteredException } from '../visits/visit-entry-alre
 import { VisitExitAlreadyRegisteredException } from '../visits/visit-exit-already-registered.exception';
 import { errorMessage } from '../common/utils/error-message.util';
 import { maskPlate } from '../common/privacy/pii-mask';
+import {
+  expirePendingAttempts,
+  fireAndForgetPendingAttemptsExpired,
+} from './pending-attempt-expiry';
 import { parseVisitExitCooldownMinutes } from '../config/env.validation';
 import {
   DUPLICATE_ACCESS_DECISION,
@@ -93,6 +93,28 @@ import {
   readDirection,
   verifyReadingSource,
 } from './vehicle-passage-direction';
+
+/** Un solo aviso por vehículo de residente sin propietario cada 24 h (no en cada pasada). */
+const RESIDENT_WITHOUT_OWNER_DEDUPE_SECONDS = 24 * 60 * 60;
+
+/**
+ * Una misma patente no autorizada frente a la misma cámara y en el mismo
+ * sentido es UN aviso por ventana (el LPR la lee muchas veces).
+ */
+export const UNAUTHORIZED_DEDUPE_SECONDS = 120;
+
+/** Clave de dedupe de `vehicle.unauthorized`: cámara + hash de la patente (nunca la patente) + sentido. */
+export function unauthorizedDedupeKey(
+  cameraId: string | null,
+  plate: string,
+  isExit: boolean,
+): string {
+  const plateHash = createHash('sha256')
+    .update(plate.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+    .digest('hex')
+    .slice(0, 24);
+  return `unauthorized:${cameraId ?? 'sin-camara'}:${isExit ? 'out' : 'in'}:${plateHash}`;
+}
 
 /** Usuario de la sesión que responde una detección pendiente. */
 export interface PendingDetectionResponder {
@@ -723,9 +745,18 @@ export class DetectionsService implements OnModuleDestroy {
         // propietario sigue siendo miembro ACTIVO del condominio de la
         // cámara. Sin propietario, propietario deshabilitado o que dejó el
         // condominio -> lo decide el conserje (el portón no abre solo).
-        return await pending(
+        const escalated = await pending(
           'Vehículo de residente sin propietario activo en el condominio - requiere aprobación',
         );
+        // No es un "no autorizado": el vehículo SÍ es de un residente, lo que
+        // falló es que su propietario ya no está activo. Se avisa aparte a
+        // administración (portería ya recibe la espera de aprobación).
+        await this.notifyResidentWithoutOwner(
+          vehicle,
+          cameraOrganizationId,
+          escalated.attempt?.id,
+        );
+        return escalated;
       }
       if (accessRule === 'allow') {
         // Vehículo con nivel de acceso de residente y propietario activo
@@ -891,11 +922,13 @@ export class DetectionsService implements OnModuleDestroy {
       await this.sendDetectionNotifications(
         dto.plate,
         decision,
-        reason,
         isExit,
         residente,
         vehicle,
         saved.organizationId,
+        savedAtt.id,
+        saved.id,
+        saved.cameraId,
       );
     }
 
@@ -1145,9 +1178,10 @@ export class DetectionsService implements OnModuleDestroy {
   }
 
   /**
-   * Aviso a los conserjes del condominio de que una patente autorizada NO abrió
-   * el portón. No hay un evento propio en el feed de seguridad en tiempo real
-   * (`sendToOrganizationSecurity`), así que va por una notificación normal.
+   * Aviso al personal de portería del condominio de que una patente autorizada
+   * NO abrió el portón (evento `gate.not-opened`). No hay un evento propio en
+   * el feed de seguridad en tiempo real (`sendToOrganizationSecurity`), así que
+   * va por la tubería de avisos.
    */
   private async notifyGateOpenCancelled(
     organizationId: string | null,
@@ -1155,17 +1189,47 @@ export class DetectionsService implements OnModuleDestroy {
     reason: string,
   ): Promise<void> {
     try {
-      await this.notificationsService.notifyByRoleForOrganization(
-        'Conserje',
-        organizationId,
-        NotificationType.SYSTEM_ALERT,
-        'Apertura automática del portón no realizada',
-        `El vehículo con patente ${plate} estaba autorizado, pero el portón no se abrió. ${reason}.`,
-        { priority: NotificationPriority.HIGH },
-      );
+      await this.notificationsService.notify({
+        eventKey: 'gate.not-opened',
+        recipients: { organizationId },
+        title: 'Apertura automática del portón no realizada',
+        message: `El vehículo con patente ${maskPlate(plate)} estaba autorizado, pero el portón no se abrió. ${reason}.`,
+      });
     } catch (error) {
       this.logger.error(
-        `No se pudo avisar a los conserjes de la apertura no realizada: ${errorMessage(error)}`,
+        `No se pudo avisar a portería de la apertura no realizada: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Avisa `vehicle.resident-without-owner` a administración. Como mucho UNO por
+   * vehículo cada 24 h (`dedupe`), para que no avise en cada pasada del mismo
+   * auto. Nunca lanza: la decisión de acceso ya está tomada.
+   */
+  private async notifyResidentWithoutOwner(
+    vehicle: Vehicle,
+    organizationId: string,
+    attemptId: string | undefined,
+  ): Promise<void> {
+    try {
+      await this.notificationsService.notify({
+        eventKey: 'vehicle.resident-without-owner',
+        recipients: { organizationId },
+        message: `El vehículo con patente ${maskPlate(vehicle.plate)} figura como de un residente, pero su propietario ya no está activo en el condominio. Revisa a quién pertenece.`,
+        data: {
+          vehicleId: vehicle.id,
+          plate: maskPlate(vehicle.plate),
+          ...(attemptId ? { attemptId } : {}),
+        },
+        dedupe: {
+          key: `resident-without-owner:${vehicle.id}`,
+          windowSeconds: RESIDENT_WITHOUT_OWNER_DEDUPE_SECONDS,
+        },
+      });
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo avisar el vehículo sin propietario ${vehicle.id}: ${errorMessage(error)}`,
       );
     }
   }
@@ -1702,97 +1766,88 @@ export class DetectionsService implements OnModuleDestroy {
   }
 
   /**
-   * Enviar notificaciones de detección según el tipo de vehículo
-   * - Si es un vehículo de visita: notificar a la familia y al conserje
-   * - Cualquier otra detección: notificar solo al conserje
+   * Avisos de una lectura de patente ya decidida:
+   *  - vehículo de visita con anfitrión: aviso al anfitrión
+   *    (`visit.vehicle-detected`);
+   *  - lectura permitida: `plate.read-allowed` al personal de portería
+   *    (viene APAGADO de fábrica: cada quien lo enciende);
+   *  - cualquier otra decisión: `vehicle.unauthorized` a portería y
+   *    administración.
    *
-   * Fix cross-tenant (mismo leak que `createPendingDetectionForConcierge`,
-   * cerrado en el mismo follow-up): notificar a los conserjes vía
-   * `notifyByRoleForOrganization` (filtra por la tabla `member`) en vez de
-   * `notifyByRole`, que ignora la organización y llegaba a los conserjes de
-   * TODOS los condominios en CADA detección de patente (no solo las
-   * pendientes). El aviso directo al host (`notificationsService.create` más
-   * abajo) no necesita este scoping: va a un `recipientId` puntual ya
-   * resuelto (el residente/host de la visita), no es un broadcast por rol.
+   * Los destinatarios los resuelve la tubería por permiso y SIEMPRE dentro del
+   * condominio de la cámara (cámara legacy sin condominio: no se avisa a
+   * nadie, fail-closed). El texto lleva la patente enmascarada y no repite el
+   * `reason` (puede traer el nombre del visitante): el detalle se ve en la
+   * trazabilidad del intento.
    */
   private async sendDetectionNotifications(
     plate: string,
     decision: string,
-    reason: string,
     isExit: boolean,
     residente: User | null,
     vehicle: Vehicle | null,
     organizationId: string | null,
+    attemptId: string,
+    detectionId: string,
+    cameraId: string | null,
   ) {
     try {
       const action = isExit ? 'salida' : 'entrada';
-      const actionCapitalized = isExit ? 'Salida' : 'Entrada';
-
-      // Determinar el tipo de notificación según la decisión
-      const notificationType =
-        decision === 'Permitido'
-          ? NotificationType.VEHICLE_DETECTED
-          : NotificationType.UNKNOWN_VEHICLE;
-
-      // Prioridad alta para accesos denegados, normal para permitidos
-      const priority =
-        decision === 'Permitido'
-          ? NotificationPriority.NORMAL
-          : NotificationPriority.HIGH;
+      const allowed = decision === 'Permitido';
+      const maskedPlate = maskPlate(plate);
 
       // Si el vehículo es de visitante y hay un residente (host) asociado
       // (P5.C: por su nivel de acceso; la carrocería no dice si es de visita)
       if (vehicle?.accessLevel === VehicleAccessLevel.VISITOR && residente) {
-        // Notificar solo al host (creador de la visita) — recipientId puntual,
-        // no un broadcast por rol, no requiere scoping por organización.
-        await this.notificationsService.create({
-          recipientId: residente.id,
-          type: notificationType,
-          title: `${actionCapitalized} de Visita Detectada`,
-          message: `Se detectó la ${action} del vehículo de visita con patente ${plate}. ${reason}`,
-          priority,
-          data: {
-            plate,
-            decision,
-            reason,
-            isExit,
-            detectionType: 'visit',
-          },
+        await this.notificationsService.notify({
+          eventKey: 'visit.vehicle-detected',
+          recipients: { organizationId, hostId: residente.id },
+          title: `${isExit ? 'Salida' : 'Entrada'} de tu visita detectada`,
+          message: `Se detectó la ${action} del vehículo de tu visita (patente ${maskedPlate}). ${allowed ? 'Se permitió el acceso.' : 'No se permitió el acceso.'}`,
+          data: { attemptId, detectionId, decision, isExit },
         });
-
         this.logger.log(
-          `Notificación de visita enviada al host para patente ${maskPlate(plate)}`,
+          `Aviso de visita enviado al host para patente ${maskedPlate}`,
         );
       }
 
-      // Notificar a los conserjes del MISMO condominio que la detección.
-      // Fail-closed en cámaras legacy sin organización asignada
-      // (organizationId === null, pre-tarea #19): en vez de dejar que
-      // `notifyByRoleForOrganization` compare "null === null" (que en teoría
-      // podría calzar con un conserje sin membresía registrada), se opta
-      // explícitamente por NO notificar a nadie — preferible a arriesgar un
-      // broadcast o un match accidental cross-tenant.
+      // Cámara legacy sin condominio (pre-tarea #19): no se avisa a nadie.
       if (organizationId === null) {
         this.logger.warn(
-          `Detección de patente ${maskPlate(plate)} sin organizationId (cámara legacy) — no se notifica a conserjes (fail-closed)`,
+          `Detección de patente ${maskedPlate} sin organizationId (cámara legacy) — no se avisa a portería (fail-closed)`,
         );
-      } else {
-        await this.notificationsService.notifyByRoleForOrganization(
-          'Conserje',
-          organizationId,
-          notificationType,
-          `Detección de Vehículo - ${actionCapitalized}`,
-          `Se detectó la ${action} del vehículo con patente ${plate}. Decisión: ${decision}. ${reason}`,
-          { priority },
-        );
-
-        this.logger.log(
-          `Notificación enviada a conserjes para detección ${maskPlate(plate)}`,
-        );
+        return;
       }
+
+      await this.notificationsService.notify({
+        eventKey: allowed ? 'plate.read-allowed' : 'vehicle.unauthorized',
+        recipients: { organizationId },
+        title: allowed
+          ? `Patente leída: ${isExit ? 'salida' : 'entrada'} permitida`
+          : `Vehículo no autorizado: ${action}`,
+        message: allowed
+          ? `Se leyó la patente ${maskedPlate} en la ${action}: acceso permitido.`
+          : `Un vehículo con patente ${maskedPlate} intentó la ${action} y no fue autorizado.`,
+        data: { attemptId, detectionId, decision, isExit },
+        routeParams: { attemptId },
+        // Un vehículo no autorizado frente a la cámara se lee muchas veces:
+        // misma patente + misma cámara (+ dirección) dentro de la ventana es
+        // UN aviso. La clave lleva un hash de la patente, nunca la patente.
+        ...(allowed
+          ? {}
+          : {
+              dedupe: {
+                key: unauthorizedDedupeKey(cameraId, plate, isExit),
+                windowSeconds: UNAUTHORIZED_DEDUPE_SECONDS,
+              },
+            }),
+      });
+      this.logger.log(
+        `Aviso enviado a portería por la detección ${maskedPlate}`,
+      );
     } catch (error) {
       this.logger.error(
-        `Error al enviar notificaciones de detección: ${errorMessage(error)}`,
+        `Error al enviar avisos de detección: ${errorMessage(error)}`,
         error instanceof Error ? error.stack : undefined,
       );
       // No lanzar el error para no interrumpir el flujo de detección
@@ -1857,39 +1912,36 @@ export class DetectionsService implements OnModuleDestroy {
       );
     }
 
-    // Fix cross-tenant (follow-up post-auditoría Fase 0/1): notificar SOLO a
-    // los conserjes del condominio de la detección (vía `notifyByRoleForOrganization`,
-    // que filtra por la tabla `member`) — antes se usaba `notifyByRole`, que
-    // notifica a TODOS los conserjes de la plataforma sin importar su
-    // organización, filtrando conserjes de otros condominios con la
-    // detección pendiente de otro.
-    const notifications =
-      await this.notificationsService.notifyByRoleForOrganization(
-        'Conserje',
-        detection.organizationId,
-        NotificationType.UNKNOWN_VEHICLE,
-        'Vehículo No Reconocido - Requiere Aprobación',
-        `Se detectó el vehículo con patente ${detection.plate}. ${reason}. Por favor, revisa y toma una decisión.`,
-        {
-          priority: NotificationPriority.HIGH,
-          data: {
-            attemptId: savedAttempt.id,
-            detectionId: detection.id,
-            plate: detection.plate,
-            reason,
-            expiresAt: expiresAt.toISOString(),
-            // Camera whose reading asked for the approval (the deciding one).
-            cameraId: camera.id,
-            cameraName: camera.name ?? null,
-            // Sin ruta ni clave: el cuadro se pide con `detectionId` a
-            // `GET /detections/plates/:id/frame` solo si `hasFrame`.
-            hasFrame: Boolean(detection.fullFrameKey),
-            requiresAction: true,
-          },
-        },
-      );
+    // Aviso que PIDE RESPUESTA (`vehicle.pending`) al personal de portería del
+    // condominio de la detección (por permiso, nunca por nombre de rol; solo
+    // de ese condominio). La espera vence con el intento (`expiresAt`), y
+    // cuando UNO responde (`respondToPendingDetection`) el aviso queda
+    // resuelto para todos. Sin el `reason` (puede traer el nombre del
+    // visitante) ni la patente completa: el detalle se ve por id al abrirlo.
+    const notifications = await this.notificationsService.notify({
+      eventKey: 'vehicle.pending',
+      recipients: { organizationId: detection.organizationId },
+      title: 'Vehículo esperando respuesta',
+      message: `Hay un vehículo con patente ${maskPlate(detection.plate)} esperando en el portón. Revisa y decide si entra.`,
+      data: {
+        attemptId: savedAttempt.id,
+        detectionId: detection.id,
+        plate: maskPlate(detection.plate),
+        // Camera whose reading asked for the approval (the deciding one).
+        cameraId: camera.id,
+        cameraName: camera.name ?? null,
+        // Sin ruta ni clave: el cuadro se pide con `detectionId` a
+        // `GET /detections/plates/:id/frame` solo si `hasFrame`.
+        hasFrame: Boolean(detection.fullFrameKey),
+      },
+      routeParams: { attemptId: savedAttempt.id },
+      response: {
+        expiresAt,
+        ref: { type: 'detection-attempt', id: savedAttempt.id },
+      },
+    });
 
-    // Guardar el ID de la notificación (tomamos la primera ya que notifyByRole devuelve array)
+    // Guardar el ID de la notificación (tomamos la primera: hay una por destinatario)
     if (notifications && notifications.length > 0) {
       savedAttempt.notificationId = notifications[0].id;
       await this.attemptsRepo.save(savedAttempt);
@@ -1987,6 +2039,19 @@ export class DetectionsService implements OnModuleDestroy {
     attempt.respondedBy = { id: responder.id, name: responder.name } as User;
     attempt.respondedAt = respondedAt;
 
+    // ORDEN: la decisión ya está guardada (el claim de arriba es el UPDATE que
+    // la persiste, y solo llega acá quien lo ganó) y RECIÉN ahora se resuelven
+    // los avisos. El primero que responde gana: el aviso queda resuelto para
+    // TODO el personal de portería (antes los demás lo seguían viendo
+    // pendiente). Si el aviso falla, la decisión no se pierde.
+    await this.notificationsService.resolveByRef(
+      { type: 'detection-attempt', id: attempt.id },
+      {
+        resolution: dto.decision === 'approved' ? 'approved' : 'rejected',
+        resolvedById: responder.id,
+      },
+    );
+
     this.logger.log(
       `✅ Detección ${attemptId} ${dto.decision === 'approved' ? 'aprobada' : 'rechazada'} por el usuario ${responder.id}`,
     );
@@ -2074,10 +2139,18 @@ export class DetectionsService implements OnModuleDestroy {
       throw this.alreadyProcessed(current.decision);
     }
     if (!current.expiresAt || now > current.expiresAt) {
-      await this.attemptsRepo.update(
+      const expired = await this.attemptsRepo.update(
         { id: current.id, decision: 'Pendiente' },
         { decision: 'Expirado', reason: 'Tiempo de decisión expirado' },
       );
+      if (expired.affected) {
+        // Sin esperar: el aviso no demora la respuesta de error al conserje.
+        fireAndForgetPendingAttemptsExpired(
+          this.attemptsRepo,
+          this.notificationsService,
+          [current.id],
+        );
+      }
       throw new BadRequestException('Esta detección ha expirado');
     }
     throw new ConflictException(
@@ -2098,17 +2171,15 @@ export class DetectionsService implements OnModuleDestroy {
   async listPendingDetections(tenantScope: TenantContext) {
     const now = new Date();
 
-    // Primero marcar las expiradas (global, ver docstring)
-    await this.attemptsRepo
-      .createQueryBuilder()
-      .update(AccessAttempt)
-      .set({
-        decision: 'Expirado',
-        reason: 'Tiempo de decisión expirado',
-      })
-      .where('decision = :decision', { decision: 'Pendiente' })
-      .andWhere('("expiresAt" IS NULL OR "expiresAt" < :now)', { now })
-      .execute();
+    // Primero marcar las expiradas (global, ver docstring) y avisar de las
+    // que vencen ahora (`vehicle.pending-expired`, un solo aviso por intento).
+    // Es una lectura: los avisos de lo que vence ahora salen en segundo plano
+    // (`background`), no demoran el listado.
+    await expirePendingAttempts(this.attemptsRepo, this.notificationsService, {
+      now,
+      reason: 'Tiempo de decisión expirado',
+      background: true,
+    });
 
     // Luego obtener las que siguen pendientes, del condominio del actor
     const query = this.attemptsRepo
@@ -2198,11 +2269,30 @@ export class DetectionsService implements OnModuleDestroy {
     }
 
     if (attempt.expiresAt && new Date() > attempt.expiresAt) {
-      // Marcar como expirado
-      attempt.decision = 'Expirado';
-      attempt.reason = 'Tiempo de decisión expirado';
-      await this.attemptsRepo.save(attempt);
-      return { active: false, reason: 'Detección expirada' };
+      // Marcar como expirado SOLO si sigue pendiente: si un conserje respondió
+      // entre la lectura y este UPDATE, su decisión no se pisa ni se avisa un
+      // "el portón no se abrió" falso.
+      const expired = await this.attemptsRepo.update(
+        { id: attempt.id, decision: 'Pendiente' },
+        { decision: 'Expirado', reason: 'Tiempo de decisión expirado' },
+      );
+      if (expired.affected) {
+        fireAndForgetPendingAttemptsExpired(
+          this.attemptsRepo,
+          this.notificationsService,
+          [attempt.id],
+        );
+        return { active: false, reason: 'Detección expirada' };
+      }
+      const current = await this.attemptsRepo.findOne({
+        where: scopeWhere({ id: attempt.id }, tenantScope),
+      });
+      return {
+        active: false,
+        reason: current
+          ? `Intento ya procesado: ${current.decision}`
+          : 'Intento de acceso no encontrado',
+      };
     }
 
     return { active: true };

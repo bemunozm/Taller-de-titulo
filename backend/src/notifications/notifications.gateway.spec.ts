@@ -332,6 +332,81 @@ describe('NotificationsGateway — namespace / autenticado (servidor real)', () 
     });
   });
 
+  describe('presencia: ¿la app está visible? (presence:visible { visible })', () => {
+    const PRESENCE = 'presence:visible';
+    // Los mensajes del cliente llegan al servidor de forma asíncrona: se espera un instante.
+
+    it('una conexión nueva empieza NO visible; el cliente la marca visible y no visible', async () => {
+      const { client } = await connectAs('conserje-a');
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+
+      client.emit(PRESENCE, { visible: true });
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(true);
+
+      client.emit(PRESENCE, { visible: false });
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+    });
+
+    it('es por conexión: basta UNA visible; al desconectarse la visible se limpia', async () => {
+      const first = await connectAs('conserje-a');
+      const second = await connectAs('conserje-a');
+
+      first.client.emit(PRESENCE, { visible: true });
+      second.client.emit(PRESENCE, { visible: false });
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(true);
+
+      first.client.close();
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+    });
+
+    it('un cliente NO puede marcar presencia de otro usuario (la identidad sale del socket autenticado)', async () => {
+      const resident = await connectAs('residente-a');
+
+      resident.client.emit(PRESENCE, { visible: true, userId: 'conserje-a' });
+      resident.client.emit(PRESENCE, { userId: 'conserje-a', visible: true });
+      await sleep(150);
+      // Claves de más: se ignora el mensaje completo.
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+      expect(gateway.hasVisibleConnection('residente-a')).toBe(false);
+
+      // Un mensaje válido solo afecta a SU propio usuario.
+      resident.client.emit(PRESENCE, { visible: true });
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('residente-a')).toBe(true);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+    });
+
+    it.each([
+      ['texto', 'true'],
+      ['número', 1],
+      ['arreglo', [true]],
+      ['null', null],
+      ['visible no booleano', { visible: 'si' }],
+      ['vacío', {}],
+    ])('un cuerpo inválido (%s) se ignora', async (_label, body) => {
+      const { client } = await connectAs('conserje-a');
+
+      client.emit(PRESENCE, body);
+      await sleep(150);
+
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+    });
+
+    it('no existen otros mensajes del cliente: presencia no cambia las salas', async () => {
+      const { client, sid } = await connectAs('residente-a');
+      const before = [...(await serverSocket(sid)).rooms].sort();
+
+      client.emit(PRESENCE, { visible: true });
+      await flushTo(client, 'residente-a');
+
+      expect([...(await serverSocket(sid)).rooms].sort()).toEqual(before);
+    });
+  });
+
   it('sendToUser llega a TODOS los sockets del usuario y a nadie más', async () => {
     const first = await connectAs('conserje-a');
     const second = await connectAs('conserje-a');

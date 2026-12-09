@@ -11,6 +11,7 @@ import type { AnomalyEvent } from './entities/anomaly-event.entity';
 import type { Camera } from '../cameras/entities/camera.entity';
 import type { VisionAnalysisService } from './services/vision-analysis.service';
 import type { NotificationsGateway } from '../notifications/notifications.gateway';
+import type { NotificationsService } from '../notifications/notifications.service';
 import type { MediaService } from '../storage/media.service';
 import { MediaService as RealMediaService } from '../storage/media.service';
 import { StorageService } from '../storage/storage.service';
@@ -40,6 +41,7 @@ describe('AnomaliesService.createAnomaly', () => {
   const analyzeAnomaly = jest.fn();
   const isAvailable = jest.fn();
   const sendToOrganizationSecurity = jest.fn();
+  const notify = jest.fn();
   const storeImage = jest.fn();
   const storeImageInBackground = jest.fn();
   const media = {
@@ -53,6 +55,7 @@ describe('AnomaliesService.createAnomaly', () => {
 
   beforeEach(() => {
     jest.resetAllMocks();
+    notify.mockResolvedValue([]);
     create.mockImplementation((data: Partial<AnomalyEvent>) => data);
     save.mockImplementation((data: Partial<AnomalyEvent>) =>
       Promise.resolve({ id: 'anomaly-1', timestamp: new Date(), ...data }),
@@ -87,6 +90,8 @@ describe('AnomaliesService.createAnomaly', () => {
       { analyzeAnomaly, isAvailable } as unknown as VisionAnalysisService,
       { sendToOrganizationSecurity } as unknown as NotificationsGateway,
       media,
+      undefined,
+      { notify } as unknown as NotificationsService,
     );
   });
 
@@ -268,6 +273,92 @@ describe('AnomaliesService.createAnomaly', () => {
       }),
     );
     expect(save.mock.calls[0][0]).not.toHaveProperty('snapshotJpegB64');
+  });
+
+  describe('la alerta del Guardián también se GUARDA como aviso (guardian.alert)', () => {
+    beforeEach(() => {
+      findOne.mockResolvedValue(CAMERA_A);
+      analyzeAnomaly.mockReturnValue(new Promise(() => undefined));
+    });
+
+    it('pide el aviso para portería y administración del condominio de la cámara, sin el razonamiento de la IA ni la foto', async () => {
+      await service.createAnomaly(payload('porton_guardia'), ORG_A);
+
+      expect(notify).toHaveBeenCalledTimes(1);
+      const [notice] = notify.mock.calls[0] as [Record<string, unknown>];
+      expect(notice).toMatchObject({
+        eventKey: 'guardian.alert',
+        recipients: { organizationId: ORG_A },
+        routeParams: { anomalyId: 'anomaly-1' },
+        data: {
+          anomalyId: 'anomaly-1',
+          cameraId: CAM_A,
+          cameraName: 'Portón',
+          anomalyType: 'loitering',
+        },
+      });
+      const text = JSON.stringify(notice);
+      expect(text).not.toContain('Sin evaluación de IA');
+      expect(text).not.toContain(JPEG);
+    });
+
+    it('el aviso lleva la referencia a la anomalía y si tiene imagen (para pedirla por el endpoint existente)', async () => {
+      await service.createAnomaly(payload('porton_guardia'), ORG_A);
+
+      const [withImage] = notify.mock.calls[0] as [
+        { data: Record<string, unknown> },
+      ];
+      expect(withImage.data).toMatchObject({
+        anomalyId: 'anomaly-1',
+        hasSnapshot: true,
+      });
+      // Nunca la foto ni su clave en el aviso.
+      expect(JSON.stringify(withImage)).not.toContain('snapshotKey');
+      expect(JSON.stringify(withImage)).not.toContain(JPEG);
+    });
+
+    it('sin imagen: hasSnapshot=false (el cliente no pide una foto que no existe)', async () => {
+      await service.createAnomaly(payload('porton_guardia', false), ORG_A);
+
+      const [withoutImage] = notify.mock.calls[0] as [
+        { data: Record<string, unknown> },
+      ];
+      expect(withoutImage.data).toMatchObject({ hasSnapshot: false });
+    });
+
+    it('deduplica por cámara y tipo en una ventana corta (un re-disparo del tracker no llena la bandeja)', async () => {
+      await service.createAnomaly(payload('porton_guardia'), ORG_A);
+      await service.createAnomaly(payload('porton_guardia'), ORG_A);
+
+      const keys = notify.mock.calls.map(
+        ([notice]) =>
+          (notice as { dedupe: { key: string; windowSeconds: number } }).dedupe,
+      );
+      expect(keys[0].key).toMatch(/^guardian:[0-9a-f]{32}$/);
+      expect(keys[0].key).toBe(keys[1].key);
+      expect(keys[0].windowSeconds).toBe(60);
+      // La clave no revela la cámara ni el tipo.
+      expect(keys[0].key).not.toContain(CAM_A);
+    });
+
+    it('no espera al aviso: una falla (o un cuelgue) no retrasa ni rompe la respuesta al worker', async () => {
+      notify.mockReturnValue(new Promise(() => undefined)); // nunca termina
+
+      await expect(
+        service.createAnomaly(payload('porton_guardia'), ORG_A),
+      ).resolves.toMatchObject({
+        id: 'anomaly-1',
+      });
+      expect(sendToOrganizationSecurity).toHaveBeenCalledTimes(1);
+    });
+
+    it('no se avisa nada si la cámara no es del condominio de la key', async () => {
+      findOne.mockResolvedValue({ id: CAM_B, organizationId: ORG_B });
+      await expect(
+        service.createAnomaly(payload(`${CAM_B}_guardia`), ORG_A),
+      ).rejects.toThrow();
+      expect(notify).not.toHaveBeenCalled();
+    });
   });
 
   describe('imagen en R2 (contracts/media-storage.json)', () => {

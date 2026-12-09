@@ -21,6 +21,7 @@ import { Family } from '../families/entities/family.entity';
 import { In, IsNull, Raw, Repository } from 'typeorm';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
 import { MediaService } from '../storage/media.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import {
   canViewWholeCondominium,
   type TenantActor,
@@ -186,6 +187,8 @@ export class UsersService {
     private readonly membershipService: OrganizationMembershipService,
     // Cloudflare R2: borra la foto de perfil al eliminar la cuenta.
     private readonly media: MediaService,
+    // Avisos de cambios de cuenta (`account.changed`): rol, familia y habilitación.
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   //METODOS
@@ -1195,6 +1198,17 @@ export class UsersService {
       );
     }
 
+    // Familia actual, solo si la petición la toca (el aviso dice si cambió).
+    const previousFamilyId =
+      updateUserDto.familyId !== undefined
+        ? ((
+            await this.userRepository.findOne({
+              where: { id },
+              relations: ['family'],
+            })
+          )?.family?.id ?? null)
+        : null;
+
     // Corrección P5 (cyber B2, toma de cuentas): si el super-admin cambia el
     // email de OTRO usuario, el email nuevo queda sin verificar y se cierran
     // todas las sesiones del usuario (el email es la identidad de login).
@@ -1204,7 +1218,74 @@ export class UsersService {
     if (changesOthersEmail) {
       await this.revokeUserSessions(id);
     }
+
+    // Aviso a la persona afectada (después de guardar; no puede revertir nada).
+    const changes: string[] = [];
+    if (nextRoleIds !== undefined && !sameIdSet(currentRoleIds, nextRoleIds)) {
+      const roleNames = (updated.roles ?? []).map((role) => role.name);
+      changes.push(
+        roleNames.length > 0
+          ? `Tu rol ahora es: ${roleNames.join(', ')}.`
+          : 'Te quitaron tu rol.',
+      );
+    }
+    if (
+      updateUserDto.familyId !== undefined &&
+      (updateUserDto.familyId ?? null) !== previousFamilyId
+    ) {
+      changes.push(
+        updated.family
+          ? `Ahora perteneces a la familia "${updated.family.name}".`
+          : 'Ya no perteneces a una familia.',
+      );
+    }
+    if (changes.length > 0) {
+      await this.notifyAccountChange({
+        userId: id,
+        organizationId: targetRef.organizationId,
+        actorId: actor.userId,
+        message: changes.join(' '),
+        data: {
+          ...(updated.family ? { familyId: updated.family.id } : {}),
+        },
+      });
+    }
     return updated;
+  }
+
+  /**
+   * Avisa `account.changed` a la persona afectada por un cambio que hizo OTRA
+   * persona. Si se lo hizo ella misma (`actorId === userId`) no avisa. De
+   * mejor esfuerzo: el cambio ya está guardado y un fallo solo se registra.
+   */
+  private async notifyAccountChange(input: {
+    userId: string;
+    organizationId: string | null;
+    actorId: string;
+    title?: string;
+    message: string;
+    data?: Record<string, string>;
+  }): Promise<void> {
+    if (input.userId === input.actorId) {
+      return;
+    }
+    try {
+      await this.notificationsService.notify({
+        eventKey: 'account.changed',
+        recipients: {
+          organizationId: input.organizationId,
+          userIds: [input.userId],
+          excludeUserIds: [input.actorId],
+        },
+        title: input.title,
+        message: input.message,
+        data: input.data ?? {},
+      });
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo avisar el cambio de cuenta de ${input.userId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   /**
@@ -1279,7 +1360,17 @@ export class UsersService {
   async enableForActor(id: string, actor: TenantActor) {
     await this.assertVisibleToActor(id, actor);
     await this.assertNotPlatformAccount(id, actor, 'habilitar');
-    return this.enable(id);
+    const result = await this.enable(id);
+    // Una cuenta deshabilitada no puede recibir avisos, así que solo se avisa
+    // la habilitación (la verá al volver a entrar).
+    await this.notifyAccountChange({
+      userId: id,
+      organizationId: await this.membershipService.getOrganizationIdForUser(id),
+      actorId: actor.userId,
+      title: 'Tu cuenta fue habilitada',
+      message: 'Un administrador volvió a habilitar tu cuenta.',
+    });
+    return result;
   }
 
   /**

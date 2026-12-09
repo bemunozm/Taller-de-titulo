@@ -17,6 +17,7 @@ import type { TenantActor } from '../common/tenant/tenant-actor';
 import { CreateAccountByAdminDto } from './dto/create-account-by-admin.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { User, userStatusOf } from './entities/user.entity';
+import type { NotificationsService } from '../notifications/notifications.service';
 import { UsersService } from './users.service';
 
 const SUPER_ADMIN: TenantActor = {
@@ -54,6 +55,9 @@ describe('Ciclo de vida de las cuentas', () => {
       } as unknown as BetterAuthService,
       {} as OrganizationMembershipService,
       {} as MediaService,
+      {
+        notify: jest.fn().mockResolvedValue([]),
+      } as unknown as NotificationsService,
     );
   });
 

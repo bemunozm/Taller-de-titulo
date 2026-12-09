@@ -14,10 +14,6 @@ import {
 import { DigitalConciergeService } from '../digital-concierge/services/digital-concierge.service';
 import { HubGateway } from '../hub/hub.gateway';
 import { LogsService } from '../logs/logs.service';
-import {
-  NotificationPriority,
-  NotificationType,
-} from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   PendingAction,
@@ -586,23 +582,17 @@ export class PendingActionsService {
     tool: VigiliaTool<unknown, unknown>,
   ): Promise<void> {
     try {
-      await this.notificationsService.notifyByRoleForOrganization(
-        'Conserje',
-        action.tenantId,
-        NotificationType.SYSTEM_ALERT,
-        'Acción del agente pendiente de aprobación',
-        `El agente-cerebro solicita ejecutar "${tool.name}" y requiere tu aprobación.`,
-        {
-          priority: NotificationPriority.HIGH,
-          requiresAction: true,
-          data: {
-            pendingActionId: action.id,
-            toolName: tool.name,
-            tenantId: action.tenantId,
-            sessionId: action.sessionId,
-          },
+      await this.notificationsService.notify({
+        eventKey: 'agent.action-pending',
+        recipients: { organizationId: action.tenantId },
+        title: 'Acción del agente por aprobar',
+        message: `El agente de conserjería pide permiso para ejecutar "${tool.name}". Necesita tu aprobación.`,
+        data: {
+          pendingActionId: action.id,
+          toolName: tool.name,
+          sessionId: action.sessionId,
         },
-      );
+      });
     } catch (error) {
       this.logger.error(
         `No se pudo notificar la escalada de "${tool.name}" (acción pendiente "${action.id}"): ${
@@ -627,7 +617,7 @@ export class PendingActionsService {
     const copy: Record<typeof outcome, { title: string; message: string }> = {
       executed: {
         title: 'Acción del agente ejecutada',
-        message: `Se aprobó y ejecutó "${toolName}".`,
+        message: `Se aprobó y se ejecutó "${toolName}".`,
       },
       rejected: {
         title: 'Acción del agente rechazada',
@@ -635,27 +625,23 @@ export class PendingActionsService {
       },
       failed: {
         title: 'Acción del agente falló al ejecutar',
-        message: `Se aprobó "${toolName}" pero falló al ejecutarse. Puede reintentarse aprobando de nuevo.`,
+        message: `Se aprobó "${toolName}", pero no se pudo ejecutar. Puedes aprobarla de nuevo para reintentar.`,
       },
       expired: {
         title: 'Acción del agente expiró sin ejecutarse',
-        message: `"${toolName}" no se ejecutó: el contexto que la originó (la llamada de conserjería) ya no está vigente.`,
+        message: `"${toolName}" no se ejecutó: la llamada de conserjería que la originó ya terminó.`,
       },
     };
     const { title, message } = copy[outcome];
 
     try {
-      await this.notificationsService.notifyByRoleForOrganization(
-        'Conserje',
-        action.tenantId,
-        NotificationType.SYSTEM_ALERT,
+      await this.notificationsService.notify({
+        eventKey: 'agent.action-resolved',
+        recipients: { organizationId: action.tenantId },
         title,
         message,
-        {
-          priority: NotificationPriority.NORMAL,
-          data: { pendingActionId: action.id, toolName },
-        },
-      );
+        data: { pendingActionId: action.id, toolName },
+      });
     } catch (error) {
       this.logger.error(
         `No se pudo notificar la resolución de la acción pendiente "${action.id}": ${

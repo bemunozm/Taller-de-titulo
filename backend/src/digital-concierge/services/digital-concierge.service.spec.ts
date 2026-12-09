@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { Equal, IsNull, Or, Repository } from 'typeorm';
@@ -9,6 +10,7 @@ import type { PersistenceRepositoryMock } from '../../test-utils/mock-repository
 import {
   DigitalConciergeService,
   REQUEST_ALREADY_AWAITING_MESSAGE,
+  intercomCallExpiresAt,
 } from './digital-concierge.service';
 import {
   ConciergeSession,
@@ -24,10 +26,6 @@ import { UsersService } from '../../users/users.service';
 import { FamiliesService } from '../../families/families.service';
 import { VisitsService } from '../../visits/visits.service';
 import { NotificationsService } from '../../notifications/notifications.service';
-import {
-  NotificationPriority,
-  NotificationType,
-} from '../../notifications/entities/notification.entity';
 import { VisitEntryAlreadyRegisteredException } from '../../visits/visit-entry-already-registered.exception';
 import { NotificationsGateway } from '../../notifications/notifications.gateway';
 import { HubGateway } from '../../hub/hub.gateway';
@@ -361,10 +359,8 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
     findResolution: jest.Mock;
   };
   let notificationsService: {
-    notifyVisitorArrival: jest.Mock;
-    findAll: jest.Mock;
-    markVisitorActionTaken: jest.Mock;
-    notifyByRoleForOrganization: jest.Mock;
+    notify: jest.Mock;
+    resolveByRef: jest.Mock;
   };
   let hubGateway: {
     sendDoorOpen: jest.Mock<number, [unknown, unknown]>;
@@ -497,10 +493,8 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       findResolution: jest.fn().mockResolvedValue(null),
     };
     notificationsService = {
-      notifyVisitorArrival: jest.fn().mockResolvedValue({}),
-      findAll: jest.fn().mockResolvedValue({ notifications: [] }),
-      markVisitorActionTaken: jest.fn(),
-      notifyByRoleForOrganization: jest.fn().mockResolvedValue([]),
+      notify: jest.fn().mockResolvedValue([{ id: 'notif-1' }]),
+      resolveByRef: jest.fn().mockResolvedValue(1),
     };
     doorOpenAuditor = { record: jest.fn() };
     hubGateway = {
@@ -644,9 +638,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
 
         expect(result.notificado).toBe(false);
         expect(visitsService.create).not.toHaveBeenCalled();
-        expect(
-          notificationsService.notifyVisitorArrival,
-        ).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
         expect(sessionRepository.save).not.toHaveBeenCalled();
       });
 
@@ -684,9 +676,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         ];
         expect(dto.hostId).toBe('resident-1');
         expect(options.organizationId).toBe(ORG);
-        expect(notificationsService.notifyVisitorArrival).toHaveBeenCalledTimes(
-          1,
-        );
+        expect(notificationsService.notify).toHaveBeenCalledTimes(1);
       });
     });
   });
@@ -814,9 +804,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(visitorResponseCalls()[0][1]).toEqual(
         expect.objectContaining({ approved: false, entryRegistered: false }),
       );
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('si la solicitud ya fue resuelta (approve -> 409): propaga el 409, no abre ni marca la sesión', async () => {
@@ -871,9 +859,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(sessionRepository.update).not.toHaveBeenCalled();
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
       expect(hubGateway.sendVisitorResponse).not.toHaveBeenCalled();
-      expect(
-        notificationsService.markVisitorActionTaken,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.resolveByRef).not.toHaveBeenCalled();
     }
 
     beforeEach(() => {
@@ -1105,15 +1091,46 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         RESPONSE_WHERE_UNRESOLVED,
         { residentResponse: 'approved', entryRegistered: false },
       );
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledWith(
-        'Conserje',
-        ORG,
-        NotificationType.SYSTEM_ALERT,
-        'Visita aprobada sin ingreso registrado',
-        expect.any(String),
-        expect.anything(),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventKey: 'gate.not-opened',
+          recipients: { organizationId: ORG },
+          title: 'Visita aprobada sin ingreso registrado',
+        }),
+      );
+    });
+
+    it('la alerta a portería lleva la unidad (casa) del residente llamado, solo dentro de Vigilia', async () => {
+      useSession(makeSession());
+      const chain: unknown = new Proxy(
+        {},
+        {
+          get: (_target, property: string) =>
+            property === 'getRawOne'
+              ? () => Promise.resolve({ identifier: 'A-303' })
+              : () => chain,
+        },
+      );
+      (sessionRepository as unknown as { manager: object }).manager = {
+        createQueryBuilder: jest.fn(() => chain),
+      };
+      visitsService.approve.mockRejectedValue(new Error('conexión perdida'));
+      visitsService.findResolution.mockResolvedValue({
+        status: VisitStatus.PENDING,
+        respondedById: 'resident-1',
+      });
+
+      await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventKey: 'gate.not-opened',
+          message: expect.stringContaining('Unidad A-303.') as unknown,
+          data: expect.objectContaining({
+            visitId: VISIT_ID,
+            unitIdentifier: 'A-303',
+          }) as unknown,
+        }),
       );
     });
 
@@ -1204,9 +1221,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         expect(visitorResponseCalls()).toHaveLength(0);
         expect(doorOpenCalls()).toHaveLength(0);
         expect(sessionRepository.update).not.toHaveBeenCalled();
-        expect(
-          notificationsService.notifyByRoleForOrganization,
-        ).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
       });
 
       it('camino recuperado con la sesión ya rechazada: tampoco emite ni persiste', async () => {
@@ -1266,15 +1281,12 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       );
 
       expect(result.entryRegistered).toBe(false);
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledWith(
-        'Conserje',
-        ORG,
-        NotificationType.SYSTEM_ALERT,
-        'Visita aprobada sin apertura automática',
-        expect.any(String),
-        expect.anything(),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventKey: 'gate.not-opened',
+          recipients: { organizationId: ORG },
+          title: 'Visita aprobada sin apertura automática',
+        }),
       );
     });
 
@@ -1328,16 +1340,11 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(visitorResponseCalls()[0][1]).toEqual(
         expect.objectContaining({ approved: true, entryRegistered: false }),
       );
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledWith(
-        'Conserje',
-        ORG,
-        NotificationType.SYSTEM_ALERT,
-        'Visita aprobada sin ingreso registrado',
-        expect.any(String),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
         expect.objectContaining({
-          priority: NotificationPriority.HIGH,
+          eventKey: 'gate.not-opened',
+          recipients: { organizationId: ORG },
+          title: 'Visita aprobada sin ingreso registrado',
           data: { visitId: VISIT_ID, sessionId: SESSION_ID },
         }),
       );
@@ -1349,9 +1356,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         makeVisit({ status: VisitStatus.PENDING }),
       );
       visitsService.checkIn.mockRejectedValue(new Error('BD caída'));
-      notificationsService.notifyByRoleForOrganization.mockRejectedValue(
-        new Error('smtp caído'),
-      );
+      notificationsService.notify.mockRejectedValue(new Error('smtp caído'));
 
       await expect(
         service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT),
@@ -1393,15 +1398,14 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         RESPONSE_WHERE_UNRESOLVED,
         { residentResponse: 'approved', entryRegistered: false },
       );
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledWith(
-        'Conserje',
-        ORG,
-        NotificationType.SYSTEM_ALERT,
-        'Visita aprobada con ingreso ya registrado',
-        expect.stringContaining('Verifica al visitante en portería'),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
         expect.objectContaining({
+          eventKey: 'gate.not-opened',
+          recipients: { organizationId: ORG },
+          title: 'Visita aprobada con ingreso ya registrado',
+          message: expect.stringContaining(
+            'Verifica al visitante en portería',
+          ) as unknown,
           data: { visitId: VISIT_ID, sessionId: SESSION_ID },
         }),
       );
@@ -1432,15 +1436,11 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         RESPONSE_WHERE_UNRESOLVED,
         { residentResponse: 'approved', entryRegistered: false },
       );
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledWith(
-        'Conserje',
-        ORG,
-        NotificationType.SYSTEM_ALERT,
-        'Visita aprobada sin apertura automática',
-        expect.any(String),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
         expect.objectContaining({
+          eventKey: 'gate.not-opened',
+          recipients: { organizationId: ORG },
+          title: 'Visita aprobada sin apertura automática',
           data: { visitId: VISIT_ID, sessionId: SESSION_ID },
         }),
       );
@@ -1501,16 +1501,6 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       visitsService.checkIn.mockResolvedValue(
         makeVisit({ status: VisitStatus.ACTIVE }),
       );
-      notificationsService.findAll.mockResolvedValue({
-        notifications: [
-          {
-            id: 'notif-1',
-            data: { sessionId: SESSION_ID },
-            requiresAction: true,
-            actionTaken: false,
-          },
-        ],
-      });
     });
 
     it('orden (Fase 4 · P4): check-in -> door_open -> visitor:response -> guardado de la sesión, SMS y notificaciones', async () => {
@@ -1533,7 +1523,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         qrcodeService.generateAccessQR.mock.invocationCallOrder[0],
       );
       expect(doorOpen).toBeLessThan(
-        notificationsService.markVisitorActionTaken.mock.invocationCallOrder[0],
+        notificationsService.resolveByRef.mock.invocationCallOrder[0],
       );
     });
 
@@ -1641,10 +1631,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(doorOpenCalls()).toHaveLength(0);
       expect(
         hubGateway.sendVisitorResponse.mock.invocationCallOrder[0],
-      ).toBeLessThan(
-        notificationsService.notifyByRoleForOrganization.mock
-          .invocationCallOrder[0],
-      );
+      ).toBeLessThan(notificationsService.notify.mock.invocationCallOrder[0]);
     });
   });
 
@@ -1924,7 +1911,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       );
       expect(visitsService.create).not.toHaveBeenCalled();
       expect(usersService.findOne).not.toHaveBeenCalled();
-      expect(notificationsService.notifyVisitorArrival).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
       expect(sessionRepository.save).not.toHaveBeenCalled();
       expect(session.createdVisit?.id).toBe(VISIT_ID);
       expect(session.residentsNotified).toBe(notifiedBefore);
@@ -2044,14 +2031,201 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
 
       // Fase 4 · P4: la notificación lleva sessionId Y visitId (el que el
       // residente manda a /respond).
-      expect(notificationsService.notifyVisitorArrival).toHaveBeenCalledWith(
-        'resident-1',
-        { sessionId: SESSION_ID, visitId: VISIT_ID },
+      // Un solo aviso para todos los residentes: pide respuesta, vinculado a
+      // la solicitud, con la patente enmascarada y sin RUT ni teléfono.
+      expect(notificationsService.notify).toHaveBeenCalledWith(
         expect.objectContaining({
-          name: 'Nombre De La Solicitud',
-          plate: 'BBCD12',
+          eventKey: 'intercom.call',
+          recipients: {
+            organizationId: ORG,
+            userIds: ['resident-1'],
+          },
+          data: {
+            sessionId: SESSION_ID,
+            visitId: VISIT_ID,
+            visitor: { name: 'Nombre De La Solicitud', plate: 'BB**12' },
+          },
+          response: expect.objectContaining({
+            ref: { type: 'concierge-request', id: VISIT_ID },
+          }) as unknown,
         }),
       );
+    });
+  });
+
+  describe('el aviso del citófono vence con la solicitud (VISIT_APPROVAL_TTL_MINUTES)', () => {
+    const configWithTtl = (ttl: string | undefined): ConfigService =>
+      ({
+        get: (key: string) =>
+          key === 'VISIT_APPROVAL_TTL_MINUTES' ? ttl : undefined,
+      }) as unknown as ConfigService;
+
+    const notifyWith = async (ttl: string | undefined) => {
+      const createdAt = new Date('2026-12-09T15:00:00.000Z');
+      const session = makeSession({
+        createdVisit: makeVisit({ createdAt }),
+      });
+      await buildService(configWithTtl(ttl)).resendNotification(session);
+      const [input] = notificationsService.notify.mock.calls[0] as [
+        { response: { expiresAt: Date } },
+      ];
+      return { createdAt, expiresAt: input.response.expiresAt };
+    };
+
+    it('por defecto: 30 minutos desde que se creó la solicitud (no 15 desde el aviso)', async () => {
+      const { createdAt, expiresAt } = await notifyWith(undefined);
+
+      expect(expiresAt.getTime() - createdAt.getTime()).toBe(30 * 60_000);
+    });
+
+    it.each(['7', '45', '120'])(
+      'con VISIT_APPROVAL_TTL_MINUTES=%s el aviso vence exactamente cuando vence la solicitud',
+      async (ttl) => {
+        const { createdAt, expiresAt } = await notifyWith(ttl);
+
+        expect(expiresAt.getTime() - createdAt.getTime()).toBe(
+          Number(ttl) * 60_000,
+        );
+        // Es el mismo cálculo que usa el barrido de vencimiento.
+        expect(expiresAt).toEqual(
+          intercomCallExpiresAt(createdAt, Number(ttl)),
+        );
+      },
+    );
+
+    it('un reenvío NO estira la espera: sigue venciendo con la solicitud original', async () => {
+      const createdAt = new Date('2026-12-09T15:00:00.000Z');
+      const session = makeSession({ createdVisit: makeVisit({ createdAt }) });
+      const service = buildService(configWithTtl('30'));
+
+      await service.resendNotification(session);
+      await service.resendNotification(session);
+
+      const expiries = notificationsService.notify.mock.calls.map(
+        ([input]) =>
+          (input as { response: { expiresAt: Date } }).response.expiresAt,
+      );
+      expect(expiries[0]).toEqual(expiries[1]);
+    });
+
+    it('intercomCallExpiresAt sin fecha de creación usa el momento actual', () => {
+      const now = new Date('2026-12-09T15:00:00.000Z');
+
+      expect(intercomCallExpiresAt(null, 30, now)).toEqual(
+        new Date('2026-12-09T15:30:00.000Z'),
+      );
+    });
+  });
+
+  describe('getRequestDetail: nombre y patente del visitante para quien responde', () => {
+    const session = () =>
+      makeSession({
+        createdVisit: makeVisit({
+          createdAt: new Date(Date.now() - 60_000),
+          visitorName: 'Ana Pérez',
+          requestedPlate: 'BBCD12',
+        }),
+      });
+
+    it('un residente notificado ve el nombre, la patente COMPLETA y la unidad; nunca RUT ni teléfono', async () => {
+      useSession(
+        makeSession({
+          ...session(),
+          visitorRut: '12.345.678-5',
+          visitorPhone: '+56912345678',
+          visitReason: 'Motivo privado',
+        }),
+      );
+
+      const detail = await service.getRequestDetail(SESSION_ID, RESIDENT);
+
+      expect(detail).toMatchObject({
+        sessionId: SESSION_ID,
+        visitId: VISIT_ID,
+        awaitingResponse: true,
+        visitorName: 'Ana Pérez',
+        plate: 'BBCD12',
+      });
+      const serialized = JSON.stringify(detail);
+      expect(serialized).not.toContain('12.345.678');
+      expect(serialized).not.toContain('912345678');
+      expect(serialized).not.toContain('Motivo privado');
+      expect(Object.keys(detail).sort()).toEqual(
+        [
+          'sessionId',
+          'visitId',
+          'awaitingResponse',
+          'visitorName',
+          'plate',
+          'unitIdentifier',
+          'requestedAt',
+          'expiresAt',
+          'serverNow',
+        ].sort(),
+      );
+    });
+
+    it('quien gestiona la conserjería también puede verla', async () => {
+      useSession(session());
+
+      await expect(
+        service.getRequestDetail(
+          SESSION_ID,
+          human('conserje-1', { scopes: ['digital-concierge.manage'] }),
+        ),
+      ).resolves.toMatchObject({ visitorName: 'Ana Pérez' });
+    });
+
+    it('otro usuario (ni notificado ni gestor) recibe 403', async () => {
+      useSession(session());
+
+      await expect(
+        service.getRequestDetail(SESSION_ID, human('otro-residente')),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('un residente notificado que ya no es miembro activo del condominio recibe 403', async () => {
+      useSession(session());
+      usersService.isActiveMemberOfOrganization.mockResolvedValue(false);
+
+      await expect(
+        service.getRequestDetail(SESSION_ID, RESIDENT),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('ya no espera respuesta si la solicitud fue resuelta o venció', async () => {
+      useSession(
+        makeSession({
+          createdVisit: makeVisit({
+            status: VisitStatus.DENIED,
+            createdAt: new Date(Date.now() - 60_000),
+          }),
+        }),
+      );
+      await expect(
+        service.getRequestDetail(SESSION_ID, RESIDENT),
+      ).resolves.toMatchObject({ awaitingResponse: false });
+
+      useSession(
+        makeSession({
+          createdVisit: makeVisit({
+            createdAt: new Date(Date.now() - 31 * 60_000),
+          }),
+        }),
+      );
+      await expect(
+        service.getRequestDetail(SESSION_ID, RESIDENT),
+      ).resolves.toMatchObject({ awaitingResponse: false });
+    });
+
+    it('una sesión sin solicitud: 404; es de solo lectura (no cambia nada)', async () => {
+      useSession(makeSession({ createdVisit: null }));
+
+      await expect(
+        service.getRequestDetail(SESSION_ID, RESIDENT),
+      ).rejects.toThrow(NotFoundException);
+      expect(sessionRepository.update).not.toHaveBeenCalled();
+      expect(visitsService.expireRequest).not.toHaveBeenCalled();
     });
   });
 
@@ -2070,10 +2244,16 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       const result = await service.resendNotification(session);
 
       expect(result.reenviado).toBe(true);
-      expect(notificationsService.notifyVisitorArrival).toHaveBeenCalledWith(
-        'resident-1',
-        { sessionId: SESSION_ID, visitId: VISIT_ID },
-        expect.objectContaining({ name: 'Juan Pérez', plate: 'BBCD12' }),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventKey: 'intercom.call',
+          recipients: expect.objectContaining({
+            userIds: ['resident-1'],
+          }) as unknown,
+          data: expect.objectContaining({
+            visitor: { name: 'Juan Pérez', plate: 'BB**12' },
+          }) as unknown,
+        }),
       );
     });
 
@@ -2090,11 +2270,98 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         const result = await service.resendNotification(session);
 
         expect(result.reenviado).toBe(false);
-        expect(
-          notificationsService.notifyVisitorArrival,
-        ).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
       },
     );
+  });
+
+  /**
+   * Rediseño de Notificaciones: el aviso "Llaman del citófono" (intercom.call)
+   * se resuelve por su vínculo con la solicitud, para TODOS los residentes
+   * notificados (antes se buscaba en la bandeja de cada uno con
+   * `findAll({ read: false })` y fallaba si ya lo habían abierto).
+   */
+  describe('el aviso del citófono queda resuelto para todos al responder o terminar', () => {
+    const requestRef = { type: 'concierge-request', id: VISIT_ID };
+
+    it('aprobar: resuelve el vínculo de la solicitud como "approved", con quién respondió', async () => {
+      useSession(makeSession());
+      visitsService.approve.mockResolvedValue(
+        makeVisit({ status: VisitStatus.PENDING }),
+      );
+      visitsService.checkIn.mockResolvedValue(
+        makeVisit({ status: VisitStatus.ACTIVE }),
+      );
+
+      await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+
+      expect(notificationsService.resolveByRef).toHaveBeenCalledTimes(1);
+      expect(notificationsService.resolveByRef).toHaveBeenCalledWith(
+        requestRef,
+        {
+          resolution: 'approved',
+          resolvedById: 'resident-1',
+        },
+      );
+    });
+
+    it('rechazar: "rejected"', async () => {
+      useSession(makeSession());
+      visitsService.deny.mockResolvedValue(
+        makeVisit({ status: VisitStatus.DENIED }),
+      );
+
+      await service.respondToVisitor(SESSION_ID, DENY, RESIDENT);
+
+      expect(notificationsService.resolveByRef).toHaveBeenCalledWith(
+        requestRef,
+        {
+          resolution: 'rejected',
+          resolvedById: 'resident-1',
+        },
+      );
+    });
+
+    it('si la solicitud ya la resolvió otra respuesta (409) no se toca el aviso', async () => {
+      useSession(makeSession());
+      visitsService.approve.mockRejectedValue(
+        new ConflictException('ya resuelta'),
+      );
+
+      await expect(
+        service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT),
+      ).rejects.toThrow(ConflictException);
+
+      expect(notificationsService.resolveByRef).not.toHaveBeenCalled();
+    });
+
+    it('terminar la sesión sin respuesta lo deja "cancelled" para todos (sin persona)', async () => {
+      useSession(makeSession());
+      visitsService.expireRequest.mockResolvedValue(true);
+
+      await service.endSession(SESSION_ID);
+
+      expect(notificationsService.resolveByRef).toHaveBeenCalledWith(
+        requestRef,
+        {
+          resolution: 'cancelled',
+          resolvedById: null,
+        },
+      );
+    });
+
+    it('una sesión ya respondida no vuelve a resolver nada al terminar', async () => {
+      useSession(
+        makeSession({
+          residentResponse: 'approved',
+          createdVisit: makeVisit({ status: VisitStatus.ACTIVE }),
+        }),
+      );
+
+      await service.endSession(SESSION_ID);
+
+      expect(notificationsService.resolveByRef).not.toHaveBeenCalled();
+    });
   });
 
   describe('fin de la sesión: la solicitud sin respuesta expira (QA B4)', () => {

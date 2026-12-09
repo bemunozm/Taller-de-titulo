@@ -31,6 +31,13 @@ import { ManualOpenDto } from './dto/manual-open.dto';
 import { GateSafetyService } from '../gate-safety/gate-safety.service';
 import type { GateSafetyStatus } from '../gate-safety/gate-safety.types';
 import { HubGateway } from './hub.gateway';
+import { NotificationsService } from '../notifications/notifications.service';
+import { doorLabelFor } from '../audit/entity-label';
+import { errorMessage } from '../common/utils/error-message.util';
+import type { DoorAccessType } from './hub-access-type';
+
+/** Dos aperturas seguidas de la misma persona al mismo acceso son un solo aviso. */
+const MANUAL_OPEN_DEDUPE_SECONDS = 30;
 
 /** Respuesta de la apertura manual. */
 export interface ManualOpenResult {
@@ -46,7 +53,7 @@ export interface ManualOpenResult {
 }
 
 interface ManualOpenRequest {
-  user?: { id: string } | null;
+  user?: { id: string; name?: string | null } | null;
   /** Lo lee `AuditInterceptor`: deja el tipo y el resultado en `audit_logs`. */
   auditNewValue?: unknown;
   /** Lo lee `AuditInterceptor`: condominio efectivo (el del super-admin que lo indicó). */
@@ -78,6 +85,7 @@ export class AccessControlController {
     private readonly hubGateway: HubGateway,
     private readonly tenantContext: TenantContextService,
     private readonly gateSafety: GateSafetyService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   @Post('manual-open')
@@ -131,7 +139,57 @@ export class AccessControlController {
     this.logger.log(
       `Apertura manual (${dto.type}) user=${req.user?.id ?? 'n/a'} org=${organizationId} módulos=${modules} commandId=${commandId}`,
     );
+
+    // Aviso a administración, sin esperar y sin poder romper la apertura (que
+    // ya salió hacia el módulo). Solo si la orden llegó a algún módulo.
+    if (result.delivered) {
+      void this.notifyManualOpen(
+        organizationId,
+        dto.type,
+        req.user ?? null,
+        commandId,
+      );
+    }
     return result;
+  }
+
+  /**
+   * Avisa `gate.manual-open` a administración: quién abrió y qué acceso. A la
+   * propia persona no se le avisa (`excludeUserIds`). Es el aviso de la
+   * apertura manual desde la web; aprobar un vehículo pendiente (flujo normal
+   * de portería, ya con su propio aviso y su auditoría) no pasa por acá.
+   */
+  private async notifyManualOpen(
+    organizationId: string,
+    type: DoorAccessType,
+    actor: { id: string; name?: string | null } | null,
+    commandId: string,
+  ): Promise<void> {
+    try {
+      const door = (doorLabelFor(type) ?? 'Acceso').toLowerCase();
+      const who = actor?.name?.trim() || 'Una persona';
+      await this.notificationsService.notify({
+        eventKey: 'gate.manual-open',
+        recipients: {
+          organizationId,
+          excludeUserIds: actor ? [actor.id] : [],
+        },
+        message: `${who} abrió a mano: ${door}, desde Vigilia.`,
+        data: {
+          accessType: type,
+          ...(actor ? { userId: actor.id } : {}),
+          commandId,
+        },
+        dedupe: {
+          key: `manual-open:${actor?.id ?? 'unknown'}:${type}`,
+          windowSeconds: MANUAL_OPEN_DEDUPE_SECONDS,
+        },
+      });
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo avisar la apertura manual (commandId=${commandId}): ${errorMessage(error)}`,
+      );
+    }
   }
 
   /**

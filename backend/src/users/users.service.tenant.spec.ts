@@ -10,6 +10,10 @@ import type { AuthService as BetterAuthService } from '@thallesp/nestjs-better-a
 import { QueryFailedError, type FindOperator, type Repository } from 'typeorm';
 import { ValidationPipe } from '@nestjs/common';
 import { UpdateUserDto } from './dto/update-user.dto';
+import type {
+  NotificationsService,
+  NotifyInput,
+} from '../notifications/notifications.service';
 import { UsersService } from './users.service';
 import { MediaService } from '../storage/media.service';
 import {
@@ -120,6 +124,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
   let authContext: Promise<unknown>;
   let managerQuery: jest.Mock;
   let service: UsersService;
+  let notify: jest.Mock<Promise<unknown[]>, [NotifyInput]>;
   /** Pertenencia simulada: userId -> condominio. */
   let memberships: Record<string, string>;
 
@@ -129,6 +134,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
   }
 
   beforeEach(() => {
+    notify = jest.fn<Promise<unknown[]>, [NotifyInput]>().mockResolvedValue([]);
     memberships = {};
     managerQuery = jest.fn().mockResolvedValue([]);
     userRepository = Object.assign(createMockRepository<User>(), {
@@ -194,6 +200,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       {
         deleteImage: jest.fn().mockResolvedValue(true),
       } as unknown as MediaService,
+      { notify } as unknown as NotificationsService,
     );
   });
 
@@ -731,6 +738,94 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
         SUPER_ADMIN,
       );
       expect(userRepository.save).toHaveBeenCalled();
+    });
+
+    describe('aviso de cambios de cuenta (account.changed)', () => {
+      it('cambio de rol de OTRA persona: le avisa a ella, en su condominio y sin avisar al autor', async () => {
+        existingUser('user-a', ORG_A, []);
+
+        await service.updateForActor(
+          'user-a',
+          { roleIds: [RESIDENT_ROLE.id] },
+          ADMIN_A,
+        );
+
+        expect(notify).toHaveBeenCalledTimes(1);
+        const [input] = notify.mock.calls[0];
+        expect(input.eventKey).toBe('account.changed');
+        expect(input.recipients).toEqual({
+          organizationId: ORG_A,
+          userIds: ['user-a'],
+          excludeUserIds: [ADMIN_A.userId],
+        });
+        expect(input.message).toContain(RESIDENT_ROLE.name);
+      });
+
+      it('cambio de familia de OTRA persona: avisa la familia nueva', async () => {
+        existingUser('user-a', ORG_A);
+        familyRepository.findOne.mockResolvedValue({
+          id: 'family-a',
+          name: 'Pérez',
+          organizationId: ORG_A,
+        });
+
+        await service.updateForActor(
+          'user-a',
+          { familyId: 'family-a' },
+          ADMIN_A,
+        );
+
+        expect(notify).toHaveBeenCalledTimes(1);
+        expect(notify.mock.calls[0][0].message).toContain('Pérez');
+      });
+
+      it('si la persona se cambia algo a sí misma no se le avisa', async () => {
+        existingUser('admin-a', ORG_A, [RESIDENT_ROLE]);
+
+        await service.updateForActor(
+          'admin-a',
+          { name: 'Otro nombre', roleIds: [RESIDENT_ROLE.id] },
+          ADMIN_A,
+        );
+
+        expect(notify).not.toHaveBeenCalled();
+      });
+
+      it('editar solo el nombre de otra persona no avisa nada', async () => {
+        existingUser('user-a', ORG_A);
+
+        await service.updateForActor('user-a', { name: 'Nuevo' }, ADMIN_A);
+
+        expect(notify).not.toHaveBeenCalled();
+      });
+
+      it('un fallo del aviso no rompe la edición ya guardada', async () => {
+        existingUser('user-a', ORG_A, []);
+        notify.mockRejectedValue(new Error('cae el aviso'));
+
+        await expect(
+          service.updateForActor(
+            'user-a',
+            { roleIds: [RESIDENT_ROLE.id] },
+            ADMIN_A,
+          ),
+        ).resolves.toBeDefined();
+        expect(userRepository.save).toHaveBeenCalled();
+      });
+
+      it('habilitar la cuenta de otra persona le avisa; no se avisa al deshabilitar (no podría leerlo)', async () => {
+        const disabled = existingUser('user-a', ORG_A);
+        disabled.deletedAt = new Date();
+
+        await service.enableForActor('user-a', ADMIN_A);
+        expect(notify).toHaveBeenCalledTimes(1);
+        expect(notify.mock.calls[0][0].recipients.userIds).toEqual(['user-a']);
+
+        notify.mockClear();
+        existingUser('user-a', ORG_A);
+        await service.disableForActor('user-a', ADMIN_A);
+        expect(notify).not.toHaveBeenCalled();
+      });
     });
   });
 
