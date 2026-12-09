@@ -119,7 +119,7 @@ export default defineConfig([
       'src/hooks/useUserOptions.ts',
       'src/components/users/UserTable.tsx',
       'src/components/users/UserForm.tsx',
-      'src/components/audit/AuditLogsTable.tsx',
+      'src/components/audit/**/*.{ts,tsx}',
       'src/components/families/FamilyMembersModal.tsx',
       'src/components/resident-dashboard/MyFamilyCard.tsx',
       'src/components/profile/PersonalInfoSection.tsx',

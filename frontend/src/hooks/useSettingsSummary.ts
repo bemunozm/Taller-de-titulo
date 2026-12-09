@@ -124,7 +124,7 @@ export function useSettingsSummary(modules: ReadonlyArray<SettingsModule>): Part
       enabled: visible.has('audit'),
       queryKey: ['settings-summary', 'audit', today.key],
       queryFn: async () => {
-        const stats = auditTotalSchema.parse(await getAuditStats(today.from, today.to))
+        const stats = auditTotalSchema.parse(await getAuditStats({ startDate: today.from, endDate: today.to }))
         return { text: `${stats.totalLogs} hoy` }
       },
     },
@@ -133,7 +133,7 @@ export function useSettingsSummary(modules: ReadonlyArray<SettingsModule>): Part
       enabled: visible.has('logs'),
       queryKey: ['settings-summary', 'logs', today.key],
       queryFn: async () => {
-        const stats = logErrorsSchema.parse(await getSystemLogStats(today.from, today.to))
+        const stats = logErrorsSchema.parse(await getSystemLogStats({ startDate: today.from, endDate: today.to }))
         return { text: stats.errorCount === 0 ? 'Sin errores hoy' : `${plural(stats.errorCount, 'error', 'errores')} hoy` }
       },
     },

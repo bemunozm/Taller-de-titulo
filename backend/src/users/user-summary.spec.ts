@@ -1,4 +1,5 @@
 import type { TenantActor } from '../common/tenant/tenant-actor';
+import type { AuditSearchRecorder } from '../audit/audit-search-recorder';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import { DetectionsController } from '../detections/detections.controller';
 import type { DetectionsService } from '../detections/detections.service';
@@ -20,6 +21,9 @@ import {
   optionalEmbeddedUserFor,
   toUserSummary,
 } from './user-summary';
+
+/** Request mínima de `listAttempts` (la auditoría de búsquedas lee ip y user-agent). */
+const REQUEST = { headers: {} };
 
 const ORG = '11111111-1111-4111-8111-111111111111';
 
@@ -220,9 +224,16 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
         getContext: () =>
           Promise.resolve({ organizationId: ORG, isSuperAdmin: false }),
       } as unknown as TenantContextService,
+      {
+        recordAccessHistorySearch: jest.fn().mockResolvedValue(undefined),
+      } as unknown as AuditSearchRecorder,
     );
 
-    const { items: attempts } = await controller.listAttempts(CONCIERGE, {});
+    const { items: attempts } = await controller.listAttempts(
+      CONCIERGE,
+      {},
+      REQUEST,
+    );
 
     expect(attempts[0].residente).toEqual({
       id: 'res-1',

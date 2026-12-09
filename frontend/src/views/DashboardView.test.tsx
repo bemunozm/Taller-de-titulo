@@ -46,6 +46,7 @@ function makeRawSummary(security: Partial<RawDashboardSummary['security']> = {})
       camerasTotal: 0,
       camerasInactive: 0,
       errorRateLast24h: 0,
+      avgDetectionConfidence: 0,
       avgResponseTime: 0,
       totalLogsToday: 0,
       criticalErrorsToday: 0,
@@ -70,6 +71,20 @@ describe('dashboardSummarySchema', () => {
   it('usa 0 para awaitingApprovalVisits si el backend aún no lo envía', () => {
     const summary = dashboardSummarySchema.parse(makeRawSummary())
     expect(summary.security.awaitingApprovalVisits).toBe(0)
+  })
+
+  it('si el servidor aún envía solo avgResponseTime, lo usa como confianza en vez de fallar', () => {
+    const raw = makeRawSummary()
+    raw.systemHealth.avgDetectionConfidence = undefined
+    raw.systemHealth.avgResponseTime = 0.82
+    expect(dashboardSummarySchema.parse(raw).systemHealth.avgDetectionConfidence).toBe(0.82)
+  })
+
+  it('con avgDetectionConfidence presente, manda sobre el nombre anterior', () => {
+    const raw = makeRawSummary()
+    raw.systemHealth.avgDetectionConfidence = 0.9
+    raw.systemHealth.avgResponseTime = 0.5
+    expect(dashboardSummarySchema.parse(raw).systemHealth.avgDetectionConfidence).toBe(0.9)
   })
 
   it('respeta awaitingApprovalVisits cuando viene', () => {

@@ -184,7 +184,7 @@ export class E2eScenario {
       `crear el rol ${label}`,
     );
     const roleId = stringAt(response.json, 'id', 'rol');
-    // `POST /roles` ignora `permissionIds`: los permisos van por su propia ruta.
+    // `POST /roles` ya guarda `permissionIds`; este PUT reemplaza el conjunto (idempotente).
     ensureStatus(
       await this.superAdmin.http.request({
         method: 'PUT',

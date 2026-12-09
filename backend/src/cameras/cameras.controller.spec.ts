@@ -126,9 +126,12 @@ describe('CamerasController', () => {
       const updateGuardianZones = jest
         .fn()
         .mockResolvedValue({ id: 'c', name: 'n', guardianZones: [] });
-      const zonesController = new CamerasController({
-        updateGuardianZones,
-      } as unknown as CamerasService, noStatus);
+      const zonesController = new CamerasController(
+        {
+          updateGuardianZones,
+        } as unknown as CamerasService,
+        noStatus,
+      );
       const dto = Object.assign(new UpdateGuardianZonesDto(), {
         zones: [
           [
@@ -139,7 +142,7 @@ describe('CamerasController', () => {
         ],
       });
 
-      await zonesController.updateZones(CAMERA_ID, dto);
+      await zonesController.updateZones(CAMERA_ID, dto, {});
 
       expect(updateGuardianZones).toHaveBeenCalledWith(CAMERA_ID, dto.zones);
     });
@@ -198,9 +201,12 @@ describe('CamerasController', () => {
       const updateGuardianPassageLine = jest
         .fn()
         .mockResolvedValue({ id: CAMERA_ID });
-      const passageController = new CamerasController({
-        updateGuardianPassageLine,
-      } as unknown as CamerasService, noStatus);
+      const passageController = new CamerasController(
+        {
+          updateGuardianPassageLine,
+        } as unknown as CamerasService,
+        noStatus,
+      );
       const line = {
         from: { x: 0.3, y: 0.6 },
         to: { x: 0.7, y: 0.6 },
@@ -212,12 +218,14 @@ describe('CamerasController', () => {
         Object.assign(new UpdateGuardianPassageLineDto(), {
           passageLine: line,
         }),
+        {},
       );
       await passageController.updateGuardianPassageLine(
         CAMERA_ID,
         Object.assign(new UpdateGuardianPassageLineDto(), {
           passageLine: null,
         }),
+        {},
       );
 
       expect(updateGuardianPassageLine).toHaveBeenNthCalledWith(
@@ -278,16 +286,19 @@ describe('CamerasController', () => {
       const updateLprSettings = jest.fn().mockResolvedValue({ id: CAMERA_ID });
       const getLprSettings = jest.fn().mockResolvedValue({ id: CAMERA_ID });
       const registerCamera = jest.fn();
-      const lprController = new CamerasController({
-        updateLprSettings,
-        getLprSettings,
-        registerCamera,
-      } as unknown as CamerasService, noStatus);
+      const lprController = new CamerasController(
+        {
+          updateLprSettings,
+          getLprSettings,
+          registerCamera,
+        } as unknown as CamerasService,
+        noStatus,
+      );
       const dto = Object.assign(new UpdateLprSettingsDto(), {
         action: 'register' as const,
       });
 
-      await lprController.updateLprSettings(CAMERA_ID, dto);
+      await lprController.updateLprSettings(CAMERA_ID, dto, {});
       await lprController.getLprSettings(CAMERA_ID);
 
       expect(updateLprSettings).toHaveBeenCalledWith(CAMERA_ID, dto);

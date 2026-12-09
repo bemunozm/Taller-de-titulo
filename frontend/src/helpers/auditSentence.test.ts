@@ -1,0 +1,291 @@
+import { describe, expect, it } from 'vitest'
+import { makeAuditRow } from '@/test/auditFixtures'
+import type { AuditLogRow } from '@/types/audit'
+import { buildAuditSentence, isFailedLog, rowAreaLabel } from './auditSentence'
+
+type Case = [name: string, overrides: Partial<AuditLogRow>, plain: string]
+
+const NO_ACTOR: Partial<AuditLogRow> = { userId: null, user: null, actorRoles: [] }
+
+/** Una prueba por combinación del catálogo real del contrato (sección 5). */
+const CATALOG: Case[] = [
+  ['AUTH LOGIN', { module: 'AUTH', action: 'LOGIN', entityType: 'User', entityLabel: null }, 'Carla Rojas inició sesión'],
+  ['AUTH LOGOUT', { module: 'AUTH', action: 'LOGOUT', entityType: 'User', entityLabel: null }, 'Carla Rojas cerró sesión'],
+  [
+    'AUTH LOGIN_FAILED',
+    { module: 'AUTH', action: 'LOGIN_FAILED', entityType: 'User', entityLabel: null, ...NO_ACTOR, newValue: { attemptedEmail: 'c***@gmail.com', reason: 'INVALID_PASSWORD' } },
+    'Alguien intentó entrar con c•••@gmail.com',
+  ],
+  ['AUTH PASSWORD_CHANGE', { module: 'AUTH', action: 'PASSWORD_CHANGE', entityType: 'User', entityLabel: null }, 'Carla Rojas cambió su contraseña'],
+  ['AUTH PASSWORD_RESET', { module: 'AUTH', action: 'PASSWORD_RESET', entityType: 'User', entityLabel: null }, 'Carla Rojas restableció su contraseña'],
+  ['AUTH CREATE ApiKey', { module: 'AUTH', action: 'CREATE', entityType: 'ApiKey', entityLabel: 'Hub norte' }, 'Carla Rojas creó la clave de servicio Hub norte'],
+  ['AUTH UPDATE ApiKey', { module: 'AUTH', action: 'UPDATE', entityType: 'ApiKey', entityLabel: 'Hub norte' }, 'Carla Rojas revocó la clave de servicio Hub norte'],
+  ['PRIVACY DATA_EXPORT', { module: 'PRIVACY', action: 'DATA_EXPORT', entityType: 'User', entityLabel: null }, 'Carla Rojas descargó sus datos personales'],
+  ['PRIVACY DATA_ERASURE', { module: 'PRIVACY', action: 'DATA_ERASURE', entityType: 'PersonalData', entityLabel: null }, 'Carla Rojas suprimió datos personales'],
+  [
+    'PRIVACY RETENTION_SWEEP',
+    { module: 'PRIVACY', action: 'RETENTION_SWEEP', entityType: 'RetentionRun', entityLabel: null, ...NO_ACTOR, description: 'Barrido de retención de datos personales' },
+    'El sistema ejecutó la limpieza de datos por plazo de conservación',
+  ],
+  ['USERS CREATE', { module: 'USERS', action: 'CREATE', entityType: 'User', entityLabel: null }, 'Carla Rojas creó una cuenta'],
+  ['USERS UPDATE perfil', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Usuario actualizó su perfil' }, 'Carla Rojas actualizó su perfil'],
+  ['USERS UPDATE foto', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Usuario actualizó su foto de perfil' }, 'Carla Rojas cambió su foto de perfil'],
+  ['USERS UPDATE deshabilitado', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Usuario deshabilitado temporalmente' }, 'Carla Rojas deshabilitó a un usuario'],
+  ['USERS UPDATE habilitado', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Usuario habilitado nuevamente' }, 'Carla Rojas habilitó de nuevo a un usuario'],
+  ['USERS UPDATE activación', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Correo de activación reenviado' }, 'Carla Rojas reenvió un correo de activación'],
+  ['USERS UPDATE otro', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Información de usuario actualizada' }, 'Carla Rojas actualizó una cuenta'],
+  ['USERS DELETE', { module: 'USERS', action: 'DELETE', entityType: 'User', entityLabel: null }, 'Carla Rojas deshabilitó a un usuario'],
+  ['ROLES CREATE', { module: 'ROLES', action: 'CREATE', entityType: 'Role', entityLabel: 'Jardinería' }, 'Carla Rojas creó el rol Jardinería'],
+  ['ROLES UPDATE', { module: 'ROLES', action: 'UPDATE', entityType: 'Role', entityLabel: 'Jardinería' }, 'Carla Rojas cambió el rol Jardinería'],
+  ['ROLES PERMISSION_GRANT', { module: 'ROLES', action: 'PERMISSION_GRANT', entityType: 'Role', entityLabel: 'Jardinería' }, 'Carla Rojas cambió los permisos del rol Jardinería'],
+  ['ROLES DELETE', { module: 'ROLES', action: 'DELETE', entityType: 'Role', entityLabel: 'Jardinería' }, 'Carla Rojas eliminó el rol Jardinería'],
+  ['PERMISSIONS CREATE', { module: 'PERMISSIONS', action: 'CREATE', entityType: 'Permission', entityLabel: 'users.read' }, 'Carla Rojas creó el permiso users.read'],
+  ['PERMISSIONS UPDATE', { module: 'PERMISSIONS', action: 'UPDATE', entityType: 'Permission', entityLabel: 'users.read' }, 'Carla Rojas cambió el permiso users.read'],
+  ['PERMISSIONS DELETE', { module: 'PERMISSIONS', action: 'DELETE', entityType: 'Permission', entityLabel: 'users.read' }, 'Carla Rojas eliminó el permiso users.read'],
+  ['CAMERAS CREATE', { module: 'CAMERAS', action: 'CREATE' }, 'Carla Rojas creó la cámara Portón 1'],
+  ['CAMERAS UPDATE', { module: 'CAMERAS', action: 'UPDATE' }, 'Carla Rojas cambió la cámara Portón 1'],
+  ['CAMERAS DELETE', { module: 'CAMERAS', action: 'DELETE' }, 'Carla Rojas eliminó la cámara Portón 1'],
+  ['CAMERAS CAMERA_REGISTER', { module: 'CAMERAS', action: 'CAMERA_REGISTER' }, 'Carla Rojas registró la cámara Portón 1 en el servidor de video'],
+  ['CAMERAS READ', { module: 'CAMERAS', action: 'READ' }, 'Carla Rojas consultó la dirección de origen de la cámara Portón 1'],
+  ['STREAMS READ', { module: 'STREAMS', action: 'READ', entityType: 'Stream', entityLabel: null }, 'Carla Rojas vio una cámara en vivo'],
+  ['DETECTIONS READ recorte', { module: 'DETECTIONS', action: 'READ', entityType: null, entityLabel: null, description: 'Consulta del recorte de una patente' }, 'Carla Rojas consultó el recorte de una patente'],
+  ['DETECTIONS READ cuadro', { module: 'DETECTIONS', action: 'READ', entityType: null, entityLabel: null, description: 'Consulta del cuadro completo de una detección' }, 'Carla Rojas consultó el cuadro completo de una detección'],
+  ['DETECTIONS READ intento', { module: 'DETECTIONS', action: 'READ', entityType: null, entityLabel: null, description: 'Consulta de un intento de acceso' }, 'Carla Rojas consultó un intento de acceso'],
+  ['DETECTIONS UPDATE', { module: 'DETECTIONS', action: 'UPDATE', entityType: null, entityLabel: null, description: 'Respuesta a detección pendiente' }, 'Carla Rojas respondió una detección pendiente'],
+  ['DETECTIONS UPDATE AnomalyEvent', { module: 'DETECTIONS', action: 'UPDATE', entityType: 'AnomalyEvent', entityLabel: null }, 'Carla Rojas revisó una anomalía del Guardián'],
+  ['FAMILIES CREATE', { module: 'FAMILIES', action: 'CREATE', entityType: 'Family', entityLabel: 'Unidad A-101' }, 'Carla Rojas creó una familia de la Unidad A-101'],
+  ['FAMILIES UPDATE', { module: 'FAMILIES', action: 'UPDATE', entityType: 'Family', entityLabel: 'Unidad A-101' }, 'Carla Rojas cambió una familia de la Unidad A-101'],
+  ['FAMILIES UPDATE restaurada', { module: 'FAMILIES', action: 'UPDATE', entityType: 'Family', entityLabel: null, description: 'Familia restaurada' }, 'Carla Rojas restauró una familia'],
+  ['FAMILIES DELETE', { module: 'FAMILIES', action: 'DELETE', entityType: 'Family', entityLabel: 'Unidad A-101' }, 'Carla Rojas eliminó una familia de la Unidad A-101'],
+  ['VEHICLES CREATE', { module: 'VEHICLES', action: 'CREATE', entityType: 'Vehicle', entityLabel: 'AB**12' }, 'Carla Rojas registró el vehículo AB••12'],
+  ['VEHICLES UPDATE', { module: 'VEHICLES', action: 'UPDATE', entityType: 'Vehicle', entityLabel: 'AB**12' }, 'Carla Rojas cambió el vehículo AB••12'],
+  ['VEHICLES DELETE', { module: 'VEHICLES', action: 'DELETE', entityType: 'Vehicle', entityLabel: 'AB**12' }, 'Carla Rojas eliminó el vehículo AB••12'],
+  ['VISITS CREATE', { module: 'VISITS', action: 'CREATE', entityType: 'Visit', entityLabel: 'Unidad A-101' }, 'Carla Rojas registró una visita para la Unidad A-101'],
+  ['VISITS UPDATE', { module: 'VISITS', action: 'UPDATE', entityType: 'Visit', entityLabel: null }, 'Carla Rojas cambió una visita'],
+  ['VISITS DELETE', { module: 'VISITS', action: 'DELETE', entityType: 'Visit', entityLabel: null }, 'Carla Rojas eliminó una visita'],
+  ['VISITS VISIT_CHECK_IN', { module: 'VISITS', action: 'VISIT_CHECK_IN', entityType: 'Visit', entityLabel: null }, 'Carla Rojas registró el ingreso de una visita'],
+  ['VISITS VISIT_CHECK_OUT', { module: 'VISITS', action: 'VISIT_CHECK_OUT', entityType: 'Visit', entityLabel: null }, 'Carla Rojas registró la salida de una visita'],
+  ['VISITS VISIT_QR_VALIDATE', { module: 'VISITS', action: 'VISIT_QR_VALIDATE', entityType: 'Visit', entityLabel: null }, 'Carla Rojas validó el código de una visita'],
+  ['UNITS CREATE', { module: 'UNITS', action: 'CREATE', entityType: 'Unit', entityLabel: 'A-101' }, 'Carla Rojas creó la unidad A-101'],
+  ['UNITS UPDATE', { module: 'UNITS', action: 'UPDATE', entityType: 'Unit', entityLabel: 'A-101' }, 'Carla Rojas cambió la unidad A-101'],
+  ['UNITS DELETE', { module: 'UNITS', action: 'DELETE', entityType: 'Unit', entityLabel: 'A-101' }, 'Carla Rojas eliminó la unidad A-101'],
+  ['GATE ManualAccessOpen portón', { module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'ManualAccessOpen', entityLabel: 'Portón vehicular' }, 'Carla Rojas abrió el portón a mano'],
+  ['GATE ManualAccessOpen puerta', { module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'ManualAccessOpen', entityLabel: 'Puerta peatonal' }, 'Carla Rojas abrió la puerta peatonal a mano'],
+  [
+    'GATE DoorOpenCommand sin actor',
+    { module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'DoorOpenCommand', entityLabel: 'Portón vehicular', ...NO_ACTOR, newValue: { source: 'lpr', delivered: true } },
+    'Orden de apertura del portón',
+  ],
+  [
+    'GATE DoorOpenCommand con actor',
+    { module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'DoorOpenCommand', entityLabel: 'Portón vehicular', newValue: { source: 'manual', delivered: true } },
+    'Carla Rojas pidió abrir el portón',
+  ],
+  [
+    'GATE DoorOpenHold',
+    { module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'DoorOpenHold', entityLabel: 'Portón vehicular', ...NO_ACTOR, newValue: { event: 'held', heldMs: 2400 } },
+    'El portón esperó para abrir: había una persona en la puerta peatonal',
+  ],
+  [
+    'GATE DoorOpenRejected',
+    { module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'DoorOpenRejected', entityLabel: 'Puerta peatonal', ...NO_ACTOR },
+    'El módulo no ejecutó la orden de abrir la puerta peatonal',
+  ],
+  [
+    'KIOSCO canje',
+    { module: 'DIGITAL_CONCIERGE', action: 'VISIT_QR_VALIDATE', entityType: 'Visit', entityLabel: null, ...NO_ACTOR, newValue: { result: 'granted' } },
+    'El kiosco canjeó un código de visita',
+  ],
+  ['HUB CREATE', { module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'Hub', entityLabel: 'hub-001' }, 'Carla Rojas dio de alta el módulo de acceso hub-001'],
+  ['HUB UPDATE', { module: 'DIGITAL_CONCIERGE', action: 'UPDATE', entityType: 'Hub', entityLabel: 'hub-001' }, 'Carla Rojas actualizó el módulo de acceso hub-001'],
+  ['HUB OTA', { module: 'DIGITAL_CONCIERGE', action: 'UPDATE', entityType: 'HubOta', entityLabel: 'hub-001' }, 'Carla Rojas ordenó una actualización del módulo hub-001'],
+  ['HUB CONFIG', { module: 'DIGITAL_CONCIERGE', action: 'UPDATE', entityType: 'HubConfig', entityLabel: 'hub-001' }, 'Carla Rojas ajustó la configuración del módulo hub-001'],
+  ['HUB REBOOT', { module: 'DIGITAL_CONCIERGE', action: 'UPDATE', entityType: 'HubReboot', entityLabel: 'hub-001' }, 'Carla Rojas reinició el módulo hub-001'],
+  ['HUB SECRET', { module: 'DIGITAL_CONCIERGE', action: 'UPDATE', entityType: 'HubSecretRotation', entityLabel: 'hub-001' }, 'Carla Rojas renovó la clave de seguridad del módulo hub-001'],
+  [
+    'HUB LINK',
+    { module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'HubLinkRecovered', entityLabel: 'hub-001', ...NO_ACTOR },
+    'El módulo hub-001 recuperó la conexión',
+  ],
+  [
+    'DETECTIONS READ búsqueda de patente',
+    { module: 'DETECTIONS', action: 'READ', entityType: null, entityId: null, entityLabel: 'TB**40', description: 'Búsqueda en el historial de accesos' },
+    'Carla Rojas buscó la patente TB••40 en el historial de accesos',
+  ],
+  [
+    'DETECTIONS READ búsqueda de una patente muy corta',
+    { module: 'DETECTIONS', action: 'READ', entityType: null, entityId: null, entityLabel: '***', description: 'Búsqueda en el historial de accesos' },
+    'Carla Rojas buscó una patente en el historial de accesos',
+  ],
+  [
+    'DETECTIONS READ búsqueda sin rótulo',
+    { module: 'DETECTIONS', action: 'READ', entityType: null, entityId: null, entityLabel: null, description: 'Búsqueda en el historial de accesos' },
+    'Carla Rojas buscó una patente en el historial de accesos',
+  ],
+  [
+    'DETECTIONS DATA_EXPORT',
+    { module: 'DETECTIONS', action: 'DATA_EXPORT', entityType: null, entityId: null, entityLabel: null, description: 'Exportación de tiempos de respuesta' },
+    'Carla Rojas exportó los tiempos de respuesta',
+  ],
+  ['ROLES UPDATE restaurado', { module: 'ROLES', action: 'UPDATE', entityType: 'Role', entityLabel: 'Jardinería', description: 'Rol restaurado' }, 'Carla Rojas restauró el rol Jardinería'],
+  [
+    'HUB DISPLACEMENT',
+    { module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'HubDisplacement', entityLabel: 'hub-001', ...NO_ACTOR },
+    'El módulo hub-001 se desconectó varias veces por reconexiones',
+  ],
+]
+
+describe('buildAuditSentence: catálogo real', () => {
+  it.each(CATALOG)('%s', (_name, overrides, plain) => {
+    expect(buildAuditSentence(makeAuditRow(overrides)).plain).toBe(plain)
+  })
+})
+
+describe('buildAuditSentence', () => {
+  it('sin rótulo la frase sigue siendo correcta', () => {
+    const sentence = buildAuditSentence(makeAuditRow({ module: 'CAMERAS', action: 'UPDATE', entityLabel: null }))
+    expect(sentence.plain).toBe('Carla Rojas cambió una cámara')
+  })
+
+  it('el nombre de lo afectado va en negrita', () => {
+    const { parts } = buildAuditSentence(makeAuditRow())
+    expect(parts.filter((part) => part.strong).map((part) => part.text)).toEqual(['Carla Rojas', 'Portón 1'])
+  })
+
+  it('sin actor, un cambio se atribuye al sistema', () => {
+    expect(buildAuditSentence(makeAuditRow({ ...NO_ACTOR })).plain).toBe('El sistema cambió la cámara Portón 1')
+  })
+
+  it('el canje denegado del kiosco dice por qué en la segunda línea', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({ module: 'DIGITAL_CONCIERGE', action: 'VISIT_QR_VALIDATE', entityType: 'Visit', entityLabel: null, ...NO_ACTOR, newValue: { result: 'denied', reason: 'expired' } }),
+    )
+    expect(sentence.plain).toBe('El kiosco rechazó un código de visita')
+    expect(sentence.detail).toBe('El código venció')
+  })
+
+  it('un ingreso fallido sin correo legible no inventa uno', () => {
+    const sentence = buildAuditSentence(makeAuditRow({ module: 'AUTH', action: 'LOGIN_FAILED', entityType: 'User', entityLabel: null, ...NO_ACTOR, newValue: { reason: 'INVALID_EMAIL' } }))
+    expect(sentence.plain).toBe('Alguien intentó iniciar sesión sin lograrlo')
+    expect(sentence.detail).toBe('El correo no es válido')
+  })
+
+  it('la exportación de tiempos dice el período y cuántas filas, sin mostrar la patente', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({
+        module: 'DETECTIONS',
+        action: 'DATA_EXPORT',
+        entityType: null,
+        entityLabel: null,
+        description: 'Exportación de tiempos de respuesta',
+        newValue: { range: { from: '2026-12-01T03:00:00.000Z', to: '2026-12-09T02:59:59.999Z', timezone: 'America/Santiago' }, rowCount: 1284, total: 1284, truncated: false },
+      }),
+    )
+    expect(sentence.detail).toBe('Pasadas del 1 dic al 8 dic · 1.284 filas')
+  })
+
+  it('una exportación fallida no afirma que se exportó', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({ module: 'DETECTIONS', action: 'DATA_EXPORT', entityType: null, entityLabel: null, description: 'Exportación de tiempos de respuesta - FAILED: rango inválido', metadata: { statusCode: 400 } }),
+    )
+    expect(sentence.plain).toBe('Carla Rojas intentó exportar los tiempos de respuesta')
+  })
+
+  it('una búsqueda de patente fallida dice que se intentó', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({ module: 'DETECTIONS', action: 'READ', entityType: null, entityLabel: 'TB**40', description: 'Búsqueda en el historial de accesos - FAILED: x', metadata: { statusCode: 500 } }),
+    )
+    expect(sentence.plain).toBe('Carla Rojas intentó buscar la patente TB••40 en el historial de accesos')
+  })
+
+  it('editar un rol dice cuántos permisos se agregaron y quitaron', () => {
+    const role = { id: 'r1', name: 'Jardinería', description: null, permissions: ['visits.check-in', 'visits.read'] }
+    const sentence = buildAuditSentence(
+      makeAuditRow({
+        module: 'ROLES',
+        action: 'UPDATE',
+        entityType: 'Role',
+        entityLabel: 'Jardinería',
+        description: 'Información de rol actualizada',
+        oldValue: role,
+        newValue: { ...role, permissions: ['visits.read', 'visits.create', 'cameras.read'] },
+      }),
+    )
+    expect(sentence.plain).toBe('Carla Rojas cambió el rol Jardinería')
+    expect(sentence.detail).toBe('Agregó 2, quitó 1 en permisos')
+  })
+
+  it('eliminar un rol no inventa un detalle de cambios', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({ module: 'ROLES', action: 'DELETE', entityType: 'Role', entityLabel: 'Jardinería', description: 'Rol eliminado (borrado lógico)', oldValue: { id: 'r1', name: 'Jardinería', description: null, permissions: ['visits.read'] }, newValue: null }),
+    )
+    expect(sentence.plain).toBe('Carla Rojas eliminó el rol Jardinería')
+    expect(sentence.detail).toBeNull()
+  })
+
+  it('la apertura manual dice de dónde viene', () => {
+    const sentence = buildAuditSentence(makeAuditRow({ module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'ManualAccessOpen', entityLabel: 'Portón vehicular' }))
+    expect(sentence.detail).toBe('Desde la web')
+  })
+
+  it('el inicio de sesión muestra navegador y sistema', () => {
+    const sentence = buildAuditSentence(makeAuditRow({ module: 'AUTH', action: 'LOGIN', entityType: 'User', entityLabel: null }))
+    expect(sentence.detail).toBe('Chrome en Windows')
+  })
+
+  it('un cambio con antes y después resume lo que cambió', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({ oldValue: { id: 'cam-1', enableLpr: false }, newValue: { id: 'cam-1', enableLpr: true } }),
+    )
+    expect(sentence.detail).toBe('Encendió la lectura de patentes')
+  })
+
+  describe('respaldo', () => {
+    it('una acción antigua sin emisor se dice en español', () => {
+      expect(buildAuditSentence(makeAuditRow({ module: 'VEHICLES', action: 'VEHICLE_AUTHORIZE', entityType: null })).plain).toBe('Carla Rojas autorizó un vehículo')
+    })
+
+    it('una combinación imprevista usa la descripción del servidor', () => {
+      const sentence = buildAuditSentence(makeAuditRow({ module: 'NOTIFICATIONS', action: 'CREATE', entityType: null, description: 'Aviso enviado a todos' }))
+      expect(sentence.plain).toBe('Carla Rojas realizó una acción en notificaciones')
+      expect(sentence.detail).toBe('Aviso enviado a todos')
+    })
+
+    it('una acción desconocida (backend más nuevo) no rompe', () => {
+      const sentence = buildAuditSentence(makeAuditRow({ module: 'CAMERAS', action: 'SOMETHING_NEW' as AuditLogRow['action'], description: null }))
+      expect(sentence.plain).toContain('Carla Rojas')
+      expect(sentence.detail).toBeNull()
+    })
+  })
+
+  describe('registros fallidos', () => {
+    const failed = makeAuditRow({ description: 'Configuración de cámara actualizada - FAILED: connect ECONNREFUSED 10.0.0.2:5432', metadata: { statusCode: 500 } })
+
+    it('se marcan como "No se completó" sin mostrar el texto crudo', () => {
+      const sentence = buildAuditSentence(failed)
+      expect(sentence.failed).toBe(true)
+      expect(sentence.detail).toBe('No se completó')
+      expect(sentence.plain).not.toContain('ECONNREFUSED')
+    })
+
+    it('la frase no afirma que se hizo', () => {
+      expect(buildAuditSentence(failed).plain).toBe('Carla Rojas intentó cambiar la cámara Portón 1')
+    })
+
+    it('un código de respuesta de error basta, aunque la descripción no lo diga', () => {
+      expect(isFailedLog({ description: 'Cámara eliminada del sistema', metadata: { statusCode: 403 } })).toBe(true)
+      expect(isFailedLog({ description: 'Cámara eliminada del sistema', metadata: { statusCode: 200 } })).toBe(false)
+    })
+  })
+})
+
+describe('rowAreaLabel', () => {
+  it('las aperturas del portón son "Portón" y el canje del kiosco es "Visitas"', () => {
+    expect(rowAreaLabel({ module: 'DIGITAL_CONCIERGE', action: 'CREATE', entityType: 'ManualAccessOpen' })).toBe('Portón')
+    expect(rowAreaLabel({ module: 'DIGITAL_CONCIERGE', action: 'VISIT_QR_VALIDATE', entityType: 'Visit' })).toBe('Visitas')
+  })
+
+  it('autenticación se dice "Sesiones"', () => {
+    expect(rowAreaLabel({ module: 'AUTH', action: 'LOGIN', entityType: 'User' })).toBe('Sesiones')
+  })
+})

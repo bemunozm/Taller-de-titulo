@@ -272,7 +272,6 @@ describe('AuthController', () => {
         expect.objectContaining({
           module: AuditModule.AUTH,
           action: AuditAction.PASSWORD_CHANGE,
-          captureRequest: false,
           captureResponse: false,
         }),
       );

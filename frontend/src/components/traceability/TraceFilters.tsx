@@ -12,7 +12,7 @@ export interface CameraOption {
   name: string
 }
 
-interface FilterSelectProps {
+export interface FilterSelectProps {
   label: string
   value: string
   options: ReadonlyArray<FilterOption>
@@ -25,7 +25,7 @@ interface FilterSelectProps {
   variant: 'pill' | 'field'
 }
 
-function FilterSelect({ label, value, options, onChange, icon: Icon, active, onClear, variant }: FilterSelectProps) {
+export function FilterSelect({ label, value, options, onChange, icon: Icon, active, onClear, variant }: FilterSelectProps) {
   const current = options.find((option) => option.value === value)
   const select = (
     <span

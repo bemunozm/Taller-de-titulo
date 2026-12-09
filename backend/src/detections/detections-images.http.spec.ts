@@ -36,6 +36,7 @@ import {
 import { AccessAttempt } from './entities/access-attempt.entity';
 import { PlateDetection } from './entities/plate-detection.entity';
 import { VehiclePassagesService } from './vehicle-passages.service';
+import { AuditSearchRecorder } from '../audit/audit-search-recorder';
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
@@ -297,6 +298,12 @@ async function buildApp() {
       AuthGuard,
       AuthorizationGuard,
       TenantContextService,
+      {
+        provide: AuditSearchRecorder,
+        useValue: {
+          recordAccessHistorySearch: jest.fn().mockResolvedValue(undefined),
+        },
+      },
       DetectionsService,
       {
         provide: GateSafetyService,

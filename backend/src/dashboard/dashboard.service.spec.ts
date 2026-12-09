@@ -9,6 +9,7 @@ import type { Family } from '../families/entities/family.entity';
 import type { AuditLog } from '../audit/entities/audit-log.entity';
 import type { SystemLog } from '../logs/entities/system-log.entity';
 import type { Vehicle } from '../vehicles/entities/vehicle.entity';
+import type { AccessAttempt } from '../detections/entities/access-attempt.entity';
 import { DUPLICATE_ACCESS_DECISION } from '../detections/access-decision';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 
@@ -77,6 +78,7 @@ describe('DashboardService — métricas de tiempo de respuesta sin "Duplicado"'
       {} as Repository<AuditLog>,
       {} as Repository<SystemLog>,
       {} as Repository<Vehicle>,
+      {} as Repository<AccessAttempt>,
     );
   });
 
@@ -89,13 +91,6 @@ describe('DashboardService — métricas de tiempo de respuesta sin "Duplicado"'
 
     expect(builders).toHaveLength(2);
     expect(builders.every(excludesDuplicates)).toBe(true);
-  });
-
-  it('getResponseTimeDetailed (export CSV con "Cumple SLA"): también excluye "Duplicado"', async () => {
-    await service.getResponseTimeDetailed({ period: 'week' }, SUPER_ADMIN);
-
-    expect(builders).toHaveLength(1);
-    expect(excludesDuplicates(builders[0])).toBe(true);
   });
 });
 
@@ -160,6 +155,7 @@ describe('DashboardService — acotado al condominio del actor (P5.B)', () => {
   let families: FakeRepository;
   let audit: FakeRepository;
   let logs: FakeRepository;
+  let attempts: FakeRepository;
   let service: DashboardService;
 
   /** Cada `where` de `count`/`find` lleva el condominio del actor. */
@@ -199,6 +195,7 @@ describe('DashboardService — acotado al condominio del actor (P5.B)', () => {
     families = fakeRepository();
     audit = fakeRepository();
     logs = fakeRepository();
+    attempts = fakeRepository();
     service = new DashboardService(
       detections as unknown as Repository<PlateDetection>,
       visits as unknown as Repository<Visit>,
@@ -208,6 +205,7 @@ describe('DashboardService — acotado al condominio del actor (P5.B)', () => {
       audit as unknown as Repository<AuditLog>,
       logs as unknown as Repository<SystemLog>,
       {} as Repository<Vehicle>,
+      attempts as unknown as Repository<AccessAttempt>,
     );
   });
 
@@ -223,6 +221,7 @@ describe('DashboardService — acotado al condominio del actor (P5.B)', () => {
     expectScopedFindOptions(families);
     expectScopedBuilders(detections, 'detection');
     expectScopedBuilders(visits, 'visit');
+    expectScopedBuilders(attempts, 'attempt');
     expect(logs.count).not.toHaveBeenCalled();
     expect(logs.createQueryBuilder).not.toHaveBeenCalled();
     expect(summary.systemHealth.services).toEqual([]);
@@ -336,7 +335,6 @@ describe('DashboardService — acotado al condominio del actor (P5.B)', () => {
     await service.getCameraActivity(CTX_A);
     await service.getLatestDetections({ limit: 5 }, CTX_A);
     await service.getResponseTimeMetrics({ period: 'today' }, CTX_A);
-    await service.getResponseTimeDetailed({ period: 'today' }, CTX_A);
 
     expectScopedBuilders(detections, 'detection');
     expectScopedBuilders(visits, 'visit');
@@ -346,8 +344,173 @@ describe('DashboardService — acotado al condominio del actor (P5.B)', () => {
     expect(logs.createQueryBuilder).not.toHaveBeenCalled();
   });
 
+  it('summary: unauthorizedVehicles son las pasadas Denegado de hoy (no las detecciones) y alimenta alertsPending', async () => {
+    detections.count.mockResolvedValue(40);
+    const original = attempts.createQueryBuilder.getMockImplementation();
+    attempts.createQueryBuilder.mockImplementation(() => {
+      const qb = original?.() as { getCount: jest.Mock };
+      qb.getCount.mockResolvedValue(7);
+      return qb;
+    });
+
+    const { security } = await service.getDashboardSummary(
+      { period: 'today' },
+      CTX_A,
+    );
+
+    expect(security.detectionsToday).toBe(40);
+    expect(security.unauthorizedVehicles).toBe(7);
+    expect(security.alertsPending).toBe(1);
+    expect(attempts.builders[0].andWhereCalls).toContainEqual([
+      'attempt.decision = :deniedDecision',
+      { deniedDecision: 'Denegado' },
+    ]);
+  });
+
+  it('summary: systemHealth.avgDetectionConfidence es la confianza; avgResponseTime queda como alias deprecado; el tiempo real va en security', async () => {
+    const original = detections.createQueryBuilder.getMockImplementation();
+    detections.createQueryBuilder.mockImplementation(() => {
+      const qb = original?.() as { getRawOne: jest.Mock };
+      qb.getRawOne.mockResolvedValue({
+        avgConfidence: '0.8',
+        avgResponseTime: '1500',
+      });
+      return qb;
+    });
+
+    const { security, systemHealth } = await service.getDashboardSummary(
+      { period: 'today' },
+      CTX_A,
+    );
+
+    expect(systemHealth.avgDetectionConfidence).toBe(0.8);
+    expect(systemHealth.avgResponseTime).toBe(0.8);
+    expect(security.avgResponseTime).toBe(1500);
+  });
+
   it('tendencias de errores (system_logs): vacío para quien no es super-admin', async () => {
     await expect(service.getErrorTrends(CTX_A)).resolves.toEqual([]);
     expect(logs.createQueryBuilder).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * "Hoy" y "este mes" son el día y el mes calendario de CHILE, no los de la
+ * zona del proceso: el servidor corre en UTC y, entre las 21:00 y las 24:00 de
+ * Chile (00:00-03:00 UTC), el día UTC ya cambió.
+ */
+describe('DashboardService — inicio de día y de mes en hora de Chile', () => {
+  const CTX: TenantContext = {
+    organizationId: '11111111-1111-4111-8111-111111111111',
+    isSuperAdmin: false,
+  };
+  // 2026-12-01 02:30Z = 30 de noviembre, 23:30 en Chile (UTC-3).
+  const NOW = new Date('2026-12-01T02:30:00.000Z');
+  const CHILE_TODAY_START = '2026-11-30T03:00:00.000Z';
+  const CHILE_MONTH_START = '2026-11-01T03:00:00.000Z';
+
+  interface Call {
+    sql: string;
+    params: Record<string, unknown> | undefined;
+  }
+
+  let detectionWheres: Call[];
+  let detectionParams: Array<[string, unknown]>;
+  let visits: { count: jest.Mock };
+  let service: DashboardService;
+
+  function recordingBuilder() {
+    const qb: Record<string, unknown> = {};
+    const chain = () => qb;
+    for (const method of [
+      'leftJoin',
+      'select',
+      'addSelect',
+      'groupBy',
+      'orderBy',
+      'andWhere',
+    ]) {
+      qb[method] = jest.fn(chain);
+    }
+    qb.where = jest.fn((sql: string, params?: Record<string, unknown>) => {
+      detectionWheres.push({ sql, params });
+      return qb;
+    });
+    qb.setParameter = jest.fn((name: string, value: unknown) => {
+      detectionParams.push([name, value]);
+      return qb;
+    });
+    qb.getRawOne = jest.fn().mockResolvedValue({});
+    qb.getRawMany = jest.fn().mockResolvedValue([]);
+    return qb;
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(NOW);
+    detectionWheres = [];
+    detectionParams = [];
+    visits = { count: jest.fn().mockResolvedValue(0) };
+    service = new DashboardService(
+      {
+        createQueryBuilder: jest.fn(() => recordingBuilder()),
+      } as unknown as Repository<PlateDetection>,
+      visits as unknown as Repository<Visit>,
+      {} as Repository<Camera>,
+      {} as Repository<User>,
+      {} as Repository<Family>,
+      {} as Repository<AuditLog>,
+      {} as Repository<SystemLog>,
+      {} as Repository<Vehicle>,
+      {} as Repository<AccessAttempt>,
+    );
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  function startDateOf(): Date {
+    const first = detectionWheres.find(
+      ({ params }) => params && 'startDate' in params,
+    );
+    return first?.params?.startDate as Date;
+  }
+
+  it('distribución de visitas del mes: desde el 1.º del mes de Chile (no del mes UTC)', async () => {
+    await service.getVisitTypeDistribution(CTX);
+
+    expect(visits.count).toHaveBeenCalledTimes(2);
+    for (const [options] of visits.count.mock.calls as Array<
+      [{ where: { createdAt: { value: Date } } }]
+    >) {
+      expect(options.where.createdAt.value.toISOString()).toBe(
+        CHILE_MONTH_START,
+      );
+    }
+  });
+
+  it("getResponseTimeMetrics 'month' parte el 1.º del mes de Chile", async () => {
+    await service.getResponseTimeMetrics({ period: 'month' }, CTX);
+
+    expect(startDateOf().toISOString()).toBe(CHILE_MONTH_START);
+  });
+
+  it.each(['today', 'custom', 'cualquier-otro'])(
+    "getResponseTimeMetrics '%s' (sin rango) parte la medianoche de Chile",
+    async (period) => {
+      await service.getResponseTimeMetrics({ period }, CTX);
+
+      expect(startDateOf().toISOString()).toBe(CHILE_TODAY_START);
+    },
+  );
+
+  it('detecciones por hora: "hoy" desde la medianoche de Chile y la hora en la zona de Chile', async () => {
+    await service.getDetectionsByHour(CTX);
+
+    const where = detectionWheres.find(({ params }) => params?.todayStart);
+    expect((where?.params?.todayStart as Date).toISOString()).toBe(
+      CHILE_TODAY_START,
+    );
+    expect(detectionParams).toContainEqual(['tz', 'America/Santiago']);
   });
 });

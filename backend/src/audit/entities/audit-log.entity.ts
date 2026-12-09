@@ -122,11 +122,22 @@ export class AuditLog {
   @Column({ nullable: true })
   entityType: string; // Tipo de entidad (User, Camera, Visit, etc.)
 
-  @Column({ type: 'jsonb', nullable: true })
-  oldValue: any; // Estado anterior (para UPDATE/DELETE)
+  /**
+   * Texto corto y legible de la entidad afectada, fijado al escribir (nombre
+   * de cámara, rol o permiso; identificador de unidad; patente ENMASCARADA;
+   * ubicación del hub). Nunca nombres de personas: en User, Visit, Family y
+   * PersonalData queda nulo o un texto no personal (la unidad).
+   */
+  @Column({ type: 'varchar', length: 200, nullable: true })
+  entityLabel: string | null;
 
+  /** Estado anterior (instantánea acotada y redactada; UPDATE/DELETE). */
   @Column({ type: 'jsonb', nullable: true })
-  newValue: any; // Estado nuevo (para CREATE/UPDATE)
+  oldValue: unknown;
+
+  /** Estado nuevo (instantánea acotada y redactada; CREATE/UPDATE). */
+  @Column({ type: 'jsonb', nullable: true })
+  newValue: unknown;
 
   @Column({ type: 'jsonb', nullable: true })
   metadata: {

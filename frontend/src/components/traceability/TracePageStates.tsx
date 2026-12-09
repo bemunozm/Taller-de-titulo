@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom'
 import type { TraceTab } from '@/helpers/traceUrl'
 import { SECONDARY_BUTTON } from './traceButtons'
 
-interface StateBoxProps {
+export interface StateBoxProps {
   icon: ComponentType<SVGProps<SVGSVGElement>>
   iconClassName?: string
   title: string
@@ -13,7 +13,7 @@ interface StateBoxProps {
   role?: 'alert'
 }
 
-function StateBox({ icon: Icon, iconClassName = 'text-fg-muted', title, description, action, role }: StateBoxProps) {
+export function StateBox({ icon: Icon, iconClassName = 'text-fg-muted', title, description, action, role }: StateBoxProps) {
   return (
     <div
       role={role}

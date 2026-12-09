@@ -1,6 +1,7 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuditService } from './audit.service';
+import { AuditSearchRecorder } from './audit-search-recorder';
 import { AuthAuditSinkRegistrar } from './auth-audit-sink.registrar';
 import { AuditController } from './audit.controller';
 import { AuditLog } from './entities/audit-log.entity';
@@ -20,6 +21,7 @@ import { OrganizationMembershipModule } from '../organization-membership/organiz
   controllers: [AuditController],
   providers: [
     AuditService,
+    AuditSearchRecorder,
     // Fase 4 · P4.B: auditoría de login de better-auth (fuera de DI).
     AuthAuditSinkRegistrar,
     {
@@ -27,6 +29,6 @@ import { OrganizationMembershipModule } from '../organization-membership/organiz
       useClass: AuditInterceptor,
     },
   ],
-  exports: [AuditService],
+  exports: [AuditService, AuditSearchRecorder],
 })
 export class AuditModule {}

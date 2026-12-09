@@ -11,6 +11,11 @@ export interface SecurityStats {
   /** Solicitudes del conserje digital esperando al residente (AWAITING_APPROVAL). */
   awaitingApprovalVisits: number;
   completedVisitsToday: number;
+  /**
+   * Pasadas vehiculares de HOY (día de Chile) que terminaron en `Denegado`
+   * (por regla o rechazadas por el conserje). No incluye `Expirado` (nadie
+   * respondió) ni las lecturas `Duplicado`.
+   */
   unauthorizedVehicles: number;
   alertsPending: number;
   avgVisitDuration: number; // en minutos
@@ -22,7 +27,16 @@ export interface SystemHealthStats {
   camerasTotal: number;
   camerasInactive: number;
   errorRateLast24h: number; // porcentaje
-  avgResponseTime: number; // en ms
+  /**
+   * @deprecated Nombre engañoso: NO es un tiempo. Es la confianza promedio de
+   * detección/OCR de las últimas 24 h (0-1), igual que `avgDetectionConfidence`.
+   * Se conserva porque Inicio (`DashboardView`) todavía lo lee; usar
+   * `avgDetectionConfidence`. El tiempo de respuesta real (ms) está en
+   * `security.avgResponseTime`.
+   */
+  avgResponseTime: number;
+  /** Confianza promedio (detector + OCR) de las detecciones de las últimas 24 h, 0-1. */
+  avgDetectionConfidence: number;
   totalLogsToday: number;
   criticalErrorsToday: number;
   services: ServiceHealth[];

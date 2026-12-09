@@ -455,6 +455,65 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
     });
   });
 
+  describe('findOneInActorScope (lectura del valor anterior de la auditoría)', () => {
+    it('admin de A no lee un usuario de B -> 404, sin cargarlo (no se lee otro condominio antes de autorizar)', async () => {
+      existingUser('user-b', ORG_B);
+
+      await expect(
+        service.findOneInActorScope('user-b', ADMIN_A),
+      ).rejects.toThrow(NotFoundException);
+      await expect(
+        service.findOneInActorScope('user-b', ADMIN_A, {
+          includeDisabled: true,
+        }),
+      ).rejects.toThrow(NotFoundException);
+      expect(userRepository.findOne).not.toHaveBeenCalled();
+    });
+
+    it('admin de A lee un usuario de A tal como está (sin proyección)', async () => {
+      const user = existingUser('user-a', ORG_A);
+
+      await expect(
+        service.findOneInActorScope('user-a', ADMIN_A),
+      ).resolves.toBe(user);
+    });
+
+    it('includeDisabled lee también la cuenta deshabilitada, acotada al condominio', async () => {
+      const user = existingUser('user-a', ORG_A);
+      userRepository.findOne.mockResolvedValue(user);
+
+      await expect(
+        service.findOneInActorScope('user-a', ADMIN_A, {
+          includeDisabled: true,
+        }),
+      ).resolves.toBe(user);
+      expect(userRepository.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({ withDeleted: true }),
+      );
+    });
+
+    it('includeDisabled sobre una cuenta que no existe -> 404', async () => {
+      userRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.findOneInActorScope('user-a', SUPER_ADMIN, {
+          includeDisabled: true,
+        }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('sin condominium.view-all: solo a sí mismo', async () => {
+      existingUser('user-a', ORG_A);
+      const reader = adminOf(ORG_A, {
+        permissionNames: new Set(['users.read']),
+      });
+
+      await expect(
+        service.findOneInActorScope('user-a', reader),
+      ).rejects.toThrow(NotFoundException);
+    });
+  });
+
   describe('findProfilePictureKeyForActor (GET /users/:id/profile-picture)', () => {
     const KEY = `users/${'a'.repeat(8)}-aaaa-aaaa-aaaa-${'a'.repeat(12)}/profile/x.jpg`;
 

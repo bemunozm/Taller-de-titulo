@@ -14,6 +14,7 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { DataSource } from 'typeorm';
 import { AuditService } from '../audit/audit.service';
+import { AuditSearchRecorder } from '../audit/audit-search-recorder';
 import { AuditInterceptor } from '../audit/interceptors/audit.interceptor';
 import { AuthGuard } from '../auth/auth.guard';
 import { ServiceApiKeyGuard } from '../auth/guards/service-api-key.guard';
@@ -110,6 +111,7 @@ describe('PATCH /detections/pending/:id/respond (HTTP)', () => {
       controllers: [DetectionsController],
       providers: [
         TenantContextService,
+        AuditSearchRecorder,
         {
           provide: ConfigService,
           useValue: {

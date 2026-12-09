@@ -13,7 +13,13 @@ import {
 } from '../common/tenant/tenant-context.util';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { PlateDetection } from '../detections/entities/plate-detection.entity';
-import { DUPLICATE_ACCESS_DECISION } from '../detections/access-decision';
+import {
+  DENIED_ACCESS_DECISION,
+  DUPLICATE_ACCESS_DECISION,
+} from '../detections/access-decision';
+import { AccessAttempt } from '../detections/entities/access-attempt.entity';
+import { startOfZonedDay, startOfZonedMonth } from './metrics/metrics-time';
+import { METRICS_TIME_ZONE } from './metrics/metrics.constants';
 import { toDetectionView } from '../detections/detection-view';
 import { Visit, VisitStatus, VisitType } from '../visits/entities/visit.entity';
 import { Camera } from '../cameras/entities/camera.entity';
@@ -152,19 +158,6 @@ interface DecisionResponseTimeRow {
   count: RawNumeric;
 }
 
-export interface ResponseTimeDetailRow {
-  detectionId: string;
-  plate: string;
-  cameraId: string;
-  detectionCreatedAt: Date;
-  detConfidence: number | null;
-  ocrConfidence: number | null;
-  decision: string | null;
-  method: string | null;
-  attemptCreatedAt: Date | null;
-  responseTimeMs: number | null;
-}
-
 /** Número de un agregado crudo de Postgres; 0 si no es un número finito. */
 function toNumber(value: RawNumeric): number {
   const parsed =
@@ -235,6 +228,8 @@ export class DashboardService {
     private logsRepository: Repository<SystemLog>,
     @InjectRepository(Vehicle)
     private vehiclesRepository: Repository<Vehicle>,
+    @InjectRepository(AccessAttempt)
+    private attemptsRepository: Repository<AccessAttempt>,
   ) {}
 
   /**
@@ -289,13 +284,10 @@ export class DashboardService {
   ): Promise<SecurityStats> {
     try {
       const now = new Date();
-      const todayStart = new Date(
-        now.getFullYear(),
-        now.getMonth(),
-        now.getDate(),
-      );
+      // "Hoy" = día calendario de Chile (no la zona del proceso).
+      const todayStart = startOfZonedDay(now);
       const weekStart = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+      const monthStart = startOfZonedMonth(now);
 
       this.logger.debug('Obteniendo estadísticas de seguridad...');
 
@@ -354,9 +346,7 @@ export class DashboardService {
             ctx,
           ),
         }),
-        this.detectionsRepository.count({
-          where: scopeWhere({ createdAt: MoreThanOrEqual(todayStart) }, ctx),
-        }),
+        this.countDeniedPassagesSince(todayStart, ctx),
       ]);
 
       const alertsPending = pendingVisits + (unauthorizedVehicles > 5 ? 1 : 0);
@@ -431,7 +421,10 @@ export class DashboardService {
       camerasTotal,
       camerasInactive,
       errorRateLast24h: Number(errorRateLast24h.toFixed(2)),
-      avgResponseTime: avgDetectionConfidence, // Reutilizando el campo para confianza promedio
+      // Deprecado: mismo valor que `avgDetectionConfidence` (ver su docstring
+      // en la interfaz). Inicio todavía lee este nombre.
+      avgResponseTime: avgDetectionConfidence,
+      avgDetectionConfidence,
       totalLogsToday,
       criticalErrorsToday,
       services,
@@ -447,11 +440,7 @@ export class DashboardService {
     ctx: TenantContext,
   ): Promise<UserActivityStats> {
     const now = new Date();
-    const todayStart = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate(),
-    );
+    const todayStart = startOfZonedDay(now);
     const weekStart = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
 
     const [
@@ -734,17 +723,17 @@ export class DashboardService {
     ctx: TenantContext,
   ): Promise<DetectionHourlyData[]> {
     const now = new Date();
-    const todayStart = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate(),
-    );
+    const todayStart = startOfZonedDay(now);
 
     const query = this.detectionsRepository
       .createQueryBuilder('detection')
-      .select('EXTRACT(HOUR FROM detection."createdAt")', 'hour')
+      .select(
+        'EXTRACT(HOUR FROM detection."createdAt" AT TIME ZONE :tz)',
+        'hour',
+      )
       .addSelect('COUNT(*)', 'count')
       .where('detection."createdAt" >= :todayStart', { todayStart })
+      .setParameter('tz', METRICS_TIME_ZONE)
       .groupBy('hour')
       .orderBy('hour', 'ASC');
     applyTenantFilter(query, 'detection', ctx);
@@ -761,11 +750,7 @@ export class DashboardService {
    */
   async getCameraActivity(ctx: TenantContext): Promise<CameraActivityData[]> {
     const now = new Date();
-    const todayStart = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate(),
-    );
+    const todayStart = startOfZonedDay(now);
 
     const cameras = await this.camerasRepository.find({
       where: scopeWhere({}, ctx),
@@ -802,7 +787,7 @@ export class DashboardService {
     ctx: TenantContext,
   ): Promise<VisitTypeDistribution> {
     const now = new Date();
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const monthStart = startOfZonedMonth(now);
 
     const [vehicular, pedestrian] = await Promise.all([
       this.visitsRepository.count({
@@ -921,28 +906,24 @@ export class DashboardService {
 
     switch (period) {
       case 'today':
-        startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        startDate = startOfZonedDay(now);
         break;
       case 'week':
         startDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
         break;
       case 'month':
-        startDate = new Date(now.getFullYear(), now.getMonth(), 1);
+        startDate = startOfZonedMonth(now);
         break;
       case 'custom':
         if (startDateStr && endDateStr) {
           startDate = new Date(startDateStr);
           endDate = new Date(endDateStr);
         } else {
-          startDate = new Date(
-            now.getFullYear(),
-            now.getMonth(),
-            now.getDate(),
-          );
+          startDate = startOfZonedDay(now);
         }
         break;
       default:
-        startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        startDate = startOfZonedDay(now);
     }
 
     return { startDate, endDate };
@@ -995,6 +976,25 @@ export class DashboardService {
       (completedAvg * completedCount + activeAvg * activeCount) / totalCount;
 
     return Math.round(weightedAvg);
+  }
+
+  /**
+   * Pasadas vehiculares desde `since` que terminaron `Denegado` (por regla o
+   * rechazadas por el conserje): "vehículos no autorizados". Cuenta intentos
+   * (una pasada = un intento), no placas distintas.
+   */
+  private async countDeniedPassagesSince(
+    since: Date,
+    ctx: TenantContext,
+  ): Promise<number> {
+    const query = this.attemptsRepository
+      .createQueryBuilder('attempt')
+      .where('attempt."createdAt" >= :since', { since })
+      .andWhere('attempt.decision = :deniedDecision', {
+        deniedDecision: DENIED_ACCESS_DECISION,
+      });
+    applyTenantFilter(query, 'attempt', ctx);
+    return await query.getCount();
   }
 
   /**
@@ -1158,6 +1158,10 @@ export class DashboardService {
   }
 
   /**
+   * @deprecated La pantalla Métricas usa `GET /dashboard/metrics/overview`
+   * (`DashboardMetricsService`). Se conserva sin consumidores conocidos.
+   * Cuenta INTENTOS (no detecciones) y usa la hora del proceso para los rangos.
+   *
    * Obtiene métricas detalladas del tiempo de respuesta del sistema
    * Indicador clave: Tiempo promedio de respuesta (≤5 segundos). Las lecturas
    * `Duplicado` no cuentan (ver EXCLUDE_DUPLICATE_ATTEMPTS).
@@ -1245,47 +1249,5 @@ export class DashboardService {
       startDate,
       endDate,
     };
-  }
-
-  async getResponseTimeDetailed(
-    query: DashboardQueryDto,
-    ctx: TenantContext,
-  ): Promise<ResponseTimeDetailRow[]> {
-    const { startDate, endDate } = this.getDateRange(
-      query.period || 'today',
-      query.startDate,
-      query.endDate,
-    );
-
-    this.logger.log(
-      `Obteniendo detalle de tiempos de respuesta para período: ${query.period || 'today'}`,
-    );
-
-    // Obtener todas las detecciones con sus intentos de acceso y tiempo de respuesta
-    const detectionsQuery = this.detectionsRepository
-      .createQueryBuilder('detection')
-      .leftJoinAndSelect('detection.accessAttempts', 'attempt')
-      .select([
-        'detection.id as "detectionId"',
-        'detection.plate as plate',
-        'detection.cameraId as "cameraId"',
-        'detection.createdAt as "detectionCreatedAt"',
-        'detection.det_confidence as "detConfidence"',
-        'detection.ocr_confidence as "ocrConfidence"',
-        'attempt.decision as decision',
-        'attempt.method as method',
-        'attempt.createdAt as "attemptCreatedAt"',
-        'attempt.responseTimeMs as "responseTimeMs"',
-      ])
-      .where('detection.createdAt >= :startDate', { startDate })
-      .andWhere('detection.createdAt <= :endDate', { endDate })
-      .andWhere('attempt.responseTimeMs IS NOT NULL')
-      .andWhere(EXCLUDE_DUPLICATE_ATTEMPTS, {
-        duplicateDecision: DUPLICATE_ACCESS_DECISION,
-      })
-      .orderBy('detection.createdAt', 'DESC');
-    applyTenantFilter(detectionsQuery, 'detection', ctx);
-
-    return await detectionsQuery.getRawMany<ResponseTimeDetailRow>();
   }
 }

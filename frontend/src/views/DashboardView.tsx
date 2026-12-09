@@ -177,13 +177,13 @@ export default function DashboardView() {
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <StatsCard
           title="Confianza Promedio Detección"
-          value={`${((summary?.systemHealth.avgResponseTime ?? 0) * 100).toFixed(1)}%`}
+          value={`${((summary?.systemHealth.avgDetectionConfidence ?? 0) * 100).toFixed(1)}%`}
           description="Precisión del OCR/Detector IA"
           icon={<ShieldCheckIcon className="h-6 w-6" />}
           color={
-            (summary?.systemHealth.avgResponseTime ?? 0) > 0.9
+            (summary?.systemHealth.avgDetectionConfidence ?? 0) > 0.9
               ? 'green'
-              : (summary?.systemHealth.avgResponseTime ?? 0) > 0.75
+              : (summary?.systemHealth.avgDetectionConfidence ?? 0) > 0.75
               ? 'amber'
               : 'red'
           }

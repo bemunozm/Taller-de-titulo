@@ -645,7 +645,6 @@ describe('AnomaliesController — credenciales (P5.B / P5.C)', () => {
     ).toEqual(
       expect.objectContaining({
         entityType: 'AnomalyEvent',
-        captureRequest: false,
       }),
     );
   });

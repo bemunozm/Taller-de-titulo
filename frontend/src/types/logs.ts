@@ -1,10 +1,11 @@
-import { z } from 'zod';
+/**
+ * Registros técnicos de la plataforma (`GET /logs`). Los valores copian los enums del
+ * backend; el que no reconozca la interfaz se muestra legible, nunca rompe.
+ */
+export const LOG_LEVELS = ['DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'] as const
+export type LogLevel = (typeof LOG_LEVELS)[number]
 
-// Enums del backend
-export const logLevelSchema = z.enum(['DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL']);
-export type LogLevel = z.infer<typeof logLevelSchema>;
-
-export const logTypeSchema = z.enum([
+export const LOG_TYPES = [
   'HTTP_REQUEST',
   'HTTP_RESPONSE',
   'MEDIAMTX_API',
@@ -17,84 +18,71 @@ export const logTypeSchema = z.enum([
   'NOTIFICATION',
   'SYSTEM',
   'EXCEPTION',
-]);
-export type LogType = z.infer<typeof logTypeSchema>;
+  'AGENT_TOOL_CALL',
+] as const
+export type LogType = (typeof LOG_TYPES)[number]
 
-export const serviceNameSchema = z.enum([
-  'BACKEND',
-  'MEDIAMTX',
-  'WORKER_PYTHON',
-  'OPENAI',
-  'DATABASE',
-  'REDIS',
-  'FRONTEND',
-]);
-export type ServiceName = z.infer<typeof serviceNameSchema>;
+export const SERVICE_NAMES = ['BACKEND', 'MEDIAMTX', 'WORKER_PYTHON', 'OPENAI', 'DATABASE', 'REDIS', 'FRONTEND'] as const
+export type ServiceName = (typeof SERVICE_NAMES)[number]
 
-// Schema del log del sistema
-export const systemLogSchema = z.object({
-  id: z.string().uuid(),
-  level: logLevelSchema,
-  type: logTypeSchema,
-  service: serviceNameSchema,
-  message: z.string(),
-  method: z.string().nullable().optional(),
-  url: z.string().nullable().optional(),
-  statusCode: z.number().nullable().optional(),
-  responseTime: z.number().nullable().optional(),
-  requestData: z.record(z.unknown()).nullable().optional(),
-  responseData: z.record(z.unknown()).nullable().optional(),
-  errorMessage: z.string().nullable().optional(),
-  stackTrace: z.string().nullable().optional(),
-  metadata: z.record(z.unknown()).nullable().optional(),
-  correlationId: z.string().nullable().optional(),
-  ipAddress: z.string().nullable().optional(),
-  userAgent: z.string().nullable().optional(),
-  createdAt: z.string().transform((date) => new Date(date)),
-});
+/** Fila de la lista: sin cuerpos, traza ni metadatos (eso viene en `GET /logs/:id`). */
+export interface SystemLogRow {
+  id: string
+  level: string
+  type: string
+  service: string
+  message: string
+  method: string | null
+  url: string | null
+  statusCode: number | null
+  /** Milisegundos. */
+  responseTime: number | null
+  errorMessage: string | null
+  correlationId: string | null
+  ipAddress: string | null
+  createdAt: string
+}
 
-export type SystemLog = z.infer<typeof systemLogSchema>;
+/** Registro completo; el servidor ya redactó datos personales al leerlo. */
+export interface SystemLogDetail extends SystemLogRow {
+  requestData: unknown
+  responseData: unknown
+  metadata: Record<string, unknown> | null
+  stackTrace: string | null
+  userAgent: string | null
+}
 
-// Query params para filtros
-export const systemLogQuerySchema = z.object({
-  page: z.number().int().positive().optional(),
-  limit: z.number().int().positive().optional(),
-  level: logLevelSchema.optional(),
-  type: logTypeSchema.optional(),
-  service: serviceNameSchema.optional(),
-  startDate: z.string().optional(),
-  endDate: z.string().optional(),
-  search: z.string().optional(),
-  correlationId: z.string().optional(),
-});
+export interface SystemLogPageMeta {
+  total: number
+  page: number
+  limit: number
+  totalPages: number
+}
 
-export type SystemLogQuery = z.infer<typeof systemLogQuerySchema>;
+export interface SystemLogPage {
+  data: SystemLogRow[]
+  meta: SystemLogPageMeta
+}
 
-// Respuesta paginada
-export const paginatedSystemLogsSchema = z.object({
-  data: z.array(systemLogSchema),
-  meta: z.object({
-    total: z.number(),
-    page: z.number(),
-    limit: z.number(),
-    totalPages: z.number(),
-  }),
-});
+export interface SystemLogQuery {
+  level?: string
+  type?: string
+  service?: string
+  statusCode?: number
+  correlationId?: string
+  search?: string
+  startDate?: string
+  endDate?: string
+  page?: number
+  limit?: number
+}
 
-export type PaginatedSystemLogs = z.infer<typeof paginatedSystemLogsSchema>;
-
-// Estadísticas de logs
-export const systemLogStatsSchema = z.object({
-  totalLogs: z.number(),
-  byLevel: z.record(z.number()),
-  byType: z.record(z.number()),
-  byService: z.record(z.number()),
-  averageResponseTime: z.number().nullable().optional(),
-  errorRate: z.number().nullable().optional(),
-  topErrors: z.array(z.object({
-    message: z.string(),
-    count: z.number(),
-  })).optional(),
-});
-
-export type SystemLogStats = z.infer<typeof systemLogStatsSchema>;
+export interface SystemLogStats {
+  totalLogs: number
+  /** ERROR + FATAL. */
+  errorCount: number
+  /** Milisegundos; 0 si ningún registro trae tiempo. */
+  medianResponseTime: number
+  byLevel: Record<string, number>
+  topErrors: Array<{ message: string; count: number; lastAt: string }>
+}

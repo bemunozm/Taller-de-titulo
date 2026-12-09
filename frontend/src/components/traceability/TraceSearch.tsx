@@ -7,11 +7,13 @@ interface TraceSearchProps {
   onChange: (value: string) => void
   /** Nombre accesible y texto de ayuda, p. ej. "Buscar patente". */
   label: string
+  /** Texto de ayuda más corto que el nombre accesible, para anchos reducidos. */
+  placeholder?: string
   className?: string
 }
 
 /** Buscador de Trazabilidad. 16px en celular: con menos, iOS hace zoom al enfocarlo. */
-export function TraceSearch({ value, onChange, label, className }: TraceSearchProps) {
+export function TraceSearch({ value, onChange, label, placeholder, className }: TraceSearchProps) {
   const inputRef = useRef<HTMLInputElement | null>(null)
 
   return (
@@ -28,7 +30,7 @@ export function TraceSearch({ value, onChange, label, className }: TraceSearchPr
         ref={inputRef}
         type="search"
         aria-label={label}
-        placeholder={label}
+        placeholder={placeholder ?? label}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         autoComplete="off"

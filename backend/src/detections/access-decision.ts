@@ -24,6 +24,9 @@ export type AccessDecision =
 /** Decisión de una lectura duplicada (ver `AccessDecision`). */
 export const DUPLICATE_ACCESS_DECISION = 'Duplicado' satisfies AccessDecision;
 
+/** Decisión de una pasada que terminó denegada (por regla o por el conserje). */
+export const DENIED_ACCESS_DECISION = 'Denegado' satisfies AccessDecision;
+
 /** Decisión de una lectura en una cámara de solo registro (ver `AccessDecision`). */
 export const REGISTERED_ACCESS_DECISION = 'Registrado' satisfies AccessDecision;
 

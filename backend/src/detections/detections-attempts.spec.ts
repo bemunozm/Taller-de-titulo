@@ -19,12 +19,16 @@ import type { UsersService } from '../users/users.service';
 import type { HubGateway } from '../hub/hub.gateway';
 import type { DoorOpenAuditor } from '../hub/door-open-auditor';
 import type { VisitsService } from '../visits/visits.service';
+import type { AuditSearchRecorder } from '../audit/audit-search-recorder';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import type { FamilyScope, TenantActor } from '../common/tenant/tenant-actor';
 import { handlerMetadata } from '../test-utils/handler-metadata';
 import { PERMISSIONS_KEY } from '../auth/decorators/permissions.decorator';
 import { AUDITABLE_KEY } from '../audit/decorators/auditable.decorator';
+
+/** Request mínima de `listAttempts` (la auditoría de búsquedas lee ip y user-agent). */
+const REQUEST = { headers: {} };
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const CTX_A: TenantContext = { organizationId: ORG_A, isSuperAdmin: false };
@@ -612,6 +616,9 @@ describe('DetectionsController — rutas de trazabilidad de intentos', () => {
       {
         getContext: () => Promise.resolve(CTX_A),
       } as unknown as TenantContextService,
+      {
+        recordAccessHistorySearch: jest.fn().mockResolvedValue(undefined),
+      } as unknown as AuditSearchRecorder,
     );
   });
 
@@ -633,22 +640,36 @@ describe('DetectionsController — rutas de trazabilidad de intentos', () => {
   });
 
   it.each(['listAttempts', 'attemptStats', 'getAttempt'] as const)(
-    '%s exige detections.read y queda auditada',
+    '%s exige detections.read',
     (method) => {
       expect(
         handlerMetadata(DetectionsController, method, PERMISSIONS_KEY),
       ).toEqual(['detections.read']);
-      expect(
-        handlerMetadata(DetectionsController, method, AUDITABLE_KEY),
-      ).toMatchObject({ module: 'DETECTIONS', action: 'READ' });
     },
   );
+
+  // Trazabilidad refresca la lista y los totales cada 15 s: auditarlos
+  // inundaba la bitácora. El detalle de UN intento sí queda auditado.
+  it.each(['listAttempts', 'attemptStats'] as const)(
+    '%s (sondeo) NO se audita',
+    (method) => {
+      expect(
+        handlerMetadata(DetectionsController, method, AUDITABLE_KEY),
+      ).toBeUndefined();
+    },
+  );
+
+  it('getAttempt (un intento concreto) queda auditada', () => {
+    expect(
+      handlerMetadata(DetectionsController, 'getAttempt', AUDITABLE_KEY),
+    ).toMatchObject({ module: 'DETECTIONS', action: 'READ' });
+  });
 
   it('listAttempts pasa query, condominio y alcance por familia', async () => {
     const query = { decision: 'Denegado' as const, limit: 10 };
 
-    await controller.listAttempts(actor, query);
-    await controller.listAttempts(resident, query);
+    await controller.listAttempts(actor, query, REQUEST);
+    await controller.listAttempts(resident, query, REQUEST);
 
     expect(plates.findAttemptsPage).toHaveBeenNthCalledWith(
       1,

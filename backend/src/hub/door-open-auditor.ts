@@ -3,6 +3,7 @@ import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { errorMessage } from '../common/utils/error-message.util';
 import { redactPersonalData } from '../common/privacy/pii-redaction';
+import { doorLabelFor } from '../audit/entity-label';
 import type { DoorAccessType } from './hub-access-type';
 
 /** Quién pidió la apertura física. */
@@ -146,6 +147,7 @@ export class DoorOpenAuditor {
       organizationId: entry.organizationId,
       entityId: entry.detectionId,
       entityType: DOOR_OPEN_HOLD_AUDIT_ENTITY_TYPE,
+      entityLabel: doorLabelFor('vehicular'),
       newValue: redactPersonalData({
         event: entry.event,
         source: 'lpr',
@@ -168,6 +170,7 @@ export class DoorOpenAuditor {
       userId: entry.userId ?? undefined,
       entityId: entry.commandId,
       entityType: DOOR_OPEN_AUDIT_ENTITY_TYPE,
+      entityLabel: doorLabelFor(entry.accessType),
       newValue: redactPersonalData({
         source: entry.source,
         accessType: entry.accessType,

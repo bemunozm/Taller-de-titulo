@@ -52,6 +52,18 @@ const PLATFORM_ROLE: AssignableRole = {
   name: 'Operador de hubs',
   permissionNames: ['platform.manage-hubs'],
 };
+/** Permiso sembrado con módulo "platform" pero sin el prefijo en el nombre. */
+const PLATFORM_BY_MODULE_ROLE: AssignableRole = {
+  id: 'r-platform-module',
+  name: 'Operador por módulo',
+  permissionNames: ['hubs.manage'],
+  platformPermissionNames: ['hubs.manage'],
+};
+const PLATFORM_UPPERCASE_ROLE: AssignableRole = {
+  id: 'r-platform-upper',
+  name: 'Operador en mayúsculas',
+  permissionNames: ['Platform.manage-hubs'],
+};
 const SUPERSET_ROLE: AssignableRole = {
   id: 'r-superset',
   name: 'Más que admin',
@@ -119,6 +131,22 @@ describe('RoleAssignmentPolicy (Fase 4 · P5, D10)', () => {
       ADMIN_A,
       USER_OF_A,
       [PLATFORM_ROLE],
+      true,
+      'platform-permission',
+    ],
+    [
+      'admin -> rol con un permiso de plataforma por MÓDULO (nombre sin el prefijo)',
+      ADMIN_A,
+      USER_OF_A,
+      [PLATFORM_BY_MODULE_ROLE],
+      true,
+      'platform-permission',
+    ],
+    [
+      'admin -> rol con prefijo "Platform." en mayúsculas (sin platformPermissionNames)',
+      ADMIN_A,
+      USER_OF_A,
+      [PLATFORM_UPPERCASE_ROLE],
       true,
       'platform-permission',
     ],
@@ -336,6 +364,25 @@ describe('RoleAssignmentPolicy con los DEFAULT_ROLES reales (corrección P5)', (
     it('el Desarrollador NO opera sobre el Administrador (tiene permisos que él no tiene)', () => {
       expect(
         evaluateTargetHierarchy(DEVELOPER, target('Administrador')),
+      ).toEqual(
+        expect.objectContaining({
+          allowed: false,
+          reason: 'target-outranks-actor',
+        }),
+      );
+    });
+
+    it('un destino con un permiso de plataforma por módulo supera a cualquiera que no sea super-admin', () => {
+      const superActor: PolicyActor = {
+        ...DEVELOPER,
+        permissionNames: new Set(['hubs.manage', 'visits.read']),
+      };
+
+      expect(
+        evaluateTargetHierarchy(superActor, {
+          userId: 'target',
+          roles: [PLATFORM_BY_MODULE_ROLE],
+        }),
       ).toEqual(
         expect.objectContaining({
           allowed: false,

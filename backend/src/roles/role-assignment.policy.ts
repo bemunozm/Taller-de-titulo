@@ -1,5 +1,5 @@
 import { ForbiddenException } from '@nestjs/common';
-import { PLATFORM_PERMISSION_PREFIX } from '../common/constants/default-permissions.constant';
+import { isPlatformPermission } from '../common/constants/default-permissions.constant';
 import { PLATFORM_SUPER_ADMIN_ROLE } from '../common/tenant/tenant-context.types';
 
 /**
@@ -43,6 +43,19 @@ export interface AssignableRole {
   id: string;
   name: string;
   permissionNames: readonly string[];
+  /**
+   * Nombres de sus permisos de plataforma, según `isPlatformPermission` (módulo
+   * o prefijo). Si falta, se deducen del prefijo del nombre.
+   */
+  platformPermissionNames?: readonly string[];
+}
+
+/** Permisos de plataforma del rol (módulo o prefijo; ver `isPlatformPermission`). */
+function platformPermissionsOf(role: AssignableRole): readonly string[] {
+  return (
+    role.platformPermissionNames ??
+    role.permissionNames.filter((name) => isPlatformPermission({ name }))
+  );
 }
 
 export type RoleAssignmentDenialReason =
@@ -146,11 +159,7 @@ function evaluateGrantableRole(
       `No puedes asignar el rol "${PLATFORM_SUPER_ADMIN_ROLE}"`,
     );
   }
-  if (
-    role.permissionNames.some((name) =>
-      name.startsWith(PLATFORM_PERMISSION_PREFIX),
-    )
-  ) {
+  if (platformPermissionsOf(role).length > 0) {
     return deny(
       'platform-permission',
       `No puedes asignar el rol "${role.name}": tiene permisos de plataforma`,
@@ -184,11 +193,8 @@ export function evaluateTargetHierarchy(
   for (const role of target.roles) {
     const outranks =
       role.name === PLATFORM_SUPER_ADMIN_ROLE ||
-      role.permissionNames.some(
-        (name) =>
-          name.startsWith(PLATFORM_PERMISSION_PREFIX) ||
-          !actor.permissionNames.has(name),
-      );
+      platformPermissionsOf(role).length > 0 ||
+      role.permissionNames.some((name) => !actor.permissionNames.has(name));
     if (outranks) {
       return deny(
         'target-outranks-actor',

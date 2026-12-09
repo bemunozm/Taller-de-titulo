@@ -13,6 +13,7 @@ import {
   HttpStatus,
   Logger,
   BadRequestException,
+  Req,
 } from '@nestjs/common';
 import { isShortCode, normalizeShortCode } from './visit-short-code';
 import {
@@ -39,6 +40,11 @@ import { ValidateAccessDto } from './dto/validate-access.dto';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
+import {
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { visitAuditSnapshot } from '../audit/audit-snapshots';
 import { VisitStatus, VisitType } from './entities/visit.entity';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
@@ -513,6 +519,7 @@ export class VisitsController {
     description: 'Información de visita actualizada',
     captureOldValue: true,
     captureResponse: true,
+    snapshot: visitAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Actualizar datos de visita',
@@ -563,12 +570,18 @@ export class VisitsController {
     description:
       '❌ No tiene permiso para actualizar visitas (requiere visits.update)',
   })
-  update(
+  async update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateVisitDto: UpdateVisitDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`✏️ Actualizando visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.updateForActor(id, updateVisitDto, actor);
   }
 
@@ -580,7 +593,9 @@ export class VisitsController {
     action: AuditAction.VISIT_CHECK_IN,
     entityType: 'Visit',
     description: 'Entrada de visita registrada',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: visitAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Registrar entrada de visita',
@@ -617,11 +632,17 @@ export class VisitsController {
     description:
       '❌ No tiene permiso para registrar entradas (requiere visits.check-in)',
   })
-  checkIn(
+  async checkIn(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`🚪➡️ Registrando entrada de visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.checkInForActor(id, actor);
   }
 
@@ -633,7 +654,9 @@ export class VisitsController {
     action: AuditAction.VISIT_CHECK_OUT,
     entityType: 'Visit',
     description: 'Salida de visita registrada',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: visitAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Registrar salida de visita',
@@ -668,11 +691,17 @@ export class VisitsController {
     description:
       '❌ No tiene permiso para registrar salidas (requiere visits.check-out)',
   })
-  checkOut(
+  async checkOut(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`➡️🚪 Registrando salida de visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.checkOutForActor(id, actor);
   }
 
@@ -684,7 +713,9 @@ export class VisitsController {
     action: AuditAction.UPDATE,
     entityType: 'Visit',
     description: 'Visita cancelada',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: visitAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Cancelar visita programada',
@@ -718,11 +749,17 @@ export class VisitsController {
     description:
       '❌ No tiene permiso para cancelar visitas (requiere visits.update)',
   })
-  cancel(
+  async cancel(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`❌ Cancelando visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.cancelForActor(id, actor);
   }
 
@@ -766,11 +803,17 @@ export class VisitsController {
     description:
       '❌ No tiene permiso para eliminar visitas (requiere visits.delete)',
   })
-  remove(
+  async remove(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`🗑️ Eliminando visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.removeForActor(id, actor);
   }
 }

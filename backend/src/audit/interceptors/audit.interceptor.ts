@@ -20,11 +20,14 @@ import {
   scrubPiiInText,
 } from '../../common/privacy/pii-mask';
 import { redactPersonalData } from '../../common/privacy/pii-redaction';
+import { deriveEntityLabel, type EntityLabelHints } from '../entity-label';
 
 /** Request tal como la usa la auditoría. */
 interface AuditedRequest {
   user?: { id?: string };
-  params?: { id?: string };
+  params?: { id?: string; hubId?: string };
+  /** Solo se lee `type` (apertura manual: vehicular | pedestrian). */
+  body?: { type?: unknown };
   headers: { 'user-agent'?: string };
   ip?: string;
   connection?: { remoteAddress?: string };
@@ -157,12 +160,12 @@ export class AuditInterceptor implements NestInterceptor {
         organizationId: await this.organizationIdOf(audit),
         entityId: entityIdOf(response) ?? request.params?.id,
         entityType: config.entityType,
-        newValue:
-          request.auditNewValue !== undefined
-            ? this.sanitizeData(request.auditNewValue, config)
-            : config.captureResponse
-              ? this.sanitizeData(response, config)
-              : undefined,
+        entityLabel: this.entityLabelOf(audit, [
+          response,
+          request.auditNewValue,
+          request.oldValue,
+        ]),
+        newValue: this.newValueOf(audit, response),
         oldValue: config.captureOldValue
           ? this.sanitizeData(request.oldValue, config)
           : undefined,
@@ -200,6 +203,9 @@ export class AuditInterceptor implements NestInterceptor {
         organizationId: await this.organizationIdOf(audit),
         entityId: request.params?.id,
         entityType: config.entityType,
+        // El estado anterior (si el handler alcanzó a capturarlo) rotula la
+        // entidad de un intento fallido; nunca se guarda como `oldValue`.
+        entityLabel: this.entityLabelOf(audit, [request.oldValue]),
         metadata: {
           ip: audit.ip,
           userAgent: audit.userAgent,
@@ -261,6 +267,46 @@ export class AuditInterceptor implements NestInterceptor {
     return isCatalogEntity(config)
       ? scrubPiiInText(message)
       : redactQuotedText(message);
+  }
+
+  /**
+   * `newValue` de la operación: lo que dejó el handler (`auditNewValue`) o,
+   * con `captureResponse`, la respuesta (reducida a la instantánea de la
+   * entidad si el decorador la declara). Siempre redactado.
+   */
+  private newValueOf(audit: AuditRequestContext, response: unknown): unknown {
+    const { config, request } = audit;
+    if (request.auditNewValue !== undefined) {
+      return this.sanitizeData(request.auditNewValue, config);
+    }
+    if (!config.captureResponse) {
+      return undefined;
+    }
+    const captured = config.snapshot
+      ? (config.snapshot(response) ?? response)
+      : response;
+    return this.sanitizeData(captured, config);
+  }
+
+  /**
+   * Rótulo legible de la entidad (ver `entity-label.ts`), calculado con los
+   * datos SIN redactar que ya tiene la request. Nunca rompe el registro.
+   */
+  private entityLabelOf(
+    audit: AuditRequestContext,
+    sources: readonly unknown[],
+  ): string | null {
+    const { config, request } = audit;
+    const hints: EntityLabelHints = {
+      hubId: request.params?.hubId,
+      accessType:
+        typeof request.body?.type === 'string' ? request.body.type : undefined,
+    };
+    try {
+      return deriveEntityLabel(config.entityType, sources, hints);
+    } catch {
+      return null;
+    }
   }
 
   private sanitizeData(data: unknown, config: AuditableOptions): unknown {
