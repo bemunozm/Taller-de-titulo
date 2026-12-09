@@ -62,6 +62,7 @@ def _redact_dto_for_log(dto: dict) -> dict:
     """Copia del DTO apta para logs: patente enmascarada y sin la imagen base64."""
     safe = dict(dto)
     safe.pop('snapshot_jpeg_b64', None)  # bitácora peatonal: la foto viaja al nivel raíz
+    safe.pop('face_jpeg_b64', None)      # y el recorte del rostro (modulo de rostro)
     for key in ('plate', 'plate_raw'):
         if key in safe:
             safe[key] = mask_plate(safe[key])
@@ -265,16 +266,24 @@ def passage_delivery_settled(status_code: int) -> bool:
     return 400 <= code < 500 and code != 408
 
 
+# Claves del cuerpo de `POST /pedestrian-passages` (contracts/pedestrian-passage.json, `ingest.keys`).
+PASSAGE_DTO_KEYS = ('cameraId', 'direction', 'crossedAt', 'trackId', 'confidence', 'snapshot_jpeg_b64',
+                    'face_jpeg_b64', 'face_quality')
+
+
 def post_pedestrian_passage(backend_url: str, payload: dict, dry_run: bool = True) -> int:
     """Envía un paso de la bitácora peatonal a `POST /pedestrian-passages`.
 
     Contrato: `contracts/pedestrian-passage.json` (`ingest`). El backend rechaza claves
     desconocidas, por eso el DTO se arma con una lista cerrada de claves. Los opcionales
-    ausentes no se mandan."""
+    ausentes no se mandan. Si el backend rechaza el cuerpo por tamaño (400/413) o por no conocer
+    el rostro (backend sin actualizar), primero se descarta el rostro (imagen Y calidad: un backend que
+    no conoce `face_jpeg_b64` tampoco conoce `face_quality`) y luego la foto del cuadro: el registro del
+    paso vale mas que cualquiera de las dos imagenes."""
     url = f'{backend_base_url(backend_url)}/pedestrian-passages'
-    dto = {key: payload[key] for key in ('cameraId', 'direction', 'crossedAt', 'trackId', 'confidence',
-                                         'snapshot_jpeg_b64') if payload.get(key) is not None}
-    return _post_degrading_images(url, dto, dry_run, stages=[[('snapshot_jpeg_b64',)]], what='el paso peatonal')
+    dto = {key: payload[key] for key in PASSAGE_DTO_KEYS if payload.get(key) is not None}
+    return _post_degrading_images(url, dto, dry_run,
+                                  stages=[[('face_jpeg_b64',), ('face_quality',)], [('snapshot_jpeg_b64',)]], what='el paso peatonal')
 
 
 # El latido de presencia del interlock es de alta frecuencia y caduca en segundos: UN intento,

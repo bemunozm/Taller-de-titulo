@@ -24,6 +24,10 @@ lpr/**/replay-*.json
 # Modelos: se descargan al construir (con sha256), no se copian del equipo
 **/*.pt
 
+# Pesos ONNX (rostro: licencia no comercial, se montan en runtime con LPR_FACE_MODELS_DIR; el OCR
+# los baja fast-plate-ocr al construir): ninguno entra por COPY. Ninguno versionado en lpr/.
+**/*.onnx
+
 # Secretos y entornos locales (solo se versiona .env.example)
 **/.env
 **/.env.*

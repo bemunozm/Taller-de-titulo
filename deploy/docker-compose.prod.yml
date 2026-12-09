@@ -220,6 +220,15 @@ services:
       # them in R2): native resolution, this JPEG quality. The worker writes no
       # evidence to disk and holds no storage credentials.
       LPR_EVIDENCE_JPEG_QUALITY: ${LPR_EVIDENCE_JPEG_QUALITY:-90}
+      # Guardian face module (best shot of each person's face, attached to the pedestrian
+      # passage; it identifies nobody). LPR_FACE_MODE is the global CEILING: a camera runs at
+      # min(this, its own faceMode set from the backend). off = no worker loads face models.
+      # The SCRFD weights are NON-COMMERCIAL licence: they are not in the image and are never
+      # downloaded; mount them read-only (see the volume below). Without them a worker with the
+      # face on logs ONE warning and sends the passages as before.
+      LPR_FACE_MODE: ${LPR_FACE_MODE:-off}
+      LPR_FACE_MODELS_DIR: ${LPR_FACE_MODELS_DIR:-/opt/vigilia/face-models}
+      LPR_FACE_THREADS: ${LPR_FACE_THREADS:-1}
       LOG_LEVEL: ${LPR_LOG_LEVEL:-INFO}
     volumes:
       # Legacy evidence volume: nothing is written here anymore. It stays mounted
@@ -233,6 +242,11 @@ services:
       # pre-exported in the image; entries are keyed by weights hash + shape, so
       # an image with new weights simply exports what is missing.
       - lpr-model-cache:/opt/vigilia/cache/vigilia-lpr/models
+      # OPTIONAL, read-only: directory with the face ONNX weights (scrfd_10g_bnkps.onnx).
+      # Unset = an empty named volume (the compose behaves exactly as before). To use the face
+      # module set LPR_FACE_MODELS_SOURCE to an absolute host path holding the files (bind
+      # mount) or fill the named volume once, and LPR_FACE_MODE=bestshot.
+      - ${LPR_FACE_MODELS_SOURCE:-lpr-face-models}:${LPR_FACE_MODELS_DIR:-/opt/vigilia/face-models}:ro
     networks:
       - vigilia
     logging: *default-logging
@@ -250,3 +264,4 @@ volumes:
   lpr-detections:
   lpr-logs:
   lpr-model-cache:
+  lpr-face-models:

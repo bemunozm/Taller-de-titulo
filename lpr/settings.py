@@ -145,6 +145,28 @@ class Settings(BaseSettings):
     # Lado mayor de entrada del YOLO del Guardian (personas). 960 = balance velocidad/alcance
     # que corria hasta ahora; bajarlo acelera pero pierde personas lejanas.
     LPR_GUARDIAN_IMGSZ: int = Field(960, ge=32, le=4096)
+    # Modulo de rostro del Guardian (`lpr/face/`): el worker Guardian lo usa en el nivel `bestshot`
+    # (`LPR_FACE_MODE` + `Camera.guardianFaceMode`; `processor/face_collector.py`) y
+    # `lpr/tools/face_replay.py` sirve para medir offline. Los pesos NO van al repo ni se
+    # descargan: se leen de LPR_FACE_MODELS_DIR (vacio = no configurado -> FaceModelsUnavailable
+    # al cargar). Nombres de archivo configurables; hilos de ONNX Runtime acotados (con varias
+    # camaras en el proceso, sin tope cada sesion abre un pool del tamano de la maquina).
+    LPR_FACE_MODELS_DIR: str = ''
+    LPR_FACE_DETECTOR_FILE: str = 'scrfd_10g_bnkps.onnx'
+    LPR_FACE_EMBEDDER_FILE: str = 'adaface_ir101_webface12m.onnx'
+    LPR_FACE_THREADS: int = Field(1, ge=1, le=64)
+    # Lado del letterbox cuadrado de entrada de SCRFD (multiplo de 32).
+    LPR_FACE_DETECTOR_SIZE: int = Field(640, ge=64, le=2048, multiple_of=32)
+    # Nivel del modulo de rostro en este worker (Fase 2). Es el TECHO global: el nivel efectivo de
+    # una camara es el minimo entre este y el `faceMode` que el backend le fija. `off` (por
+    # defecto) = ningun worker carga modelos de rostro; `bestshot` = adjunta al paso peatonal la
+    # mejor foto del rostro (no identifica a nadie ni calcula vectores).
+    LPR_FACE_MODE: Literal['off', 'bestshot'] = 'off'
+    # Calidad minima (0..1, `lpr/face/quality.py`) para que un rostro sea candidato a mejor foto.
+    LPR_FACE_MIN_QUALITY: float = Field(0.25, ge=0.0, le=1.0)
+    # Fraccion superior de la caja de la persona donde se busca el rostro (1 = cuerpo completo,
+    # lo medido en la Fase 1; menos = busca solo en la cabeza y el torso, mas barato).
+    LPR_FACE_HEAD_FRACTION: float = Field(1.0, gt=0.0, le=1.0)
     # Cuadros por segundo a los que muestrea el Guardian una camara que tiene "linea de paso"
     # (bitacora peatonal): a 1 fps una persona cruza una linea en 1-2 cuadros y el cruce no es
     # fiable. Sin linea la camara muestrea como siempre. Si la camara ya muestrea mas rapido,
