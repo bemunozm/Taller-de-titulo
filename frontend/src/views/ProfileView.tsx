@@ -14,7 +14,7 @@ import { ProfileAvatar } from '@/components/profile/ProfileAvatar';
 import { getUser } from '@/api/AuthAPI';
 import { PersonalInfoSection } from '@/components/profile/PersonalInfoSection';
 import { SecuritySection } from '@/components/profile/SecuritySection';
-import { NotificationPreferencesSection } from '@/components/profile/NotificationPreferencesSection';
+import { NotificationsProfileSection } from '@/components/notification-settings/NotificationsProfileSection';
 import { AccountInfoSection } from '@/components/profile/AccountInfoSection';
 import { PrivacyDataSection } from '@/components/profile/PrivacyDataSection';
 import type { UserWithFamily } from '@/types/index';
@@ -70,9 +70,9 @@ export default function ProfileView() {
     },
     {
       id: 'notifications' as ActiveSection,
-      name: 'Notificaciones',
+      name: 'Avisos',
       icon: BellIcon,
-      description: 'Preferencias de notificaciones',
+      description: 'Qué te avisan y dónde los recibes',
     },
     {
       id: 'account' as ActiveSection,
@@ -143,7 +143,7 @@ export default function ProfileView() {
           <div className="bg-white dark:bg-zinc-800 rounded-lg border border-zinc-200 dark:border-zinc-700 p-6">
             {activeSection === 'personal' && <PersonalInfoSection user={user} />}
             {activeSection === 'security' && <SecuritySection />}
-            {activeSection === 'notifications' && <NotificationPreferencesSection />}
+            {activeSection === 'notifications' && <NotificationsProfileSection />}
             {activeSection === 'account' && <AccountInfoSection user={user} />}
             {activeSection === 'privacy' && <PrivacyDataSection />}
           </div>

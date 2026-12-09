@@ -10,9 +10,11 @@ import {
   useArrivalRequest,
   type PendingArrival,
 } from '@/hooks/useArrivalRequest'
-import { useNotifications } from '@/hooks/useNotifications'
-import { useNow } from '@/hooks/useNow'
-import { formatChileanPlate } from '@/helpers/visitsView'
+import { usePendingResponses } from '@/hooks/useNotifications'
+import { useServerNow } from '@/hooks/useServerNow'
+import { LicensePlate } from '@/components/visits/LicensePlate'
+import { displayPlate } from '@/helpers/notifications'
+import { useSessionRequest } from '@/hooks/useSessionRequest'
 import { BRAND_BUTTON_FIT, SECONDARY_BUTTON } from './visitButtonStyles'
 
 /** Cuánto se queda visible el resultado antes de que la tarjeta se retire. */
@@ -32,7 +34,7 @@ type Outcome = 'approved' | 'denied'
 export function ArrivalRequestCard() {
   useRegisterArrivalCard()
 
-  const { notifications } = useNotifications()
+  const { items: notifications } = usePendingResponses()
   const [arrival, setArrival] = useState<PendingArrival | null>(null)
   // Solicitudes ya resueltas o retiradas de esta pantalla: no vuelven a abrirse solas.
   const [dismissedIds, setDismissedIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -74,9 +76,13 @@ interface ArrivalCardProps {
 
 function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
   const request = useArrivalRequest(arrival)
+  // Quién llama (nombre, patente completa y casa): el aviso solo trae el nombre y la patente enmascarada.
+  const detail = useSessionRequest(arrival.sessionId).data ?? null
+  const visitorName = detail?.visitorName ?? arrival.visitor.name
+  const unit = detail?.unitIdentifier ?? null
   const { sessionStatus, error, notOpenedNotice, isResolved, isProcessing, pendingAnswer } = request
   const queryClient = useQueryClient()
-  const now = useNow(15_000)
+  const now = useServerNow(15_000)
   const [outcome, setOutcome] = useState<Outcome | null>(null)
   const cardRef = useRef<HTMLElement>(null)
 
@@ -142,16 +148,18 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
             Hay alguien en la entrada
           </h2>
           <p className="text-sm text-fg-muted">
-            <b className="font-semibold text-fg">{arrival.visitor.name}</b>
-            {arrival.visitor.plate ? (
-              <>
-                {' '}
-                en el vehículo <b className="font-semibold text-fg">{formatChileanPlate(arrival.visitor.plate)}</b>
-              </>
-            ) : null}{' '}
-            dice que viene a tu casa.
-            {arrival.visitor.reason ? <> Motivo: {arrival.visitor.reason}.</> : null}
+            <b className="font-semibold text-fg">{visitorName}</b> dice que viene a tu casa
+            {unit ? <> (unidad {unit})</> : null}.
           </p>
+          {detail?.plate ? (
+            <p className="flex flex-wrap items-center gap-2 text-sm text-fg-muted">
+              En el vehículo <LicensePlate plate={detail.plate} />
+            </p>
+          ) : arrival.visitor.plate ? (
+            <p className="text-sm text-fg-muted">
+              En un vehículo de patente <b className="font-semibold text-fg">{displayPlate(arrival.visitor.plate)}</b>
+            </p>
+          ) : null}
           {!isClosed ? (
             <p className="text-xs text-fg-muted">
               {arrivedText} · quedan {remainingMinutes} min para responder

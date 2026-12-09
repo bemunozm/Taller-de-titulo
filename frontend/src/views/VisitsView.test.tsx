@@ -32,7 +32,7 @@ vi.mock('@/hooks/usePermissions', () => ({
 }))
 
 vi.mock('@/hooks/useNotifications', () => ({
-  useNotifications: () => ({ notifications: [], markAsRead: vi.fn() }),
+  usePendingResponses: () => ({ items: [] }),
 }))
 
 const toastMock = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }))

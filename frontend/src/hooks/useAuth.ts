@@ -10,7 +10,7 @@ function isAuthRejection(error: unknown): boolean {
 
 export const useAuth = () => {
     const queryClient = useQueryClient()
-    const { data, isError, isLoading } = useQuery({
+    const { data, error, isError, isLoading } = useQuery({
         queryKey: ['user'],
         queryFn: getUser,
         // Un reintento ante fallos transitorios, pero no ante un 401/403: sin sesión
@@ -23,6 +23,16 @@ export const useAuth = () => {
         // El socket de la sesión se cierra ya, sin esperar a que el cambio
         // de usuario llegue a `RealtimeConnection` (P6).
         webSocketService.disconnect()
+        // Da de baja ESTE equipo de los avisos con Vigilia cerrada mientras la sesión aún vale, para que
+        // la próxima persona que lo use no reciba los avisos de esta. Best-effort y con tope de espera:
+        // nunca lanza ni retrasa el cierre de sesión más de unos segundos.
+        try {
+            // Carga perezosa: solo se necesita al cerrar sesión, no en el arranque.
+            const { releaseThisDevice } = await import('@/services/pushDeviceSession')
+            await releaseThisDevice()
+        } catch {
+            // Nunca impide cerrar la sesión.
+        }
         // Tarea #20: cierra la sesión de better-auth (limpia la cookie httpOnly
         // en el servidor) y luego limpia el cache local del usuario.
         await signOutUser()
@@ -38,5 +48,5 @@ export const useAuth = () => {
         }
     }, [queryClient])
 
-    return { data, isError, isLoading, logout }
+    return { data, error, isError, isLoading, logout }
 }

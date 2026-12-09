@@ -1,7 +1,9 @@
 import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AppNotification, User, Visit } from '@/types/index'
+import type { User, Visit } from '@/types/index'
+import type { NotificationItem } from '@/types/notifications'
+import { makeIntercomCall } from '@/test/notificationFixtures'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { ResidentVisits, type ResidentVisitsProps } from './ResidentVisits'
 
@@ -22,9 +24,9 @@ vi.mock('@/hooks/usePermissions', () => ({
   }),
 }))
 
-const notificationsState = vi.hoisted(() => ({ notifications: [] as AppNotification[] }))
+const notificationsState = vi.hoisted(() => ({ notifications: [] as NotificationItem[] }))
 vi.mock('@/hooks/useNotifications', () => ({
-  useNotifications: () => ({ notifications: notificationsState.notifications, markAsRead: vi.fn() }),
+  usePendingResponses: () => ({ items: notificationsState.notifications }),
 }))
 
 const HOUR = 60 * 60 * 1000
@@ -402,24 +404,10 @@ describe('ResidentVisits: solicitud del citófono', () => {
   it('la visita "por aprobar" de la solicitud en curso no se repite como pase', () => {
     const requestVisit = makeVisit({ id: '99999999-9999-4999-8999-999999999999', status: 'awaiting_approval', qrCode: null })
     notificationsState.notifications = [
-      {
-        id: 'notif-1',
-        read: false,
-        receivedAt: new Date(),
-        payload: {
-          title: 'Visitante en Portería',
-          message: 'Alguien espera',
-          type: 'VISITOR_ARRIVAL',
-          requiresAction: true,
-          timestamp: new Date(),
-          data: {
-            sessionId: 'session-1',
-            visitId: requestVisit.id,
-            expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-            visitor: { name: 'Repartidor' },
-          },
-        },
-      },
+      makeIntercomCall(
+        { id: 'notif-1', expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString() },
+        { visitId: requestVisit.id },
+      ),
     ]
 
     renderResident([requestVisit, makeVisit()])
