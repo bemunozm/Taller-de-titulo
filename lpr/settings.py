@@ -38,6 +38,12 @@ def is_placeholder_secret(value: str) -> bool:
     return any(pattern.search(normalized) for pattern in _PLACEHOLDER_PATTERNS)
 
 
+def _bad_face_mode(value: object) -> str:
+    logging.warning('[SETTINGS] LPR_FACE_MODE=%r is not valid (off | bestshot): the face module stays OFF',
+                    value)
+    return 'off'
+
+
 class Settings(BaseSettings):
     # Manager / backend
     # URL base de la API del backend, CON el prefijo global (p. ej.
@@ -154,6 +160,11 @@ class Settings(BaseSettings):
     LPR_FACE_MODELS_DIR: str = ''
     LPR_FACE_DETECTOR_FILE: str = 'scrfd_10g_bnkps.onnx'
     LPR_FACE_EMBEDDER_FILE: str = 'adaface_ir101_webface12m.onnx'
+    # sha256 (64 hex) OPCIONAL de cada archivo de pesos. Vacio = no se verifica (un aviso unico en
+    # el log). Definido y distinto del archivo = `FaceModelsUnavailable`: el rostro queda apagado en
+    # el worker, que sigue funcionando. Se calcula una vez por carga de pesos (por bloques).
+    LPR_FACE_DETECTOR_SHA256: str = ''
+    LPR_FACE_EMBEDDER_SHA256: str = ''
     LPR_FACE_THREADS: int = Field(1, ge=1, le=64)
     # Lado del letterbox cuadrado de entrada de SCRFD (multiplo de 32).
     LPR_FACE_DETECTOR_SIZE: int = Field(640, ge=64, le=2048, multiple_of=32)
@@ -370,6 +381,19 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower() or 'zone'
         return value
+
+    @field_validator('LPR_FACE_MODE', mode='before')
+    @classmethod
+    def _face_mode_is_forgiving(cls, value: object) -> object:
+        # Un tipeo en LPR_FACE_MODE no debe impedir que arranque ningun proceso del LPR (tambien el
+        # del porton): se normaliza (espacios/mayusculas) y un valor desconocido cae a `off`.
+        # Logica inline (no importa `processor.face_collector`: importaria `lpr.face` desde aqui).
+        if value is None:
+            return 'off'
+        mode = value.strip().lower() if isinstance(value, str) else value
+        if mode == '':
+            return 'off'
+        return mode if mode in ('off', 'bestshot') else _bad_face_mode(value)
 
     @field_validator('LPR_RUNTIME', mode='before')
     @classmethod

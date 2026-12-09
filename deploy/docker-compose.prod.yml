@@ -229,6 +229,10 @@ services:
       LPR_FACE_MODE: ${LPR_FACE_MODE:-off}
       LPR_FACE_MODELS_DIR: ${LPR_FACE_MODELS_DIR:-/opt/vigilia/face-models}
       LPR_FACE_THREADS: ${LPR_FACE_THREADS:-1}
+      # OPTIONAL sha256 (64 hex) of the weight files. Empty = not verified (ONE log notice).
+      # Set and different from the file = the face module stays off in the worker (it keeps running).
+      LPR_FACE_DETECTOR_SHA256: ${LPR_FACE_DETECTOR_SHA256:-}
+      LPR_FACE_EMBEDDER_SHA256: ${LPR_FACE_EMBEDDER_SHA256:-}
       LOG_LEVEL: ${LPR_LOG_LEVEL:-INFO}
     volumes:
       # Legacy evidence volume: nothing is written here anymore. It stays mounted

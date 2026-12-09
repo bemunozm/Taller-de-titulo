@@ -16,6 +16,10 @@ Reglas que este modulo garantiza (estan cubiertas por tests):
   (`FaceModelsUnavailable`) se avisa UNA vez y el rostro queda desactivado en este worker: el paso
   se envia como siempre. Cualquier otra excepcion del detector se registra (con tope de frecuencia)
   y tampoco rompe nada.
+* Limites conocidos: (1) por cuadro solo se procesan las `MAX_PEOPLE_PER_FRAME` (4) personas de caja
+  mas grande; las demas se ven en un cuadro posterior. (2) El apagado por fallo de carga dura TODO el
+  proceso y no se reintenta: si los pesos se montan (o se corrigen) despues de arrancar el worker,
+  hay que reiniciarlo.
 * La memoria esta acotada: `BestShotCollector` conserva K candidatos por track, expira los tracks
   inactivos y evicta el mas antiguo si hay demasiados; `take` libera el track al emitir su paso.
 """

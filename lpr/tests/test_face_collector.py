@@ -95,12 +95,12 @@ def test_parse_face_mode_only_knows_the_contract_levels():
     assert list(fc.FACE_MODES) == CONTRACT['workerConfig']['faceModes']
 
 
-def test_settings_default_is_off_and_validates_the_level():
+def test_settings_default_is_off_and_an_unknown_level_falls_back_to_off():
     from lpr.settings import Settings
     assert Settings.model_fields['LPR_FACE_MODE'].default == 'off'
     assert Settings(LPR_FACE_MODE='bestshot').LPR_FACE_MODE == 'bestshot'
-    with pytest.raises(Exception):
-        Settings(LPR_FACE_MODE='identify')
+    # A typo must not stop the worker (see test_face_mode_setting.py): it falls back to `off`.
+    assert Settings(LPR_FACE_MODE='identify').LPR_FACE_MODE == 'off'
 
 
 # ---------------------------------------------------------------------------
@@ -648,3 +648,12 @@ def test_python_side_of_the_contract():
     cap = int(ingest['rules']['face_jpeg_b64'].split('hasta ')[1].split(' ')[0].replace('.', ''))
     worst = encode_face_crop(RNG.integers(0, 255, (1080, 1920, 3), dtype=np.uint8), (0.0, 0.0, 1000.0, 1000.0))
     assert len(base64.b64encode(worst)) < cap
+
+
+def test_documented_known_limits_stay_true():
+    """Point 7: the docstring documents the 4-people cap and the process-long shutdown; keep them in sync."""
+    from lpr.processor import face_collector as fc
+
+    assert fc.MAX_PEOPLE_PER_FRAME == 4
+    doc = fc.__doc__ or ''
+    assert 'MAX_PEOPLE_PER_FRAME' in doc and 'reiniciarlo' in doc
