@@ -16,6 +16,7 @@ import { getPedestrianPassageStats, listPedestrianPassages } from '@/api/Pedestr
 import { AlertDetail } from '@/components/traceability/AlertDetail'
 import { LiveIndicator } from '@/components/traceability/LiveIndicator'
 import { PersonDetail } from '@/components/traceability/PersonDetail'
+import { ModuleBreadcrumb } from '@/components/settings/ModuleBreadcrumb'
 import { TraceFilterSheet, TraceFilters, type CameraOption } from '@/components/traceability/TraceFilters'
 import { TraceList } from '@/components/traceability/TraceList'
 import {
@@ -408,37 +409,40 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
 
   return (
     <div className="flex flex-col gap-5 lg:gap-[22px]">
-      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-        <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
-          <h1 className="text-2xl font-semibold tracking-[-0.02em] text-fg lg:text-[28px]">Trazabilidad</h1>
-          <LiveIndicator stale={feed.isStale} updatedAt={feed.dataUpdatedAt} />
-        </div>
-        <div className="flex w-full items-center gap-3 lg:w-auto">
-          {searchLabel ? (
-            <TraceSearch value={search} onChange={setSearch} label={searchLabel} className="flex-1 lg:w-80 lg:flex-none" />
-          ) : (
-            <span className="flex-1" />
-          )}
-          {tab === 'vehicles' ? (
-            <button
-              type="button"
-              aria-label="Exportar"
-              className={SECONDARY_BUTTON}
-              disabled={exporting || range === null}
-              onClick={() => void exportVehicles()}
-            >
-              <ArrowDownTrayIcon aria-hidden="true" className="size-[18px]" />
-              <span className="max-lg:hidden">{exporting ? 'Exportando…' : 'Exportar'}</span>
-            </button>
-          ) : null}
-          {!isDesktop ? (
-            <button type="button" aria-label="Filtros" className={`${SECONDARY_BUTTON} relative`} onClick={() => setFiltersOpen(true)}>
-              <FunnelIcon aria-hidden="true" className="size-[18px]" />
-              {hasActiveFilters(filters) ? <span aria-hidden="true" className="absolute top-2 right-2 size-2 rounded-full bg-accent" /> : null}
-            </button>
-          ) : null}
-        </div>
-      </header>
+      <div className="flex flex-col gap-1">
+        <ModuleBreadcrumb current="Trazabilidad" />
+        <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h1 className="text-2xl font-semibold tracking-[-0.02em] text-fg lg:text-[28px]">Trazabilidad</h1>
+            <LiveIndicator stale={feed.isStale} updatedAt={feed.dataUpdatedAt} />
+          </div>
+          <div className="flex w-full items-center gap-3 lg:w-auto">
+            {searchLabel ? (
+              <TraceSearch value={search} onChange={setSearch} label={searchLabel} className="flex-1 lg:w-80 lg:flex-none" />
+            ) : (
+              <span className="flex-1" />
+            )}
+            {tab === 'vehicles' ? (
+              <button
+                type="button"
+                aria-label="Exportar"
+                className={SECONDARY_BUTTON}
+                disabled={exporting || range === null}
+                onClick={() => void exportVehicles()}
+              >
+                <ArrowDownTrayIcon aria-hidden="true" className="size-[18px]" />
+                <span className="max-lg:hidden">{exporting ? 'Exportando…' : 'Exportar'}</span>
+              </button>
+            ) : null}
+            {!isDesktop ? (
+              <button type="button" aria-label="Filtros" className={`${SECONDARY_BUTTON} relative`} onClick={() => setFiltersOpen(true)}>
+                <FunnelIcon aria-hidden="true" className="size-[18px]" />
+                {hasActiveFilters(filters) ? <span aria-hidden="true" className="absolute top-2 right-2 size-2 rounded-full bg-accent" /> : null}
+              </button>
+            ) : null}
+          </div>
+        </header>
+      </div>
 
       <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
         <div className="flex flex-wrap items-start gap-x-3 gap-y-3 max-lg:w-full">

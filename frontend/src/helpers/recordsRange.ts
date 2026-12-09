@@ -108,3 +108,23 @@ export function describeRecordsRange(input: RecordsRangeInput, now: Date = new D
   if (custom) return span.replace(/^./, (letter) => letter.toUpperCase())
   return `Últimos ${resolution.days} días · ${span}`
 }
+
+const SHORT_MONTHS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic']
+
+/**
+ * Rango propio en pocas letras para el botón "Otro": "11 sep – 9 dic", o "15 – 30 oct" dentro de un mes. Suma el año solo a la
+ * fecha que no es del año en curso. Con un rango sin fechas o ilegible devuelve `null`.
+ */
+export function shortCustomRange(input: RecordsRangeInput, now: Date = new Date()): string | null {
+  if (input.preset !== 'custom') return null
+  const first = parseInputDate(input.from || input.to)
+  const last = parseInputDate(input.to || input.from)
+  if (!first || !last) return null
+  const label = (date: Date) => {
+    const base = `${date.getDate()} ${SHORT_MONTHS[date.getMonth()]}`
+    return date.getFullYear() === now.getFullYear() ? base : `${base} ${date.getFullYear()}`
+  }
+  if (first.getTime() === last.getTime()) return label(first)
+  if (first.getMonth() === last.getMonth() && first.getFullYear() === last.getFullYear()) return `${first.getDate()} – ${label(last)}`
+  return `${label(first)} – ${label(last)}`
+}

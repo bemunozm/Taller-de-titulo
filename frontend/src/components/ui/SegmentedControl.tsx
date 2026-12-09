@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import type { ComponentType, SVGProps } from 'react'
+import type { ComponentType, Ref, SVGProps } from 'react'
 
 export interface SegmentedControlOption<T extends string> {
   value: T
@@ -15,6 +15,12 @@ export interface SegmentedControlOption<T extends string> {
   count?: number
   /** No se puede elegir (se ve atenuada); el segmento sigue en el grupo para que se entienda qué falta. */
   disabled?: boolean
+  /** Texto visible en lugar de `label` (p. ej. el rango elegido en "Otro"); el nombre accesible suma ambos. */
+  detail?: string
+  /** Este segmento abre un panel flotante: declara si está abierto (`aria-haspopup` y `aria-expanded`). */
+  popup?: { expanded: boolean; controls?: string }
+  /** Referencia al botón, para devolverle el foco al cerrar su panel. */
+  buttonRef?: Ref<HTMLButtonElement>
 }
 
 interface SegmentedControlProps<T extends string> {
@@ -56,15 +62,21 @@ export function SegmentedControl<T extends string>({
             key={option.value}
             type="button"
             aria-pressed={isSelected}
+            ref={option.buttonRef}
             disabled={option.disabled}
+            aria-haspopup={option.popup ? 'dialog' : undefined}
+            aria-expanded={option.popup ? option.popup.expanded : undefined}
+            aria-controls={option.popup?.expanded ? option.popup.controls : undefined}
             aria-label={
-              option.badge
-                ? `${option.label}, ${option.badgeLabel ?? option.badge}`
-                : option.count !== undefined
-                  ? `${option.label}, ${option.count}`
-                  : option.compactLabel
-                    ? option.label
-                    : undefined
+              option.detail
+                ? `${option.label}, ${option.detail}`
+                : option.badge
+                  ? `${option.label}, ${option.badgeLabel ?? option.badge}`
+                  : option.count !== undefined
+                    ? `${option.label}, ${option.count}`
+                    : option.compactLabel
+                      ? option.label
+                      : undefined
             }
             onClick={() => onChange(option.value)}
             className={clsx(
@@ -85,7 +97,7 @@ export function SegmentedControl<T extends string>({
                 <span className="hidden sm:inline">{option.label}</span>
               </>
             ) : (
-              option.label
+              (option.detail ?? option.label)
             )}
             {option.count !== undefined ? (
               <span
