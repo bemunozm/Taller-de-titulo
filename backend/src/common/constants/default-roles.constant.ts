@@ -40,7 +40,7 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
   {
     name: 'Administrador',
     description:
-      'Gestión completa de usuarios, roles, familias y configuraciones',
+      'Gestión del condominio: usuarios, familias, unidades, vehículos, visitas y cámaras. Consulta los roles, pero no los modifica',
     permissions: [
       // Apertura manual del portón/puerta
       MANUAL_OPEN_PERMISSION,

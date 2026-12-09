@@ -45,8 +45,15 @@ import {
   deletedUserEmail,
 } from '../privacy/privacy-identifiers';
 import { rowsOf } from '../privacy/sql-rows';
-import { CONDOMINIUM_VIEW_ALL_PERMISSION } from '../common/constants/default-permissions.constant';
+import {
+  CONDOMINIUM_VIEW_ALL_PERMISSION,
+  isPlatformPermission,
+} from '../common/constants/default-permissions.constant';
 import { getUserPermissionNames } from '../auth/utils/permissions.util';
+import {
+  USER_SESSION_LOAD,
+  USER_WITH_ROLE_PERMISSIONS,
+} from './user-find-options';
 
 export { canSeeUserDetail, USERS_DETAIL_PERMISSION } from './user-summary';
 
@@ -137,6 +144,9 @@ function toAssignableRole(role: Role): AssignableRole {
     permissionNames: (role.permissions ?? []).map(
       (permission) => permission.name,
     ),
+    platformPermissionNames: (role.permissions ?? [])
+      .filter((permission) => isPlatformPermission(permission))
+      .map((permission) => permission.name),
   };
 }
 
@@ -478,7 +488,7 @@ export class UsersService {
     try {
       const user = await this.userRepository.findOne({
         where: { id },
-        relations: ['roles', 'roles.permissions', 'family'],
+        ...USER_SESSION_LOAD,
       });
       if (!user) {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
@@ -979,7 +989,7 @@ export class UsersService {
     }
     const target = await this.userRepository.findOne({
       where: { id },
-      relations: ['roles', 'roles.permissions'],
+      ...USER_WITH_ROLE_PERMISSIONS,
       withDeleted: true,
     });
     const permissions = new Set(getUserPermissionNames(target));
@@ -1095,6 +1105,28 @@ export class UsersService {
     return user.profilePictureKey;
   }
 
+  /**
+   * La cuenta tal como está, solo si está dentro del alcance del actor (404 si
+   * no). Sin proyección: es para que la auditoría capture el estado anterior
+   * (la instantánea ya enmascara y omite lo personal). Con `includeDisabled`
+   * también lee las cuentas deshabilitadas.
+   */
+  async findOneInActorScope(
+    id: string,
+    actor: TenantActor,
+    options: { includeDisabled?: boolean } = {},
+  ): Promise<User> {
+    await this.assertVisibleToActor(id, actor);
+    if (options.includeDisabled) {
+      const [account] = await this.findAll(id);
+      if (!account) {
+        throw userNotFound(id);
+      }
+      return account;
+    }
+    return this.findOne(id);
+  }
+
   /** `GET /users/:id` (detalle o proyección mínima, ver `viewForActor`). */
   async findOneForActor(id: string, actor: TenantActor): Promise<UserView> {
     await this.assertVisibleToActor(id, actor);
@@ -1115,7 +1147,7 @@ export class UsersService {
     await this.assertVisibleToActor(id, actor);
     const target = await this.userRepository.findOne({
       where: { id },
-      relations: ['roles', 'roles.permissions'],
+      ...USER_WITH_ROLE_PERMISSIONS,
     });
     if (!target) {
       throw userNotFound(id);
@@ -1328,7 +1360,7 @@ export class UsersService {
     }
     const target = await this.userRepository.findOne({
       where: { id },
-      relations: ['roles', 'roles.permissions'],
+      ...USER_WITH_ROLE_PERMISSIONS,
       withDeleted: true,
     });
     if (!target) {

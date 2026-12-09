@@ -12,6 +12,7 @@ import {
   UseGuards,
   ParseUUIDPipe,
   Res,
+  Req,
   StreamableFile,
 } from '@nestjs/common';
 import type { Response } from 'express';
@@ -38,6 +39,12 @@ import { UpdateUserDto } from './dto/update-user.dto';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
+import {
+  captureNewValue,
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { userAuditSnapshot } from '../audit/audit-snapshots';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
@@ -75,7 +82,6 @@ export class UsersController {
     entityType: 'User',
     description: 'Cuenta de usuario creada por administrador',
     captureResponse: true,
-    captureRequest: false,
   })
   @ApiOperation({
     summary: 'Crear cuenta de usuario por administrador',
@@ -326,12 +332,29 @@ export class UsersController {
   @ApiBadRequestResponse({
     description: 'Datos inválidos o RUT/email ya existe en otro usuario',
   })
-  update(
+  async update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateUserDto: UpdateUserDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
-    return this.usersService.updateForActor(id, updateUserDto, actor);
+    await captureOldValue(
+      request,
+      () => this.usersService.findOneInActorScope(id, actor),
+      userAuditSnapshot,
+    );
+    const result = await this.usersService.updateForActor(
+      id,
+      updateUserDto,
+      actor,
+    );
+    // La respuesta es `{ affected }`: el estado nuevo se lee de la cuenta.
+    await captureNewValue(
+      request,
+      () => this.usersService.findOneInActorScope(id, actor),
+      userAuditSnapshot,
+    );
+    return result;
   }
 
   @Delete(':id')
@@ -370,10 +393,16 @@ export class UsersController {
     },
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado o ya eliminado' })
-  remove(
+  async remove(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.usersService.findOneInActorScope(id, actor),
+      userAuditSnapshot,
+    );
     return this.usersService.removeForActor(id, actor);
   }
 
@@ -384,6 +413,7 @@ export class UsersController {
     action: AuditAction.UPDATE,
     entityType: 'User',
     description: 'Usuario deshabilitado temporalmente',
+    captureOldValue: true,
     captureResponse: true,
   })
   @ApiOperation({
@@ -407,11 +437,16 @@ export class UsersController {
     },
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado' })
-  disable(
+  async disable(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
-    return this.usersService.disableForActor(id, actor);
+    await this.captureAccountOldValue(request, id, actor);
+    const result = await this.usersService.disableForActor(id, actor);
+    // La respuesta es `{ message, affected }`: el estado nuevo se lee de la cuenta.
+    await this.captureAccountNewValue(request, id, actor);
+    return result;
   }
 
   @Post(':id/resend-activation')
@@ -445,6 +480,7 @@ export class UsersController {
     action: AuditAction.UPDATE,
     entityType: 'User',
     description: 'Usuario habilitado nuevamente',
+    captureOldValue: true,
     captureResponse: true,
   })
   @ApiOperation({
@@ -466,10 +502,49 @@ export class UsersController {
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado' })
   @ApiBadRequestResponse({ description: 'El usuario ya está habilitado' })
-  enable(
+  async enable(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
-    return this.usersService.enableForActor(id, actor);
+    await this.captureAccountOldValue(request, id, actor);
+    const result = await this.usersService.enableForActor(id, actor);
+    await this.captureAccountNewValue(request, id, actor);
+    return result;
+  }
+
+  /**
+   * La cuenta tal como está (también deshabilitada: `findOne` la oculta),
+   * para el estado anterior/nuevo de deshabilitar y habilitar. Acotada al
+   * alcance del actor: una cuenta de otro condominio no se lee.
+   */
+  private loadAccountIncludingDisabled(id: string, actor: TenantActor) {
+    return this.usersService.findOneInActorScope(id, actor, {
+      includeDisabled: true,
+    });
+  }
+
+  private captureAccountOldValue(
+    request: AuditCaptureRequest,
+    id: string,
+    actor: TenantActor,
+  ): Promise<void> {
+    return captureOldValue(
+      request,
+      () => this.loadAccountIncludingDisabled(id, actor),
+      userAuditSnapshot,
+    );
+  }
+
+  private captureAccountNewValue(
+    request: AuditCaptureRequest,
+    id: string,
+    actor: TenantActor,
+  ): Promise<void> {
+    return captureNewValue(
+      request,
+      () => this.loadAccountIncludingDisabled(id, actor),
+      userAuditSnapshot,
+    );
   }
 }

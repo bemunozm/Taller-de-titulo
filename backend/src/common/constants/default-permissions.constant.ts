@@ -38,6 +38,33 @@ export const MANUAL_OPEN_PERMISSION = 'access.manual-open';
 /** Prefijo de los permisos exclusivos de la plataforma (super-admin). */
 export const PLATFORM_PERMISSION_PREFIX = 'platform.';
 
+/** Módulo de los permisos exclusivos de la plataforma. */
+export const PLATFORM_PERMISSION_MODULE = 'platform';
+
+/** Permiso mínimo que hace falta para decidir si es de plataforma. */
+export interface PlatformPermissionCandidate {
+  name: string;
+  module?: string | null;
+}
+
+/**
+ * ¿Es un permiso exclusivo de la plataforma? Sí si su módulo es `platform` o
+ * su nombre empieza por `platform.`, sin distinguir mayúsculas ni espacios
+ * (`module` es texto libre: un permiso mal sembrado no debe escapar al veto).
+ * Única definición: la usan `RolesService` (veto al armar un rol) y
+ * `RoleAssignmentPolicy` (veto al asignarlo).
+ */
+export function isPlatformPermission(
+  permission: PlatformPermissionCandidate,
+): boolean {
+  const module = (permission.module ?? '').trim().toLowerCase();
+  const name = permission.name.trim().toLowerCase();
+  return (
+    module === PLATFORM_PERMISSION_MODULE ||
+    name.startsWith(PLATFORM_PERMISSION_PREFIX)
+  );
+}
+
 export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
   // ============================================
   // CONTROL DE ACCESO: apertura manual de portón/puerta

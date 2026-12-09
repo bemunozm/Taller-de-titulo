@@ -457,7 +457,7 @@ export const auth = betterAuth({
       const { rows } = await pool.query<RolePermissionRow>(
         `SELECT r.id AS role_id, r.name AS role_name, p.name AS permission_name
          FROM user_roles_role urr
-         INNER JOIN role r ON r.id = urr."roleId"
+         INNER JOIN role r ON r.id = urr."roleId" AND r."deletedAt" IS NULL
          LEFT JOIN role_permissions_permission rpp ON rpp."roleId" = r.id
          LEFT JOIN permission p ON p.id = rpp."permissionId"
          WHERE urr."userId" = $1`,

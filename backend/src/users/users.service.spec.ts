@@ -114,7 +114,8 @@ describe('UsersService', () => {
       // Assert
       expect(repository.findOne).toHaveBeenCalledWith({
         where: { id: '1' },
-        relations: ['roles', 'roles.permissions', 'family'],
+        relations: ['roles', 'roles.permissions', 'family', 'family.unit'],
+        loadEagerRelations: false,
       });
       expect(result).toEqual(mockUser);
     });

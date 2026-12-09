@@ -207,7 +207,6 @@ export class AuthController {
     action: AuditAction.PASSWORD_RESET,
     entityType: 'User',
     description: 'Contraseña restablecida mediante token de recuperación',
-    captureRequest: false,
     captureResponse: false,
   })
   @ApiOperation({
@@ -364,7 +363,6 @@ export class AuthController {
     action: AuditAction.PASSWORD_CHANGE,
     entityType: 'User',
     description: 'Usuario cambió su contraseña',
-    captureRequest: false,
     captureResponse: false,
   })
   @ApiOperation({
@@ -534,7 +532,6 @@ export class AuthController {
     entityType: 'ApiKey',
     description: 'API key de servicio creada (better-auth apiKey plugin)',
     captureResponse: false,
-    captureRequest: true,
   })
   @ApiOperation({
     summary:
@@ -608,7 +605,6 @@ export class AuthController {
     action: AuditAction.UPDATE,
     entityType: 'ApiKey',
     description: 'API key de servicio revocada',
-    captureRequest: false,
     captureResponse: false,
   })
   @ApiOperation({
