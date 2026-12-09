@@ -18,6 +18,10 @@ import type { PassageDirectionSource } from '../vehicle-passage-direction';
 // `synchronize: false` evita que `migration:check` los reporte o los borre.
 @Index('IDX_plate_detections_retention_candidates', { synchronize: false })
 @Index('IDX_plate_detections_with_images', { synchronize: false })
+// Conteos y promedios por condominio y rango de fecha del dashboard (hoy/semana/mes,
+// confianza 24 h, tendencia): sin él Postgres recorre todas las detecciones del
+// condominio y filtra por `createdAt`.
+@Index('IDX_plate_detections_org_created_at', ['organizationId', 'createdAt'])
 export class PlateDetection {
   @PrimaryGeneratedColumn('uuid')
   id: string;
