@@ -51,6 +51,11 @@
   --c-pass-tone-muted: #9db0c2;
   --c-hairline: #e9eef3;
   --c-shadow-card: 0 1px 2px rgba(11, 31, 51, 0.05), 0 10px 30px rgba(11, 31, 51, 0.07);
+  /* Series de gráfico (Métricas): se distinguen por luminosidad además de por tono. */
+  --c-chart-1: #0a78ba;
+  --c-chart-2: #9ad3f2;
+  --c-chart-3: #d99a1e;
+  --c-chart-4: #8a9bad;
 }
 
 .dark,
@@ -70,6 +75,10 @@
   --c-pass-border: rgba(255, 255, 255, 0.09);
   --c-hairline: #182b3e;
   --c-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px rgba(0, 0, 0, 0.25);
+  --c-chart-1: #4cc7f8;
+  --c-chart-2: #2b6d96;
+  --c-chart-3: #f2b84b;
+  --c-chart-4: #6f8398;
 }
 
 @theme inline {
@@ -99,6 +108,10 @@
   --color-pass-tone-muted: var(--c-pass-tone-muted);
   --color-hairline: var(--c-hairline);
   --shadow-card: var(--c-shadow-card);
+  --color-chart-1: var(--c-chart-1);
+  --color-chart-2: var(--c-chart-2);
+  --color-chart-3: var(--c-chart-3);
+  --color-chart-4: var(--c-chart-4);
 }
 
 @theme {
@@ -151,6 +164,18 @@
     to {
       opacity: 1;
       scale: 1;
+    }
+  }
+
+  /* Barras de Métricas: crecen desde la base al montarse (solo con `motion-safe:`). */
+  --animate-bar-rise: bar-rise 420ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes bar-rise {
+    from {
+      transform: scaleY(0);
+    }
+    to {
+      transform: scaleY(1);
     }
   }
 

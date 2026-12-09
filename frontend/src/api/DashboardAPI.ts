@@ -23,28 +23,9 @@ import {
   visitTypeDistributionSchema,
   errorTrendDataSchema,
 } from '../types/dashboard';
+import { metricsOverviewSchema, responseTimeExportSchema } from '../types/metrics';
+import type { MetricsOverview, ResponseTimeExport } from '../types/metrics';
 import { z } from 'zod';
-import { isAxiosError } from 'axios';
-
-// Tipos para las métricas de tiempo de respuesta
-export type ResponseTimeMetrics = {
-  avgResponseTimeMs: number
-  minResponseTimeMs: number
-  maxResponseTimeMs: number
-  medianResponseTimeMs: number
-  totalDetections: number
-  detectionsUnder5s: number
-  complianceRate: number
-  byDecision: {
-    Permitido?: { avgMs: number; count: number }
-    Denegado?: { avgMs: number; count: number }
-    Pendiente?: { avgMs: number; count: number }
-  }
-  slaTarget: number
-  period: string
-  startDate: Date
-  endDate: Date
-}
 
 const DashboardAPI = {
   /**
@@ -102,29 +83,28 @@ const DashboardAPI = {
   },
 
   /**
-   * Obtiene métricas detalladas del tiempo de respuesta del sistema
-   * @param period - Período de tiempo: 'today', 'week', 'month', 'custom'
-   * @param startDate - Fecha de inicio para período custom
-   * @param endDate - Fecha de fin para período custom
+   * Vista Métricas: una sola consulta con todas las secciones (cada una con su propio `ok`).
+   * `from` y `to` son ISO 8601 con zona.
    */
-  getResponseTimeMetrics: async (
-    period: 'today' | 'week' | 'month' | 'custom' = 'today',
-    startDate?: string,
-    endDate?: string
-  ): Promise<ResponseTimeMetrics> => {
-    try {
-      const params = new URLSearchParams({ period })
-      if (startDate) params.append('startDate', startDate)
-      if (endDate) params.append('endDate', endDate)
-
-      const { data } = await api.get<ResponseTimeMetrics>(`/dashboard/metrics/response-time?${params}`)
-      return data
-    } catch (error) {
-      if (isAxiosError(error) && error.response) {
-        throw new Error(error.response.data.message || 'Error al obtener métricas de tiempo de respuesta')
-      }
-      throw error
+  getMetricsOverview: async (from: string, to: string): Promise<MetricsOverview> => {
+    const response = await api.get<unknown>('/dashboard/metrics/overview', { params: { from, to } });
+    const result = metricsOverviewSchema.safeParse(response.data);
+    if (!result.success) {
+      throw new Error('Las métricas llegaron con un formato inesperado.');
     }
+    return result.data;
+  },
+
+  /**
+   * Pasadas con tiempo medido del período, de la más nueva a la más vieja (tope de 5.000), para exportar.
+   */
+  getResponseTimeExport: async (from: string, to: string): Promise<ResponseTimeExport> => {
+    const response = await api.get<unknown>('/dashboard/metrics/response-time/detailed', { params: { from, to } });
+    const result = responseTimeExportSchema.safeParse(response.data);
+    if (!result.success) {
+      throw new Error('La exportación llegó con un formato inesperado.');
+    }
+    return result.data;
   },
 
   /**

@@ -31,16 +31,25 @@ export const serviceHealthSchema = z.object({
 export type ServiceHealth = z.infer<typeof serviceHealthSchema>;
 
 // ==================== System Health Stats ====================
-export const systemHealthStatsSchema = z.object({
+export const systemHealthStatsSchema = z
+  .object({
   camerasActive: z.number(),
   camerasTotal: z.number(),
   camerasInactive: z.number(),
   errorRateLast24h: z.number(),
-  avgResponseTime: z.number(),
+  /** Confianza media del detector y la lectura de patentes en 24 h (0 a 1). Servidores anteriores no la envían. */
+  avgDetectionConfidence: z.number().optional(),
+  /** Nombre anterior de la misma cifra (mismo valor; no es un tiempo). */
+  avgResponseTime: z.number().optional(),
   totalLogsToday: z.number(),
   criticalErrorsToday: z.number(),
   services: z.array(serviceHealthSchema),
-});
+})
+  // Si el frontend se publica antes que el servidor, la confianza llega con el nombre anterior.
+  .transform(({ avgDetectionConfidence, avgResponseTime, ...rest }) => ({
+    ...rest,
+    avgDetectionConfidence: avgDetectionConfidence ?? avgResponseTime ?? 0,
+  }));
 
 export type SystemHealthStats = z.infer<typeof systemHealthStatsSchema>;
 
