@@ -11,8 +11,8 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  *
  * Todo nullable o con default constante: solo metadatos, sin reescribir filas.
  */
-export class GuardianFaceBestShot1791760000000 implements MigrationInterface {
-  name = 'GuardianFaceBestShot1791760000000';
+export class GuardianFaceBestShot1791765000000 implements MigrationInterface {
+  name = 'GuardianFaceBestShot1791765000000';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(

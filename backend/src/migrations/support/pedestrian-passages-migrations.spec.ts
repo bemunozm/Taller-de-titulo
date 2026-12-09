@@ -1,7 +1,7 @@
 import type { QueryRunner } from 'typeorm';
 import { AddGuardianPassageLine1791620000000 } from '../1791620000000-AddGuardianPassageLine';
 import { PedestrianPassages1791630000000 } from '../1791630000000-PedestrianPassages';
-import { GuardianFaceBestShot1791760000000 } from '../1791760000000-GuardianFaceBestShot';
+import { GuardianFaceBestShot1791765000000 } from '../1791765000000-GuardianFaceBestShot';
 
 /**
  * Migraciones de la bitácora peatonal. La deriva real contra el esquema la
@@ -102,7 +102,7 @@ describe('GuardianFaceBestShot', () => {
   it('up agrega el nivel por cámara (NOT NULL con default off) y las dos columnas del paso (nullable)', async () => {
     const { runner, query } = fakeRunner();
 
-    await new GuardianFaceBestShot1791760000000().up(runner);
+    await new GuardianFaceBestShot1791765000000().up(runner);
 
     expect(sqlOf(query)).toEqual([
       `ALTER TABLE "camera" ADD "guardianFaceMode" character varying(16) NOT NULL DEFAULT 'off'`,
@@ -114,7 +114,7 @@ describe('GuardianFaceBestShot', () => {
   it('down deshace todo en orden inverso', async () => {
     const { runner, query } = fakeRunner();
 
-    await new GuardianFaceBestShot1791760000000().down(runner);
+    await new GuardianFaceBestShot1791765000000().down(runner);
 
     expect(sqlOf(query)).toEqual([
       'ALTER TABLE "pedestrian_passages" DROP COLUMN "faceQuality"',

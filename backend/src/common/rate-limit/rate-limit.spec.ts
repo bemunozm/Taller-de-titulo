@@ -262,7 +262,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     VehiclesController,
   ];
 
-  it('exactamente estas 34 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 35 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -281,7 +281,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(34);
+    expect(limited).toHaveLength(35);
   });
 
   it.each(ROUTES)(
