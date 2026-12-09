@@ -1,13 +1,22 @@
-import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import {
   ApiTags,
   ApiOperation,
   ApiResponse,
   ApiBearerAuth,
-  ApiQuery,
 } from '@nestjs/swagger';
 import { LogsService } from './logs.service';
-import { GetLogsQueryDto } from './dto/get-logs-query.dto';
+import {
+  GetLogsQueryDto,
+  GetLogsStatsQueryDto,
+} from './dto/get-logs-query.dto';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
@@ -57,10 +66,15 @@ export class LogsController {
             },
           },
         },
-        total: { type: 'number', example: 1523 },
-        page: { type: 'number', example: 1 },
-        limit: { type: 'number', example: 50 },
-        totalPages: { type: 'number', example: 31 },
+        meta: {
+          type: 'object',
+          properties: {
+            total: { type: 'number', example: 1523 },
+            page: { type: 'number', example: 1 },
+            limit: { type: 'number', example: 50 },
+            totalPages: { type: 'number', example: 31 },
+          },
+        },
       },
     },
   })
@@ -77,8 +91,6 @@ export class LogsController {
     summary: 'Obtener estadísticas de logs',
     description: 'Retorna estadísticas agregadas de logs del sistema',
   })
-  @ApiQuery({ name: 'startDate', required: false, type: String })
-  @ApiQuery({ name: 'endDate', required: false, type: String })
   @ApiResponse({
     status: 200,
     description: 'Estadísticas de logs',
@@ -88,6 +100,7 @@ export class LogsController {
         totalLogs: { type: 'number', example: 15234 },
         errorCount: { type: 'number', example: 45 },
         averageResponseTime: { type: 'number', example: 125 },
+        medianResponseTime: { type: 'number', example: 90 },
         byLevel: {
           type: 'object',
           example: { INFO: 12000, WARN: 2189, ERROR: 45 },
@@ -104,14 +117,39 @@ export class LogsController {
           type: 'object',
           example: { BACKEND: 8000, MEDIAMTX: 4000, WORKER_PYTHON: 3234 },
         },
+        topErrors: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              message: { type: 'string' },
+              count: { type: 'number', example: 12 },
+              lastAt: { type: 'string', example: '2026-12-08T10:30:00.000Z' },
+            },
+          },
+        },
       },
     },
   })
   getStats(
     @CurrentTenant() tenant: TenantContext,
-    @Query('startDate') startDate?: string,
-    @Query('endDate') endDate?: string,
+    @Query() query: GetLogsStatsQueryDto,
   ) {
-    return this.logsService.getStats(tenant, startDate, endDate);
+    return this.logsService.getStats(tenant, query.startDate, query.endDate);
+  }
+
+  /** Declarada DESPUÉS de `stats`: si no, "stats" se leería como un id. */
+  @Get(':id')
+  @RequirePermissions('logs.read')
+  @ApiOperation({
+    summary: 'Detalle de un registro técnico',
+    description:
+      'Retorna el registro completo (cuerpos de request/response, metadatos, traza), redactado al leer. Solo super-admin (403 para el resto); 404 si no existe.',
+  })
+  getLog(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentTenant() tenant: TenantContext,
+  ) {
+    return this.logsService.getLog(id, tenant);
   }
 }

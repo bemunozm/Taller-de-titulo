@@ -1,7 +1,21 @@
-import { Controller, Get, Query, Param, Req, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import type { Request } from 'express';
 import { AuditService, type AuditReader } from './audit.service';
-import { QueryAuditLogsDto } from './dto/query-audit-logs.dto';
+import {
+  AuditEntityHistoryQueryDto,
+  AuditFilterDto,
+  AuditPeopleQueryDto,
+  QueryAuditLogsDto,
+} from './dto/query-audit-logs.dto';
+import { buildAuditCatalog } from './audit-catalog';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
@@ -27,22 +41,32 @@ export function auditReaderOf(req: AuditRequest): AuditReader {
 export class AuditController {
   constructor(private readonly auditService: AuditService) {}
 
+  /** Bitácora filtrada y paginada en el servidor (`{ data, meta }`). */
   @Get()
   @RequirePermissions('audit.read')
   findAll(@Query() query: QueryAuditLogsDto, @Req() req: AuditRequest) {
     return this.auditService.findAll(query, auditReaderOf(req));
   }
 
+  /** Cifras de la bitácora con los mismos filtros que la lista (sin `page`/`limit`). */
   @Get('stats')
   @RequirePermissions('audit.read')
-  getStats(
-    @Req() req: AuditRequest,
-    @Query('startDate') startDate?: string,
-    @Query('endDate') endDate?: string,
-  ) {
-    const start = startDate ? new Date(startDate) : undefined;
-    const end = endDate ? new Date(endDate) : undefined;
-    return this.auditService.getStats(auditReaderOf(req), start, end);
+  getStats(@Query() query: AuditFilterDto, @Req() req: AuditRequest) {
+    return this.auditService.getStats(query, auditReaderOf(req));
+  }
+
+  /** Personas con actividad en el rango, para el filtro "Persona". */
+  @Get('people')
+  @RequirePermissions('audit.read')
+  getPeople(@Query() query: AuditPeopleQueryDto, @Req() req: AuditRequest) {
+    return this.auditService.getPeople(query, auditReaderOf(req));
+  }
+
+  /** Qué módulos, acciones y tipos de entidad tienen emisor (qué ofrecer en los filtros). */
+  @Get('catalog')
+  @RequirePermissions('audit.read')
+  getCatalog() {
+    return buildAuditCatalog();
   }
 
   @Get('entity/:entityType/:entityId')
@@ -50,18 +74,20 @@ export class AuditController {
   getEntityHistory(
     @Param('entityType') entityType: string,
     @Param('entityId') entityId: string,
+    @Query() query: AuditEntityHistoryQueryDto,
     @Req() req: AuditRequest,
   ) {
     return this.auditService.getEntityHistory(
       entityType,
       entityId,
       auditReaderOf(req),
+      query,
     );
   }
 
   @Get(':id')
   @RequirePermissions('audit.read')
-  findOne(@Param('id') id: string, @Req() req: AuditRequest) {
+  findOne(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuditRequest) {
     return this.auditService.findOne(id, auditReaderOf(req));
   }
 }

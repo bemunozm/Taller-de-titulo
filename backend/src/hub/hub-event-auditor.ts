@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { errorMessage } from '../common/utils/error-message.util';
+import { doorLabelFor } from '../audit/entity-label';
 import type { HubLinkRecovery } from './hub-telemetry';
 
 /** Tipo de entidad de la fila de auditoría de desplazamientos repetidos. */
@@ -38,6 +39,7 @@ export class HubEventAuditor {
         organizationId,
         entityId: commandId,
         entityType: DOOR_OPEN_REJECTED_AUDIT_ENTITY_TYPE,
+        entityLabel: doorLabelFor(accessType),
         newValue: { hubId, commandId, accessType, executed: false, reason },
         description: `Orden de apertura NO ejecutada por el módulo (${reason})`,
       })
@@ -65,6 +67,7 @@ export class HubEventAuditor {
         organizationId,
         entityId: hubId,
         entityType: HUB_LINK_RECOVERED_AUDIT_ENTITY_TYPE,
+        entityLabel: hubId,
         newValue: { hubId, ...recovery },
         description: `Enlace del módulo recuperado tras ${downSeconds} s caído`,
       })
@@ -92,6 +95,7 @@ export class HubEventAuditor {
         organizationId,
         entityId: hubId,
         entityType: HUB_DISPLACEMENT_AUDIT_ENTITY_TYPE,
+        entityLabel: hubId,
         newValue: { hubId, displacements: count, windowMinutes },
         description: `Hub desplazado ${count} veces en ${windowMinutes} min por reconexiones`,
       })

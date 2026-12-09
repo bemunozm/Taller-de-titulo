@@ -8,6 +8,7 @@ import {
   Delete,
   UseGuards,
   ParseUUIDPipe,
+  Req,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -27,6 +28,11 @@ import { UpdatePermissionDto } from './dto/update-permission.dto';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
+import {
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { permissionAuditSnapshot } from '../audit/audit-snapshots';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 import { CurrentTenant } from '../common/tenant/tenant-actor';
@@ -279,6 +285,7 @@ export class PermissionsController {
     description: 'Permiso actualizado',
     captureOldValue: true,
     captureResponse: true,
+    snapshot: permissionAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Actualizar permiso',
@@ -311,11 +318,17 @@ export class PermissionsController {
   @ApiNotFoundResponse({ description: 'Permiso no encontrado' })
   @ApiBadRequestResponse({ description: 'Datos inválidos' })
   @ApiBody({ type: UpdatePermissionDto })
-  update(
+  async update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updatePermissionDto: UpdatePermissionDto,
     @CurrentTenant() tenant: TenantContext,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.permissionsService.findOne(id),
+      permissionAuditSnapshot,
+    );
     return this.permissionsService.update(id, updatePermissionDto, tenant);
   }
 

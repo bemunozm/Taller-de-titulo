@@ -150,7 +150,6 @@ export class AnomaliesController {
     entityType: 'AnomalyEvent',
     description: 'Revisión de una anomalía del Guardián',
     // La nota es texto libre (puede nombrar personas): no se copia a la bitácora.
-    captureRequest: false,
     captureResponse: false,
   })
   @ApiOperation({

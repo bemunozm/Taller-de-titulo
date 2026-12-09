@@ -43,6 +43,18 @@ import { AuthGuard } from 'src/auth/auth.guard';
 import { AuthorizationGuard } from 'src/auth/guards/authorization.guard';
 import { RequirePermissions } from 'src/auth/decorators/permissions.decorator';
 import { Auditable } from '../audit/decorators/auditable.decorator';
+import {
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import {
+  cameraAuditSnapshot,
+  cameraGuardianToggleAuditSnapshot,
+  cameraGuardianZonesAuditSnapshot,
+  cameraLprSettingsAuditSnapshot,
+  cameraLprToggleAuditSnapshot,
+  cameraPassageLineAuditSnapshot,
+} from '../audit/audit-snapshots';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 
 /** Lo que el controller lee de la request (`AuthGuard` puebla `user`). */
@@ -168,6 +180,7 @@ export class CamerasController {
     description: 'Configuración de cámara actualizada',
     captureOldValue: true,
     captureResponse: true,
+    snapshot: cameraAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Actualizar cámara',
@@ -189,7 +202,13 @@ export class CamerasController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateCameraDto: UpdateCameraDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.camerasService.findOne(id),
+      cameraAuditSnapshot,
+    );
     const camera = await this.camerasService.update(id, updateCameraDto, actor);
     this.cameraStatus.invalidate();
     return camera;
@@ -212,7 +231,15 @@ export class CamerasController {
   @ApiParam({ name: 'id', description: 'ID único de la cámara', type: String })
   @ApiResponse({ status: 200, description: 'Cámara eliminada exitosamente' })
   @ApiNotFoundResponse({ description: 'Cámara no encontrada' })
-  async remove(@Param('id', ParseUUIDPipe) id: string) {
+  async remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    await captureOldValue(
+      request,
+      () => this.camerasService.findOne(id),
+      cameraAuditSnapshot,
+    );
     const result = await this.camerasService.remove(id);
     this.cameraStatus.invalidate();
     return result;
@@ -323,7 +350,9 @@ export class CamerasController {
     action: AuditAction.UPDATE,
     entityType: 'Camera',
     description: 'Estado de LPR actualizado en cámara',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: cameraLprToggleAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Habilitar/deshabilitar IA en cámara',
@@ -359,7 +388,13 @@ export class CamerasController {
   async enableLpr(
     @Param('id') id: string,
     @Body('enableLpr') enableLpr: boolean,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.camerasService.findOne(id),
+      cameraLprToggleAuditSnapshot,
+    );
     const result = await this.camerasService.updateLprStatus(id, enableLpr);
     this.cameraStatus.invalidate();
     return result;
@@ -372,7 +407,9 @@ export class CamerasController {
     action: AuditAction.UPDATE,
     entityType: 'Camera',
     description: 'Estado de Guardián actualizado en cámara',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: cameraGuardianToggleAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Habilitar/deshabilitar Guardián Visual en cámara',
@@ -392,7 +429,13 @@ export class CamerasController {
   async enableGuardian(
     @Param('id') id: string,
     @Body('enableGuardian') enableGuardian: boolean,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.camerasService.findOne(id),
+      cameraGuardianToggleAuditSnapshot,
+    );
     const result = await this.camerasService.updateGuardianStatus(
       id,
       enableGuardian,
@@ -408,7 +451,9 @@ export class CamerasController {
     action: AuditAction.UPDATE,
     entityType: 'Camera',
     description: 'Zonas del guardián visual actualizadas',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: cameraGuardianZonesAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Actualizar polígonos del Guardián Visual',
@@ -426,7 +471,13 @@ export class CamerasController {
   async updateZones(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateGuardianZonesDto,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.camerasService.findOne(id),
+      cameraGuardianZonesAuditSnapshot,
+    );
     return this.camerasService.updateGuardianZones(id, dto.zones);
   }
 
@@ -440,7 +491,9 @@ export class CamerasController {
     action: AuditAction.UPDATE,
     entityType: 'Camera',
     description: 'Línea de paso de la bitácora peatonal actualizada',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: cameraPassageLineAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Fijar o quitar la línea de paso de la bitácora peatonal',
@@ -459,7 +512,13 @@ export class CamerasController {
   async updateGuardianPassageLine(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateGuardianPassageLineDto,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.camerasService.findOne(id),
+      cameraPassageLineAuditSnapshot,
+    );
     return this.camerasService.updateGuardianPassageLine(id, dto.passageLine);
   }
 
@@ -485,7 +544,9 @@ export class CamerasController {
     action: AuditAction.UPDATE,
     entityType: 'Camera',
     description: 'Configuración de visión LPR actualizada en cámara',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: cameraLprSettingsAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Actualizar la configuración de visión LPR de la cámara',
@@ -504,7 +565,13 @@ export class CamerasController {
   async updateLprSettings(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateLprSettingsDto,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.camerasService.findOne(id),
+      cameraLprSettingsAuditSnapshot,
+    );
     return this.camerasService.updateLprSettings(id, dto);
   }
 }

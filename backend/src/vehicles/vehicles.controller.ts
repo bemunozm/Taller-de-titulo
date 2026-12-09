@@ -10,6 +10,7 @@ import {
   Logger,
   ParseUUIDPipe,
   Query,
+  Req,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -40,6 +41,11 @@ import { UpdateVehicleDto } from './dto/update-vehicle.dto';
 import { AuthGuard } from 'src/auth/auth.guard';
 import { AuthorizationGuard } from 'src/auth/guards/authorization.guard';
 import { RequirePermissions } from 'src/auth/decorators/permissions.decorator';
+import {
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { vehicleAuditSnapshot } from '../audit/audit-snapshots';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
@@ -413,6 +419,7 @@ export class VehiclesController {
     description: 'Información de vehículo actualizada',
     captureOldValue: true,
     captureResponse: true,
+    snapshot: vehicleAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Actualizar datos de vehículo',
@@ -464,8 +471,14 @@ export class VehiclesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateVehicleDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`✏️ Actualizando vehículo ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.svc.findOneForActorOrFail(id, familyScopeOf(actor)),
+      vehicleAuditSnapshot,
+    );
     return presentVehicle(
       await this.svc.update(id, dto, familyScopeOf(actor)),
       actor,
@@ -509,11 +522,17 @@ export class VehiclesController {
     description:
       '❌ No tiene permiso para eliminar vehículos (requiere vehicles.delete)',
   })
-  remove(
+  async remove(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`🗑️ Eliminando vehículo ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.svc.findOneForActorOrFail(id, familyScopeOf(actor)),
+      vehicleAuditSnapshot,
+    );
     return this.svc.remove(id, familyScopeOf(actor));
   }
 }

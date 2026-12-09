@@ -59,6 +59,7 @@ describe('CamerasController: GET /cameras/status', () => {
 describe('CamerasController: permiso de análisis y caché de estado', () => {
   let camerasService: {
     create: jest.Mock;
+    findOne: jest.Mock;
     update: jest.Mock;
     remove: jest.Mock;
     registerInMediamtxWithReason: jest.Mock;
@@ -71,6 +72,7 @@ describe('CamerasController: permiso de análisis y caché de estado', () => {
   beforeEach(() => {
     camerasService = {
       create: jest.fn().mockResolvedValue({ id: CAMERA_ID }),
+      findOne: jest.fn().mockResolvedValue({ id: CAMERA_ID, name: 'Portón' }),
       update: jest.fn().mockResolvedValue({ id: CAMERA_ID }),
       remove: jest.fn().mockResolvedValue({ message: 'ok' }),
       registerInMediamtxWithReason: jest.fn(),
@@ -88,7 +90,7 @@ describe('CamerasController: permiso de análisis y caché de estado', () => {
     const dto = { name: 'Portón', sourceUrl: 'rtsp://x', roleIds: [] };
 
     await controller.create(dto, ACTOR);
-    await controller.update(CAMERA_ID, { enableLpr: true }, ACTOR);
+    await controller.update(CAMERA_ID, { enableLpr: true }, ACTOR, {});
 
     expect(camerasService.create).toHaveBeenCalledWith(dto, ACTOR);
     expect(camerasService.update).toHaveBeenCalledWith(
@@ -103,10 +105,10 @@ describe('CamerasController: permiso de análisis y caché de estado', () => {
       { name: 'a', sourceUrl: 'rtsp://x', roleIds: [] },
       ACTOR,
     );
-    await controller.update(CAMERA_ID, {}, ACTOR);
-    await controller.remove(CAMERA_ID);
-    await controller.enableLpr(CAMERA_ID, true);
-    await controller.enableGuardian(CAMERA_ID, true);
+    await controller.update(CAMERA_ID, {}, ACTOR, {});
+    await controller.remove(CAMERA_ID, {});
+    await controller.enableLpr(CAMERA_ID, true, {});
+    await controller.enableGuardian(CAMERA_ID, true, {});
     camerasService.registerInMediamtxWithReason.mockResolvedValue({
       registered: true,
     });
@@ -115,7 +117,7 @@ describe('CamerasController: permiso de análisis y caché de estado', () => {
 
     invalidate.mockClear();
     camerasService.update.mockRejectedValue(new Error('403'));
-    await expect(controller.update(CAMERA_ID, {}, ACTOR)).rejects.toThrow();
+    await expect(controller.update(CAMERA_ID, {}, ACTOR, {})).rejects.toThrow();
     expect(invalidate).not.toHaveBeenCalled();
   });
 

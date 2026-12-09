@@ -9,6 +9,7 @@ import {
   UseGuards,
   ParseUUIDPipe,
   Query,
+  Req,
 } from '@nestjs/common';
 import { FamiliesService } from './families.service';
 import { CreateFamilyDto } from './dto/create-family.dto';
@@ -36,6 +37,11 @@ import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { Auditable } from '../audit/decorators/auditable.decorator';
+import {
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { familyAuditSnapshot } from '../audit/audit-snapshots';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 import { canSeeUserDetail } from '../users/user-summary';
 import {
@@ -249,6 +255,7 @@ export class FamiliesController {
     description: 'Familia actualizada',
     captureOldValue: true,
     captureResponse: true,
+    snapshot: familyAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Actualizar familia',
@@ -274,7 +281,13 @@ export class FamiliesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateFamilyDto: UpdateFamilyDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.familiesService.findOne(id, familyScopeOf(actor)),
+      familyAuditSnapshot,
+    );
     return presentFamily(
       await this.familiesService.update(
         id,
@@ -315,7 +328,13 @@ export class FamiliesController {
   async remove(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.familiesService.findOne(id, familyScopeOf(actor)),
+      familyAuditSnapshot,
+    );
     await this.familiesService.remove(id, familyScopeOf(actor), actor.userId);
     return { message: 'Familia eliminada exitosamente' };
   }
@@ -328,6 +347,7 @@ export class FamiliesController {
     entityType: 'Family',
     description: 'Familia restaurada',
     captureResponse: true,
+    snapshot: familyAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Restaurar una familia eliminada',
@@ -354,7 +374,9 @@ export class FamiliesController {
     action: AuditAction.UPDATE,
     entityType: 'Family',
     description: 'Miembro agregado a familia',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: familyAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Agregar miembro a familia',
@@ -383,7 +405,13 @@ export class FamiliesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() addMemberDto: AddMemberDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.familiesService.findOne(id, familyScopeOf(actor)),
+      familyAuditSnapshot,
+    );
     return presentFamily(
       await this.familiesService.addMember(
         id,
@@ -401,7 +429,9 @@ export class FamiliesController {
     action: AuditAction.UPDATE,
     entityType: 'Family',
     description: 'Miembro removido de familia',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: familyAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Remover miembro de familia',
@@ -434,7 +464,13 @@ export class FamiliesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Param('userId', ParseUUIDPipe) userId: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.familiesService.findOne(id, familyScopeOf(actor)),
+      familyAuditSnapshot,
+    );
     return presentFamily(
       await this.familiesService.removeMember(id, userId, familyScopeOf(actor)),
       actor,
@@ -448,7 +484,9 @@ export class FamiliesController {
     action: AuditAction.UPDATE,
     entityType: 'Family',
     description: 'Múltiples miembros agregados a familia',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: familyAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Agregar múltiples miembros a familia',
@@ -477,7 +515,13 @@ export class FamiliesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() addMembersDto: AddMembersDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.familiesService.findOne(id, familyScopeOf(actor)),
+      familyAuditSnapshot,
+    );
     return presentFamily(
       await this.familiesService.addMembers(
         id,

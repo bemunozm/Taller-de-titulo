@@ -32,6 +32,7 @@ import type { UsersService } from '../users/users.service';
 import type { HubGateway } from '../hub/hub.gateway';
 import type { DoorOpenAuditor } from '../hub/door-open-auditor';
 import type { VisitsService } from '../visits/visits.service';
+import type { AuditSearchRecorder } from '../audit/audit-search-recorder';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { AuthGuard } from '../auth/auth.guard';
@@ -39,6 +40,9 @@ import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { PERMISSIONS_KEY } from '../auth/decorators/permissions.decorator';
 import { handlerMetadata } from '../test-utils/handler-metadata';
 import type { FamilyScope, TenantActor } from '../common/tenant/tenant-actor';
+
+/** Request mínima de `listAttempts` (la auditoría de búsquedas lee ip y user-agent). */
+const REQUEST = { headers: {} };
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const CTX_A: TenantContext = { organizationId: ORG_A, isSuperAdmin: false };
@@ -488,6 +492,9 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
       {
         getContext: () => Promise.resolve(CTX_A),
       } as unknown as TenantContextService,
+      {
+        recordAccessHistorySearch: jest.fn().mockResolvedValue(undefined),
+      } as unknown as AuditSearchRecorder,
     );
   });
 
@@ -517,7 +524,7 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
     const concierge = actor(['detections.read', 'condominium.view-all'], null);
 
     await controller.listDetections(concierge);
-    await controller.listAttempts(concierge, {});
+    await controller.listAttempts(concierge, {}, REQUEST);
     await controller.listPendingDetections();
     await controller.checkPendingDetectionStatus(ATTEMPT_ID);
     await controller.respondToPendingDetection(ATTEMPT_ID, req, {
@@ -566,7 +573,7 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
     const resident = actor(['detections.read'], 'fam-1');
 
     await controller.listDetections(resident);
-    await controller.listAttempts(resident, {});
+    await controller.listAttempts(resident, {}, REQUEST);
 
     expect(plates.listDetections).toHaveBeenCalledWith(CTX_A, {
       userId: 'u-1',

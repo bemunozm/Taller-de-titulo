@@ -17,7 +17,6 @@ import { AuditModule, AuditAction } from '@/audit/entities/audit-log.entity';
   module: AuditModule.AUTH,
   action: AuditAction.LOGIN,
   description: 'Usuario inició sesión',
-  captureRequest: true,
   captureResponse: false // No capturar token
 })
 async login(@Body() loginDto: LoginDto) {
@@ -43,7 +42,7 @@ async register(@Body() createUserDto: CreateUserDto) {
   module: AuditModule.AUTH,
   action: AuditAction.PASSWORD_CHANGED,
   description: 'Contraseña actualizada mediante token',
-  captureRequest: false // No capturar password
+  captureResponse: false // El cuerpo de la request nunca se guarda
 })
 async updatePassword(
   @Param('token') token: string,
@@ -221,7 +220,7 @@ async generateQr(@Param('id') id: string, @Req() req) {
   action: AuditAction.QR_VALIDATE,
   entityType: 'Visit',
   description: 'Código QR validado',
-  captureRequest: true
+  captureResponse: true
 })
 async validateQr(@Body() dto: ValidateQrDto, @Req() req) {
   return await this.visitsService.validateQr(dto.qrCode);

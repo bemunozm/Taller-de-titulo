@@ -69,7 +69,6 @@ export class StreamsController {
     action: AuditAction.READ,
     entityType: 'Stream',
     description: 'Usuario accedió a visualización de cámara mediante WHEP',
-    captureRequest: false,
     captureResponse: false,
   })
   @ApiOperation({

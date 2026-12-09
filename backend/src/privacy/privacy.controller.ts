@@ -54,7 +54,6 @@ export class PrivacyController {
     entityType: 'PersonalData',
     description: 'Supresión de datos personales (Ley 21.719)',
     // La respuesta solo trae conteos: nunca el RUT ni la patente.
-    captureRequest: false,
     captureResponse: true,
   })
   @ApiOperation({

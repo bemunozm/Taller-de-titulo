@@ -57,6 +57,8 @@ import {
   type TenantActor,
 } from '../common/tenant/tenant-actor';
 import { optionalEmbeddedUserFor } from '../users/user-summary';
+import { AuditSearchRecorder } from '../audit/audit-search-recorder';
+import { normalizeChileanPlate } from '../common/utils/chilean-format.util';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 
 /** Request HTTP de las rutas con sesión humana (AuthGuard puebla `user`). */
@@ -76,6 +78,15 @@ function canOpenGate(
     tenantContext.isSuperAdmin ||
     getUserPermissionNames(req.user).includes(MANUAL_OPEN_PERMISSION)
   );
+}
+
+/** Ruta que se guarda en la auditoría de una búsqueda (sin query: lleva la patente sin enmascarar). */
+const ATTEMPTS_ENDPOINT = '/detections/plates/attempts';
+
+/** Lo que la auditoría de búsquedas lee de la request. */
+interface SearchAuditedRequest {
+  ip?: string;
+  headers: { 'user-agent'?: string };
 }
 
 /** Mismo mensaje para ajena, de otra familia, anonimizada, inexistente o sin imagen. */
@@ -99,6 +110,7 @@ export class DetectionsController {
   constructor(
     private readonly plates: DetectionsService,
     private readonly tenantContext: TenantContextService,
+    private readonly searchAudit: AuditSearchRecorder,
   ) {}
 
   // ============================================
@@ -172,12 +184,6 @@ export class DetectionsController {
   @UseGuards(AuthGuard, AuthorizationGuard)
   @RequirePermissions('detections.read')
   @ApiBearerAuth('JWT-auth')
-  @Auditable({
-    module: AuditModule.DETECTIONS,
-    action: AuditAction.READ,
-    description: 'Consulta de detecciones de placas',
-    captureResponse: false,
-  })
   @ApiUnauthorizedResponse({ description: 'Token JWT inválido o expirado' })
   @ApiForbiddenResponse({
     description: 'No tiene permisos suficientes para esta operación',
@@ -293,12 +299,6 @@ export class DetectionsController {
   @UseGuards(AuthGuard, AuthorizationGuard)
   @RequirePermissions('detections.read')
   @ApiBearerAuth('JWT-auth')
-  @Auditable({
-    module: AuditModule.DETECTIONS,
-    action: AuditAction.READ,
-    description: 'Consulta de intentos de acceso',
-    captureResponse: false,
-  })
   @ApiUnauthorizedResponse({ description: 'Token JWT inválido o expirado' })
   @ApiForbiddenResponse({
     description: 'No tiene permisos suficientes para esta operación',
@@ -315,12 +315,27 @@ export class DetectionsController {
   async listAttempts(
     @CurrentActor() actor: TenantActor,
     @Query() query: ListAttemptsQueryDto,
+    @Req() request: SearchAuditedRequest,
   ) {
+    const tenantScope = await this.tenantContext.getContext();
     const page = await this.plates.findAttemptsPage(
       query,
-      await this.tenantContext.getContext(),
+      tenantScope,
       familyScopeOf(actor),
     );
+    // Solo la búsqueda dirigida deja rastro (el sondeo sin término no): la
+    // patente va enmascarada y el registro no frena ni rompe la respuesta.
+    void this.searchAudit
+      .recordAccessHistorySearch({
+        userId: actor.userId,
+        organizationId: tenantScope.organizationId,
+        term: normalizeChileanPlate((query.search ?? '').slice(0, 100)),
+        ip: request.ip,
+        userAgent: request.headers['user-agent'],
+        endpoint: ATTEMPTS_ENDPOINT,
+      })
+      // El recorder ya registra sus propios fallos; esto evita un rechazo sin manejar.
+      .catch(() => undefined);
     // Corrección P5 (cyber B3): el residente embebido va como `{ id, name }`
     // para quien no ve el detalle de usuarios (sin `users.update`).
     for (const attempt of page.items) {
@@ -334,12 +349,6 @@ export class DetectionsController {
   @UseGuards(AuthGuard, AuthorizationGuard)
   @RequirePermissions('detections.read')
   @ApiBearerAuth('JWT-auth')
-  @Auditable({
-    module: AuditModule.DETECTIONS,
-    action: AuditAction.READ,
-    description: 'Consulta de totales de intentos de acceso',
-    captureResponse: false,
-  })
   @ApiUnauthorizedResponse({ description: 'Token JWT inválido o expirado' })
   @ApiForbiddenResponse({
     description: 'No tiene permisos suficientes para esta operación',
@@ -408,12 +417,6 @@ export class DetectionsController {
   @UseGuards(AuthGuard, AuthorizationGuard)
   @RequirePermissions('detections.approve')
   @ApiBearerAuth('JWT-auth')
-  @Auditable({
-    module: AuditModule.DETECTIONS,
-    action: AuditAction.READ,
-    description: 'Consulta de detecciones pendientes',
-    captureResponse: false,
-  })
   @ApiOperation({
     summary: 'Listar detecciones pendientes de aprobación',
     description:
