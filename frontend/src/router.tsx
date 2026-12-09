@@ -27,12 +27,11 @@ import { DigitalConciergeView } from "./views/DigitalConciergeView";
 import { UsersView } from "./views/UsersView";
 import { UsersRedirect } from "./views/UsersRedirect";
 import { RolesView } from "./views/RolesView";
-import { CreateRoleView } from "./views/CreateRoleView";
-import MetricsView from "./views/MetricsView";
-import { EditRoleView } from "./views/EditRoleView";
+import { RoleCreateRedirect, RoleEditRedirect, RolesRedirect } from "./views/RolesRedirects";
+import { MetricsView } from "./views/MetricsView";
 import { CamerasSettingsView } from "./views/CamerasSettingsView";
-import AuditLogsView from "./views/AuditLogsView";
-import SystemLogsView from "./views/SystemLogsView";
+import { AuditLogsView } from './views/AuditLogsView'
+import { SystemLogsView } from './views/SystemLogsView'
 import ProfileView from "./views/ProfileView";
 import { UnitsView } from "./views/UnitsView";
 import CamerasView from "./views/CamerasView";
@@ -119,7 +118,7 @@ export default function Router() {
           {/* Antigua ruta de usuarios: la canónica es /settings/users */}
           <Route path="/users" element={<UsersRedirect />} />
 
-          {/* Gestión de Roles: leer con roles.read; crear/editar solo el super-admin (P5 · D10) */}
+          {/* Gestión de Roles: leer con roles.read; crear, editar y eliminar solo el super-admin, dentro de la misma vista */}
           <Route
             path="/settings/roles"
             element={
@@ -128,47 +127,12 @@ export default function Router() {
               </ProtectedRoute>
             }
           />
-          <Route
-            path="/settings/roles/create"
-            element={
-              <ProtectedRoute superAdminOnly>
-                <CreateRoleView />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/settings/roles/edit/:id"
-            element={
-              <ProtectedRoute superAdminOnly>
-                <EditRoleView />
-              </ProtectedRoute>
-            }
-          />
-          {/* Antiguas rutas de roles: mismas reglas */}
-          <Route
-            path="/roles"
-            element={
-              <ProtectedRoute permission="roles.read">
-                <RolesView />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/roles/create"
-            element={
-              <ProtectedRoute superAdminOnly>
-                <CreateRoleView />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/roles/edit/:id"
-            element={
-              <ProtectedRoute superAdminOnly>
-                <EditRoleView />
-              </ProtectedRoute>
-            }
-          />
+          {/* Antiguas rutas de roles: la vista es una sola y el formulario se abre sobre la lista */}
+          <Route path="/settings/roles/create" element={<RoleCreateRedirect />} />
+          <Route path="/settings/roles/edit/:id" element={<RoleEditRedirect />} />
+          <Route path="/roles" element={<RolesRedirect />} />
+          <Route path="/roles/create" element={<RoleCreateRedirect />} />
+          <Route path="/roles/edit/:id" element={<RoleEditRedirect />} />
           
           {/* Gestión de Unidades */}
           <Route 

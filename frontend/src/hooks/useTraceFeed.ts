@@ -20,6 +20,8 @@ interface UseTraceFeedOptions<T> {
   /** Momento del registro (ISO): decide si es "nuevo" respecto de lo que ya se ve. */
   getTime: (item: T) => string
   enabled?: boolean
+  /** Registros por página; por defecto `TRACE_PAGE_SIZE`. */
+  pageSize?: number
   /**
    * Cada cuánto se pide solo el registro más reciente y el total del servidor
    * para detectar novedades (una petición de 1 fila, sin repetir las páginas
@@ -87,12 +89,13 @@ export function useTraceFeed<T>({
   getId,
   getTime,
   enabled = true,
+  pageSize = TRACE_PAGE_SIZE,
   probeInterval = false,
   refetchInterval = false,
 }: UseTraceFeedOptions<T>): TraceFeed<T> {
   const query = useInfiniteQuery({
     queryKey,
-    queryFn: ({ pageParam }) => fetchPage(pageParam, TRACE_PAGE_SIZE),
+    queryFn: ({ pageParam }) => fetchPage(pageParam, pageSize),
     initialPageParam: 0,
     getNextPageParam: (last, pages) => {
       const loaded = pages.reduce((count, page) => count + page.items.length, 0)
