@@ -59,6 +59,7 @@ describe('AuthService', () => {
   const dataSource = { query: jest.fn() };
   const findByEmail = jest.fn();
   const findOne = jest.fn();
+  const invalidateResetLinks = jest.fn();
   let service: AuthService;
   let userRepository: MockRepository<User>;
   const managerQuery = jest.fn();
@@ -80,7 +81,12 @@ describe('AuthService', () => {
         AuthService,
         {
           provide: UsersService,
-          useValue: { findByEmail, findOne, save: jest.fn() },
+          useValue: {
+            findByEmail,
+            findOne,
+            save: jest.fn(),
+            invalidateResetLinks,
+          },
         },
         { provide: StorageService, useValue: {} },
         { provide: MediaService, useValue: {} },
@@ -264,6 +270,55 @@ describe('AuthService', () => {
       ];
       expect(lookup.where.email).toBe('test@example.com');
       expect(lookup.withDeleted).toBe(true);
+    });
+
+    describe('cuenta SIN activar (sin credencial): invalida los enlaces anteriores antes de emitir uno nuevo', () => {
+      it('invalida los anteriores ANTES de pedir el nuevo (no se acumulan enlaces de 7 días)', async () => {
+        const order: string[] = [];
+        managerQuery.mockResolvedValue([{ id: 'u-1' }]);
+        invalidateResetLinks.mockImplementation(() => {
+          order.push('invalidate');
+          return Promise.resolve();
+        });
+        betterAuth.api.requestPasswordReset.mockImplementation(() => {
+          order.push('request');
+          return Promise.resolve({ status: true });
+        });
+        userRepository.findOne.mockResolvedValueOnce(null);
+
+        await service.forgotPassword({ email: ' Test@Example.COM ' });
+
+        expect(order).toEqual(['invalidate', 'request']);
+        expect(invalidateResetLinks).toHaveBeenCalledWith('u-1');
+        const [sql, params] = managerQuery.mock.calls[0] as [string, unknown[]];
+        // Solo cuentas activas y SIN credencial.
+        expect(sql).toContain('"deletedAt" IS NULL');
+        expect(sql).toContain(`"providerId" = 'credential'`);
+        expect(sql).toContain('NOT EXISTS');
+        expect(params).toEqual(['test@example.com']);
+      });
+
+      it('cuenta ya activada o correo desconocido: no invalida nada (la consulta no devuelve filas)', async () => {
+        managerQuery.mockResolvedValue([]);
+        betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });
+        userRepository.findOne.mockResolvedValueOnce(null);
+
+        await service.forgotPassword(dto);
+
+        expect(invalidateResetLinks).not.toHaveBeenCalled();
+        expect(betterAuth.api.requestPasswordReset).toHaveBeenCalledTimes(1);
+      });
+
+      it('si no se pudieron invalidar, igual se pide el enlace y la respuesta es la misma (no revela nada)', async () => {
+        managerQuery.mockRejectedValue(new Error('db down'));
+        betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });
+        userRepository.findOne.mockResolvedValueOnce(null);
+
+        await expect(service.forgotPassword(dto)).resolves.toContain(
+          'Si el correo existe en nuestro sistema',
+        );
+        expect(betterAuth.api.requestPasswordReset).toHaveBeenCalledTimes(1);
+      });
     });
 
     it('cuenta habilitada o inexistente: se pide el restablecimiento como siempre', async () => {

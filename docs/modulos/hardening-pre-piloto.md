@@ -300,6 +300,8 @@ Las 8 migraciones viejas viven en `migrations/legacy/` y no se ejecutan (ver su 
 
 **Despliegue:** `npm ci` → `npm run build` → `npm run migration:run:prod` → `npm run start:prod`, siempre con **`NODE_ENV=production`** (activa las cookies `secure`, exige `https://` en `BETTER_AUTH_URL` y `FRONTEND_URL`, y prohíbe `DB_SYNCHRONIZE=true`; sin él, el backend corre con los defaults de desarrollo). La app **no** migra sola al arrancar (`migrationsRun: false`). Al arrancar, `DataInitializationService` siembra los roles y permisos.
 
+**Orden cuando una entrega trae migración y frontend nuevo (p. ej. onboarding del residente, §18 de [auth-multitenant.md](auth-multitenant.md)):** (1) variables de entorno nuevas (`MAIL_FROM` es **obligatoria** con `NODE_ENV=production`: sin ella el backend no arranca), (2) backend, (3) `migration:run:prod`, (4) frontend. El backend nuevo necesita las columnas y la tabla de la migración y el frontend nuevo necesita el backend nuevo. Topes de la conexión a Postgres (solo en el servidor; las migraciones no los aplican): `DB_LOCK_TIMEOUT_MS=15000`, `DB_STATEMENT_TIMEOUT_MS=60000`, `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS=60000` (`0` = sin tope).
+
 **`DB_SYNCHRONIZE`:** solo para prototipos o BD desechables (`DB_SYNCHRONIZE=true`). Por defecto está apagado. Con `NODE_ENV=production`, el backend se niega a arrancar si está activo.
 
 **Configuración:** el backend valida el `.env` al arrancar (`src/config/env.validation.ts`). Falla si:

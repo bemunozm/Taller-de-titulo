@@ -1,0 +1,178 @@
+{
+  "description": "Titular del hogar, solicitudes de invitacion del titular (con aprobacion del administrador) y onboarding del residente (entrega 3.A, sin biometria). Contrato compartido por el backend y el frontend; cada lado lo prueba contra este archivo.",
+  "householdHead": {
+    "description": "families.headUserId (uuid, null = sin titular; FK a user ON DELETE SET NULL). Se expone como `headUserId` en GET /families/:id y GET /families/mine; GET /families/:id suma `isHead` por miembro. Queda en null al salir de la familia (DELETE /families/:id/members/:userId, PATCH /users/:id con otra familia), al deshabilitar o anonimizar la cuenta y al eliminar la familia. El cambio y la limpieza del titular van en la MISMA transaccion.",
+    "setByAdmin": {
+      "endpoint": "PATCH /families/:id/head",
+      "permission": "families.update",
+      "body": { "userId": "uuid | null" },
+      "response": "la familia (misma forma que GET /families/:id sin previousUnits)",
+      "errors": {
+        "400": "cuerpo invalido, o el usuario no es miembro activo de la familia ni del mismo condominio",
+        "403": "sin families.update",
+        "404": "familia fuera del alcance del actor"
+      },
+      "audit": "module FAMILIES, action UPDATE, entityType Family, oldValue.headUserId = titular anterior"
+    },
+    "setOnCreate": {
+      "description": "POST /users/create-by-admin y POST /onboarding/members aceptan `isHouseholdHead?: boolean`. Exige `familyId` (400 si falta). Reemplaza al titular anterior; la auditoria de create-by-admin guarda oldValue.householdHead.headUserId (anterior) y newValue.householdHead.headUserId (nuevo)."
+    }
+  },
+  "householdInvitations": {
+    "description": "El titular NO crea cuentas: pide sumar a un familiar (una SOLICITUD) y un administrador la aprueba con un clic. Recien al aprobar se crea la cuenta (camino normal del administrador, createAccountByAdminWithStatus, con RoleAssignmentPolicy aplicada al administrador que aprueba) y sale el correo de activacion. Una solicitud pendiente no ocupa el RUT ni el correo de nadie. POST /families/mine/members (creacion directa) ya NO existe.",
+    "permissionPropagation": "families.invite-own-member esta en Residente, Administrador y Desarrollador. Los roles de sistema viven en el codigo (default-roles.constant.ts) y DataInitializationService los sincroniza en cada arranque. No requiere migracion de datos. Aprobar exige users.create (Administrador, Desarrollador).",
+    "statuses": "pending | approved | rejected | cancelled | expired. Nunca se borra una fila. Una pendiente con mas de 30 dias pasa a expired (barrido horario) y se avisa al titular.",
+    "capacity": "FAMILY_MAX_MEMBERS cuenta miembros vigentes (activos y pendientes de activacion; NO los deshabilitados) MAS las solicitudes pending. GET /families/mine devuelve currentMembers con ese mismo calculo: el frontend no cuenta por su lado.",
+    "mine": {
+      "endpoint": "GET /families/mine",
+      "permission": "families.read",
+      "response": {
+        "id": "uuid",
+        "name": "string",
+        "unit": "null | { id, identifier, type: string|null, number: string|null }",
+        "headUserId": "uuid | null",
+        "canInvite": "boolean (true solo si es titular Y tiene families.invite-own-member)",
+        "maxMembers": "number (FAMILY_MAX_MEMBERS, default 10; siempre numerico)",
+        "currentMembers": "number (miembros vigentes + solicitudes pendientes: lo que cuenta contra maxMembers)",
+        "pendingInvitations": "number (solicitudes pending del hogar; el conteo lo ve cualquier miembro)",
+        "invitations": "[{ id, name, email, status, createdAt, decidedAt: ISO|null, rejectionReason: string|null }] (las 50 mas recientes; SOLO el titular las ve, para el resto es []; name/email son 'Dato eliminado' si la solicitud fue depurada)",
+        "members": "[{ id, name, email: string|null, status: 'active'|'pending'|'disabled', isHead }]"
+      },
+      "rules": [
+        "La familia y el condominio salen de la sesion: ningun parametro del cliente.",
+        "email de un miembro: solo el titular y solo para cuentas pendientes de activacion; cada persona ve el suyo; el resto es null.",
+        "Los miembros deshabilitados (status disabled) solo los ve el titular; excluye anonimizados.",
+        "404 si el usuario no tiene familia."
+      ]
+    },
+    "request": {
+      "endpoint": "POST /families/mine/invitations",
+      "permission": "families.invite-own-member (ademas hay que ser el titular)",
+      "rateLimit": "10 por hora por usuario (429)",
+      "body": { "rut": "string (<=12, digito verificador valido)", "name": "string (<=100)", "email": "string (<=254)", "phone": "string? (<=15)", "age": "int? (16-100)" },
+      "bodyRules": "roleIds, familyId, organizationId e isHouseholdHead NO existen en este DTO: el servidor los fija. Enviarlos da 400 (forbidNonWhitelisted). El RUT se guarda en formato XX.XXX.XXX-X y el correo en minusculas.",
+      "response201": { "id": "uuid", "status": "pending", "name": "string", "email": "string", "createdAt": "ISO date" },
+      "errors": {
+        "400": "datos invalidos, RUT con digito verificador incorrecto, o el hogar esta lleno (miembros vigentes + solicitudes pendientes >= FAMILY_MAX_MEMBERS; mensaje claro)",
+        "403": "no es el titular (o sin el permiso, sin familia, familia de otro condominio: no se distingue el motivo)",
+        "409": "SOLO por duplicado dentro de las solicitudes pendientes o los miembros del PROPIO hogar: { statusCode: 409, error: 'Conflict', message, field: 'rut' | 'email' }. El titular NUNCA se entera de si el RUT, correo o telefono existen en otro hogar (sin oraculo de existencia).",
+        "429": "limite por usuario"
+      },
+      "audit": "module FAMILIES, action INVITATION_REQUEST, entityType HouseholdInvitation, entityId = id de la solicitud, actor = titular"
+    },
+    "cancel": {
+      "endpoint": "DELETE /families/mine/invitations/:id",
+      "permission": "families.invite-own-member (ademas hay que ser el titular)",
+      "response200": { "id": "uuid", "status": "cancelled", "decidedAt": "ISO date" },
+      "errors": {
+        "403": "no es el titular",
+        "404": "la solicitud no existe o no es de su hogar (no se distingue)",
+        "409": "la solicitud ya no esta pendiente"
+      },
+      "audit": "module FAMILIES, action INVITATION_CANCEL, entityType HouseholdInvitation"
+    },
+    "resend": {
+      "endpoint": "POST /families/mine/members/:userId/resend-activation",
+      "permission": "families.invite-own-member (ademas hay que ser el titular)",
+      "rateLimit": "10 por hora por usuario (429)",
+      "limitsPerAccount": "60 s entre envios, maximo 3 en 24 h y 5 en total por cuenta (429 con mensaje que dice cual). El cupo se reserva con un UPDATE atomico y se devuelve si el envio falla. Cada enlace nuevo invalida los anteriores de la cuenta.",
+      "response200": { "message": "string", "activationEmailSent": true, "activationEmailSentAt": "ISO date" },
+      "errors": {
+        "403": "no es el titular",
+        "404": "el usuario no existe o no es de la familia del titular (no se distingue)",
+        "409": "la cuenta ya esta activa o esta deshabilitada",
+        "429": "60 s entre envios, 3 en 24 h, 5 en total, o limite de la ruta",
+        "503": "no se pudo enviar el correo"
+      },
+      "audit": "module FAMILIES, action ACTIVATION_RESEND (accion propia, filtrable), entityType User, entityId = el familiar (descripcion: Titular del hogar reenvio la activacion de un familiar)"
+    },
+    "adminList": {
+      "endpoint": "GET /families/invitations?status=pending|approved|rejected|cancelled|expired&familyId=<uuid>&page=&limit=",
+      "permission": "users.create, acotado al condominio del actor (el super-admin ve todos)",
+      "response200": {
+        "items": "[{ id, family: { id, name, unit: { id, identifier } | null }, requestedBy: { id, name } | null, rut, name, email, phone, age (los datos personales son null si la solicitud fue depurada), status, createdAt, decidedAt: ISO|null, decidedBy: { id, name } | null, rejectionReason: string|null, createdUserId: uuid|null }]",
+        "total": "number",
+        "page": "number",
+        "limit": "number (default 25, maximo 100)"
+      },
+      "rules": "Con status=pending, la mas antigua primero; con otro filtro o sin el, la mas nueva primero. Parametros desconocidos: 400."
+    },
+    "approve": {
+      "endpoint": "POST /families/invitations/:id/approve",
+      "permission": "users.create, acotado al condominio del actor",
+      "response200": {
+        "invitation": "la solicitud (misma forma que un item de adminList, status approved)",
+        "user": { "id": "uuid", "name": "string", "email": "string", "status": "pending" },
+        "activationEmailSent": "boolean (false: la cuenta se creo pero el correo no salio; reenviar con POST /users/:id/resend-activation)"
+      },
+      "rules": "Dentro de una transaccion que bloquea la fila de la FAMILIA (FOR NO KEY UPDATE NOWAIT; NO FOR UPDATE: la cuenta se inserta por otra conexion y su FK a la familia pide FOR KEY SHARE, que FOR UPDATE bloquearia sin que Postgres lo detecte) revalida que la solicitud siga pending, que quien la pidio siga siendo el titular ACTIVO de ese hogar (families.headUserId = requestedById, cuenta activa y miembro de esa familia), que el hogar exista y este activo, y que haya cupo. Luego crea la cuenta (rol Residente, familia de la solicitud, users.invitedByUserId = solicitante) SIN enviar el correo, y marca approved con decidedById/decidedAt/createdUserId (UPDATE condicionado a status = pending). SOLO despues del commit envia el correo de activacion (enlace de una semana, nombra al titular) y avisa al titular. Garantiza: (1) dos aprobaciones simultaneas dejan UNA cuenta y la otra recibe 409 al instante (no espera); (2) si la solicitud no llega a quedar approved la cuenta recien creada se descarta (discardProvisionedAccount) y la solicitud sigue pending: no queda cuenta huerfana ni correo enviado. NO es atomico en el sentido de una unica transaccion de BD: la cuenta y su membresia se confirman por conexiones propias y se compensan (borrado) si el resto falla. Si el correo falla tras el commit la aprobacion vale y activationEmailSent = false.",
+      "errors": {
+        "400": "el hogar se lleno entre tanto (alguien mas ocupo el cupo)",
+        "403": "RoleAssignmentPolicy: el administrador no puede asignar el rol Residente, o no pertenece a un condominio",
+        "404": "la solicitud no existe o no es de su condominio",
+        "409": "ya no esta pendiente; RUT, correo o telefono ya existen: { statusCode: 409, error: 'Conflict', message, field: 'rut' | 'email' | 'phone' | null } (el administrador SI ve el campo; la solicitud sigue pendiente); 'Quien pidio esta solicitud ya no es titular de ese hogar'; 'El hogar de la solicitud ya no existe o esta inactivo'; 'Hay otra operacion en curso sobre este hogar. Intentalo de nuevo en unos segundos' (otra aprobacion o un cambio del hogar tiene el lock: reintentar); los datos de la solicitud fueron depurados (titular o invitado anonimizados)."
+      },
+      "audit": "module FAMILIES, action INVITATION_APPROVE, entityType HouseholdInvitation, actor = administrador; newValue: requestedById, decidedById, createdUserId, familyId, email enmascarado. Ademas, module USERS, action CREATE, entityType User, entityId = la cuenta creada (como el alta por un administrador; newValue.invitationId). Un super-administrador queda en la bitacora del condominio de la solicitud (no sin condominio), tambien al rechazar."
+    },
+    "reject": {
+      "endpoint": "POST /families/invitations/:id/reject",
+      "permission": "users.create, acotado al condominio del actor",
+      "body": { "reason": "string? (<=300)" },
+      "response200": "la solicitud (misma forma que un item de adminList, status rejected)",
+      "errors": { "404": "la solicitud no existe o no es de su condominio", "409": "ya no esta pendiente" },
+      "audit": "module FAMILIES, action INVITATION_REJECT, entityType HouseholdInvitation; newValue.rejectionReasonProvided (el motivo es texto libre y queda solo en la solicitud)"
+    },
+    "notifications": {
+      "household-invitation.requested": "Al crear una solicitud: aviso SOLO a quienes pueden actuar (regla nueva 'user-managers' = permiso users.create; no a todo el que tiene notifications.receive-admin). El texto no lleva datos del invitado: '<titular> pidio sumar a una persona al hogar \"<hogar>\"'. Ruta /settings/families?invitation=<id> (cae en /settings/families). Topic account, urgencia important, con la app cerrada opcional.",
+      "household-invitation.decided": "Al aprobar, rechazar o vencer: aviso al titular (data.status approved | rejected | expired), solo si su cuenta sigue activa. El texto NO trae el nombre del invitado ni el motivo del rechazo (el titular los ve en la solicitud: la notificacion vive 90 dias y no se depura con la solicitud). Ruta /resident?household=1. Topic account, urgencia info, con la app cerrada opcional."
+    },
+    "autoCancellation": "El sistema cancela (status cancelled, decidedAt = ahora) las solicitudes pending cuando quien las pidio deja de ser el titular (salir de la familia, deshabilitar, anonimizar, PATCH /families/:id/head con otra persona, crear una cuenta como nuevo titular), cuando se elimina la familia y cuando se depuran datos por privacidad (anonimizacion o POST /privacy/erasure por RUT). Cada una deja su registro: module FAMILIES, action INVITATION_CANCEL, entityType HouseholdInvitation, sin actor (userId null), newValue.reason = 'head-changed' | 'family-deleted' | 'privacy-purge' (motivo interno, sin datos personales). Restaurar una familia no revive nada. GET /families/mine: el titular ve solo las solicitudes que pidio EL.",
+    "expiration": "Barrido horario (cron 'household-invitations.expire'): pending con mas de 30 dias pasa a expired, se avisa al titular y se audita (module FAMILIES, action INVITATION_EXPIRE, sin actor).",
+    "retention": "El barrido diario de retencion pone en NULL rut, name, email, phone, age y rejectionReason (la fila se conserva) de las solicitudes rejected/cancelled/expired con mas de RETENTION_INVITATIONS_CLOSED_DAYS (default 90) y de las approved con mas de RETENTION_INVITATIONS_APPROVED_DAYS (default 30; sus datos ya viven en la cuenta). Plazo desde decidedAt.",
+    "privacy": "Al anonimizar la cuenta del titular o del invitado (o suprimirla por POST /privacy/erasure con userId) la fila de household_invitations pierde rut, name, email, phone, age y rejectionReason (nunca se borra) y una pendiente se cancela. POST /privacy/erasure por RUT hace lo mismo con las filas del condominio cuyo RUT coincide (normalizado igual que el indice; respuesta anonymized.invitations); el endpoint NO tiene criterio por telefono. GET /auth/me/data-export incluye householdInvitations (las que pidio; del invitado solo el nombre).",
+    "removal": "Quitar miembros sigue siendo solo del administrador (DELETE /families/:id/members/:userId, families.remove-member). No hay DELETE de miembros en /families/mine."
+  },
+  "users": {
+    "invitedByUserId": "users.invitedByUserId (uuid, null; FK a user ON DELETE SET NULL): el titular que origino la cuenta al aprobarse su solicitud. Se expone en GET /users/:id (JSON del usuario) y, como invitedBy: { id, name } | null, en las filas de detalle de GET /users (administracion)."
+  },
+  "onboarding": {
+    "userFields": {
+      "description": "GET /auth/user (y toda serializacion completa de User) trae SIEMPRE, con null explicito si no hay valor: onboardingCompletedAt (ISO|null), privacyPolicyAcceptedVersion (string|null), privacyPolicyAcceptedAt (ISO|null). Suma isHouseholdHead (boolean) y familyId (string|null) cuando la familia esta cargada (siempre en GET /auth/user). GET /auth/user suma currentPrivacyPolicyVersion (string, la version vigente que el servidor acepta). GET /auth/user lee de la base en cada llamada: sin cache de sesion desfasada (better-auth no tiene cookieCache configurado).",
+      "existingUsers": "Las cuentas anteriores quedan con onboardingCompletedAt null: veran el onboarding en su proximo ingreso."
+    },
+    "acceptPrivacy": {
+      "endpoint": "POST /auth/onboarding/accept-privacy",
+      "body": { "version": "string ^\\d+\\.\\d+$, max 10" },
+      "response200": { "version": "string", "acceptedAt": "ISO date" },
+      "rules": "SOLO acepta la version vigente (CURRENT_PRIVACY_POLICY_VERSION en backend/src/privacy/privacy-policy-version.ts, hoy '3.0'): cualquier otra da 400. Idempotente: la misma version conserva la fecha original. La aceptacion SOLO se exige en el cliente (OnboardingGate del frontend): el backend no condiciona ninguna otra ruta a ella. Quien ya termino el onboarding NO es obligado todavia a re-aceptar una version nueva de la politica (queda para la entrega siguiente).",
+      "audit": "module PRIVACY, action UPDATE, entityType User, entityId = el propio usuario; newValue.version y acceptedAt; metadata.ip y metadata.userAgent"
+    },
+    "complete": {
+      "endpoint": "POST /auth/onboarding/complete",
+      "response200": { "onboardingCompletedAt": "ISO date" },
+      "rules": "409 si la politica no fue aceptada o la version aceptada no es la vigente. Idempotente: no cambia la fecha original.",
+      "audit": "module AUTH, action UPDATE, entityType User; metadata.ip y metadata.userAgent"
+    },
+    "gating": "El backend no bloquea otras rutas por onboarding pendiente ni por politica sin aceptar: lo hace el frontend.",
+    "privacyPolicyVersion": "3.0"
+  },
+  "deployment": {
+    "order": "variables de entorno -> backend -> migracion (npm run migration:run) -> frontend. La migracion ResidentOnboarding1791770000000 aun no se aplico en ningun ambiente; el backend nuevo necesita sus columnas y tabla, y el frontend nuevo necesita el backend nuevo.",
+    "newVariables": "MAIL_FROM (OBLIGATORIA con NODE_ENV=production), ACTIVATION_LINK_TTL_HOURS, FAMILY_MAX_MEMBERS, RETENTION_INVITATIONS_CLOSED_DAYS, RETENTION_INVITATIONS_APPROVED_DAYS, DB_LOCK_TIMEOUT_MS, DB_STATEMENT_TIMEOUT_MS, DB_IDLE_IN_TRANSACTION_TIMEOUT_MS."
+  },
+  "email": {
+    "MAIL_FROM": "Remitente de todos los correos ('Nombre <correo@dominio>' o correo). OBLIGATORIA con NODE_ENV=production (el backend no arranca sin ella); fuera de produccion, default Vigilia <no-reply@vigilia.local>. Validada (sin saltos de linea).",
+    "ACTIVATION_LINK_TTL_HOURS": "Vigencia del enlace de ACTIVACION de una cuenta nueva. Default 168 (una semana), minimo 1, maximo 336. Reemplaza a PASSWORD_LINK_TTL_HOURS (que se ignora). resetPasswordTokenExpiresIn de better-auth vuelve a 1 hora (global: 'olvide mi contrasena'); el hook sendResetPassword extiende SOLO el token de una cuenta nueva (UPDATE verification SET expiresAt WHERE identifier = 'reset-password:<token>').",
+    "FAMILY_MAX_MEMBERS": "Tope de miembros por familia: vigentes (no deshabilitados, pendientes de activacion incluidos) MAS solicitudes pendientes. Default 10, maximo 100.",
+    "activationTemplate": "Activacion: 'Este enlace vence en 7 dias' (el plazo real); restablecimiento: 'vence en 1 hora'. Si invita el titular: '<titular> te agrego a su hogar en <condominio>.'. Nombres escapados Y sin enlaces clicables (URLs, dominios y correos dentro del nombre se neutralizan con [.] y [at]). Asuntos y marca: Vigilia.",
+    "invalidation": "Antes de emitir un enlace de activacion nuevo (reenvio) se invalidan los anteriores de la cuenta; tambien al cambiar el correo (perfil y administracion) y cuando una cuenta SIN activar usa 'olvide mi contrasena' (se invalidan los anteriores antes de emitir el nuevo: no se acumulan enlaces de 7 dias).",
+    "activationEmailSent": "false si el correo de activacion no salio: no se pudo extender la vigencia del enlace (el hook no envia nada) o fallo el envio SMTP. better-auth ejecuta sendResetPassword con runInBackgroundOrAwait, que captura y descarta el error del hook; por eso el fallo se comunica por un canal propio (AsyncLocalStorage, markActivationEmailFailed) y no por la excepcion. 'Olvide mi contrasena' no cambia su respuesta (no revela nada)."
+  },
+  "audit": {
+    "newActions": "AuditAction INVITATION_REQUEST | INVITATION_APPROVE | INVITATION_REJECT | INVITATION_CANCEL | INVITATION_EXPIRE | ACTIVATION_RESEND (valores nuevos del enum audit_logs_action_enum; los agrega la migracion ResidentOnboarding). Las INVITATION_* con module FAMILIES y entityType HouseholdInvitation; ACTIVATION_RESEND con module FAMILIES y entityType User (el titular reenvio la activacion de un familiar).",
+    "redaction": "La redaccion de datos personales existente se respeta: el correo del invitado sale enmascarado y el RUT, telefono, edad, nombre y motivo no se guardan en la bitacora (quedan en household_invitations, ligados por entityId)."
+  },
+  "dataExport": {
+    "description": "GET /auth/me/data-export (formatVersion 3) suma user.onboardingCompletedAt, user.privacyPolicyAcceptedVersion, user.privacyPolicyAcceptedAt, family.isHouseholdHead y householdInvitations. Al anonimizar la cuenta los tres campos del usuario se ponen en null y deja de ser titular."
+  }
+}

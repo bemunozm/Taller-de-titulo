@@ -101,6 +101,7 @@ function fakeTransaction(matches: Matches) {
     ),
     deleteNotifications: jest.fn().mockResolvedValue(0),
     deletePendingActions: jest.fn().mockResolvedValue(0),
+    purgeHouseholdInvitations: jest.fn().mockResolvedValue(0),
   } satisfies ErasureTransaction;
 }
 
@@ -192,6 +193,7 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
           detections: 0,
           accessAttempts: 0,
           users: 0,
+          invitations: 0,
         },
         deleted: { notifications: 3, pendingActions: 1, visitorVehicles: 0 },
         skipped: {

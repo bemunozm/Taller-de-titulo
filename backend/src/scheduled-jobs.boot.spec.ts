@@ -54,6 +54,7 @@ const EXPECTED_CRON_JOBS = [
   'monitor.plate-readers',
   'monitor.gate-modules',
   'monitor.system-errors',
+  'household-invitations.expire',
 ].sort();
 
 function secret(): string {

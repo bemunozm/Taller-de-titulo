@@ -139,7 +139,22 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
     managerQuery = jest.fn().mockResolvedValue([]);
     userRepository = Object.assign(createMockRepository<User>(), {
       restore: jest.fn().mockResolvedValue({ affected: 1 }),
-      manager: { query: managerQuery },
+      manager: {
+        query: managerQuery,
+        // Baja y limpieza del titular van en una transacción (con su propio `query`).
+        transaction: jest.fn(
+          (
+            work: (manager: {
+              query: jest.Mock;
+              getRepository: () => unknown;
+            }) => Promise<unknown>,
+          ) =>
+            work({
+              query: jest.fn().mockResolvedValue([]),
+              getRepository: () => userRepository,
+            }),
+        ),
+      },
     });
     userRepository.create.mockImplementation((data: Partial<User>) => ({
       ...data,
@@ -1262,7 +1277,11 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
         }),
       );
       expect(deleteUserSessions).toHaveBeenCalledWith('user-a');
-      expect(managerQuery).not.toHaveBeenCalled();
+      // Las sesiones salieron por better-auth: ningún DELETE de session por SQL.
+      expect(managerQuery).not.toHaveBeenCalledWith(
+        'DELETE FROM "session" WHERE "userId" = $1',
+        expect.anything(),
+      );
     });
 
     it('si better-auth no está disponible, borra las filas de session', async () => {

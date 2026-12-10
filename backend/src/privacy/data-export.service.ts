@@ -8,7 +8,7 @@ import { Visit } from '../visits/entities/visit.entity';
 import { requiredString, rowsOf } from './sql-rows';
 
 /** Versión del formato del archivo (cambia si cambia la forma). */
-export const DATA_EXPORT_FORMAT_VERSION = 2;
+export const DATA_EXPORT_FORMAT_VERSION = 3;
 
 /**
  * Archivo que entrega `GET /auth/me/data-export` (Fase 4 · P7.R, Ley 21.719
@@ -23,6 +23,8 @@ export interface PersonalDataExport {
   family: ExportedFamily | null;
   vehicles: ExportedVehicle[];
   visitsHosted: ExportedVisit[];
+  /** Solicitudes de invitación que el titular pidió para su hogar. */
+  householdInvitations: ExportedHouseholdInvitation[];
   notifications: ExportedNotification[];
 }
 
@@ -42,6 +44,11 @@ export interface ExportedProfile {
   hasProfilePicture: boolean;
   roles: string[];
   condominium: { id: string; name: string } | null;
+  /** Cuándo terminó el onboarding del residente (`null` si no lo ha hecho). */
+  onboardingCompletedAt: string | null;
+  /** Versión de la política de privacidad que aceptó y cuándo. */
+  privacyPolicyAcceptedVersion: string | null;
+  privacyPolicyAcceptedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -50,6 +57,8 @@ export interface ExportedFamily {
   id: string;
   name: string;
   description: string | null;
+  /** Si el titular es el titular del hogar de esta familia. */
+  isHouseholdHead: boolean;
   unit: {
     identifier: string;
     block: string | null;
@@ -87,6 +96,20 @@ export interface ExportedVisit {
   usedCount: number;
   createdAt: string;
   anonymized: boolean;
+}
+
+/**
+ * Solicitud de invitación que pidió el titular. Del invitado (tercero) va solo
+ * el nombre: nunca su RUT, correo ni teléfono.
+ */
+export interface ExportedHouseholdInvitation {
+  id: string;
+  /** Nombre del invitado (`null` si sus datos ya se depuraron). */
+  guestName: string | null;
+  status: string;
+  createdAt: string;
+  decidedAt: string | null;
+  rejectionReason: string | null;
 }
 
 /**
@@ -145,12 +168,14 @@ export class DataExportService {
     if (!user) {
       throw new NotFoundException('Usuario no encontrado');
     }
-    const [condominium, vehicles, visits, notifications] = await Promise.all([
-      this.findCondominium(userId),
-      this.findVehicles(userId),
-      this.findVisitsHosted(userId),
-      this.findNotifications(userId),
-    ]);
+    const [condominium, vehicles, visits, invitations, notifications] =
+      await Promise.all([
+        this.findCondominium(userId),
+        this.findVehicles(userId),
+        this.findVisitsHosted(userId),
+        this.findHouseholdInvitations(userId),
+        this.findNotifications(userId),
+      ]);
     return {
       formatVersion: DATA_EXPORT_FORMAT_VERSION,
       generatedAt: now.toISOString(),
@@ -158,6 +183,7 @@ export class DataExportService {
       family: toFamily(user),
       vehicles,
       visitsHosted: visits,
+      householdInvitations: invitations,
       notifications,
     };
   }
@@ -179,6 +205,29 @@ export class DataExportService {
       id: requiredString(row.id, 'id'),
       name: requiredString(row.name, 'name'),
     };
+  }
+
+  private async findHouseholdInvitations(
+    userId: string,
+  ): Promise<ExportedHouseholdInvitation[]> {
+    const rows = rowsOf(
+      await this.dataSource.query(
+        `SELECT "id", "name", "status", "createdAt", "decidedAt", "rejectionReason"
+           FROM "household_invitations"
+          WHERE "requestedById" = $1
+          ORDER BY "createdAt" DESC, "id" DESC`,
+        [userId],
+      ),
+    );
+    return rows.map((row) => ({
+      id: requiredString(row.id, 'id'),
+      guestName: typeof row.name === 'string' ? row.name : null,
+      status: requiredString(row.status, 'status'),
+      createdAt: isoRequired(row.createdAt as Date),
+      decidedAt: iso(row.decidedAt as Date | null),
+      rejectionReason:
+        typeof row.rejectionReason === 'string' ? row.rejectionReason : null,
+    }));
   }
 
   private async findVehicles(userId: string): Promise<ExportedVehicle[]> {
@@ -265,6 +314,9 @@ function toProfile(
     hasProfilePicture: Boolean(user.profilePictureKey || user.profilePicture),
     roles: (user.roles ?? []).map((role) => role.name).sort(),
     condominium,
+    onboardingCompletedAt: iso(user.onboardingCompletedAt),
+    privacyPolicyAcceptedVersion: user.privacyPolicyAcceptedVersion ?? null,
+    privacyPolicyAcceptedAt: iso(user.privacyPolicyAcceptedAt),
     createdAt: isoRequired(user.createdAt),
     updatedAt: isoRequired(user.updatedAt),
   };
@@ -280,6 +332,7 @@ function toFamily(user: User): ExportedFamily | null {
     id: family.id,
     name: family.name,
     description: family.description,
+    isHouseholdHead: family.headUserId === user.id,
     unit: unit
       ? {
           identifier: unit.identifier,

@@ -48,9 +48,11 @@ import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UpdateCurrentUserPasswordDto } from './dto/update-current-user-password.dto';
 import { CheckPasswordDto } from './dto/check-password.dto';
 import { CreateServiceApiKeyDto } from './dto/create-service-api-key.dto';
+import { AcceptPrivacyDto } from './dto/accept-privacy.dto';
 import { buildBetterAuthHeaders } from './middleware/client-ip.middleware';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
+import type { AuditCaptureRequest } from '../audit/audit-capture';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import {
   DataExportService,
@@ -277,6 +279,77 @@ export class AuthController {
   })
   getUser(@Request() req: AuthenticatedRequest) {
     return this.authService.getUser(req.user.id);
+  }
+
+  @Post('onboarding/accept-privacy')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(AuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @Auditable({
+    module: AuditModule.PRIVACY,
+    action: AuditAction.UPDATE,
+    entityType: 'User',
+    description: 'Usuario aceptó la política de privacidad',
+    captureResponse: true,
+  })
+  @ApiOperation({
+    summary: 'Aceptar la política de privacidad (onboarding)',
+    description:
+      'Guarda la versión y la fecha de aceptación del usuario de la sesión. SOLO acepta la versión vigente de la política (la misma que GET /auth/user entrega como currentPrivacyPolicyVersion): cualquier otra responde 400. Idempotente: repetir la misma versión devuelve la fecha original. La auditoría (módulo PRIVACY) guarda la versión aceptada, la IP y el user-agent.',
+  })
+  @ApiBody({ type: AcceptPrivacyDto })
+  @ApiResponse({
+    status: 200,
+    description: 'Política aceptada',
+    schema: {
+      type: 'object',
+      properties: {
+        version: { type: 'string', example: '1.0' },
+        acceptedAt: { type: 'string', format: 'date-time' },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description: 'Versión con formato inválido o distinta de la vigente',
+  })
+  acceptPrivacy(
+    @Body() dto: AcceptPrivacyDto,
+    @Request() req: AuthenticatedRequest & AuditCaptureRequest,
+  ) {
+    // La entidad auditada es la propia cuenta (la ruta no lleva `:id`).
+    req.auditEntityId = req.user.id;
+    return this.authService.acceptPrivacyPolicy(req.user.id, dto.version);
+  }
+
+  @Post('onboarding/complete')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(AuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @Auditable({
+    module: AuditModule.AUTH,
+    action: AuditAction.UPDATE,
+    entityType: 'User',
+    description: 'Usuario terminó el onboarding',
+    captureResponse: true,
+  })
+  @ApiOperation({
+    summary: 'Terminar el onboarding',
+    description:
+      'Exige la política de privacidad VIGENTE aceptada (409 si no la aceptó o aceptó otra versión) y fija `onboardingCompletedAt` si estaba vacío. Idempotente: no cambia la fecha original.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Onboarding completado',
+    schema: {
+      type: 'object',
+      properties: {
+        onboardingCompletedAt: { type: 'string', format: 'date-time' },
+      },
+    },
+  })
+  @ApiResponse({ status: 409, description: 'Falta aceptar la política' })
+  completeOnboarding(@Request() req: AuthenticatedRequest) {
+    return this.authService.completeOnboarding(req.user.id);
   }
 
   /**

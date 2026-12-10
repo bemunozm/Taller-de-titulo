@@ -15,6 +15,7 @@ Diseño y plazos: `docs/modulos/privacidad-ley-21719.md` §3 (retención) y §4 
 | `visits`, `conciergeSessions` | Anonimiza. La visita suelta su vehículo (`vehicleId = NULL`). | `RETENTION_VISITS_DAYS` desde el cierre: `COALESCE(exitTime, LEAST(validUntil, updatedAt))` |
 | `visitorVehicles` | Borra los vehículos de visita sin dueño que ninguna visita usa. | `RETENTION_VISITS_DAYS` desde `updatedAt` |
 | `detections` | Anonimiza la patente, el residente y el motivo de sus intentos. | `RETENTION_ACCESS_LOG_DAYS` |
+| `householdInvitationsClosed`, `householdInvitationsApproved` | Anonimiza las solicitudes de invitación del hogar: RUT, nombre, correo, teléfono, edad y motivo del rechazo a NULL (la fila se conserva; nunca las pendientes). | `RETENTION_INVITATIONS_CLOSED_DAYS` (rechazadas, canceladas, vencidas) y `RETENTION_INVITATIONS_APPROVED_DAYS` (aprobadas), desde `decidedAt` |
 | `anomalies`, `pedestrianPassages` (bitácora peatonal), `notifications`, `pendingActions` (todas), `auditLogs` | Borra. | Su `RETENTION_*_DAYS` (los pasos peatonales usan `RETENTION_ANOMALIES_DAYS`) |
 | `disabledUsers` | Anonimiza la cuenta, borra sus vehículos y la foto de perfil en R2. | `RETENTION_DISABLED_USERS_DAYS` desde la baja |
 | `systemLogs`, `authSessions`, `authVerifications`, `authRateLimits` | Borra (limpieza técnica). | `RETENTION_SYSTEM_LOGS_DAYS`, vencimiento propio y 1 día |
@@ -48,7 +49,7 @@ El residente descarga sus datos desde su perfil. Es un JSON adjunto (`vigilia-mi
 
 ### Supresión u oposición: `POST /api/v1/privacy/erasure`
 
-La usa la administración, con el permiso `privacy.manage`. Límite: 20 por hora. El cuerpo lleva **exactamente uno** de `rut`, `plate` o `userId`. El super-admin agrega `organizationId` cuando usa `rut` o `plate`.
+La usa la administración, con el permiso `privacy.manage`. Límite: 20 por hora. El cuerpo lleva **exactamente uno** de `rut`, `plate` o `userId`. El super-admin agrega `organizationId` cuando usa `rut` o `plate`. Por **RUT** también depura las solicitudes de invitación del hogar de ese condominio con ese RUT (normalizado igual que el índice único): las pendientes se cancelan (con su registro de auditoría de sistema) y a todas se les pone en NULL RUT, nombre, correo, teléfono, edad y motivo del rechazo; la fila se conserva. El conteo va en `anonymized.invitations`. No hay criterio por teléfono.
 
 ```bash
 API=https://vigilia.example.cl

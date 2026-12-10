@@ -95,6 +95,19 @@ export function orphanVisitorVehicleSql(alias: string): string {
 /** SET que anonimiza una sesión del conserje (alias de la tabla: `t`). */
 export const ANONYMIZE_SESSION_SET_SQL = `"visitorName" = NULL, "visitorRut" = NULL, "visitorPhone" = NULL, "vehiclePlate" = NULL, "visitReason" = NULL, "residentsNotified" = ${ANONYMIZED_RESIDENTS_NOTIFIED_SQL}, "transcript" = '[]'::jsonb, "functionCalls" = '[]'::jsonb, "anonymizedAt" = COALESCE(t."anonymizedAt", now())`;
 
+/**
+ * Datos del invitado de una solicitud de invitación del hogar (alias de la
+ * tabla: `t`). La fila se CONSERVA (quién, cuándo y qué se decidió es
+ * auditoría); solo pierden el valor los datos personales de un tercero.
+ */
+export const ANONYMIZE_HOUSEHOLD_INVITATION_SET_SQL = `"rut" = NULL, "name" = NULL, "email" = NULL, "phone" = NULL, "age" = NULL, "rejectionReason" = NULL, "updatedAt" = now()`;
+
+/** La solicitud aún conserva algún dato personal del invitado (idempotencia del barrido). */
+const INVITATION_HAS_PERSONAL_DATA_SQL = `("rut" IS NOT NULL OR "name" IS NOT NULL OR "email" IS NOT NULL OR "phone" IS NOT NULL OR "age" IS NOT NULL OR "rejectionReason" IS NOT NULL)`;
+
+/** Fecha en que se resolvió una solicitud (`decidedAt`; `updatedAt` si faltara). */
+const INVITATION_DECIDED_AT_SQL = `COALESCE("decidedAt", "updatedAt")`;
+
 /** Corte de un plazo en días; `param` es el placeholder de los días. */
 function cutoff(param: string): string {
   return `now() - make_interval(days => ${param}::int)`;
@@ -108,6 +121,8 @@ export type SetBasedCategory =
   | 'visitorVehicles'
   | 'anomalies'
   | 'pedestrianPassages'
+  | 'householdInvitationsClosed'
+  | 'householdInvitationsApproved'
   | 'notifications'
   | 'pushDevices'
   | 'pendingActions'
@@ -248,6 +263,31 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     params: DAYS_PARAM,
     orderBy: '"crossedAt"',
     mediaKeyColumn: 'snapshotKey',
+  },
+  {
+    // Solicitudes de invitación que nadie aprobó (rechazadas, canceladas o
+    // vencidas): no hay cuenta, el dato del tercero no tiene para qué quedarse.
+    category: 'householdInvitationsClosed',
+    kind: 'personal',
+    action: 'anonymize',
+    period: 'RETENTION_INVITATIONS_CLOSED_DAYS',
+    table: 'household_invitations',
+    where: `"status"::text IN ('rejected', 'cancelled', 'expired') AND ${INVITATION_HAS_PERSONAL_DATA_SQL} AND ${INVITATION_DECIDED_AT_SQL} < ${cutoff('$1')}`,
+    params: DAYS_PARAM,
+    orderBy: INVITATION_DECIDED_AT_SQL,
+    set: ANONYMIZE_HOUSEHOLD_INVITATION_SET_SQL,
+  },
+  {
+    // Aprobadas: los datos ya viven en la cuenta creada (`user`).
+    category: 'householdInvitationsApproved',
+    kind: 'personal',
+    action: 'anonymize',
+    period: 'RETENTION_INVITATIONS_APPROVED_DAYS',
+    table: 'household_invitations',
+    where: `"status"::text = 'approved' AND ${INVITATION_HAS_PERSONAL_DATA_SQL} AND ${INVITATION_DECIDED_AT_SQL} < ${cutoff('$1')}`,
+    params: DAYS_PARAM,
+    orderBy: INVITATION_DECIDED_AT_SQL,
+    set: ANONYMIZE_HOUSEHOLD_INVITATION_SET_SQL,
   },
   {
     category: 'notifications',

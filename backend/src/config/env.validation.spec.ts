@@ -49,6 +49,8 @@ function validEnv(
 ): Record<string, unknown> {
   return {
     ...R2_ENV,
+    // Remitente: obligatorio en producción.
+    MAIL_FROM: 'Vigilia <no-reply@vigilia.test>',
     DB_HOST: 'localhost',
     DB_PORT: '5455',
     DB_USER: 'vigilia',
@@ -781,6 +783,8 @@ describe('Retención (Fase 4 · P7.R)', () => {
       RETENTION_AUDIT_DAYS: 365,
       RETENTION_SYSTEM_LOGS_DAYS: 30,
       RETENTION_DISABLED_USERS_DAYS: 30,
+      RETENTION_INVITATIONS_CLOSED_DAYS: 90,
+      RETENTION_INVITATIONS_APPROVED_DAYS: 30,
     });
   });
 
@@ -1365,4 +1369,36 @@ describe('VAPID_* (avisos con la app cerrada)', () => {
       expect(example).toMatch(new RegExp(`^${name}=$`, 'm'));
     }
   });
+});
+
+describe('topes de espera de la conexión a Postgres (DB_*_TIMEOUT_MS)', () => {
+  const NAMES_MS = [
+    'DB_LOCK_TIMEOUT_MS',
+    'DB_STATEMENT_TIMEOUT_MS',
+    'DB_IDLE_IN_TRANSACTION_TIMEOUT_MS',
+  ] as const;
+
+  it('son opcionales (ausentes o vacíos)', () => {
+    expect(() => validateEnv(validEnv())).not.toThrow();
+    expect(() =>
+      validateEnv(
+        validEnv(Object.fromEntries(NAMES_MS.map((name) => [name, '  ']))),
+      ),
+    ).not.toThrow();
+  });
+
+  it.each(NAMES_MS)('%s acepta 0 (sin tope), un valor y el máximo', (name) => {
+    for (const value of ['0', '15000', '3600000']) {
+      expect(() => validateEnv(validEnv({ [name]: value }))).not.toThrow();
+    }
+  });
+
+  it.each(NAMES_MS)(
+    '%s rechaza negativos, decimales, texto y más del máximo',
+    (name) => {
+      for (const value of ['-1', '1.5', 'abc', '3600001']) {
+        expect(() => validateEnv(validEnv({ [name]: value }))).toThrow(name);
+      }
+    },
+  );
 });

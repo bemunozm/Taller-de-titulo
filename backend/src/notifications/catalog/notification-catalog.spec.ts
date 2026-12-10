@@ -62,6 +62,8 @@ describe('catálogo de avisos (fuente única)', () => {
     ['camera.down', 'important', 'on', 'on'],
     ['gate-module.offline', 'important', 'on', 'on'],
     ['account.changed', 'info', 'on', 'optional'],
+    ['household-invitation.requested', 'important', 'on', 'optional'],
+    ['household-invitation.decided', 'info', 'on', 'optional'],
     ['system.errors', 'important', 'on', 'on'],
   ];
 
@@ -92,6 +94,32 @@ describe('catálogo de avisos (fuente única)', () => {
     expect(rules('guardian.alert')).toEqual(['administration', 'gate-staff']);
     expect(rules('vehicle.resident-without-owner')).toEqual(['administration']);
     expect(rules('system.errors')).toEqual(['super-admin']);
+    // Solicitudes de invitación: piden a quien puede aprobar (users.create); la respuesta, al titular.
+    expect(rules('household-invitation.requested')).toEqual(['user-managers']);
+    expect(rules('household-invitation.decided')).toEqual(['explicit']);
+  });
+
+  it('las solicitudes de invitación: quien puede aprobar (users.create) las recibe, el titular su respuesta, el resto nada', () => {
+    const administrator = audience(['users.create']);
+    // Recibir avisos de administración NO basta: sin users.create no puede actuar.
+    const notifyOnly = audience([NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION]);
+    const head = audience(['families.invite-own-member', 'families.read']);
+    const gate = audience([NOTIFICATIONS_RECEIVE_GATE_PERMISSION]);
+
+    const requested = NOTIFICATION_CATALOG['household-invitation.requested'];
+    const decided = NOTIFICATION_CATALOG['household-invitation.decided'];
+    expect(isEventApplicable(requested, administrator)).toBe(true);
+    expect(isEventApplicable(requested, notifyOnly)).toBe(false);
+    expect(isEventApplicable(requested, head)).toBe(false);
+    expect(isEventApplicable(requested, gate)).toBe(false);
+    expect(isEventApplicable(decided, head)).toBe(true);
+    expect(isEventApplicable(decided, administrator)).toBe(false);
+    // Rutas: la lista de solicitudes de administración y el hogar del titular en su panel.
+    expect(buildTargetPath(requested.route, { invitationId: 'inv-1' })).toBe(
+      '/settings/families?invitation=inv-1',
+    );
+    expect(buildTargetPath(requested.route, {})).toBe('/settings/families');
+    expect(buildTargetPath(decided.route, {})).toBe('/resident?household=1');
   });
 
   it('solo se bloquean dentro de Vigilia los avisos que piden respuesta y las alertas del Guardián', () => {

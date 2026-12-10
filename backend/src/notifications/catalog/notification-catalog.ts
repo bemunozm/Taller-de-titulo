@@ -87,10 +87,15 @@ export type RecipientRule =
   | 'explicit'
   | 'gate-staff'
   | 'administration'
+  /** Quienes pueden crear cuentas (`users.create`): aprueban las solicitudes de invitación. */
+  | 'user-managers'
   | 'super-admin';
 
 /** Permiso del super administrador (exclusivo de la plataforma, prefijo `platform.`). */
 export const SUPER_ADMIN_PERMISSION = 'platform.manage-organizations';
+
+/** Permiso que habilita crear cuentas (y por tanto aprobar solicitudes de invitación). */
+export const USERS_CREATE_PERMISSION = 'users.create';
 
 /** Permiso que califica a cada regla basada en permisos. */
 export const RULE_PERMISSIONS: Readonly<
@@ -98,6 +103,7 @@ export const RULE_PERMISSIONS: Readonly<
 > = {
   'gate-staff': NOTIFICATIONS_RECEIVE_GATE_PERMISSION,
   administration: NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION,
+  'user-managers': USERS_CREATE_PERMISSION,
   'super-admin': SUPER_ADMIN_PERMISSION,
 };
 
@@ -142,6 +148,8 @@ export const NOTIFICATION_EVENT_KEYS = [
   'agent.action-resolved',
   'account.changed',
   'family.member-changed',
+  'household-invitation.requested',
+  'household-invitation.decided',
   'system.errors',
   'system.test',
 ] as const;
@@ -685,6 +693,54 @@ export const NOTIFICATION_CATALOG: Readonly<
     appliesTo: ['families.read'],
     legacyType: NotificationType.FAMILY_UPDATE,
     route: { template: '/my-profile', fallback: '/my-profile' },
+  },
+  'household-invitation.requested': {
+    key: 'household-invitation.requested',
+    topic: 'account',
+    urgency: 'important',
+    label: 'Solicitudes para sumar a un familiar',
+    description:
+      'Un titular de hogar pide sumar a un familiar a su hogar y falta tu aprobación.',
+    title: 'Nueva solicitud para sumar a un familiar',
+    // Solo a quienes pueden actuar (`users.create`), no a todo el que recibe
+    // avisos de administración.
+    recipients: ['user-managers'],
+    inApp: 'on',
+    push: 'optional',
+    pushCopy: {
+      title: 'Hay una solicitud pendiente de aprobar',
+      body: 'Abre Vigilia para revisarla.',
+    },
+    pushTtlSeconds: TTL_IMPORTANT,
+    appliesTo: [USERS_CREATE_PERMISSION],
+    legacyType: NotificationType.FAMILY_INVITATION,
+    route: {
+      template: '/settings/families?invitation=:invitationId',
+      fallback: '/settings/families',
+    },
+  },
+  'household-invitation.decided': {
+    key: 'household-invitation.decided',
+    topic: 'account',
+    urgency: 'info',
+    label: 'Respuesta a tus solicitudes de invitación',
+    description:
+      'Se aprobó, rechazó o venció una solicitud tuya para sumar a un familiar.',
+    title: 'Respuesta a tu solicitud',
+    recipients: ['explicit'],
+    inApp: 'on',
+    push: 'optional',
+    pushCopy: {
+      title: 'Hay novedades de tu solicitud',
+      body: 'Abre Vigilia para verlas.',
+    },
+    pushTtlSeconds: TTL_INFO,
+    appliesTo: ['families.invite-own-member'],
+    legacyType: NotificationType.FAMILY_INVITATION,
+    route: {
+      template: '/resident?household=1',
+      fallback: '/resident?household=1',
+    },
   },
 
   // ------------------------------------------------------------------ Sistema

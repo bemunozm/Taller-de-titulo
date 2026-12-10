@@ -10,8 +10,22 @@ import {
   ParseUUIDPipe,
   Query,
   Req,
+  HttpCode,
+  HttpStatus,
 } from '@nestjs/common';
 import { FamiliesService } from './families.service';
+import {
+  HouseholdService,
+  INVITE_OWN_MEMBER_PERMISSION,
+} from './household.service';
+import { HouseholdInvitationsService } from './household-invitations.service';
+import {
+  CreateHouseholdInvitationDto,
+  ListHouseholdInvitationsQueryDto,
+  RejectHouseholdInvitationDto,
+  UpdateFamilyHeadDto,
+} from './dto/household.dto';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { CreateFamilyDto } from './dto/create-family.dto';
 import { UpdateFamilyDto } from './dto/update-family.dto';
 import {
@@ -41,7 +55,10 @@ import {
   captureOldValue,
   type AuditCaptureRequest,
 } from '../audit/audit-capture';
-import { familyAuditSnapshot } from '../audit/audit-snapshots';
+import {
+  familyAuditSnapshot,
+  householdInvitationAuditSnapshot,
+} from '../audit/audit-snapshots';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 import { canSeeUserDetail } from '../users/user-summary';
 import {
@@ -62,7 +79,9 @@ const FAMILIES_DELETE_PERMISSION = 'families.delete';
 function presentFamily(family: Family, actor: TenantActor): Family {
   if (family.members) {
     family.members = family.members.map((member) =>
-      embeddedUserFor(member, actor),
+      Object.assign(embeddedUserFor(member, actor), {
+        isHead: member.id === family.headUserId,
+      }),
     );
   }
   return family;
@@ -82,7 +101,11 @@ function presentFamily(family: Family, actor: TenantActor): Family {
 })
 @Controller('families')
 export class FamiliesController {
-  constructor(private readonly familiesService: FamiliesService) {}
+  constructor(
+    private readonly familiesService: FamiliesService,
+    private readonly householdService: HouseholdService,
+    private readonly invitationsService: HouseholdInvitationsService,
+  ) {}
 
   @Post()
   @RequirePermissions('families.create')
@@ -212,6 +235,198 @@ export class FamiliesController {
     return users.map((user) => embeddedUserFor(user, actor));
   }
 
+  // ---------------------------------------------------------------------
+  // "Mi hogar" (residente) y solicitudes de invitación. Van ANTES de
+  // `:id`/`:id/members`: `mine` e `invitations` no son UUID y Nest resuelve las
+  // rutas en orden de declaración. Las del titular no reciben el id de la
+  // familia ni del condominio: salen de la sesión.
+  // ---------------------------------------------------------------------
+
+  @Get('mine')
+  @RequirePermissions('families.read')
+  @ApiOperation({
+    summary: 'Mi familia (hogar del usuario de la sesión)',
+    description:
+      'Devuelve { id, name, unit, headUserId, canInvite, maxMembers, currentMembers, pendingInvitations, invitations, members: [{ id, name, email, status, isHead }] }. currentMembers = miembros vigentes (activos y pendientes de activación, no los deshabilitados) + solicitudes pendientes: lo que cuenta contra maxMembers. canInvite es true solo si es el titular del hogar y tiene "families.invite-own-member". Solo el titular ve invitations (sus solicitudes con estado), los miembros deshabilitados y el correo de las cuentas pendientes de activación; cada persona ve su propio correo. 404 si no tiene familia. Requiere permiso "families.read".',
+  })
+  @ApiNotFoundResponse({ description: 'El usuario no pertenece a una familia' })
+  getMine(@CurrentActor() actor: TenantActor) {
+    return this.householdService.getMine(actor);
+  }
+
+  @Post('mine/invitations')
+  @RateLimit('household-invite')
+  @RequirePermissions(INVITE_OWN_MEMBER_PERMISSION)
+  @Auditable({
+    module: AuditModule.FAMILIES,
+    action: AuditAction.INVITATION_REQUEST,
+    entityType: 'HouseholdInvitation',
+    description: 'Titular del hogar solicitó sumar a un familiar',
+  })
+  @ApiOperation({
+    summary: 'El titular del hogar solicita sumar a un familiar',
+    description:
+      'Crea una SOLICITUD pendiente (no se crea ninguna cuenta hasta que un administrador la aprueba). Respuesta { id, status: "pending", name, email, createdAt }. Valida el dígito verificador del RUT. 403 si no es el titular; 400 si el hogar está lleno (miembros vigentes + solicitudes pendientes >= FAMILY_MAX_MEMBERS); 409 { field: "rut" | "email" } SOLO si ya hay una solicitud pendiente o un miembro de su propio hogar con ese dato (no se revela si el dato existe en otro hogar); 429 por límite (10 por hora). Requiere permiso "families.invite-own-member".',
+  })
+  @ApiBody({ type: CreateHouseholdInvitationDto })
+  async requestInvitation(
+    @Body() dto: CreateHouseholdInvitationDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const invitation = await this.invitationsService.request(actor, dto);
+    request.auditNewValue = householdInvitationAuditSnapshot(invitation);
+    return {
+      id: invitation.id,
+      status: invitation.status,
+      name: invitation.name,
+      email: invitation.email,
+      createdAt: invitation.createdAt,
+    };
+  }
+
+  @Delete('mine/invitations/:id')
+  @RequirePermissions(INVITE_OWN_MEMBER_PERMISSION)
+  @Auditable({
+    module: AuditModule.FAMILIES,
+    action: AuditAction.INVITATION_CANCEL,
+    entityType: 'HouseholdInvitation',
+    description: 'Titular del hogar canceló una solicitud de invitación',
+  })
+  @ApiOperation({
+    summary: 'El titular cancela una solicitud pendiente de su hogar',
+    description:
+      'La solicitud pasa a "cancelled". Respuesta { id, status: "cancelled", decidedAt }. 403 si no es el titular; 404 si la solicitud no es de su hogar; 409 si ya no está pendiente. Requiere permiso "families.invite-own-member".',
+  })
+  @ApiParam({ name: 'id', description: 'ID de la solicitud', type: String })
+  async cancelInvitation(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const invitation = await this.invitationsService.cancel(actor, id);
+    request.auditNewValue = householdInvitationAuditSnapshot(invitation);
+    return {
+      id: invitation.id,
+      status: invitation.status,
+      decidedAt: invitation.decidedAt,
+    };
+  }
+
+  @Post('mine/members/:id/resend-activation')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit('household-resend-activation')
+  @RequirePermissions(INVITE_OWN_MEMBER_PERMISSION)
+  @Auditable({
+    module: AuditModule.FAMILIES,
+    action: AuditAction.ACTIVATION_RESEND,
+    entityType: 'User',
+    description: 'Titular del hogar reenvió la activación de un familiar',
+    captureResponse: true,
+  })
+  @ApiOperation({
+    summary: 'El titular reenvía la activación a un familiar pendiente',
+    description:
+      'Solo cuentas ya aprobadas y pendientes de activación del propio hogar (otro usuario responde 404). 403 si no es el titular, 409 si la cuenta ya está activa o deshabilitada, 429 si el último envío fue hace menos de 60 s, ya hubo 3 reenvíos en 24 h o 5 en total para esa cuenta (o por límite de la ruta), 503 si no se pudo enviar. Cada enlace nuevo invalida los anteriores. Requiere permiso "families.invite-own-member".',
+  })
+  @ApiParam({ name: 'id', description: 'ID del familiar', type: String })
+  resendMemberActivation(
+    @Param('id', ParseUUIDPipe) userId: string,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.householdService.resendActivation(actor, userId);
+  }
+
+  @Get('invitations')
+  @RequirePermissions('users.create')
+  @ApiOperation({
+    summary: 'Solicitudes de invitación de los hogares (administración)',
+    description:
+      'Paginado ({ items, total, page, limit }), acotado al condominio del actor. Filtros: status (pending | approved | rejected | cancelled | expired) y familyId. Cada ítem trae { id, family: { id, name, unit }, requestedBy, rut, name, email, phone, age, status, createdAt, decidedAt, decidedBy, rejectionReason, createdUserId }. Requiere permiso "users.create".',
+  })
+  listInvitations(
+    @Query() query: ListHouseholdInvitationsQueryDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.invitationsService.list(actor, query);
+  }
+
+  @Post('invitations/:id/approve')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('users.create')
+  @Auditable({
+    module: AuditModule.FAMILIES,
+    action: AuditAction.INVITATION_APPROVE,
+    entityType: 'HouseholdInvitation',
+    description: 'Administrador aprobó una solicitud de invitación',
+  })
+  @ApiOperation({
+    summary: 'Aprobar una solicitud de invitación',
+    description:
+      'Crea la cuenta (rol Residente, familia de la solicitud, invitedByUserId = solicitante), marca la solicitud "approved" y, DESPUÉS de confirmarla, envía el correo de activación. Respuesta { invitation, user: { id, name, email, status }, activationEmailSent } (activationEmailSent:false si el correo no salió: la cuenta existe y se reenvía con POST /users/:id/resend-activation). 409 { field } si el RUT, correo o teléfono ya existen (la solicitud sigue pendiente); 409 si ya no está pendiente; 409 si quien la pidió ya no es el titular activo de ese hogar o el hogar ya no existe o está inactivo; 409 si otra operación está modificando ese hogar en este momento (reintentar); 400 si el hogar se llenó entre tanto; 404 si no es de su condominio. Si la solicitud no llega a quedar aprobada, la cuenta recién creada se descarta (no queda cuenta huérfana ni correo enviado). Requiere permiso "users.create".',
+  })
+  @ApiParam({ name: 'id', description: 'ID de la solicitud', type: String })
+  async approveInvitation(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const { organizationId, ...result } = await this.invitationsService.approve(
+      actor,
+      id,
+    );
+    // Un super-administrador no tiene condominio propio: la bitácora queda en
+    // el de la solicitud.
+    request.auditOrganizationId = organizationId;
+    request.auditNewValue = householdInvitationAuditSnapshot({
+      id: result.invitation.id,
+      familyId: result.invitation.family.id,
+      requestedById: result.invitation.requestedBy?.id ?? null,
+      email: result.invitation.email,
+      status: result.invitation.status,
+      decidedById: actor.userId,
+      decidedAt: result.invitation.decidedAt,
+      createdUserId: result.user.id,
+    });
+    return result;
+  }
+
+  @Post('invitations/:id/reject')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('users.create')
+  @Auditable({
+    module: AuditModule.FAMILIES,
+    action: AuditAction.INVITATION_REJECT,
+    entityType: 'HouseholdInvitation',
+    description: 'Administrador rechazó una solicitud de invitación',
+  })
+  @ApiOperation({
+    summary: 'Rechazar una solicitud de invitación',
+    description:
+      'Body { reason?: string (máx. 300) }. La solicitud pasa a "rejected" y el titular recibe un aviso con el motivo. 409 si ya no está pendiente; 404 si no es de su condominio. Requiere permiso "users.create".',
+  })
+  @ApiParam({ name: 'id', description: 'ID de la solicitud', type: String })
+  @ApiBody({ type: RejectHouseholdInvitationDto })
+  async rejectInvitation(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RejectHouseholdInvitationDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const rejected = await this.invitationsService.reject(
+      actor,
+      id,
+      dto.reason,
+    );
+    request.auditOrganizationId = rejected.organizationId;
+    request.auditNewValue = {
+      ...householdInvitationAuditSnapshot(rejected),
+      // El motivo es texto libre (la redacción lo omite): queda en la solicitud.
+      rejectionReasonProvided: rejected.rejectionReason !== null,
+    };
+    return this.invitationsService.presentForAdmin(rejected.id);
+  }
+
   @Get(':id')
   @RequirePermissions('families.read')
   @ApiOperation({
@@ -295,6 +510,47 @@ export class FamiliesController {
         familyScopeOf(actor),
         actor.userId,
       ),
+      actor,
+    );
+  }
+
+  @Patch(':id/head')
+  @RequirePermissions('families.update')
+  @Auditable({
+    module: AuditModule.FAMILIES,
+    action: AuditAction.UPDATE,
+    entityType: 'Family',
+    description: 'Titular del hogar actualizado',
+    captureOldValue: true,
+    captureResponse: true,
+    snapshot: familyAuditSnapshot,
+  })
+  @ApiOperation({
+    summary: 'Definir el titular del hogar',
+    description:
+      'Deja a un miembro activo de la familia (del mismo condominio) como titular del hogar, o a nadie con userId null. Reemplaza al titular anterior; el valor anterior queda en la auditoría. Requiere permiso "families.update".',
+  })
+  @ApiParam({ name: 'id', description: 'ID único de la familia', type: String })
+  @ApiBody({ type: UpdateFamilyHeadDto })
+  @ApiNotFoundResponse({ description: 'Familia no encontrada' })
+  @ApiBadRequestResponse({
+    description: 'El usuario no es un miembro activo de la familia',
+  })
+  async updateHead(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateFamilyHeadDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const family = await this.familiesService.findOne(id, familyScopeOf(actor));
+    await captureOldValue(
+      request,
+      () => Promise.resolve(family),
+      familyAuditSnapshot,
+    );
+    await this.householdService.setHead(family, dto.userId);
+    return presentFamily(
+      await this.familiesService.findOne(id, familyScopeOf(actor)),
       actor,
     );
   }

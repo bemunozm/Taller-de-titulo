@@ -35,6 +35,7 @@ import {
   managesOrganization,
   type PolicyActor,
 } from 'src/roles/role-assignment.policy';
+import { CURRENT_PRIVACY_POLICY_VERSION } from '../privacy/privacy-policy-version';
 import { ConfirmAccountDto } from './dto/confirm-account.dto';
 import { RequestConfirmationCodeDto } from './dto/request-confirmation-code.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
@@ -255,6 +256,7 @@ export class AuthService {
       if (await this.isDisabledAccountEmail(forgotPasswordDto.email)) {
         return message;
       }
+      await this.invalidateLinksOfUnactivatedAccount(forgotPasswordDto.email);
       await this.betterAuthService.api.requestPasswordReset({
         body: {
           email: forgotPasswordDto.email,
@@ -270,6 +272,37 @@ export class AuthService {
       );
       throw new InternalServerErrorException(
         'Error al procesar recuperación de password',
+      );
+    }
+  }
+
+  /**
+   * Una cuenta que aún NO se activó (sin credencial) recibe, con "olvidé mi
+   * contraseña", un enlace nuevo con la vigencia de activación (7 días): los
+   * anteriores se invalidan antes, para que no se acumulen varios enlaces
+   * vivos. Una cuenta ya activada no se toca. De mejor esfuerzo y sin cambiar
+   * la respuesta (no revela si el correo existe).
+   */
+  private async invalidateLinksOfUnactivatedAccount(
+    email: string,
+  ): Promise<void> {
+    try {
+      const rows: Array<{ id: string }> =
+        await this.userRepository.manager.query(
+          `SELECT u."id" FROM "user" u
+            WHERE u."email" = $1 AND u."deletedAt" IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM "account" a
+                 WHERE a."userId" = u."id" AND a."providerId" = 'credential'
+              )`,
+          [email.trim().toLowerCase()],
+        );
+      for (const { id } of rows) {
+        await this.usersService.invalidateResetLinks(id);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `No se pudieron invalidar los enlaces anteriores: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
   }
@@ -396,13 +429,26 @@ export class AuthService {
   async getUser(userId: string) {
     try {
       const user = await this.usersService.findOne(userId);
-      return user;
+      // Versión vigente de la política: el frontend muestra esa (no una propia).
+      return Object.assign(user, {
+        currentPrivacyPolicyVersion: CURRENT_PRIVACY_POLICY_VERSION,
+      });
     } catch (error) {
       if (error instanceof NotFoundException) {
         throw error;
       }
       throw new InternalServerErrorException('Error al obtener el usuario');
     }
+  }
+
+  /** `POST /auth/onboarding/accept-privacy` (idempotente por versión). */
+  async acceptPrivacyPolicy(userId: string, version: string) {
+    return this.usersService.acceptPrivacyPolicy(userId, version);
+  }
+
+  /** `POST /auth/onboarding/complete` (409 sin política aceptada; idempotente). */
+  async completeOnboarding(userId: string) {
+    return this.usersService.completeOnboarding(userId);
   }
 
   async updateProfile(userId: string, updateProfileDto: UpdateProfileDto) {
@@ -420,6 +466,10 @@ export class AuthService {
 
       const user = await this.usersService.findOne(userId);
 
+      const emailChanged =
+        email !== undefined &&
+        email.toLowerCase() !== (user.email ?? '').toLowerCase();
+
       // Actualizar solo los campos que estén presentes
       if (name !== undefined) user.name = name;
       if (email !== undefined) user.email = email.toLowerCase();
@@ -427,6 +477,11 @@ export class AuthService {
       if (age !== undefined) user.age = age;
 
       await this.usersService.save(user);
+      if (emailChanged) {
+        // Los enlaces de activación/restablecimiento emitidos al correo
+        // anterior dejan de servir.
+        await this.usersService.purgePendingResetTokens(userId);
+      }
       return 'Perfil actualizado correctamente';
     } catch (error) {
       if (error instanceof HttpException) {

@@ -201,6 +201,7 @@ export const familyAuditSnapshot: AuditSnapshotter = (value) => {
     'organizationId',
     'active',
     'digitalConciergeEnabled',
+    'headUserId',
     'deletedAt',
   ]);
   assign(snapshot, 'unit', refOf(source.unit, ['identifier']));
@@ -208,6 +209,30 @@ export const familyAuditSnapshot: AuditSnapshotter = (value) => {
     snapshot.memberCount = source.members.length;
   }
   return snapshot;
+};
+
+/**
+ * Solicitud de invitación del titular: quién la pidió, para qué hogar, estado y
+ * quién la decidió. El correo sale enmascarado por la redacción (el RUT, el
+ * teléfono, la edad y el NOMBRE del invitado no se guardan: la fila
+ * `household_invitations` los conserva mientras exista).
+ */
+export const householdInvitationAuditSnapshot: AuditSnapshotter = (value) => {
+  const source = asRecord(value);
+  if (!source) {
+    return null;
+  }
+  return pick(source, [
+    'id',
+    'organizationId',
+    'familyId',
+    'requestedById',
+    'email',
+    'status',
+    'decidedById',
+    'decidedAt',
+    'createdUserId',
+  ]);
 };
 
 /** Estado de la cuenta, igual que `userStatusOf` (usuarios/entities). */

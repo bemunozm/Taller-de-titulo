@@ -316,6 +316,13 @@ export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
     module: 'families',
     action: 'remove-member',
   },
+  {
+    name: 'families.invite-own-member',
+    description:
+      'Solicitar sumar a un familiar a la propia familia (solo el titular del hogar; un administrador aprueba la solicitud)',
+    module: 'families',
+    action: 'invite-own-member',
+  },
 
   // ============================================
   // GESTIÓN DE UNIDADES (Departamentos, Casas, etc.)

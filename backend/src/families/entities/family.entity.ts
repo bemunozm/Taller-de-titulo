@@ -58,6 +58,23 @@ export class Family {
   digitalConciergeEnabled: boolean;
 
   /**
+   * Titular del hogar: el miembro que puede invitar a su propia familia
+   * (`families.invite-own-member`). `null` = sin titular. FK a `user` con
+   * `ON DELETE SET NULL`; además se limpia al salir de la familia, al
+   * deshabilitarse o al anonimizarse (ver `FamilyHeadService`). La relación
+   * no se carga nunca: solo existe para declarar la FK.
+   */
+  @Column({ type: 'uuid', nullable: true })
+  headUserId: string | null;
+
+  @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({
+    name: 'headUserId',
+    foreignKeyConstraintName: 'FK_families_headUserId_user',
+  })
+  headUser?: User | null;
+
+  /**
    * Borrado lógico (restaurable con `POST /families/:id/restore`). TypeORM
    * excluye las eliminadas de todo `find`/QueryBuilder SELECT; el SQL crudo y
    * los `update`/`delete` masivos deben filtrar `"deletedAt" IS NULL` a mano.

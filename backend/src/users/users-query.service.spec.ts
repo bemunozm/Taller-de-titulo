@@ -85,3 +85,62 @@ describe('UsersQueryService.list — filtros según la vista', () => {
     expect(conditions.join(' ')).toContain('"deletedAt" IS NOT NULL');
   });
 });
+
+describe('UsersQueryService.list — quién originó la cuenta (invitedBy)', () => {
+  it('el detalle de administración trae invitedBy { id, name } del titular que originó la cuenta, y null si no la hubo', async () => {
+    const { qb } = recordingBuilder();
+    qb.getRawMany = jest
+      .fn()
+      .mockResolvedValue([{ id: 'u-invitado' }, { id: 'u-manual' }]);
+    const base = {
+      emailVerified: false,
+      deletedAt: null,
+      anonymizedAt: null,
+      roles: [],
+      family: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const userRepository = {
+      createQueryBuilder: jest.fn(() => qb),
+      find: jest.fn().mockResolvedValue([
+        {
+          ...base,
+          id: 'u-invitado',
+          name: 'Pedro',
+          email: 'p@x.cl',
+          invitedByUserId: 'titular-1',
+        },
+        {
+          ...base,
+          id: 'u-manual',
+          name: 'Ana',
+          email: 'a@x.cl',
+          invitedByUserId: null,
+        },
+      ]),
+    };
+    const dataSource = {
+      query: jest.fn().mockResolvedValue([{ id: 'titular-1', name: 'Rosa' }]),
+    };
+    const service = new UsersQueryService(
+      userRepository as unknown as Repository<User>,
+      dataSource as unknown as DataSource,
+    );
+
+    const result = await service.list(
+      new ListUsersQueryDto(),
+      actor(['users.read', 'users.update', 'condominium.view-all']),
+    );
+
+    const items = result.items as Array<{
+      id: string;
+      invitedBy: { id: string; name: string } | null;
+    }>;
+    expect(items.find((item) => item.id === 'u-invitado')?.invitedBy).toEqual({
+      id: 'titular-1',
+      name: 'Rosa',
+    });
+    expect(items.find((item) => item.id === 'u-manual')?.invitedBy).toBeNull();
+  });
+});
