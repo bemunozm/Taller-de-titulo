@@ -165,21 +165,42 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
     notifications = { find: jest.fn().mockResolvedValue([notification()]) };
     query = jest.fn((sql: string) =>
       Promise.resolve(
-        sql.includes('"household_invitations"')
+        sql.includes('"biometric_consents"')
           ? [
               {
-                id: 'inv-1',
-                name: 'Luis Pérez',
-                status: 'rejected',
-                createdAt: T0,
-                decidedAt: T0,
-                rejectionReason: 'Ya tiene cuenta',
-                // Datos del tercero que NO deben salir: el SELECT no los pide.
-                rut: '11.222.333-4',
-                email: 'luis@x.cl',
+                textVersion: '1.0',
+                grantedAt: T0,
+                revokedAt: null,
+                revokeReason: null,
+                // Lo que el SELECT NO pide y nunca debe salir.
+                id: 'consent-secret',
               },
             ]
-          : [{ id: ORG_A, name: 'San Lorenzo' }],
+          : sql.includes('"face_enrollments"')
+            ? [
+                {
+                  pose: 'front',
+                  createdAt: T0,
+                  quality: 0.93,
+                  embedding: Buffer.from('vector-secreto'),
+                  photoKey: 'users/u/face/clave-secreta.jpg',
+                },
+              ]
+            : sql.includes('"household_invitations"')
+              ? [
+                  {
+                    id: 'inv-1',
+                    name: 'Luis Pérez',
+                    status: 'rejected',
+                    createdAt: T0,
+                    decidedAt: T0,
+                    rejectionReason: 'Ya tiene cuenta',
+                    // Datos del tercero que NO deben salir: el SELECT no los pide.
+                    rut: '11.222.333-4',
+                    email: 'luis@x.cl',
+                  },
+                ]
+              : [{ id: ORG_A, name: 'San Lorenzo' }],
       ),
     );
     service = new DataExportService(
@@ -289,7 +310,42 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
           deletedAt: null,
         },
       ],
+      biometrics: {
+        consents: [
+          {
+            textVersion: '1.0',
+            grantedAt: T0.toISOString(),
+            revokedAt: null,
+            revokeReason: null,
+          },
+        ],
+        enrollments: [
+          { pose: 'front', createdAt: T0.toISOString(), quality: 0.93 },
+        ],
+      },
     });
+  });
+
+  it('biometría: fechas, versión y poses con calidad; NUNCA el vector, el recorte ni su clave', async () => {
+    const exported = await service.exportForUser(USER_ID, NOW);
+
+    expect(exported.formatVersion).toBe(4);
+    const serialized = JSON.stringify(exported.biometrics);
+    for (const secret of [
+      'embedding',
+      'photoKey',
+      'clave-secreta',
+      'consent-secret',
+      'vector-secreto',
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'FROM "face_enrollments" WHERE "userId" = $1 AND "deletedAt" IS NULL',
+      ),
+      [USER_ID],
+    );
   });
 
   it('sin datos de terceros: ni RUT, teléfono, patente ni QR del visitante', async () => {

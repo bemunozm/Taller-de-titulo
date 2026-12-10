@@ -6,6 +6,7 @@ import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { errorMessage } from '../common/utils/error-message.util';
 import { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
 import { MediaService } from '../storage/media.service';
+import { releasePurgedPhotos } from '../biometrics/biometric-purge';
 import { loadRetentionConfig, type RetentionConfig } from './retention.config';
 import {
   type ClearedDetectionKeys,
@@ -35,6 +36,7 @@ export type RetentionCategory =
   | SetBasedCategory
   | 'detectionImages'
   | 'detections'
+  | 'biometricsInactive'
   | 'disabledUsers';
 
 /** Resultado de una categoría (solo conteos: nunca datos personales). */
@@ -250,6 +252,12 @@ export class RetentionService {
       setBased('householdInvitationsApproved'),
       setBased('notifications'),
       setBased('pushDevices'),
+      {
+        category: 'biometricsInactive',
+        kind: 'personal',
+        run: (context) => this.sweepInactiveBiometrics(context),
+      },
+      setBased('faceEnrollmentsPurge'),
       setBased('pendingActions'),
       setBased('auditLogs'),
       {
@@ -507,6 +515,69 @@ export class RetentionService {
     return result(true);
   }
 
+  /**
+   * Biometría inactiva: revoca el consentimiento (`inactive`) y purga las
+   * poses de quien no registra actividad hace más del plazo (ver
+   * `RetentionRepository.findInactiveBiometricConsents`). Los recortes en R2 se
+   * borran en el acto; si fallan, `faceEnrollmentsPurge` los reintenta.
+   */
+  private async sweepInactiveBiometrics(
+    context: RunContext,
+  ): Promise<RetentionCategoryResult> {
+    const days = this.config.periods.RETENTION_BIOMETRICS_INACTIVE_DAYS;
+    const base = { action: 'purge-images' as const, days };
+    if (context.dryRun) {
+      return {
+        ...base,
+        rows: await this.repository.countInactiveBiometricConsents(days),
+        capped: false,
+      };
+    }
+    const skip: string[] = [];
+    let rows = 0;
+    let failed = 0;
+    let imagesPending = 0;
+    const result = (capped: boolean): RetentionCategoryResult => ({
+      ...base,
+      rows,
+      capped,
+      failed,
+      imagesPending,
+    });
+    for (let batch = 0; batch < RETENTION_MAX_USER_BATCHES; batch++) {
+      const candidates = await this.repository.findInactiveBiometricConsents(
+        days,
+        RETENTION_USER_BATCH_SIZE,
+        skip,
+      );
+      for (const consent of candidates) {
+        try {
+          const outcome = await this.repository.revokeInactiveBiometrics(
+            consent.userId,
+            consent.organizationId,
+          );
+          rows += outcome.consentIds.length;
+          imagesPending += await releasePurgedPhotos(
+            this.media,
+            this.repository.execute,
+            outcome.photos,
+            outcome.userIds,
+          );
+        } catch (error) {
+          failed += 1;
+          skip.push(consent.id);
+          this.logger.warn(
+            `Retención: no se pudo purgar la biometría inactiva de un consentimiento: ${errorMessage(error)}`,
+          );
+        }
+      }
+      if (candidates.length < RETENTION_USER_BATCH_SIZE) {
+        return result(false);
+      }
+    }
+    return result(true);
+  }
+
   /** Cuentas deshabilitadas hace más del plazo (y reintento de sus fotos). */
   private async sweepDisabledUsers(
     context: RunContext,
@@ -575,6 +646,8 @@ export class RetentionService {
         return this.config.periods.RETENTION_ACCESS_LOG_DAYS;
       case 'disabledUsers':
         return this.config.periods.RETENTION_DISABLED_USERS_DAYS;
+      case 'biometricsInactive':
+        return this.config.periods.RETENTION_BIOMETRICS_INACTIVE_DAYS;
       default: {
         const period = sweepOf(category).period;
         return period ? this.config.periods[period] : null;
@@ -654,6 +727,7 @@ function sweepOf(category: SetBasedCategory): SetBasedSweep {
 function actionOf(category: RetentionCategory): RetentionAction {
   switch (category) {
     case 'detectionImages':
+    case 'biometricsInactive':
       return 'purge-images';
     case 'detections':
     case 'disabledUsers':

@@ -70,6 +70,11 @@ export const EMITTED_AUDIT_ACTIONS: readonly AuditAction[] = [
   AuditAction.INVITATION_CANCEL,
   AuditAction.INVITATION_EXPIRE,
   AuditAction.ACTIVATION_RESEND,
+  AuditAction.CONSENT_GRANT,
+  AuditAction.CONSENT_REVOKE,
+  AuditAction.FACE_ENROLL,
+  AuditAction.FACE_DELETE,
+  AuditAction.FACE_ENROLL_REJECTED_BURST,
 ];
 
 /** Módulos con al menos un emisor (`MEDIAMTX` no tiene). */
@@ -88,6 +93,7 @@ export const EMITTED_AUDIT_MODULES: readonly AuditModule[] = [
   AuditModule.DIGITAL_CONCIERGE,
   AuditModule.PRIVACY,
   AuditModule.UNITS,
+  AuditModule.BIOMETRICS,
 ];
 
 /** `entityType` que se escriben hoy (texto libre en la BD). */
@@ -119,6 +125,8 @@ export const AUDIT_ENTITY_TYPES: readonly string[] = [
   'RetentionRun',
   'NotificationPreferences',
   'PushDevice',
+  'BiometricConsent',
+  'FaceEnrollment',
 ];
 
 export interface AuditCatalog {

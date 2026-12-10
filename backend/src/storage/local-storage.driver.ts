@@ -1,7 +1,8 @@
 import { createReadStream } from 'node:fs';
-import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import {
+  LIST_KEYS_MAX,
   StorageUnavailableError,
   type DeleteManyResult,
   type StorageDriver,
@@ -82,6 +83,20 @@ export class LocalStorageDriver implements StorageDriver {
       }
     }
     return result;
+  }
+
+  async listKeys(prefix: string): Promise<string[]> {
+    // El prefijo es un directorio (termina en `/`); los objetos de esta
+    // aplicación cuelgan directamente de él.
+    const dir = this.pathOf(prefix.endsWith('/') ? `${prefix}x` : prefix);
+    const base = prefix.endsWith('/') ? prefix : `${prefix}/`;
+    try {
+      const names = await readdir(dirname(dir));
+      return names.slice(0, LIST_KEYS_MAX).map((name) => `${base}${name}`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw new StorageUnavailableError('list', error);
+    }
   }
 
   async exists(key: string): Promise<boolean> {

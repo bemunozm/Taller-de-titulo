@@ -2,11 +2,13 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
 import { Readable } from 'node:stream';
 import {
+  LIST_KEYS_MAX,
   StorageUnavailableError,
   type DeleteManyResult,
   type PutOptions,
@@ -146,6 +148,30 @@ export class R2StorageDriver implements StorageDriver {
       ),
     );
     return result;
+  }
+
+  async listKeys(prefix: string): Promise<string[]> {
+    const keys: string[] = [];
+    try {
+      let token: string | undefined;
+      do {
+        const page = await this.client.send(
+          new ListObjectsV2Command({
+            Bucket: this.bucket,
+            Prefix: prefix,
+            MaxKeys: Math.min(LIST_KEYS_MAX, 1_000),
+            ContinuationToken: token,
+          }),
+        );
+        for (const object of page.Contents ?? []) {
+          if (object.Key) keys.push(object.Key);
+        }
+        token = page.IsTruncated ? page.NextContinuationToken : undefined;
+      } while (token && keys.length < LIST_KEYS_MAX);
+    } catch (error) {
+      throw new StorageUnavailableError('list', error);
+    }
+    return keys.slice(0, LIST_KEYS_MAX);
   }
 
   async exists(key: string): Promise<boolean> {

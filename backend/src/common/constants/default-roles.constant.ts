@@ -13,6 +13,8 @@
  * condominio tiene `roles.create/update/delete/assign-permissions`.
  */
 import {
+  BIOMETRICS_MANAGE_OWN_PERMISSION,
+  BIOMETRICS_MANAGE_PERMISSION,
   CONDOMINIUM_VIEW_ALL_PERMISSION,
   MANUAL_OPEN_PERMISSION,
   NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION,
@@ -151,6 +153,11 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
 
       // Derechos de los titulares: supresión en su condominio (P7.R)
       PRIVACY_MANAGE_PERMISSION,
+
+      // Biometría: administra el consentimiento del condominio y, como asigna
+      // el rol Residente, también tiene el permiso propio de ese rol.
+      BIOMETRICS_MANAGE_PERMISSION,
+      BIOMETRICS_MANAGE_OWN_PERMISSION,
     ],
   },
 
@@ -265,6 +272,9 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'families.read',
       'families.invite-own-member',
 
+      // Enrolamiento facial propio (consentimiento biométrico y poses)
+      BIOMETRICS_MANAGE_OWN_PERMISSION,
+
       // Unidad propia - Solo lectura
       'units.read',
 
@@ -316,6 +326,8 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Necesario para asignar el rol Residente (`RoleAssignmentPolicy`: el actor
       // debe tener todos los permisos del rol que otorga).
       'families.invite-own-member',
+      // Idem: el Desarrollador también asigna el rol Residente.
+      BIOMETRICS_MANAGE_OWN_PERMISSION,
 
       // Unidades
       'units.read',

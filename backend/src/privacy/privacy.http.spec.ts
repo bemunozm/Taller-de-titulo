@@ -125,6 +125,12 @@ describe('POST /privacy/erasure (Fase 4 · P7.R)', () => {
       deleteNotifications: jest.fn().mockResolvedValue(2),
       deletePendingActions: jest.fn().mockResolvedValue(0),
       purgeHouseholdInvitations: jest.fn().mockResolvedValue(1),
+      purgeBiometrics: jest.fn().mockResolvedValue({
+        consentsRevoked: 0,
+        posesPurged: 0,
+        photos: [],
+        userIds: [],
+      }),
     };
     anonymizeUser = jest.fn().mockResolvedValue({
       alreadyAnonymized: false,
@@ -143,6 +149,7 @@ describe('POST /privacy/erasure (Fase 4 · P7.R)', () => {
             inTransaction: (
               work: (transaction: ErasureTransaction) => Promise<unknown>,
             ) => work(tx),
+            execute: jest.fn().mockResolvedValue([]),
           },
         },
         {
@@ -219,8 +226,14 @@ describe('POST /privacy/erasure (Fase 4 · P7.R)', () => {
         accessAttempts: 0,
         users: 0,
         invitations: 1,
+        biometricConsents: 0,
       },
-      deleted: { notifications: 2, pendingActions: 0, visitorVehicles: 0 },
+      deleted: {
+        notifications: 2,
+        pendingActions: 0,
+        biometricPoses: 0,
+        visitorVehicles: 0,
+      },
       skipped: {
         visits: 1,
         conciergeSessions: 0,

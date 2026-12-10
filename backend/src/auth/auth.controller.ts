@@ -34,6 +34,7 @@ import {
 } from '@nestjs/swagger';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
+import { singleFileLimits } from '../common/upload/multipart-limits';
 import { User } from '../users/entities/user.entity';
 import { AuthService, type RevokedServiceApiKey } from './auth.service';
 import { AuthGuard } from './auth.guard';
@@ -511,9 +512,13 @@ export class AuthController {
   @UseInterceptors(
     FileInterceptor('file', {
       storage: memoryStorage(),
-      limits: {
+      // Solo el campo `file`: ningún campo de texto, nombres planos.
+      limits: singleFileLimits({
         fileSize: 5 * 1024 * 1024, // 5MB
-      },
+        fields: 0,
+        fieldSize: 1,
+        fieldNameSize: 16,
+      }),
     }),
   )
   @ApiBearerAuth('JWT-auth')

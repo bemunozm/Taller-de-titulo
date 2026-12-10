@@ -421,6 +421,9 @@ export const RETENTION_PERIODS = {
   RETENTION_INVITATIONS_CLOSED_DAYS: { defaultDays: 90, maxDays: 1825 },
   // Aprobadas: sus datos ya viven en la cuenta creada.
   RETENTION_INVITATIONS_APPROVED_DAYS: { defaultDays: 30, maxDays: 1825 },
+  // Biometría (rostro): se revoca y purga a quien no registra actividad hace
+  // más de este plazo (ver `RetentionRepository.findInactiveBiometricConsents`).
+  RETENTION_BIOMETRICS_INACTIVE_DAYS: { defaultDays: 365, maxDays: 1825 },
 } as const satisfies Record<string, { defaultDays: number; maxDays: number }>;
 
 export type RetentionPeriodName = keyof typeof RETENTION_PERIODS;
@@ -807,6 +810,19 @@ const envFieldsSchema = z.object({
   // define, debe ser un secreto real de al menos 32 caracteres.
   WORKER_MANAGER_URL: optionalNonBlank(z.string().trim()),
   WORKER_MANAGER_SECRET: optionalNonBlank(strongSecret),
+
+  // Enrolamiento facial del residente (módulo `biometrics`). NINGUNA es
+  // obligatoria: con el interruptor apagado (default) el módulo responde
+  // `enabled: false` y las escrituras 503. `WORKER_FACE_TIMEOUT_MS` es el
+  // timeout de `POST /face/analyze` del manager (default 30000).
+  FACE_ENROLLMENT_ENABLED: optionalNonBlank(booleanString),
+  WORKER_FACE_TIMEOUT_MS: optionalNonBlank(
+    integerDuration(120_000, 'milisegundos', 1_000),
+  ),
+  // Análisis de rostro simultáneos hacia el manager por proceso (default 2).
+  FACE_ANALYSIS_MAX_CONCURRENT: optionalNonBlank(
+    integerDuration(32, 'análisis', 1),
+  ),
 
   // Cloudflare R2 (contracts/media-storage.json -> config): todas o ninguna;
   // obligatorias en producción (regla cruzada en `envSchema`). Sin ellas, fuera

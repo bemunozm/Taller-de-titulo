@@ -111,6 +111,21 @@ export interface RateLimitPolicy {
  *  - `household-resend-activation`: el titular reenvia la activacion a un
  *    familiar ya aprobado y pendiente (por usuario). Ademas la ruta impone
  *    60 s entre envios, 3 por 24 h y 5 en total por cuenta.
+ *  - `biometrics-enroll`: el residente sube una foto de una pose de su rostro
+ *    (`POST /biometrics/me/enrollments`, por usuario). Cada subida cuesta un
+ *    analisis en el servidor de vision (CPU) y los rechazos por calidad son
+ *    normales (desenfoque, pose equivocada): 30 por 10 minutos cubre registrar
+ *    las 5 poses con ~5 reintentos cada una y frena un script que use el
+ *    analisis como servicio.
+ *  - `biometrics-state`: estado y escrituras livianas del residente (`GET
+ *    /biometrics/me`, dar o revocar el consentimiento, borrar una pose; por
+ *    usuario). 60 por minuto: la pantalla relee el estado tras cada accion y
+ *    revocar nunca debe toparse con el limite en uso normal.
+ *  - `biometrics-image-read`: el recorte de una pose propia (`GET
+ *    /biometrics/me/enrollments/:id/image`, por usuario). Dato biometrico:
+ *    120 por minuto cubre mostrar las poses y frena el raspado.
+ *  - `biometrics-admin`: listado y revocacion a pedido de la administracion
+ *    (`/biometrics/users*`, por usuario). 60 por minuto.
  */
 export const RATE_LIMIT_POLICIES = {
   'concierge-session-start': { limit: 6, ttl: MINUTE_MS },
@@ -145,6 +160,10 @@ export const RATE_LIMIT_POLICIES = {
   'notifications-push-release': { limit: 20, ttl: MINUTE_MS },
   'household-invite': { limit: 10, ttl: 60 * MINUTE_MS },
   'household-resend-activation': { limit: 10, ttl: 60 * MINUTE_MS },
+  'biometrics-enroll': { limit: 30, ttl: 10 * MINUTE_MS },
+  'biometrics-state': { limit: 60, ttl: MINUTE_MS },
+  'biometrics-image-read': { limit: 120, ttl: MINUTE_MS },
+  'biometrics-admin': { limit: 60, ttl: MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

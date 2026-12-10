@@ -30,6 +30,22 @@ describe('LocalStorageDriver', () => {
     await expect(service.exists(KEY)).resolves.toBe(true);
   });
 
+  it('listKeys: solo lo que cuelga del prefijo; prefijo inexistente = lista vacía', async () => {
+    const mine =
+      'users/0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01/face/11111111-2222-4333-8444-555555555555.jpg';
+    const other =
+      'users/9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d/face/11111111-2222-4333-8444-555555555555.jpg';
+    await service.put(mine, Buffer.from('a'), 'image/jpeg');
+    await service.put(other, Buffer.from('b'), 'image/jpeg');
+
+    await expect(
+      service.listKeys('users/0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01/face/'),
+    ).resolves.toEqual([mine]);
+    await expect(
+      service.listKeys('users/00000000-0000-4000-8000-000000000000/face/'),
+    ).resolves.toEqual([]);
+  });
+
   it('una clave inexistente es null / false, no un error', async () => {
     await expect(service.get(KEY)).resolves.toBeNull();
     await expect(service.exists(KEY)).resolves.toBe(false);

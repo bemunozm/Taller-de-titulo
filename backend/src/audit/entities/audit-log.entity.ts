@@ -73,6 +73,15 @@ export enum AuditAction {
   INVITATION_EXPIRE = 'INVITATION_EXPIRE',
   // El titular del hogar reenvía el correo de activación de un familiar.
   ACTIVATION_RESEND = 'ACTIVATION_RESEND',
+
+  // Enrolamiento facial del residente (módulo BIOMETRICS). Al final: la
+  // migración Biometrics los agrega con ADD VALUE.
+  CONSENT_GRANT = 'CONSENT_GRANT',
+  CONSENT_REVOKE = 'CONSENT_REVOKE',
+  FACE_ENROLL = 'FACE_ENROLL',
+  FACE_DELETE = 'FACE_DELETE',
+  /** Una persona superó el umbral de fotos rechazadas en la ventana (un solo registro por ventana). */
+  FACE_ENROLL_REJECTED_BURST = 'FACE_ENROLL_REJECTED_BURST',
 }
 
 export enum AuditModule {
@@ -93,6 +102,8 @@ export enum AuditModule {
   PRIVACY = 'PRIVACY',
   // Rediseño de Unidades: alta, edición, desactivación, eliminación lógica y restauración.
   UNITS = 'UNITS',
+  // Consentimiento biométrico y enrolamiento facial del residente.
+  BIOMETRICS = 'BIOMETRICS',
 }
 
 @Entity('audit_logs')

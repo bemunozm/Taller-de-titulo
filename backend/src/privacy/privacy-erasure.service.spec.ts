@@ -102,6 +102,17 @@ function fakeTransaction(matches: Matches) {
     deleteNotifications: jest.fn().mockResolvedValue(0),
     deletePendingActions: jest.fn().mockResolvedValue(0),
     purgeHouseholdInvitations: jest.fn().mockResolvedValue(0),
+    purgeBiometrics: jest
+      .fn<
+        ReturnType<ErasureTransaction['purgeBiometrics']>,
+        [SubjectErasureRequest]
+      >()
+      .mockResolvedValue({
+        consentsRevoked: 0,
+        posesPurged: 0,
+        photos: [],
+        userIds: [],
+      }),
   } satisfies ErasureTransaction;
 }
 
@@ -109,6 +120,7 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
   let matches: Matches;
   let tx: ReturnType<typeof fakeTransaction>;
   let inTransaction: jest.Mock;
+  let execute: jest.Mock;
   let assertCanAnonymizeForActor: jest.Mock;
   let anonymize: jest.Mock;
   let service: PrivacyErasureService;
@@ -118,6 +130,7 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
     kit = createMediaServiceKit();
     matches = noMatches();
     tx = fakeTransaction(matches);
+    execute = jest.fn().mockResolvedValue([]);
     inTransaction = jest.fn(
       (work: (transaction: ErasureTransaction) => Promise<unknown>) => work(tx),
     );
@@ -128,7 +141,7 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
       picturePending: false,
     });
     service = new PrivacyErasureService(
-      { inTransaction } as unknown as ErasureRepository,
+      { inTransaction, execute } as unknown as ErasureRepository,
       { assertCanAnonymizeForActor } as unknown as UsersService,
       { anonymize } as unknown as DisabledUserAnonymizer,
       kit.media,
@@ -194,8 +207,14 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
           accessAttempts: 0,
           users: 0,
           invitations: 0,
+          biometricConsents: 0,
         },
-        deleted: { notifications: 3, pendingActions: 1, visitorVehicles: 0 },
+        deleted: {
+          notifications: 3,
+          pendingActions: 1,
+          biometricPoses: 0,
+          visitorVehicles: 0,
+        },
         skipped: {
           visits: 1,
           conciergeSessions: 1,
@@ -205,6 +224,66 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
         imagesPendingDeletion: 0,
         complete: true,
       });
+    });
+
+    it('biometría: revoca el consentimiento y purga las poses en la misma transacción; borra los recortes en R2 DESPUÉS', async () => {
+      const faceKey = (n: number) =>
+        `users/0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01/face/00000000-0000-4000-8000-00000000000${n}.jpg`;
+      [faceKey(1), faceKey(2)].forEach(kit.seed);
+      tx.purgeBiometrics.mockResolvedValue({
+        consentsRevoked: 1,
+        posesPurged: 2,
+        userIds: [],
+        photos: [
+          { id: 'e-1', photoKey: faceKey(1) },
+          { id: 'e-2', photoKey: faceKey(2) },
+        ],
+      });
+      // Orden: la purga corre dentro de la transacción; el borrado del objeto, después.
+      let objectsWhenTransactionEnded = -1;
+      inTransaction.mockImplementationOnce(
+        async (work: (transaction: ErasureTransaction) => Promise<unknown>) => {
+          const done = await work(tx);
+          objectsWhenTransactionEnded = kit.driver.objects.size;
+          return done;
+        },
+      );
+
+      const result = await service.erase({ rut: RUT }, actor());
+
+      expect(tx.purgeBiometrics).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'rut', organizationId: ORG_A }),
+      );
+      expect(objectsWhenTransactionEnded).toBe(2);
+      expect(kit.driver.objects.size).toBe(0);
+      expect(result.anonymized.biometricConsents).toBe(1);
+      expect(result.deleted.biometricPoses).toBe(2);
+      expect(result.imagesPendingDeletion).toBe(0);
+      // Cada recorte borrado deja la fila sin clave y con `purgedAt`.
+      expect(execute).toHaveBeenCalledWith(
+        expect.stringContaining('"photoKey" = NULL, "purgedAt" = now()'),
+        [
+          ['e-1', 'e-2'],
+          [faceKey(1), faceKey(2)],
+        ],
+      );
+    });
+
+    it('biometría: si R2 falla, la clave se conserva (la retención la reintenta) y se cuenta como pendiente', async () => {
+      const key = `users/0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01/face/00000000-0000-4000-8000-000000000001.jpg`;
+      kit.seed(key);
+      kit.driver.failDeleteOf.add(key);
+      tx.purgeBiometrics.mockResolvedValue({
+        consentsRevoked: 1,
+        posesPurged: 1,
+        userIds: [],
+        photos: [{ id: 'e-1', photoKey: key }],
+      });
+
+      const result = await service.erase({ rut: RUT }, actor());
+
+      expect(result.imagesPendingDeletion).toBe(1);
+      expect(execute).not.toHaveBeenCalled();
     });
 
     it('la respuesta (que guarda la auditoría) no trae el RUT', async () => {

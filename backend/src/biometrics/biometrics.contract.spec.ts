@@ -1,0 +1,352 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
+import {
+  BIOMETRICS_MANAGE_OWN_PERMISSION,
+  BIOMETRICS_MANAGE_PERMISSION,
+  DEFAULT_PERMISSIONS,
+} from '../common/constants/default-permissions.constant';
+import { DEFAULT_ROLES } from '../common/constants/default-roles.constant';
+import { RATE_LIMIT_POLICIES } from '../common/rate-limit/rate-limit.policies';
+import { faceEnrollmentKey } from '../storage/object-keys';
+import { BIOMETRIC_CONSENT_TEXT_VERSION } from './biometric-consent-version';
+import {
+  ALIGNED_CROP_MAX_BYTES,
+  EMBEDDING_BYTES,
+  EMBEDDING_DIMENSIONS,
+  ENROLLMENT_MAX_UPLOAD_BYTES,
+  ENROLLMENT_SOURCES,
+  FACE_POSES,
+  FACE_BUSY_CODE,
+  FACE_IN_PROGRESS_CODE,
+  FACE_REJECTION_REASONS,
+  FACE_SAME_PERSON_MIN_SIMILARITY,
+  FRONT_REQUIRED_CODE,
+  MANAGER_REJECTION_REASONS,
+  MAX_ENROLLMENTS,
+  MIN_ENROLLMENT_AGE,
+  MIN_POSES,
+  REJECTION_BURST_THRESHOLD,
+  REJECTION_BURST_WINDOW_HOURS,
+  REQUIRED_POSES,
+  REVOKE_REASONS,
+} from './biometrics.constants';
+
+/**
+ * Fija el código contra `contracts/biometrics.json` (fuente de verdad
+ * compartida con el frontend y el servidor de visión): si el contrato cambia,
+ * o el código se desvía de él, este spec falla.
+ */
+interface Endpoint {
+  method: string;
+  path: string;
+  permission: string;
+  rateLimit: string;
+}
+
+interface BiometricsContract {
+  constants: {
+    poses: string[];
+    requiredPoses: string[];
+    minPoses: number;
+    maxEnrollments: number;
+    consentTextVersion: string;
+    minAdultAge: number;
+    upload: { maxBytes: number };
+    embedding: { dimensions: number; bytes: number };
+    alignedCrop: { maxBytes: number };
+    sources: string[];
+    revokeReasons: string[];
+    rejectionReasons: string[];
+    managerRejectionReasons: string[];
+    sameFace: { minSimilarity: number };
+    rejectionBurst: { threshold: number; windowHours: number };
+    managerImageLimits: { maxSidePx: number; maxPixels: number };
+  };
+  endpoints: Record<string, Endpoint | string>;
+  permissions: Record<string, string>;
+  rateLimits: Record<string, { limit: number; windowMinutes: number }>;
+  audit: { module: string; actions: string[] };
+  config: { env: Record<string, string> };
+  state: { fields: Record<string, string> };
+  managerChannel: { request: { url: string; body: Record<string, string> } };
+  storage: { key: string };
+}
+
+const ROOT = join(__dirname, '..', '..', '..');
+const contract = JSON.parse(
+  readFileSync(join(ROOT, 'contracts', 'biometrics.json'), 'utf8'),
+) as BiometricsContract;
+const controllerSource = readFileSync(
+  join(__dirname, 'biometrics.controller.ts'),
+  'utf8',
+);
+
+const endpoints = Object.entries(contract.endpoints).filter(
+  (entry): entry is [string, Endpoint] => typeof entry[1] !== 'string',
+);
+
+describe('contracts/biometrics.json', () => {
+  it('las constantes del contrato son las del código', () => {
+    expect(contract.constants.poses).toEqual([...FACE_POSES]);
+    expect(contract.constants.requiredPoses).toEqual([...REQUIRED_POSES]);
+    expect(contract.constants.minPoses).toBe(MIN_POSES);
+    expect(contract.constants.maxEnrollments).toBe(MAX_ENROLLMENTS);
+    expect(contract.constants.consentTextVersion).toBe(
+      BIOMETRIC_CONSENT_TEXT_VERSION,
+    );
+    expect(contract.constants.minAdultAge).toBe(MIN_ENROLLMENT_AGE);
+    expect(contract.constants.upload.maxBytes).toBe(
+      ENROLLMENT_MAX_UPLOAD_BYTES,
+    );
+    expect(contract.constants.embedding).toMatchObject({
+      dimensions: EMBEDDING_DIMENSIONS,
+      bytes: EMBEDDING_BYTES,
+    });
+    expect(contract.constants.alignedCrop.maxBytes).toBe(
+      ALIGNED_CROP_MAX_BYTES,
+    );
+    expect(contract.constants.sources).toEqual([...ENROLLMENT_SOURCES]);
+    expect(contract.constants.revokeReasons).toEqual([...REVOKE_REASONS]);
+    expect(contract.constants.rejectionReasons).toEqual([
+      ...FACE_REJECTION_REASONS,
+    ]);
+    expect(contract.constants.managerRejectionReasons).toEqual([
+      ...MANAGER_REJECTION_REASONS,
+    ]);
+    expect(FACE_REJECTION_REASONS).toContain('different_person');
+    expect(MANAGER_REJECTION_REASONS).not.toContain('different_person');
+    expect(contract.constants.sameFace.minSimilarity).toBe(
+      FACE_SAME_PERSON_MIN_SIMILARITY,
+    );
+    expect(contract.constants.rejectionBurst).toEqual({
+      threshold: REJECTION_BURST_THRESHOLD,
+      windowHours: REJECTION_BURST_WINDOW_HOURS,
+      auditAction: 'FACE_ENROLL_REJECTED_BURST',
+      note: expect.any(String) as string,
+    });
+  });
+
+  it('el contrato documenta los códigos nuevos y los campos del estado', () => {
+    const text = JSON.stringify(contract);
+    for (const code of [
+      FRONT_REQUIRED_CODE,
+      FACE_BUSY_CODE,
+      FACE_IN_PROGRESS_CODE,
+    ]) {
+      expect(text).toContain(code);
+    }
+    expect(Object.keys(contract.state.fields)).toContain('consentText');
+    expect(contract.state.fields.adultDeclarationRequired).toContain('SIEMPRE');
+  });
+
+  describe('contrato cruzado con el servidor de visión (lpr/, solo lectura)', () => {
+    const lprSettings = readFileSync(join(ROOT, 'lpr', 'settings.py'), 'utf8');
+    const lprRequest = readFileSync(
+      join(ROOT, 'lpr', 'face', 'enroll_request.py'),
+      'utf8',
+    );
+
+    it('el tope de la foto del manager (default) no es menor que el del backend', () => {
+      const match =
+        /LPR_FACE_ENROLL_MAX_IMAGE_BYTES:\s*int\s*=\s*Field\(\s*([0-9_]+)/.exec(
+          lprSettings,
+        );
+      expect(match).not.toBeNull();
+      const managerDefault = Number((match?.[1] ?? '0').replace(/_/g, ''));
+      expect(managerDefault).toBeGreaterThanOrEqual(
+        ENROLLMENT_MAX_UPLOAD_BYTES,
+      );
+    });
+
+    it('el tope de dimensiones del contrato es el del manager', () => {
+      const side = /^MAX_SIDE_PX\s*=\s*([0-9_]+)/m.exec(lprRequest);
+      const pixels = /^MAX_PIXELS\s*=\s*([0-9_]+)/m.exec(lprRequest);
+      expect(side).not.toBeNull();
+      expect(pixels).not.toBeNull();
+      expect(contract.constants.managerImageLimits.maxSidePx).toBe(
+        Number((side?.[1] ?? '').replace(/_/g, '')),
+      );
+      expect(contract.constants.managerImageLimits.maxPixels).toBe(
+        Number((pixels?.[1] ?? '').replace(/_/g, '')),
+      );
+    });
+  });
+
+  it('un handler solo puede pedir omitir la auditoría si declara allowSkip', () => {
+    // Cada handler que fija `request.auditSkip` lleva `allowSkip: true` en su @Auditable.
+    const handlers = controllerSource
+      .split(/\n {2}@(?=Get|Post|Delete)/)
+      .slice(1);
+    const skipping = handlers.filter((block) =>
+      block.includes('request.auditSkip = true'),
+    );
+    expect(skipping.length).toBeGreaterThanOrEqual(4);
+    for (const block of skipping) {
+      expect(block).toContain('allowSkip: true');
+    }
+  });
+
+  it('los requeridos están entre las poses y alcanzan el mínimo', () => {
+    for (const pose of REQUIRED_POSES) {
+      expect(FACE_POSES).toContain(pose);
+    }
+    expect(MIN_POSES).toBeGreaterThanOrEqual(REQUIRED_POSES.length);
+    expect(MIN_POSES).toBeLessThanOrEqual(FACE_POSES.length);
+    expect(MAX_ENROLLMENTS).toBeGreaterThanOrEqual(FACE_POSES.length);
+  });
+
+  it.each(endpoints)(
+    '%s existe en el controlador con su método, ruta y política',
+    (_name, endpoint) => {
+      const route = endpoint.path.replace('/biometrics/', '');
+      const method =
+        endpoint.method[0] + endpoint.method.slice(1).toLowerCase();
+      const at = controllerSource.indexOf(`@${method}('${route}')`);
+      expect(at).toBeGreaterThan(-1);
+      // Decoradores del handler: desde su @Método hasta la firma del método.
+      const signature = /\n {2}(async )?[a-zA-Z]+\(/.exec(
+        controllerSource.slice(at),
+      );
+      expect(signature).not.toBeNull();
+      const block = controllerSource.slice(at, at + (signature?.index ?? 0));
+      expect(block).toContain(`@RateLimit('${endpoint.rateLimit}')`);
+      const constant =
+        endpoint.permission === BIOMETRICS_MANAGE_OWN_PERMISSION
+          ? 'BIOMETRICS_MANAGE_OWN_PERMISSION'
+          : 'BIOMETRICS_MANAGE_PERMISSION';
+      expect(block).toContain(`@RequirePermissions(${constant})`);
+      expect(Object.keys(RATE_LIMIT_POLICIES)).toContain(endpoint.rateLimit);
+    },
+  );
+
+  it('los permisos de cada endpoint son los del contrato y existen y se siembran', () => {
+    const names = DEFAULT_PERMISSIONS.map((permission) => permission.name);
+    expect(Object.keys(contract.permissions)).toEqual([
+      BIOMETRICS_MANAGE_OWN_PERMISSION,
+      BIOMETRICS_MANAGE_PERMISSION,
+    ]);
+    for (const [, endpoint] of endpoints) {
+      expect(names).toContain(endpoint.permission);
+    }
+  });
+
+  it('las rutas `me` van declaradas ANTES de las que llevan parámetro (users)', () => {
+    const lastMe = controllerSource.lastIndexOf("('me");
+    const firstUsers = controllerSource.indexOf("('users");
+    expect(lastMe).toBeGreaterThan(-1);
+    expect(firstUsers).toBeGreaterThan(lastMe);
+  });
+
+  it('quién tiene cada permiso: manage-own en Residente, Administrador y Desarrollador; manage solo en Administrador', () => {
+    const holders = (permission: string) =>
+      DEFAULT_ROLES.filter((role) => role.permissions.includes(permission)).map(
+        (role) => role.name,
+      );
+    expect(holders(BIOMETRICS_MANAGE_OWN_PERMISSION).sort()).toEqual([
+      'Administrador',
+      'Desarrollador',
+      'Residente',
+    ]);
+    expect(holders(BIOMETRICS_MANAGE_PERMISSION)).toEqual(['Administrador']);
+  });
+
+  it('las políticas de rate limit del contrato son las del código', () => {
+    for (const [name, policy] of Object.entries(contract.rateLimits)) {
+      const code =
+        RATE_LIMIT_POLICIES[name as keyof typeof RATE_LIMIT_POLICIES];
+      expect(code).toBeDefined();
+      expect(code.limit).toBe(policy.limit);
+      expect(code.ttl).toBe(policy.windowMinutes * 60_000);
+    }
+  });
+
+  it('la auditoría usa el módulo y las acciones del contrato', () => {
+    expect(AuditModule[contract.audit.module as keyof typeof AuditModule]).toBe(
+      contract.audit.module,
+    );
+    for (const action of contract.audit.actions) {
+      expect(AuditAction[action as keyof typeof AuditAction]).toBe(action);
+    }
+  });
+
+  it('las variables de entorno del contrato están documentadas y pasadas con default al contenedor', () => {
+    const backendExample = readFileSync(
+      join(ROOT, 'backend', '.env.example'),
+      'utf8',
+    );
+    const deployExample = readFileSync(
+      join(ROOT, 'deploy', '.env.example'),
+      'utf8',
+    );
+    const compose = readFileSync(
+      join(ROOT, 'deploy', 'docker-compose.prod.yml'),
+      'utf8',
+    );
+    const validation = readFileSync(
+      join(ROOT, 'backend', 'src', 'config', 'env.validation.ts'),
+      'utf8',
+    );
+    for (const name of [
+      'FACE_ENROLLMENT_ENABLED',
+      'WORKER_FACE_TIMEOUT_MS',
+      'FACE_ANALYSIS_MAX_CONCURRENT',
+    ]) {
+      expect(Object.keys(contract.config.env)).toContain(name);
+      expect(backendExample).toMatch(new RegExp(`^#? ?${name}=`, 'm'));
+      expect(deployExample).toMatch(new RegExp(`^#? ?${name}=`, 'm'));
+      // Con default (`:-`): ninguna es obligatoria; sin estar listada no llega al contenedor.
+      expect(compose).toMatch(new RegExp(`${name}: \\$\\{${name}:-[^}]+\\}`));
+      expect(compose).not.toMatch(new RegExp(`${name}: \\$\\{${name}:\\?`));
+      expect(validation).toContain(`${name}:`);
+    }
+  });
+
+  it('el plazo de conservación por inactividad está en el contrato, el ejemplo, el despliegue y la validación', () => {
+    const name = 'RETENTION_BIOMETRICS_INACTIVE_DAYS';
+    expect(Object.keys(contract.config.env)).toContain(name);
+    for (const file of [
+      join(ROOT, 'backend', '.env.example'),
+      join(ROOT, 'deploy', '.env.example'),
+    ]) {
+      expect(readFileSync(file, 'utf8')).toMatch(
+        new RegExp(`^#? ?${name}=`, 'm'),
+      );
+    }
+    expect(
+      readFileSync(join(ROOT, 'deploy', 'docker-compose.prod.yml'), 'utf8'),
+    ).toMatch(new RegExp(`${name}: \\$\\{${name}:-365\\}`));
+    expect(
+      readFileSync(
+        join(ROOT, 'backend', 'src', 'config', 'env.validation.ts'),
+        'utf8',
+      ),
+    ).toContain(`${name}: { defaultDays: 365`);
+  });
+
+  it('el canal al manager: URL, cuerpo y tope del recorte del contrato', () => {
+    const notifier = readFileSync(
+      join(__dirname, '..', 'workers', 'worker-notifier.service.ts'),
+      'utf8',
+    );
+    expect(contract.managerChannel.request.url).toBe(
+      '{WORKER_MANAGER_URL}/face/analyze',
+    );
+    expect(notifier).toContain('/face/analyze');
+    expect(Object.keys(contract.managerChannel.request.body)).toEqual([
+      'image_b64',
+      'expected_pose',
+    ]);
+    expect(notifier).toContain('image_b64');
+    expect(notifier).toContain('expected_pose');
+  });
+
+  it('la clave del recorte sigue la plantilla del contrato (bajo users/)', () => {
+    expect(
+      contract.storage.key.startsWith('users/{userId}/face/{uuid}.jpg'),
+    ).toBe(true);
+    expect(faceEnrollmentKey('0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01')).toMatch(
+      /^users\/0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01\/face\/[0-9a-f-]{36}\.jpg$/,
+    );
+  });
+});

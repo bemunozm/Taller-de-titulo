@@ -29,6 +29,21 @@ export const CONDOMINIUM_VIEW_ALL_PERMISSION = 'condominium.view-all';
 export const PRIVACY_MANAGE_PERMISSION = 'privacy.manage';
 
 /**
+ * Enrolamiento facial PROPIO (`/biometrics/me/*`): dar o revocar el
+ * consentimiento biométrico y registrar o borrar las poses del propio rostro.
+ * Residente, Administrador y Desarrollador (el Administrador debe tenerlo para
+ * poder asignar el rol Residente: `RoleAssignmentPolicy`).
+ */
+export const BIOMETRICS_MANAGE_OWN_PERMISSION = 'biometrics.manage-own';
+
+/**
+ * Administración de la biometría del condominio (`/biometrics/users*`): ver
+ * quién tiene consentimiento vigente y revocar y purgar a pedido de la
+ * persona. Solo Administrador (y el super-admin, que tiene todos).
+ */
+export const BIOMETRICS_MANAGE_PERMISSION = 'biometrics.manage';
+
+/**
  * Apertura manual del portón o la puerta peatonal desde la web
  * (`POST /access/manual-open`). Super Administrador (todos los permisos),
  * Administrador y Conserje; el Residente no.
@@ -749,6 +764,24 @@ export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
     description:
       'Ejercer derechos de los titulares: suprimir o anonimizar datos personales del condominio',
     module: 'privacy',
+    action: 'manage',
+  },
+
+  // ============================================
+  // BIOMETRÍA (enrolamiento facial del residente)
+  // ============================================
+  {
+    name: BIOMETRICS_MANAGE_OWN_PERMISSION,
+    description:
+      'Dar o revocar el consentimiento biométrico propio y registrar o borrar las poses del propio rostro',
+    module: 'biometrics',
+    action: 'manage-own',
+  },
+  {
+    name: BIOMETRICS_MANAGE_PERMISSION,
+    description:
+      'Ver quién tiene consentimiento biométrico vigente en el condominio y revocarlo y purgarlo a pedido de la persona',
+    module: 'biometrics',
     action: 'manage',
   },
 ];

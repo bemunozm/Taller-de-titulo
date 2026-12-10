@@ -311,6 +311,11 @@ export class MediaService implements OnModuleDestroy {
     return failed.length === 0;
   }
 
+  /** Claves del almacenamiento bajo un prefijo (lanza si el almacenamiento falla). */
+  listKeys(prefix: string): Promise<string[]> {
+    return this.storage.listKeys(prefix);
+  }
+
   /** Borra varias imágenes; devuelve cuáles no se pudieron borrar. */
   async deleteImages(keys: readonly string[]): Promise<DeleteManyResult> {
     const unique = [...new Set(keys.filter((key) => key.length > 0))];

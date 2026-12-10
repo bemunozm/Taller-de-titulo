@@ -15,6 +15,13 @@ export interface AuditCaptureRequest {
   auditOrganizationId?: string;
   /** Entidad afectada cuando ni la ruta (`:id`) ni la respuesta (`id`) la traen. */
   auditEntityId?: string;
+  /**
+   * No registrar esta operación en la bitácora (ni éxito ni error): una acción
+   * idempotente sin cambios o un rechazo esperado y frecuente. Ver
+   * `AuditInterceptor`. Solo se respeta si el handler declara
+   * `@Auditable({ allowSkip: true })`.
+   */
+  auditSkip?: boolean;
 }
 
 const logger = new Logger('AuditCapture');

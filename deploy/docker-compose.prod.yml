@@ -93,6 +93,11 @@ services:
       # LPR / Guardian manager
       WORKER_MANAGER_URL: http://lpr:8000
       WORKER_MANAGER_SECRET: ${WORKER_MANAGER_SECRET:?WORKER_MANAGER_SECRET is required}
+      # Resident face enrollment (biometrics module). Optional, off by default.
+      FACE_ENROLLMENT_ENABLED: ${FACE_ENROLLMENT_ENABLED:-false}
+      WORKER_FACE_TIMEOUT_MS: ${WORKER_FACE_TIMEOUT_MS:-30000}
+      FACE_ANALYSIS_MAX_CONCURRENT: ${FACE_ANALYSIS_MAX_CONCURRENT:-2}
+      RETENTION_BIOMETRICS_INACTIVE_DAYS: ${RETENTION_BIOMETRICS_INACTIVE_DAYS:-365}
       # ESP32 OTA firmware (signature verification is mandatory in production
       # when the directory is set).
       HUB_FIRMWARE_DIR: /data/firmware
@@ -242,6 +247,17 @@ services:
       # Set and different from the file = the face module stays off in the worker (it keeps running).
       LPR_FACE_DETECTOR_SHA256: ${LPR_FACE_DETECTOR_SHA256:-}
       LPR_FACE_EMBEDDER_SHA256: ${LPR_FACE_EMBEDDER_SHA256:-}
+      # Face enrolment (POST /face/analyze on the manager): models load on the first request and are
+      # released after this many idle seconds; max size in bytes of the decoded JPEG.  Both optional.
+      LPR_FACE_ENROLL_IDLE_SECONDS: ${LPR_FACE_ENROLL_IDLE_SECONDS:-300}
+      LPR_FACE_ENROLL_MAX_IMAGE_BYTES: ${LPR_FACE_ENROLL_MAX_IMAGE_BYTES:-2200000}
+      # Admission of POST /face/analyze: simultaneous analyses, requests allowed to wait for a turn
+      # (beyond that: 429 at once), max wait for a turn / the service lock (503), and the total request
+      # budget (503; the backend timeout must be longer). All optional.
+      LPR_FACE_ENROLL_MAX_CONCURRENT: ${LPR_FACE_ENROLL_MAX_CONCURRENT:-1}
+      LPR_FACE_ENROLL_MAX_QUEUE: ${LPR_FACE_ENROLL_MAX_QUEUE:-2}
+      LPR_FACE_ENROLL_WAIT_SECONDS: ${LPR_FACE_ENROLL_WAIT_SECONDS:-15}
+      LPR_FACE_ENROLL_REQUEST_BUDGET_SECONDS: ${LPR_FACE_ENROLL_REQUEST_BUDGET_SECONDS:-25}
       LOG_LEVEL: ${LPR_LOG_LEVEL:-INFO}
     volumes:
       # Legacy evidence volume: nothing is written here anymore. It stays mounted

@@ -63,6 +63,11 @@ export class StorageService {
     return this.driver.deleteMany(keys);
   }
 
+  /** Claves bajo un prefijo (debe terminar en `/`). Lanza si el almacenamiento falla. */
+  listKeys(prefix: string): Promise<string[]> {
+    return this.driver.listKeys(prefix);
+  }
+
   exists(key: string): Promise<boolean> {
     return this.driver.exists(key);
   }

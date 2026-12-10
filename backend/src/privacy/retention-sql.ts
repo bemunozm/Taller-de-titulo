@@ -125,6 +125,7 @@ export type SetBasedCategory =
   | 'householdInvitationsApproved'
   | 'notifications'
   | 'pushDevices'
+  | 'faceEnrollmentsPurge'
   | 'pendingActions'
   | 'auditLogs'
   | 'systemLogs'
@@ -321,6 +322,26 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     where: `"deletedAt" IS NOT NULL AND "deletedAt" < now() - interval '30 days'`,
     params: () => [],
     orderBy: '"deletedAt"',
+  },
+  {
+    // Biometría: recortes del rostro de poses YA dadas de baja (reemplazadas,
+    // borradas o purgadas al revocar el consentimiento) cuyo objeto no se pudo
+    // borrar en R2 en el momento. El vector ya está anulado en la base; acá se
+    // reintenta el borrado del objeto y recién entonces se vacía `photoKey` y se
+    // fija `purgedAt`. Es limpieza TÉCNICA (corre aunque RETENTION_ENABLED sea
+    // false): una revocación no puede quedar a medias por un apagado de la
+    // retención. Margen de 10 minutos: la propia operación borra el objeto en el
+    // acto y no debe competir con este barrido.
+    category: 'faceEnrollmentsPurge',
+    kind: 'technical',
+    action: 'purge-images',
+    period: null,
+    table: 'face_enrollments',
+    where: `"deletedAt" IS NOT NULL AND "photoKey" IS NOT NULL AND "deletedAt" < now() - interval '10 minutes'`,
+    params: () => [],
+    orderBy: '"deletedAt"',
+    set: '"photoKey" = NULL, "purgedAt" = now()',
+    mediaKeyColumn: 'photoKey',
   },
   {
     category: 'pendingActions',

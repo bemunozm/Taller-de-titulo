@@ -18,6 +18,7 @@ import { GateSafetyController } from '../../gate-safety/gate-safety.controller';
 import { VisitsController } from '../../visits/visits.controller';
 import { VehiclesController } from '../../vehicles/vehicles.controller';
 import { HomeController } from '../../home/home.controller';
+import { BiometricsController } from '../../biometrics/biometrics.controller';
 import { ServiceApiKeyGuard } from '../../auth/guards/service-api-key.guard';
 import {
   DEFAULT_THROTTLER_NAME,
@@ -244,6 +245,54 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'getStatus',
       'gate-safety-status',
     ],
+    [
+      'GET /biometrics/me',
+      BiometricsController,
+      'getState',
+      'biometrics-state',
+    ],
+    [
+      'POST /biometrics/me/consent',
+      BiometricsController,
+      'grantConsent',
+      'biometrics-state',
+    ],
+    [
+      'DELETE /biometrics/me/consent',
+      BiometricsController,
+      'revokeConsent',
+      'biometrics-state',
+    ],
+    [
+      'POST /biometrics/me/enrollments',
+      BiometricsController,
+      'enroll',
+      'biometrics-enroll',
+    ],
+    [
+      'DELETE /biometrics/me/enrollments/:id',
+      BiometricsController,
+      'deleteEnrollment',
+      'biometrics-state',
+    ],
+    [
+      'GET /biometrics/me/enrollments/:id/image',
+      BiometricsController,
+      'getImage',
+      'biometrics-image-read',
+    ],
+    [
+      'GET /biometrics/users',
+      BiometricsController,
+      'listUsers',
+      'biometrics-admin',
+    ],
+    [
+      'DELETE /biometrics/users/:userId/consent',
+      BiometricsController,
+      'revokeForUser',
+      'biometrics-admin',
+    ],
   ];
 
   /** Controllers con rutas limitadas (y donde se buscan rutas sin declarar). */
@@ -264,9 +313,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     VisitsController,
     VehiclesController,
     HomeController,
+    BiometricsController,
   ];
 
-  it('exactamente estas 37 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 45 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -285,7 +335,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(37);
+    expect(limited).toHaveLength(45);
   });
 
   it.each(ROUTES)(
@@ -348,6 +398,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'notifications-push-release': { limit: 20, ttl: minute },
       'household-invite': { limit: 10, ttl: 60 * minute },
       'household-resend-activation': { limit: 10, ttl: 60 * minute },
+      'biometrics-enroll': { limit: 30, ttl: 10 * minute },
+      'biometrics-state': { limit: 60, ttl: minute },
+      'biometrics-image-read': { limit: 120, ttl: minute },
+      'biometrics-admin': { limit: 60, ttl: minute },
     });
   });
 

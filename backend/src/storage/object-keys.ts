@@ -95,6 +95,28 @@ export function profilePictureKey(
   return `users/${userId}/profile/${uuid()}.${extension}`;
 }
 
+/**
+ * Recorte alineado (112x112) de una pose del rostro del residente. Va bajo
+ * `users/` a propósito: el prefijo `org/` tiene borrado automático a los 120
+ * días en el bucket y la biometría se conserva mientras dure el consentimiento.
+ */
+export function faceEnrollmentKey(
+  userId: string,
+  uuid: UuidSource = randomUUID,
+): string {
+  assertId('userId', userId);
+  return `users/${userId}/face/${uuid()}.jpg`;
+}
+
+/**
+ * Prefijo de TODOS los recortes de rostro de una persona. Sirve para barrer
+ * objetos huérfanos (subidos a R2 sin fila) al purgar a la persona.
+ */
+export function faceEnrollmentPrefix(userId: string): string {
+  assertId('userId', userId);
+  return `users/${userId}/face/`;
+}
+
 /** Patrones de una clave válida (para validar lo que llega de la BD). */
 const KEY_PATTERNS: readonly RegExp[] = [
   new RegExp(
@@ -107,6 +129,7 @@ const KEY_PATTERNS: readonly RegExp[] = [
     `^org/${UUID}/plates/\\d{4}/\\d{2}/\\d{2}/${UUID}-(crop|frame)\\.jpg$`,
   ),
   new RegExp(`^users/${UUID}/profile/${UUID}\\.(jpg|png|webp)$`),
+  new RegExp(`^users/${UUID}/face/${UUID}\\.jpg$`),
 ];
 
 /** ¿`key` tiene la forma de una clave de este sistema? */
