@@ -38,6 +38,11 @@ export function pedestrianPassageSnapshotPath(passage: HasSnapshot | null | unde
   return passage?.hasSnapshot === true ? `/pedestrian-passages/${enc(passage.id)}/snapshot` : null
 }
 
+/** Mejor captura del rostro de un paso peatonal (`null` si el paso no tiene rostro). */
+export function pedestrianPassageFacePath(passage: { id: string; hasFace?: boolean } | null | undefined): string | null {
+  return passage?.hasFace === true ? `/pedestrian-passages/${enc(passage.id)}/face` : null
+}
+
 /** Recorte de la patente. */
 export function plateCropPath(detection: DetectionImageSource | null | undefined): string | null {
   return detection?.hasCrop === true ? `/detections/plates/${enc(detection.id)}/crop` : null

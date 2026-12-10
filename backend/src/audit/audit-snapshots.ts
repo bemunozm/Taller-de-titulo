@@ -360,6 +360,14 @@ export const cameraGuardianToggleAuditSnapshot: AuditSnapshotter = (value) => {
     : null;
 };
 
+/** Cámara, nivel del módulo de rostro (`PATCH /cameras/:id/guardian-face`): solo el nivel. */
+export const cameraGuardianFaceAuditSnapshot: AuditSnapshotter = (value) => {
+  const source = asRecord(value);
+  return source
+    ? { ...cameraIdentity(source), ...pick(source, ['guardianFaceMode']) }
+    : null;
+};
+
 /** Tope de tipos de zona que se listan (una instantánea es acotada). */
 const MAX_ZONE_TYPES = 50;
 

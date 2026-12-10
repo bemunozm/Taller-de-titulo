@@ -17,6 +17,13 @@ import { MAX_IMAGE_B64_LENGTH } from '../storage/jpeg-image';
 export const MAX_PASSAGE_SNAPSHOT_B64_LENGTH = MAX_IMAGE_B64_LENGTH;
 
 /**
+ * Tope del recorte del rostro en base64 (caracteres). El worker lo envia con
+ * lado mayor <= 320 px (unos 30 KB en JPEG, ~40.000 caracteres): 200.000 deja
+ * holgura sin permitir un cuadro entero camuflado como rostro.
+ */
+export const MAX_PASSAGE_FACE_B64_LENGTH = 200_000;
+
+/**
  * Tolerancia de `crossedAt` contra el reloj del servidor: hasta 5 minutos en
  * el futuro (deriva de reloj del worker) y hasta 24 horas en el pasado. Una
  * fecha fuera de esa ventana es un bug del worker (o un ataque), no un paso.
@@ -42,11 +49,18 @@ export interface PedestrianPassageListItem {
    * base64 ni la clave): se pide a `GET /pedestrian-passages/:id/snapshot`.
    */
   hasSnapshot: boolean;
+  /**
+   * Hay recorte del rostro (nivel `bestshot` del Guardián). La imagen NO
+   * viaja acá: se pide a `GET /pedestrian-passages/:id/face`.
+   */
+  hasFace: boolean;
+  /** Calidad 0..1 del rostro elegido, `null` si no hay rostro. */
+  faceQuality: number | null;
 }
 
 /**
  * `GET /pedestrian-passages/:id`: igual que un item del listado (también
- * trae `hasSnapshot`).
+ * trae `hasSnapshot`, `hasFace` y `faceQuality`).
  */
 export type PedestrianPassageDetail = PedestrianPassageListItem;
 

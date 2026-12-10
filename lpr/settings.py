@@ -38,6 +38,12 @@ def is_placeholder_secret(value: str) -> bool:
     return any(pattern.search(normalized) for pattern in _PLACEHOLDER_PATTERNS)
 
 
+def _bad_face_mode(value: object) -> str:
+    logging.warning('[SETTINGS] LPR_FACE_MODE=%r is not valid (off | bestshot): the face module stays OFF',
+                    value)
+    return 'off'
+
+
 class Settings(BaseSettings):
     # Manager / backend
     # URL base de la API del backend, CON el prefijo global (p. ej.
@@ -145,6 +151,33 @@ class Settings(BaseSettings):
     # Lado mayor de entrada del YOLO del Guardian (personas). 960 = balance velocidad/alcance
     # que corria hasta ahora; bajarlo acelera pero pierde personas lejanas.
     LPR_GUARDIAN_IMGSZ: int = Field(960, ge=32, le=4096)
+    # Modulo de rostro del Guardian (`lpr/face/`): el worker Guardian lo usa en el nivel `bestshot`
+    # (`LPR_FACE_MODE` + `Camera.guardianFaceMode`; `processor/face_collector.py`) y
+    # `lpr/tools/face_replay.py` sirve para medir offline. Los pesos NO van al repo ni se
+    # descargan: se leen de LPR_FACE_MODELS_DIR (vacio = no configurado -> FaceModelsUnavailable
+    # al cargar). Nombres de archivo configurables; hilos de ONNX Runtime acotados (con varias
+    # camaras en el proceso, sin tope cada sesion abre un pool del tamano de la maquina).
+    LPR_FACE_MODELS_DIR: str = ''
+    LPR_FACE_DETECTOR_FILE: str = 'scrfd_10g_bnkps.onnx'
+    LPR_FACE_EMBEDDER_FILE: str = 'adaface_ir101_webface12m.onnx'
+    # sha256 (64 hex) OPCIONAL de cada archivo de pesos. Vacio = no se verifica (un aviso unico en
+    # el log). Definido y distinto del archivo = `FaceModelsUnavailable`: el rostro queda apagado en
+    # el worker, que sigue funcionando. Se calcula una vez por carga de pesos (por bloques).
+    LPR_FACE_DETECTOR_SHA256: str = ''
+    LPR_FACE_EMBEDDER_SHA256: str = ''
+    LPR_FACE_THREADS: int = Field(1, ge=1, le=64)
+    # Lado del letterbox cuadrado de entrada de SCRFD (multiplo de 32).
+    LPR_FACE_DETECTOR_SIZE: int = Field(640, ge=64, le=2048, multiple_of=32)
+    # Nivel del modulo de rostro en este worker (Fase 2). Es el TECHO global: el nivel efectivo de
+    # una camara es el minimo entre este y el `faceMode` que el backend le fija. `off` (por
+    # defecto) = ningun worker carga modelos de rostro; `bestshot` = adjunta al paso peatonal la
+    # mejor foto del rostro (no identifica a nadie ni calcula vectores).
+    LPR_FACE_MODE: Literal['off', 'bestshot'] = 'off'
+    # Calidad minima (0..1, `lpr/face/quality.py`) para que un rostro sea candidato a mejor foto.
+    LPR_FACE_MIN_QUALITY: float = Field(0.25, ge=0.0, le=1.0)
+    # Fraccion superior de la caja de la persona donde se busca el rostro (1 = cuerpo completo,
+    # lo medido en la Fase 1; menos = busca solo en la cabeza y el torso, mas barato).
+    LPR_FACE_HEAD_FRACTION: float = Field(1.0, gt=0.0, le=1.0)
     # Cuadros por segundo a los que muestrea el Guardian una camara que tiene "linea de paso"
     # (bitacora peatonal): a 1 fps una persona cruza una linea en 1-2 cuadros y el cruce no es
     # fiable. Sin linea la camara muestrea como siempre. Si la camara ya muestrea mas rapido,
@@ -348,6 +381,19 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower() or 'zone'
         return value
+
+    @field_validator('LPR_FACE_MODE', mode='before')
+    @classmethod
+    def _face_mode_is_forgiving(cls, value: object) -> object:
+        # Un tipeo en LPR_FACE_MODE no debe impedir que arranque ningun proceso del LPR (tambien el
+        # del porton): se normaliza (espacios/mayusculas) y un valor desconocido cae a `off`.
+        # Logica inline (no importa `processor.face_collector`: importaria `lpr.face` desde aqui).
+        if value is None:
+            return 'off'
+        mode = value.strip().lower() if isinstance(value, str) else value
+        if mode == '':
+            return 'off'
+        return mode if mode in ('off', 'bestshot') else _bad_face_mode(value)
 
     @field_validator('LPR_RUNTIME', mode='before')
     @classmethod

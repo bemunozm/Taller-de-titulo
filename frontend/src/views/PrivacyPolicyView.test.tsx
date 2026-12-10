@@ -275,6 +275,23 @@ describe('PrivacyPolicyView: registro de personas en la puerta (bitácora peaton
     expect(section).toHaveTextContent('La foto se elimina a los 30 días y el registro, a los 90 días')
   })
 
+  it('declara el recorte del rostro: opcional, sin identificar, sin plantilla biométrica y con el plazo de la foto', () => {
+    renderPolicy()
+
+    const section = document.getElementById('biometria')
+    expect(section).toHaveTextContent('Recorte del rostro')
+    expect(section).toHaveTextContent('apagada por defecto')
+    expect(section).toHaveTextContent('además de la foto del paso se guarda un recorte del rostro de quien cruza')
+    expect(section).toHaveTextContent('no se usa para identificar a nadie ni se convierte en una plantilla biométrica')
+    expect(section).toHaveTextContent('se elimina a los 30 días, el mismo plazo que la foto')
+    expect(document.getElementById('datos')).toHaveTextContent('recorte de su rostro')
+  })
+
+  it('declara la versión 4.0 vigente desde el 9 de diciembre de 2026', () => {
+    expect(PRIVACY_POLICY_VERSION).toBe('4.0')
+    expect(PRIVACY_POLICY_EFFECTIVE_DATE_LABEL).toBe('9 de diciembre de 2026')
+  })
+
   it('la tabla de conservación incluye el registro (90 días) y la foto cae con las imágenes (30 días)', () => {
     renderPolicy()
 

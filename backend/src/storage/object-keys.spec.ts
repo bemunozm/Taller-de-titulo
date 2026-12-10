@@ -1,6 +1,7 @@
 import {
   anomalySnapshotKey,
   isObjectKey,
+  pedestrianPassageFaceKey,
   pedestrianPassageSnapshotKey,
   plateCropKey,
   plateFrameKey,
@@ -41,6 +42,7 @@ describe('claves de objeto (contracts/media-storage.json -> objectKeys)', () => 
     const keys = [
       anomalySnapshotKey(ORG, AT),
       pedestrianPassageSnapshotKey(ORG, AT),
+      pedestrianPassageFaceKey(ORG, AT),
       plateCropKey(ORG, AT),
       plateFrameKey(ORG, AT),
       profilePictureKey(USER, 'jpg'),
@@ -58,6 +60,20 @@ describe('claves de objeto (contracts/media-storage.json -> objectKeys)', () => 
     expect(() => plateCropKey('ABCD12', AT)).toThrow('UUID');
     expect(() => anomalySnapshotKey('../etc', AT)).toThrow('UUID');
     expect(() => profilePictureKey('x', 'jpg')).toThrow('UUID');
+  });
+
+  it('el recorte del rostro del paso cuelga del prefijo de pasos con sufijo -face y es una clave válida', () => {
+    const uuid = () => UUID;
+    const key = pedestrianPassageFaceKey(ORG, AT, uuid);
+    expect(key).toBe(
+      `org/${ORG}/pedestrian-passages/2026/12/04/${UUID}-face.jpg`,
+    );
+    expect(isObjectKey(key)).toBe(true);
+    // Solo el prefijo de pasos admite -face.
+    expect(
+      isObjectKey(`org/${ORG}/anomalies/2026/12/04/${UUID}-face.jpg`),
+    ).toBe(false);
+    expect(() => pedestrianPassageFaceKey('x', AT)).toThrow('UUID');
   });
 
   it('isObjectKey rechaza lo que no es una clave del sistema', () => {

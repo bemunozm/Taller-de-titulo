@@ -11,6 +11,9 @@ tracks) viven en `guardian_pipeline.py` y `guardian_rules.py`, que comparte con
   paso (entrada/salida) a `POST /pedestrian-passages`, sin IA ni anomalía;
 * interlock del portón: si la cámara tiene una zona `gate-safety` informa al backend, desde un
   hilo de fondo, si hay una persona en la puerta peatonal (`gate_safety.py`);
+* módulo de rostro (nivel `bestshot`): si el nivel efectivo (mínimo entre `LPR_FACE_MODE` y el
+  `faceMode` de la cámara) lo pide, un hilo PROPIO busca el mejor rostro de cada persona seguida
+  (`face_collector.py`) y el paso lo lleva como imagen aparte; nunca corre en el bucle de captura;
 * heartbeat con métricas de rendimiento.
 """
 import concurrent.futures
@@ -34,6 +37,13 @@ from lpr.api.client import (
     post_anomaly,
     post_gate_safety_presence,
     post_pedestrian_passage,
+)
+from lpr.processor.face_collector import (
+    FACE_MODE_OFF,
+    FaceCollector,
+    FaceShot,
+    min_face_mode,
+    parse_face_mode,
 )
 from lpr.processor.gate_safety import GateSafetyMonitor, GateSafetyReporter
 from lpr.processor.guardian_pipeline import (
@@ -88,6 +98,10 @@ class GuardianWorker:
     _gate_reporter: Optional[GateSafetyReporter] = None
     _gate_reset_requested = False
     _gate_discard_sig: Any = None
+    # Módulo de rostro: nivel que el backend fijó a ESTA cámara y colector (perezoso).
+    _face_camera_mode = FACE_MODE_OFF
+    _face_collector: Optional[FaceCollector] = None
+    _invalid_face_mode_raw: Any = None
 
     def __init__(self, cfg, model: Any = None, model_path: Optional[Path] = None,
                  rules: Optional[GuardianRules] = None, start_zones_thread: bool = True):
@@ -203,6 +217,7 @@ class GuardianWorker:
             logging.info('Línea de paso del Guardián de %s %s (muestreo a %.1f fps)', self.cfg.camera_id,
                          'configurada' if line is not None else 'quitada', 1.0 / self._sampling_interval())
         self._apply_sampling()
+        self._apply_face_mode(data.get('faceMode'))
         if enabled != self.guardian_enabled:
             self.guardian_enabled = enabled
             if not enabled:
@@ -214,6 +229,49 @@ class GuardianWorker:
                          sum(1 for z in zones if z.type == 'intrusion'),
                          sum(1 for z in zones if z.type == 'loitering'),
                          sum(1 for z in zones if z.type == ZONE_GATE_SAFETY))
+
+    @property
+    def face_mode(self) -> str:
+        """Nivel EFECTIVO del módulo de rostro: el mínimo entre el techo global (`LPR_FACE_MODE`) y el
+        que el backend fijó a esta cámara."""
+        return min_face_mode(str(settings.LPR_FACE_MODE), self._face_camera_mode)
+
+    @property
+    def _face_wanted(self) -> bool:
+        """El rostro solo tiene finalidad si hay nivel efectivo `bestshot` Y línea de paso: sin línea nunca
+        se genera un paso, así que capturar rostros sería gastar CPU (y guardar biometría) sin destino."""
+        return self.face_mode != FACE_MODE_OFF and self.rules.passage_line is not None
+
+    def _apply_face_mode(self, raw: Any) -> None:
+        """`faceMode` del backend. Ausente = `off` (un backend viejo no lo manda); un valor que este
+        worker no conoce se trata como `off` con UN warning por valor (el refetch lo trae cada pocos
+        segundos). Al pasar a `off` se sueltan los candidatos."""
+        if raw is None:
+            mode = FACE_MODE_OFF
+            self._invalid_face_mode_raw = None
+        else:
+            mode = parse_face_mode(raw)
+            if mode is None:
+                if raw != self._invalid_face_mode_raw:
+                    logging.warning('faceMode desconocido para %s, se trata como off: %r', self.cfg.camera_id, raw)
+                self._invalid_face_mode_raw = raw
+                mode = FACE_MODE_OFF
+            else:
+                self._invalid_face_mode_raw = None
+        if mode != self._face_camera_mode:
+            logging.info('Modo de rostro de %s: %s -> %s (techo del worker: %s)', self.cfg.camera_id,
+                         self._face_camera_mode, mode, settings.LPR_FACE_MODE)
+        self._face_camera_mode = mode
+        if not self._face_wanted and self._face_collector is not None:
+            self._face_collector.reset()
+
+    def _face_collector_or_create(self) -> FaceCollector:
+        if self._face_collector is None:
+            self._face_collector = FaceCollector(
+                min_quality=float(settings.LPR_FACE_MIN_QUALITY),
+                head_fraction=float(settings.LPR_FACE_HEAD_FRACTION),
+                name=str(getattr(self.cfg, 'camera_id', 'cam')))
+        return self._face_collector
 
     def _check_gate_zone_discards(self, raw_zones: Any, zones) -> None:
         """Si el backend manda una zona `gate-safety` que este worker descarta por inválida, el
@@ -389,6 +447,8 @@ class GuardianWorker:
             except Exception:
                 pass
             self._flush_passages(wait=True)
+            if self._face_collector is not None:
+                self._face_collector.shutdown()
 
     def _maybe_heartbeat(self, now: float) -> None:
         elapsed = now - self.last_heartbeat
@@ -435,8 +495,10 @@ class GuardianWorker:
         if self._gate_reset_requested:
             self._gate_reset_requested = False
             self._drop_gate_safety()   # reconexión / congelamiento: "libre" ya no vale, se re-confirma
-        result = self.pipeline.process(frame, time.monotonic())
+        now = time.monotonic()
+        result = self.pipeline.process(frame, now)
         self._report_gate_safety(result)
+        self._offer_faces(frame, now, result)
         if result.ran_inference:
             with self._stats_lock:
                 self._inferences += 1
@@ -448,6 +510,35 @@ class GuardianWorker:
             self._trigger_anomaly(frame, decision)
         for event in result.passage_events:
             self._on_passage_event(frame, event)
+
+    # -- módulo de rostro (nivel bestshot) ----------------------------------
+    def _offer_faces(self, frame: np.ndarray, now: float, result: Any) -> None:
+        """Ofrece el cuadro al colector de rostros. No espera: el trabajo va a su hilo propio y, si ese
+        hilo sigue ocupado, el cuadro se descarta para rostro. Un fallo aquí jamás afecta al resto.
+        Sin línea de paso no se ofrece nada (nunca habría paso al que adjuntar el rostro). Un cuadro sin
+        personas también se ofrece: así el colector expira los candidatos de tracks que nunca cruzaron."""
+        if not self._face_wanted:
+            return
+        tracks = getattr(result, 'person_tracks', None)
+        if tracks is None:
+            return
+        try:
+            self._face_collector_or_create().submit(frame, now, tracks)
+        except Exception:
+            logging.exception('Error ofreciendo el cuadro al módulo de rostro de %s', self.cfg.camera_id)
+
+    def _take_face(self, track_id: int) -> Optional[FaceShot]:
+        """El mejor rostro del track del paso (libera sus candidatos) o None. Solo con el nivel
+        efectivo `bestshot`; nunca lanza: sin rostro el paso se envía igual."""
+        collector = self._face_collector
+        if collector is None:
+            return None
+        try:
+            shot = collector.take(track_id)
+        except Exception:
+            logging.exception('Error leyendo el rostro del paso de %s', self.cfg.camera_id)
+            return None
+        return shot if self.face_mode != FACE_MODE_OFF else None
 
     # -- interlock del portón: presencia en la puerta peatonal --------------
     def _report_gate_safety(self, result: Any) -> None:
@@ -575,6 +666,10 @@ class GuardianWorker:
             'confidence': min(1.0, max(0.0, float(decision.conf))),
             'snapshot_jpeg_b64': snapshot_b64,
         }
+        face = self._take_face(decision.track_id)
+        if face is not None:
+            payload['face_jpeg_b64'] = face.b64()
+            payload['face_quality'] = round(min(1.0, max(0.0, face.quality)), 4)
         logging.info('[VIGILIA-BITACORA] PASO %s en %s. Tracker ID: %s', decision.direction,
                      self.cfg.camera_id, decision.track_id)
         status = post_pedestrian_passage(self.cfg.backend_url, payload, dry_run=self.cfg.dry_run)

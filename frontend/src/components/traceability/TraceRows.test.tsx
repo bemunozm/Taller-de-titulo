@@ -197,6 +197,15 @@ describe('PersonRow', () => {
     expect(link).toHaveTextContent('Entró')
   })
 
+  it('con rostro muestra una etiqueta discreta y sin él no', () => {
+    const withFace = renderWithProviders(<PersonRow passage={makePassage({ hasFace: true })} href="/x" selected={false} />)
+    expect(screen.getByRole('link')).toHaveTextContent('Con rostro')
+    withFace.unmount()
+
+    renderWithProviders(<PersonRow passage={makePassage({ hasFace: false })} href="/x" selected={false} />)
+    expect(screen.getByRole('link')).not.toHaveTextContent('Con rostro')
+  })
+
   it('una salida dice Salió', () => {
     renderWithProviders(<PersonRow passage={makePassage({ direction: 'exit' })} href="/x" selected />)
 

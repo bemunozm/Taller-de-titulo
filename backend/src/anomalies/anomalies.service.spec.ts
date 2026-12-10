@@ -564,6 +564,7 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
       enableGuardian: true,
       guardianZones: zones,
       passageLine: null,
+      faceMode: 'off',
     });
     expect(findOne).toHaveBeenCalledWith({
       where: [{ mountPath: 'patio', organizationId: ORG_A }],
@@ -588,6 +589,7 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
       enableGuardian: true,
       guardianZones: [],
       passageLine,
+      faceMode: 'off',
     });
 
     // Fila legacy sin la columna (undefined) y fila con null: ambas null.
@@ -601,6 +603,33 @@ describe('AnomaliesService — lecturas acotadas al condominio de la key (P5.B)'
       enableGuardian: false,
       guardianZones: [],
       passageLine: null,
+      faceMode: 'off',
+    });
+  });
+
+  it('zonas: suma faceMode (nivel del módulo de rostro de la cámara; contrato pedestrian-passage.json)', async () => {
+    findOne.mockResolvedValue({
+      id: CAM_A,
+      enableGuardian: true,
+      guardianZones: [],
+      guardianPassageLine: null,
+      guardianFaceMode: 'bestshot',
+    });
+
+    await expect(service.getCameraZones(CAM_A, ORG_A)).resolves.toMatchObject({
+      faceMode: 'bestshot',
+    });
+  });
+
+  it('zonas: una fila anterior a la columna (sin guardianFaceMode) cuenta como off', async () => {
+    findOne.mockResolvedValue({
+      id: CAM_A,
+      enableGuardian: true,
+      guardianZones: [],
+    });
+
+    await expect(service.getCameraZones(CAM_A, ORG_A)).resolves.toMatchObject({
+      faceMode: 'off',
     });
   });
 });

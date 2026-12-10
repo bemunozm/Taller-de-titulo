@@ -1,5 +1,6 @@
 import { CamerasController } from '../cameras/cameras.controller';
 import { DetectionsController } from '../detections/detections.controller';
+import { PedestrianPassagesController } from '../pedestrian-passages/pedestrian-passages.controller';
 import { StreamsController } from '../streams/streams.controller';
 import {
   AUDITABLE_KEY,
@@ -48,6 +49,11 @@ describe('auditoría de lecturas de detecciones y cámaras', () => {
       'Consulta del cuadro completo de una detección',
     ],
     [DetectionsController, 'getAttempt', 'Consulta de un intento de acceso'],
+    [
+      PedestrianPassagesController,
+      'getPassageFace',
+      'Consulta del recorte del rostro de un paso peatonal',
+    ],
     [CamerasController, 'getSource', 'URL de origen de la cámara consultada'],
   ] as const)(
     '%s.%s (lectura sensible) SIGUE auditada',

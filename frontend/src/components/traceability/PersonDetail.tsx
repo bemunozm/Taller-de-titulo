@@ -1,7 +1,7 @@
 import { ArrowLeftStartOnRectangleIcon, ArrowRightEndOnRectangleIcon, InformationCircleIcon } from '@heroicons/react/24/outline'
 import { useQuery } from '@tanstack/react-query'
 import { getPedestrianPassage } from '@/api/PedestrianPassagesAPI'
-import { pedestrianPassageSnapshotPath } from '@/helpers/mediaPaths'
+import { pedestrianPassageFacePath, pedestrianPassageSnapshotPath } from '@/helpers/mediaPaths'
 import { pedestrianDirectionMeta } from '@/helpers/pedestrianPassage'
 import { RETENTION_DAYS } from '@/helpers/privacyPolicy'
 import { getPersonTechnicalData } from '@/helpers/technicalData'
@@ -10,6 +10,7 @@ import type { PedestrianPassage } from '@/types/pedestrianPassage'
 import { DetailShell } from './DetailShell'
 import { DetailFailure, DetailLoading } from './DetailStates'
 import { EvidenceStage } from './EvidenceStage'
+import { FaceCapture } from './FaceCapture'
 import { Facts, type Fact } from './Facts'
 import { TechnicalData } from './TechnicalData'
 
@@ -42,6 +43,7 @@ export function PersonDetail({ id, initial, onClose }: PersonDetailProps) {
   const meta = pedestrianDirectionMeta(passage.direction)
   const Icon = passage.direction === 'entry' ? ArrowRightEndOnRectangleIcon : ArrowLeftStartOnRectangleIcon
   const cameraName = passage.cameraName ?? null
+  const facePath = pedestrianPassageFacePath(passage)
   const facts: Fact[] = [['Cámara', cameraName ?? 'Cámara sin identificar']]
   const moment = formatMoment(passage.crossedAt)
   if (moment) facts.push(['Fecha', moment])
@@ -67,11 +69,18 @@ export function PersonDetail({ id, initial, onClose }: PersonDetailProps) {
         </h2>
       }
     >
+      {facePath ? (
+        <FaceCapture
+          path={facePath}
+          alt={`Mejor captura del rostro de una persona que ${passage.direction === 'entry' ? 'entró' : 'salió'}${cameraName ? ` por ${cameraName}` : ''}`}
+          downloadName={`rostro-${passage.id.slice(0, 8)}`}
+        />
+      ) : null}
       <Facts facts={facts} />
       <p role="note" className="flex gap-2.5 rounded-xl bg-surface-2 p-3.5 text-sm text-fg-muted">
         <InformationCircleIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
         <span>
-          El sistema no identifica a las personas: solo registra que alguien cruzó. La foto se borra a los {RETENTION_DAYS.images} días y el
+          El sistema no identifica a las personas: solo registra que alguien cruzó. La foto{facePath ? ' y el rostro se borran' : ' se borra'} a los {RETENTION_DAYS.images} días y el
           registro a los {RETENTION_DAYS.pedestrianLog}.
         </span>
       </p>

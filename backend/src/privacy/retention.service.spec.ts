@@ -586,6 +586,49 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       });
     });
 
+    it('rostro del paso: borra snapshot Y rostro en R2; si falla el rostro la fila se conserva entera', async () => {
+      const face = (n: number): string =>
+        `${keyOf('pedestrian-passages', n).replace('.jpg', '')}-face.jpg`;
+      kit.seed(keyOf('pedestrian-passages', 1));
+      kit.seed(face(1));
+      kit.seed(keyOf('pedestrian-passages', 2));
+      kit.seed(face(2));
+      kit.driver.failDeleteOf.add(face(2));
+      repository.findMediaBatch.mockImplementation((sweep) =>
+        Promise.resolve(
+          sweep.category === 'pedestrianPassageImages'
+            ? [
+                {
+                  id: 'p1',
+                  mediaKey: keyOf('pedestrian-passages', 1),
+                  extraKeys: [face(1)],
+                },
+                {
+                  id: 'p2',
+                  mediaKey: keyOf('pedestrian-passages', 2),
+                  extraKeys: [face(2)],
+                },
+                { id: 'p3', mediaKey: null, extraKeys: [face(3)] },
+              ]
+            : [],
+        ),
+      );
+
+      const summary = await build().run();
+
+      const call = repository.applyMediaBatch.mock.calls.find(
+        ([s]) => s.category === 'pedestrianPassageImages',
+      )!;
+      // p2 conserva sus claves (el rostro no se pudo borrar); p1 y p3 se vacían.
+      expect(call[1].map((row) => row.id)).toEqual(['p1', 'p3']);
+      expect(kit.driver.objects.has(face(1))).toBe(false);
+      expect(kit.driver.objects.has(face(2))).toBe(true);
+      expect(summary.categories.pedestrianPassageImages).toMatchObject({
+        rows: 2,
+        imagesPending: 1,
+      });
+    });
+
     it('sin avance (todo falló en un lote lleno) corta en vez de repetirlo', async () => {
       const rows = Array.from({ length: RETENTION_BATCH_SIZE }, (_, i) => ({
         id: `p${i}`,

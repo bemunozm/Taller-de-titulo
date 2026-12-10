@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { ApiError } from '@/helpers/httpErrors'
-import { updateCameraGuardianPassageLine } from './CameraAPI'
+import { updateCameraGuardianFace, updateCameraGuardianPassageLine } from './CameraAPI'
 import { getPedestrianPassage, getPedestrianPassageStats, listPedestrianPassages } from './PedestrianPassagesAPI'
 
 const apiMock = vi.hoisted(() => ({ get: vi.fn(), patch: vi.fn() }))
@@ -52,7 +52,7 @@ describe('listPedestrianPassages', () => {
       },
     })
     expect(apiMock.get).toHaveBeenNthCalledWith(2, '/pedestrian-passages', { params: {} })
-    expect(page).toEqual({ items: [ITEM], total: 1 })
+    expect(page).toEqual({ items: [{ ...ITEM, hasFace: false, faceQuality: null }], total: 1 })
   })
 
   it('un 403 sin mensaje del backend se explica', async () => {
@@ -149,5 +149,49 @@ describe('updateCameraGuardianPassageLine', () => {
     apiMock.patch.mockRejectedValue(httpError(403, { message: 'Sin permiso' }))
 
     await expect(updateCameraGuardianPassageLine(ID, LINE)).rejects.toMatchObject({ status: 403, message: 'Sin permiso' })
+  })
+})
+
+describe('pasos peatonales con rostro', () => {
+  it('el listado y el detalle traen hasFace y faceQuality', async () => {
+    apiMock.get.mockResolvedValue({ data: { items: [{ ...ITEM, hasFace: true, faceQuality: 0.82 }, ITEM], total: 2 } })
+
+    const page = await listPedestrianPassages()
+
+    expect(page.items.map((item) => [item.hasFace, item.faceQuality])).toEqual([
+      [true, 0.82],
+      [false, null],
+    ])
+
+    apiMock.get.mockResolvedValue({ data: { ...ITEM, hasFace: true, faceQuality: 0.5 } })
+    expect(await getPedestrianPassage(ID)).toMatchObject({ hasFace: true, faceQuality: 0.5 })
+  })
+
+  it('valores raros no rompen: hasFace inválido = sin rostro y faceQuality inválida = null', async () => {
+    apiMock.get.mockResolvedValue({ data: { ...ITEM, hasFace: 'si', faceQuality: 'alta' } })
+
+    expect(await getPedestrianPassage(ID)).toMatchObject({ hasFace: false, faceQuality: null })
+  })
+})
+
+describe('updateCameraGuardianFace', () => {
+  it.each(['bestshot', 'off'] as const)('PATCH /cameras/:id/guardian-face con { faceMode: %s }', async (mode) => {
+    apiMock.patch.mockResolvedValue({ data: { id: ID, guardianFaceMode: mode } })
+
+    await expect(updateCameraGuardianFace(ID, mode)).resolves.toBe(mode)
+
+    expect(apiMock.patch).toHaveBeenCalledWith(`/cameras/${ID}/guardian-face`, { faceMode: mode })
+  })
+
+  it('un modo desconocido en la respuesta se lee como apagado', async () => {
+    apiMock.patch.mockResolvedValue({ data: { id: ID, guardianFaceMode: 'identify' } })
+
+    await expect(updateCameraGuardianFace(ID, 'bestshot')).resolves.toBe('off')
+  })
+
+  it('propaga el mensaje del backend', async () => {
+    apiMock.patch.mockRejectedValue(httpError(403, { message: 'Sin permiso' }))
+
+    await expect(updateCameraGuardianFace(ID, 'bestshot')).rejects.toMatchObject({ message: 'Sin permiso' })
   })
 })

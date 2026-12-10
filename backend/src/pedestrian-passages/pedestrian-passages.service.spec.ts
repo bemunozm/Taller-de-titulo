@@ -51,6 +51,8 @@ function passage(overrides: Partial<PedestrianPassage>): PedestrianPassage {
     confidence: 0.9,
     snapshotKey: STORED_KEY,
     snapshotJpegB64: null,
+    faceKey: null,
+    faceQuality: null,
     createdAt: new Date('2026-12-04T10:00:01.000Z'),
     ...overrides,
   };
@@ -90,9 +92,16 @@ const CAMERAS: Partial<Camera>[] = [
     name: 'Acceso HD',
     mountPath: 'acceso-hd',
     organizationId: ORG_A,
+    guardianFaceMode: 'bestshot',
     encryptedSourceUrl: 'cifrado-que-no-debe-salir',
   },
-  { id: CAM_A2, name: 'Patio', mountPath: 'patio', organizationId: ORG_A },
+  {
+    id: CAM_A2,
+    name: 'Patio',
+    mountPath: 'patio',
+    organizationId: ORG_A,
+    guardianFaceMode: 'off',
+  },
   { id: CAM_B, name: 'Portón B', mountPath: 'porton-b', organizationId: ORG_B },
   { id: 'legacy', name: 'Legacy', mountPath: 'legacy', organizationId: null },
 ];
@@ -190,6 +199,8 @@ describe('PedestrianPassagesService', () => {
         trackId: 12,
         confidence: 0.87,
         snapshotKey: expect.stringMatching(KEY_RE),
+        faceKey: null,
+        faceQuality: null,
       });
       expect(passages.create.mock.calls[0][0]).not.toHaveProperty(
         'snapshotJpegB64',
@@ -353,7 +364,7 @@ describe('PedestrianPassagesService', () => {
 
         expect(cameras.findOne).toHaveBeenCalledWith({
           where: [{ mountPath: 'acceso-hd', organizationId: ORG_A }],
-          select: { id: true, organizationId: true },
+          select: { id: true, organizationId: true, guardianFaceMode: true },
         });
         await service.createPassage(dto({ cameraId: CAM_A }), ORG_A);
         expect(cameras.findOne).toHaveBeenLastCalledWith({
@@ -361,7 +372,7 @@ describe('PedestrianPassagesService', () => {
             { id: CAM_A, organizationId: ORG_A },
             { mountPath: CAM_A, organizationId: ORG_A },
           ],
-          select: { id: true, organizationId: true },
+          select: { id: true, organizationId: true, guardianFaceMode: true },
         });
       });
 
@@ -498,6 +509,8 @@ describe('PedestrianPassagesService', () => {
         direction: 'entry',
         crossedAt: '2026-12-04T10:00:00.000Z',
         hasSnapshot: true,
+        hasFace: false,
+        faceQuality: null,
       });
       expect(page.items[1].cameraName).toBe('Patio');
       for (const item of page.items) {
@@ -506,6 +519,8 @@ describe('PedestrianPassagesService', () => {
           'cameraName',
           'crossedAt',
           'direction',
+          'faceQuality',
+          'hasFace',
           'hasSnapshot',
           'id',
         ]);
@@ -771,6 +786,215 @@ describe('PedestrianPassagesService', () => {
     });
   });
 
+  describe('rostro del Guardián (nivel bestshot)', () => {
+    const FACE_JPEG = '/9j/BBBB';
+    const PASSAGE_FACE = 'dddddddd-0000-4000-8000-0000000000fa';
+    const FACE_KEY = `org/${ORG_A}/pedestrian-passages/2026/12/04/ffffffff-0000-4000-8000-00000000000f-face.jpg`;
+    const FACE_KEY_RE = new RegExp(
+      `^org/${ORG_A}/pedestrian-passages/2026/12/04/[0-9a-f-]{36}-face[.]jpg$`,
+    );
+    const IMAGE = { stream: null, contentType: 'image/jpeg', contentLength: 3 };
+
+    function withFace(): void {
+      passages.rows.push(
+        passage({
+          id: PASSAGE_FACE,
+          faceKey: FACE_KEY,
+          faceQuality: 0.62,
+        }),
+      );
+    }
+
+    it('ingesta: guarda faceKey (clave propia -face) y faceQuality y sube el recorte a R2', async () => {
+      await service.createPassage(
+        dto({
+          snapshot_jpeg_b64: SNAPSHOT,
+          face_jpeg_b64: FACE_JPEG,
+          face_quality: 0.62,
+        }),
+        ORG_A,
+      );
+      await flush();
+
+      const created = passages.create.mock.calls[0][0] as {
+        snapshotKey: string;
+        faceKey: string;
+        faceQuality: number;
+      };
+      expect(created.faceKey).toMatch(FACE_KEY_RE);
+      expect(created.faceKey).not.toBe(created.snapshotKey);
+      expect(created.faceQuality).toBe(0.62);
+      expect(created).not.toHaveProperty('face_jpeg_b64');
+      const uploads = storeImage.mock.calls as Array<[string, Buffer]>;
+      const faceUpload = uploads.find(([key]) => key === created.faceKey);
+      expect(faceUpload?.[1]).toEqual(Buffer.from(FACE_JPEG, 'base64'));
+      expect(uploads).toHaveLength(2);
+    });
+
+    it('cámara con el rostro apagado (off): descarta rostro y calidad en silencio y el paso se registra igual', async () => {
+      const debug = jest.spyOn(Logger.prototype, 'debug');
+      await expect(
+        service.createPassage(
+          dto({
+            cameraId: CAM_A2,
+            face_jpeg_b64: FACE_JPEG,
+            face_quality: 0.9,
+          }),
+          ORG_A,
+        ),
+      ).resolves.toEqual({ id: expect.any(String) });
+      await flush();
+
+      expect(passages.create.mock.calls[0][0]).toMatchObject({
+        cameraId: CAM_A2,
+        faceKey: null,
+        faceQuality: null,
+      });
+      expect(storeImage).not.toHaveBeenCalled();
+      expect(JSON.stringify(debug.mock.calls)).not.toContain(FACE_JPEG);
+      expect(JSON.stringify(debug.mock.calls)).not.toContain('-face');
+    });
+
+    it('cámara con el rostro apagado: un rostro inválido tampoco da 400 (no se procesa)', async () => {
+      await expect(
+        service.createPassage(
+          dto({ cameraId: CAM_A2, face_jpeg_b64: 'AAAA' }),
+          ORG_A,
+        ),
+      ).resolves.toEqual({ id: expect.any(String) });
+    });
+
+    it('cámara sin nivel de rostro (fila anterior a la columna): cuenta como off', async () => {
+      cameras.rows.push({
+        id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        name: 'Vieja',
+        mountPath: 'vieja',
+        organizationId: ORG_A,
+      });
+      await service.createPassage(
+        dto({
+          cameraId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+          face_jpeg_b64: FACE_JPEG,
+        }),
+        ORG_A,
+      );
+
+      expect(passages.create.mock.calls[0][0]).toMatchObject({ faceKey: null });
+      expect(storeImage).not.toHaveBeenCalled();
+    });
+
+    it('sin rostro: faceKey y faceQuality quedan en null (un face_quality suelto se descarta)', async () => {
+      await service.createPassage(dto({ face_quality: 0.9 }), ORG_A);
+
+      expect(passages.create.mock.calls[0][0]).toMatchObject({
+        faceKey: null,
+        faceQuality: null,
+      });
+      expect(storeImage).not.toHaveBeenCalled();
+    });
+
+    it('un rostro que no es JPEG válido o supera su tope propio: 400 y no se guarda nada', async () => {
+      await expect(
+        service.createPassage(dto({ face_jpeg_b64: 'AAAA' }), ORG_A),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        service.createPassage(
+          dto({ face_jpeg_b64: `/9j/${'A'.repeat(200_000)}` }),
+          ORG_A,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(passages.save).not.toHaveBeenCalled();
+    });
+
+    it('si ni R2 ni la cola reciben el rostro, la fila suelta faceKey y faceQuality', async () => {
+      storeImage.mockResolvedValue('dropped');
+
+      await service.createPassage(
+        dto({ face_jpeg_b64: FACE_JPEG, face_quality: 0.5 }),
+        ORG_A,
+      );
+      await flush();
+
+      expect(passages.update).toHaveBeenCalledWith(
+        { faceKey: expect.stringMatching(FACE_KEY_RE) },
+        { faceKey: null, faceQuality: null },
+      );
+    });
+
+    it('listado y detalle: hasFace + faceQuality, sin la clave ni la imagen', async () => {
+      withFace();
+
+      const page = await service.findAllForActor(actor());
+      const item = page.items.find((entry) => entry.id === PASSAGE_FACE);
+      expect(item).toMatchObject({ hasFace: true, faceQuality: 0.62 });
+      const detail = await service.findOneForActor(PASSAGE_FACE, actor());
+      expect(detail).toMatchObject({ hasFace: true, faceQuality: 0.62 });
+      expect(JSON.stringify([page, detail])).not.toContain('face.jpg');
+      expect(JSON.stringify([page, detail])).not.toContain('faceKey');
+    });
+
+    it('faceQuality sin faceKey (clave soltada) se informa como null', async () => {
+      passages.rows.push(
+        passage({ id: PASSAGE_FACE, faceKey: null, faceQuality: 0.4 }),
+      );
+
+      const detail = await service.findOneForActor(PASSAGE_FACE, actor());
+
+      expect(detail).toMatchObject({ hasFace: false, faceQuality: null });
+    });
+
+    it('findFaceForActor: resuelve la imagen con la clave del rostro', async () => {
+      withFace();
+      resolveImage.mockResolvedValue(IMAGE);
+
+      await expect(
+        service.findFaceForActor(PASSAGE_FACE, actor()),
+      ).resolves.toBe(IMAGE);
+      expect(resolveImage).toHaveBeenCalledWith({
+        key: FACE_KEY,
+        legacyBase64: null,
+      });
+    });
+
+    it('findFaceForActor: sin rostro, ajeno, inexistente o de un residente -> null sin leer R2', async () => {
+      withFace();
+      passages.rows.push(
+        passage({
+          id: 'dddddddd-0000-4000-8000-0000000000fb',
+          cameraId: CAM_B,
+          organizationId: ORG_B,
+          faceKey: FACE_KEY,
+        }),
+      );
+
+      await expect(
+        service.findFaceForActor(PASSAGE_1, actor()),
+      ).resolves.toBeNull();
+      await expect(
+        service.findFaceForActor(
+          'dddddddd-0000-4000-8000-0000000000fb',
+          actor(),
+        ),
+      ).resolves.toBeNull();
+      await expect(
+        service.findFaceForActor(MISSING, actor()),
+      ).resolves.toBeNull();
+      await expect(
+        service.findFaceForActor(PASSAGE_FACE, RESIDENT),
+      ).resolves.toBeNull();
+      expect(resolveImage).not.toHaveBeenCalled();
+    });
+
+    it('findFaceForActor: el super-admin lee el de cualquier condominio', async () => {
+      withFace();
+      resolveImage.mockResolvedValue(IMAGE);
+
+      await expect(
+        service.findFaceForActor(PASSAGE_FACE, SUPER_ADMIN),
+      ).resolves.toBe(IMAGE);
+    });
+  });
+
   describe('findOneForActor (GET /pedestrian-passages/:id)', () => {
     it('devuelve el item MÁS hasSnapshot (sin la imagen ni la clave)', async () => {
       const detail = await service.findOneForActor(PASSAGE_1, actor());
@@ -782,6 +1006,8 @@ describe('PedestrianPassagesService', () => {
         direction: 'entry',
         crossedAt: '2026-12-04T10:00:00.000Z',
         hasSnapshot: true,
+        hasFace: false,
+        faceQuality: null,
       });
       expect(passages.findOne).toHaveBeenCalledWith({
         where: { id: PASSAGE_1, organizationId: ORG_A },
@@ -810,6 +1036,8 @@ describe('PedestrianPassagesService', () => {
         'cameraName',
         'crossedAt',
         'direction',
+        'faceQuality',
+        'hasFace',
         'hasSnapshot',
         'id',
       ]);

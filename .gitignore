@@ -31,6 +31,15 @@ vigilia-hub-temp/
 
 # Modelos YOLO (pesos grandes, no versionar en git)
 *.pt
+# Pesos ONNX del modulo de rostro (licencia no comercial; nunca al repo)
+*.onnx
+
+# Salidas de lpr/tools/face_replay.py (recortes de rostros de personas reales, Ley 21.719):
+# <out>/faces/, tracks.jsonl y summary.txt. Nunca versionar.
+# `faces/` solo con ese nombre exacto (`lpr/face/` es codigo y no coincide).
+lpr/**/faces/
+lpr/**/tracks.jsonl
+lpr/**/summary.txt
 
 # Dependencias / cachés de Node en la raíz (p.ej. vitest corrido desde aquí)
 node_modules/

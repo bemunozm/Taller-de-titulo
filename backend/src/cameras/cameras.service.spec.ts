@@ -134,6 +134,7 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
       enableGuardian: false,
       guardianZones: [],
       guardianPassageLine: null,
+      guardianFaceMode: 'off',
       lprSettings: null,
       active: true,
       roles: [],
@@ -1138,6 +1139,69 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
       const one = await service.findOne(CAM_A);
 
       expect(one.guardianPassageLine).toEqual(LINE);
+    });
+  });
+
+  describe('guardianFaceMode (módulo de rostro del Guardián)', () => {
+    it('guarda el nivel en SU cámara y devuelve lo guardado', async () => {
+      const result = await service.updateGuardianFace(CAM_A, 'bestshot');
+
+      const saved = (repo.save.mock.calls[0] as [Camera])[0];
+      expect(saved.id).toBe(CAM_A);
+      expect(saved.guardianFaceMode).toBe('bestshot');
+      expect(result).toEqual({
+        id: CAM_A,
+        name: 'Cámara',
+        guardianFaceMode: 'bestshot',
+      });
+    });
+
+    it('off lo apaga de nuevo', async () => {
+      rows[0].guardianFaceMode = 'bestshot';
+
+      const result = await service.updateGuardianFace(CAM_A, 'off');
+
+      expect(result.guardianFaceMode).toBe('off');
+    });
+
+    it('no toca al worker manager ni a MediaMTX (el worker lo recoge por pull)', async () => {
+      await service.updateGuardianFace(CAM_A, 'bestshot');
+
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+      expect(workerNotifier.unregisterCamera).not.toHaveBeenCalled();
+      expect(mediamtx.registerSource).not.toHaveBeenCalled();
+    });
+
+    it('cámara de otro condominio o inexistente -> 404 sin guardar', async () => {
+      await expect(
+        service.updateGuardianFace(CAM_B, 'bestshot'),
+      ).rejects.toThrow(NotFoundException);
+      await expect(
+        service.updateGuardianFace('no-existe', 'bestshot'),
+      ).rejects.toThrow(NotFoundException);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('un fallo de la BD no filtra el detalle: 500 genérico', async () => {
+      const error = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      repo.save.mockRejectedValueOnce(new Error('conexión caída: secreto'));
+
+      await expect(
+        service.updateGuardianFace(CAM_A, 'bestshot'),
+      ).rejects.toMatchObject({
+        message: 'Error al guardar el nivel de rostro',
+      });
+      error.mockRestore();
+    });
+
+    it('las lecturas de cámara incluyen guardianFaceMode (la entidad completa)', async () => {
+      rows[0].guardianFaceMode = 'bestshot';
+
+      const one = await service.findOne(CAM_A);
+
+      expect(one.guardianFaceMode).toBe('bestshot');
     });
   });
 

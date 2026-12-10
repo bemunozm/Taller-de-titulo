@@ -26,6 +26,8 @@ import {
   ApiTooManyRequestsResponse,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
+import { Auditable } from '../audit/decorators/auditable.decorator';
+import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { AuthGuard } from '../auth/auth.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
@@ -167,6 +169,45 @@ export class PedestrianPassagesController {
     @CurrentActor() actor: TenantActor,
   ) {
     return await this.passagesService.findOneForActor(id, actor);
+  }
+
+  // Recorte del rostro (nivel bestshot): mismos permisos y alcance que el snapshot.
+  // Dato biométrico: cada lectura queda en la bitácora y el ritmo se acota por usuario.
+  // `@RateLimit` ARRIBA de `@UseGuards`: el throttler corre después de la autenticación.
+  @Get(':id/face')
+  @RateLimit('pedestrian-passage-face-read')
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('detections.read')
+  @Auditable({
+    module: AuditModule.DETECTIONS,
+    action: AuditAction.READ,
+    description: 'Consulta del recorte del rostro de un paso peatonal',
+    captureResponse: false,
+  })
+  @ApiBearerAuth('JWT-auth')
+  @ApiTooManyRequestsResponse({ description: 'Demasiadas lecturas del rostro' })
+  @ApiOperation({
+    summary: 'Recorte del rostro de un paso peatonal',
+    description:
+      'Bytes del recorte del rostro elegido por el Guardián (image/jpeg, Cache-Control: private, no-store). Misma autorización que `GET /pedestrian-passages/:id`. Ajeno, inexistente, sin permiso o sin rostro: 404.',
+  })
+  @ApiResponse({ status: 200, description: 'La imagen (image/jpeg)' })
+  @ApiUnauthorizedResponse({ description: 'Sesión inválida o ausente' })
+  @ApiForbiddenResponse({
+    description:
+      'No tiene permiso para ver detecciones (requiere detections.read)',
+  })
+  @ApiNotFoundResponse({
+    description:
+      'El paso no existe, es de otro condominio, el usuario no ve el condominio completo o no tiene rostro',
+  })
+  async getPassageFace(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const image = await this.passagesService.findFaceForActor(id, actor);
+    return imageResponse(res, image, 'Paso peatonal no encontrado');
   }
 
   // Los bytes de la foto, con la MISMA autorización y alcance que el detalle.

@@ -25,7 +25,7 @@ import { filterCameras } from '@/helpers/cameras'
 import { useCameraPermissions } from '@/hooks/useCameraPermissions'
 import { CAMERAS_KEY, useCamerasStatus } from '@/hooks/useCamerasStatus'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
-import type { Camera } from '@/types/index'
+import { parseGuardianFaceMode, type Camera } from '@/types/index'
 
 const SEARCH_LABEL = 'Buscar por nombre o lugar'
 const SEARCH_MAX_LENGTH = 80
@@ -262,8 +262,13 @@ export function CamerasSettingsView() {
       ) : null}
       {shownSheet && shownSheet.kind !== 'plates' ? (
         <GuardianSheet
-          camera={{ ...shownSheet.camera, enableGuardian: shownSheet.camera.enableGuardian === true }}
+          camera={{
+            ...shownSheet.camera,
+            enableGuardian: shownSheet.camera.enableGuardian === true,
+            guardianFaceMode: parseGuardianFaceMode(shownSheet.camera.guardianFaceMode),
+          }}
           canEdit={canUpdate}
+          canEditFace={permissions.canEnableIa}
           initialTool={shownSheet.kind === 'passage' ? 'passage-line' : 'zones'}
           open={sheetRequest !== null}
           onClose={closeSheet}

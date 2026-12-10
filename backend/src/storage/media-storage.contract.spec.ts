@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { LARGE_BODY_ROUTES } from '../common/http/body-limits';
 import {
   anomalySnapshotKey,
+  pedestrianPassageFaceKey,
   pedestrianPassageSnapshotKey,
   plateCropKey,
   plateFrameKey,
@@ -23,6 +24,7 @@ interface MediaStorageContract {
   read: {
     anomaly: { flag: string; endpoint: string };
     pedestrianPassage: { flag: string; endpoint: string };
+    pedestrianPassageFace: { flag: string; endpoint: string };
     plateDetection: { flags: string[]; endpoints: string[] };
     profilePicture: { flag: string; endpoint: string };
   };
@@ -62,6 +64,10 @@ describe('contracts/media-storage.json', () => {
       [
         contract.objectKeys.pedestrianPassage,
         pedestrianPassageSnapshotKey(UUID, AT),
+      ],
+      [
+        contract.objectKeys.pedestrianPassageFace,
+        pedestrianPassageFaceKey(UUID, AT),
       ],
       [contract.objectKeys.plateCrop, plateCropKey(UUID, AT)],
       [contract.objectKeys.plateFrame, plateFrameKey(UUID, AT)],
@@ -115,10 +121,11 @@ describe('contracts/media-storage.json', () => {
     const endpoints = [
       contract.read.anomaly.endpoint,
       contract.read.pedestrianPassage.endpoint,
+      contract.read.pedestrianPassageFace.endpoint,
       ...contract.read.plateDetection.endpoints,
       contract.read.profilePicture.endpoint,
     ];
-    expect(endpoints).toHaveLength(5);
+    expect(endpoints).toHaveLength(6);
     for (const endpoint of endpoints) {
       const [method, path] = endpoint.split(' ');
       const [, prefix, ...rest] = path.split('/');
@@ -137,6 +144,9 @@ describe('contracts/media-storage.json', () => {
     expect(
       source('pedestrian-passages/pedestrian-passages.service.ts'),
     ).toContain(contract.read.pedestrianPassage.flag);
+    expect(
+      source('pedestrian-passages/pedestrian-passages.service.ts'),
+    ).toContain(contract.read.pedestrianPassageFace.flag);
     for (const flag of contract.read.plateDetection.flags) {
       expect(source('detections/detection-view.ts')).toContain(flag);
       expect(source('detections/vehicle-passages.service.ts')).toContain(flag);

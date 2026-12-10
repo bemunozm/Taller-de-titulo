@@ -1,4 +1,4 @@
-import { screen } from '@testing-library/react'
+import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PedestrianPassage } from '@/types/pedestrianPassage'
@@ -73,6 +73,64 @@ describe('PersonDetail', () => {
     renderDetail()
 
     expect(await screen.findByText(/La foto se borró a los 30 días/)).toBeInTheDocument()
+  })
+
+  it('con rostro: lo muestra junto a la foto, ampliable, y la nota lo incluye en la retención', async () => {
+    serve(makePassage({ hasFace: true, faceQuality: 0.8 }))
+    renderDetail()
+
+    const section = await screen.findByRole('region', { name: 'Mejor captura del rostro' })
+    expect(await within(section).findByRole('button', { name: 'Ampliar el rostro' })).toBeInTheDocument()
+    expect(http.get).toHaveBeenCalledWith(`/pedestrian-passages/${ID}/face`, expect.anything())
+    expect(screen.getByRole('button', { name: 'Ampliar la foto' })).toBeInTheDocument()
+    expect(screen.getByRole('note')).toHaveTextContent('La foto y el rostro se borran a los 30 días y el registro a los 90')
+  })
+
+  it('sin rostro: el detalle queda como siempre, sin hueco ni petición del rostro', async () => {
+    serve(makePassage({ hasFace: false }))
+    renderDetail()
+
+    await screen.findByRole('heading', { name: 'Entró' })
+    expect(screen.queryByRole('region', { name: 'Mejor captura del rostro' })).not.toBeInTheDocument()
+    expect(http.get.mock.calls.some(([url]) => String(url).endsWith('/face'))).toBe(false)
+    expect(screen.getByRole('note')).toHaveTextContent('La foto se borra a los 30 días y el registro a los 90')
+  })
+
+  it('el error al cargar el rostro no rompe el detalle y se puede reintentar', async () => {
+    const user = userEvent.setup()
+    http.get.mockImplementation(
+      routeGet([
+        [`/pedestrian-passages/${ID}`, () => makePassage({ hasFace: true })],
+        [/\/face$/, () => axiosError(500, 'Falló')],
+        IMAGE_ROUTE,
+      ]),
+    )
+    renderDetail()
+
+    const section = await screen.findByRole('region', { name: 'Mejor captura del rostro' })
+    expect(await within(section).findByText('No pudimos cargar el rostro.')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Entró' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Ampliar la foto' })).toBeInTheDocument()
+
+    http.get.mockImplementation(routeGet([[`/pedestrian-passages/${ID}`, () => makePassage({ hasFace: true })], IMAGE_ROUTE]))
+    await user.click(within(section).getByRole('button', { name: 'Reintentar' }))
+
+    expect(await within(section).findByRole('button', { name: 'Ampliar el rostro' })).toBeInTheDocument()
+  })
+
+  it('rostro ya borrado (404): lo dice sin romper el detalle', async () => {
+    http.get.mockImplementation(
+      routeGet([
+        [`/pedestrian-passages/${ID}`, () => makePassage({ hasFace: true })],
+        [/\/face$/, () => axiosError(404, 'No existe')],
+        IMAGE_ROUTE,
+      ]),
+    )
+    renderDetail()
+
+    const section = await screen.findByRole('region', { name: 'Mejor captura del rostro' })
+    expect(await within(section).findByText(/El recorte ya no está disponible/)).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Entró' })).toBeInTheDocument()
   })
 
   it('el botón cerrar avisa a quien lo abrió', async () => {
