@@ -1,4 +1,4 @@
-import { CheckCircleIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline'
+import { ExclamationTriangleIcon } from '@heroicons/react/24/outline'
 import clsx from 'clsx'
 import type { ComponentType, ReactNode, SVGProps } from 'react'
 import { SECONDARY_BUTTON } from '@/components/visits/visitButtonStyles'
@@ -43,21 +43,6 @@ export function EmptyState({ icon: EmptyIcon, title, children }: { icon: Icon; t
       </span>
       <p className="text-[15px] font-semibold text-fg">{title}</p>
       {children ? <div className="max-w-sm text-sm leading-snug text-fg-muted">{children}</div> : null}
-    </div>
-  )
-}
-
-/** Confirmación breve tras una acción lograda. */
-export function SuccessNote({ title, children }: { title: string; children?: ReactNode }) {
-  return (
-    <div role="status" className="flex items-start gap-3 rounded-2xl bg-success/10 p-3.5">
-      <span aria-hidden="true" className="flex size-9 shrink-0 items-center justify-center rounded-full bg-success/14 text-success">
-        <CheckCircleIcon className="size-5" />
-      </span>
-      <div className="flex min-w-0 flex-col gap-0.5">
-        <p className="text-[15px] font-semibold text-fg">{title}</p>
-        {children ? <p className="text-sm leading-snug text-fg-muted">{children}</p> : null}
-      </div>
     </div>
   )
 }

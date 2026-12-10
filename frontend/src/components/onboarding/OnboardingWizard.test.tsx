@@ -529,7 +529,9 @@ describe('Paso del hogar', () => {
     await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('Ya se enviaron 3 correos a esta cuenta hoy.'))
 
     await user.click(screen.getByRole('button', { name: 'Reenviar el correo a Pedro' }))
-    await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Le enviamos de nuevo el correo a Pedro.'))
+    // Dentro del asistente el éxito se confirma en la fila, sin aviso flotante.
+    expect(await screen.findByText('Correo reenviado')).toBeInTheDocument()
+    expect(toastMock.success).not.toHaveBeenCalled()
     expect(familyApi.resendFamilyMemberActivation).toHaveBeenCalledWith('otro')
   })
 

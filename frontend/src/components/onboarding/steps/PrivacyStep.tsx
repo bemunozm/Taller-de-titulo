@@ -1,6 +1,6 @@
-import { ArrowTopRightOnSquareIcon, ShieldCheckIcon } from '@heroicons/react/24/outline'
+import { ArrowTopRightOnSquareIcon, CheckBadgeIcon, DocumentTextIcon, KeyIcon, ShieldCheckIcon, UsersIcon } from '@heroicons/react/24/outline'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useId, useState, type ReactNode } from 'react'
+import { useId, useState, type ComponentType, type ReactNode, type SVGProps } from 'react'
 import { acceptPrivacyPolicy } from '@/api/AuthAPI'
 import { StepScaffold } from '@/components/onboarding/OnboardingFrame'
 import type { OnboardingStepScreenProps } from '@/components/onboarding/onboardingStepProps'
@@ -14,24 +14,29 @@ import {
 } from '@/helpers/privacyPolicy'
 import type { User } from '@/types/index'
 
-const SUMMARY: ReadonlyArray<{ title: string; body: ReactNode }> = [
+const SUMMARY: ReadonlyArray<{ title: string; body: ReactNode; icon: ComponentType<SVGProps<SVGSVGElement>> }> = [
   {
+    icon: DocumentTextIcon,
     title: 'Qué datos usamos',
     body: `Tu nombre, RUT, correo y teléfono; las patentes de tus vehículos; las visitas que registras; y las imágenes de las cámaras del acceso, que se borran a los ${RETENTION_DAYS.images} días.`,
   },
   {
+    icon: CheckBadgeIcon,
     title: 'Para qué los usamos',
     body: 'Para abrir el portón a quien corresponde, avisarte cuando llega una visita y cuidar la seguridad del condominio. No los usamos para publicidad ni para fines distintos de los que describe la política.',
   },
   {
+    icon: UsersIcon,
     title: 'Quiénes más los procesan',
     body: 'Algunos datos los procesan proveedores que nos prestan servicio: almacenamiento de imágenes, correo, alojamiento y OpenAI (voz y análisis de imágenes). Algunos están fuera de Chile. La política los detalla uno por uno.',
   },
   {
+    icon: ShieldCheckIcon,
     title: 'Lo que no hacemos',
     body: 'No usamos reconocimiento facial ni de voz para identificarte.',
   },
   {
+    icon: KeyIcon,
     title: 'Tus derechos',
     body: 'Puedes pedir ver, corregir o borrar tus datos, y descargarlos, cuando quieras desde Mi perfil, en “Privacidad y mis datos”.',
   },
@@ -99,12 +104,33 @@ export function PrivacyStep({ user, onNext, onBack }: OnboardingStepScreenProps)
       lead="Antes de seguir, esto es lo que hacemos con tus datos. Es un resumen: la política completa está disponible."
       primary={{ label: 'Aceptar y continuar', onClick: advance, disabled: !checked, pending: accept.isPending, pendingLabel: 'Registrando…' }}
       onBack={onBack}
+      footerTop={
+        <div className="flex flex-col gap-1">
+          <label htmlFor={checkboxId} className="flex min-h-11 cursor-pointer items-center gap-3">
+            <input
+              id={checkboxId}
+              type="checkbox"
+              checked={checked}
+              disabled={alreadyAccepted || accept.isPending}
+              onChange={(event) => setChecked(event.target.checked)}
+              className="size-5 shrink-0 accent-(--color-brand)"
+            />
+            <span className="text-[15px] leading-snug font-medium text-fg">He leído y acepto la política de privacidad</span>
+          </label>
+          {acceptedOn ? <p className="pl-8 text-xs text-fg-muted">Ya la aceptaste el {acceptedOn}.</p> : null}
+        </div>
+      }
     >
-      <dl className="flex flex-col divide-y divide-hairline overflow-hidden rounded-2xl border border-border bg-surface">
-        {SUMMARY.map(({ title, body }) => (
-          <div key={title} className="flex flex-col gap-1 p-4">
-            <dt className="text-[13px] font-semibold text-fg">{title}</dt>
-            <dd className="text-sm leading-relaxed text-fg-muted">{body}</dd>
+      <dl className="flex flex-col divide-y divide-hairline">
+        {SUMMARY.map(({ title, body, icon: SummaryIcon }) => (
+          <div key={title} className="flex items-start gap-3.5 py-4 first:pt-0 last:pb-0">
+            <span aria-hidden="true" className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-surface-2 text-fg-muted">
+              <SummaryIcon className="size-[18px]" />
+            </span>
+            <div className="flex min-w-0 flex-col gap-1">
+              <dt className="text-[15px] font-semibold text-fg">{title}</dt>
+              <dd className="text-sm leading-relaxed text-fg-muted">{body}</dd>
+            </div>
           </div>
         ))}
       </dl>
@@ -124,21 +150,6 @@ export function PrivacyStep({ user, onNext, onBack }: OnboardingStepScreenProps)
           ? `Versión ${version}, vigente desde el ${PRIVACY_POLICY_EFFECTIVE_DATE_LABEL}.`
           : `Versión ${version}.`}
       </p>
-
-      <div className="flex flex-col gap-2 rounded-2xl bg-selected p-4">
-        <label htmlFor={checkboxId} className="flex min-h-11 cursor-pointer items-start gap-3">
-          <input
-            id={checkboxId}
-            type="checkbox"
-            checked={checked}
-            disabled={alreadyAccepted || accept.isPending}
-            onChange={(event) => setChecked(event.target.checked)}
-            className="mt-0.5 size-5 shrink-0 accent-(--color-brand)"
-          />
-          <span className="text-[15px] leading-snug font-medium text-fg">He leído y acepto la política de privacidad</span>
-        </label>
-        {acceptedOn ? <p className="pl-8 text-xs text-fg-muted">Ya la aceptaste el {acceptedOn}.</p> : null}
-      </div>
 
       {accept.isError ? (
         <p role="alert" className="text-sm font-medium text-danger">

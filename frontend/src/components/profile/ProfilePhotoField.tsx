@@ -1,4 +1,4 @@
-import { CameraIcon, TrashIcon } from '@heroicons/react/24/outline'
+import { CameraIcon, PhotoIcon, TrashIcon } from '@heroicons/react/24/outline'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
 import { useId } from 'react'
@@ -7,6 +7,7 @@ import { deleteProfilePicture, uploadProfilePicture } from '@/api/AuthAPI'
 import { CameraCapture } from '@/components/media/CameraCapture'
 import { ProfileAvatar } from '@/components/profile/ProfileAvatar'
 import { Button } from '@/components/ui/Button'
+import { DANGER_TEXT_BUTTON, SECONDARY_BUTTON } from '@/components/visits/visitButtonStyles'
 import { mediaQueryKey, profilePicturePath } from '@/helpers/mediaPaths'
 import { useCameraCapture } from '@/hooks/useCameraCapture'
 
@@ -15,8 +16,11 @@ const MAX_SIZE_BYTES = 5 * 1024 * 1024
 
 interface ProfilePhotoFieldProps {
   user: { id: string; name: string; hasProfilePicture?: boolean | null }
-  /** `row`: avatar a la izquierda (Mi perfil). `centered`: avatar grande arriba (configuración inicial). */
-  layout?: 'row' | 'centered'
+  /**
+   * `row`: avatar a la izquierda (Mi perfil). `centered`: avatar grande arriba. `compact`: fila con botones del
+   * rediseño (asistente de bienvenida).
+   */
+  layout?: 'row' | 'centered' | 'compact'
   /** Id del input de archivo; por defecto el de Mi perfil. */
   inputId?: string
 }
@@ -98,6 +102,53 @@ export function ProfilePhotoField({ user, layout = 'row', inputId = 'profile-pic
 
   const busy = uploadMutation.isPending || deleteMutation.isPending
   const centered = layout === 'centered'
+
+  // Presentación del asistente: avatar al lado y acciones en el estilo del rediseño. Misma lógica de arriba.
+  if (layout === 'compact') {
+    return (
+      <div className="flex items-center gap-4">
+        <div className="relative shrink-0">
+          <ProfileAvatar user={user} alt="Foto de perfil" className="size-20 bg-selected text-accent ring-0" />
+          {uploadMutation.isPending && (
+            <div className="absolute inset-0 flex items-center justify-center rounded-full bg-black/50">
+              <div className="size-7 animate-spin rounded-full border-b-2 border-white" />
+            </div>
+          )}
+        </div>
+        <div className="flex min-w-0 flex-1 flex-col gap-2">
+          <CameraCapture camera={camera} title="Tomar foto" />
+          <input
+            id={inputId}
+            type="file"
+            accept="image/jpeg,image/png,image/jpg,image/webp"
+            onChange={handleImageChange}
+            className="hidden"
+            disabled={uploadMutation.isPending}
+            aria-describedby={hintId}
+          />
+          <div className="flex flex-wrap gap-2">
+            <button type="button" disabled={busy} onClick={camera.open} className={clsx(SECONDARY_BUTTON, 'px-3.5')}>
+              <CameraIcon aria-hidden="true" className="size-4" />
+              Tomar foto
+            </button>
+            <button type="button" disabled={busy} onClick={handleButtonClick} className={clsx(SECONDARY_BUTTON, 'px-3.5')}>
+              <PhotoIcon aria-hidden="true" className="size-4" />
+              {uploadMutation.isPending ? 'Subiendo...' : 'Subir'}
+            </button>
+            {user.hasProfilePicture === true && (
+              <button type="button" disabled={busy} onClick={handleDeletePhoto} className={clsx(DANGER_TEXT_BUTTON, 'px-3')}>
+                <TrashIcon aria-hidden="true" className="size-4" />
+                {deleteMutation.isPending ? 'Quitando...' : 'Quitar'}
+              </button>
+            )}
+          </div>
+          <p id={hintId} className="text-xs leading-snug text-fg-muted">
+            JPG, PNG o WEBP, hasta 5 MB. Es opcional.
+          </p>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div

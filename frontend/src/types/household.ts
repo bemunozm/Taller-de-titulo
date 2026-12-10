@@ -134,14 +134,23 @@ export function parseHousehold(data: unknown): Household | null {
 
 /** "Casa 12" / "Depto 304": lo que se pueda leer de la unidad, o `null`. */
 export function householdUnitLabel(unit: unknown): string | null {
-  if (typeof unit === 'string') return unit.trim() === '' ? null : unit.trim()
+  const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
+  if (typeof unit === 'string') return houseLabel(unit.trim(), '', '') || null
   if (typeof unit !== 'object' || unit === null) return null
-  const { identifier, number, type } = unit as Record<string, unknown>
-  if (typeof identifier === 'string' && identifier.trim() !== '') return identifier.trim()
-  if (typeof number === 'string' && number.trim() !== '') {
-    return [typeof type === 'string' ? type.trim() : '', number.trim()].filter(Boolean).join(' ')
-  }
+  const { identifier, number, type, block } = unit as Record<string, unknown>
+  if (text(identifier) !== '') return houseLabel(text(identifier), text(type), text(block))
+  if (text(number) !== '') return [text(type), text(number)].filter(Boolean).join(' ')
   return null
+}
+
+/**
+ * Misma regla que Familias (`familyUnitLabel`): una casa sin bloque se dice "Casa 14" y el resto, su identificador
+ * ("A-101"). `GET /families/mine` solo trae el identificador (sin tipo): uno puramente numérico es una casa.
+ */
+function houseLabel(identifier: string, type: string, block: string): string {
+  if (identifier === '' || /^casa\b/i.test(identifier)) return identifier
+  const isHouse = type !== '' ? type.toLowerCase() === 'casa' && block === '' : /^\d+$/.test(identifier)
+  return isHouse ? `Casa ${identifier}` : identifier
 }
 
 /** Cuerpo de `POST /families/mine/invitations`. */

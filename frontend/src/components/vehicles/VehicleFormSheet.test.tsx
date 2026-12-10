@@ -51,13 +51,13 @@ const OWNER: UserSummary = {
 const CREATE: VehicleFormTarget = { mode: 'create' }
 const SAVED = makeVehicle({ id: '99999999-9999-4999-8999-999999999999', plate: 'ABCD12' })
 
-function renderSheet(target: VehicleFormTarget = CREATE, role: VehicleRoleKey = 'admin') {
+function renderSheet(target: VehicleFormTarget = CREATE, role: VehicleRoleKey = 'admin', successFeedback?: 'toast' | 'none') {
   roleState.role = role
   const onClose = vi.fn()
   const onSaved = vi.fn()
   const onViewExisting = vi.fn()
   const result = renderWithProviders(
-    <VehicleFormSheet target={target} onClose={onClose} onSaved={onSaved} onViewExisting={onViewExisting} />,
+    <VehicleFormSheet target={target} onClose={onClose} onSaved={onSaved} onViewExisting={onViewExisting} successFeedback={successFeedback} />,
   )
   return { ...result, onClose, onSaved, onViewExisting }
 }
@@ -154,6 +154,17 @@ describe('VehicleFormSheet: crear', () => {
     })
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith(SAVED, 'create'))
     expect(toastMock.success).toHaveBeenCalledWith('Vehículo registrado')
+  })
+
+  it('con successFeedback="none" (asistente de bienvenida) guarda y entrega el vehículo sin aviso flotante', async () => {
+    const user = userEvent.setup()
+    const { onSaved } = renderSheet(CREATE, 'admin', 'none')
+
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(SAVED, 'create'))
+    expect(toastMock.success).not.toHaveBeenCalled()
   })
 
   it('sin elegir tipo ni propietario: no envía "" (el backend respondería 400) ni año NaN', async () => {

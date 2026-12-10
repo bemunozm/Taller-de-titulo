@@ -71,10 +71,10 @@ function makeVisit(overrides: Partial<Visit> = {}): Visit {
 
 const CREATE: VisitFormTarget = { mode: 'create' }
 
-function renderSheet(target: VisitFormTarget = CREATE) {
+function renderSheet(target: VisitFormTarget = CREATE, successFeedback?: 'toast' | 'none') {
   const onClose = vi.fn()
   const onSaved = vi.fn()
-  const result = renderWithProviders(<VisitFormSheet target={target} onClose={onClose} onSaved={onSaved} />)
+  const result = renderWithProviders(<VisitFormSheet target={target} onClose={onClose} onSaved={onSaved} successFeedback={successFeedback} />)
   return { ...result, onClose, onSaved }
 }
 
@@ -138,6 +138,17 @@ describe('VisitFormSheet: crear', () => {
       validUntil: new Date(2026, 11, 5, 22, 0).toISOString(),
     })
     expect(userApi.getUserOptions).not.toHaveBeenCalled()
+  })
+
+  it('con successFeedback="none" (asistente de bienvenida) entrega la visita sin aviso flotante', async () => {
+    const user = userEvent.setup()
+    const { onSaved } = renderSheet(CREATE, 'none')
+
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
+    expect(toastMock.success).not.toHaveBeenCalled()
   })
 
   it('al guardar avisa, entrega la visita creada y refresca la lista', async () => {

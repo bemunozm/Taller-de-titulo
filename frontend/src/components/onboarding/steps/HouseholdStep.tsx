@@ -2,6 +2,7 @@ import { HomeIcon, UserPlusIcon } from '@heroicons/react/24/outline'
 import { useState } from 'react'
 import { HouseholdInvitationsList } from '@/components/onboarding/HouseholdInvitationsList'
 import { HouseholdMembersList } from '@/components/onboarding/HouseholdMembersList'
+import { InlineConfirm } from '@/components/onboarding/InlineConfirm'
 import { InviteMemberSheet } from '@/components/onboarding/InviteMemberSheet'
 import { StepScaffold } from '@/components/onboarding/OnboardingFrame'
 import { EmptyState, ListSkeleton, LoadError } from '@/components/onboarding/OnboardingParts'
@@ -13,6 +14,7 @@ import { householdUnitLabel } from '@/types/household'
 
 export function HouseholdStep({ user, onNext, onBack, onSkip }: OnboardingStepScreenProps) {
   const [inviteOpen, setInviteOpen] = useState(false)
+  const [sentTo, setSentTo] = useState<string | null>(null)
   const household = useMyHousehold()
   const data = household.data
   const isHead = user.isHouseholdHead === true
@@ -27,7 +29,11 @@ export function HouseholdStep({ user, onNext, onBack, onSkip }: OnboardingStepSc
 
   const headMember = data?.members.find((member) => member.isHead || member.id === data.headUserId)
 
-  const openInvite = () => setInviteOpen(true)
+  // Otra acción (invitar de nuevo) borra la confirmación anterior.
+  const openInvite = () => {
+    setSentTo(null)
+    setInviteOpen(true)
+  }
   const primary =
     canInvite && !invitedSomeone
       ? { label: 'Invitar a un familiar', onClick: openInvite }
@@ -57,19 +63,18 @@ export function HouseholdStep({ user, onNext, onBack, onSkip }: OnboardingStepSc
           </EmptyState>
         ) : (
           <div className="flex flex-col gap-4">
-            <div className="flex items-baseline justify-between gap-3">
-              <div className="flex min-w-0 flex-col">
-                <p className="truncate text-[17px] font-semibold text-fg">{data.name || 'Tu hogar'}</p>
-                {unit ? <p className="text-sm text-fg-muted">{unit}</p> : null}
-              </div>
-              <p className="shrink-0 text-[13px] text-fg-muted">{describeHouseholdSize(data.currentMembers, data.maxMembers)}</p>
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <p className="truncate text-[17px] font-semibold text-fg">{unit ? `${data.name || 'Tu hogar'} · ${unit}` : data.name || 'Tu hogar'}</p>
+              <p className="text-[13px] text-fg-muted">{describeHouseholdSize(data.currentMembers, data.maxMembers)}</p>
             </div>
 
-            <HouseholdMembersList members={data.members} viewerId={user.id} canResend={isHead} />
+            <InlineConfirm message={sentTo ? `Solicitud enviada a ${sentTo}` : null} />
+
+            <HouseholdMembersList members={data.members} viewerId={user.id} canResend={isHead} successFeedback="none" />
 
             {isHead ? (
               <>
-                <HouseholdInvitationsList invitations={data.invitations} canCancel={isHead} />
+                <HouseholdInvitationsList invitations={data.invitations} canCancel={isHead} successFeedback="none" />
                 {full ? (
                   <p role="status" className="rounded-xl bg-surface-2 px-3.5 py-3 text-sm text-fg-muted">
                     Tu hogar ya llegó al máximo de {data.maxMembers} personas, contando las solicitudes pendientes. Si necesitas sumar a alguien más, pídeselo a la administración.
@@ -96,7 +101,7 @@ export function HouseholdStep({ user, onNext, onBack, onSkip }: OnboardingStepSc
         )}
       </StepScaffold>
 
-      <InviteMemberSheet open={inviteOpen} onClose={() => setInviteOpen(false)} />
+      <InviteMemberSheet open={inviteOpen} onClose={() => setInviteOpen(false)} onSent={setSentTo} />
     </>
   )
 }

@@ -95,6 +95,7 @@ export function makeAdminInvitation(overrides: Partial<AdminInvitation> = {}): A
     decidedBy: null,
     rejectionReason: null,
     createdUserId: null,
+    household: null,
     ...overrides,
   }
 }

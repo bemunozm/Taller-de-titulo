@@ -1,7 +1,7 @@
 import * as Headless from '@headlessui/react'
 import { XMarkIcon } from '@heroicons/react/24/outline'
 import clsx from 'clsx'
-import { createContext, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useMemo, useRef, type ReactNode, type Ref } from 'react'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
 import { SHEET_BODY_ATTRIBUTE, useSheetDrag } from '@/hooks/useSheetDrag'
 import { useVisualViewportBox } from '@/hooks/useVisualViewportBox'
@@ -222,6 +222,8 @@ interface BottomSheetHeaderProps {
   description?: ReactNode
   /** El título solo para lectores de pantalla (el contenido ya se explica solo). */
   hideTitle?: boolean
+  /** Para enfocar el título por código (queda con `tabIndex={-1}`), p. ej. al llegar a una vista de éxito. */
+  titleRef?: Ref<HTMLHeadingElement>
   /** Botón de cerrar a la derecha. Desactívalo si el cuerpo ya trae su propio "Cancelar" o "Listo". */
   showClose?: boolean
   /** Nombre accesible del botón de cerrar. */
@@ -234,6 +236,7 @@ export function BottomSheetHeader({
   title,
   description,
   hideTitle = false,
+  titleRef,
   showClose = true,
   closeLabel = 'Cerrar',
   className,
@@ -258,7 +261,10 @@ export function BottomSheetHeader({
     >
       <div className={clsx('flex min-w-0 flex-1 flex-col gap-1', !hasVisibleText && 'sr-only')}>
         <Headless.DialogTitle
+          ref={titleRef}
+          tabIndex={titleRef ? -1 : undefined}
           className={clsx(
+            titleRef && 'outline-none',
             hideTitle
               ? 'sr-only'
               : clsx('font-semibold text-fg', spacious && isDesktop ? 'text-[22px] tracking-[-0.01em]' : 'text-xl'),

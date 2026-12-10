@@ -35,7 +35,7 @@ export function DeviceStep({ user, onNext, onBack, onSkip }: OnboardingStepScree
       onBack={onBack}
       onSkip={noticesPending ? leave(onSkip) : null}
     >
-      <div className="flex flex-col gap-4">
+      <div className="flex flex-col divide-y divide-hairline overflow-hidden rounded-2xl border border-hairline bg-surface shadow-card">
         <InstallBlock />
         <NotificationsBlock channel={channel} isHouseholdHead={user.isHouseholdHead === true} />
         <CameraBlock />

@@ -48,6 +48,8 @@ interface VisitFormSheetProps {
   onClose: () => void
   /** Se llama con la visita ya guardada. El formulario no se cierra solo: lo decide quien lo abre. */
   onSaved: (visit: Visit, mode: VisitFormMode) => void
+  /** `none`: no muestra el aviso flotante de éxito (el asistente de bienvenida confirma en el lugar). */
+  successFeedback?: 'toast' | 'none'
 }
 
 const DATE_PRESETS: ReadonlyArray<{ value: DatePreset; label: string }> = [
@@ -83,7 +85,7 @@ const TITLES: Record<VisitFormMode, string> = {
  * máximo 92dvh, scroll solo en el cuerpo) con el botón fijo abajo. Escritorio:
  * diálogo de dos columnas con la vista previa viva del pase a la derecha.
  */
-export function VisitFormSheet({ target, onClose, onSaved }: VisitFormSheetProps) {
+export function VisitFormSheet({ target, onClose, onSaved, successFeedback = 'toast' }: VisitFormSheetProps) {
   // El último destino se conserva mientras la hoja se cierra; cada apertura monta un formulario nuevo.
   const [shown, setShown] = useState<{ target: VisitFormTarget; key: number } | null>(null)
   if (target && target !== shown?.target) {
@@ -112,6 +114,7 @@ export function VisitFormSheet({ target, onClose, onSaved }: VisitFormSheetProps
           onSavingChange={setSaving}
           onClose={onClose}
           onSaved={onSaved}
+          successFeedback={successFeedback}
         />
       ) : null}
     </BottomSheet>
@@ -125,9 +128,10 @@ interface VisitFormBodyProps {
   onSavingChange: (saving: boolean) => void
   onClose: () => void
   onSaved: (visit: Visit, mode: VisitFormMode) => void
+  successFeedback: 'toast' | 'none'
 }
 
-function VisitFormBody({ target, savingRef, onSavingChange, onClose, onSaved }: VisitFormBodyProps) {
+function VisitFormBody({ target, savingRef, onSavingChange, onClose, onSaved, successFeedback }: VisitFormBodyProps) {
   const idPrefix = useId()
   const fieldId = (name: string) => `${idPrefix}-${name}`
   const queryClient = useQueryClient()
@@ -204,7 +208,7 @@ function VisitFormBody({ target, savingRef, onSavingChange, onClose, onSaved }: 
         ? updateVisit({ id: editedVisit.id, formData: payload })
         : createVisit(payload as CreateVisitFormData),
     onSuccess: (visit) => {
-      toast.success(isEditing ? 'Cambios guardados' : 'Visita creada')
+      if (successFeedback === 'toast') toast.success(isEditing ? 'Cambios guardados' : 'Visita creada')
       onSaved(visit, mode)
     },
     onError: (error: Error) => {

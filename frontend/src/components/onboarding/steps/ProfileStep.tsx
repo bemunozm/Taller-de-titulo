@@ -87,7 +87,7 @@ export function ProfileStep({ user, onNext, onBack, onSkip }: OnboardingStepScre
       onBack={onBack}
       onSkip={onSkip}
     >
-      <ProfilePhotoField user={user} layout="centered" inputId="onboarding-profile-picture-input" />
+      <ProfilePhotoField user={user} layout="compact" inputId="onboarding-profile-picture-input" />
 
       <form onSubmit={(event) => void submit(event)} noValidate aria-label="Tus datos" className="flex flex-col gap-5">
         <FormField id={nameId} label="Nombre completo" error={errors.name?.message}>

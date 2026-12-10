@@ -3,12 +3,14 @@ import { TruckIcon } from '@heroicons/react/24/outline'
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { getVehicles } from '@/api/VehicleAPI'
+import { InlineConfirm } from '@/components/onboarding/InlineConfirm'
 import { EmptyState, ListSkeleton, LoadError } from '@/components/onboarding/OnboardingParts'
 import { StepScaffold } from '@/components/onboarding/OnboardingFrame'
 import type { OnboardingStepScreenProps } from '@/components/onboarding/onboardingStepProps'
+import { StepList, StepRow } from '@/components/onboarding/StepRow'
 import { VehicleFormSheet, type VehicleFormTarget } from '@/components/vehicles/VehicleFormSheet'
 import { LicensePlate } from '@/components/visits/LicensePlate'
-import { TEXT_BUTTON } from '@/components/visits/visitButtonStyles'
+import { SECONDARY_BUTTON } from '@/components/visits/visitButtonStyles'
 import type { Vehicle } from '@/types/index'
 
 const CREATE_TARGET: VehicleFormTarget = { mode: 'create' }
@@ -19,11 +21,17 @@ function describeVehicle(vehicle: Vehicle): string {
 
 export function VehiclesStep({ onNext, onBack, onSkip }: OnboardingStepScreenProps) {
   const [target, setTarget] = useState<VehicleFormTarget | null>(null)
+  // El vehículo que se acaba de registrar: se confirma en el lugar (sin aviso flotante) y su fila se resalta.
+  const [justAddedId, setJustAddedId] = useState<string | null>(null)
   const vehicles = useQuery({ queryKey: ['vehicles'], queryFn: getVehicles })
   const list = vehicles.data ?? []
   const hasVehicles = list.length > 0
 
-  const openForm = () => setTarget(CREATE_TARGET)
+  // Otra acción (abrir el formulario de nuevo) borra la confirmación anterior.
+  const openForm = () => {
+    setJustAddedId(null)
+    setTarget(CREATE_TARGET)
+  }
 
   return (
     <>
@@ -35,26 +43,29 @@ export function VehiclesStep({ onNext, onBack, onSkip }: OnboardingStepScreenPro
         onBack={onBack}
         onSkip={hasVehicles ? null : onSkip}
       >
+        <InlineConfirm message={justAddedId ? 'Vehículo registrado' : null} className="-mb-3" />
         {vehicles.isLoading ? (
           <ListSkeleton label="Cargando tus vehículos" />
         ) : vehicles.isError ? (
           <LoadError message="No pudimos cargar tus vehículos." onRetry={() => void vehicles.refetch()} />
         ) : hasVehicles ? (
           <div className="flex flex-col gap-3">
-            <ul aria-label="Tus vehículos" className="flex flex-col gap-2.5">
+            <StepList label="Tus vehículos">
               {list.map((vehicle) => {
                 const detail = describeVehicle(vehicle)
+                const added = vehicle.id === justAddedId
                 return (
-                  <li key={vehicle.id} className="flex items-center gap-4 rounded-2xl border border-border bg-surface p-4">
-                    <LicensePlate plate={vehicle.plate} />
-                    <span className="min-w-0 flex-1 truncate text-sm text-fg-muted" title={detail}>
-                      {detail || 'Sin más datos'}
-                    </span>
-                  </li>
+                  <StepRow
+                    key={vehicle.id}
+                    leading={<LicensePlate plate={vehicle.plate} />}
+                    title={<span className="block truncate">{detail || 'Sin más datos'}</span>}
+                    detail={added ? 'Recién agregado' : undefined}
+                    highlighted={added}
+                  />
                 )
               })}
-            </ul>
-            <button type="button" onClick={openForm} className={`${TEXT_BUTTON} self-start`}>
+            </StepList>
+            <button type="button" onClick={openForm} className={`${SECONDARY_BUTTON} self-start`}>
               <PlusIcon aria-hidden="true" className="size-4" />
               Agregar otro vehículo
             </button>
@@ -68,9 +79,11 @@ export function VehiclesStep({ onNext, onBack, onSkip }: OnboardingStepScreenPro
 
       <VehicleFormSheet
         target={target}
+        successFeedback="none"
         onClose={() => setTarget(null)}
-        onSaved={() => {
+        onSaved={(vehicle) => {
           setTarget(null)
+          setJustAddedId(vehicle.id)
         }}
       />
     </>

@@ -1,4 +1,4 @@
-import { CheckCircleIcon, ClockIcon, MinusCircleIcon, RocketLaunchIcon } from '@heroicons/react/24/outline'
+import { CheckBadgeIcon, CheckIcon, ClockIcon, MinusIcon } from '@heroicons/react/24/outline'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
 import { useNavigate } from 'react-router-dom'
@@ -8,6 +8,8 @@ import { getVehicles } from '@/api/VehicleAPI'
 import { getVisits } from '@/api/VisitAPI'
 import { StepScaffold } from '@/components/onboarding/OnboardingFrame'
 import { ListSkeleton } from '@/components/onboarding/OnboardingParts'
+import { StepList, StepRow } from '@/components/onboarding/StepRow'
+import { SECONDARY_BUTTON } from '@/components/visits/visitButtonStyles'
 import type { OnboardingStepScreenProps } from '@/components/onboarding/onboardingStepProps'
 import { getApiErrorStatus } from '@/helpers/httpErrors'
 import { RESIDENT_DASHBOARD_PATH } from '@/helpers/homePath'
@@ -60,7 +62,7 @@ export function DoneStep({ user, onBack, goToStep }: OnboardingStepScreenProps) 
 
   return (
     <StepScaffold
-      icon={RocketLaunchIcon}
+      icon={CheckBadgeIcon}
       title={pending.length === 0 ? 'Todo listo' : 'Casi listo'}
       lead={
         pending.length === 0
@@ -73,35 +75,46 @@ export function DoneStep({ user, onBack, goToStep }: OnboardingStepScreenProps) 
       {loading ? (
         <ListSkeleton label="Revisando tu configuración" rows={6} />
       ) : (
-        <ul aria-label="Resumen de tu configuración" className="flex flex-col divide-y divide-hairline overflow-hidden rounded-2xl border border-border bg-surface">
+        <StepList label="Resumen de tu configuración">
           {rows.map((row) => {
-            const StatusIcon = row.unavailable ? MinusCircleIcon : row.done ? CheckCircleIcon : ClockIcon
+            const StatusIcon = row.unavailable ? MinusIcon : row.done ? CheckIcon : ClockIcon
             return (
-              <li key={row.id} className="flex items-start gap-3.5 p-4">
-                <span aria-hidden="true" className={clsx('mt-0.5 flex size-6 shrink-0 items-center justify-center', row.unavailable ? 'text-fg-muted' : row.done ? 'text-success' : 'text-warning')}>
-                  <StatusIcon className="size-6" />
-                </span>
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <p className="text-[15px] font-semibold text-fg">
+              <StepRow
+                key={row.id}
+                leading={
+                  <span
+                    aria-hidden="true"
+                    className={clsx(
+                      'flex size-9 shrink-0 items-center justify-center rounded-full',
+                      row.unavailable ? 'bg-surface-2 text-fg-muted' : row.done ? 'bg-success/15 text-success' : 'bg-warning/15 text-warning',
+                    )}
+                  >
+                    <StatusIcon className="size-[18px]" />
+                  </span>
+                }
+                title={
+                  <>
                     {row.label}
                     <span className="sr-only">{row.unavailable ? ' (no disponible)' : row.done ? ' (listo)' : ' (pendiente)'}</span>
-                  </p>
-                  <p className="text-sm leading-snug text-fg-muted">{row.detail}</p>
-                </div>
-                {!row.done && row.fixStep ? (
-                  <button
-                    type="button"
-                    onClick={() => goToStep(row.fixStep as NonNullable<typeof row.fixStep>)}
-                    aria-label={`Completar: ${row.label}`}
-                    className="min-h-11 shrink-0 rounded-lg px-2 text-[13px] font-semibold text-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-                  >
-                    Completar
-                  </button>
-                ) : null}
-              </li>
+                  </>
+                }
+                detail={row.detail}
+                trailing={
+                  !row.done && row.fixStep ? (
+                    <button
+                      type="button"
+                      onClick={() => goToStep(row.fixStep as NonNullable<typeof row.fixStep>)}
+                      aria-label={`Completar: ${row.label}`}
+                      className={clsx(SECONDARY_BUTTON, 'px-3.5')}
+                    >
+                      Completar
+                    </button>
+                  ) : undefined
+                }
+              />
             )
           })}
-        </ul>
+        </StepList>
       )}
 
       {finish.isError ? (

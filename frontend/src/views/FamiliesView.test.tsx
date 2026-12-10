@@ -511,8 +511,8 @@ describe('FamiliesView: sección "Solicitudes" (aprobar invitaciones de los titu
 
     await user.click(await screen.findByRole('button', { name: 'Solicitudes, 2 pendientes' }))
 
-    expect(await screen.findByRole('list', { name: 'Solicitudes para sumar a un familiar' })).toBeInTheDocument()
-    expect(screen.getByText('Pedro Rojas')).toBeInTheDocument()
+    const requests = await screen.findByRole('list', { name: 'Solicitudes para sumar a un familiar' })
+    expect(within(requests).getByText('Pedro Rojas')).toBeInTheDocument()
     expect(screen.getByTestId('url')).toHaveTextContent('?section=requests')
     expect(screen.queryByRole('searchbox')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Nueva familia' })).not.toBeInTheDocument()
@@ -522,7 +522,8 @@ describe('FamiliesView: sección "Solicitudes" (aprobar invitaciones de los titu
   it('el enlace de la notificación (?invitation=<id>) abre la sección con esa solicitud destacada', async () => {
     renderView('?invitation=inv-2')
 
-    const row = (await screen.findByText('Luz Rojas')).closest('li') as HTMLElement
+    const requests = await screen.findByRole('list', { name: 'Solicitudes para sumar a un familiar' })
+    const row = within(requests).getByText('Luz Rojas').closest('li') as HTMLElement
     expect(row).toHaveAttribute('aria-current', 'true')
     expect(screen.getByRole('button', { name: /Solicitudes/ })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.queryByRole('list', { name: 'Familias' })).not.toBeInTheDocument()
@@ -531,7 +532,7 @@ describe('FamiliesView: sección "Solicitudes" (aprobar invitaciones de los titu
   it('volver a "Familias" limpia la sección y la solicitud destacada de la URL', async () => {
     const user = userEvent.setup()
     renderView('?invitation=inv-2')
-    await screen.findByText('Luz Rojas')
+    await screen.findByRole('list', { name: 'Solicitudes para sumar a un familiar' })
 
     await user.click(screen.getByRole('button', { name: 'Familias' }))
 
@@ -543,7 +544,7 @@ describe('FamiliesView: sección "Solicitudes" (aprobar invitaciones de los titu
   it('el filtro por estado queda en la URL ("inv") y vuelve a pedir al servidor', async () => {
     const user = userEvent.setup()
     renderView('?section=requests')
-    await screen.findByText('Pedro Rojas')
+    await screen.findByRole('list', { name: 'Solicitudes para sumar a un familiar' })
 
     await user.click(screen.getByRole('button', { name: 'Aprobadas' }))
 

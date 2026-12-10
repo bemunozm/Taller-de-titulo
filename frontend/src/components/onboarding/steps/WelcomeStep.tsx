@@ -2,6 +2,7 @@ import { HandRaisedIcon, QrCodeIcon, SparklesIcon, TruckIcon } from '@heroicons/
 import type { ComponentType, SVGProps } from 'react'
 import { StepScaffold } from '@/components/onboarding/OnboardingFrame'
 import type { OnboardingStepScreenProps } from '@/components/onboarding/onboardingStepProps'
+import { StepList, StepRow } from '@/components/onboarding/StepRow'
 
 type Icon = ComponentType<SVGProps<SVGSVGElement>>
 
@@ -34,19 +35,11 @@ export function WelcomeStep({ user, onNext }: OnboardingStepScreenProps) {
       primary={{ label: 'Comenzar', onClick: onNext }}
       onBack={null}
     >
-      <ul className="flex flex-col gap-3" aria-label="Lo que podrás hacer con Vigilia">
-        {FEATURES.map(({ icon: FeatureIcon, title, detail }) => (
-          <li key={title} className="flex items-start gap-4 rounded-2xl border border-border bg-surface p-4">
-            <span aria-hidden="true" className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-selected text-accent">
-              <FeatureIcon className="size-5" />
-            </span>
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <p className="text-[15px] font-semibold text-fg">{title}</p>
-              <p className="text-sm leading-snug text-fg-muted">{detail}</p>
-            </div>
-          </li>
+      <StepList label="Lo que podrás hacer con Vigilia">
+        {FEATURES.map(({ icon, title, detail }) => (
+          <StepRow key={title} icon={icon} title={title} detail={detail} />
         ))}
-      </ul>
+      </StepList>
     </StepScaffold>
   )
 }
