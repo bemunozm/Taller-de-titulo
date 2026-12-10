@@ -464,6 +464,14 @@ journalctl -u vigilia-relay-update -f
     conoce.
 - **0.5.1** permite migrar un AP armado a mano cuya clave tiene menos de 24
   caracteres (ver [Puente IoT](#puente-iot-opcional)). Sin otros cambios.
+- **0.5.2** corrige el perfil del AP: hasta la 0.5.1 el instalador lo
+  reescribía sin `pmf=1` (y lo reescribía de más, porque tomaba como diferencia
+  el `;` con que NetworkManager guarda `proto`, `pairwise` y `group`). El AP
+  seguía andando hasta el siguiente reinicio; al reiniciar, los módulos ESP32
+  ya no se asociaban y el portón quedaba sin red. Si instalaste 0.4.0–0.5.1
+  con el puente IoT, **actualiza antes de reiniciar la Pi**; si ya reiniciaste
+  y los módulos no vuelven:
+  `sudo nmcli connection modify vigilia-iot 802-11-wireless-security.pmf 1 && sudo nmcli connection down vigilia-iot; sudo nmcli connection up vigilia-iot`.
 - Sin Internet en la Pi: deja `mediamtx_v1.22.1_linux_arm64.tar.gz` junto a
   `install.sh`. Igual se verifican el SHA256 del tar y el del binario.
 
@@ -729,7 +737,7 @@ Qué instala `install.sh` cuando el archivo existe:
 
 | Pieza | Detalle |
 |---|---|
-| AP | Perfil NetworkManager `vigilia-iot` (modo `ap`, `ipv4.method shared`, WPA2-PSK/CCMP, `ap-isolation`, sin IPv6, autoconnect con prioridad). Un archivo `.nmconnection` 600 escrito sin pasar la clave por argumentos de proceso. |
+| AP | Perfil NetworkManager `vigilia-iot` (modo `ap`, `ipv4.method shared`, WPA2-PSK/CCMP, **`pmf=1`** (tramas de gestión protegidas desactivadas: con el valor por defecto los ESP32 no se asocian al AP de la Pi 3B), `ap-isolation`, sin IPv6, autoconnect con prioridad). Un archivo `.nmconnection` 600 escrito sin pasar la clave por argumentos de proceso. |
 | Puente | `vigilia-iot-nginx.service`: una instancia **propia** de nginx (`/etc/vigilia-iot-bridge/nginx.conf`), sin root, que escucha **solo** en `10.42.0.1:8080` (no en eth0 ni tailscale0). Reenvía `/socket.io/` (polling y WebSocket) y `/api/v1/hubs/firmware/`; el resto responde 404. Sobrescribe `X-Forwarded-For`/`X-Real-IP` con la IP real del módulo y quita las cabeceras de IP falsificables; `X-Hub-Id`/`X-Hub-Secret` pasan y **no se registran** (sin `access_log`). Con `https://` verifica el certificado contra las CA del sistema. Reintenta solo cada 5 s si el Wi-Fi tarda en dar la IP. El `nginx.service` de la distro queda apagado y enmascarado. |
 | Firewall | UFW: en `wlan0` solo 67/udp (DHCP) y el puerto del puente, más `route deny` explícito. Y `vigilia-iot-firewall.service`, una tabla nftables `inet vigilia_iot` (ver abajo). |
 | Wi-Fi | **No** se aplica `dtoverlay=disable-wifi` (Bluetooth sigue apagado) y la limpieza de perfiles Wi-Fi de `install.sh` conserva el de `vigilia-iot` (cualquier otro perfil Wi-Fi se sigue borrando). |
@@ -940,6 +948,9 @@ fallar.
   aparezca (nginx reintenta cada 5 s); los módulos reconectan solos.
 - Un `restart` del AP (`nmcli connection down/up vigilia-iot`, `systemctl restart
   NetworkManager`) corta a los módulos unos segundos.
+- Si después de un reinicio el AP está arriba (`iw dev wlan0 info`) y ningún
+  módulo se asocia (`iw dev wlan0 station dump` vacío), revisa que el perfil
+  tenga `pmf=1`: `sudo grep pmf /etc/NetworkManager/system-connections/vigilia-iot.nmconnection`.
 - Sin `MemoryDenyWriteExecute` en la unidad de nginx (no se verificó con el nginx de
   la distro en la Pi); el resto del endurecimiento se probó con systemd real.
 

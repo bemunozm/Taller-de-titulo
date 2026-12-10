@@ -28,23 +28,69 @@ _CAP_PROP_OPEN_TIMEOUT_MSEC = getattr(cv2, 'CAP_PROP_OPEN_TIMEOUT_MSEC', 53)
 _CAP_PROP_READ_TIMEOUT_MSEC = getattr(cv2, 'CAP_PROP_READ_TIMEOUT_MSEC', 54)
 
 
-def open_capture(rtsp_url: str) -> 'cv2.VideoCapture':
-    """Abre un `VideoCapture` FFmpeg con timeouts de apertura/lectura.
+def capture_open_params() -> list[int]:
+    """Timeouts de apertura y lectura, en la forma que OpenCV sí aplica.
 
-    Los timeouts deben fijarse ANTES de abrir el stream (por eso se crea el
-    `VideoCapture` vacío y se llama `.open()` después de `.set(...)`) — si no,
-    un stream caído o congelado puede dejar `cap.read()` bloqueado
-    indefinidamente (ver LPR_STREAM_OPEN_TIMEOUT_MS / LPR_STREAM_READ_TIMEOUT_MS
-    en settings.py).
+    Tienen que ir como parámetros de `open()`. Un `cap.set(...)` sobre un
+    `VideoCapture` todavía sin abrir devuelve False y se ignora (medido con
+    opencv-python-headless 4.11.0): regían los 30 s por defecto de OpenCV en
+    vez de LPR_STREAM_OPEN_TIMEOUT_MS / LPR_STREAM_READ_TIMEOUT_MS, y una
+    conexión muerta tardaba 30 s por lectura en notarse.
     """
+    return [
+        _CAP_PROP_OPEN_TIMEOUT_MSEC, int(settings.LPR_STREAM_OPEN_TIMEOUT_MS),
+        _CAP_PROP_READ_TIMEOUT_MSEC, int(settings.LPR_STREAM_READ_TIMEOUT_MS),
+    ]
+
+
+def open_capture(rtsp_url: str) -> 'cv2.VideoCapture':
+    """Abre un `VideoCapture` FFmpeg con timeouts de apertura/lectura (ver
+    `capture_open_params`): sin ellos, un stream caído o congelado deja
+    `cap.read()` bloqueado 30 s por intento."""
     cap = cv2.VideoCapture()
-    try:
-        cap.set(_CAP_PROP_OPEN_TIMEOUT_MSEC, float(settings.LPR_STREAM_OPEN_TIMEOUT_MS))
-        cap.set(_CAP_PROP_READ_TIMEOUT_MSEC, float(settings.LPR_STREAM_READ_TIMEOUT_MS))
-    except Exception:
-        logging.exception('No se pudieron configurar los timeouts de captura RTSP')
-    cap.open(rtsp_url, cv2.CAP_FFMPEG)
+    cap.open(rtsp_url, cv2.CAP_FFMPEG, capture_open_params())
     return cap
+
+
+# Fracción del timeout de lectura a partir de la cual una lectura fallida se
+# considera "agotó el timeout" (el reloj de FFmpeg y el nuestro no coinciden
+# al milisegundo).
+_READ_TIMED_OUT_FRACTION = 0.9
+
+
+def read_timed_out(read_seconds: float) -> bool:
+    """¿Este `cap.read()` se quedó bloqueado todo el timeout de lectura?
+
+    Vale también para una lectura que devolvió `ret=True`: con una conexión
+    muda (el relay se reinició y no llegó ni un RST), OpenCV 4.11 devuelve
+    "éxito" en las dos primeras lecturas, cada una tras bloquearse el timeout
+    entero, y recién la tercera falla (medido). Un stream de video sano nunca
+    tarda segundos en entregar un cuadro.
+    """
+    read_timeout_s = float(settings.LPR_STREAM_READ_TIMEOUT_MS) / 1000.0
+    return read_seconds >= read_timeout_s * _READ_TIMED_OUT_FRACTION
+
+
+def failed_read_needs_reconnect(
+    consecutive_failures: int, read_seconds: float, seconds_since_frame: float
+) -> bool:
+    """¿Hay que reabrir el stream tras un `cap.read()` fallido (o que agotó el
+    timeout, ver `read_timed_out`)?
+
+    Sí, en cualquiera de estos casos:
+    - la lectura agotó el timeout: en un stream de video eso es una conexión
+      muerta, no un cuadro perdido. Esperar más lecturas solo suma un timeout
+      completo por cada una;
+    - pasaron LPR_STREAM_STALE_SECONDS sin un cuadro nuevo (el mismo umbral
+      del stream congelado);
+    - se acumularon LPR_STREAM_MAX_READ_FAILURES fallos seguidos (fallos
+      rápidos: el tope por conteo sigue valiendo).
+    """
+    if consecutive_failures >= int(settings.LPR_STREAM_MAX_READ_FAILURES):
+        return True
+    if seconds_since_frame >= float(settings.LPR_STREAM_STALE_SECONDS):
+        return True
+    return read_timed_out(read_seconds)
 
 
 def reconnect_capture(rtsp_url: str, old_cap=None) -> Optional['cv2.VideoCapture']:
