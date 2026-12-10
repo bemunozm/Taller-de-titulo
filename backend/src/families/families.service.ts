@@ -335,7 +335,8 @@ export class FamiliesService {
     };
   }
 
-  private async countByStatus(
+  /** Totales del alcance del actor. Público: lo reutiliza el resumen de Inicio. */
+  async countByStatus(
     ctx: TenantContext,
     scope: FamilyScope | null,
   ): Promise<FamilyCounts> {

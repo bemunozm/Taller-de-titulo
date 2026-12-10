@@ -33,6 +33,7 @@ import { DigitalConciergeModule } from './digital-concierge/digital-concierge.mo
 import { AuditModule } from './audit/audit.module';
 import { LogsModule } from './logs/logs.module';
 import { DashboardModule } from './dashboard/dashboard.module';
+import { HomeModule } from './home/home.module';
 import { HubModule } from './hub/hub.module';
 import { AnomaliesModule } from './anomalies/anomalies.module';
 import { PedestrianPassagesModule } from './pedestrian-passages/pedestrian-passages.module';
@@ -104,6 +105,7 @@ import { MediaBackfillModule } from './media-backfill/media-backfill.module';
     AuditModule,
     LogsModule,
     DashboardModule,
+    HomeModule,
     HubModule,
     AnomaliesModule,
     // Bitácora peatonal del Guardián: tabla propia, fuera del canal de anomalías.

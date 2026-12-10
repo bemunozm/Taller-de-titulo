@@ -169,6 +169,15 @@ const PEOPLE_LIMIT = 200;
 /** Tope de filas en los rankings de las estadísticas. */
 const RANKING_LIMIT = 10;
 
+/** `type` (`vehicular`/`pedestrian`) que guarda `newValue` de una apertura manual. */
+function manualOpenTypeOf(newValue: unknown): string | null {
+  if (typeof newValue !== 'object' || newValue === null) {
+    return null;
+  }
+  const type = (newValue as Record<string, unknown>).type;
+  return typeof type === 'string' ? type : null;
+}
+
 interface QueryOptions {
   /** Une al actor (necesario para la búsqueda por nombre o correo y para los listados). */
   joinActor: boolean;
@@ -550,6 +559,136 @@ export class AuditService {
       .limit(PEOPLE_LIMIT)
       .getRawMany<{ id: string; name: string }>();
     return rows.map((row) => ({ id: row.id, name: row.name }));
+  }
+
+  /**
+   * Últimas `limit` filas del grupo `changes` (lo que alguien modificó: sin
+   * lecturas, sesiones, aperturas ni privacidad), dentro del alcance del
+   * lector. Sin conteo total ni paginación: la usa el resumen de Inicio, que se
+   * consulta cada 30 s. Mismas filas y mismo enmascarado que `findAll`.
+   */
+  async findRecentChanges(
+    limit: number,
+    reader: AuditReader,
+  ): Promise<AuditLogView[]> {
+    const qb = this.filteredQuery({ kind: 'changes' }, reader, {
+      joinActor: true,
+    });
+    if (!qb) {
+      return [];
+    }
+    const rows = await qb
+      .select(AUDIT_LOG_COLUMNS)
+      .orderBy('audit.createdAt', 'DESC')
+      .addOrderBy('audit.id', 'DESC')
+      .limit(limit)
+      .getMany();
+    return this.toViews(rows, reader);
+  }
+
+  /** Aperturas manuales con éxito (misma regla que `getStats.manualOpenings`), null sin alcance. */
+  private manualOpeningsQuery(
+    reader: AuditReader,
+    joinActor: boolean,
+  ): SelectQueryBuilder<AuditLog> | null {
+    const qb = this.filteredQuery({}, reader, { joinActor });
+    return (
+      qb
+        ?.andWhere('audit.entityType = :manualOpenType', {
+          manualOpenType: MANUAL_OPEN_ENTITY_TYPE,
+        })
+        .andWhere(
+          "(audit.metadata->>'statusCode' IS NULL OR (audit.metadata->>'statusCode')::int < 400)",
+        ) ?? null
+    );
+  }
+
+  /** Cuántas aperturas manuales hubo desde `since` y cuándo fue la última. */
+  async manualOpeningsSince(
+    since: Date,
+    reader: AuditReader,
+  ): Promise<{ count: number; lastAt: Date | null }> {
+    const qb = this.manualOpeningsQuery(reader, false);
+    if (!qb) {
+      return { count: 0, lastAt: null };
+    }
+    const row = await qb
+      .andWhere('audit.createdAt >= :manualOpenSince', {
+        manualOpenSince: since,
+      })
+      .select('COUNT(*)', 'count')
+      .addSelect('MAX(audit.createdAt)', 'lastAt')
+      .getRawOne<{ count: string; lastAt: Date | string | null }>();
+    return {
+      count: Number(row?.count ?? 0),
+      lastAt: row?.lastAt ? new Date(row.lastAt) : null,
+    };
+  }
+
+  /** La apertura manual más reciente (desde `since`, si se indica): cuándo, quién (nombre) y qué acceso (`vehicular`/`pedestrian`). */
+  async lastManualOpening(
+    reader: AuditReader,
+    since?: Date,
+  ): Promise<{ at: Date; by: string | null; type: string | null } | null> {
+    const qb = this.manualOpeningsQuery(reader, true);
+    if (!qb) {
+      return null;
+    }
+    if (since) {
+      qb.andWhere('audit.createdAt >= :lastOpenSince', {
+        lastOpenSince: since,
+      });
+    }
+    const row = await qb
+      .select(['audit.id', 'audit.createdAt', 'audit.newValue', 'actor.name'])
+      .orderBy('audit.createdAt', 'DESC')
+      .addOrderBy('audit.id', 'DESC')
+      .limit(1)
+      .getOne();
+    if (!row) {
+      return null;
+    }
+    return {
+      at: row.createdAt,
+      by: row.user?.name ?? null,
+      type: manualOpenTypeOf(row.newValue),
+    };
+  }
+
+  /**
+   * Aperturas manuales hechas por `userIds` desde `since` (las más nuevas
+   * primero). Solo id, quién, cuándo y qué acceso: sin IP ni metadatos.
+   */
+  async recentManualOpeningsBy(
+    userIds: readonly string[],
+    since: Date,
+    limit: number,
+    reader: AuditReader,
+  ): Promise<
+    Array<{ id: string; userId: string; at: Date; type: string | null }>
+  > {
+    const qb = this.manualOpeningsQuery(reader, false);
+    if (!qb || userIds.length === 0) {
+      return [];
+    }
+    const rows = await qb
+      .andWhere('audit.userId IN (:...manualOpenUserIds)', {
+        manualOpenUserIds: [...userIds],
+      })
+      .andWhere('audit.createdAt >= :manualOpenSince', {
+        manualOpenSince: since,
+      })
+      .select(['audit.id', 'audit.userId', 'audit.createdAt', 'audit.newValue'])
+      .orderBy('audit.createdAt', 'DESC')
+      .addOrderBy('audit.id', 'DESC')
+      .limit(limit)
+      .getMany();
+    return rows.map((row) => ({
+      id: row.id,
+      userId: row.userId,
+      at: row.createdAt,
+      type: manualOpenTypeOf(row.newValue),
+    }));
   }
 
   /**

@@ -481,8 +481,11 @@ export class UnitsService {
     }
   }
 
-  /** Totales por estado del alcance del actor (sin búsqueda). */
-  private async countByStatus(
+  /**
+   * Totales por estado del alcance del actor (sin búsqueda). Público: lo
+   * reutiliza el resumen de Inicio (`scope = null`: todo el condominio).
+   */
+  async countByStatus(
     ctx: Awaited<ReturnType<TenantContextService['getContext']>>,
     scope: FamilyScope | null,
   ): Promise<UnitCounts> {

@@ -794,3 +794,105 @@ describe('DashboardMetricsService — SQL real de TypeORM (sin BD)', () => {
     expect(outcomes?.sql).toMatch(/"decision" <> \$\d+/);
   });
 });
+
+/**
+ * "Paso" tiene UNA definición (`pass-definition.ts`): Inicio (`passTotals`,
+ * `deniedCount`) y Métricas (`daily`) la comparten, así que dan la misma cifra.
+ */
+describe('DashboardMetricsService — pasos de Inicio (SQL real, sin BD)', () => {
+  let dataSource: DataSource;
+  let service: DashboardMetricsService;
+  let captured: Array<{ sql: string; params: unknown[] }>;
+  const FROM_DATE = new Date('2026-12-09T03:00:00Z');
+  const TO_DATE = new Date('2026-12-09T15:00:00Z');
+
+  beforeAll(async () => {
+    dataSource = new DataSource({
+      type: 'postgres',
+      entities: [join(__dirname, '..', '..', '**', '*.entity.ts')],
+    });
+    await (
+      dataSource as unknown as { buildMetadatas(): Promise<void> }
+    ).buildMetadatas();
+  });
+
+  beforeEach(() => {
+    captured = [];
+    const capture = function (
+      this: SelectQueryBuilder<object>,
+    ): Promise<never[]> {
+      const [sql, params] = this.getQueryAndParameters();
+      captured.push({ sql, params });
+      return Promise.resolve([]);
+    };
+    jest
+      .spyOn(SelectQueryBuilder.prototype, 'getRawMany')
+      .mockImplementation(capture);
+    jest
+      .spyOn(SelectQueryBuilder.prototype, 'getRawOne')
+      .mockImplementation(capture);
+    service = new DashboardMetricsService(
+      dataSource.getRepository(AccessAttempt),
+      dataSource.getRepository(PedestrianPassage),
+      dataSource.getRepository(AnomalyEvent),
+      dataSource.getRepository(Visit),
+      dataSource.getRepository(Camera),
+    );
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('passTotals cuenta intentos sin Duplicado (con Registrado) y pasos peatonales, ambos del condominio', async () => {
+    await service.passTotals(FROM_DATE, TO_DATE, CTX_A);
+
+    expect(captured).toHaveLength(2);
+    const vehicle = captured.find(({ sql }) =>
+      sql.includes('FROM "access_attempts"'),
+    );
+    const pedestrian = captured.find(({ sql }) =>
+      sql.includes('FROM "pedestrian_passages"'),
+    );
+    expect(vehicle?.sql).toMatch(/"decision" <> \$\d+/);
+    expect(vehicle?.params).toContain('Duplicado');
+    expect(vehicle?.params).not.toContain('Registrado');
+    expect(vehicle?.sql).toContain('"vehicle_passages"');
+    expect(pedestrian).toBeDefined();
+    for (const query of captured) {
+      expect(query.params).toContain(ORG_A);
+      expect(query.sql).not.toMatch(/(?<!:):[a-zA-Z]/);
+    }
+  });
+
+  it('la consulta de pasos vehiculares usa la misma condición de Duplicado que `daily`', async () => {
+    await service.passTotals(FROM_DATE, TO_DATE, CTX_A);
+    await service.dailySection(FROM_DATE, TO_DATE, CTX_A);
+
+    const duplicateConditions = captured
+      .filter(({ sql }) => sql.includes('FROM "access_attempts"'))
+      .map(({ sql }) => /"decision" <> \$\d+/.exec(sql)?.[0]);
+    expect(duplicateConditions).toHaveLength(2);
+    expect(duplicateConditions[0]).toBeDefined();
+    expect(duplicateConditions[0]?.replace(/\d+/, 'N')).toBe(
+      duplicateConditions[1]?.replace(/\d+/, 'N'),
+    );
+  });
+
+  it('deniedCount cuenta solo Denegado, también acotado y sin Duplicado', async () => {
+    await service.deniedCount(FROM_DATE, TO_DATE, CTX_A);
+
+    expect(captured).toHaveLength(1);
+    expect(captured[0].params).toEqual(
+      expect.arrayContaining(['Denegado', 'Duplicado', ORG_A]),
+    );
+  });
+
+  it('un contexto sin condominio no cuenta nada (1 = 0)', async () => {
+    await service.passTotals(FROM_DATE, TO_DATE, CTX_NO_ORG);
+
+    for (const { sql } of captured) {
+      expect(sql).toContain('1 = 0');
+    }
+  });
+});

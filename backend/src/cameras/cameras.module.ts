@@ -36,6 +36,11 @@ import { NotificationsModule } from '../notifications/notifications.module';
     LprAccessConfigWarner,
     PlateReaderMonitor,
   ],
-  exports: [CameraViewGuard, CamerasService, WorkerNotifierService],
+  exports: [
+    CameraViewGuard,
+    CamerasService,
+    WorkerNotifierService,
+    CameraStatusService,
+  ],
 })
 export class CamerasModule {}

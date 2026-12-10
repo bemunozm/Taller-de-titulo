@@ -14,6 +14,7 @@ import { HubFirmwareService } from './hub-firmware.service';
 import { DoorOpenAuditor } from './door-open-auditor';
 import { HubEventAuditor } from './hub-event-auditor';
 import { GateModuleMonitor } from './gate-module-monitor.service';
+import { AccessPointStatusService } from './access-point-status.service';
 import { AuditModule } from '../audit/audit.module';
 import { AuthModule } from '../auth/auth.module';
 import { GateSafetyModule } from '../gate-safety/gate-safety.module';
@@ -60,6 +61,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
     DoorOpenAuditor,
     HubEventAuditor,
     GateModuleMonitor,
+    AccessPointStatusService,
   ],
   // Re-exporta `TypeOrmModule` (no solo `HubAuthGuard`): otros módulos que
   // usan `@UseGuards(HubAuthGuard)` por referencia de clase (p.ej.
@@ -77,6 +79,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
     HubAuthFailureLimiter,
     HubCredentialCache,
     DoorOpenAuditor,
+    AccessPointStatusService,
   ],
 })
 export class HubModule {}
