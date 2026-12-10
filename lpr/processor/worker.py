@@ -12,7 +12,7 @@ from pathlib import Path
 
 from lpr.detector.yolo_detector import Detection
 from lpr.utils.images import encode_evidence_b64, frame_to_pil
-from lpr.utils.capture import reconnect_capture
+from lpr.utils.capture import failed_read_needs_reconnect, read_timed_out, reconnect_capture
 from lpr.ocr.fast_ocr_adapter import FastPlateOCR
 from lpr.processor.pipeline import STATUS_SHAPE_REJECTED, make_tracker, process_frame, wants_vehicle_tracking
 from lpr.processor.plate_tracker import PlateEmission
@@ -290,12 +290,18 @@ class LprWorker:
         stale_seconds = float(settings.LPR_STREAM_STALE_SECONDS)
         try:
             while not self._stop_event.is_set():
+                read_started = time.time()
                 ret, frame = cap.read()
                 now = time.time()
-                if not ret:
+                # Una lectura que agotó el timeout es una conexión muerta aunque diga ret=True.
+                if not ret or read_timed_out(now - read_started):
                     consecutive_failures += 1
-                    logging.warning('Frame no recibido (%d/%d) - reconectando...', consecutive_failures, max_failures)
-                    if consecutive_failures >= max_failures:
+                    if ret:
+                        logging.warning('La lectura agotó el timeout (%.1f s) - reconectando...', now - read_started)
+                    else:
+                        logging.warning('Frame no recibido (%d/%d) - reconectando...', consecutive_failures, max_failures)
+                    if failed_read_needs_reconnect(
+                            consecutive_failures, now - read_started, now - last_successful_read_ts):
                         cap = reconnect_capture(self.cfg.rtsp_url, cap)
                         if cap is None:
                             logging.error(

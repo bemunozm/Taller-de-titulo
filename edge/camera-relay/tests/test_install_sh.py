@@ -926,6 +926,7 @@ def test_iot_manual_ap_with_only_soft_differences_is_adjusted_without_restarting
     outcome = iot.ok(LOAD_AND_CONFIGURE)
     text = iot.profile.read_text(encoding="utf-8")
     assert "ap-isolation=1" in text and "pairwise=ccmp" in text and "channel=6" in text  # el canal actual se conserva
+    assert "pmf=1" in text.splitlines()  # sin esto los ESP32 no se asocian al AP de la Pi
     assert "uuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" in text
     assert outcome.pending == 1 and "NO se reinició el AP" in outcome.out
     assert not any(c.startswith("nm_activate") for c in outcome.calls)
@@ -941,6 +942,42 @@ def test_iot_matching_manual_ap_keeps_the_exact_file(iot: Iot) -> None:
     assert b"channel=6" in written
     second = iot.ok(LOAD_AND_CONFIGURE)
     assert iot.profile.read_bytes() == written and second.changes == 0
+
+
+NM_REWRITTEN_PROFILE = (
+    "[connection]\nid=vigilia-iot\nuuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\ntype=wifi\nautoconnect-priority=100\n"
+    "interface-name=wlan0\ntimestamp=1795994957\n\n"
+    "[wifi]\nap-isolation=1\nband=bg\nchannel=6\nmode=ap\nssid=Vigilia-IoT\n\n"
+    "[wifi-security]\ngroup=ccmp;\nkey-mgmt=wpa-psk\npairwise=ccmp;\npmf=1\nproto=rsn;\npsk={psk}\n\n"
+    "[ipv4]\naddress1=10.42.0.1/24\nmethod=shared\n\n[ipv6]\naddr-gen-mode=default\nmethod=disabled\n\n[proxy]\n"
+)
+
+
+def test_iot_profile_as_networkmanager_rewrites_it_is_not_a_difference(iot: Iot) -> None:
+    """Tras un `nmcli connection modify`, NetworkManager reordena el archivo y escribe proto, pairwise
+    y group como listas (`rsn;`). El instalador lo reescribía por eso y, de paso, perdía `pmf=1`."""
+    iot.enable()
+    iot.profile.parent.mkdir(parents=True, exist_ok=True)
+    iot.profile.write_text(NM_REWRITTEN_PROFILE.format(psk=PSK), encoding="utf-8")
+    iot.profile.chmod(0o600)
+    (iot.state / "ap_active").touch()
+    before = iot.profile.read_bytes()
+    outcome = iot.ok(LOAD_AND_CONFIGURE)
+    assert iot.profile.read_bytes() == before
+    assert outcome.pending == 0 and "nm_reload" not in outcome.calls
+    assert not any(c.startswith("nm_activate") for c in outcome.calls)
+
+
+def test_iot_profile_without_pmf_off_gets_it_back(iot: Iot) -> None:
+    iot.enable()
+    iot.profile.parent.mkdir(parents=True, exist_ok=True)
+    iot.profile.write_text(NM_REWRITTEN_PROFILE.format(psk=PSK).replace("pmf=1\n", ""), encoding="utf-8")
+    iot.profile.chmod(0o600)
+    (iot.state / "ap_active").touch()
+    outcome = iot.ok(LOAD_AND_CONFIGURE)
+    text = iot.profile.read_text(encoding="utf-8")
+    assert "pmf=1" in text.splitlines() and "pmf=1" in outcome.out
+    assert outcome.pending == 1 and not any(c.startswith("nm_activate") for c in outcome.calls)
 
 
 def test_iot_inactive_ap_with_matching_profile_is_activated_once(iot: Iot) -> None:

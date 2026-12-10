@@ -51,7 +51,7 @@ if sys.version_info < (3, 11):  # pragma: no cover - se ejecuta solo en un Pytho
     sys.stderr.write("vigilia-relay requiere Python >= 3.11\n")
     raise SystemExit(1)
 
-KIT_VERSION = "0.5.1"
+KIT_VERSION = "0.5.2"
 MEDIAMTX_VERSION = "v1.22.1"
 
 # --- Rutas y nombres -----------------------------------------------------------
