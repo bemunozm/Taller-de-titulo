@@ -5,6 +5,7 @@ import {
   addMembersToFamily,
   removeMemberFromFamily,
   restoreFamily,
+  setFamilyHead,
   updateFamily,
 } from '@/api/FamilyAPI'
 import { invalidateHousehold } from '@/hooks/householdKeys'
@@ -44,6 +45,15 @@ export function useFamilyActions(familyId: string) {
     onSettled: refresh,
   })
 
+  /** Define quién es el titular del hogar (`null` lo deja sin titular). Exige `families.update`. */
+  const setHead = useMutation({
+    mutationFn: (head: { userId: string | null; name?: string }) => setFamilyHead({ familyId, userId: head.userId }),
+    onSuccess: (_result, head) =>
+      toast.success(head.userId === null ? 'La familia quedó sin titular.' : `${head.name ?? 'La persona'} es ahora el titular del hogar.`),
+    onError: (error) => toast.error(error.message),
+    onSettled: refresh,
+  })
+
   /** Una persona usa el endpoint simple; varias, el masivo (valida a todas antes de agregar a alguien). */
   const addMembers = useMutation({
     mutationFn: (members: ReadonlyArray<{ id: string; name: string }>): Promise<Family> =>
@@ -58,5 +68,5 @@ export function useFamilyActions(familyId: string) {
     onSettled: refresh,
   })
 
-  return { setActive, setConcierge, restore, removeMember, addMembers }
+  return { setActive, setConcierge, restore, removeMember, addMembers, setHead }
 }

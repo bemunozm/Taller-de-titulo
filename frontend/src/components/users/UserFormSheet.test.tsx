@@ -430,3 +430,58 @@ describe('UserFormSheet: caché', () => {
     }
   })
 })
+
+describe('UserFormSheet: titular del hogar', () => {
+  const HEAD_LABEL = 'Es el titular de este hogar'
+
+  it('la casilla no aparece sin familia elegida y sí aparece al elegirla, con su ayuda', async () => {
+    renderSheet(CREATE)
+    await screen.findByRole('option', { name: /Familia Rojas Pérez/ })
+
+    expect(screen.queryByRole('checkbox', { name: HEAD_LABEL })).not.toBeInTheDocument()
+
+    await userEvent.selectOptions(screen.getByLabelText('Familia'), FAMILY_ID)
+
+    const checkbox = screen.getByRole('checkbox', { name: new RegExp(HEAD_LABEL) })
+    expect(checkbox).not.toBeChecked()
+    expect(checkbox).toHaveAccessibleDescription('Podrá invitar a los demás miembros de su hogar.')
+
+    await userEvent.selectOptions(screen.getByLabelText('Familia'), '')
+    expect(screen.queryByRole('checkbox', { name: new RegExp(HEAD_LABEL) })).not.toBeInTheDocument()
+  })
+
+  it('al crear con la casilla marcada envía isHouseholdHead junto con la familia', async () => {
+    renderSheet(CREATE)
+    await fillCreateForm()
+    await screen.findByRole('option', { name: /Familia Rojas Pérez/ })
+    await userEvent.selectOptions(screen.getByLabelText('Familia'), FAMILY_ID)
+    await userEvent.click(screen.getByRole('checkbox', { name: new RegExp(HEAD_LABEL) }))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+
+    await waitFor(() => expect(userApi.createUser).toHaveBeenCalledTimes(1))
+    expect(userApi.createUser.mock.calls[0]?.[0]).toMatchObject({ familyId: FAMILY_ID, isHouseholdHead: true })
+  })
+
+  it('con familia pero sin marcar no envía el campo; marcarla y quitar la familia tampoco', async () => {
+    renderSheet(CREATE)
+    await fillCreateForm()
+    await screen.findByRole('option', { name: /Familia Rojas Pérez/ })
+    await userEvent.selectOptions(screen.getByLabelText('Familia'), FAMILY_ID)
+    await userEvent.click(screen.getByRole('checkbox', { name: new RegExp(HEAD_LABEL) }))
+    await userEvent.selectOptions(screen.getByLabelText('Familia'), '')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+
+    await waitFor(() => expect(userApi.createUser).toHaveBeenCalledTimes(1))
+    expect(userApi.createUser.mock.calls[0]?.[0]).not.toHaveProperty('isHouseholdHead')
+    expect(userApi.createUser.mock.calls[0]?.[0]).not.toHaveProperty('familyId')
+  })
+
+  it('al editar no aparece (el titular se cambia desde la familia)', async () => {
+    renderSheet(editing(CAMILA))
+    await screen.findByRole('option', { name: /Familia Rojas Pérez/ })
+
+    expect(screen.queryByRole('checkbox', { name: new RegExp(HEAD_LABEL) })).not.toBeInTheDocument()
+  })
+})

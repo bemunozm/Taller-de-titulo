@@ -42,6 +42,8 @@ export interface UserListItem {
   deletedAt: Date | null;
   deletedById: string | null;
   deletedBy: { id: string; name: string } | null;
+  /** Titular del hogar que originó la cuenta (invitación aprobada); `null` si no la hubo. */
+  invitedBy: { id: string; name: string } | null;
   anonymizedAt: Date | null;
   roles: Array<{ id: string; name: string }>;
   family: {
@@ -219,9 +221,9 @@ export class UsersQueryService {
     users: User[],
     actor: TenantActor,
   ): Promise<UserListItem[]> {
-    const deleters = await this.loadNames(
+    const personNames = await this.loadNames(
       users
-        .map((user) => user.deletedById)
+        .flatMap((user) => [user.deletedById, user.invitedByUserId])
         .filter((id): id is string => id !== null && id !== undefined),
     );
     const organizations = actor.isSuperAdmin
@@ -230,7 +232,7 @@ export class UsersQueryService {
 
     return users.map((user) => {
       const deletedByName = user.deletedById
-        ? deleters.get(user.deletedById)
+        ? personNames.get(user.deletedById)
         : undefined;
       const item: UserListItem = {
         id: user.id,
@@ -251,6 +253,13 @@ export class UsersQueryService {
         deletedBy:
           user.deletedById && deletedByName !== undefined
             ? { id: user.deletedById, name: deletedByName }
+            : null,
+        invitedBy:
+          user.invitedByUserId && personNames.has(user.invitedByUserId)
+            ? {
+                id: user.invitedByUserId,
+                name: personNames.get(user.invitedByUserId) ?? '',
+              }
             : null,
         anonymizedAt: user.anonymizedAt ?? null,
         roles: (user.roles ?? []).map((role) => ({

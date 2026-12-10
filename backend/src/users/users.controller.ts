@@ -82,6 +82,8 @@ export class UsersController {
     entityType: 'User',
     description: 'Cuenta de usuario creada por administrador',
     captureResponse: true,
+    // Solo con `isHouseholdHead`: el titular anterior de la familia.
+    captureOldValue: true,
   })
   @ApiOperation({
     summary: 'Crear cuenta de usuario por administrador',
@@ -131,12 +133,29 @@ export class UsersController {
   async createAccountByAdmin(
     @Body() createAccountByAdminDto: CreateAccountByAdminDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
-    const { user, activationEmailSent } =
+    const { user, activationEmailSent, householdHead } =
       await this.usersService.createAccountByAdminWithStatus(
         createAccountByAdminDto,
         actor,
       );
+    if (householdHead) {
+      // Cambió el titular del hogar: se audita el titular anterior y el nuevo.
+      request.oldValue = {
+        householdHead: {
+          familyId: householdHead.familyId,
+          headUserId: householdHead.previousHeadUserId,
+        },
+      };
+      request.auditNewValue = {
+        user: userAuditSnapshot(user),
+        householdHead: {
+          familyId: householdHead.familyId,
+          headUserId: user.id,
+        },
+      };
+    }
     return {
       message: activationEmailSent
         ? 'Account created successfully. Email sent to user.'

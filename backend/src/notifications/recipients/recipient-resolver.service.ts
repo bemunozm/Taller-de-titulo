@@ -107,6 +107,7 @@ export class RecipientResolver {
     switch (rule) {
       case 'gate-staff':
       case 'administration':
+      case 'user-managers':
         return this.usersWithPermission(RULE_PERMISSIONS[rule], organizationId);
       case 'host':
         return context.hostId

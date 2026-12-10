@@ -56,21 +56,38 @@ function backendField(data: unknown): string | null {
 /** Mensajes por código HTTP para cuando el backend no trae `message`. */
 export type StatusMessages = Partial<Record<number, string>>
 
+export interface ToApiErrorOptions {
+  /**
+   * Un 429 conserva el mensaje del servidor cuando es uno propio ("espera 60 segundos entre envíos") y no
+   * el texto técnico del limitador de la ruta ("ThrottlerException: Too Many Requests"), que sigue
+   * reemplazándose por `RATE_LIMIT_MESSAGE`.
+   */
+  keepRateLimitMessage?: boolean
+}
+
+const THROTTLER_TEXT = /throttler|too many requests/i
+
 /**
  * Normaliza cualquier error de una llamada a la API:
- * - 429 → `RATE_LIMIT_MESSAGE`;
+ * - 429 → `RATE_LIMIT_MESSAGE` (o el mensaje del servidor con `keepRateLimitMessage`);
  * - otro error HTTP → el `message` del backend; si no trae, el de
  *   `statusMessages` para ese código; si tampoco, `fallback`;
  * - error no HTTP → su `message`, si no `fallback`.
  */
-export function toApiError(error: unknown, fallback: string, statusMessages: StatusMessages = {}): ApiError {
+export function toApiError(
+  error: unknown,
+  fallback: string,
+  statusMessages: StatusMessages = {},
+  options: ToApiErrorOptions = {},
+): ApiError {
   if (error instanceof ApiError) {
     return error
   }
   if (isAxiosError(error)) {
     const status = error.response?.status ?? null
     if (status === 429) {
-      return new ApiError(RATE_LIMIT_MESSAGE, status)
+      const own = options.keepRateLimitMessage ? backendMessage(error.response?.data) : null
+      return new ApiError(own !== null && !THROTTLER_TEXT.test(own) ? own : RATE_LIMIT_MESSAGE, status)
     }
     const statusMessage = status === null ? undefined : statusMessages[status]
     const data: unknown = error.response?.data

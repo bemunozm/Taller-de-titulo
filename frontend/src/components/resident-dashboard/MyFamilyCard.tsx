@@ -2,8 +2,13 @@ import {
   UserGroupIcon,
   HomeIcon,
   UserIcon,
+  UserPlusIcon,
 } from '@heroicons/react/24/outline';
+import { HouseholdInvitationsList } from '@/components/onboarding/HouseholdInvitationsList';
+import { SECONDARY_BUTTON } from '@/components/visits/visitButtonStyles';
+import { describeHouseholdSize } from '@/helpers/familyInvite';
 import { visibleUserEmail } from '@/helpers/userDisplay';
+import type { HouseholdInvitation } from '@/types/household';
 
 // Sin users.update (el Residente) cada miembro llega como { id, name } (P5).
 interface FamilyMember {
@@ -11,6 +16,9 @@ interface FamilyMember {
   name: string;
   email?: string | null;
   rut?: string | null;
+  /** Cuenta aún sin activar (la persona no eligió su contraseña). */
+  status?: 'active' | 'pending' | 'disabled' | 'anonymized';
+  isHead?: boolean;
 }
 
 interface MyFamilyCardProps {
@@ -29,9 +37,31 @@ interface MyFamilyCardProps {
     active: boolean;
   } | null;
   members?: FamilyMember[];
+  /** Titular del hogar: se marca en la lista de miembros. */
+  headUserId?: string | null;
+  /** Solo el titular recibe la acción; abre el formulario de invitación. */
+  onInvite?: () => void;
+  /** Lo que el servidor cuenta contra el tope (miembros vigentes + solicitudes pendientes). */
+  currentMembers?: number;
+  /** `null` o ausente: sin tope conocido. */
+  maxMembers?: number | null;
+  /** Solicitudes del titular (para el resto llega vacío). */
+  invitations?: ReadonlyArray<HouseholdInvitation>;
+  /** El titular puede cancelar sus solicitudes pendientes. */
+  canCancelInvitations?: boolean;
 }
 
-export function MyFamilyCard({ family, members }: MyFamilyCardProps) {
+export function MyFamilyCard({
+  family,
+  members,
+  headUserId,
+  onInvite,
+  currentMembers,
+  maxMembers = null,
+  invitations = [],
+  canCancelInvitations = false,
+}: MyFamilyCardProps) {
+  const pendingRequests = invitations.filter((invitation) => invitation.status === 'pending').length;
   if (!family) {
     return (
       <div className="bg-white dark:bg-zinc-900 rounded-lg border border-zinc-200 dark:border-zinc-800 p-6 w-full h-full flex flex-col">
@@ -114,6 +144,12 @@ export function MyFamilyCard({ family, members }: MyFamilyCardProps) {
               <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
                 Miembros ({members.length})
               </p>
+              {currentMembers !== undefined ? (
+                <p className="ml-auto text-xs text-zinc-500 dark:text-zinc-400">
+                  {describeHouseholdSize(currentMembers, maxMembers)}
+                  {pendingRequests > 0 ? ', con solicitudes' : ''}
+                </p>
+              ) : null}
             </div>
             <div className="space-y-2 overflow-y-auto flex-1">
               {members.map((member) => (
@@ -127,9 +163,21 @@ export function MyFamilyCard({ family, members }: MyFamilyCardProps) {
                     </span>
                   </div>
                   <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                      {member.name}
-                    </p>
+                    <div className="flex items-center gap-2">
+                      <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                        {member.name}
+                      </p>
+                      {member.isHead === true || member.id === headUserId ? (
+                        <span className="shrink-0 rounded-full bg-selected px-2 py-0.5 text-[11px] leading-4 font-semibold text-accent">
+                          Titular
+                        </span>
+                      ) : null}
+                      {member.status === 'pending' ? (
+                        <span className="shrink-0 rounded-full bg-warning/15 px-2 py-0.5 text-[11px] leading-4 font-semibold text-warning">
+                          Falta activar
+                        </span>
+                      ) : null}
+                    </div>
                     {/* El email marcador de una cuenta anonimizada no se muestra. */}
                     {visibleUserEmail(member.email) ? (
                       <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
@@ -142,6 +190,19 @@ export function MyFamilyCard({ family, members }: MyFamilyCardProps) {
             </div>
           </div>
         )}
+
+        {invitations.length > 0 ? (
+          <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800">
+            <HouseholdInvitationsList invitations={invitations} canCancel={canCancelInvitations} compact />
+          </div>
+        ) : null}
+
+        {onInvite ? (
+          <button type="button" onClick={onInvite} className={`${SECONDARY_BUTTON} w-full`}>
+            <UserPlusIcon aria-hidden="true" className="size-4" />
+            Invitar a un familiar
+          </button>
+        ) : null}
 
         {/* Información adicional */}
         <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 mt-auto">

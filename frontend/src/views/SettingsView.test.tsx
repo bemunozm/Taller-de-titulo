@@ -25,6 +25,7 @@ const api = vi.hoisted(() => ({
   getCamerasStatus: vi.fn(),
   listUnits: vi.fn(),
   listFamilies: vi.fn(),
+  listHouseholdInvitations: vi.fn(),
   getUsers: vi.fn(),
   listRoles: vi.fn(),
   listAnomalies: vi.fn(),
@@ -34,6 +35,7 @@ const api = vi.hoisted(() => ({
 vi.mock('@/api/CameraAPI', () => ({ listCameras: api.listCameras, getCamerasStatus: api.getCamerasStatus }))
 vi.mock('@/api/UnitAPI', () => ({ listUnits: api.listUnits }))
 vi.mock('@/api/FamilyAPI', () => ({ listFamilies: api.listFamilies }))
+vi.mock('@/api/HouseholdInvitationAPI', () => ({ listHouseholdInvitations: api.listHouseholdInvitations }))
 vi.mock('@/api/UserAPI', () => ({ getUsers: api.getUsers }))
 vi.mock('@/api/RoleAPI', () => ({ listRoles: api.listRoles }))
 vi.mock('@/api/DetectionsAPI', () => ({ listAnomalies: api.listAnomalies }))
@@ -90,6 +92,7 @@ beforeEach(() => {
     page: 1,
     limit: 1,
   })
+  api.listHouseholdInvitations.mockResolvedValue({ items: [], total: 3, page: 1, limit: 1 })
   api.getUsers.mockResolvedValue({
     items: [],
     total: 142,
@@ -255,6 +258,32 @@ describe('SettingsView: dato real por fila', () => {
     await within(row(/Familias/)).findByText('58')
     expect(api.listUnits).toHaveBeenCalledWith({ limit: 1 })
     expect(api.listFamilies).toHaveBeenCalledWith({ limit: 1 })
+  })
+
+  it('Familias: quien aprueba invitaciones (users.create) ve cuántas solicitudes esperan, en advertencia', async () => {
+    sessionAs([...ADMIN_PERMISSIONS, 'users.create'], ADMIN_ROLES)
+    renderWithProviders(<SettingsView />)
+
+    expect(await within(row(/Familias/)).findByText('3 solicitudes por aprobar')).toBeInTheDocument()
+    expect(api.listHouseholdInvitations).toHaveBeenCalledWith({ status: 'pending', limit: 1 })
+  })
+
+  it('Familias: sin users.create no pide las solicitudes y solo muestra el total', async () => {
+    sessionAs(ADMIN_PERMISSIONS, ADMIN_ROLES)
+    renderWithProviders(<SettingsView />)
+
+    await within(row(/Familias/)).findByText('58')
+    expect(api.listHouseholdInvitations).not.toHaveBeenCalled()
+    expect(within(row(/Familias/)).queryByText(/solicitud/)).not.toBeInTheDocument()
+  })
+
+  it('Familias: si el conteo de solicitudes falla, la fila sigue mostrando el total', async () => {
+    api.listHouseholdInvitations.mockRejectedValue(new Error('caído'))
+    sessionAs([...ADMIN_PERMISSIONS, 'users.create'], ADMIN_ROLES)
+    renderWithProviders(<SettingsView />)
+
+    expect(await within(row(/Familias/)).findByText('58')).toBeInTheDocument()
+    expect(within(row(/Familias/)).queryByText(/solicitud/)).not.toBeInTheDocument()
   })
 
   it('no pide un dato sin el permiso de su endpoint (Unidades sin units.read)', async () => {

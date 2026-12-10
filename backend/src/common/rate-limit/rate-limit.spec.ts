@@ -334,6 +334,8 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'notifications-push-register': { limit: 30, ttl: minute },
       'notifications-push-test': { limit: 5, ttl: minute },
       'notifications-push-release': { limit: 20, ttl: minute },
+      'household-invite': { limit: 10, ttl: 60 * minute },
+      'household-resend-activation': { limit: 10, ttl: 60 * minute },
     });
   });
 

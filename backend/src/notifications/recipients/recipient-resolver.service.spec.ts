@@ -53,6 +53,12 @@ describe('RecipientResolver (destinatarios por permiso, dentro de un condominio)
       expect(paramsOf()).toEqual([ORG, NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION]);
     });
 
+    it('quienes pueden aprobar cuentas: el permiso users.create, no el de recibir avisos de administración', async () => {
+      await resolver.resolve(['user-managers'], { organizationId: ORG });
+      expect(paramsOf()).toEqual([ORG, 'users.create']);
+      expect(sqlOf()).toContain(`u."deletedAt" IS NULL`);
+    });
+
     it('sin condominio no se avisa a nadie y ni siquiera se consulta (fail-closed)', async () => {
       const result = await resolver.resolve(
         ['gate-staff', 'administration'],

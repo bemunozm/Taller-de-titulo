@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useAuth } from '@/hooks/useAuth';
 import { useNotifications } from '@/hooks/useNotifications';
@@ -12,22 +13,32 @@ import {
 } from '@heroicons/react/24/outline';
 import { Heading, Subheading } from '@/components/ui/Heading';
 import { Button } from '@/components/ui/Button';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { MyVisitsCard } from '@/components/resident-dashboard/MyVisitsCard';
 import { MyVehicleActivityCard } from '@/components/resident-dashboard/MyVehicleActivityCard';
 import { MyFamilyCard } from '@/components/resident-dashboard/MyFamilyCard';
 import { QuickActionsPanel } from '@/components/resident-dashboard/QuickActionsPanel';
 import { MyRecentActivityCard } from '@/components/resident-dashboard/MyRecentActivityCard';
+import { OnboardingReminders } from '@/components/resident-dashboard/OnboardingReminders';
+import { InviteMemberSheet } from '@/components/onboarding/InviteMemberSheet';
+import { computeOnboardingReminders } from '@/helpers/onboarding';
+import { useDeviceSignals } from '@/hooks/useDeviceSignals';
+import { useDismissedReminder } from '@/hooks/useDismissedReminder';
+import { useMyHousehold } from '@/hooks/useMyHousehold';
 import { getVisits } from '@/api/VisitAPI';
 import { getVehicles } from '@/api/VehicleAPI';
 import { listPlateDetections } from '@/api/DetectionsAPI';
-import { getFamilyById } from '@/api/FamilyAPI';
 import type { Visit, Vehicle } from '@/types/index';
 import type { PlateDetection } from '@/api/DetectionsAPI';
 
 export default function ResidentDashboardView() {
   const { data: user } = useAuth();
   const { unreadCount } = useNotifications();
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [searchParams] = useSearchParams();
+  const focusHousehold = searchParams.get('household') === '1';
+  const householdRef = useRef<HTMLDivElement>(null);
+  const [householdHighlighted, setHouseholdHighlighted] = useState(false);
 
   // Query para obtener visitas (backend filtra automáticamente por rol)
   const { data: myVisits = [], isLoading: visitsLoading } = useQuery<Visit[]>({
@@ -98,11 +109,40 @@ export default function ResidentDashboardView() {
     return myVehiclePlates.includes(detection.plate.toUpperCase()) && detectionDate >= sevenDaysAgo;
   }).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-  // Query para obtener detalles completos de la familia (incluyendo miembros)
-  const { data: familyDetails } = useQuery({
-    queryKey: ['family', user?.family?.id],
-    queryFn: () => getFamilyById(user!.family!.id),
-    enabled: !!user?.family?.id, // Solo ejecutar si el usuario tiene familia
+  // Una sola fuente para el hogar: `GET /families/mine` (miembros con su estado, tope, titular y solicitudes).
+  const { data: household } = useMyHousehold(!!user?.family?.id);
+  const isHouseholdHead = user?.isHouseholdHead === true;
+  const canInvite = isHouseholdHead && household?.canInvite === true;
+  const canCancelInvitations = isHouseholdHead;
+
+  // Lo que el navegador dice de este equipo (app instalada, avisos), en vivo.
+  const device = useDeviceSignals();
+  const [phoneDismissed, dismissPhone] = useDismissedReminder(user?.id, 'phone');
+
+  // Una notificación con la respuesta a una solicitud abre `/resident?household=1`: se lleva la vista a la tarjeta
+  // del hogar, se resalta un momento y se le da el foco (para quien navega con teclado o lector de pantalla).
+  const householdReady = household !== undefined;
+  useEffect(() => {
+    if (!focusHousehold || !householdReady) return;
+    const node = householdRef.current;
+    if (!node) return;
+    node.scrollIntoView?.({ block: 'center' });
+    node.focus({ preventScroll: true });
+    setHouseholdHighlighted(true);
+    const timer = window.setTimeout(() => setHouseholdHighlighted(false), 2500);
+    return () => window.clearTimeout(timer);
+  }, [focusHousehold, householdReady]);
+
+  const reminders = computeOnboardingReminders({
+    vehicleCount: vehiclesLoading ? undefined : myVehicles.length,
+    isHouseholdHead,
+    canInvite,
+    // Miembros vigentes (no los deshabilitados) incluido el titular.
+    householdMemberCount: household?.members.filter((member) => member.status !== 'disabled').length,
+    pendingInvitations: household?.pendingInvitations,
+    hasPhone: !user || (typeof user.phone === 'string' && user.phone.trim() !== ''),
+    phoneDismissed,
+    device,
   });
 
   return (
@@ -134,6 +174,14 @@ export default function ResidentDashboardView() {
           </div>
         </div>
       </div>
+
+      <OnboardingReminders
+        reminders={reminders}
+        onInvite={() => setInviteOpen(true)}
+        onDismiss={(id) => {
+          if (id === 'phone') dismissPhone();
+        }}
+      />
 
       {/* Stats Cards Principales */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
@@ -251,10 +299,23 @@ export default function ResidentDashboardView() {
           </div>
 
           {/* Right Column - Mi Familia (1/3, altura completa) */}
-          <div className="lg:col-span-1 flex">
-            <MyFamilyCard 
-              family={user?.family} 
-              members={familyDetails?.members}
+          <div
+            ref={householdRef}
+            id="mi-hogar"
+            tabIndex={-1}
+            role="region"
+            aria-label="Mi hogar"
+            className={`lg:col-span-1 flex rounded-lg outline-none transition-shadow duration-300 motion-reduce:transition-none ${householdHighlighted ? 'ring-2 ring-accent' : ''}`}
+          >
+            <MyFamilyCard
+              family={user?.family}
+              members={household?.members}
+              headUserId={household?.headUserId}
+              onInvite={canInvite ? () => setInviteOpen(true) : undefined}
+              currentMembers={household?.currentMembers}
+              maxMembers={household?.maxMembers}
+              invitations={household?.invitations}
+              canCancelInvitations={canCancelInvitations}
             />
           </div>
         </div>
@@ -265,6 +326,8 @@ export default function ResidentDashboardView() {
           recentDetections={myDetections}
         />
       </div>
+
+      <InviteMemberSheet open={inviteOpen} onClose={() => setInviteOpen(false)} />
     </div>
   );
 }

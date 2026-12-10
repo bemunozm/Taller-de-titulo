@@ -246,6 +246,8 @@ export class RetentionService {
       },
       setBased('anomalies'),
       setBased('pedestrianPassages'),
+      setBased('householdInvitationsClosed'),
+      setBased('householdInvitationsApproved'),
       setBased('notifications'),
       setBased('pushDevices'),
       setBased('pendingActions'),

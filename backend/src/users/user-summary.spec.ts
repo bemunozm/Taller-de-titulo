@@ -119,15 +119,19 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
         members: [fullUser('m-1'), fullUser('m-2')],
       } as Family),
     );
-    const controller = new FamiliesController({
-      findOneDetailed,
-    } as unknown as FamiliesService);
+    const controller = new FamiliesController(
+      {
+        findOneDetailed,
+      } as unknown as FamiliesService,
+      {} as never,
+      {} as never,
+    );
 
     const family = await controller.findOne('fam-1', RESIDENT);
 
     expect(family.members).toEqual([
-      { id: 'm-1', name: 'Nombre m-1' },
-      { id: 'm-2', name: 'Nombre m-2' },
+      { id: 'm-1', name: 'Nombre m-1', isHead: false },
+      { id: 'm-2', name: 'Nombre m-2', isHead: false },
     ]);
   });
 
@@ -135,9 +139,13 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
     const getAvailableUsers = jest.fn(() =>
       Promise.resolve([fullUser('libre-1')]),
     );
-    const controller = new FamiliesController({
-      getAvailableUsers,
-    } as unknown as FamiliesService);
+    const controller = new FamiliesController(
+      {
+        getAvailableUsers,
+      } as unknown as FamiliesService,
+      {} as never,
+      {} as never,
+    );
 
     await expect(controller.getAvailableUsers({}, CONCIERGE)).resolves.toEqual([
       { id: 'libre-1', name: 'Nombre libre-1' },

@@ -38,6 +38,8 @@ import {
 import type { FamilyScope } from '../common/tenant/tenant-actor';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { Unit } from '../units/entities/unit.entity';
+import { clearHeadOfUser } from './family-head';
+import { cancelPendingInvitations } from './household-invitation-cancellation';
 import { containsPattern } from '../common/utils/like-pattern.util';
 import { resolvePaging } from '../common/validation/paged-query.dto';
 import {
@@ -687,8 +689,15 @@ export class FamiliesService {
         [id],
       );
       await manager.query(
-        `UPDATE "families" SET "unit_id" = NULL, "deletedAt" = now(), "deletedById" = $2, "updatedAt" = now() WHERE "id" = $1`,
+        `UPDATE "families" SET "unit_id" = NULL, "headUserId" = NULL, "deletedAt" = now(), "deletedById" = $2, "updatedAt" = now() WHERE "id" = $1`,
         [id, actorId],
+      );
+      // Las solicitudes pendientes del hogar no sobreviven a su eliminación
+      // (restaurar la familia no las revive: quedan canceladas).
+      await cancelPendingInvitations(
+        (sql, params) => manager.query(sql, params),
+        { kind: 'family', familyId: id },
+        'family-deleted',
       );
       return members.map((member) => member.id);
     });
@@ -974,8 +983,13 @@ export class FamiliesService {
     }
 
     const userName = user.name;
-    user.family = null;
-    await this.userRepository.save(user);
+    // Si era el titular del hogar, la familia queda sin titular: el retiro y la
+    // limpieza van en la misma transacción.
+    await this.dataSource.transaction(async (manager) => {
+      user.family = null;
+      await manager.getRepository(User).save(user);
+      await clearHeadOfUser(manager, userId);
+    });
 
     this.logger.log(`Usuario ${user.id} removido de la familia ${family.id}`);
 

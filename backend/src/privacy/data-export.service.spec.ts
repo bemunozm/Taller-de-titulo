@@ -47,6 +47,9 @@ function user(): User {
     profilePicture: null,
     deletedAt: null as unknown as Date,
     anonymizedAt: null,
+    onboardingCompletedAt: T0,
+    privacyPolicyAcceptedVersion: '1.0',
+    privacyPolicyAcceptedAt: T0,
     roles: [
       { id: 'r2', name: 'Residente' },
       { id: 'r1', name: 'Conserje' },
@@ -57,6 +60,7 @@ function user(): User {
       organizationId: ORG_A,
       name: 'Familia Pérez',
       description: null,
+      headUserId: USER_ID,
       active: true,
       digitalConciergeEnabled: true,
       createdAt: T0,
@@ -159,7 +163,25 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
     };
     visits = { find: jest.fn().mockResolvedValue([visit()]) };
     notifications = { find: jest.fn().mockResolvedValue([notification()]) };
-    query = jest.fn().mockResolvedValue([{ id: ORG_A, name: 'San Lorenzo' }]);
+    query = jest.fn((sql: string) =>
+      Promise.resolve(
+        sql.includes('"household_invitations"')
+          ? [
+              {
+                id: 'inv-1',
+                name: 'Luis Pérez',
+                status: 'rejected',
+                createdAt: T0,
+                decidedAt: T0,
+                rejectionReason: 'Ya tiene cuenta',
+                // Datos del tercero que NO deben salir: el SELECT no los pide.
+                rut: '11.222.333-4',
+                email: 'luis@x.cl',
+              },
+            ]
+          : [{ id: ORG_A, name: 'San Lorenzo' }],
+      ),
+    );
     service = new DataExportService(
       users as unknown as Repository<User>,
       vehicles as unknown as Repository<Vehicle>,
@@ -195,6 +217,9 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
         hasProfilePicture: true,
         roles: ['Conserje', 'Residente'],
         condominium: { id: ORG_A, name: 'San Lorenzo' },
+        onboardingCompletedAt: T0.toISOString(),
+        privacyPolicyAcceptedVersion: '1.0',
+        privacyPolicyAcceptedAt: T0.toISOString(),
         createdAt: T0.toISOString(),
         updatedAt: T0.toISOString(),
       },
@@ -202,6 +227,7 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
         id: 'f1',
         name: 'Familia Pérez',
         description: null,
+        isHouseholdHead: true,
         unit: {
           identifier: 'A-101',
           block: 'A',
@@ -222,6 +248,16 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
           accessLevel: 'residente',
           active: true,
           createdAt: T0.toISOString(),
+        },
+      ],
+      householdInvitations: [
+        {
+          id: 'inv-1',
+          guestName: 'Luis Pérez',
+          status: 'rejected',
+          createdAt: T0.toISOString(),
+          decidedAt: T0.toISOString(),
+          rejectionReason: 'Ya tiene cuenta',
         },
       ],
       visitsHosted: [
@@ -298,6 +334,28 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
       }),
     );
     expect(query).toHaveBeenCalledWith(expect.any(String), [USER_ID]);
+  });
+
+  it('exporta las solicitudes de invitación que pidió el titular (del invitado, solo el nombre)', async () => {
+    const exported = await service.exportForUser(USER_ID, NOW);
+
+    expect(exported.householdInvitations).toEqual([
+      {
+        id: 'inv-1',
+        guestName: 'Luis Pérez',
+        status: 'rejected',
+        createdAt: T0.toISOString(),
+        decidedAt: T0.toISOString(),
+        rejectionReason: 'Ya tiene cuenta',
+      },
+    ]);
+    const serialized = JSON.stringify(exported.householdInvitations);
+    expect(serialized).not.toContain('11.222.333-4');
+    expect(serialized).not.toContain('luis@x.cl');
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('WHERE "requestedById" = $1'),
+      [USER_ID],
+    );
   });
 
   it('sin familia ni condominio: null', async () => {

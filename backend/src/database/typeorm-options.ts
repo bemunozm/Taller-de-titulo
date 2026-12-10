@@ -42,9 +42,74 @@ export interface BuiltTypeOrmOptions {
   synchronize: boolean;
   migrationsRun: false;
   migrations: string[];
+  /** Opciones del driver `pg` (topes de espera; vacío en el CLI). */
+  extra: Record<string, number>;
 }
 
-export function buildTypeOrmOptions(config: ConfigReader): BuiltTypeOrmOptions {
+/**
+ * Topes de espera de la conexión (red de seguridad; `0` = sin tope). Evitan que
+ * una espera que nadie va a resolver (lock que no se libera, transacción
+ * abierta que quedó esperando a JavaScript) retenga conexiones del pool hasta
+ * agotarlo y tumbe todo el backend.
+ *  - `DB_LOCK_TIMEOUT_MS` (15 s): un `SELECT ... FOR ...`/`UPDATE` que espera un
+ *    lock de otra transacción falla (55P03) en vez de esperar sin fin. Las
+ *    esperas legítimas duran milisegundos.
+ *  - `DB_STATEMENT_TIMEOUT_MS` (60 s): ninguna consulta de la app corre tanto
+ *    (los barridos de retención van en lotes acotados).
+ *  - `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` (60 s): Postgres cierra la sesión de
+ *    una transacción que lleva ese tiempo sin recibir consultas.
+ * Solo rigen en el runtime: el CLI de migraciones (`data-source.ts`) NO los
+ * aplica, porque un `CREATE INDEX` o un `ALTER TABLE` largo es legítimo.
+ */
+export const DB_TIMEOUT_DEFAULTS_MS = Object.freeze({
+  DB_LOCK_TIMEOUT_MS: 15_000,
+  DB_STATEMENT_TIMEOUT_MS: 60_000,
+  DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: 60_000,
+});
+export type DbTimeoutName = keyof typeof DB_TIMEOUT_DEFAULTS_MS;
+export const MAX_DB_TIMEOUT_MS = 3_600_000;
+
+/** Interpreta un tope en ms; vacío -> default; inválido lanza (fail-closed). */
+export function parseDbTimeoutMs(
+  name: DbTimeoutName,
+  raw: string | undefined,
+): number {
+  const value = raw?.trim() ?? '';
+  if (value === '') {
+    return DB_TIMEOUT_DEFAULTS_MS[name];
+  }
+  if (!/^\d+$/.test(value) || Number.parseInt(value, 10) > MAX_DB_TIMEOUT_MS) {
+    throw new Error(
+      `${name}: debe ser un entero de milisegundos entre 0 y ${MAX_DB_TIMEOUT_MS} (0 = sin tope)`,
+    );
+  }
+  return Number.parseInt(value, 10);
+}
+
+/** Opciones del driver `pg` (vía `extra`) con los topes; los `0` se omiten. */
+function connectionTimeouts(config: ConfigReader): Record<string, number> {
+  const timeouts: Record<string, number> = {};
+  const map: Array<[DbTimeoutName, string]> = [
+    ['DB_LOCK_TIMEOUT_MS', 'lock_timeout'],
+    ['DB_STATEMENT_TIMEOUT_MS', 'statement_timeout'],
+    [
+      'DB_IDLE_IN_TRANSACTION_TIMEOUT_MS',
+      'idle_in_transaction_session_timeout',
+    ],
+  ];
+  for (const [name, option] of map) {
+    const ms = parseDbTimeoutMs(name, config.get(name));
+    if (ms > 0) {
+      timeouts[option] = ms;
+    }
+  }
+  return timeouts;
+}
+
+export function buildTypeOrmOptions(
+  config: ConfigReader,
+  target: 'runtime' | 'cli' = 'runtime',
+): BuiltTypeOrmOptions {
   const synchronize = config.get('DB_SYNCHRONIZE') === 'true';
 
   if (synchronize && config.get('NODE_ENV') === 'production') {
@@ -71,5 +136,6 @@ export function buildTypeOrmOptions(config: ConfigReader): BuiltTypeOrmOptions {
     migrationsRun: false,
     // Un solo nivel: NO recursa a `migrations/legacy/`.
     migrations: [join(SRC_ROOT, 'migrations', '*.{ts,js}')],
+    extra: target === 'runtime' ? connectionTimeouts(config) : {},
   };
 }

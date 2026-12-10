@@ -64,6 +64,12 @@ export const EMITTED_AUDIT_ACTIONS: readonly AuditAction[] = [
   AuditAction.DATA_EXPORT,
   AuditAction.DATA_ERASURE,
   AuditAction.RETENTION_SWEEP,
+  AuditAction.INVITATION_REQUEST,
+  AuditAction.INVITATION_APPROVE,
+  AuditAction.INVITATION_REJECT,
+  AuditAction.INVITATION_CANCEL,
+  AuditAction.INVITATION_EXPIRE,
+  AuditAction.ACTIVATION_RESEND,
 ];
 
 /** Módulos con al menos un emisor (`MEDIAMTX` no tiene). */
@@ -93,6 +99,7 @@ export const AUDIT_ENTITY_TYPES: readonly string[] = [
   'Stream',
   'AnomalyEvent',
   'Family',
+  'HouseholdInvitation',
   'Role',
   'Permission',
   'Vehicle',

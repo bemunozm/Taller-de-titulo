@@ -14,6 +14,7 @@ import {
   type SqlExecutor,
 } from './retention.repository';
 import {
+  ANONYMIZE_HOUSEHOLD_INVITATION_SET_SQL,
   ANONYMIZE_SESSION_SET_SQL,
   anonymizeVisitSetSql,
   orphanVisitorVehicleSql,
@@ -24,6 +25,7 @@ import { MASKED_PLATE } from './privacy-identifiers';
 import { firstNumber, requiredString, rowsOf, stringOrNull } from './sql-rows';
 import type { SubjectErasureRequest } from './erasure-request';
 import { VehicleAccessLevel } from '../vehicles/vehicle-access';
+import { cancelPendingInvitations } from '../families/household-invitation-cancellation';
 
 /**
  * Qué parte de las coincidencias se pide: las que se pueden suprimir ya
@@ -103,6 +105,15 @@ export interface ErasureTransaction {
     organizationId: string,
     sessionKeys: readonly string[],
     limit: number,
+  ) => Promise<number>;
+  /**
+   * Solicitudes de invitación del hogar (`household_invitations`) del
+   * condominio cuyo RUT coincide (solo solicitudes por RUT): cancela las
+   * pendientes (con su registro de auditoría de sistema) y depura los datos
+   * del invitado de todas; la fila se conserva. Devuelve cuántas depuró.
+   */
+  purgeHouseholdInvitations: (
+    request: SubjectErasureRequest,
   ) => Promise<number>;
 }
 
@@ -381,6 +392,30 @@ export function createErasureTransaction(
           [...kept.detectionIds],
           limit,
         ],
+      );
+    },
+
+    async purgeHouseholdInvitations(request) {
+      // Solo el RUT identifica a la persona en una solicitud (su patente no se pide).
+      if (request.kind !== 'rut') {
+        return 0;
+      }
+      await cancelPendingInvitations(
+        execute,
+        {
+          kind: 'rut',
+          organizationId: request.organizationId,
+          rutKey: request.key,
+        },
+        'privacy-purge',
+      );
+      return affected(
+        `WITH affected AS (
+           UPDATE "household_invitations" t SET ${ANONYMIZE_HOUSEHOLD_INVITATION_SET_SQL}
+           WHERE t."organizationId" = $1 AND ${rutKeySql('t."rut"')} = $2
+           RETURNING 1
+         ) SELECT count(*)::int AS "affected" FROM affected`,
+        [request.organizationId, request.key],
       );
     },
 

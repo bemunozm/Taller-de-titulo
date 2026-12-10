@@ -312,8 +312,53 @@ function resolveDetections(ctx: Context): Phrase | null {
   return null
 }
 
+/**
+ * Solicitudes para sumar a un familiar (`INVITATION_*`, entidad `HouseholdInvitation`). La bitácora no guarda
+ * el nombre, RUT ni correo del invitado (solo el correo enmascarado), así que la frase no los nombra.
+ */
+function resolveInvitation(ctx: Context): Phrase | null {
+  const reasonGiven = ctx.newValue?.rejectionReasonProvided === true
+  switch (ctx.log.action) {
+    case 'INVITATION_REQUEST':
+      return { subject: 'actor', parts: [plainPart('pidió sumar a un familiar a su hogar')], detail: 'Espera la aprobación de la administración' }
+    case 'INVITATION_APPROVE':
+      return {
+        subject: 'actor',
+        parts: [plainPart('aprobó la solicitud para sumar a un familiar')],
+        detail:
+          ctx.newValue?.activationEmailSent === false
+            ? 'Se creó la cuenta, pero el correo de activación no salió'
+            : 'Se creó la cuenta y salió el correo de activación',
+      }
+    case 'INVITATION_REJECT':
+      return { subject: 'actor', parts: [plainPart('rechazó la solicitud para sumar a un familiar')], detail: reasonGiven ? 'Con motivo para el titular' : null }
+    case 'INVITATION_CANCEL':
+      // Sin actor, la cancelación la hizo el sistema (p. ej. el titular dejó de serlo o se anonimizó la cuenta).
+      if (ctx.actor === null) {
+        return { subject: 'none', parts: [plainPart('Se canceló automáticamente una solicitud para sumar a un familiar')] }
+      }
+      return { subject: 'actor', parts: [plainPart('canceló su solicitud para sumar a un familiar')] }
+    case 'INVITATION_EXPIRE':
+      return { subject: 'none', parts: [plainPart('Venció una solicitud para sumar a un familiar')], detail: 'Pasaron 30 días sin respuesta' }
+    default:
+      return null
+  }
+}
+
 function resolveFamilies(ctx: Context): Phrase | null {
   const { log, label, description } = ctx
+  const invitation = resolveInvitation(ctx)
+  if (invitation) return invitation
+  // El titular reenvía la activación de un familiar. Acción propia que define el backend; una acción que esta
+  // aplicación no conoce cae en la frase genérica.
+  const rawAction: string = log.action
+  if (rawAction === 'ACTIVATION_RESEND') {
+    return {
+      subject: 'actor',
+      parts: [plainPart('reenvió el correo de activación de un familiar')],
+      detail: ctx.newValue?.activationEmailSent === false ? 'El correo no salió' : null,
+    }
+  }
   if (log.action !== 'CREATE' && log.action !== 'UPDATE' && log.action !== 'DELETE') return null
   const restored = description.includes('restaurad')
   const verb = log.action === 'CREATE' ? 'creó' : log.action === 'DELETE' ? 'eliminó' : restored ? 'restauró' : 'cambió'

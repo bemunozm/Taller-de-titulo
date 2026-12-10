@@ -5,6 +5,7 @@ import {
   Column,
   DeleteDateColumn,
   Entity,
+  JoinColumn,
   JoinTable,
   ManyToMany,
   ManyToOne,
@@ -32,6 +33,9 @@ import {
  *   better-auth en `account.password` (cuenta `credential`); la columna legacy
  *   `user.password` se eliminó en la Fase 4 (P2, hallazgo A1).
  */
+/** Largo de la columna y tope del DTO de `accept-privacy`. */
+export const USER_PRIVACY_POLICY_VERSION_MAX_LENGTH = 10;
+
 @Entity({ name: 'user' })
 export class User {
   @PrimaryGeneratedColumn('uuid')
@@ -125,11 +129,62 @@ export class User {
   activationEmailSentAt: Date | null;
 
   /**
+   * Titular del hogar que originó la cuenta (aprobación de una solicitud de
+   * invitación). FK a `user` con `ON DELETE SET NULL`. `null` en las cuentas
+   * creadas por un administrador por su cuenta. Sirve para el texto del
+   * correo de activación y para la trazabilidad.
+   */
+  @Column({ type: 'uuid', nullable: true })
+  invitedByUserId: string | null;
+
+  @ManyToOne(() => User, { nullable: true, onDelete: 'SET NULL' })
+  @JoinColumn({
+    name: 'invitedByUserId',
+    foreignKeyConstraintName: 'FK_user_invitedByUserId_user',
+  })
+  invitedBy?: User | null;
+
+  /**
+   * Reenvíos de activación que hizo el TITULAR del hogar a esta cuenta
+   * (`POST /families/mine/members/:id/resend-activation`): total y
+   * ventana de 24 h. Solo los lee y escribe `UsersService` con SQL atómico;
+   * `select: false` los deja fuera de cualquier respuesta.
+   */
+  @Column({ type: 'smallint', default: 0, select: false })
+  householdResendCount: number;
+
+  @Column({ type: 'timestamptz', nullable: true, select: false })
+  householdResendWindowStartedAt: Date | null;
+
+  @Column({ type: 'smallint', default: 0, select: false })
+  householdResendWindowCount: number;
+
+  /**
    * Cuándo la persona definió su contraseña y activó la cuenta. `null` en las
    * cuentas activadas antes de existir esta columna (no se puede reconstruir).
    */
   @Column({ type: 'timestamptz', nullable: true })
   activatedAt: Date | null;
+
+  /**
+   * Cuándo la persona terminó el onboarding del residente (`POST
+   * /auth/onboarding/complete`). `null` = aún no lo termina (todas las cuentas
+   * anteriores a la columna: lo verán en su próximo ingreso).
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  onboardingCompletedAt: Date | null;
+
+  /** Versión de la política de privacidad que aceptó (`^\d+\.\d+$`, máx. 10). */
+  @Column({
+    type: 'varchar',
+    length: USER_PRIVACY_POLICY_VERSION_MAX_LENGTH,
+    nullable: true,
+  })
+  privacyPolicyAcceptedVersion: string | null;
+
+  /** Cuándo aceptó esa versión de la política de privacidad. */
+  @Column({ type: 'timestamptz', nullable: true })
+  privacyPolicyAcceptedAt: Date | null;
 
   @ManyToMany(() => Role, (role) => role.users, { eager: true })
   @JoinTable()
@@ -157,6 +212,14 @@ export class User {
     const status = userStatusOf(this);
     return {
       ...rest,
+      // Solo con la familia cargada (una carga parcial no debe afirmar nada):
+      // `familyId` y si la persona es el titular de su hogar.
+      ...householdFieldsOf(this),
+      // Siempre presentes y con `null` explícito si no hay valor: el frontend
+      // solo manda al onboarding con `null` (un campo ausente = backend antiguo).
+      onboardingCompletedAt: this.onboardingCompletedAt ?? null,
+      privacyPolicyAcceptedVersion: this.privacyPolicyAcceptedVersion ?? null,
+      privacyPolicyAcceptedAt: this.privacyPolicyAcceptedAt ?? null,
       hasProfilePicture:
         typeof profilePictureKey === 'string' && profilePictureKey.length > 0,
       // Solo con los campos de los que se deriva cargados (una entidad
@@ -164,6 +227,30 @@ export class User {
       ...(status === null ? {} : { status }),
     };
   }
+}
+
+/**
+ * `familyId` / `isHouseholdHead` de una cuenta, derivados de la familia
+ * cargada: `{}` si la relación no se cargó (o se cargó sin `headUserId`).
+ */
+export function householdFieldsOf(user: Pick<User, 'id' | 'family'>): {
+  familyId?: string | null;
+  isHouseholdHead?: boolean;
+} {
+  const family = user.family;
+  if (family === undefined) {
+    return {};
+  }
+  if (family === null) {
+    return { familyId: null, isHouseholdHead: false };
+  }
+  if (family.headUserId === undefined) {
+    return { familyId: family.id };
+  }
+  return {
+    familyId: family.id,
+    isHouseholdHead: family.headUserId === user.id,
+  };
 }
 
 /**

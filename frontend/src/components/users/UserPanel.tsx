@@ -193,6 +193,7 @@ function UserFacts({ user, now }: { user: UserListItem; now: Date }) {
         <Fact label="Edad">{user.age ? `${user.age} años` : 'Sin edad'}</Fact>
       )}
       <Fact label="Registrada el">{registered}</Fact>
+      {user.invitedBy?.name ? <Fact label="Invitado por">{user.invitedBy.name}</Fact> : null}
       {organization ? <Fact label="Condominio">{organization}</Fact> : null}
     </dl>
   )

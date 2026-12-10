@@ -248,13 +248,15 @@ describe('AuditLogsView: filtros y URL', () => {
     expect(screen.getByTestId('url')).toHaveTextContent('action=LOGIN_FAILED')
   })
 
-  it('sin catálogo del servidor ofrece las 17 acciones con emisor', async () => {
+  it('sin catálogo del servidor ofrece las 23 acciones con emisor', async () => {
     setup({ extraRoutes: [['/audit/catalog', () => ({ kinds: [], modules: [], actions: [], entityTypes: [] })]] })
     renderView()
     await screen.findByText('312')
     const select = screen.getByRole('combobox', { name: 'Acción' })
-    expect(within(select).getAllByRole('option')).toHaveLength(18)
+    expect(within(select).getAllByRole('option')).toHaveLength(24)
     expect(within(select).getByRole('option', { name: 'Exportación de datos personales' })).toBeInTheDocument()
+    expect(within(select).getByRole('option', { name: 'Solicitud de invitación' })).toBeInTheDocument()
+    expect(within(select).getByRole('option', { name: 'Aprobación de invitación' })).toBeInTheDocument()
   })
 
   it('"Incluir consultas" explica que la búsqueda de patentes es una consulta', async () => {

@@ -521,6 +521,25 @@ function UserFormBody({ target, exit, savingRef, onSavingChange, onSaved, onView
             </select>
           </Field>
 
+          {/* Solo al crear: el servidor fija el titular con `isHouseholdHead` y exige que haya familia. */}
+          {!isEditing && familyId ? (
+            <label htmlFor={fieldId('head')} className="flex min-h-11 cursor-pointer items-start gap-3 rounded-xl border border-border bg-surface p-3.5">
+              <input
+                id={fieldId('head')}
+                type="checkbox"
+                aria-describedby={`${fieldId('head')}-hint`}
+                className="mt-0.5 size-5 shrink-0 accent-(--color-brand)"
+                {...register('isHouseholdHead')}
+              />
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="text-sm font-semibold text-fg">Es el titular de este hogar</span>
+                <span id={`${fieldId('head')}-hint`} className="text-xs leading-snug text-fg-muted">
+                  Podrá invitar a los demás miembros de su hogar.
+                </span>
+              </span>
+            </label>
+          ) : null}
+
           {isEditing ? null : (
             <div className="flex items-start gap-2.5 rounded-xl bg-selected p-3.5 text-sm text-fg-muted">
               <EnvelopeIcon aria-hidden="true" className="mt-px size-[18px] shrink-0" />

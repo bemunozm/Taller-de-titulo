@@ -33,6 +33,7 @@ describe('Ciclo de vida de las cuentas', () => {
     findOne: jest.Mock;
     update: jest.Mock;
     softDelete: jest.Mock;
+    manager: { query: jest.Mock };
   };
   let requestPasswordReset: jest.Mock;
   let service: UsersService;
@@ -42,6 +43,8 @@ describe('Ciclo de vida de las cuentas', () => {
       findOne: jest.fn(),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
       softDelete: jest.fn().mockResolvedValue({ affected: 1 }),
+      // sendActivationEmail invalida los enlaces anteriores (DELETE en verification).
+      manager: { query: jest.fn().mockResolvedValue([]) },
     };
     requestPasswordReset = jest.fn().mockResolvedValue({ status: true });
     service = new UsersService(

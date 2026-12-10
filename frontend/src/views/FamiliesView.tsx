@@ -7,6 +7,7 @@ import { FamilyFilterBar } from '@/components/families/FamilyFilterBar'
 import { FamilyFormSheet, type FamilyFormMode, type FamilyFormTarget } from '@/components/families/FamilyFormSheet'
 import { FamilyList } from '@/components/families/FamilyList'
 import { FamilyPanel } from '@/components/families/FamilyPanel'
+import { HouseholdInvitationsSection } from '@/components/families/HouseholdInvitationsSection'
 import {
   FamiliesEmpty,
   FamiliesLoadError,
@@ -19,6 +20,7 @@ import { ModuleHeader } from '@/components/settings/ModuleHeader'
 import { DetailFailure, DetailLoading } from '@/components/traceability/DetailStates'
 import { TraceSearch } from '@/components/traceability/TraceSearch'
 import { Button } from '@/components/ui/Button'
+import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/SegmentedControl'
 import { BRAND_BUTTON_FIT } from '@/components/visits/visitButtonStyles'
 import { familyMemberCount } from '@/helpers/familyDisplay'
 import { isUuid } from '@/helpers/householdIds'
@@ -32,11 +34,20 @@ import {
   readFamilyStatus,
   toFamilyListParams,
 } from '@/helpers/familyFilters'
+import {
+  INVITATION_PARAMS,
+  REQUESTS_SECTION,
+  isRequestsSection,
+  readInvitationStatus,
+  type InvitationStatusFilter,
+} from '@/helpers/invitationFilters'
 import { useDebouncedValue } from '@/hooks/useDebouncedValue'
 import { useFamilyDetail, useFamilyList } from '@/hooks/useFamilyList'
 import { useFamilyPermissions } from '@/hooks/useFamilyPermissions'
+import { usePendingInvitationCount } from '@/hooks/useHouseholdInvitations'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
 import { useMissingParam } from '@/hooks/useMissingParam'
+import { usePermissions } from '@/hooks/usePermissions'
 import { useUpdateSearchParams } from '@/hooks/useUpdateSearchParams'
 import type { Family, FamilyDetail, FamilyListItem, FamilyStatus } from '@/types/index'
 
@@ -44,6 +55,8 @@ const SEARCH_DEBOUNCE_MS = 250
 const SEARCH_LABEL = 'Buscar por nombre, unidad o persona'
 const MISSING_MESSAGE = 'No encontramos esa familia.'
 const DETAIL_LABEL = 'Detalle de la familia'
+
+type FamiliesSection = 'families' | 'requests'
 
 interface OpenedFromList {
   familyOpened?: boolean
@@ -68,6 +81,16 @@ export function FamiliesView() {
   const isDesktop = useIsDesktop()
   const permissions = useFamilyPermissions()
   const { canCreate, canUpdate, canDelete, canViewAll } = permissions
+
+  // --- Sección "Solicitudes" (aprobar o rechazar las invitaciones de los titulares): exige `users.create` ---
+  const { hasPermission } = usePermissions()
+  const canReviewInvitations = hasPermission('users.create')
+  const pendingInvitations = usePendingInvitationCount(canReviewInvitations)
+  const requestsOpen = canReviewInvitations && isRequestsSection(params)
+  // El aviso de una solicitud nueva puede llegar a quien no tiene `users.create`: se le dice por qué no ve nada.
+  const requestsLinkedWithoutPermission = !canReviewInvitations && isRequestsSection(params)
+  const invitationStatus = readInvitationStatus(params)
+  const highlightedInvitation = params.get(INVITATION_PARAMS.invitation)
 
   // --- Filtros y búsqueda ---
   // Sin ver todo el condominio no hay filtros ni búsqueda: el servidor solo entrega la propia familia.
@@ -119,6 +142,16 @@ export function FamiliesView() {
     next.delete(FAMILY_PARAMS.edit)
     return `?${next.toString()}`
   }
+
+  const changeSection = (next: FamiliesSection) =>
+    updateParams({
+      [INVITATION_PARAMS.section]: next === 'requests' ? REQUESTS_SECTION : null,
+      [INVITATION_PARAMS.invitation]: null,
+      [INVITATION_PARAMS.status]: null,
+      [FAMILY_PARAMS.family]: null,
+    })
+  const changeInvitationStatus = (next: InvitationStatusFilter) =>
+    updateParams({ [INVITATION_PARAMS.status]: next === 'pending' ? null : next, [INVITATION_PARAMS.section]: REQUESTS_SECTION })
 
   const changeStatus = (next: FamilyStatus) => updateParams({ ...familyStatusChanges(next), [FAMILY_PARAMS.family]: null })
   const clearFilters = () => {
@@ -237,12 +270,23 @@ export function FamiliesView() {
 
   const searchVisible = isDesktop || searchOpen || search !== ''
 
+  const sectionOptions: SegmentedControlOption<FamiliesSection>[] = [
+    { value: 'families', label: 'Familias' },
+    {
+      value: 'requests',
+      label: 'Solicitudes',
+      badge: pendingInvitations,
+      badgeLabel: pendingInvitations === 1 ? '1 pendiente' : `${pendingInvitations ?? 0} pendientes`,
+    },
+  ]
+
   return (
     <div className="flex flex-col">
       <ModuleHeader
         title={canViewAll ? 'Familias' : 'Mi familia'}
         crumb="Familias"
         actions={
+          requestsOpen ? undefined : (
           <>
             {canViewAll ? (
               isDesktop ? (
@@ -274,16 +318,40 @@ export function FamiliesView() {
               <TraceSearch value={search} onChange={setSearch} label={SEARCH_LABEL} className="w-full" />
             ) : null}
           </>
+          )
         }
       />
 
-      {canViewAll ? (
+      {canReviewInvitations ? (
         <div className="mb-5 lg:mb-6">
-          <FamilyFilterBar status={status} counts={list.counts} canSeeDeleted={canDelete} onChange={changeStatus} />
+          <SegmentedControl<FamiliesSection>
+            aria-label="Sección de familias"
+            options={sectionOptions}
+            value={requestsOpen ? 'requests' : 'families'}
+            onChange={changeSection}
+          />
         </div>
       ) : null}
 
-      <ListDetailLayout list={content} detail={detailContent} placeholder="Elige una familia para ver su detalle." isDesktop={isDesktop} />
+      {requestsLinkedWithoutPermission ? (
+        <p role="status" className="mb-5 rounded-xl bg-surface-2 px-3.5 py-3 text-sm leading-snug text-fg-muted lg:mb-6">
+          No tienes permiso para revisar solicitudes. Pídele a otra persona de la administración que la apruebe o la rechace.
+        </p>
+      ) : null}
+
+      {requestsOpen ? (
+        <HouseholdInvitationsSection status={invitationStatus} onStatusChange={changeInvitationStatus} highlightId={highlightedInvitation} />
+      ) : (
+        <>
+          {canViewAll ? (
+            <div className="mb-5 lg:mb-6">
+              <FamilyFilterBar status={status} counts={list.counts} canSeeDeleted={canDelete} onChange={changeStatus} />
+            </div>
+          ) : null}
+
+          <ListDetailLayout list={content} detail={detailContent} placeholder="Elige una familia para ver su detalle." isDesktop={isDesktop} />
+        </>
+      )}
 
       <FamilyFormSheet target={formTarget} onClose={closeForm} onSaved={handleSaved} />
       <FamilyDeleteDialog

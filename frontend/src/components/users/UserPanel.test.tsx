@@ -190,3 +190,22 @@ describe('UserPanel: celular', () => {
     expect(handlers.onClose).toHaveBeenCalled()
   })
 })
+
+describe('UserPanel: invitado por', () => {
+  it('si la cuenta nació de la solicitud de un titular, dice quién la invitó', () => {
+    renderPanel({ ...CAMILA, invitedBy: { id: 'tit-1', name: 'Roberto Rojas' } })
+
+    const panel = within(screen.getByRole('complementary', { name: 'Detalle del usuario' }))
+    expect(panel.getByText('Invitado por').nextSibling).toHaveTextContent('Roberto Rojas')
+  })
+
+  it('sin invitador (la creó la administración) o sin el dato no muestra la fila', () => {
+    renderPanel({ ...CAMILA, invitedBy: null })
+    expect(screen.queryByText('Invitado por')).not.toBeInTheDocument()
+  })
+
+  it('un backend que no manda invitedBy no rompe el panel', () => {
+    renderPanel(CAMILA)
+    expect(screen.queryByText('Invitado por')).not.toBeInTheDocument()
+  })
+})

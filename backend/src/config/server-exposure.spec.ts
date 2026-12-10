@@ -29,6 +29,8 @@ function validEnv(
     R2_BUCKET: 'vigilia-media',
     R2_ACCESS_KEY_ID: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
     R2_SECRET_ACCESS_KEY: 'k9Zq3Lw7Xp2Rt6Yb1Nc5Hd8Jf4Gs0AeUi7Vm3Qx',
+    // Remitente: obligatorio en producción.
+    MAIL_FROM: 'Vigilia <no-reply@vigilia.test>',
     DB_HOST: 'localhost',
     DB_PORT: '5455',
     DB_USER: 'vigilia',

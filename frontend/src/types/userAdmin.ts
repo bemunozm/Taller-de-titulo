@@ -40,6 +40,8 @@ export interface UserListItem {
   anonymizedAt: string | null
   roles: UserRoleRef[]
   family: UserFamilyRef | null
+  /** El titular que originó la cuenta al aprobarse su solicitud; `null` (o ausente) si la creó la administración. */
+  invitedBy?: { id: string; name: string } | null
   /** Solo para el super administrador; `null` = cuenta de plataforma. */
   organization?: { id: string; name: string } | null
 }

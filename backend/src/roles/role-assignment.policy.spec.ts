@@ -339,6 +339,55 @@ describe('RoleAssignmentPolicy con los DEFAULT_ROLES reales (corrección P5)', (
     );
   });
 
+  describe('families.invite-own-member (aprobar una invitación asigna el rol Residente)', () => {
+    it.each(['Residente', 'Administrador', 'Desarrollador'])(
+      '%s tiene el permiso',
+      (name) => {
+        expect(roleByName.get(name)?.permissions).toContain(
+          'families.invite-own-member',
+        );
+      },
+    );
+
+    it('el permiso nuevo NO es lo que le impide al Desarrollador asignar Residente (hoy ya le faltan otros permisos del rol)', () => {
+      const desarrollador = new Set(
+        roleByName.get('Desarrollador')?.permissions,
+      );
+      const missing = (roleByName.get('Residente')?.permissions ?? []).filter(
+        (permission) => !desarrollador.has(permission),
+      );
+
+      expect(missing).not.toContain('families.invite-own-member');
+      // Informativo: si algún día se le dan los demás permisos, el de invitar ya no estorba.
+      expect(missing.length).toBeGreaterThan(0);
+    });
+
+    it('un actor sin el permiso NO puede asignar el rol Residente (la política se aplica al administrador que aprueba)', () => {
+      const actor: PolicyActor = {
+        ...ADMIN_REAL,
+        permissionNames: new Set(
+          (administrador?.permissions ?? []).filter(
+            (permission) => permission !== 'families.invite-own-member',
+          ),
+        ),
+      };
+
+      expect(
+        evaluateRoleAssignment({
+          actor,
+          target: NEW_ACCOUNT_IN_A,
+          rolesToGrant: [assignable('Residente')],
+          changesRoles: true,
+        }),
+      ).toEqual(
+        expect.objectContaining({
+          allowed: false,
+          reason: 'permissions-not-subset',
+        }),
+      );
+    });
+  });
+
   describe('permisos de audiencia de avisos: solo receive-gate está exento', () => {
     // Un sub-administrador sin `receive-admin` (con lo demás del Administrador).
     const withoutReceiveAdmin: PolicyActor = {

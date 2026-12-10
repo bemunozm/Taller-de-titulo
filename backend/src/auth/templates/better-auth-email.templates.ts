@@ -32,12 +32,28 @@ interface BaseTemplateOptions {
   footerNote: string;
 }
 
+/**
+ * Neutraliza lo que un cliente de correo convertiría en enlace dentro de un
+ * texto que escribió OTRA persona (el nombre del titular o del invitado): una
+ * URL con esquema, un dominio ('ganaste-premio.com') o una dirección de
+ * correo. Un nombre como 'Visita ya www.sitio.cl' no debe llegar como enlace
+ * clicable desde un remitente de confianza. Se rompe el esquema (`://`), los
+ * puntos entre letras o dígitos (`[.]`) y la arroba (`[at]`); un nombre
+ * normal ('María José Pérez') no cambia. El HTML se escapa aparte.
+ */
+export function neutralizeLinks(text: string): string {
+  return text
+    .replace(/:\/\//g, ':/ /')
+    .replace(/(?<=[\p{L}\p{N}-])\.(?=[\p{L}\p{N}-])/gu, '[.]')
+    .replace(/@/g, '[at]');
+}
+
 function renderLinkEmailTemplate(
   rawName: string,
   options: BaseTemplateOptions,
 ): string {
   // Texto -> HTML escapado; `accentColor` es una constante interna de este archivo.
-  const name = escapeHtml(rawName);
+  const name = escapeHtml(neutralizeLinks(rawName));
   const title = escapeHtml(options.title);
   const heading = escapeHtml(options.heading);
   const message = escapeHtml(options.message);
@@ -131,7 +147,7 @@ function renderLinkEmailTemplate(
             <div class="header">
                 <div class="logo-space">LOGO</div>
                 <h1>${heading}</h1>
-                <p>Taller de Título</p>
+                <p>Vigilia</p>
             </div>
             <div class="content">
                 <div class="greeting">Hola ${name}</div>
@@ -198,17 +214,22 @@ export function buildPasswordResetEmailHtml(
   name: string,
   url: string,
   isNewAccount: boolean,
+  options: PasswordEmailOptions = {},
 ): string {
+  const footerNote =
+    options.ttlHours === undefined
+      ? 'Este enlace expira pronto por tu seguridad'
+      : `Este enlace vence en ${formatLinkTtl(options.ttlHours)}`;
+
   if (isNewAccount) {
     return renderLinkEmailTemplate(name, {
       title: 'Establece tu contraseña',
       heading: '¡Bienvenido!',
-      message:
-        'Un administrador creó una cuenta para ti en Taller de Título. Para comenzar a usar la plataforma, establece tu contraseña haciendo clic en el botón a continuación.',
+      message: `${activationIntro(options.inviter ?? null)} Para comenzar a usar la plataforma, establece tu contraseña haciendo clic en el botón a continuación.`,
       buttonText: 'Establecer mi contraseña',
       buttonUrl: url,
       accentColor: '#4f46e5',
-      footerNote: 'Este enlace expira pronto por tu seguridad',
+      footerNote,
     });
   }
 
@@ -220,8 +241,44 @@ export function buildPasswordResetEmailHtml(
     buttonText: 'Restablecer contraseña',
     buttonUrl: url,
     accentColor: '#dc2626',
-    footerNote: 'Este enlace expira pronto por tu seguridad',
+    footerNote,
   });
+}
+
+/** Datos opcionales del correo de activación / restablecimiento. */
+export interface PasswordEmailOptions {
+  /** Vigencia real del enlace, en horas (se dice en el correo). */
+  ttlHours?: number;
+  /** Titular del hogar que agregó a la persona (solo en la activación). */
+  inviter?: { name: string; condominiumName: string | null } | null;
+}
+
+/**
+ * "vence en 72 horas" -> "3 días": días enteros cuando la vigencia es múltiplo
+ * de 24 h, horas en otro caso.
+ */
+export function formatLinkTtl(hours: number): string {
+  if (hours >= 24 && hours % 24 === 0) {
+    const days = hours / 24;
+    return days === 1 ? '1 día' : `${days} días`;
+  }
+  return hours === 1 ? '1 hora' : `${hours} horas`;
+}
+
+/**
+ * Primera frase del correo de activación (el texto se escapa al renderizar,
+ * así que el nombre del titular o del condominio no puede inyectar HTML).
+ */
+function activationIntro(
+  inviter: { name: string; condominiumName: string | null } | null,
+): string {
+  if (!inviter) {
+    return 'Un administrador creó una cuenta para ti en Vigilia.';
+  }
+  const place = inviter.condominiumName
+    ? ` en ${neutralizeLinks(inviter.condominiumName)}`
+    : '';
+  return `${neutralizeLinks(inviter.name)} te agregó a su hogar${place}.`;
 }
 
 /**
@@ -240,7 +297,7 @@ export function buildOrganizationInvitationEmailHtml(
   return renderLinkEmailTemplate(email, {
     title: 'Invitación a un condominio',
     heading: 'Te invitaron a un condominio',
-    message: `${inviterName} te invitó a unirte a "${organizationName}" en Taller de Título. Acepta la invitación para continuar.`,
+    message: `${inviterName} te invitó a unirte a "${organizationName}" en Vigilia. Acepta la invitación para continuar.`,
     buttonText: 'Aceptar invitación',
     buttonUrl: acceptUrl,
     accentColor: '#4f46e5',

@@ -16,7 +16,7 @@ vi.mock('@/helpers/pushInvitation', async (importOriginal) => ({
 const channelState = vi.hoisted(() => ({ value: null as unknown as PushChannel }))
 vi.mock('@/hooks/usePushChannel', () => ({ usePushChannel: () => channelState.value }))
 
-const auth = vi.hoisted(() => ({ user: { id: 'user-1' } as { id: string } | undefined }))
+const auth = vi.hoisted(() => ({ user: { id: 'user-1' } as { id: string; onboardingCompletedAt?: string | null } | undefined }))
 vi.mock('@/hooks/useAuth', () => ({ useAuth: () => ({ data: auth.user }) }))
 
 vi.mock('@/hooks/usePushDeviceActions', () => ({
@@ -124,7 +124,7 @@ describe('PushInvitation: cuándo aparece', () => {
     expect(invitation()).toBeNull()
   })
 
-  it.each([['/'], ['/auth/login'], ['/profile/notifications'], ['/profile/notifications/devices']])(
+  it.each([['/'], ['/auth/login'], ['/profile/notifications'], ['/profile/notifications/devices'], ['/welcome']])(
     'tampoco en %s (sin sesión, o ya hay una invitación en la propia pantalla)',
     async (route) => {
       seed(5)
@@ -135,6 +135,36 @@ describe('PushInvitation: cuándo aparece', () => {
       expect(invitation()).toBeNull()
     },
   )
+
+  it('mientras la configuración guiada esté pendiente no aparece en ninguna ruta: el asistente ya ofrece los avisos en su paso', async () => {
+    seed(5)
+    auth.user = { id: 'user-1', onboardingCompletedAt: null }
+    renderWithProviders(<PushInvitation />, { route: '/resident' })
+
+    await waitForInvitation()
+
+    expect(invitation()).toBeNull()
+  })
+
+  it('con la configuración terminada sí aparece (la pendiente no deja huella)', async () => {
+    seed(5)
+    auth.user = { id: 'user-1', onboardingCompletedAt: '2026-12-09T10:00:00.000Z' }
+    renderWithProviders(<PushInvitation />, { route: '/resident' })
+
+    await waitForInvitation()
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+  })
+
+  it('si la persona descartó los avisos en el asistente ("Ahora no" registrado) no se le insiste al terminar', async () => {
+    seed(5, { dismissals: 1, snoozedUntil: Date.now() + 14 * 24 * 60 * 60 * 1000 })
+    auth.user = { id: 'user-1', onboardingCompletedAt: '2026-12-09T10:00:00.000Z' }
+    renderWithProviders(<PushInvitation />, { route: '/resident' })
+
+    await waitForInvitation()
+
+    expect(invitation()).toBeNull()
+  })
 
   it('si hay otro diálogo abierto (p. ej. una visita esperando respuesta), espera en vez de taparlo', async () => {
     seed(5)

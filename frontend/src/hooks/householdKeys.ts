@@ -11,6 +11,10 @@ export const availableUnitsKey = [...UNITS_KEY, 'available'] as const
 export const FAMILIES_KEY = ['families'] as const
 export const familyListKey = (params: ListFamiliesParams) => [...FAMILIES_KEY, 'list', params] as const
 export const familyDetailKey = (id: string) => [...FAMILIES_KEY, 'detail', id] as const
+/** Solicitudes de invitación al hogar (administración): cuelgan de `['families']`, así `invalidateHousehold` las refresca. */
+export const INVITATIONS_KEY = [...FAMILIES_KEY, 'invitations'] as const
+export const invitationListKey = (status: string | null) => [...INVITATIONS_KEY, 'list', status] as const
+export const PENDING_INVITATIONS_COUNT_KEY = [...INVITATIONS_KEY, 'pending-count'] as const
 export const availableUsersKey = (search: string) => [...FAMILIES_KEY, 'available-users', search] as const
 
 /**
