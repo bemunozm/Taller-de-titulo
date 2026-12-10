@@ -708,7 +708,11 @@ install_units() {
 IOT_KEYS=(IOT_SSID IOT_PSK_FILE IOT_ADDRESS IOT_LISTEN_PORT IOT_UPSTREAM IOT_CHANNEL IOT_COUNTRY IOT_IFACE)
 # Puertos que usa el kit: el puente no puede ocuparlos.
 IOT_RESERVED_PORTS=(8554 9997 41641)
+# Clave de un AP NUEVO: 24 a 63 caracteres.
 IOT_PSK_PATTERN='^[A-Za-z0-9._~+=@#%^&*()!,:;<>?/-]{24,63}$'
+# Clave de un AP que YA existe: cualquier largo válido de WPA2 (8 a 63). Los módulos ESP32 quedaron
+# sellados con ella y no se puede cambiar sin reflashearlos; solo se acepta si es la del perfil actual.
+IOT_PSK_PATTERN_EXISTING='^[A-Za-z0-9._~+=@#%^&*()!,:;<>?/-]{8,63}$'
 
 iot_reset_config() {
     IOT_SSID="Vigilia-IoT"
@@ -720,6 +724,7 @@ iot_reset_config() {
     IOT_COUNTRY=""
     IOT_IFACE="wlan0"
     IOT_PSK=""
+    IOT_PSK_SHORT=0
 }
 
 # Lee CLAVE=valor sin ejecutar nada (nunca `source`: el archivo es de root, pero es config, no código).
@@ -892,8 +897,9 @@ iot_validate_upstream() {
     fi
 }
 
-# La clave del AP: archivo 600 de root, una línea, 24 a 63 caracteres. Nunca se imprime ni se pasa
-# como argumento de un proceso (se escribe al archivo de NetworkManager con builtins).
+# La clave del AP: archivo 600 de root, una línea, 24 a 63 caracteres (8 a 63 si es la de un AP que
+# ya existe: lo decide iot_ap_plan). Nunca se imprime ni se pasa como argumento de un proceso (se
+# escribe al archivo de NetworkManager con builtins).
 iot_read_psk() {
     local file="$IOT_PSK_FILE" owner mode content
     if [[ "$file" != /* ]]; then
@@ -915,8 +921,13 @@ iot_read_psk() {
     if [[ "$content" == *$'\n'* ]]; then
         error "$file debe tener UNA sola línea (la clave)"
     fi
+    IOT_PSK_SHORT=0
     if [[ ! "$content" =~ $IOT_PSK_PATTERN ]]; then
-        error "La clave de $file no sirve: 24 a 63 caracteres de [A-Za-z0-9] y . _ ~ + = @ # % ^ & * ( ) ! , : ; < > ? / - (sin espacios, comillas ni barra invertida). No se muestra"
+        if [[ ! "$content" =~ $IOT_PSK_PATTERN_EXISTING ]]; then
+            error "La clave de $file no sirve: 24 a 63 caracteres de [A-Za-z0-9] y . _ ~ + = @ # % ^ & * ( ) ! , : ; < > ? / - (sin espacios, comillas ni barra invertida). No se muestra"
+        fi
+        # Menos de 24: solo vale si es la clave del AP que ya existe (iot_ap_plan).
+        IOT_PSK_SHORT=1
     fi
     IOT_PSK="$content"
 }
@@ -1061,11 +1072,23 @@ join_by_comma() {
 
 # Plan del AP, SOLO lectura: si el perfil existe y difiere en algo crítico, aborta antes de tocar nada.
 iot_ap_plan() {
+    local current_psk
     IOT_AP_FILE="$(iot_find_profile)"
     IOT_DIFF_CRITICAL=()
     IOT_DIFF_SOFT=()
     if [[ -z "$IOT_AP_FILE" ]]; then
+        if [[ "$IOT_PSK_SHORT" == "1" ]]; then
+            error "La clave de $IOT_PSK_FILE tiene menos de 24 caracteres: para un AP nuevo se exigen 24 a 63. No se tocó nada"
+        fi
         return 0
+    fi
+    if [[ "$IOT_PSK_SHORT" == "1" ]]; then
+        # Una clave corta nunca se ESCRIBE en un AP (ni con FORCE): solo se conserva la que ya tiene.
+        current_psk="$(nm_keyfile_get "$IOT_AP_FILE" psk wifi-security 802-11-wireless-security || true)"
+        if [[ "$current_psk" != "$IOT_PSK" ]]; then
+            error "La clave de $IOT_PSK_FILE tiene menos de 24 caracteres y no es la del AP '$IOT_PROFILE' que ya existe: una clave de ese largo solo se acepta para conservar la actual. No se tocó nada"
+        fi
+        warn "La clave del AP '$IOT_PROFILE' tiene menos de 24 caracteres. Se conserva porque los módulos ESP32 están sellados con ella; al reflashearlos, usa una de 24 o más"
     fi
     iot_profile_diff "$IOT_AP_FILE"
     if ((${#IOT_DIFF_CRITICAL[@]} > 0)) && [[ "${VIGILIA_RELAY_IOT_FORCE:-0}" != "1" ]]; then
