@@ -297,7 +297,14 @@ def test_a_password_only_change_is_verified_through_the_fingerprint(relay: Relay
     assert vr.apply_config(relay.ctx, config, wait_s=15) == "applied"
     assert relay.supervisor.starts == starts  # cambiar la huella no reinicia el proceso
     assert relay.describe("porton", basic(vr.READER_USER, READER_PASSWORD)).startswith("RTSP/1.0 401")
-    assert not relay.describe("porton", basic(vr.READER_USER, new_password)).startswith("RTSP/1.0 401")
+    # Con la clave nueva MediaMTX acepta y se queda esperando al origen
+    # on-demand (aquí un puerto muerto, hasta sourceOnDemandStartTimeout): que
+    # no conteste a tiempo también es "aceptada". Un 401 llega en ~4 s.
+    try:
+        accepted = relay.describe("porton", basic(vr.READER_USER, new_password))
+    except TimeoutError:
+        accepted = ""
+    assert not accepted.startswith("RTSP/1.0 401")
 
 
 def test_invalid_config_terminates_the_core(tmp_path: Path, relay: Relay) -> None:
