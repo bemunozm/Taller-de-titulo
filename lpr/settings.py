@@ -168,6 +168,20 @@ class Settings(BaseSettings):
     LPR_FACE_THREADS: int = Field(1, ge=1, le=64)
     # Lado del letterbox cuadrado de entrada de SCRFD (multiplo de 32).
     LPR_FACE_DETECTOR_SIZE: int = Field(640, ge=64, le=2048, multiple_of=32)
+    # Enrolamiento facial (`POST /face/analyze` del manager, `lpr/face/enroll_service.py`): los modelos
+    # se cargan en la primera peticion y se liberan tras este tiempo sin uso (RAM). Tope de la foto
+    # JPEG ya decodificada de base64 (se valida antes de decodificar).
+    LPR_FACE_ENROLL_IDLE_SECONDS: float = Field(300.0, ge=5.0, le=86400.0)
+    # Default 2_200_000 > 2 MiB (2_097_152, lo que acepta el backend): un archivo en el tope del backend
+    # nunca debe ser rechazado aqui (hay un test que lo exige).
+    LPR_FACE_ENROLL_MAX_IMAGE_BYTES: int = Field(2_200_000, ge=10_000, le=20_000_000)
+    # Admision: analisis simultaneos, peticiones que pueden esperar turno (mas alla: 429 inmediato),
+    # espera maxima por turno / candado del servicio (503) y plazo total de una peticion (503; el
+    # backend debe esperar al menos este tiempo + un margen antes de dar su propio timeout).
+    LPR_FACE_ENROLL_MAX_CONCURRENT: int = Field(1, ge=1, le=8)
+    LPR_FACE_ENROLL_MAX_QUEUE: int = Field(2, ge=0, le=32)
+    LPR_FACE_ENROLL_WAIT_SECONDS: float = Field(15.0, ge=0.5, le=300.0)
+    LPR_FACE_ENROLL_REQUEST_BUDGET_SECONDS: float = Field(25.0, ge=1.0, le=600.0)
     # Nivel del modulo de rostro en este worker (Fase 2). Es el TECHO global: el nivel efectivo de
     # una camara es el minimo entre este y el `faceMode` que el backend le fija. `off` (por
     # defecto) = ningun worker carga modelos de rostro; `bestshot` = adjunta al paso peatonal la

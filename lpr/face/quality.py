@@ -138,3 +138,46 @@ def compute_quality(landmarks: np.ndarray, detector_score: float, aligned_bgr: n
                        size=size, yaw_ratio=pose['yaw_ratio'], yaw=pose['yaw'], pitch_dev=pose['pitch_dev'],
                        pitch=pose['pitch'], frontal=frontal, sharpness_var=sharp_var, sharpness=sharp,
                        detector=det)
+
+
+def signed_pose(landmarks: np.ndarray) -> Dict[str, float]:
+    """SIGNED head pose from the 5 landmarks: `{'yaw': float, 'pitch': float}` (dimensionless ratios).
+
+    Convention (the image is NOT mirrored: it is what the camera sees, facing the person):
+    * `yaw`  = (nose - eye midpoint) projected on the eye axis (image-left eye -> image-right eye),
+               divided by the inter-ocular distance. POSITIVE = the nose moved toward the image
+               RIGHT = the person turned their head toward THEIR OWN LEFT (the person's left is on
+               the image's right when you face them). Negative = turned toward their right.
+               `abs(yaw)` is exactly `pose_scores(...)['yaw_ratio']`.
+    * `pitch` = log((eye->nose) / (nose->mouth) / PITCH_REFERENCE_RATIO) along the face's vertical
+               axis. POSITIVE = looking DOWN: the nose tip sticks out of the face plane, so pitching
+               down moves its projection down (eye->nose grows) and toward the mouth (nose->mouth
+               shrinks), raising the ratio. Negative = looking UP. `abs(pitch)` is
+               `pose_scores(...)['pitch_dev']`.
+
+    Degenerate input never raises: coincident eyes give `{0.0, 0.0}` (meaningless: gate on
+    `interocular_px` first); a nose above the eyes / below the mouth (broken geometry) gives
+    pitch = -/+ _RAW_CAP (both broken: +_RAW_CAP) so it can never look frontal. Raw values are capped to stay finite.
+    """
+    lm = np.asarray(landmarks, dtype=np.float64).reshape(5, 2)
+    eye_l, eye_r, nose, mouth_l, mouth_r = lm
+    axis = eye_r - eye_l
+    iod = float(np.linalg.norm(axis))
+    if iod < 1e-6:
+        return {'yaw': 0.0, 'pitch': 0.0}
+    u = axis / iod
+    v = np.array([-u[1], u[0]])
+    eye_mid = (eye_l + eye_r) / 2.0
+    mouth_mid = (mouth_l + mouth_r) / 2.0
+    yaw = float(np.clip(np.dot(nose - eye_mid, u) / iod, -_RAW_CAP, _RAW_CAP))
+    eye_to_nose = float(np.dot(nose - eye_mid, v))
+    nose_to_mouth = float(np.dot(mouth_mid - nose, v))
+    if eye_to_nose <= 0.0 and nose_to_mouth <= 0.0:
+        pitch = _RAW_CAP                      # nonsense geometry: never frontal
+    elif eye_to_nose <= 0.0:
+        pitch = -_RAW_CAP
+    elif nose_to_mouth <= 0.0:
+        pitch = _RAW_CAP
+    else:
+        pitch = float(np.clip(np.log((eye_to_nose / nose_to_mouth) / PITCH_REFERENCE_RATIO), -_RAW_CAP, _RAW_CAP))
+    return {'yaw': yaw, 'pitch': pitch}
