@@ -582,7 +582,8 @@ def test_iot_upstream_is_normalised(iot: Iot) -> None:
 @pytest.mark.parametrize(
     ("psk", "mode", "expected"),
     [
-        ("a" * 23, 0o600, "no sirve"),
+        ("a" * 23, 0o600, "menos de 24 caracteres"),
+        ("a" * 7, 0o600, "no sirve"),
         ("con espacios " + "x" * 20, 0o600, "no sirve"),
         ("x" * 64, 0o600, "no sirve"),
         ("x" * 30, 0o644, "permisos 644"),
@@ -839,6 +840,39 @@ def test_iot_firewall_rules_that_do_not_validate_change_nothing(iot: Iot) -> Non
 
 
 # --- AP existente: SSID, clave y dirección no se tocan sin FORCE -------------------------------------
+SHORT_PSK = "pskFALSAde20letras01"  # como la del AP armado a mano en el condominio: 20 caracteres
+OTHER_SHORT_PSK = "otraFALSAde20letra02"
+
+
+def test_iot_short_key_is_kept_only_for_the_ap_that_already_has_it(iot: Iot) -> None:
+    assert len(SHORT_PSK) == len(OTHER_SHORT_PSK) == 20
+    iot.write_psk(SHORT_PSK)
+    iot.write_conf()
+    # AP nuevo: se siguen exigiendo 24.
+    outcome = iot.fails("iot_load_config", "para un AP nuevo se exigen 24 a 63")
+    no_secret(outcome, SHORT_PSK)
+    assert outcome.calls == [] and not iot.iot_etc.exists()
+    # El AP ya existe con ESA clave: se conserva, con aviso.
+    iot.write_manual_profile(psk=SHORT_PSK)
+    before = iot.profile.read_bytes()
+    outcome = iot.ok("iot_load_config")
+    assert outcome.enabled == 1 and "menos de 24 caracteres" in outcome.out and "Se conserva" in outcome.out
+    no_secret(outcome, SHORT_PSK)
+    assert iot.profile.read_bytes() == before
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_iot_short_key_that_is_not_the_current_one_is_refused_even_with_force(iot: Iot, force: bool) -> None:
+    iot.write_psk(SHORT_PSK)
+    iot.write_conf()
+    for existing in (OTHER_SHORT_PSK, PSK):
+        iot.write_manual_profile(psk=existing)
+        before = iot.profile.read_bytes()
+        env = {"VIGILIA_RELAY_IOT_FORCE": "1"} if force else None
+        outcome = iot.fails("iot_load_config", "solo se acepta para conservar la actual", env=env)
+        no_secret(outcome, SHORT_PSK, OTHER_SHORT_PSK, PSK)
+        assert iot.profile.read_bytes() == before and outcome.calls == [] and not iot.iot_etc.exists()
+
 
 
 @pytest.mark.parametrize(

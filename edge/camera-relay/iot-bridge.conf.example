@@ -26,7 +26,8 @@
 # manual), usa EXACTAMENTE los mismos valores.
 IOT_SSID=Vigilia-IoT
 
-# Archivo (600 root) con la clave WPA2, UNA linea, 24 a 63 caracteres. La clave
+# Archivo (600 root) con la clave WPA2, UNA linea, 24 a 63 caracteres (si el AP
+# ya existe con una clave mas corta, se acepta esa misma y nada mas). La clave
 # nunca va en este archivo ni en el repo. Para crearla:
 #   sudo sh -c 'umask 077; openssl rand -base64 33 | tr -d "\n" > /etc/vigilia-relay/iot-psk'
 IOT_PSK_FILE=/etc/vigilia-relay/iot-psk

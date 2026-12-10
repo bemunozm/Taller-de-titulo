@@ -462,6 +462,8 @@ journalctl -u vigilia-relay-update -f
     completo con su `install.sh`. El `mediamtx.prev` solo no sirve, y sin
     restaurar la config v1.15.2 no arranca: la nueva tiene claves que no
     conoce.
+- **0.5.1** permite migrar un AP armado a mano cuya clave tiene menos de 24
+  caracteres (ver [Puente IoT](#puente-iot-opcional)). Sin otros cambios.
 - Sin Internet en la Pi: deja `mediamtx_v1.22.1_linux_arm64.tar.gz` junto a
   `install.sh`. Igual se verifican el SHA256 del tar y el del binario.
 
@@ -765,7 +767,7 @@ sudo bash /opt/vigilia-relay/install.sh
 |---|---|---|
 | `IOT_UPSTREAM` | — (obligatoria) | `http://100.x.y.z:3000` (Tailscale) o `https://api.tu-dominio.cl`. Solo `esquema://host[:puerto]`. **`http://` solo hacia una IP de Tailscale (100.64.0.0/10), privada (10/8, 172.16/12, 192.168/16), loopback o un nombre `*.ts.net`**; hacia cualquier otro host se exige `https://`, porque el secreto del módulo (`X-Hub-Secret`, también en el CONNECT de socket.io y en la descarga OTA) viajaría en claro. Esquema y host se normalizan a minúsculas. |
 | `IOT_SSID` | `Vigilia-IoT` | 1-32 caracteres `[A-Za-z0-9._-]`. |
-| `IOT_PSK_FILE` | `/etc/vigilia-relay/iot-psk` | 600 root, una línea de 24-63 caracteres. La clave **no** puede ir en este archivo. |
+| `IOT_PSK_FILE` | `/etc/vigilia-relay/iot-psk` | 600 root, una línea de 24-63 caracteres. Una clave de 8-23 solo se acepta si es **exactamente la del AP que ya existe** (los módulos están sellados con ella): se conserva con un aviso, y nunca se escribe en un AP nuevo ni con `FORCE`. La clave **no** puede ir en este archivo. |
 | `IOT_ADDRESS` | `10.42.0.1/24` | Red privada, prefijo /16-/29, sin solaparse con la de eth0. |
 | `IOT_LISTEN_PORT` | `8080` | 1024-65535. |
 | `IOT_IFACE` | `wlan0` | |
@@ -816,7 +818,9 @@ La Pi del condominio tiene hoy el AP `vigilia-iot`, el servicio `vigilia-iot-bri
    ```
 3. **`/etc/vigilia-relay/iot-bridge.conf`** con esos valores (`IOT_SSID`, `IOT_ADDRESS`,
    `IOT_UPSTREAM` = el destino del socat). Si algo no coincide, `install.sh` aborta
-   sin tocar nada.
+   sin tocar nada. La clave del AP del condominio tiene 20 caracteres, menos que
+   los 24 que se piden a un AP nuevo: desde la 0.5.1 se conserva (con un aviso)
+   porque es la del AP existente.
 4. **Actualiza el kit** ([Actualizar el kit](#actualizar-el-kit-remoto)) y corre `install.sh`. Orden:
    valida y prueba `nginx -t` y `nft -c` **sin tocar nada**; carga la tabla
    nftables; deja el AP como está; apaga y enmascara el `nginx.service` de la
