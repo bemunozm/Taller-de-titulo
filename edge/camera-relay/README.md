@@ -4,7 +4,7 @@ Runbook del kit `edge/camera-relay/`. Una Raspberry Pi 3 Model B (1 GB) queda en
 la conserjería como **relay de video**:
 
 ```
-cámaras ──PoE──> NVR Hikvision ──LAN──> Pi (MediaMTX v1.15.2, on-demand) ──Tailscale──> PC de casa (VLC/ffplay)
+cámaras ──PoE──> NVR Hikvision ──LAN──> Pi (MediaMTX v1.22.1, on-demand) ──Tailscale──> PC de casa (VLC/ffplay)
 DS-7616NI-K2/16P     RTSP :554                RTSP :8554 (solo tailnet)                  (luego: VPS central)
 ```
 
@@ -438,7 +438,31 @@ journalctl -u vigilia-relay-update -f
   `/etc/vigilia-relay/iot-bridge.conf` el instalador no cambia nada. Si la Pi ya
   tiene el AP de los módulos armado a mano, **crea ese archivo antes** de
   actualizar (si no, `install.sh` aborta en vez de apagar el Wi-Fi).
-- Sin Internet en la Pi: deja `mediamtx_v1.15.2_linux_arm64.tar.gz` junto a
+- **0.5.0** sube MediaMTX de v1.15.2 a **v1.22.1**. La v1.15.2 dejaba dentro
+  del video los bytes de relleno RTP que manda el NVR Hikvision; con cuadros
+  clave de más de ~255 KB el relleno cae en medio del cuadro y la imagen se
+  rompe en la franja inferior (pasó con la cámara Exterior, 2026-12-10). Al
+  actualizar:
+  - `install.sh` primero comprueba que la config activa se puede migrar
+    (`vigilia-relay init --check`); si no, aborta **sin cambiar el binario** y
+    dice qué cámara corregir (p. ej. un `url:` con usuario y sin clave, que
+    v1.22.1 no carga);
+  - después cambia el binario, `init` **migra** `mediamtx.yml` al formato
+    nuevo sin cambiar su contenido (el anterior queda en `mediamtx.yml.prev`)
+    y el servicio se reinicia una vez: las cámaras se cortan uno o dos minutos.
+    Lo que hayas editado en `relay.env` o `cameras.conf` sin aplicar **no**
+    entra en vigor con la actualización;
+  - después corre `sudo vigilia-relay apply` y `sudo vigilia-relay status`, y
+    revisa el primer arranque:
+    `journalctl -u vigilia-relay -b | grep -i -E "not permitted|MoQ|deprecated"`
+    no debe mostrar nada;
+  - **para volver atrás**: `sudo systemctl stop vigilia-relay`, restaura la
+    config anterior (`sudo cp -p /etc/vigilia-relay/mediamtx.yml.prev
+    /etc/vigilia-relay/mediamtx.yml`, es la de 0.4.0) y reinstala el kit 0.4.0
+    completo con su `install.sh`. El `mediamtx.prev` solo no sirve, y sin
+    restaurar la config v1.15.2 no arranca: la nueva tiene claves que no
+    conoce.
+- Sin Internet en la Pi: deja `mediamtx_v1.22.1_linux_arm64.tar.gz` junto a
   `install.sh`. Igual se verifican el SHA256 del tar y el del binario.
 
 ### Actualizar el sistema (mensual)
@@ -926,12 +950,12 @@ No viene instalado: en la conserjería, un botón al alcance invita a apagarla.
 
 ## Conocido
 
-- **MediaMTX v1.15.2 tiene avisos de seguridad publicados posteriores.** Con
-  esta configuración no son alcanzables: solo RTSP con auth, API en loopback
-  sin `any`, sin hooks `runOn*`, sin WebRTC/HLS/RTMP/SRT/playback/metrics. La
-  subida (a v1.21.2 o posterior) se hará **coordinada** con el MediaMTX central
-  del VPS. Mientras tanto: **no habilitar hooks (`runOn*`) ni exponer la API**
-  fuera de loopback.
+- **El MediaMTX central del VPS sigue en v1.15.2** (el relay ya está en
+  v1.22.1 desde el kit 0.5.0). Su subida queda pendiente y va por separado.
+  En el relay se mantiene la misma superficie: solo RTSP con auth, API en
+  loopback sin `any`, sin hooks `runOn*`, sin WebRTC/HLS/RTMP/SRT/MoQ/
+  playback/metrics. **No habilitar hooks (`runOn*`) ni exponer la API** fuera
+  de loopback.
 
 ## Referencia
 
@@ -984,19 +1008,28 @@ No viene instalado: en la conserjería, un botón al alcance invita a apagarla.
 | 10 | `follow-nvr`: no se encontró el NVR, o falta `NVR_MAC` |
 | 11 | `follow-nvr`: tope diario alcanzado (3 cambios de IP aplicados o 12 intentos) |
 
-**Hechos de MediaMTX v1.15.2 verificados con el binario**
+**Hechos de MediaMTX v1.22.1 verificados con el binario** (`tests/test_contract_mediamtx.py`)
 
 - Vigila su config y la recarga en caliente. **Descarta** los cambios que
   llegan menos de 1 s después de la recarga anterior, por eso `apply` espera.
-- Con una config inválida, **termina con código 0**: la unidad usa
-  `Restart=always`.
+- Con una config inválida **termina**: con código 0 si la recibe al recargar
+  en caliente y con código 1 si la encuentra al arrancar. La unidad usa
+  `Restart=always`, que cubre los dos.
 - La API devuelve `authInternalUsers[].ips` canónicas (agrega `/32`, IPv6 en
-  minúsculas) y **ordenadas como string**. El resto vuelve tal cual. `apply`
-  compara cada clave renderizada con esa normalización y revierte si no
-  coincide dentro del plazo.
-- Si rechaza una `source` (escape `%` inválido, carácter fuera del userinfo),
-  **imprime la URL con la clave**. Por eso `url:` se valida antes, con el
-  mismo criterio que el `url.Parse` de Go.
+  minúsculas) y **ordenadas como string**. `apply` compara cada clave
+  renderizada con esa normalización y revierte si no coincide dentro del plazo.
+- La API **oculta las claves**: `authInternalUsers[].pass` y el usuario y la
+  clave de cada `source` vuelven como `<redacted>`. Para verificar igual un
+  cambio que solo toca una clave, la config lleva su **huella** (SHA-256
+  truncado de toda la config) en `sysLogPrefix`, que la API devuelve tal cual
+  y que no se usa para registrar (los logs van solo a stdout).
+- **MoQ viene activado por defecto** (:8892 TCP/UDP y :8893 UDP en todas las
+  interfaces): la config lleva `moq: false`.
+- Una credencial rechazada recibe el 401 con demora (hasta ~4 s).
+- Si rechaza una `source`, **no carga y el servicio se cae** (v1.15.2 además
+  imprimía la URL con la clave; v1.22.1 ya no). Por eso `url:` se valida
+  antes: escapes `%` inválidos, caracteres fuera del userinfo y credenciales a
+  medias (clave sin usuario, o usuario sin clave).
 - Las claves de `authInternalUsers` solo admiten
   `A-Z 0-9 ! $ ( ) * + . ; < = > [ ] ^ _ - , @ # &`. Su parser Basic descarta
   las claves con `:`. Esto afecta al NVR falso, no al Hikvision.

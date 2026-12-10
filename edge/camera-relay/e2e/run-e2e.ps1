@@ -3,7 +3,7 @@
     E2E del relay de cámaras en Windows (edge/camera-relay).
 
 .DESCRIPTION
-    Levanta dos NVR falsos con MediaMTX v1.15.2, cada uno con el path
+    Levanta dos NVR falsos con MediaMTX v1.22.1, cada uno con el path
     Streaming/Channels/102 publicado por ffmpeg testsrc:
       - Digest (fake-nvr.yml), como el Hikvision. Clave con @#$ y "$G1":
         MediaMTX no admite ':', '/' ni '%' en sus claves internas.
@@ -26,7 +26,7 @@
     Todas las claves son FALSAS. Al terminar no deja procesos vivos.
 
 .PARAMETER MediamtxBin
-    mediamtx.exe v1.15.2 (default: mediamtx\mediamtx.exe del repo).
+    mediamtx.exe v1.22.1 (default: mediamtx\mediamtx.exe del repo).
 .PARAMETER FfmpegDir
     Carpeta con ffmpeg.exe y ffprobe.exe (default: los del PATH).
 .PARAMETER Python
@@ -253,7 +253,7 @@ try {
     $Python = $pythonCommand.Source
     $env:VIGILIA_RELAY_FFPROBE = $Ffprobe
     $version = (Invoke-Native $MediamtxBin @('--version') 10).StdOut.Trim()
-    if ($version -ne 'v1.15.2') { throw "se esperaba MediaMTX v1.15.2 y hay $version" }
+    if ($version -ne 'v1.22.1') { throw "se esperaba MediaMTX v1.22.1 y hay $version" }
     foreach ($port in @($DigestRtspPort, $DigestApiPort, $BasicRtspPort, $BasicApiPort, $AuthPort, $RelayRtspPort, $RelayApiPort)) {
         if (-not (Test-PortFree $port)) { throw "el puerto $port está ocupado" }
     }

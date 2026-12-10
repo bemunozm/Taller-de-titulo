@@ -1,4 +1,4 @@
-"""Contrato con el binario real de MediaMTX v1.15.2 (se salta sin MEDIAMTX_BIN).
+"""Contrato con el binario real de MediaMTX v1.22.1 (se salta sin MEDIAMTX_BIN).
 
     MEDIAMTX_BIN=/ruta/a/mediamtx python -m pytest edge/camera-relay/tests
 
@@ -44,7 +44,7 @@ REQUIRED = os.environ.get("VIGILIA_REQUIRE_CONTRACT") == "1" or bool(MEDIAMTX_BI
 
 pytestmark = pytest.mark.skipif(
     not AVAILABLE and not REQUIRED,
-    reason="define MEDIAMTX_BIN con la ruta al binario de MediaMTX v1.15.2",
+    reason="define MEDIAMTX_BIN con la ruta al binario de MediaMTX v1.22.1",
 )
 
 
@@ -140,7 +140,8 @@ class Relay:
         request = urllib.request.Request(f"http://127.0.0.1:{self.api_port}{path}", headers=headers)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with opener.open(request, timeout=3) as response:
+            # v1.22.1 demora el 401 de una credencial rechazada (hasta ~4 s).
+            with opener.open(request, timeout=10) as response:
                 return int(response.status)
         except urllib.error.HTTPError as exc:
             exc.close()
@@ -150,7 +151,8 @@ class Relay:
         lines = [f"DESCRIBE rtsp://127.0.0.1:{self.rtsp_port}/{path} RTSP/1.0", "CSeq: 1"]
         if authorization:
             lines.append(f"Authorization: {authorization}")
-        with socket.create_connection(("127.0.0.1", self.rtsp_port), timeout=5) as sock:
+        # v1.22.1 demora el 401 de una credencial rechazada.
+        with socket.create_connection(("127.0.0.1", self.rtsp_port), timeout=15) as sock:
             sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
             return sock.recv(4096).decode("utf-8", errors="replace")
 
@@ -215,7 +217,7 @@ def basic(user: str, password: str) -> str:
     return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
 
 
-def test_version_is_v1_15_2() -> None:
+def test_version_is_v1_22_1() -> None:
     completed = subprocess.run([MEDIAMTX_BIN, "--version"], capture_output=True, text=True, timeout=10, check=False)
     assert completed.stdout.strip() == vr.MEDIAMTX_VERSION
 
@@ -266,6 +268,38 @@ def test_apply_config_against_real_hot_reload(relay: Relay) -> None:
     assert vr.apply_config(relay.ctx, config, wait_s=5) == "unchanged"
 
 
+def test_moq_is_off_and_nothing_else_listens(relay: Relay) -> None:
+    log = relay.log_text()
+    assert "[MoQ]" not in log
+    listeners = [line for line in log.splitlines() if "started with listener" in line]
+    assert len(listeners) == 2 and any("[RTSP]" in line for line in listeners) and any("[API]" in line for line in listeners)
+    assert "deprecated" not in log
+
+
+def test_api_redacts_passwords_and_source_credentials(relay: Relay) -> None:
+    api = vr.MediamtxApi(relay.api_port, relay.secret)
+    users = api.get_json("/v3/config/global/get")["authInternalUsers"]
+    assert users and all(user["pass"] == vr.REDACTED_PASS for user in users)
+    sources = {item["name"]: item["source"] for item in api.get_json("/v3/config/paths/list?itemsPerPage=1000")["items"]}
+    assert FAKE_NVR_PASS not in str(sources) and FAKE_NVR_PASS_ENCODED not in str(sources)
+    assert sources["porton"].startswith("rtsp://<redacted>:<redacted>@127.0.0.1:")
+
+
+def test_a_password_only_change_is_verified_through_the_fingerprint(relay: Relay) -> None:
+    api = vr.MediamtxApi(relay.api_port, relay.secret)
+    new_password = "fake-reader-password-contract-0002"
+    _, _, config = relay.ctx.build_config(reader_hash=vr.hash_password(new_password))
+    expected = vr.ConfigExpectation.from_config(config)
+    # La API oculta las claves: sin la huella, la config vieja "coincidiría".
+    ok, reason = vr.api_state_matches(api, expected)
+    assert not ok and reason == vr.NOT_LOADED
+    starts = relay.supervisor.starts
+    assert vr.apply_config(relay.ctx, config, wait_s=15) == "applied"
+    assert relay.supervisor.starts == starts  # cambiar la huella no reinicia el proceso
+    assert relay.describe("porton", basic(vr.READER_USER, READER_PASSWORD)).startswith("RTSP/1.0 401")
+    assert not relay.describe("porton", basic(vr.READER_USER, new_password)).startswith("RTSP/1.0 401")
+
+
 def test_invalid_config_terminates_the_core(tmp_path: Path, relay: Relay) -> None:
     relay.supervisor.stop()  # sin supervisor para observar la salida
     single = Supervisor(relay.etc / vr.CONFIG_FILE, tmp_path / "single.log")
@@ -274,8 +308,8 @@ def test_invalid_config_terminates_the_core(tmp_path: Path, relay: Relay) -> Non
         relay.wait_ready()
         time.sleep(vr.RELOAD_GUARD_S)
         vr.atomic_write(relay.etc / vr.CONFIG_FILE, b'{"logLevel": "info", "unknownKey": 1}\n', mode=vr.CONFIG_MODE)
-        # v1.15.2 termina con código 0: Restart=on-failure no lo levantaría
-        # (por eso la unidad usa Restart=always).
+        # Al recargar en caliente termina con código 0: Restart=on-failure no
+        # lo levantaría (por eso la unidad usa Restart=always).
         assert single.wait_exit(10) == 0
     finally:
         single.stop()
@@ -340,14 +374,21 @@ MALFORMED_SOURCES = [
     f"rtsp://u:{URL_MARKER}@10.0.0.5:99999/x",
     f"rtsp://u:{URL_MARKER}#x@10.0.0.5/x",
     f"rtsp://u:{URL_MARKER}@[fd00::1%25eth0]/x",
-    # Las tres clases que encontró ciberseguridad (MediaMTX las rechaza con la clave en el log):
-    f"RTSP://u:{URL_MARKER}@10.0.0.5/x",
-    f"Rtsp://u:{URL_MARKER}@10.0.0.5/x",
+    # Credenciales a medias: MediaMTX v1.22.1 no las carga.
+    f"rtsp://:{URL_MARKER}@10.0.0.5/x",
+    f"rtsp://{URL_MARKER}@10.0.0.5/x",
+    # Las tres clases que encontró ciberseguridad. v1.15.2 las rechazaba todas
+    # con la clave en el log; v1.22.1 sigue rechazando el esquema no minúsculo
+    # e IPvFuture y ahora carga la IPv4 incrustada (el validador la sigue
+    # rechazando: una sola forma canónica por host).
     f"rtsp://u:{URL_MARKER}@[::ffff:10.0.0.5]/x",
     f"rtsp://u:{URL_MARKER}@[::ffff:a00:5]/x",
+    f"RTSP://u:{URL_MARKER}@10.0.0.5/x",
+    f"Rtsp://u:{URL_MARKER}@10.0.0.5/x",
     f"rtsp://u:{URL_MARKER}@[v1.x]/x",
 ]
-CYBER_CLASSES = MALFORMED_SOURCES[-5:]
+HALF_CREDENTIALS = MALFORMED_SOURCES[-7:-5]
+CYBER_CLASSES = MALFORMED_SOURCES[-3:]
 
 
 @dataclass
@@ -396,7 +437,7 @@ def mediamtx_verdict(tmp_path: Path, source: str) -> tuple[bool, str]:
     return verdict.accepted, verdict.output
 
 
-def test_mediamtx_leaks_what_it_rejects_and_we_reject_it_first(tmp_path: Path) -> None:
+def test_mediamtx_rejects_malformed_sources_without_leaking_and_we_reject_them_first(tmp_path: Path) -> None:
     rejected_by_mediamtx: list[str] = []
     leaked = False
     for source in MALFORMED_SOURCES:
@@ -405,13 +446,17 @@ def test_mediamtx_leaks_what_it_rejects_and_we_reject_it_first(tmp_path: Path) -
         accepted, output = mediamtx_verdict(tmp_path, source)
         if not accepted:
             rejected_by_mediamtx.append(source)
-            leaked = leaked or URL_MARKER in output
+        leaked = leaked or URL_MARKER in output
     # El url.Parse de Go rechaza los escapes inválidos y los caracteres fuera
-    # del userinfo, e imprime la `source` CON la clave: por eso se validan antes.
+    # del userinfo, y una source rechazada tumba el servicio: se validan antes.
     assert f"rtsp://u:{URL_MARKER}%zz@10.0.0.5/x" in rejected_by_mediamtx
-    # Y las tres clases de ciberseguridad (esquema no minúsculo, IPv4 incrustada, IPvFuture).
+    # Las credenciales a medias y dos de las clases de ciberseguridad
+    # (esquema no minúsculo, IPvFuture) siguen sin cargar.
+    assert set(HALF_CREDENTIALS) <= set(rejected_by_mediamtx)
     assert set(CYBER_CLASSES) <= set(rejected_by_mediamtx)
-    assert leaked, "se esperaba que MediaMTX citara la source (con la clave) al rechazarla"
+    # v1.15.2 citaba la source (con la clave) al rechazarla; v1.22.1 ya no,
+    # ni al rechazar ni al cargar. Si vuelve a filtrarla, este test avisa.
+    assert not leaked, "MediaMTX imprimió la clave de una source"
 
 
 # --- fuzz inverso: TODO lo que el validador acepta, MediaMTX lo carga -----------------
@@ -432,7 +477,7 @@ HAND_ACCEPTED = [
     f"rtsp://u:{URL_MARKER}@10.0.0.5/a]",
     f"rtsp://u:{URL_MARKER}@10.0.0.5?q=[x]",
     f"rtsp://u:{URL_MARKER}@10.0.0.5:0554/x",
-    f"rtsp://:{URL_MARKER}@10.0.0.5/x",
+    "rtsp://u:@10.0.0.5/x",
     f"rtsp://u:{URL_MARKER}@@10.0.0.5/x",
     f"rtsp://u:{URL_MARKER}:x@10.0.0.5/x",
     f"rtsp://u:{URL_MARKER}%2F@10.0.0.5/x",
@@ -501,7 +546,12 @@ def test_fuzz_inverse_everything_the_validator_accepts_loads_in_mediamtx(tmp_pat
         batch = sources[start : start + 100]
         verdict = mediamtx_load(tmp_path / f"batch-{start}", batch)
         assert verdict.accepted, f"MediaMTX rechazó un lote que el validador aceptó (lote {start})"
-        assert verdict.sources == {f"p{i}": source for i, source in enumerate(batch)}
+        # v1.22.1 devuelve las credenciales como <redacted>: se compara el resto
+        # de la source y que ninguna clave salga por la API.
+        assert {name: vr.source_without_credentials(source) for name, source in verdict.sources.items()} == {
+            f"p{i}": vr.source_without_credentials(source) for i, source in enumerate(batch)
+        }
+        assert not any(URL_MARKER in source for source in verdict.sources.values())
         assert URL_MARKER not in verdict.output, f"MediaMTX citó una clave al cargar el lote {start}"
 
 
