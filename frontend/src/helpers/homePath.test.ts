@@ -6,6 +6,7 @@ import {
   LANDING_PATH,
   RESIDENT_DASHBOARD_PATH,
   ONBOARDING_PATH,
+  VIEW_ALL_PERMISSION,
   homePathFor,
   needsOnboarding,
 } from './homePath'
@@ -19,31 +20,33 @@ function userWith(...roles: Array<{ name: string; permissions?: string[] }>) {
   }
 }
 
+/** Los permisos reales del seed (default-roles.constant.ts), sin los que no influyen en el destino. */
+const SEED = {
+  administrador: ['admin.dashboard', VIEW_ALL_PERMISSION, 'cameras.read', 'cameras.view-stream', 'streams.read', 'visits.read'],
+  conserje: [VIEW_ALL_PERMISSION, 'cameras.read', 'cameras.view-stream', 'streams.read', 'visits.read'],
+  seguridad: [VIEW_ALL_PERMISSION, 'cameras.read', 'cameras.view-stream', 'streams.read'],
+  residente: ['cameras.read', 'cameras.view-stream', 'streams.read', 'visits.read', 'vehicles.read'],
+}
+
 describe('homePathFor', () => {
   it('sin sesión (null/undefined) devuelve la landing', () => {
     expect(homePathFor(null)).toBe(LANDING_PATH)
     expect(homePathFor(undefined)).toBe(LANDING_PATH)
   })
 
-  it('quien tiene admin.dashboard (Super Administrador, Administrador, Desarrollador) va a /dashboard', () => {
+  it('quien tiene admin.dashboard va a /dashboard, con o sin cámaras', () => {
     expect(homePathFor(userWith({ name: 'Super Administrador', permissions: ['admin.dashboard', 'cameras.read'] }))).toBe(
       ADMIN_DASHBOARD_PATH,
     )
-    expect(homePathFor(userWith({ name: 'Administrador', permissions: ['users.read', 'admin.dashboard'] }))).toBe(
-      ADMIN_DASHBOARD_PATH,
-    )
+    expect(homePathFor(userWith({ name: 'Administrador', permissions: SEED.administrador }))).toBe(ADMIN_DASHBOARD_PATH)
     expect(homePathFor(userWith({ name: 'Desarrollador', permissions: ['admin.dashboard'] }))).toBe(ADMIN_DASHBOARD_PATH)
   })
 
-  it('el Conserje (sin admin.dashboard, con cámaras) va a /cameras', () => {
-    expect(
-      homePathFor(userWith({ name: 'Conserje', permissions: ['visits.read', 'cameras.read', 'cameras.view-stream'] })),
-    ).toBe(CAMERAS_PATH)
-  })
-
-  it('Seguridad también va a /cameras, con cualquiera de los permisos que exige la ruta', () => {
+  it('Conserje y Seguridad (ven todo el condominio, con cámaras) entran por /cameras', () => {
+    expect(homePathFor(userWith({ name: 'Conserje', permissions: SEED.conserje }))).toBe(CAMERAS_PATH)
+    expect(homePathFor(userWith({ name: 'Seguridad', permissions: SEED.seguridad }))).toBe(CAMERAS_PATH)
     for (const permission of CAMERA_PERMISSIONS) {
-      expect(homePathFor(userWith({ name: 'Seguridad', permissions: [permission] }))).toBe(CAMERAS_PATH)
+      expect(homePathFor(userWith({ name: 'Seguridad', permissions: [VIEW_ALL_PERMISSION, permission] }))).toBe(CAMERAS_PATH)
     }
   })
 
@@ -57,10 +60,10 @@ describe('homePathFor', () => {
   const CONCIERGE_ROLE = [
     'visits.create', 'visits.read', 'visits.check-in', 'visits.check-out', 'visits.validate-qr', 'vehicles.read',
     'families.read', 'cameras.read', 'cameras.view-stream', 'streams.read', 'detections.read',
-    'digital-concierge.access',
+    'digital-concierge.access', VIEW_ALL_PERMISSION,
   ]
   const SECURITY_ROLE = [
-    'cameras.read', 'cameras.view-stream', 'streams.read', 'detections.read', 'visits.read', 'visits.check-in',
+    VIEW_ALL_PERMISSION, 'cameras.read', 'cameras.view-stream', 'streams.read', 'detections.read', 'visits.read', 'visits.check-in',
     'visits.check-out', 'visits.validate-qr', 'vehicles.read', 'families.read', 'digital-concierge.access',
   ]
 
@@ -96,7 +99,12 @@ describe('homePathFor', () => {
     ).toBe(RESIDENT_DASHBOARD_PATH)
   })
 
-  it('un usuario sin permisos, sin roles o con roles sin lista de permisos cae en /resident (nunca en la landing ni en una ruta que lo rechace)', () => {
+  it('el Residente del seed (permisos de cámaras, sin vista de todo) va a /resident, tenga o no familia', () => {
+    // `family` ya no interviene: sin casa asignada también entra por Inicio y ve "Aún no tienes una casa asignada".
+    expect(homePathFor(userWith({ name: 'Residente', permissions: SEED.residente }))).toBe(RESIDENT_DASHBOARD_PATH)
+  })
+
+  it('un usuario sin permisos, sin roles o con roles sin lista de permisos cae en /resident (nunca en la landing)', () => {
     expect(homePathFor(userWith({ name: 'Sin permisos', permissions: [] }))).toBe(RESIDENT_DASHBOARD_PATH)
     expect(homePathFor(userWith({ name: 'Sin lista' }))).toBe(RESIDENT_DASHBOARD_PATH)
     expect(homePathFor({ roles: [] })).toBe(RESIDENT_DASHBOARD_PATH)
@@ -104,16 +112,26 @@ describe('homePathFor', () => {
     expect(homePathFor({ roles: null })).toBe(RESIDENT_DASHBOARD_PATH)
   })
 
-  it('suma los permisos de todos sus roles y admin.dashboard gana sobre cámaras', () => {
-    expect(
-      homePathFor(
-        userWith({ name: 'Conserje', permissions: ['cameras.read'] }, { name: 'Desarrollador', permissions: ['admin.dashboard'] }),
-      ),
-    ).toBe(ADMIN_DASHBOARD_PATH)
+  it('con vista de todo pero sin cámaras ni dashboard también cae en /resident', () => {
+    expect(homePathFor(userWith({ name: 'Auditor', permissions: [VIEW_ALL_PERMISSION, 'visits.read'] }))).toBe(
+      RESIDENT_DASHBOARD_PATH,
+    )
   })
 
-  it('no decide por el nombre del rol: "Administrador" sin admin.dashboard no va a /dashboard', () => {
+  it('suma los permisos de todos sus roles y admin.dashboard gana sobre lo demás', () => {
+    expect(
+      homePathFor(
+        userWith({ name: 'Conserje', permissions: SEED.conserje }, { name: 'Desarrollador', permissions: ['admin.dashboard'] }),
+      ),
+    ).toBe(ADMIN_DASHBOARD_PATH)
+    expect(
+      homePathFor(userWith({ name: 'Residente', permissions: SEED.residente }, { name: 'Seguridad', permissions: SEED.seguridad })),
+    ).toBe(CAMERAS_PATH)
+  })
+
+  it('no decide por el nombre del rol: "Administrador" sin admin.dashboard no va a /dashboard y un "Residente" con vista de todo va a /cameras', () => {
     expect(homePathFor(userWith({ name: 'Administrador', permissions: ['users.read'] }))).toBe(RESIDENT_DASHBOARD_PATH)
+    expect(homePathFor(userWith({ name: 'Residente', permissions: [...SEED.residente, VIEW_ALL_PERMISSION] }))).toBe(CAMERAS_PATH)
   })
 })
 
@@ -137,7 +155,7 @@ describe('onboarding del residente', () => {
 
   it('el resto de roles no se ve afectado aunque su onboarding figure pendiente', () => {
     const admin = { ...userWith({ name: 'Administrador', permissions: ['admin.dashboard'] }), onboardingCompletedAt: null }
-    const concierge = { ...userWith({ name: 'Conserje', permissions: ['cameras.read'] }), onboardingCompletedAt: null }
+    const concierge = { ...userWith({ name: 'Conserje', permissions: [VIEW_ALL_PERMISSION, 'cameras.read'] }), onboardingCompletedAt: null }
     expect(homePathFor(admin)).toBe(ADMIN_DASHBOARD_PATH)
     expect(homePathFor(concierge)).toBe(CAMERAS_PATH)
     expect(needsOnboarding(admin)).toBe(false)

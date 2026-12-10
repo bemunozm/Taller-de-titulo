@@ -13,8 +13,8 @@ import { StackedLayout } from "./layouts/StackedLayout";
 import { AppUpdateNotice } from './components/AppUpdateNotice'
 import { GlobalApprovalDialogs } from './components/GlobalApprovalDialogs'
 import { RealtimeConnection } from './components/RealtimeConnection'
-import DashboardView from "./views/DashboardView";
-import ResidentDashboardView from "./views/ResidentDashboardView";
+import { DashboardView } from "./views/DashboardView";
+import { ResidentDashboardView } from "./views/ResidentDashboardView";
 import { SettingsView } from "./views/SettingsView";
 import { SETTINGS_ENTRY_PERMISSIONS } from "@/helpers/settingsAccess";
 import { NotificationTestView } from "./views/NotificationTestView";
@@ -73,7 +73,7 @@ export default function Router() {
         >
           {/* Rutas protegidas por permisos */}
           
-          {/* Dashboard Administrativo - Solo Admin y Conserje */}
+          {/* Inicio de Administración (permiso admin.dashboard: Administrador, Super Administrador, Desarrollador) */}
           <Route 
             path="/dashboard" 
             element={
@@ -83,6 +83,7 @@ export default function Router() {
             } 
           />
           
+          {/* Inicio del residente: sin permiso, accesible con sesión */}
           <Route
             path="/resident"
             element={
@@ -91,6 +92,7 @@ export default function Router() {
               </OnboardingGate>
             }
           />
+
           
           {/* Gestión de Familias: la canónica es /settings/families (cualquiera con families.read la abre) */}
           <Route path="/families" element={<FamiliesRedirect />} />

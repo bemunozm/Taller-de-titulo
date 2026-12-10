@@ -9,9 +9,11 @@ import type { TenantContext } from '../../common/tenant/tenant-context.types';
 import { AnomalyEvent } from '../../anomalies/entities/anomaly-event.entity';
 import { Camera } from '../../cameras/entities/camera.entity';
 import {
-  DUPLICATE_ACCESS_DECISION,
+  DENIED_ACCESS_DECISION,
   REGISTERED_ACCESS_DECISION,
 } from '../../detections/access-decision';
+import { VehiclePassage } from '../../detections/entities/vehicle-passage.entity';
+import { applyPassDefinition } from './pass-definition';
 import { AccessAttempt } from '../../detections/entities/access-attempt.entity';
 import { PlateDetection } from '../../detections/entities/plate-detection.entity';
 import { PedestrianPassage } from '../../pedestrian-passages/entities/pedestrian-passage.entity';
@@ -151,6 +153,19 @@ interface ExportRawRow {
 
 interface CountRow {
   count: RawNumeric;
+}
+
+interface PassTotalsRow {
+  total: RawNumeric;
+  entries: RawNumeric;
+  exits: RawNumeric;
+}
+
+/** Pasos de un rango (ver `DashboardMetricsService.passTotals`). */
+export interface PassTotals {
+  total: number;
+  entries: number;
+  exits: number;
 }
 
 /** Mediana (ms) del tiempo medido de las pasadas que cumplen `category`. */
@@ -449,7 +464,8 @@ export class DashboardMetricsService {
     };
   }
 
-  private async dailySection(
+  /** Pasos por día de Chile (vehiculares y peatonales). Público: lo reutiliza Inicio. */
+  async dailySection(
     from: Date,
     to: Date,
     ctx: TenantContext,
@@ -489,7 +505,8 @@ export class DashboardMetricsService {
     return [...points.values()];
   }
 
-  private async hourlySection(
+  /** Pasos por día de la semana y hora de Chile. Público: lo reutiliza Inicio. */
+  async hourlySection(
     from: Date,
     to: Date,
     ctx: TenantContext,
@@ -600,7 +617,8 @@ export class DashboardMetricsService {
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'es'));
   }
 
-  private async visitsSection(
+  /** Visitas con ingreso en el rango y estadía habitual. Público: lo reutiliza Inicio. */
+  async visitsSection(
     from: Date,
     to: Date,
     ctx: TenantContext,
@@ -629,7 +647,8 @@ export class DashboardMetricsService {
     };
   }
 
-  private async alertsSection(
+  /** Anomalías del Guardián del rango. Público: lo reutiliza Inicio. */
+  async alertsSection(
     from: Date,
     to: Date,
     ctx: TenantContext,
@@ -658,6 +677,52 @@ export class DashboardMetricsService {
     };
   }
 
+  /**
+   * Pasos del rango con la MISMA definición de `daily` (ver
+   * `pass-definition.ts`): vehiculares (intentos que no son `Duplicado`) +
+   * peatonales. `entries`/`exits` cuentan solo los pasos con dirección
+   * conocida (la pasada vehicular la guarda en `vehicle_passages`); un paso de
+   * dirección desconocida suma al total pero a ninguno de los dos. Todo
+   * agregado en SQL.
+   */
+  async passTotals(
+    from: Date,
+    to: Date,
+    ctx: TenantContext,
+  ): Promise<PassTotals> {
+    const [vehicleRow, pedestrianRow] = await Promise.all([
+      this.attempts(from, to, ctx, true)
+        .leftJoin(VehiclePassage, 'vp', 'vp.id = a."passageId"')
+        .select('COUNT(*)', 'total')
+        .addSelect(`COUNT(*) FILTER (WHERE vp.direction = 'entry')`, 'entries')
+        .addSelect(`COUNT(*) FILTER (WHERE vp.direction = 'exit')`, 'exits')
+        .getRawOne<PassTotalsRow>(),
+      this.passages(from, to, ctx)
+        .select('COUNT(*)', 'total')
+        .addSelect(`COUNT(*) FILTER (WHERE p.direction = 'entry')`, 'entries')
+        .addSelect(`COUNT(*) FILTER (WHERE p.direction = 'exit')`, 'exits')
+        .getRawOne<PassTotalsRow>(),
+    ]);
+    const count = (row: PassTotalsRow | undefined, key: keyof PassTotalsRow) =>
+      Math.trunc(toNumber(row?.[key]));
+    return {
+      total: count(vehicleRow, 'total') + count(pedestrianRow, 'total'),
+      entries: count(vehicleRow, 'entries') + count(pedestrianRow, 'entries'),
+      exits: count(vehicleRow, 'exits') + count(pedestrianRow, 'exits'),
+    };
+  }
+
+  /** Pasadas vehiculares denegadas en el rango (mismo universo de pasos). */
+  async deniedCount(from: Date, to: Date, ctx: TenantContext): Promise<number> {
+    const row = await this.attempts(from, to, ctx, true)
+      .select('COUNT(*)', 'count')
+      .andWhere('a.decision = :deniedDecision', {
+        deniedDecision: DENIED_ACCESS_DECISION,
+      })
+      .getRawOne<CountRow>();
+    return Math.trunc(toNumber(row?.count));
+  }
+
   // ------------------------------------------------------------------ helpers
 
   /** Pasadas (intentos) del rango y condominio. `withRegistered`: tráfico. */
@@ -667,12 +732,12 @@ export class DashboardMetricsService {
     ctx: TenantContext,
     withRegistered: boolean,
   ): SelectQueryBuilder<AccessAttempt> {
-    const query = this.attemptsRepository
-      .createQueryBuilder('a')
-      .where('a."createdAt" >= :from AND a."createdAt" <= :to', { from, to })
-      .andWhere('a.decision <> :duplicateDecision', {
-        duplicateDecision: DUPLICATE_ACCESS_DECISION,
-      });
+    const query = applyPassDefinition(
+      this.attemptsRepository
+        .createQueryBuilder('a')
+        .where('a."createdAt" >= :from AND a."createdAt" <= :to', { from, to }),
+      'a',
+    );
     if (!withRegistered) {
       query.andWhere('a.decision <> :registeredDecision', {
         registeredDecision: REGISTERED_ACCESS_DECISION,

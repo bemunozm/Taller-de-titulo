@@ -44,11 +44,12 @@ beforeEach(() => {
 
 describe('LoginView: destino tras iniciar sesión', () => {
   it.each([
-    ['admin.dashboard', '/dashboard'],
-    ['cameras.read', '/cameras'],
-    ['visits.read', '/resident'],
-  ])('un usuario con %s aterriza en %s, no en la landing', async (permission, destination) => {
-    authApiMock.getUser.mockResolvedValue(userWith(permission))
+    [['admin.dashboard'], '/dashboard'],
+    [['condominium.view-all', 'cameras.read'], '/cameras'],
+    [['cameras.read'], '/resident'],
+    [['visits.read'], '/resident'],
+  ])('un usuario con %j aterriza en %s, no en la landing', async (permissions, destination) => {
+    authApiMock.getUser.mockResolvedValue(userWith(...permissions))
 
     await logIn()
 
