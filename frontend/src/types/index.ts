@@ -125,6 +125,16 @@ export const userSchema = z.object({
     roles: z.array(roleSchema).optional(),
     tokens: z.array(tokenSchema).optional(),
     family: familyBasicSchema.nullable().optional(),
+    // Onboarding del residente. Parseo tolerante: contra un backend antiguo el campo falta (`undefined`)
+    // y NO es lo mismo que `null` (onboarding pendiente): ver `needsOnboarding` en `homePath.ts`.
+    onboardingCompletedAt: z.string().nullable().optional().catch(undefined),
+    privacyPolicyAcceptedVersion: z.string().nullable().optional().catch(undefined),
+    privacyPolicyAcceptedAt: z.string().nullable().optional().catch(undefined),
+    /** La versión de la política que el servidor acepta hoy (`GET /auth/user`): es la que se acepta en el onboarding. */
+    currentPrivacyPolicyVersion: z.string().optional().catch(undefined),
+    /** Titular del hogar: la persona que puede invitar a los demás miembros de su familia. */
+    isHouseholdHead: z.boolean().optional().catch(undefined),
+    familyId: z.string().nullable().optional().catch(undefined),
 })
 
 // Define el tipo User que es el tipo inferido del esquema userSchema
@@ -210,6 +220,8 @@ export interface CreateUserByAdminPayload {
     age?: number
     roleIds: string[]
     familyId?: string
+    /** Deja a la persona como titular del hogar; el servidor exige `familyId`. */
+    isHouseholdHead?: boolean
     /** Solo del super-admin; otro actor que lo envíe recibe 403. */
     organizationId?: string
 }

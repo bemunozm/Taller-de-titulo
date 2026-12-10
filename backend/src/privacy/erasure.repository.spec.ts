@@ -316,6 +316,50 @@ describe('ErasureRepository — SQL (Fase 4 · P7.R)', () => {
     expect(params).toEqual([ORG_A, ['s1', 'sess-1'], 500]);
   });
 
+  describe('solicitudes de invitación del hogar (purgeHouseholdInvitations)', () => {
+    it('por RUT: cancela las pendientes (con su auditoría) y depura los datos del invitado, acotado al condominio y con el MISMO RUT normalizado; la fila se conserva', async () => {
+      const { calls, tx } = recorder([{ affected: 2, cancelled: 1 }]);
+
+      await expect(tx.purgeHouseholdInvitations(BY_RUT)).resolves.toBe(2);
+
+      expect(calls).toHaveLength(2);
+      const [cancel, purge] = calls;
+      expect(cancel.sql).toContain(`SET "status" = 'cancelled'`);
+      expect(cancel.sql).toContain('INSERT INTO "audit_logs"');
+      expect(cancel.sql).toContain('"organizationId" = $2');
+      expect(cancel.params).toEqual([
+        'privacy-purge',
+        ORG_A,
+        '123456785',
+        expect.any(String),
+      ]);
+      expect(purge.sql).toContain('UPDATE "household_invitations" t SET');
+      expect(purge.sql).not.toContain('DELETE');
+      for (const column of [
+        'rut',
+        'name',
+        'email',
+        'phone',
+        'age',
+        'rejectionReason',
+      ]) {
+        expect(purge.sql).toContain(`"${column}" = NULL`);
+      }
+      expect(purge.sql).toContain('t."organizationId" = $1');
+      expect(purge.sql).toContain(
+        `ltrim(regexp_replace(upper(coalesce(t."rut", '')), '[^0-9A-Z]', '', 'g'), '0') = $2`,
+      );
+      expect(purge.params).toEqual([ORG_A, '123456785']);
+    });
+
+    it('por patente no hay nada que depurar (una solicitud no lleva patente) y no toca la BD', async () => {
+      const { execute, tx } = recorder();
+
+      await expect(tx.purgeHouseholdInvitations(BY_PLATE)).resolves.toBe(0);
+      expect(execute).not.toHaveBeenCalled();
+    });
+  });
+
   it('listas vacías no tocan la BD', async () => {
     const { execute, tx } = recorder();
 

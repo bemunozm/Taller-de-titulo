@@ -33,6 +33,7 @@ describe('Ciclo de vida de las cuentas', () => {
     findOne: jest.Mock;
     update: jest.Mock;
     softDelete: jest.Mock;
+    manager: { query: jest.Mock };
   };
   let requestPasswordReset: jest.Mock;
   let service: UsersService;
@@ -42,6 +43,8 @@ describe('Ciclo de vida de las cuentas', () => {
       findOne: jest.fn(),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
       softDelete: jest.fn().mockResolvedValue({ affected: 1 }),
+      // sendActivationEmail invalida los enlaces anteriores (DELETE en verification).
+      manager: { query: jest.fn().mockResolvedValue([]) },
     };
     requestPasswordReset = jest.fn().mockResolvedValue({ status: true });
     service = new UsersService(
@@ -106,6 +109,17 @@ describe('Ciclo de vida de las cuentas', () => {
         { id: 'u-1' },
         { activationEmailSentAt: expect.any(Date) as Date },
       );
+    });
+
+    it('el enlace de activación apunta a /auth/new-password con intent=activate (la recuperación no lo lleva)', async () => {
+      await service.sendActivationEmail({ id: 'u-1', email: 'a@x.cl' });
+
+      expect(requestPasswordReset).toHaveBeenCalledWith({
+        body: {
+          email: 'a@x.cl',
+          redirectTo: 'http://localhost:5173/auth/new-password?intent=activate',
+        },
+      });
     });
 
     it('fallo de better-auth: false (no lanza) y no guarda la fecha', async () => {

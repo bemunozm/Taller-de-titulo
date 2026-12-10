@@ -36,10 +36,17 @@ import {
 import {
   buildAccountVerificationEmailHtml,
   buildOrganizationInvitationEmailHtml,
-  buildPasswordResetEmailHtml,
   buildWelcomeAfterVerificationEmailHtml,
 } from './templates/better-auth-email.templates';
 import { publicSessionUser } from './session-user';
+import {
+  createSendResetPassword,
+  PASSWORD_RESET_LINK_TTL_HOURS,
+} from './reset-password-hook';
+import {
+  parseMailFrom,
+  parseActivationLinkTtlHours,
+} from '../config/env.validation';
 
 /**
  * Auth — Fase 0 "Auth robusta + Multi-tenant" (docs/modulos/auth-multitenant.md).
@@ -121,6 +128,13 @@ const backendBaseUrl =
   process.env.BETTER_AUTH_URL || `http://localhost:${process.env.PORT || 3000}`;
 const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
 const isProduction = process.env.NODE_ENV === 'production';
+// Remitente y vigencia del enlace de activación (validadas al arrancar por
+// `validateEnv`; acá se interpretan con los mismos parsers porque este archivo
+// se construye antes del contenedor de Nest).
+const mailFrom = parseMailFrom(process.env.MAIL_FROM);
+const activationLinkTtlHours = parseActivationLinkTtlHours(
+  process.env.ACTIVATION_LINK_TTL_HOURS,
+);
 
 // Tarea #21 (hardening): en producción, better-auth DEBE montar sobre HTTPS —
 // si no, las cookies de sesión con `secure: true` (ver `useSecureCookies`
@@ -190,8 +204,27 @@ async function sendAuthEmail(
   html: string,
 ): Promise<void> {
   try {
+    await sendAuthEmailOrThrow(to, subject, html);
+  } catch {
+    // Ya registrado en `sendAuthEmailOrThrow`; este envío es "best effort".
+  }
+}
+
+/**
+ * Igual que `sendAuthEmail`, pero relanza el error SMTP (después de
+ * registrarlo). Lo usa el hook `sendResetPassword`: ahí el hook lo convierte en
+ * `markActivationEmailFailed()` (el envío de activación devuelve
+ * `activationEmailSent: false`) y better-auth descarta el error, así que
+ * "olvidé mi contraseña" responde igual y no revela nada.
+ */
+async function sendAuthEmailOrThrow(
+  to: string,
+  subject: string,
+  html: string,
+): Promise<void> {
+  try {
     await getMailTransporter().sendMail({
-      from: 'UpTask <admin@uptask.com>',
+      from: mailFrom,
       to,
       subject,
       html,
@@ -202,6 +235,7 @@ async function sendAuthEmail(
       `Error enviando email "${subject}"`,
       error instanceof Error ? error.stack : String(error),
     );
+    throw error;
   }
 }
 
@@ -303,7 +337,9 @@ export const auth = betterAuth({
     // modelName por defecto ("user") ya apunta a la tabla que crea TypeORM.
     additionalFields: {
       rut: { type: 'string', required: true, unique: true },
-      phone: { type: 'string', required: true, unique: true },
+      // Opcional, igual que en los DTO de alta: una cuenta puede crearse sin
+      // teléfono (la columna es nullable y el unique admite varios NULL).
+      phone: { type: 'string', required: false, unique: true },
       age: { type: 'number', required: false },
       // LEGACY (URL de Cloudinary): oculta en la sesión y no editable por el
       // cliente. La foto vive en R2 (`profilePictureKey`) y se pide a
@@ -325,6 +361,12 @@ export const auth = betterAuth({
     // contraseña con el token del email cierra todas las sesiones del usuario
     // (ver password-reset.policy.ts).
     ...PASSWORD_RESET_SESSION_POLICY,
+    // Vigencia (segundos) de los enlaces de restablecimiento: 1 hora. Es una
+    // opción GLOBAL de better-auth (`requestPasswordReset` no admite otra por
+    // llamada), así que rige "olvidé mi contraseña". El enlace de ACTIVACIÓN de
+    // una cuenta nueva dura más (ACTIVATION_LINK_TTL_HOURS): el hook
+    // `sendResetPassword` extiende SOLO ese token (ver reset-password-hook.ts).
+    resetPasswordTokenExpiresIn: PASSWORD_RESET_LINK_TTL_HOURS * 60 * 60,
     // better-auth usa scrypt por defecto. Override a bcrypt reutilizando el
     // mismo hashing que el auth propio (src/auth/utils/auth.util.ts) para
     // mantener compatibilidad futura cuando se reconcilien los modelos de User.
@@ -338,18 +380,12 @@ export const auth = betterAuth({
     // activada) y UsersService.createAccountByAdmin (activación inicial),
     // todos vía `auth.api.requestPasswordReset`. `isNewAccount` distingue el
     // copy sin necesitar un hook separado (ver template).
-    sendResetPassword: async ({ user, url }) => {
-      const { rows } = await pool.query<{ exists: boolean }>(
-        `SELECT EXISTS(SELECT 1 FROM account WHERE "userId" = $1 AND "providerId" = 'credential') AS exists`,
-        [user.id],
-      );
-      const isNewAccount = !rows[0]?.exists;
-      const html = buildPasswordResetEmailHtml(user.name, url, isNewAccount);
-      const subject = isNewAccount
-        ? '🎉 Establece tu contraseña - Taller de Título'
-        : '🔐 Restablece tu contraseña - Taller de Título';
-      await sendAuthEmail(user.email, subject, html);
-    },
+    sendResetPassword: createSendResetPassword({
+      query: (sql, params) => pool.query(sql, [...params]),
+      sendEmail: sendAuthEmailOrThrow,
+      activationTtlHours: activationLinkTtlHours,
+      logError: (message, stack) => logger.error(message, stack),
+    }),
   },
   // Tarea #18: reemplaza los códigos de 6 dígitos propios de
   // confirm-account/request-code (AuthController) por la verificación nativa
@@ -358,11 +394,7 @@ export const auth = betterAuth({
   emailVerification: {
     sendVerificationEmail: async ({ user, url }) => {
       const html = buildAccountVerificationEmailHtml(user.name, url);
-      await sendAuthEmail(
-        user.email,
-        '✨ Confirma tu cuenta - Taller de Título',
-        html,
-      );
+      await sendAuthEmail(user.email, '✨ Confirma tu cuenta - Vigilia', html);
     },
     // Reemplaza el "email de bienvenida" que antes disparaba
     // AuthService.confirmAccount tras marcar el Token como usado. A
@@ -374,11 +406,7 @@ export const auth = betterAuth({
         user.name,
         frontendUrl,
       );
-      await sendAuthEmail(
-        user.email,
-        '🎉 ¡Cuenta confirmada! - Taller de Título',
-        html,
-      );
+      await sendAuthEmail(user.email, '🎉 ¡Cuenta confirmada! - Vigilia', html);
     },
   },
   plugins: [
@@ -431,7 +459,7 @@ export const auth = betterAuth({
         );
         await sendAuthEmail(
           data.email,
-          `Invitación a ${data.organization.name} - Taller de Título`,
+          `Invitación a ${data.organization.name} - Vigilia`,
           html,
         );
       },

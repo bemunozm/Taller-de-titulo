@@ -297,7 +297,14 @@ describe('captureOldValue en las escrituras auditadas que faltaban', () => {
         removeMember: jest.fn().mockResolvedValue(before),
         restore: jest.fn().mockResolvedValue({ ...before, deletedAt: null }),
       };
-      return { service, controller: new FamiliesController(service as never) };
+      return {
+        service,
+        controller: new FamiliesController(
+          service as never,
+          {} as never,
+          {} as never,
+        ),
+      };
     }
 
     it('agregar miembro, agregar varios y quitar: memberCount antes y después', async () => {

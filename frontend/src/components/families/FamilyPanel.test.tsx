@@ -16,6 +16,7 @@ const familyApi = vi.hoisted(() => ({
   addMembersToFamily: vi.fn<(variables: { familyId: string; userIds: string[] }) => Promise<Family>>(),
   removeMemberFromFamily: vi.fn<(variables: { familyId: string; userId: string }) => Promise<Family>>(),
   getAvailableUsers: vi.fn<(params?: AvailableUsersParams) => Promise<AvailableUser[]>>(),
+  setFamilyHead: vi.fn<(variables: { familyId: string; userId: string | null }) => Promise<void>>(),
 }))
 vi.mock('@/api/FamilyAPI', () => familyApi)
 vi.mock('@/lib/axios', () => ({ default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() } }))
@@ -65,6 +66,7 @@ beforeEach(() => {
   familyApi.addMembersToFamily.mockResolvedValue(makeFamily())
   familyApi.removeMemberFromFamily.mockResolvedValue(makeFamily())
   familyApi.getAvailableUsers.mockResolvedValue(CANDIDATES)
+  familyApi.setFamilyHead.mockResolvedValue(undefined)
 })
 
 describe('FamilyPanel: contenido', () => {
@@ -323,5 +325,55 @@ describe('FamilyPanel en celular', () => {
     expect(within(page).getByRole('button', { name: /Desactivar/ })).toBeInTheDocument()
     expect(within(page).getByRole('button', { name: /Editar/ })).toBeInTheDocument()
     expect(within(page).getByRole('button', { name: /^Agregar$/ })).toBeInTheDocument()
+  })
+})
+
+describe('FamilyPanel: titular del hogar', () => {
+  const withHead = (headUserId: string | null) => makeFamilyDetail({ headUserId })
+
+  it('marca al titular en la lista de miembros', () => {
+    renderPanel(makeFamily(), 'admin', withHead('p1'))
+
+    const members = within(panel()).getByRole('list', { name: 'Miembros de la familia' })
+    const [camila, tomas] = within(members).getAllByRole('listitem')
+    expect(within(camila).getByText('Titular')).toBeInTheDocument()
+    expect(within(tomas).queryByText('Titular')).not.toBeInTheDocument()
+  })
+
+  it('quien puede editar familias cambia el titular y se avisa', async () => {
+    renderPanel(makeFamily(), 'admin', withHead('p1'))
+
+    await userEvent.click(within(panel()).getByRole('button', { name: 'Hacer titular a Tomás Rojas' }))
+
+    await waitFor(() => expect(familyApi.setFamilyHead).toHaveBeenCalledTimes(1))
+    expect(familyApi.setFamilyHead.mock.calls[0]?.[0]).toEqual({ familyId: makeFamily().id, userId: 'p2' })
+    await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('Tomás Rojas es ahora el titular del hogar.'))
+  })
+
+  it('"Quitar como titular" deja la familia sin titular (userId null)', async () => {
+    renderPanel(makeFamily(), 'admin', withHead('p1'))
+
+    await userEvent.click(within(panel()).getByRole('button', { name: 'Quitar a Camila Rojas como titular' }))
+
+    await waitFor(() => expect(familyApi.setFamilyHead).toHaveBeenCalledTimes(1))
+    expect(familyApi.setFamilyHead.mock.calls[0]?.[0]).toEqual({ familyId: makeFamily().id, userId: null })
+    await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('La familia quedó sin titular.'))
+  })
+
+  it('un error del servidor se avisa con su mensaje', async () => {
+    familyApi.setFamilyHead.mockRejectedValue(new ApiError('Esa persona no pertenece a la familia.', 400))
+    renderPanel(makeFamily(), 'admin', withHead(null))
+
+    await userEvent.click(within(panel()).getByRole('button', { name: 'Hacer titular a Tomás Rojas' }))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('Esa persona no pertenece a la familia.'))
+  })
+
+  it('sin families.update (Conserje) se ve quién es el titular pero no hay cómo cambiarlo', () => {
+    renderPanel(makeFamily(), 'conserje', withHead('p1'))
+
+    const members = within(panel()).getByRole('list', { name: 'Miembros de la familia' })
+    expect(within(members).getByText('Titular')).toBeInTheDocument()
+    expect(within(members).queryByRole('button', { name: /titular/i })).not.toBeInTheDocument()
   })
 })

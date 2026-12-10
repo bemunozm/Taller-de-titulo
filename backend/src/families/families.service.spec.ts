@@ -109,6 +109,84 @@ describe('FamiliesService — miembros del condominio (P5.B)', () => {
     );
   });
 
+  describe('removeMember: la titularidad del hogar', () => {
+    /** Familias en memoria: interpreta SOLO el UPDATE de `clearHeadOfUser`. */
+    let families: Array<{ id: string; headUserId: string | null }>;
+
+    beforeEach(() => {
+      families = [{ id: FAMILY_ID, headUserId: 'head-1' }];
+      manager.query.mockImplementation((sql: string, params: unknown[]) => {
+        if (sql.includes('SET "headUserId" = NULL')) {
+          const [userId, exceptFamilyId] = params as [string, string | null];
+          for (const family of families) {
+            if (
+              family.headUserId === userId &&
+              (exceptFamilyId === null || family.id !== exceptFamilyId)
+            ) {
+              family.headUserId = null;
+            }
+          }
+        }
+        return Promise.resolve([]);
+      });
+      manager.getRepository.mockImplementation((entity: unknown) =>
+        entity === User
+          ? { find: userRepository.find, save: userRepository.save }
+          : familyRepository,
+      );
+    });
+
+    function memberOf(id: string) {
+      userRepository.findOne.mockResolvedValue({
+        id,
+        name: 'Alguien',
+        family: { id: FAMILY_ID },
+      });
+    }
+
+    it('quitar al TITULAR deja headUserId en null', async () => {
+      memberOf('head-1');
+
+      await service.removeMember(FAMILY_ID, 'head-1');
+
+      expect(families[0].headUserId).toBeNull();
+    });
+
+    it('quitar a OTRO miembro no toca al titular', async () => {
+      memberOf('member-2');
+
+      await service.removeMember(FAMILY_ID, 'member-2');
+
+      expect(families[0].headUserId).toBe('head-1');
+    });
+
+    it('el retiro de la familia y la limpieza del titular van en la MISMA transacción', async () => {
+      memberOf('head-1');
+
+      await service.removeMember(FAMILY_ID, 'head-1');
+
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      // Ambas escrituras usan el manager de la transacción (no el del repositorio suelto).
+      expect(userRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'head-1', family: null }),
+      );
+      expect(manager.query).toHaveBeenCalledWith(
+        expect.stringContaining('SET "headUserId" = NULL'),
+        ['head-1', null],
+      );
+    });
+
+    it('si la limpieza del titular falla, el error sale (la transacción se revierte) y no se avisa a nadie', async () => {
+      memberOf('head-1');
+      manager.query.mockRejectedValue(new Error('db down'));
+
+      await expect(service.removeMember(FAMILY_ID, 'head-1')).rejects.toThrow(
+        'db down',
+      );
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+  });
+
   describe('POST /families/:id/members (addMember)', () => {
     it('usuario que no es miembro activo del condominio de la familia -> 403 sin tocarlo', async () => {
       await expect(service.addMember(FAMILY_ID, 'user-de-b')).rejects.toThrow(
@@ -574,6 +652,9 @@ describe('FamiliesService — ocupación, borrado lógico y conserje digital', (
         if (sql.includes('SELECT "id" FROM "user"')) {
           return Promise.resolve([{ id: 'm-1' }, { id: 'm-2' }]);
         }
+        if (sql.includes('AS "cancelled"')) {
+          return Promise.resolve([{ cancelled: 0 }]);
+        }
         return Promise.resolve([]);
       }),
     };
@@ -759,9 +840,19 @@ describe('FamiliesService — ocupación, borrado lógico y conserje digital', (
     expect(statements[0]).toContain('SELECT "id" FROM "user"');
     expect(statements[1]).toContain('UPDATE "user" SET "familyId" = NULL');
     expect(statements[2]).toContain('"deletedAt" = now()');
+    // Eliminar la familia la deja sin titular (headUserId en null) en la MISMA sentencia.
+    expect(statements[2]).toContain('"headUserId" = NULL');
     expect((manager.query.mock.calls[2] as unknown[])[1]).toEqual([
       FAMILY_ID,
       'actor-1',
+    ]);
+    // Las solicitudes pendientes del hogar se cancelan (y se auditan) en la MISMA transacción.
+    expect(statements[3]).toContain(`SET "status" = 'cancelled'`);
+    expect(statements[3]).toContain('INSERT INTO "audit_logs"');
+    expect((manager.query.mock.calls[3] as unknown[])[1]).toEqual([
+      'family-deleted',
+      FAMILY_ID,
+      expect.any(String),
     ]);
     // Un solo aviso a los dos miembros (mismo texto), dentro del condominio de la familia.
     expect(notifications.notify).toHaveBeenCalledTimes(1);
@@ -858,6 +949,9 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
         }
         if (sql.includes('COUNT(*)')) {
           return Promise.resolve([{ attached }]);
+        }
+        if (sql.includes('AS "cancelled"')) {
+          return Promise.resolve([{ cancelled: 0 }]);
         }
         return Promise.resolve([]);
       }),
@@ -1025,7 +1119,11 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
   it('eliminar toma el MISMO bloqueo que agregar miembros (FOR UPDATE sin relaciones) y avisa a los miembros leídos bajo el lock', async () => {
     manager.query.mockImplementation((sql: string) =>
       Promise.resolve(
-        sql.includes('SELECT "id" FROM "user"') ? [{ id: 'm-1' }] : [],
+        sql.includes('SELECT "id" FROM "user"')
+          ? [{ id: 'm-1' }]
+          : sql.includes('AS "cancelled"')
+            ? [{ cancelled: 0 }]
+            : [],
       ),
     );
 
@@ -1166,9 +1264,13 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
 
     it('el controlador deriva includeDeleted de families.delete (el super-admin siempre)', async () => {
       const list = jest.fn().mockResolvedValue({});
-      const controller = new FamiliesController({
-        list,
-      } as unknown as FamiliesService);
+      const controller = new FamiliesController(
+        {
+          list,
+        } as unknown as FamiliesService,
+        {} as never,
+        {} as never,
+      );
       const actor = (names: string[], isSuperAdmin = false): TenantActor => ({
         userId: 'u',
         organizationId: ORG_A,
@@ -1254,7 +1356,9 @@ describe('FamiliesService — corrección de revisión (miembros, detalle, elimi
         Promise.resolve(
           sql.includes('SELECT "id" FROM "user"')
             ? [{ id: 'm-1' }, { id: 'actor-1' }]
-            : [],
+            : sql.includes('AS "cancelled"')
+              ? [{ cancelled: 0 }]
+              : [],
         ),
       );
 

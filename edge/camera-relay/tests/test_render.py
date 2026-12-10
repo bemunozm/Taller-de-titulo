@@ -130,7 +130,7 @@ def test_render_defaulted_reader_networks_are_loopback_only() -> None:
 
 
 def test_render_sorts_ips_like_mediamtx() -> None:
-    # Orden exacto que devolvió la API de MediaMTX v1.15.2 para esta entrada.
+    # Orden exacto que devuelve la API de MediaMTX para esta entrada.
     config = render(nvr_env(READER_ALLOWED_IPS="100.90.1.2, 100.101.102.103, fd7a:115c:a1e0::5"))
     users = {user["user"]: user for user in config["authInternalUsers"]}
     assert users["relay-reader"]["ips"] == [
@@ -227,7 +227,7 @@ def test_expectation_detects_a_change_only_in_reader_ips() -> None:
 
 
 def mediamtx_view(users: list) -> list:
-    """Como devuelve MediaMTX v1.15.2 los usuarios: `ips` canónicas y ordenadas como string."""
+    """Como devuelve MediaMTX los usuarios: `ips` canónicas y ordenadas como string."""
     return [dict(user, ips=sorted(str(vr.ipaddress.ip_network(ip, strict=False)) for ip in user["ips"])) for user in users]
 
 
@@ -325,3 +325,116 @@ def test_redactor_is_fast_on_adversarial_input(size: int, unit: str) -> None:
     redact(text)
     redact(text, keep="tail")
     assert time.perf_counter() - start < 0.2
+
+
+# --- MediaMTX v1.22.1: MoQ apagado, huella de la config, API con claves ocultas ---
+def test_config_disables_moq_and_drops_the_deprecated_cors_key() -> None:
+    config = render(nvr_env())
+    # MoQ viene activado por defecto y abre :8892/:8893 en todas las interfaces.
+    assert config["moq"] is False
+    assert "apiAllowOrigin" not in config and "apiAllowOrigins" not in config
+
+
+def test_fingerprint_covers_every_key_including_passwords() -> None:
+    settings = vr.settings_from_env(nvr_env())
+    paths = vr.build_paths(settings, vr.resolve_cameras(settings, None))
+
+    def build(reader: str = FAKE_HASH, admin: str = FAKE_ADMIN_HASH) -> dict:
+        return vr.build_mediamtx_config(settings, paths, reader_hash=reader, admin_hash=admin)
+
+    base = build()
+    mark = base[vr.FINGERPRINT_KEY]
+    assert re.fullmatch(re.escape(vr.FINGERPRINT_PREFIX) + r"[0-9a-f]{32}", mark)
+    assert build()[vr.FINGERPRINT_KEY] == mark  # estable
+    assert build(reader=vr.hash_password("otra-clave-falsa-de-lector"))[vr.FINGERPRINT_KEY] != mark
+    assert build(admin=vr.hash_password("otro-secreto-falso-de-admin"))[vr.FINGERPRINT_KEY] != mark
+    assert render(nvr_env(NVR_PASS="otra-clave-falsa-del-nvr"))[vr.FINGERPRINT_KEY] != mark
+    # La huella no lleva ningún secreto ni hash completo.
+    assert FAKE_HASH.split(":")[1] not in mark and FAKE_NVR_PASS not in mark
+
+
+def test_fingerprint_is_keyed_by_the_user_hashes() -> None:
+    config = render(nvr_env())
+    body = {key: value for key, value in config.items() if key != vr.FINGERPRINT_KEY}
+    # No es un hash a secas de la config: sin los hashes de las claves como
+    # llave no se puede recalcular (ni probar claves del NVR contra ella).
+    import hashlib
+
+    plain = hashlib.sha256(vr.canonical_json(body).encode()).hexdigest()[: vr.FINGERPRINT_HEX_CHARS]
+    assert config[vr.FINGERPRINT_KEY] != vr.FINGERPRINT_PREFIX + plain
+    # Y exige que las claves vayan como hash.
+    broken = dict(body, authInternalUsers=[dict(user, **{"pass": "en-claro"}) for user in body["authInternalUsers"]])
+    with pytest.raises(vr.ConfigError):
+        vr.config_fingerprint(broken)
+
+
+class RedactingApi:
+    """La API de MediaMTX v1.22.1: `pass` y las credenciales de `source` como <redacted>."""
+
+    def __init__(self, config: dict) -> None:
+        self.config = config
+
+    def get_json(self, path: str) -> dict:
+        if path == "/v3/config/global/get":
+            view = {k: v for k, v in self.config.items() if k not in ("paths", "pathDefaults")}
+            view["authInternalUsers"] = [dict(user, **{"pass": "<redacted>"}) for user in view["authInternalUsers"]]
+            return view
+        if path == "/v3/config/pathdefaults/get":
+            return dict(self.config["pathDefaults"])
+        return {
+            "items": [
+                {"name": name, "source": re.sub(r"//[^/@]*@", "//<redacted>:<redacted>@", spec["source"])}
+                for name, spec in self.config["paths"].items()
+            ]
+        }
+
+
+def test_api_state_matches_a_redacting_api_and_detects_a_password_only_change() -> None:
+    settings = vr.settings_from_env(nvr_env())
+    paths = vr.build_paths(settings, vr.resolve_cameras(settings, None))
+    old = vr.build_mediamtx_config(settings, paths, reader_hash=FAKE_HASH, admin_hash=FAKE_ADMIN_HASH)
+    new = vr.build_mediamtx_config(
+        settings, paths, reader_hash=vr.hash_password("clave-rotada-falsa-0001"), admin_hash=FAKE_ADMIN_HASH
+    )
+    ok, _ = vr.api_state_matches(RedactingApi(old), vr.ConfigExpectation.from_config(old))
+    assert ok
+    # Solo cambió la clave del lector: la API (que la oculta) aún muestra la
+    # config vieja y NO debe darse por cargada la nueva.
+    ok, reason = vr.api_state_matches(RedactingApi(old), vr.ConfigExpectation.from_config(new))
+    assert not ok and reason == vr.NOT_LOADED
+    ok, _ = vr.api_state_matches(RedactingApi(new), vr.ConfigExpectation.from_config(new))
+    assert ok
+
+
+def test_api_state_detects_a_nvr_password_only_change() -> None:
+    old, new = render(nvr_env()), render(nvr_env(NVR_PASS="otra-clave-falsa-del-nvr"))
+    ok, reason = vr.api_state_matches(RedactingApi(old), vr.ConfigExpectation.from_config(new))
+    assert not ok and reason == vr.NOT_LOADED
+
+
+def test_expectation_of_a_config_from_an_older_kit_uses_current_key_names() -> None:
+    # El mediamtx.yml.prev de un kit anterior (MediaMTX v1.15.2) al revertir.
+    legacy = render(nvr_env())
+    del legacy[vr.FINGERPRINT_KEY], legacy["moq"]
+    legacy["apiAllowOrigin"] = "http://127.0.0.1"
+    served = dict(legacy, apiAllowOrigins=["http://127.0.0.1"], moq=True)
+    del served["apiAllowOrigin"]
+    ok, reason = vr.api_state_matches(RedactingApi(served), vr.ConfigExpectation.from_config(legacy))
+    assert ok, reason
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("rtsp://u:p%40ss@10.0.0.5:554/x", "rtsp://10.0.0.5:554/x"),
+        ("rtsp://<redacted>:<redacted>@10.0.0.5:554/x", "rtsp://10.0.0.5:554/x"),
+        ("rtsps://u:@[fd00::1]/a@b", "rtsps://[fd00::1]/a@b"),
+        ("rtsp://10.0.0.5/x", "rtsp://10.0.0.5/x"),
+        # Un '@' en el query no es userinfo: el host no se pierde.
+        ("rtsp://10.0.0.5:1?a@b", "rtsp://10.0.0.5:1?a@b"),
+        ("rtsp://u:p@10.0.0.5:1?a@b", "rtsp://10.0.0.5:1?a@b"),
+        ("publisher", "publisher"),
+    ],
+)
+def test_source_without_credentials(source: str, expected: str) -> None:
+    assert vr.source_without_credentials(source) == expected

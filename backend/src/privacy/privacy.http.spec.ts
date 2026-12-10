@@ -124,6 +124,7 @@ describe('POST /privacy/erasure (Fase 4 · P7.R)', () => {
       deleteVisitorVehicles: jest.fn().mockResolvedValue(0),
       deleteNotifications: jest.fn().mockResolvedValue(2),
       deletePendingActions: jest.fn().mockResolvedValue(0),
+      purgeHouseholdInvitations: jest.fn().mockResolvedValue(1),
     };
     anonymizeUser = jest.fn().mockResolvedValue({
       alreadyAnonymized: false,
@@ -217,6 +218,7 @@ describe('POST /privacy/erasure (Fase 4 · P7.R)', () => {
         detections: 0,
         accessAttempts: 0,
         users: 0,
+        invitations: 1,
       },
       deleted: { notifications: 2, pendingActions: 0, visitorVehicles: 0 },
       skipped: {

@@ -2,6 +2,7 @@ import { redactPersonalData } from '../common/privacy/pii-redaction';
 import {
   cameraAuditSnapshot,
   familyAuditSnapshot,
+  householdInvitationAuditSnapshot,
   permissionAuditSnapshot,
   roleAuditSnapshot,
   userAuditSnapshot,
@@ -16,6 +17,7 @@ describe('instantáneas de auditoría', () => {
     for (const snapshot of [
       cameraAuditSnapshot,
       familyAuditSnapshot,
+      householdInvitationAuditSnapshot,
       permissionAuditSnapshot,
       roleAuditSnapshot,
       userAuditSnapshot,
@@ -445,5 +447,76 @@ describe('instantáneas de avisos con la app cerrada y preferencias (rediseño d
     expect(
       Object.keys((snapshot as { overrides: object }).overrides),
     ).toHaveLength(60);
+  });
+
+  describe('solicitud de invitación del hogar y aceptación de la política', () => {
+    const invitation = {
+      id: 'inv-1',
+      organizationId: 'org-1',
+      familyId: 'fam-1',
+      requestedById: 'head-1',
+      rut: '11.222.333-9',
+      name: 'Pedro Pérez',
+      email: 'pedro@correo.cl',
+      phone: '+56911112222',
+      age: 40,
+      status: 'approved',
+      decidedById: 'admin-1',
+      decidedAt: new Date('2026-12-02T10:00:00.000Z'),
+      rejectionReason: 'texto libre con datos',
+      createdUserId: 'user-9',
+    };
+
+    it('guarda quién la pidió, el hogar, el estado, quién decidió y la cuenta creada; nunca RUT, teléfono, edad, nombre ni motivo', () => {
+      const snapshot = householdInvitationAuditSnapshot(invitation);
+
+      expect(snapshot).toEqual({
+        id: 'inv-1',
+        organizationId: 'org-1',
+        familyId: 'fam-1',
+        requestedById: 'head-1',
+        email: 'pedro@correo.cl',
+        status: 'approved',
+        decidedById: 'admin-1',
+        decidedAt: '2026-12-02T10:00:00.000Z',
+        createdUserId: 'user-9',
+      });
+      const serialized = JSON.stringify(snapshot);
+      for (const forbidden of [
+        '11.222.333',
+        '+56911112222',
+        'Pedro',
+        'texto libre',
+      ]) {
+        expect(serialized).not.toContain(forbidden);
+      }
+    });
+
+    it('tras la redacción de la bitácora el correo del invitado sale enmascarado', () => {
+      const redacted = JSON.stringify(
+        redactPersonalData(householdInvitationAuditSnapshot(invitation)),
+      );
+
+      expect(redacted).not.toContain('pedro@correo.cl');
+      expect(redacted).toContain('requestedById');
+      expect(redacted).toContain('head-1');
+      expect(redacted).toContain('user-9');
+    });
+
+    it('la titularidad del hogar (headUserId) forma parte de la instantánea de la familia', () => {
+      expect(
+        familyAuditSnapshot({ id: 'f1', headUserId: 'head-1' }),
+      ).toMatchObject({ headUserId: 'head-1' });
+    });
+
+    it('la aceptación de la política conserva versión y fecha tras la redacción (IP y user-agent van en metadata)', () => {
+      const redacted = redactPersonalData({
+        version: '3.0',
+        acceptedAt: new Date('2026-12-02T10:00:00.000Z'),
+      }) as Record<string, unknown>;
+
+      expect(redacted.version).toBe('3.0');
+      expect(redacted.acceptedAt).toEqual(new Date('2026-12-02T10:00:00.000Z'));
+    });
   });
 });

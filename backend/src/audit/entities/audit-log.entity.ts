@@ -62,6 +62,17 @@ export enum AuditAction {
   DATA_EXPORT = 'DATA_EXPORT',
   DATA_ERASURE = 'DATA_ERASURE',
   RETENTION_SWEEP = 'RETENTION_SWEEP',
+
+  // Solicitudes de invitación del titular del hogar (aprobadas por un
+  // administrador). Al final, como los de privacidad: la migración
+  // ResidentOnboarding los agrega con ADD VALUE.
+  INVITATION_REQUEST = 'INVITATION_REQUEST',
+  INVITATION_APPROVE = 'INVITATION_APPROVE',
+  INVITATION_REJECT = 'INVITATION_REJECT',
+  INVITATION_CANCEL = 'INVITATION_CANCEL',
+  INVITATION_EXPIRE = 'INVITATION_EXPIRE',
+  // El titular del hogar reenvía el correo de activación de un familiar.
+  ACTIVATION_RESEND = 'ACTIVATION_RESEND',
 }
 
 export enum AuditModule {

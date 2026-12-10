@@ -85,7 +85,11 @@ describe('captureOldValue: el valor anterior llega a la auditoría', () => {
       update: jest.fn().mockResolvedValue({ id: ID, members: [] }),
       remove: jest.fn().mockResolvedValue(undefined),
     };
-    const controller = new FamiliesController(service as never);
+    const controller = new FamiliesController(
+      service as never,
+      {} as never,
+      {} as never,
+    );
     const updateRequest: AuditCaptureRequest = {};
     const removeRequest: AuditCaptureRequest = {};
 

@@ -25,7 +25,7 @@ import {
 
 function exportOf(userId: string): PersonalDataExport {
   return {
-    formatVersion: 2,
+    formatVersion: 3,
     generatedAt: '2026-10-09T15:30:00.000Z',
     user: {
       id: userId,
@@ -38,12 +38,16 @@ function exportOf(userId: string): PersonalDataExport {
       hasProfilePicture: false,
       roles: ['Residente'],
       condominium: null,
+      onboardingCompletedAt: null,
+      privacyPolicyAcceptedVersion: null,
+      privacyPolicyAcceptedAt: null,
       createdAt: '2026-08-01T12:00:00.000Z',
       updatedAt: '2026-08-01T12:00:00.000Z',
     },
     family: null,
     vehicles: [],
     visitsHosted: [],
+    householdInvitations: [],
     notifications: [],
   };
 }

@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsEmail,
   IsNotEmpty,
   IsInt,
@@ -93,6 +94,17 @@ export class CreateAccountByAdminDto {
   @IsUUID('all', { message: 'El ID de familia debe ser un ID válido' })
   @IsOptional()
   familyId?: string;
+
+  @ApiProperty({
+    description:
+      'Deja a la persona como titular del hogar de su familia (reemplaza al titular anterior, si había). Exige `familyId`.',
+    example: true,
+    type: 'boolean',
+    required: false,
+  })
+  @IsBoolean({ message: 'isHouseholdHead debe ser verdadero o falso' })
+  @IsOptional()
+  isHouseholdHead?: boolean;
 
   @ApiProperty({
     description:

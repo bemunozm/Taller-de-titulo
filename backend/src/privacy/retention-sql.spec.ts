@@ -42,6 +42,8 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       visitorVehicles: 'RETENTION_VISITS_DAYS',
       anomalies: 'RETENTION_ANOMALIES_DAYS',
       pedestrianPassages: 'RETENTION_ANOMALIES_DAYS',
+      householdInvitationsClosed: 'RETENTION_INVITATIONS_CLOSED_DAYS',
+      householdInvitationsApproved: 'RETENTION_INVITATIONS_APPROVED_DAYS',
       notifications: 'RETENTION_NOTIFICATIONS_DAYS',
       pushDevices: null,
       pendingActions: 'RETENTION_PENDING_ACTIONS_DAYS',
@@ -64,6 +66,8 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       visitorVehicles: 'delete',
       anomalies: 'delete',
       pedestrianPassages: 'delete',
+      householdInvitationsClosed: 'anonymize',
+      householdInvitationsApproved: 'anonymize',
       notifications: 'delete',
       pushDevices: 'delete',
       pendingActions: 'delete',
@@ -99,10 +103,57 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       'visitorVehicles',
       'anomalies',
       'pedestrianPassages',
+      'householdInvitationsClosed',
+      'householdInvitationsApproved',
       'notifications',
       'pendingActions',
       'auditLogs',
     ]);
+  });
+
+  describe('solicitudes de invitación del hogar: datos del invitado a NULL, la fila se conserva', () => {
+    const closed = SET_BASED_SWEEPS.find(
+      (s) => s.category === 'householdInvitationsClosed',
+    );
+    const approved = SET_BASED_SWEEPS.find(
+      (s) => s.category === 'householdInvitationsApproved',
+    );
+
+    it('rechazadas, canceladas y vencidas (90 días); aprobadas aparte (30 días); NUNCA las pendientes', () => {
+      expect(closed?.where).toContain(
+        `"status"::text IN ('rejected', 'cancelled', 'expired')`,
+      );
+      expect(approved?.where).toContain(`"status"::text = 'approved'`);
+      for (const sweep of [closed, approved]) {
+        expect(sweep?.where).not.toContain('pending');
+        expect(sweep?.where).toContain('COALESCE("decidedAt", "updatedAt")');
+        expect(sweep?.action).toBe('anonymize');
+        expect(sweep?.kind).toBe('personal');
+      }
+    });
+
+    it('el SET pone en NULL rut, name, email, phone, age y rejectionReason y no borra la fila', () => {
+      for (const sweep of [closed, approved]) {
+        for (const column of [
+          'rut',
+          'name',
+          'email',
+          'phone',
+          'age',
+          'rejectionReason',
+        ]) {
+          expect(sweep?.set).toContain(`"${column}" = NULL`);
+        }
+        expect(sweep?.action).not.toBe('delete');
+      }
+    });
+
+    it('es idempotente: solo toma filas que aún conservan algún dato personal', () => {
+      for (const sweep of [closed, approved]) {
+        expect(sweep?.where).toContain('"rut" IS NOT NULL');
+        expect(sweep?.where).toContain('"rejectionReason" IS NOT NULL');
+      }
+    });
   });
 
   describe('visitas: solo terminales, nunca las vigentes', () => {

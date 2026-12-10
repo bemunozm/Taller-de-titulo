@@ -252,9 +252,13 @@ def test_parse_cameras_errors(line: str, message: str) -> None:
         ("rtsp://10.0.0.5:0/x", "puerto"),
         ("rtsp://10.0.0.5:55a4/x", "puerto"),
         ("rtsp://10.0.0.5:0000000554/x", "puerto"),
-        ("rtsp://user@:554/x", "con host"),
+        ("rtsp://user:pw@:554/x", "con host"),
+        # Credenciales a medias: MediaMTX v1.22.1 no las carga.
+        ("rtsp://user@10.0.0.5/x", "usuario sin clave"),
+        ("rtsp://:pw@10.0.0.5/x", "sin usuario"),
+        ("rtsp://@10.0.0.5/x", "sin usuario"),
         ("rtsp://ex ample/x", "espacios"),
-        # Las tres clases que MediaMTX v1.15.2 rechaza imprimiendo la clave (cyber):
+        # Las clases que encontró ciberseguridad (v1.15.2 las rechazaba imprimiendo la clave):
         ("RTSP://u:p@10.0.0.5/x", "en minúsculas"),
         ("Rtsp://u:p@10.0.0.5/x", "en minúsculas"),
         ("rtsps://u:p@[::ffff:10.0.0.5]/x", "IPv4 incrustada"),
@@ -283,8 +287,8 @@ def test_url_validation_is_strict(url: str, message: str) -> None:
         ("rtsp://u:a@b@10.0.0.5/x", "rtsp://u:a%40b@10.0.0.5/x"),
         ("rtsp://u:!&'()*+,;=._~-@10.0.0.5/x", "rtsp://u:%21%26%27%28%29%2A%2B%2C%3B%3D._~-@10.0.0.5/x"),
         ("rtsp://u:p@10.0.0.5:0554/a[b]?q=[1]", "rtsp://u:p@10.0.0.5:554/a%5Bb%5D?q=%5B1%5D"),
-        ("rtsp://u@10.0.0.5:/x", "rtsp://u@10.0.0.5/x"),
-        ("rtsp://:pw@10.0.0.5", "rtsp://:pw@10.0.0.5"),
+        ("rtsp://u:pw@10.0.0.5:/x", "rtsp://u:pw@10.0.0.5/x"),
+        ("rtsp://u:@10.0.0.5", "rtsp://u:@10.0.0.5"),
         ("rtsp://10.0.0.5//Streaming/Channels/101?", "rtsp://10.0.0.5//Streaming/Channels/101"),
     ],
 )

@@ -49,6 +49,10 @@ export interface RateLimitPolicy {
  *  - `access-manual-open`: apertura manual del portón o la puerta desde la web
  *    (`POST /access/manual-open`, por usuario). Acciona un relé físico: 6 por
  *    minuto.
+ *  - `home-summary`: resúmenes de Inicio (`GET /home/admin`, `GET /home/resident`,
+ *    por usuario). Cada uno arma varias consultas agregadas y la pantalla lo
+ *    refresca cada 30 s (más los eventos del socket): 60 por minuto deja
+ *    margen a varias pestañas y frena un script.
  *  - `detection-approve`: el conserje responde un paso pendiente de patente
  *    (`PATCH /detections/pending/:id/respond`, por usuario). Aprobar ordena la
  *    apertura del portón: 10 por minuto cubre una portería con varios pasos
@@ -100,6 +104,13 @@ export interface RateLimitPolicy {
  *  - `notifications-push-test`: aviso de prueba a un equipo propio (`POST
  *    /notifications/push/devices/:id/test`, por usuario). Sale hacia un
  *    servicio externo de push: 5 por minuto.
+ *  - `household-invite`: el titular del hogar solicita sumar a un familiar
+ *    (`POST /families/mine/invitations`, por usuario). Cada solicitud avisa a
+ *    los administradores: 10 por hora cubre sumar a toda una familia y frena un
+ *    bucle.
+ *  - `household-resend-activation`: el titular reenvia la activacion a un
+ *    familiar ya aprobado y pendiente (por usuario). Ademas la ruta impone
+ *    60 s entre envios, 3 por 24 h y 5 en total por cuenta.
  */
 export const RATE_LIMIT_POLICIES = {
   'concierge-session-start': { limit: 6, ttl: MINUTE_MS },
@@ -119,6 +130,7 @@ export const RATE_LIMIT_POLICIES = {
   'privacy-data-export': { limit: 5, ttl: 60 * MINUTE_MS },
   'privacy-erasure': { limit: 20, ttl: 60 * MINUTE_MS },
   'access-manual-open': { limit: 6, ttl: MINUTE_MS },
+  'home-summary': { limit: 60, ttl: MINUTE_MS },
   'detection-approve': { limit: 10, ttl: MINUTE_MS },
   'pedestrian-passage-ingest': { limit: 60, ttl: MINUTE_MS },
   'gate-safety-presence': { limit: 2400, ttl: MINUTE_MS },
@@ -131,6 +143,8 @@ export const RATE_LIMIT_POLICIES = {
   'notifications-push-register': { limit: 30, ttl: MINUTE_MS },
   'notifications-push-test': { limit: 5, ttl: MINUTE_MS },
   'notifications-push-release': { limit: 20, ttl: MINUTE_MS },
+  'household-invite': { limit: 10, ttl: 60 * MINUTE_MS },
+  'household-resend-activation': { limit: 10, ttl: 60 * MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

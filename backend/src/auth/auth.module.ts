@@ -14,6 +14,7 @@ import { DataExportService } from '../privacy/data-export.service';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Visit } from '../visits/entities/visit.entity';
 import { Notification } from '../notifications/entities/notification.entity';
+import { parseMailFrom } from '../config/env.validation';
 
 const logger = new Logger('AuthModule');
 
@@ -49,7 +50,7 @@ const logger = new Logger('AuthModule');
             },
           },
           defaults: {
-            from: 'UpTask <admin@uptask.com>',
+            from: parseMailFrom(configService.get<string>('MAIL_FROM')),
           },
         };
         // Tarea #21 (hardening): ya no se loguea `SMTP_USER` (identifica una

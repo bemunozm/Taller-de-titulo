@@ -129,3 +129,28 @@ describe('toUpdatePayload', () => {
     expect(toUpdatePayload(changed, CAMILA, { canChangeEmail: true, canChangeRoles: false })).toEqual({ email: 'otra@correo.cl' })
   })
 })
+
+describe('titular del hogar al crear', () => {
+  const values = {
+    ...EMPTY_USER_FORM,
+    name: 'Ana Pérez',
+    rut: '12.345.678-5',
+    email: 'ana@correo.cl',
+    roleIds: ['r1'],
+  }
+
+  it('con familia y la casilla marcada envía isHouseholdHead', () => {
+    expect(toCreatePayload({ ...values, familyId: 'f1', isHouseholdHead: true }, { sendOrganization: false })).toMatchObject({
+      familyId: 'f1',
+      isHouseholdHead: true,
+    })
+  })
+
+  it('sin familia la casilla no cuenta (el servidor exige familyId)', () => {
+    expect(toCreatePayload({ ...values, familyId: '', isHouseholdHead: true }, { sendOrganization: false })).not.toHaveProperty('isHouseholdHead')
+  })
+
+  it('sin marcar no envía el campo', () => {
+    expect(toCreatePayload({ ...values, familyId: 'f1' }, { sendOrganization: false })).not.toHaveProperty('isHouseholdHead')
+  })
+})

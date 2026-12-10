@@ -2250,4 +2250,91 @@ describe('HubGateway', () => {
       expect(gateway.isHubConnected('hub-A')).toBe(true);
     });
   });
+
+  describe('getConnectionState (estado público de conexión)', () => {
+    it('conectado: connected y since = la última vez que reportó', async () => {
+      await connectHub('hub-A', ORG_A);
+
+      const state = gateway.getConnectionState('hub-A');
+
+      expect(state.connected).toBe(true);
+      expect(state.since).toBeInstanceOf(Date);
+    });
+
+    it('nunca visto desde que arrancó el proceso: desconectado y sin fecha (null, no se inventa)', () => {
+      expect(gateway.getConnectionState('hub-nunca')).toEqual({
+        connected: false,
+        since: null,
+      });
+    });
+
+    it('al desconectarse el socket vigente: since pasa a ser cuándo se cayó', async () => {
+      const socket = await connectHub('hub-A', ORG_A);
+      const before = Date.now();
+
+      gateway.handleDisconnect(asHubSocket(socket));
+
+      const state = gateway.getConnectionState('hub-A');
+      expect(state.connected).toBe(false);
+      expect(state.since?.getTime()).toBeGreaterThanOrEqual(before);
+    });
+
+    it('la desconexión de un socket viejo (ya reemplazado) no marca caída', async () => {
+      const oldSocket = await connectHub(
+        'hub-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        'sock-old',
+      );
+      await connectHub('hub-A', ORG_A, HubType.PHYSICAL_HUB, 'sock-new');
+
+      gateway.handleDisconnect(asHubSocket(oldSocket));
+
+      expect(gateway.getConnectionState('hub-A').connected).toBe(true);
+    });
+
+    it('al reconectar se borra la fecha de caída: since vuelve a ser la última actividad', async () => {
+      const socket = await connectHub(
+        'hub-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        'sock-1',
+      );
+      gateway.handleDisconnect(asHubSocket(socket));
+      expect(gateway.getConnectionState('hub-A').connected).toBe(false);
+
+      await connectHub('hub-A', ORG_A, HubType.PHYSICAL_HUB, 'sock-2');
+      gateway.handleDisconnect(
+        asHubSocket(makeSocket('sock-viejo-sin-registro')),
+      );
+      const reconnected = gateway.getConnectionState('hub-A');
+
+      expect(reconnected.connected).toBe(true);
+      // Tras caerse de nuevo, la fecha es la de la NUEVA caída, no la anterior.
+      const firstDrop = Date.now();
+      gateway.disconnectHub('hub-A', 'prueba');
+      expect(
+        gateway.getConnectionState('hub-A').since?.getTime(),
+      ).toBeGreaterThanOrEqual(firstDrop);
+    });
+
+    it('un corte decidido por el servidor (rotar secret) también deja la fecha de caída', async () => {
+      await connectHub('hub-A', ORG_A);
+
+      gateway.disconnectHub('hub-A', 'secret rotado');
+
+      const state = gateway.getConnectionState('hub-A');
+      expect(state.connected).toBe(false);
+      expect(state.since).toBeInstanceOf(Date);
+    });
+
+    it('expone solo { connected, since }: nada de telemetría ni de red', async () => {
+      await connectHub('hub-A', ORG_A);
+
+      expect(Object.keys(gateway.getConnectionState('hub-A')).sort()).toEqual([
+        'connected',
+        'since',
+      ]);
+    });
+  });
 });

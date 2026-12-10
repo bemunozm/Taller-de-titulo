@@ -21,6 +21,6 @@ import { NotificationsModule } from '../notifications/notifications.module';
   ],
   controllers: [UsersController],
   providers: [UsersService, UsersQueryService],
-  exports: [UsersService, TypeOrmModule.forFeature([User])],
+  exports: [UsersService, UsersQueryService, TypeOrmModule.forFeature([User])],
 })
 export class UsersModule {}

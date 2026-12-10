@@ -147,6 +147,8 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       'detections',
       'anomalies',
       'pedestrianPassages',
+      'householdInvitationsClosed',
+      'householdInvitationsApproved',
       'notifications',
       'pushDevices',
       'pendingActions',

@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """vigilia-relay: configura y opera el relay de cámaras de Vigilia.
 
-Una Raspberry Pi 3B en la conserjería corre MediaMTX v1.15.2, que toma
+Una Raspberry Pi 3B en la conserjería corre MediaMTX v1.22.1, que toma
 on-demand los streams RTSP del NVR Hikvision y los entrega por Tailscale. Este
 CLI genera la config de MediaMTX a partir de /etc/vigilia-relay/relay.env y
 cameras.conf, la aplica con rollback y muestra el estado. Ver README.md.
@@ -26,6 +26,7 @@ import errno
 import functools
 import getpass
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -50,8 +51,8 @@ if sys.version_info < (3, 11):  # pragma: no cover - se ejecuta solo en un Pytho
     sys.stderr.write("vigilia-relay requiere Python >= 3.11\n")
     raise SystemExit(1)
 
-KIT_VERSION = "0.4.0"
-MEDIAMTX_VERSION = "v1.15.2"
+KIT_VERSION = "0.5.0"
+MEDIAMTX_VERSION = "v1.22.1"
 
 # --- Rutas y nombres -----------------------------------------------------------
 DEFAULT_ETC_DIR = "/etc/vigilia-relay"
@@ -110,12 +111,16 @@ FFPROBE_PROTOCOLS = "rtsp,rtsps,tcp,tls,rtp,udp"
 APPLY_WAIT_S = 30.0
 ROLLBACK_WAIT_S = 45.0
 APPLY_POLL_S = 1.0
-# El confwatcher de MediaMTX v1.15.2 DESCARTA (no posterga) los cambios que
-# llegan menos de 1 s después de la última recarga (`minInterval`, verificado
-# en internal/confwatcher/confwatcher.go). Antes de escribir se espera a que
+# El confwatcher de MediaMTX DESCARTA (no posterga) los cambios que llegan
+# menos de 1 s después de la última recarga (`minInterval`, visto en
+# internal/confwatcher/confwatcher.go de v1.15.2; con v1.22.1 el contrato
+# sigue pasando con esta guarda). Antes de escribir se espera a que
 # la última escritura tenga al menos este margen.
 RELOAD_GUARD_S = 1.5
-API_TIMEOUT_S = 3.0
+# MediaMTX v1.22.1 demora la respuesta a una credencial rechazada (medido:
+# hasta ~4 s). Con menos margen, un api.secret desalineado se vería como un
+# timeout y no como el 401 que es.
+API_TIMEOUT_S = 8.0
 MAX_API_BODY_BYTES = 4 * 1024 * 1024
 
 # pathDefaults acordados en el plan (no cambiar sin actualizarlo).
@@ -129,7 +134,7 @@ PATH_DEFAULTS: dict[str, Any] = {
 
 NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 HD_SUFFIX = "-hd"
-# Nombres que MediaMTX v1.15.2 trata como comodín ("all_others" y "all").
+# Nombres que MediaMTX trata como comodín ("all_others" y "all").
 RESERVED_NAMES = frozenset({"all", "all_others"})
 ENV_KEY_PATTERN = re.compile(r"[A-Z][A-Z0-9_]*")
 DIGITS_PATTERN = re.compile(r"[0-9]{1,5}")
@@ -651,9 +656,11 @@ def validate_source_url(url: str) -> str:
     canónica, puerto, path y query): a MediaMTX nunca llega el string original.
     Los errores no la citan.
 
-    Estricta: lo que MediaMTX v1.15.2 rechazaría lo hace imprimir la `source`
-    con la clave en el journal al cargar (verificado: esquema en mayúsculas,
-    IPv6 con IPv4 incrustada, IPvFuture, escapes % inválidos, ...).
+    Estricta: lo que MediaMTX rechaza al cargar tumba el servicio, y v1.15.2
+    además imprimía la `source` con la clave en el journal (v1.22.1 ya no la
+    cita, verificado). Se rechaza antes: esquema en mayúsculas, IPv6 con IPv4
+    incrustada, IPvFuture, escapes % inválidos, ... y, desde v1.22.1, las
+    credenciales a medias (clave sin usuario o usuario sin clave).
     """
     if len(url) > MAX_URL_LENGTH or CONTROL_CHARS.search(url) or WHITESPACE.search(url):
         raise ConfigError("la URL es demasiado larga o tiene espacios o caracteres de control")
@@ -684,6 +691,11 @@ def validate_source_url(url: str) -> str:
         user, password, has_password = urllib.parse.unquote(user_raw), urllib.parse.unquote(password_raw), bool(colon)
         if CONTROL_CHARS.search(user) or CONTROL_CHARS.search(password):
             raise ConfigError("el usuario o la clave de la URL tienen caracteres de control (%00-%1F)")
+        # MediaMTX v1.22.1 no carga credenciales a medias (verificado).
+        if not user:
+            raise ConfigError("la URL trae credenciales sin usuario: escribe usuario:clave@host")
+        if not has_password:
+            raise ConfigError("la URL trae usuario sin clave: escribe usuario:clave@host (o usuario:@host si la clave es vacía)")
     host_text, port_text = _split_host_port(hostport)
     if not host_text:
         raise ConfigError("la URL debe ser rtsp:// o rtsps:// con host")
@@ -790,7 +802,7 @@ def validate_hash(value: str, source: str) -> str:
 
 
 def canonical_ips(values: Iterable[object]) -> list[str]:
-    """`ips` tal como las devuelve la API de MediaMTX v1.15.2 (verificado):
+    """`ips` tal como las devuelve la API de MediaMTX v1.22.1 (verificado):
     CIDR canónico (agrega /32 o /128, IPv6 comprimida en minúsculas) y la
     lista ordenada como string."""
     result: list[str] = []
@@ -846,16 +858,25 @@ def build_mediamtx_config(
     reader_hash: str,
     admin_hash: str,
 ) -> dict[str, Any]:
-    """Config de MediaMTX v1.15.2 (claves verificadas contra el binario real).
+    """Config de MediaMTX v1.22.1 (claves verificadas contra el binario real).
 
     Solo RTSP (TCP, Basic: con `pass: sha256:` el servidor no puede usar
     Digest) y la API en loopback. Sin usuario `any`: la API devuelve la
     `source` con la clave del NVR en claro (decisión P6.M). Las `ips` van
     canónicas y ordenadas, como las devuelve la API.
+
+    Sin `apiAllowOrigin`: v1.22.1 lo marca obsoleto (la API ya no fija
+    orígenes CORS); la API sigue solo en loopback y con usuario propio.
+
+    `moq: false` va explícito: desde v1.18 MoQ viene ACTIVADO por defecto y
+    abre :8892 (TCP y UDP) y :8893 (UDP) en todas las interfaces.
+
+    `sysLogPrefix` lleva la huella de la config (ver `config_fingerprint`):
+    no se usa para registrar (logDestinations es solo stdout).
     """
     validate_hash(reader_hash, READER_HASH_FILE)
     validate_hash(admin_hash, API_SECRET_FILE)
-    return {
+    config: dict[str, Any] = {
         "logLevel": "info",
         "logDestinations": ["stdout"],
         "readTimeout": "10s",
@@ -878,7 +899,6 @@ def build_mediamtx_config(
         "api": True,
         "apiAddress": f"127.0.0.1:{settings.api_port}",
         "apiEncryption": False,
-        "apiAllowOrigin": "http://127.0.0.1",
         "apiTrustedProxies": [],
         "metrics": False,
         "pprof": False,
@@ -892,9 +912,80 @@ def build_mediamtx_config(
         "hls": False,
         "webrtc": False,
         "srt": False,
+        "moq": False,
         "pathDefaults": dict(PATH_DEFAULTS),
         "paths": {path.name: {"source": path.source} for path in paths},
     }
+    config[FINGERPRINT_KEY] = FINGERPRINT_PREFIX + config_fingerprint(config)
+    return config
+
+
+# Clave global de MediaMTX donde viaja la huella de la config. Es texto libre,
+# la API la devuelve tal cual y, con logDestinations=[stdout], no se usa.
+FINGERPRINT_KEY = "sysLogPrefix"
+FINGERPRINT_PREFIX = "vigilia-relay-"
+FINGERPRINT_HEX_CHARS = 32
+
+
+def config_fingerprint(config: Mapping[str, Any]) -> str:
+    """HMAC-SHA-256 truncado de la config completa (sin la propia huella).
+
+    MediaMTX v1.22.1 devuelve `authInternalUsers[].pass` como `<redacted>`:
+    por la API ya no se puede ver si cargó una clave nueva. La huella cubre
+    TODA la config, claves incluidas, y la API la refleja solo después de
+    recargar: así un cambio que solo toca una clave (rotate-password) también
+    se verifica.
+
+    La llave del HMAC son los hashes de las claves del lector y del admin
+    (secretos de 192 y 256 bits que la API no devuelve): quien solo vea la
+    huella no puede probar claves del NVR contra ella, y eso no depende de qué
+    más lleve la config.
+    """
+    body = {key: value for key, value in config.items() if key != FINGERPRINT_KEY}
+    users = config.get("authInternalUsers")
+    passes = [str(user.get("pass", "")) for user in users if isinstance(user, dict)] if isinstance(users, list) else []
+    if not passes or not all(HASH_PATTERN.fullmatch(value) for value in passes):
+        raise ConfigError("la config no tiene las claves de sus usuarios como hash: no se puede calcular su huella")
+    key = "\n".join(passes).encode("utf-8")
+    digest = hmac.new(key, canonical_json(body).encode("utf-8"), hashlib.sha256).hexdigest()
+    return digest[:FINGERPRINT_HEX_CHARS]
+
+
+def migrate_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Una config generada por un kit anterior, llevada al formato de esta
+    versión de MediaMTX SIN cambiar su contenido: mismas cámaras, mismas
+    claves y misma red de lectores. No se reconstruye desde relay.env ni
+    cameras.conf: lo que alguien haya editado ahí sin correr `apply` no debe
+    entrar en vigor sin su probe.
+
+    Lanza ConfigError (sin citar la URL) si una `source` ya no carga en esta
+    versión: con ella MediaMTX no arrancaría.
+    """
+    dropped = {*LEGACY_GLOBAL_KEYS, *LEGACY_GLOBAL_KEYS.values(), "moq", FINGERPRINT_KEY}
+    migrated: dict[str, Any] = {}
+    for key, value in config.items():
+        if key in dropped:
+            continue
+        if key == "pathDefaults":
+            # Mismo orden que build_mediamtx_config: el archivo migrado queda
+            # idéntico al que escribiría `apply` (que entonces no recarga nada).
+            migrated["moq"] = False
+        migrated[key] = value
+    migrated.setdefault("moq", False)
+    paths = migrated.get("paths")
+    for name, spec in (paths.items() if isinstance(paths, dict) else ()):
+        source = spec.get("source") if isinstance(spec, dict) else None
+        if not isinstance(source, str):
+            raise ConfigError(f"la cámara '{name}' de la config actual no tiene `source`")
+        try:
+            validate_source_url(source)
+        except ConfigError as exc:
+            raise ConfigError(
+                f"la cámara '{name}' de la config actual ya no carga en MediaMTX {MEDIAMTX_VERSION} ({exc}): "
+                f"corrígela en {CAMERAS_FILE} y corre `vigilia-relay apply` ANTES de actualizar"
+            ) from None
+    migrated[FINGERPRINT_KEY] = FINGERPRINT_PREFIX + config_fingerprint(migrated)
+    return migrated
 
 
 CONFIG_HEADER = (
@@ -902,6 +993,23 @@ CONFIG_HEADER = (
     "# se reescribe con `vigilia-relay apply` desde relay.env y cameras.conf.\n"
     "# Es JSON (YAML válido). Lleva la clave del NVR: 640 root:vigilia-relay.\n"
 )
+
+
+CONFIG_TARGET_PATTERN = re.compile(r"para MediaMTX (v[0-9]+(?:\.[0-9]+)*)\.")
+
+
+def rendered_config_target(text: str) -> str | None:
+    """Versión de MediaMTX para la que se generó una config nuestra (la dice
+    el encabezado), o None si el texto no es una config generada por el kit."""
+    if parse_rendered_config(text) is None:
+        return None
+    for line in _split_lines(text):
+        if not line.lstrip().startswith("#"):
+            break
+        match = CONFIG_TARGET_PATTERN.search(line)
+        if match:
+            return match.group(1)
+    return None
 
 
 def render_config_text(config: Mapping[str, Any]) -> str:
@@ -1381,16 +1489,46 @@ def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+REDACTED_PASS = "<redacted>"
+# Claves que MediaMTX renombró: una config generada por un kit anterior (p. ej.
+# el mediamtx.yml.prev al revertir) se compara con el nombre que devuelve la
+# API de la versión actual.
+LEGACY_GLOBAL_KEYS: dict[str, str] = {"apiAllowOrigin": "apiAllowOrigins"}
+
+
 def normalize_config_value(key: str, value: Any) -> Any:
-    """Normaliza lo que la API de MediaMTX v1.15.2 reescribe al devolver la
-    config. Verificado contra el binario: solo `authInternalUsers[].ips`
-    (ordenadas como string, /32 agregado, IPv6 canónica); duraciones, listas,
+    """Normaliza lo que la API de MediaMTX v1.22.1 reescribe al devolver la
+    config. Verificado contra el binario: `authInternalUsers[].ips`
+    (ordenadas como string, /32 agregado, IPv6 canónica) y
+    `authInternalUsers[].pass`, que vuelve como `<redacted>` (por eso la clave
+    se verifica con la huella, `config_fingerprint`); duraciones, listas,
     pathDefaults y `source` vuelven tal cual."""
     if key == "authInternalUsers" and isinstance(value, list):
         return [
-            dict(user, ips=canonical_ips(user.get("ips") or [])) if isinstance(user, dict) else user for user in value
+            dict(user, ips=canonical_ips(user.get("ips") or []), **{"pass": REDACTED_PASS})
+            if isinstance(user, dict)
+            else user
+            for user in value
         ]
     return value
+
+
+SOURCE_USERINFO_PATTERN = re.compile(r"^(rtsps?://)[^/?#]*@")
+
+
+def source_without_credentials(source: str) -> str:
+    """La `source` sin usuario ni clave. MediaMTX v1.22.1 las devuelve como
+    `<redacted>:<redacted>` en la API: host, puerto y ruta se comparan aquí y
+    las credenciales, con la huella de la config."""
+    return SOURCE_USERINFO_PATTERN.sub(r"\1", source)
+
+
+def _current_global_item(key: str, value: Any) -> tuple[str, Any]:
+    """(clave, valor) como los nombra la versión actual de MediaMTX."""
+    renamed = LEGACY_GLOBAL_KEYS.get(key)
+    if renamed is None:
+        return key, value
+    return renamed, [value] if isinstance(value, str) else value
 
 
 @dataclass(frozen=True)
@@ -1406,7 +1544,7 @@ class ConfigExpectation:
     api_port: int
     global_values: tuple[tuple[str, str], ...] = field(repr=False)  # (clave, JSON canónico)
     path_defaults: tuple[tuple[str, str], ...]
-    paths: tuple[tuple[str, str], ...] = field(repr=False)  # (nombre, source)
+    paths: tuple[tuple[str, str], ...] = field(repr=False)  # (nombre, source sin credenciales)
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> ConfigExpectation:
@@ -1416,13 +1554,19 @@ class ConfigExpectation:
         global_values = tuple(
             sorted(
                 (key, canonical_json(normalize_config_value(key, value)))
-                for key, value in config.items()
-                if key not in ("paths", "pathDefaults")
+                for key, value in (
+                    _current_global_item(key, value)
+                    for key, value in config.items()
+                    if key not in ("paths", "pathDefaults")
+                )
             )
         )
         path_defaults = tuple(sorted((key, canonical_json(value)) for key, value in (config.get("pathDefaults") or {}).items()))
         paths = tuple(
-            sorted((str(name), str(spec.get("source", ""))) for name, spec in (config.get("paths") or {}).items())
+            sorted(
+                (str(name), source_without_credentials(str(spec.get("source", ""))))
+                for name, spec in (config.get("paths") or {}).items()
+            )
         )
         return cls(api_port, global_values, path_defaults, paths)
 
@@ -1451,7 +1595,7 @@ def api_state_matches(api: Any, expected: ConfigExpectation) -> tuple[bool, str]
     active_paths: dict[str, str] = {}
     for item in listing.get("items") or []:
         if isinstance(item, dict):
-            active_paths[str(item.get("name", ""))] = str(item.get("source") or "")
+            active_paths[str(item.get("name", ""))] = source_without_credentials(str(item.get("source") or ""))
     if active_paths != dict(expected.paths):
         return False, NOT_LOADED
     return True, "config activa"
@@ -2085,28 +2229,83 @@ def exclusive(command: CommandFn) -> CommandFn:
 # Comandos
 # =============================================================================
 def cmd_init(ctx: Context, args: argparse.Namespace) -> int:
-    """Crea lo que falte (secretos y config inicial). No pisa nada existente."""
+    """Crea lo que falte (secretos y config inicial). No pisa nada existente,
+    salvo una config generada para OTRA versión de MediaMTX: esa se migra al
+    formato de esta (`migrate_config`; la anterior queda en .prev), porque el
+    binario nuevo arrancaría con claves viejas y sin las que el kit agrega
+    para él (p. ej. `moq: false`).
+
+    `--check` no escribe nada: dice si la migración se puede hacer. install.sh
+    lo corre ANTES de cambiar el binario, para no dejar el binario nuevo con
+    una config que no es para él.
+    """
     ctx.require_root()
+    check_only = bool(getattr(args, "check", False))
+    current_text = read_text_if_exists(ctx.etc.config)
+    migrated_text: str | None = None
+    foreign = False
+    if current_text is not None:
+        target = rendered_config_target(current_text)
+        if target is None:
+            foreign = True
+        elif target != MEDIAMTX_VERSION:
+            current = parse_rendered_config(current_text)
+            assert current is not None  # rendered_config_target ya lo comprobó
+            migrated_text = render_config_text(migrate_config(current))
+    if check_only:
+        if migrated_text is not None:
+            ctx.console.info(f"init --check: {CONFIG_FILE} se puede migrar a MediaMTX {MEDIAMTX_VERSION}")
+        else:
+            ctx.console.info("init --check: nada que migrar")
+        if foreign:
+            _warn_foreign_config(ctx)
+        return EXIT_OK
+
     _, config_owner = ctx.runtime.owners()
     ctx.etc.root.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
     if config_owner is not None and hasattr(os, "chown"):
         os.chown(ctx.etc.root, *config_owner)
         os.chmod(ctx.etc.root, DIR_MODE)
     created: list[str] = []
-    if read_text_if_exists(ctx.etc.api_secret) is None:
-        ctx.write_secret(ctx.etc.api_secret, secrets.token_urlsafe(API_SECRET_BYTES) + "\n")
-        created.append(API_SECRET_FILE)
-    if read_text_if_exists(ctx.etc.reader_hash) is None:
-        # Clave que nadie conoce: la del lector se obtiene con rotate-password.
-        ctx.write_secret(ctx.etc.reader_hash, hash_password(secrets.token_urlsafe(READER_PASSWORD_BYTES)) + "\n")
-        created.append(READER_HASH_FILE)
-    if read_text_if_exists(ctx.etc.config) is None:
-        _, _, config = ctx.build_config()
-        ctx.write_config(ctx.etc.config, render_config_text(config))
-        created.append(CONFIG_FILE)
-    _fix_permissions(ctx)
-    ctx.console.info(f"init: creado {', '.join(created)}" if created else "init: sin cambios")
+    migrated = False
+    # Mismo lock que apply/follow-nvr: un apply en curso no debe revertir a la
+    # config anterior justo después de esta migración.
+    with relay_lock(ctx.etc.root):
+        if read_text_if_exists(ctx.etc.api_secret) is None:
+            ctx.write_secret(ctx.etc.api_secret, secrets.token_urlsafe(API_SECRET_BYTES) + "\n")
+            created.append(API_SECRET_FILE)
+        if read_text_if_exists(ctx.etc.reader_hash) is None:
+            # Clave que nadie conoce: la del lector se obtiene con rotate-password.
+            ctx.write_secret(ctx.etc.reader_hash, hash_password(secrets.token_urlsafe(READER_PASSWORD_BYTES)) + "\n")
+            created.append(READER_HASH_FILE)
+        if current_text is None:
+            _, _, config = ctx.build_config()
+            ctx.write_config(ctx.etc.config, render_config_text(config))
+            created.append(CONFIG_FILE)
+        elif migrated_text is not None and read_text_if_exists(ctx.etc.config) == current_text:
+            ctx.write_config(ctx.etc.config_prev, current_text)
+            ctx.write_config(ctx.etc.config, migrated_text)
+            migrated = True
+        _fix_permissions(ctx)
+    messages = []
+    if created:
+        messages.append(f"creado {', '.join(created)}")
+    if migrated:
+        messages.append(
+            f"{CONFIG_FILE} migrado a MediaMTX {MEDIAMTX_VERSION} sin cambiar su contenido "
+            f"(el anterior quedó en {CONFIG_FILE}.prev)"
+        )
+    ctx.console.info("init: " + ("; ".join(messages) if messages else "sin cambios"))
+    if foreign:
+        _warn_foreign_config(ctx)
     return EXIT_OK
+
+
+def _warn_foreign_config(ctx: Context) -> None:
+    ctx.console.warn(
+        f"{ctx.etc.config} no lo generó el kit y no se toca: MediaMTX {MEDIAMTX_VERSION} trae MoQ activado por "
+        "defecto (:8892 y :8893 en todas las interfaces). Corre `vigilia-relay apply` para regenerarlo"
+    )
 
 
 def _fix_permissions(ctx: Context) -> None:
@@ -2739,6 +2938,7 @@ def build_parser() -> argparse.ArgumentParser:
     follow.set_defaults(func=cmd_follow_nvr)
 
     init = commands.add_parser("init", help="crea secretos y config inicial si faltan (lo usa install.sh)")
+    init.add_argument("--check", action="store_true", help="no escribe nada: dice si la config actual se puede migrar")
     init.set_defaults(func=cmd_init)
 
     render = commands.add_parser("render", help="escribe la config generada a un archivo (tests/E2E)")

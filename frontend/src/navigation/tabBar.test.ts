@@ -23,15 +23,34 @@ describe('selectTabBar', () => {
     expect(labels(bar.more)).toEqual(['Trazabilidad', 'Familias'])
   })
 
-  it('residente con cámaras y apertura: el centro es Abrir', () => {
+  it('personal con cámaras, vista de todo y apertura: el inicio es Cámaras y el centro es Abrir', () => {
     const bar = selectTabBar(
-      accessUser('Residente', ['visits.read', 'vehicles.read', 'cameras.read', 'access.manual-open']),
+      accessUser('Seguridad', ['condominium.view-all', 'visits.read', 'vehicles.read', 'cameras.read', 'access.manual-open']),
     )
 
     expect(bar.home).toMatchObject({ label: 'Cámaras', to: '/cameras' })
     expect(labels(bar.sides)).toEqual(['Visitas', 'Vehículos'])
     expect(bar.center).toEqual({ kind: 'open' })
     expect(bar.more).toEqual([])
+  })
+
+  it('residente del seed con familia: Inicio en la barra (no Cámaras), con Cámaras y Visitas a los lados', () => {
+    const resident = {
+      ...accessUser('Residente', [
+        'visits.read',
+        'vehicles.read',
+        'cameras.read',
+        'cameras.view-stream',
+        'streams.read',
+        'access.manual-open',
+      ]),
+    }
+    const bar = selectTabBar(resident)
+
+    expect(bar.home).toMatchObject({ label: 'Inicio', to: '/resident' })
+    expect(labels(bar.sides)).toEqual(['Cámaras', 'Visitas'])
+    expect(bar.center).toEqual({ kind: 'open' })
+    expect(labels(bar.more)).toEqual(['Vehículos'])
   })
 
   it('usuario sin apertura: el centro es Nueva visita hacia el flujo de visitas', () => {

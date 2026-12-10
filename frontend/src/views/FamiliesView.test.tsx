@@ -3,10 +3,12 @@ import userEvent from '@testing-library/user-event'
 import { Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/helpers/httpErrors'
+import { makeAdminInvitation } from '@/test/onboardingFixtures'
 import { FAMILY_ID, makeFamily, makeFamilyCounts, makeFamilyDetail, makeFamilyPage, UNIT_ID } from '@/test/householdFixtures'
 import type { HouseholdRoleKey } from '@/test/householdRoles'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import type { FamilyDetail, FamilyPage, ListFamiliesParams } from '@/types/index'
+import type { AdminInvitationPage, ListInvitationsParams } from '@/types/householdInvitations'
 import { FamiliesRedirect } from './FamiliesRedirect'
 import { FamiliesView } from './FamiliesView'
 
@@ -23,14 +25,27 @@ const familyApi = vi.hoisted(() => ({
   removeMemberFromFamily: vi.fn(),
 }))
 vi.mock('@/api/FamilyAPI', () => familyApi)
+const invitationApi = vi.hoisted(() => ({
+  INVITATIONS_PAGE_SIZE: 25,
+  listHouseholdInvitations: vi.fn<(params?: ListInvitationsParams) => Promise<AdminInvitationPage>>(),
+  approveHouseholdInvitation: vi.fn(),
+  rejectHouseholdInvitation: vi.fn(),
+}))
+vi.mock('@/api/HouseholdInvitationAPI', () => invitationApi)
 vi.mock('@/api/UnitAPI', () => ({ getAvailableUnits: vi.fn(async () => []) }))
 vi.mock('@/api/OnboardingAPI', () => ({ listCondominiums: vi.fn(async () => []) }))
 vi.mock('@/lib/axios', () => ({ default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() } }))
 
-const roleState = vi.hoisted(() => ({ role: 'admin' as HouseholdRoleKey }))
+const roleState = vi.hoisted(() => ({ role: 'admin' as HouseholdRoleKey, extra: [] as string[] }))
 vi.mock('@/hooks/usePermissions', async () => {
   const { householdPermissionsFor } = await import('@/test/householdRoles')
-  return { usePermissions: () => householdPermissionsFor(roleState.role) }
+  return {
+    usePermissions: () => {
+      const base = householdPermissionsFor(roleState.role)
+      // `extra` suma permisos a un rol de prueba (p. ej. `users.create` para aprobar solicitudes).
+      return { ...base, hasPermission: (permission: string) => base.hasPermission(permission) || roleState.extra.includes(permission) }
+    },
+  }
 })
 const mediaState = vi.hoisted(() => ({ isDesktop: true }))
 vi.mock('@/hooks/useMediaQuery', () => ({ useIsDesktop: () => mediaState.isDesktop }))
@@ -112,6 +127,8 @@ function renderView(search = '', role: HouseholdRoleKey = 'admin', goTo = '?q=ar
 beforeEach(() => {
   vi.clearAllMocks()
   mediaState.isDesktop = true
+  roleState.extra = []
+  invitationApi.listHouseholdInvitations.mockResolvedValue({ items: [], total: 0, page: 1, limit: 25 })
   familyApi.listFamilies.mockResolvedValue(makeFamilyPage([ROJAS, ARAYA, FUENTES, MELLA]))
   familyApi.getFamilyById.mockResolvedValue(makeFamilyDetail())
 })
@@ -452,5 +469,95 @@ describe('FamiliesView: el residente con su única familia', () => {
     const panel = await screen.findByRole('complementary', { name: 'Detalle de la familia' })
     expect(within(panel).getByRole('button', { name: 'Cerrar detalle' })).toBeInTheDocument()
     await waitFor(() => expect(panel).toHaveFocus())
+  })
+})
+
+describe('FamiliesView: sección "Solicitudes" (aprobar invitaciones de los titulares)', () => {
+  const PENDING_PAGE: AdminInvitationPage = {
+    items: [makeAdminInvitation(), makeAdminInvitation({ id: 'inv-2', name: 'Luz Rojas' })],
+    total: 2,
+    page: 1,
+    limit: 25,
+  }
+
+  beforeEach(() => {
+    roleState.extra = ['users.create']
+    invitationApi.listHouseholdInvitations.mockResolvedValue(PENDING_PAGE)
+  })
+
+  it('con users.create aparece la pestaña con el contador de pendientes', async () => {
+    renderView()
+
+    const sections = await screen.findByRole('group', { name: 'Sección de familias' })
+    expect(await within(sections).findByRole('button', { name: 'Solicitudes, 2 pendientes' })).toHaveAttribute('aria-pressed', 'false')
+    expect(within(sections).getByRole('button', { name: 'Familias' })).toHaveAttribute('aria-pressed', 'true')
+    // El contador sale de una consulta de una fila (limit=1) con las pendientes.
+    expect(invitationApi.listHouseholdInvitations).toHaveBeenCalledWith({ status: 'pending', page: 1, limit: 1 })
+  })
+
+  it('sin users.create no hay pestaña ni se piden solicitudes', async () => {
+    roleState.extra = []
+    renderView()
+
+    await screen.findByRole('list', { name: 'Familias' })
+    expect(screen.queryByRole('group', { name: 'Sección de familias' })).not.toBeInTheDocument()
+    expect(invitationApi.listHouseholdInvitations).not.toHaveBeenCalled()
+  })
+
+  it('al abrir "Solicitudes" se ven las pendientes, queda en la URL y se esconden la búsqueda y "Nueva familia"', async () => {
+    const user = userEvent.setup()
+    renderView()
+    await screen.findByRole('list', { name: 'Familias' })
+
+    await user.click(await screen.findByRole('button', { name: 'Solicitudes, 2 pendientes' }))
+
+    const requests = await screen.findByRole('list', { name: 'Solicitudes para sumar a un familiar' })
+    expect(within(requests).getByText('Pedro Rojas')).toBeInTheDocument()
+    expect(screen.getByTestId('url')).toHaveTextContent('?section=requests')
+    expect(screen.queryByRole('searchbox')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Nueva familia' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('list', { name: 'Familias' })).not.toBeInTheDocument()
+  })
+
+  it('el enlace de la notificación (?invitation=<id>) abre la sección con esa solicitud destacada', async () => {
+    renderView('?invitation=inv-2')
+
+    const requests = await screen.findByRole('list', { name: 'Solicitudes para sumar a un familiar' })
+    const row = within(requests).getByText('Luz Rojas').closest('li') as HTMLElement
+    expect(row).toHaveAttribute('aria-current', 'true')
+    expect(screen.getByRole('button', { name: /Solicitudes/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByRole('list', { name: 'Familias' })).not.toBeInTheDocument()
+  })
+
+  it('volver a "Familias" limpia la sección y la solicitud destacada de la URL', async () => {
+    const user = userEvent.setup()
+    renderView('?invitation=inv-2')
+    await screen.findByRole('list', { name: 'Solicitudes para sumar a un familiar' })
+
+    await user.click(screen.getByRole('button', { name: 'Familias' }))
+
+    expect(await screen.findByRole('list', { name: 'Familias' })).toBeInTheDocument()
+    expect(screen.getByTestId('url')).not.toHaveTextContent('invitation')
+    expect(screen.getByTestId('url')).not.toHaveTextContent('section')
+  })
+
+  it('el filtro por estado queda en la URL ("inv") y vuelve a pedir al servidor', async () => {
+    const user = userEvent.setup()
+    renderView('?section=requests')
+    await screen.findByRole('list', { name: 'Solicitudes para sumar a un familiar' })
+
+    await user.click(screen.getByRole('button', { name: 'Aprobadas' }))
+
+    await waitFor(() => expect(invitationApi.listHouseholdInvitations).toHaveBeenCalledWith({ status: 'approved', page: 1, limit: 25 }))
+    expect(screen.getByTestId('url')).toHaveTextContent('inv=approved')
+  })
+
+  it('sin permiso, un enlace con ?invitation= no abre la sección: se ve la lista de familias y se explica por qué', async () => {
+    roleState.extra = []
+    renderView('?invitation=inv-2')
+
+    expect(await screen.findByRole('list', { name: 'Familias' })).toBeInTheDocument()
+    expect(screen.getByText(/No tienes permiso para revisar solicitudes/)).toBeInTheDocument()
+    expect(invitationApi.listHouseholdInvitations).not.toHaveBeenCalled()
   })
 })

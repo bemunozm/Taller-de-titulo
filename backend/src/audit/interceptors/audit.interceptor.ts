@@ -46,6 +46,11 @@ interface AuditedRequest {
    * está, tiene prioridad sobre `tenantContext.organizationId`.
    */
   auditOrganizationId?: string;
+  /**
+   * Entidad afectada cuando ni la respuesta (`id`) ni la ruta (`:id`) la
+   * traen (p. ej. una acción del usuario sobre su propia cuenta).
+   */
+  auditEntityId?: string;
   /** Lo deja `TenantInterceptor` (o un guard de dispositivo) antes del handler. */
   tenantContext?: TenantContext;
 }
@@ -158,7 +163,8 @@ export class AuditInterceptor implements NestInterceptor {
         action: config.action,
         userId: audit.userId,
         organizationId: await this.organizationIdOf(audit),
-        entityId: entityIdOf(response) ?? request.params?.id,
+        entityId:
+          request.auditEntityId ?? entityIdOf(response) ?? request.params?.id,
         entityType: config.entityType,
         entityLabel: this.entityLabelOf(audit, [
           response,
@@ -201,7 +207,7 @@ export class AuditInterceptor implements NestInterceptor {
         action: config.action,
         userId: audit.userId,
         organizationId: await this.organizationIdOf(audit),
-        entityId: request.params?.id,
+        entityId: request.auditEntityId ?? request.params?.id,
         entityType: config.entityType,
         // El estado anterior (si el handler alcanzó a capturarlo) rotula la
         // entidad de un intento fallido; nunca se guarda como `oldValue`.

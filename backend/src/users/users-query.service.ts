@@ -11,6 +11,7 @@ import {
   canViewWholeCondominium,
   type TenantActor,
 } from '../common/tenant/tenant-actor';
+import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { containsPattern } from '../common/utils/like-pattern.util';
 import { resolvePaging } from '../common/validation/paged-query.dto';
 
@@ -21,6 +22,17 @@ export interface UserCounts {
   pending: number;
   disabled: number;
   anonymized: number;
+}
+
+/** Cuentas del condominio para el resumen de Inicio (ver `countAccountsOf`). */
+export interface AccountOverview {
+  active: number;
+  /** Invitadas que aún no activan su cuenta (`emailVerified = false`). */
+  pending: number;
+  /** De esas, las creadas hace más del umbral pedido. */
+  pendingOlderThan: number;
+  /** Creación de la pendiente más antigua entre las anteriores. */
+  oldestPendingAt: Date | null;
 }
 
 /** Fila del listado para quien ve el detalle de usuarios (`users.update` o super-admin). */
@@ -42,6 +54,8 @@ export interface UserListItem {
   deletedAt: Date | null;
   deletedById: string | null;
   deletedBy: { id: string; name: string } | null;
+  /** Titular del hogar que originó la cuenta (invitación aprobada); `null` si no la hubo. */
+  invitedBy: { id: string; name: string } | null;
   anonymizedAt: Date | null;
   roles: Array<{ id: string; name: string }>;
   family: {
@@ -200,6 +214,53 @@ export class UsersQueryService {
     };
   }
 
+  /**
+   * Cuentas del condominio (membresía) para el resumen de Inicio: vivas
+   * (`active` + `pending`) y las pendientes de activar, con cuántas llevan
+   * más de `pendingOlderThan` sin activarse y la fecha de la más antigua.
+   * Super-admin sin condominio: toda la plataforma (como el listado).
+   */
+  async countAccountsOf(
+    ctx: TenantContext,
+    pendingOlderThan: Date,
+  ): Promise<AccountOverview> {
+    const qb = this.userRepository.createQueryBuilder('u').withDeleted();
+    if (!ctx.isSuperAdmin) {
+      if (!ctx.organizationId) {
+        qb.andWhere('1 = 0');
+      } else {
+        qb.andWhere(
+          `u."id" IN (SELECT m."userId" FROM member m WHERE m."organizationId" = :overviewOrganizationId)`,
+          { overviewOrganizationId: ctx.organizationId },
+        );
+      }
+    }
+    const row = await qb
+      .select(`COUNT(*) FILTER (WHERE ${STATUS_SQL.active})`, 'active')
+      .addSelect(`COUNT(*) FILTER (WHERE ${STATUS_SQL.pending})`, 'pending')
+      .addSelect(
+        `COUNT(*) FILTER (WHERE ${STATUS_SQL.pending} AND u."createdAt" < :olderThan)`,
+        'pendingOld',
+      )
+      .addSelect(
+        `MIN(u."createdAt") FILTER (WHERE ${STATUS_SQL.pending} AND u."createdAt" < :olderThan)`,
+        'oldestPending',
+      )
+      .setParameter('olderThan', pendingOlderThan)
+      .getRawOne<{
+        active: string;
+        pending: string;
+        pendingOld: string;
+        oldestPending: Date | string | null;
+      }>();
+    return {
+      active: Number(row?.active ?? 0),
+      pending: Number(row?.pending ?? 0),
+      pendingOlderThan: Number(row?.pendingOld ?? 0),
+      oldestPendingAt: row?.oldestPending ? new Date(row.oldestPending) : null,
+    };
+  }
+
   private async loadInOrder(ids: string[]): Promise<User[]> {
     if (ids.length === 0) {
       return [];
@@ -219,9 +280,9 @@ export class UsersQueryService {
     users: User[],
     actor: TenantActor,
   ): Promise<UserListItem[]> {
-    const deleters = await this.loadNames(
+    const personNames = await this.loadNames(
       users
-        .map((user) => user.deletedById)
+        .flatMap((user) => [user.deletedById, user.invitedByUserId])
         .filter((id): id is string => id !== null && id !== undefined),
     );
     const organizations = actor.isSuperAdmin
@@ -230,7 +291,7 @@ export class UsersQueryService {
 
     return users.map((user) => {
       const deletedByName = user.deletedById
-        ? deleters.get(user.deletedById)
+        ? personNames.get(user.deletedById)
         : undefined;
       const item: UserListItem = {
         id: user.id,
@@ -251,6 +312,13 @@ export class UsersQueryService {
         deletedBy:
           user.deletedById && deletedByName !== undefined
             ? { id: user.deletedById, name: deletedByName }
+            : null,
+        invitedBy:
+          user.invitedByUserId && personNames.has(user.invitedByUserId)
+            ? {
+                id: user.invitedByUserId,
+                name: personNames.get(user.invitedByUserId) ?? '',
+              }
             : null,
         anonymizedAt: user.anonymizedAt ?? null,
         roles: (user.roles ?? []).map((role) => ({

@@ -71,6 +71,9 @@ services:
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
+      # Sender of every email ("Name <address@domain>"). Required: the backend
+      # refuses to start in production without it.
+      MAIL_FROM: ${MAIL_FROM:?MAIL_FROM is required}
       # Cloudflare R2 (private bucket): ALL images the system generates
       # (evidence photos, profile pictures). Required: the backend does not start
       # without them (see contracts/media-storage.json).

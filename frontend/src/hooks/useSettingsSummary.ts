@@ -4,6 +4,7 @@ import { getAuditStats } from '@/api/AuditAPI'
 import { getCamerasStatus, listCameras } from '@/api/CameraAPI'
 import { listAnomalies } from '@/api/DetectionsAPI'
 import { listFamilies } from '@/api/FamilyAPI'
+import { listHouseholdInvitations } from '@/api/HouseholdInvitationAPI'
 import { getSystemLogStats } from '@/api/LogsAPI'
 import { listRoles } from '@/api/RoleAPI'
 import { listUnits } from '@/api/UnitAPI'
@@ -63,6 +64,7 @@ export function useSettingsSummary(modules: ReadonlyArray<SettingsModule>): Part
   const { hasPermission } = usePermissions()
   const visible = new Set(modules.map((module) => module.id))
   const today = todayRange()
+  const canReviewInvitations = hasPermission('users.create')
 
   const definitions: Array<{
     id: SettingsModuleId
@@ -89,10 +91,20 @@ export function useSettingsSummary(modules: ReadonlyArray<SettingsModule>): Part
     {
       id: 'families',
       enabled: visible.has('families') && hasPermission('families.read'),
-      queryKey: ['settings-summary', 'families'],
+      queryKey: ['settings-summary', 'families', String(canReviewInvitations)],
       queryFn: async () => {
         const { counts } = await listFamilies({ limit: 1 })
-        return { text: String(counts.all) }
+        const datum: SettingsDatum = { text: String(counts.all) }
+        // Quien aprueba invitaciones (`users.create`) ve cuántas esperan su decisión.
+        if (canReviewInvitations) {
+          try {
+            const { total } = await listHouseholdInvitations({ status: 'pending', limit: 1 })
+            if (total > 0) datum.warning = plural(total, 'solicitud por aprobar', 'solicitudes por aprobar')
+          } catch {
+            // Sin el conteo, la fila muestra solo el total.
+          }
+        }
+        return datum
       },
     },
     {

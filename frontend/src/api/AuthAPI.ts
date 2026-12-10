@@ -188,3 +188,28 @@ export async function deleteProfilePicture() {
         throw new Error('Error al eliminar la imagen de perfil')
     }
 }
+
+/**
+ * Registra que la persona leyó y aceptó esa versión de la política de privacidad (idempotente). El servidor solo
+ * acepta la versión vigente (`currentPrivacyPolicyVersion` de `GET /auth/user`): con otra responde 400.
+ */
+export async function acceptPrivacyPolicy(version: string): Promise<void> {
+    try {
+        await api.post('/auth/onboarding/accept-privacy', { version })
+    } catch (error) {
+        throw toApiError(error, 'No pudimos registrar tu aceptación. Inténtalo de nuevo.', {
+            400: 'Esa versión de la política ya no es la vigente.',
+        })
+    }
+}
+
+/** Marca el onboarding como terminado (idempotente). 409 si la política no fue aceptada o la aceptada ya no es la vigente. */
+export async function completeOnboarding(): Promise<void> {
+    try {
+        await api.post('/auth/onboarding/complete')
+    } catch (error) {
+        throw toApiError(error, 'No pudimos terminar la configuración. Inténtalo de nuevo.', {
+            409: 'Antes de terminar tienes que aceptar la versión vigente de la política de privacidad.',
+        })
+    }
+}

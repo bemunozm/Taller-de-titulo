@@ -8,6 +8,13 @@ import type { AuditSnapshotter } from './audit-snapshots';
 export interface AuditCaptureRequest {
   oldValue?: unknown;
   auditNewValue?: unknown;
+  /**
+   * Condominio efectivo de la operación cuando difiere del contexto del actor
+   * (un super-administrador que actúa sobre un condominio ajeno).
+   */
+  auditOrganizationId?: string;
+  /** Entidad afectada cuando ni la ruta (`:id`) ni la respuesta (`id`) la traen. */
+  auditEntityId?: string;
 }
 
 const logger = new Logger('AuditCapture');

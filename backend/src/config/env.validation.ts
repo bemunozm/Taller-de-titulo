@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { isIP } from 'net';
 import { z } from 'zod';
+import { MAX_DB_TIMEOUT_MS } from '../database/typeorm-options';
 import { firmwarePublicKeysIssue } from '../hub/hub-firmware-signature';
 
 /**
@@ -118,6 +119,97 @@ const trustProxy = z
       ctx.addIssue({ code: 'custom', message: issue });
     }
   });
+
+/**
+ * MAIL_FROM: remitente de todos los correos (`Nombre <correo@dominio>` o solo
+ * `correo@dominio`). Opcional; sin ella se usa `DEFAULT_MAIL_FROM` (dirección
+ * de desarrollo que no existe: en producción se debe fijar la real).
+ */
+export const DEFAULT_MAIL_FROM = 'Vigilia <no-reply@vigilia.local>';
+const MAIL_FROM_MAX_LENGTH = 200;
+const MAIL_ADDRESS_PATTERN = /^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/;
+const MAIL_NAMED_ADDRESS_PATTERN =
+  /^([^<>"\r\n@]{1,100}?)\s*<([^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+)>$/;
+
+function mailFromIssue(value: string): string | null {
+  const message =
+    'debe ser un correo válido o "Nombre <correo@dominio>" (sin saltos de línea)';
+  if (value.length > MAIL_FROM_MAX_LENGTH) {
+    return message;
+  }
+  if (MAIL_ADDRESS_PATTERN.test(value)) {
+    return null;
+  }
+  return MAIL_NAMED_ADDRESS_PATTERN.test(value) ? null : message;
+}
+
+const mailFrom = z
+  .string()
+  .trim()
+  .superRefine((value, ctx) => {
+    const issue = mailFromIssue(value);
+    if (issue) {
+      ctx.addIssue({ code: 'custom', message: issue });
+    }
+  });
+
+/**
+ * Interpreta MAIL_FROM. Ausente o vacío -> `DEFAULT_MAIL_FROM`. Un valor
+ * inválido lanza (fail-closed), aunque `validateEnv` ya lo haya rechazado.
+ */
+export function parseMailFrom(raw: string | undefined): string {
+  const value = raw?.trim() ?? '';
+  if (value === '') {
+    return DEFAULT_MAIL_FROM;
+  }
+  const issue = mailFromIssue(value);
+  if (issue) {
+    throw new Error(`MAIL_FROM: ${issue}`);
+  }
+  return value;
+}
+
+/**
+ * ACTIVATION_LINK_TTL_HOURS: vigencia del enlace de ACTIVACIÓN de una cuenta
+ * nueva (invitación aprobada o alta por un administrador). Opcional; default
+ * 168 h (una semana), entre 1 y 336. Solo rige ese enlace: better-auth tiene
+ * una vigencia global de 1 hora (`resetPasswordTokenExpiresIn`) que sigue
+ * valiendo para "olvidé mi contraseña", y el hook `sendResetPassword` extiende
+ * únicamente el token de una cuenta nueva (ver better-auth.ts).
+ */
+export const DEFAULT_ACTIVATION_LINK_TTL_HOURS = 168;
+export const MIN_ACTIVATION_LINK_TTL_HOURS = 1;
+export const MAX_ACTIVATION_LINK_TTL_HOURS = 336;
+
+export function parseActivationLinkTtlHours(raw: string | undefined): number {
+  return parseIntegerDuration(
+    'ACTIVATION_LINK_TTL_HOURS',
+    raw,
+    DEFAULT_ACTIVATION_LINK_TTL_HOURS,
+    MAX_ACTIVATION_LINK_TTL_HOURS,
+    'horas',
+    MIN_ACTIVATION_LINK_TTL_HOURS,
+  );
+}
+
+/**
+ * FAMILY_MAX_MEMBERS: tope de miembros por familia cuando el titular pide
+ * sumar a un familiar (`POST /families/mine/invitations`): cuentan los
+ * miembros vigentes (activos y pendientes de activación, no los deshabilitados)
+ * MÁS las solicitudes pendientes. Opcional; default 10.
+ */
+export const DEFAULT_FAMILY_MAX_MEMBERS = 10;
+export const MAX_FAMILY_MAX_MEMBERS = 100;
+
+export function parseFamilyMaxMembers(raw: string | undefined): number {
+  return parseIntegerDuration(
+    'FAMILY_MAX_MEMBERS',
+    raw,
+    DEFAULT_FAMILY_MAX_MEMBERS,
+    MAX_FAMILY_MAX_MEMBERS,
+    'miembros',
+  );
+}
 
 /**
  * VISIT_APPROVAL_TTL_MINUTES (Fase 4 · P3): minutos que una solicitud del
@@ -243,6 +335,7 @@ type DurationUnit =
   | 'horas'
   | 'días'
   | 'análisis'
+  | 'miembros'
   | 'milisegundos';
 
 /**
@@ -322,6 +415,12 @@ export const RETENTION_PERIODS = {
   RETENTION_AUDIT_DAYS: { defaultDays: 365, maxDays: 3650 },
   RETENTION_SYSTEM_LOGS_DAYS: { defaultDays: 30, maxDays: 365 },
   RETENTION_DISABLED_USERS_DAYS: { defaultDays: 30, maxDays: 1825 },
+  // Solicitudes de invitación del hogar (datos del invitado: RUT, nombre,
+  // correo, teléfono, edad y motivo del rechazo; la fila se conserva).
+  // Rechazadas, canceladas o vencidas: nadie las aprobó, no hay cuenta.
+  RETENTION_INVITATIONS_CLOSED_DAYS: { defaultDays: 90, maxDays: 1825 },
+  // Aprobadas: sus datos ya viven en la cuenta creada.
+  RETENTION_INVITATIONS_APPROVED_DAYS: { defaultDays: 30, maxDays: 1825 },
 } as const satisfies Record<string, { defaultDays: number; maxDays: number }>;
 
 export type RetentionPeriodName = keyof typeof RETENTION_PERIODS;
@@ -720,6 +819,32 @@ const envFieldsSchema = z.object({
   // Traspaso temporal de imágenes legacy a R2 (media-backfill); default true.
   MEDIA_BACKFILL_ENABLED: optionalNonBlank(booleanString),
 
+  // Correo: remitente (obligatorio en producción) y vigencia del enlace de activación.
+  MAIL_FROM: optionalNonBlank(mailFrom),
+  ACTIVATION_LINK_TTL_HOURS: optionalNonBlank(
+    integerDuration(
+      MAX_ACTIVATION_LINK_TTL_HOURS,
+      'horas',
+      MIN_ACTIVATION_LINK_TTL_HOURS,
+    ),
+  ),
+
+  // Topes de espera de la conexión a Postgres (0 = sin tope); ver typeorm-options.ts.
+  DB_LOCK_TIMEOUT_MS: optionalNonBlank(
+    integerDuration(MAX_DB_TIMEOUT_MS, 'milisegundos', 0),
+  ),
+  DB_STATEMENT_TIMEOUT_MS: optionalNonBlank(
+    integerDuration(MAX_DB_TIMEOUT_MS, 'milisegundos', 0),
+  ),
+  DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: optionalNonBlank(
+    integerDuration(MAX_DB_TIMEOUT_MS, 'milisegundos', 0),
+  ),
+
+  // Tope de miembros por familia al invitar el titular del hogar.
+  FAMILY_MAX_MEMBERS: optionalNonBlank(
+    integerDuration(MAX_FAMILY_MAX_MEMBERS, 'miembros'),
+  ),
+
   // Minutos que una solicitud del conserje digital espera aprobación.
   VISIT_APPROVAL_TTL_MINUTES: optionalNonBlank(
     integerDuration(MAX_VISIT_APPROVAL_TTL_MINUTES, 'minutos'),
@@ -964,6 +1089,16 @@ export const envSchema = envFieldsSchema.superRefine((env, ctx) => {
       path: ['MEDIAMTX_AUTH_SECRET'],
       message:
         'es obligatoria cuando MEDIAMTX_URL está definida o CAMERAS_REGISTER_IN_MEDIAMTX=true (genera una con `openssl rand -base64 32`)',
+    });
+  }
+  // Remitente de los correos: el default es una dirección de desarrollo que no
+  // entrega nada; en producción debe ser la dirección verificada del dominio.
+  if (env.NODE_ENV === 'production' && env.MAIL_FROM === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['MAIL_FROM'],
+      message:
+        'es obligatoria en producción (remitente de los correos de activación y avisos, p. ej. "Vigilia <no-reply@tu-dominio.cl>")',
     });
   }
   // OTA firmado: en producción, con binarios publicados la verificación de la

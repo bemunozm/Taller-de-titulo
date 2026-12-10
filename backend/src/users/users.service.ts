@@ -50,11 +50,19 @@ import {
   CONDOMINIUM_VIEW_ALL_PERMISSION,
   isPlatformPermission,
 } from '../common/constants/default-permissions.constant';
+import { activationRedirectUrl } from '../auth/activation-link';
 import { getUserPermissionNames } from '../auth/utils/permissions.util';
 import {
   USER_SESSION_LOAD,
   USER_WITH_ROLE_PERMISSIONS,
 } from './user-find-options';
+import {
+  runWithActivationEmail,
+  type ActivationInviter,
+} from '../auth/activation-email-context';
+import { clearHeadOfUser, setFamilyHead } from '../families/family-head';
+import { purgeInvitationPersonalData } from '../families/household-invitation-privacy';
+import { CURRENT_PRIVACY_POLICY_VERSION } from '../privacy/privacy-policy-version';
 
 export { canSeeUserDetail, USERS_DETAIL_PERMISSION } from './user-summary';
 
@@ -119,6 +127,31 @@ export const ANONYMIZED_USER_CANNOT_BE_ENABLED =
 
 /** Espera mínima entre dos correos de activación a la misma cuenta. */
 export const ACTIVATION_RESEND_COOLDOWN_MS = 60_000;
+
+/** Topes de los reenvíos que hace el TITULAR a una cuenta de su hogar. */
+export const HOUSEHOLD_RESEND_WINDOW_LIMIT = 3;
+export const HOUSEHOLD_RESEND_WINDOW_HOURS = 24;
+export const HOUSEHOLD_RESEND_TOTAL_LIMIT = 5;
+
+/** Nombre del rol de sistema que reciben las cuentas de las invitaciones aprobadas del hogar. */
+export const RESIDENT_ROLE_NAME = 'Residente';
+
+/** Cuenta recién creada y lo que pasó con su correo y su titularidad. */
+export interface CreatedAccount {
+  user: User;
+  activationEmailSent: boolean;
+  /**
+   * Presente solo si la cuenta quedó como titular del hogar: la familia y el
+   * titular al que reemplazó (`null` si no había), para la auditoría.
+   */
+  householdHead: {
+    familyId: string;
+    previousHeadUserId: string | null;
+  } | null;
+}
+
+export const FAMILY_FULL_MESSAGE =
+  'La familia alcanzó el máximo de miembros. Pide a un administrador que amplíe el cupo o libera un lugar.';
 
 /** Usuario completo o su proyección mínima, según el actor. */
 export type UserView = User | UserDirectoryEntry;
@@ -220,19 +253,33 @@ export class UsersService {
    * Igual que `createAccountByAdmin`, pero dice si el correo de activación
    * salió: la cuenta se crea aunque el envío falle (`activationEmailSent:
    * false`; se reenvía con `POST /users/:id/resend-activation`).
+   *
+   * Con `options.sendActivationEmail === false` NO envía el correo (devuelve
+   * `activationEmailSent: false`): el llamador lo envía después con
+   * `sendActivationEmail` cuando lo que debía quedar guardado junto con la
+   * cuenta ya se confirmó (aprobación de una invitación), y descarta la cuenta
+   * con `discardProvisionedAccount` si no se confirmó.
    */
   async createAccountByAdminWithStatus(
     createAccountByAdminDto: CreateAccountByAdminDto,
     actor: TenantActor,
-  ): Promise<{ user: User; activationEmailSent: boolean }> {
+    invitedBy: (ActivationInviter & { userId: string }) | null = null,
+    options: { sendActivationEmail?: boolean } = {},
+  ): Promise<CreatedAccount> {
     try {
       const {
         organizationId: requestedOrganizationId,
         roleIds,
         familyId,
+        isHouseholdHead,
         ...accountData
       } = createAccountByAdminDto;
 
+      if (isHouseholdHead === true && !familyId) {
+        throw new BadRequestException(
+          'Para dejar a la persona como titular del hogar indica su familia (familyId)',
+        );
+      }
       const roles = await this.findRolesWithPermissions(roleIds ?? []);
       const organizationId = await this.resolveNewAccountOrganization(
         requestedOrganizationId,
@@ -249,26 +296,139 @@ export class UsersService {
         ? await this.findFamilyInOrganization(familyId, organizationId)
         : null;
 
-      const savedUser = await this.provisionAccount(accountData, roles, family);
-      if (organizationId) {
-        await this.addMembershipOrDiscard(savedUser, organizationId);
-      }
-      const activationEmailSent = await this.sendActivationEmail(savedUser);
-      return { user: savedUser, activationEmailSent };
+      return await this.finishAccountCreation({
+        accountData,
+        roles,
+        organizationId,
+        family,
+        makeHead: isHouseholdHead === true,
+        sendEmail: options.sendActivationEmail !== false,
+        // Invitación aprobada: el correo nombra al titular y la cuenta guarda
+        // quién la originó (`invitedByUserId`).
+        inviter: invitedBy
+          ? { name: invitedBy.name, condominiumName: invitedBy.condominiumName }
+          : null,
+        invitedByUserId: invitedBy?.userId ?? null,
+      });
     } catch (error) {
-      if (error instanceof HttpException) {
-        throw error;
-      }
-      const conflict = userUniqueConflictFrom(error);
-      if (conflict) {
-        throw conflict;
-      }
-      this.logger.error(
+      throw this.accountCreationFailure(
+        error,
         'Error al crear cuenta por admin',
+      );
+    }
+  }
+
+  /**
+   * Rol de sistema "Residente" (500 de configuración si falta) sin permisos de
+   * plataforma. Lo usa la aprobación de una invitación del hogar.
+   */
+  async findResidentRole(): Promise<Role> {
+    const role = await this.roleRepository.findOne({
+      where: { name: RESIDENT_ROLE_NAME },
+      relations: ['permissions'],
+    });
+    if (!role || toAssignableRole(role).platformPermissionNames?.length !== 0) {
+      this.logger.error(
+        `El rol de sistema "${RESIDENT_ROLE_NAME}" no existe o tiene permisos de plataforma`,
+      );
+      throw new InternalServerErrorException(
+        'El rol de residente no está disponible. Contacta a un administrador.',
+      );
+    }
+    return role;
+  }
+
+  /** Nombre del condominio (para el correo); `null` si no se pudo leer. */
+  async findOrganizationName(organizationId: string): Promise<string | null> {
+    try {
+      const rows = rowsOf(
+        await this.userRepository.manager.query(
+          'SELECT "name" FROM "organization" WHERE "id" = $1',
+          [organizationId],
+        ),
+      );
+      const name = rows[0]?.name;
+      return typeof name === 'string' && name.length > 0 ? name : null;
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo leer el nombre del condominio ${organizationId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Núcleo común del alta: usuario, membresía (con compensación), titularidad
+   * (si se pide) y, al final, el correo de activación. Cualquier paso que falle después de crear la cuenta la revierte.
+   */
+  private async finishAccountCreation(input: {
+    accountData: NewAccountData;
+    roles: Role[];
+    organizationId: string | null;
+    family: Family | null;
+    makeHead: boolean;
+    /** `false`: no envía el correo (lo hará el llamador tras confirmar lo suyo). */
+    sendEmail: boolean;
+    inviter: ActivationInviter | null;
+    invitedByUserId: string | null;
+  }): Promise<CreatedAccount> {
+    const { organizationId, family } = input;
+    const savedUser = await this.provisionAccount(
+      input.accountData,
+      input.roles,
+      family,
+      input.invitedByUserId,
+    );
+    if (organizationId) {
+      await this.addMembershipOrDiscard(savedUser, organizationId);
+    }
+    let householdHead: CreatedAccount['householdHead'] = null;
+    if (input.makeHead && family) {
+      householdHead = await this.makeHeadOrDiscard(savedUser, family.id);
+    }
+    const activationEmailSent = input.sendEmail
+      ? await this.sendActivationEmail(savedUser, input.inviter)
+      : false;
+    return { user: savedUser, activationEmailSent, householdHead };
+  }
+
+  /** Deja a la cuenta nueva como titular; si falla, borra la cuenta y responde 500. */
+  private async makeHeadOrDiscard(
+    user: User,
+    familyId: string,
+  ): Promise<NonNullable<CreatedAccount['householdHead']>> {
+    try {
+      const { previousHeadUserId } =
+        await this.userRepository.manager.transaction((manager) =>
+          setFamilyHead(manager, familyId, user.id),
+        );
+      return { familyId, previousHeadUserId };
+    } catch (error) {
+      this.logger.error(
+        `No se pudo dejar a la cuenta ${user.id} como titular de la familia ${familyId}; se revierte la cuenta`,
         error instanceof Error ? error.stack : String(error),
       );
-      throw new InternalServerErrorException('Error al crear la cuenta');
+      await this.discardProvisionedAccount(user.id);
+      throw new InternalServerErrorException(
+        'No fue posible dejar a la persona como titular del hogar. La cuenta no se creó; inténtalo de nuevo.',
+      );
     }
+  }
+
+  /** Traduce un fallo del alta: errores HTTP y conflictos pasan; el resto, 500 sin detalle. */
+  private accountCreationFailure(error: unknown, logMessage: string): Error {
+    if (error instanceof HttpException) {
+      return error;
+    }
+    const conflict = userUniqueConflictFrom(error);
+    if (conflict) {
+      return conflict;
+    }
+    this.logger.error(
+      logMessage,
+      error instanceof Error ? error.stack : String(error),
+    );
+    return new InternalServerErrorException('Error al crear la cuenta');
   }
 
   /**
@@ -281,6 +441,7 @@ export class UsersService {
     accountData: NewAccountData,
     roles: Role[],
     family: Family | null,
+    invitedByUserId: string | null = null,
   ): Promise<User> {
     const existingUser = await this.findByEmail(accountData.email);
     if (existingUser) {
@@ -299,6 +460,7 @@ export class UsersService {
     });
     newUser.roles = roles;
     newUser.family = family;
+    newUser.invitedByUserId = invitedByUserId;
 
     try {
       return await this.userRepository.save(newUser);
@@ -334,17 +496,35 @@ export class UsersService {
    */
   async sendActivationEmail(
     user: Pick<User, 'email'> & { id?: string },
+    inviter: ActivationInviter | null = null,
   ): Promise<boolean> {
     try {
+      // Un enlace nuevo invalida los anteriores de la cuenta (un reenvío no
+      // deja vivos correos viejos). Si no se puede invalidar, no se envía.
+      if (user.id) {
+        await this.invalidateResetLinks(user.id);
+      }
       const frontendUrl =
         this.configService.get<string>('FRONTEND_URL') ||
         'http://localhost:5173';
-      await this.betterAuthService.api.requestPasswordReset({
-        body: {
-          email: user.email,
-          redirectTo: `${frontendUrl}/auth/new-password`,
-        },
-      });
+      // `inviter` viaja al hook de correo de better-auth (que solo recibe
+      // `{ user, url, token }`) por AsyncLocalStorage: ver activation-email-context.
+      // El hook también avisa por ahí si el correo NO salió (better-auth
+      // descarta los errores del hook, no los propaga a `requestPasswordReset`).
+      const { delivered } = await runWithActivationEmail(inviter, () =>
+        this.betterAuthService.api.requestPasswordReset({
+          body: {
+            email: user.email,
+            redirectTo: activationRedirectUrl(frontendUrl),
+          },
+        }),
+      );
+      if (!delivered) {
+        this.logger.error(
+          'El correo de activación no salió (falló la extensión del enlace o el envío)',
+        );
+        return false;
+      }
     } catch (error) {
       this.logger.error(
         'Error al enviar email de activación de cuenta (better-auth)',
@@ -537,6 +717,8 @@ export class UsersService {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
       }
 
+      const emailBeforeUpdate = user.email;
+
       // Actualizar roles si se proporcionaron
       if (updateUserDto.roleIds !== undefined) {
         if (updateUserDto.roleIds && updateUserDto.roleIds.length > 0) {
@@ -577,7 +759,25 @@ export class UsersService {
       }
 
       // Guardar usuario actualizado
-      const updatedUser = await this.userRepository.save(user);
+      const updatedUser =
+        updateUserDto.familyId !== undefined
+          ? // Si cambió de familia (o quedó sin ella), deja de ser titular de la
+            // anterior: el cambio y la limpieza van en la MISMA transacción
+            // (nunca queda una familia con un titular que ya no es de ella).
+            await this.userRepository.manager.transaction(async (manager) => {
+              const saved = await manager.getRepository(User).save(user);
+              await clearHeadOfUser(manager, id, saved.family?.id ?? null);
+              return saved;
+            })
+          : await this.userRepository.save(user);
+      if (
+        updateUserDto.email !== undefined &&
+        updateUserDto.email.toLowerCase() !==
+          (emailBeforeUpdate ?? '').toLowerCase()
+      ) {
+        // Los enlaces emitidos al correo anterior dejan de servir.
+        await this.purgePendingResetTokens(id);
+      }
       return updatedUser;
     } catch (error) {
       if (error instanceof HttpException) {
@@ -663,6 +863,101 @@ export class UsersService {
     }
   }
 
+  /**
+   * `POST /auth/onboarding/accept-privacy`: guarda la versión de la política y
+   * cuándo se aceptó. SOLO acepta la versión vigente
+   * (`CURRENT_PRIVACY_POLICY_VERSION`; 400 con cualquier otra: el cliente no
+   * decide qué se acepta). Idempotente: repetir la MISMA versión no cambia la
+   * fecha original; quien aceptó una versión anterior la reemplaza.
+   */
+  async acceptPrivacyPolicy(
+    userId: string,
+    version: string,
+  ): Promise<{ version: string; acceptedAt: Date }> {
+    if (version !== CURRENT_PRIVACY_POLICY_VERSION) {
+      throw new BadRequestException(
+        `La versión vigente de la política de privacidad es la ${CURRENT_PRIVACY_POLICY_VERSION}`,
+      );
+    }
+    const user = await this.findOnboardingState(userId);
+    if (
+      user.privacyPolicyAcceptedVersion === version &&
+      user.privacyPolicyAcceptedAt
+    ) {
+      return { version, acceptedAt: user.privacyPolicyAcceptedAt };
+    }
+    const acceptedAt = new Date();
+    await this.userRepository.update(
+      { id: userId },
+      {
+        privacyPolicyAcceptedVersion: version,
+        privacyPolicyAcceptedAt: acceptedAt,
+      },
+    );
+    return { version, acceptedAt };
+  }
+
+  /**
+   * `POST /auth/onboarding/complete`: exige la política VIGENTE aceptada (409 si no) y
+   * fija `onboardingCompletedAt` solo si estaba vacío (idempotente: la fecha
+   * original no se pisa).
+   */
+  async completeOnboarding(
+    userId: string,
+  ): Promise<{ onboardingCompletedAt: Date }> {
+    const user = await this.findOnboardingState(userId);
+    if (!user.privacyPolicyAcceptedAt) {
+      throw new ConflictException(
+        'Acepta la política de privacidad antes de terminar el onboarding',
+      );
+    }
+    if (user.privacyPolicyAcceptedVersion !== CURRENT_PRIVACY_POLICY_VERSION) {
+      throw new ConflictException(
+        `Acepta la versión vigente de la política de privacidad (${CURRENT_PRIVACY_POLICY_VERSION}) antes de terminar el onboarding`,
+      );
+    }
+    if (user.onboardingCompletedAt) {
+      return { onboardingCompletedAt: user.onboardingCompletedAt };
+    }
+    const completedAt = new Date();
+    // Condicionado a que siga vacío: dos llamadas simultáneas dejan una sola fecha.
+    await this.userRepository.update(
+      { id: userId, onboardingCompletedAt: IsNull() },
+      { onboardingCompletedAt: completedAt },
+    );
+    const fresh = await this.findOnboardingState(userId);
+    return {
+      onboardingCompletedAt: fresh.onboardingCompletedAt ?? completedAt,
+    };
+  }
+
+  private async findOnboardingState(
+    userId: string,
+  ): Promise<
+    Pick<
+      User,
+      | 'id'
+      | 'onboardingCompletedAt'
+      | 'privacyPolicyAcceptedVersion'
+      | 'privacyPolicyAcceptedAt'
+    >
+  > {
+    const user = await this.userRepository.findOne({
+      where: { id: userId },
+      loadEagerRelations: false,
+      select: {
+        id: true,
+        onboardingCompletedAt: true,
+        privacyPolicyAcceptedVersion: true,
+        privacyPolicyAcceptedAt: true,
+      },
+    });
+    if (!user) {
+      throw userNotFound(userId);
+    }
+    return user;
+  }
+
   async findByRole(roleName: string) {
     try {
       return await this.userRepository
@@ -709,13 +1004,21 @@ export class UsersService {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
       }
 
-      const result = await this.userRepository.softDelete(id);
-      if (result.affected === 0) {
-        throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
-      }
-      // Quién la deshabilitó ("Deshabilitada el … por …"); se limpia al habilitar.
-      await this.userRepository.update({ id }, { deletedById: actorId });
-      affected = result.affected;
+      // La baja, quién la hizo ("Deshabilitada el … por …"; se limpia al
+      // habilitar) y la titularidad del hogar van en UNA transacción: la cuenta
+      // nunca queda deshabilitada y todavía como titular de su hogar.
+      affected = await this.userRepository.manager.transaction(
+        async (manager) => {
+          const users = manager.getRepository(User);
+          const result = await users.softDelete(id);
+          if (result.affected === 0) {
+            throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
+          }
+          await users.update({ id }, { deletedById: actorId });
+          await clearHeadOfUser(manager, id);
+          return result.affected;
+        },
+      );
     } catch (error) {
       if (error instanceof NotFoundException) {
         throw error;
@@ -741,20 +1044,30 @@ export class UsersService {
   }
 
   /**
-   * Borra los tokens pendientes de restablecimiento/activación de contraseña
+   * Borra los enlaces pendientes de restablecimiento/activación de contraseña
    * (`verification`, identifier `reset-password:<token>`, `value` = id del
-   * usuario): una cuenta deshabilitada no debe poder activarse ni cambiar su
-   * clave con un enlace enviado antes de la baja. Al habilitarla se pide uno
-   * nuevo (`resend-activation` / "olvidé mi contraseña"). Un fallo se registra
-   * (la cuenta ya está deshabilitada y `updatePasswordWithToken` rechaza el
-   * token de una cuenta con baja).
+   * usuario). Lanza si la BD falla: lo usa `sendActivationEmail` (no enviar un
+   * enlace nuevo si no se pudieron invalidar los anteriores).
    */
-  private async purgePendingResetTokens(userId: string): Promise<void> {
+  async invalidateResetLinks(userId: string): Promise<void> {
+    await this.userRepository.manager.query(
+      `DELETE FROM "verification" WHERE "value" = $1 AND "identifier" LIKE 'reset-password:%'`,
+      [userId],
+    );
+  }
+
+  /**
+   * Igual que `invalidateResetLinks` pero sin lanzar (se registra): una cuenta
+   * deshabilitada no debe poder activarse ni cambiar su clave con un enlace
+   * enviado antes de la baja, y quien cambia su correo no debe dejar vivo un
+   * enlace emitido al correo anterior. La baja o el cambio ya están hechos;
+   * `updatePasswordWithToken` rechaza además el token de una cuenta con baja.
+   * Al habilitarla se pide uno nuevo (`resend-activation` / "olvidé mi
+   * contraseña").
+   */
+  async purgePendingResetTokens(userId: string): Promise<void> {
     try {
-      await this.userRepository.manager.query(
-        `DELETE FROM "verification" WHERE "value" = $1 AND "identifier" LIKE 'reset-password:%'`,
-        [userId],
-      );
+      await this.invalidateResetLinks(userId);
     } catch (error) {
       this.logger.error(
         `No se pudieron borrar los tokens de restablecimiento pendientes de ${userId}`,
@@ -951,9 +1264,17 @@ export class UsersService {
                 profilePicture: null,
                 profilePictureKey: null,
               }),
+          // El avance del onboarding y la aceptación de la política son datos
+          // de la persona: se borran junto con su identidad.
+          onboardingCompletedAt: null,
+          privacyPolicyAcceptedVersion: null,
+          privacyPolicyAcceptedAt: null,
           anonymizedAt: () => 'COALESCE("anonymizedAt", now())',
         },
       );
+      await clearHeadOfUser(manager, id);
+      // Los datos de terceros (o del propio invitado) de sus solicitudes de invitación.
+      await purgeInvitationPersonalData(manager, id);
       await manager.query('DELETE FROM "account" WHERE "userId" = $1', [id]);
       await manager.query('DELETE FROM "session" WHERE "userId" = $1', [id]);
       await manager.query('DELETE FROM "token" WHERE "userId" = $1', [id]);
@@ -1329,6 +1650,137 @@ export class UsersService {
     if (!user) {
       throw userNotFound(id);
     }
+    return this.resendActivationTo(user, null);
+  }
+
+  /**
+   * `POST /families/mine/members/:id/resend-activation`: el titular reenvía
+   * la activación a un miembro PENDIENTE de SU familia. Un usuario que no es de
+   * esa familia responde 404 igual que uno inexistente (no se revela si existe).
+   *
+   * Topes (429): 60 s entre envíos, `HOUSEHOLD_RESEND_WINDOW_LIMIT` por 24 h y
+   * `HOUSEHOLD_RESEND_TOTAL_LIMIT` en total por cuenta. El cupo se RESERVA con
+   * un UPDATE atómico antes de enviar (dos reenvíos simultáneos no lo superan)
+   * y se devuelve si el envío falla.
+   */
+  async resendHouseholdActivation(input: {
+    familyId: string;
+    organizationId: string | null;
+    userId: string;
+    head: { id: string; name: string };
+  }): Promise<{
+    message: string;
+    activationEmailSent: true;
+    activationEmailSentAt: Date;
+  }> {
+    const user = await this.userRepository.findOne({
+      where: { id: input.userId, family: { id: input.familyId } },
+      withDeleted: true,
+      loadEagerRelations: false,
+    });
+    if (!user) {
+      throw userNotFound(input.userId);
+    }
+    this.assertResendable(user);
+    await this.reserveHouseholdResend(user.id);
+    const condominiumName = input.organizationId
+      ? await this.findOrganizationName(input.organizationId)
+      : null;
+    try {
+      return await this.resendActivationTo(user, {
+        name: input.head.name,
+        condominiumName,
+      });
+    } catch (error) {
+      await this.releaseHouseholdResend(user.id);
+      throw error;
+    }
+  }
+
+  /** Reserva un cupo de reenvío del titular o responde 429 con el motivo. */
+  private async reserveHouseholdResend(userId: string): Promise<void> {
+    const windowInterval = `${HOUSEHOLD_RESEND_WINDOW_HOURS} hours`;
+    const rows = rowsOf(
+      await this.userRepository.manager.query(
+        `UPDATE "user" SET
+            "householdResendCount" = "householdResendCount" + 1,
+            "householdResendWindowCount" = CASE
+              WHEN "householdResendWindowStartedAt" IS NULL
+                OR "householdResendWindowStartedAt" <= now() - $2::interval
+              THEN 1 ELSE "householdResendWindowCount" + 1 END,
+            "householdResendWindowStartedAt" = CASE
+              WHEN "householdResendWindowStartedAt" IS NULL
+                OR "householdResendWindowStartedAt" <= now() - $2::interval
+              THEN now() ELSE "householdResendWindowStartedAt" END
+          WHERE "id" = $1
+            AND "householdResendCount" < $3
+            AND ("householdResendWindowStartedAt" IS NULL
+                 OR "householdResendWindowStartedAt" <= now() - $2::interval
+                 OR "householdResendWindowCount" < $4)
+            AND ("activationEmailSentAt" IS NULL
+                 OR "activationEmailSentAt" <= now() - make_interval(secs => $5))
+          RETURNING "id"`,
+        [
+          userId,
+          windowInterval,
+          HOUSEHOLD_RESEND_TOTAL_LIMIT,
+          HOUSEHOLD_RESEND_WINDOW_LIMIT,
+          ACTIVATION_RESEND_COOLDOWN_MS / 1000,
+        ],
+      ),
+    );
+    if (rows.length > 0) {
+      return;
+    }
+    const [state] = rowsOf(
+      await this.userRepository.manager.query(
+        `SELECT "householdResendCount" AS "total",
+                 ("householdResendWindowStartedAt" > now() - $2::interval) AS "inWindow",
+                 "householdResendWindowCount" AS "windowCount"
+            FROM "user" WHERE "id" = $1`,
+        [userId, windowInterval],
+      ),
+    );
+    if (Number(state?.total ?? 0) >= HOUSEHOLD_RESEND_TOTAL_LIMIT) {
+      throw new HttpException(
+        'Esta cuenta ya alcanzó el máximo de reenvíos de activación. Pide a un administrador que la reenvíe.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (
+      state?.inWindow === true &&
+      Number(state.windowCount ?? 0) >= HOUSEHOLD_RESEND_WINDOW_LIMIT
+    ) {
+      throw new HttpException(
+        `Ya reenviaste la activación ${HOUSEHOLD_RESEND_WINDOW_LIMIT} veces en las últimas ${HOUSEHOLD_RESEND_WINDOW_HOURS} horas. Inténtalo más tarde.`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    throw new HttpException(
+      'Ya se envió un correo de activación hace instantes. Espera un minuto antes de reenviarlo.',
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+
+  /** Devuelve el cupo reservado cuando el envío no salió (no consume el tope de la persona). */
+  private async releaseHouseholdResend(userId: string): Promise<void> {
+    try {
+      await this.userRepository.manager.query(
+        `UPDATE "user" SET
+            "householdResendCount" = GREATEST("householdResendCount" - 1, 0),
+            "householdResendWindowCount" = GREATEST("householdResendWindowCount" - 1, 0)
+          WHERE "id" = $1`,
+        [userId],
+      );
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo devolver el cupo de reenvío de ${userId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /** Solo cuentas pendientes: ni deshabilitadas ni activas. */
+  private assertResendable(user: User): void {
     if (user.anonymizedAt || user.deletedAt) {
       throw new ConflictException(
         'La cuenta está deshabilitada: habilítala antes de reenviar la activación',
@@ -1337,6 +1789,18 @@ export class UsersService {
     if (user.emailVerified) {
       throw new ConflictException('La cuenta ya está activa');
     }
+  }
+
+  /** Núcleo del reenvío: solo cuentas pendientes, con espera mínima entre envíos. */
+  private async resendActivationTo(
+    user: User,
+    inviter: ActivationInviter | null,
+  ): Promise<{
+    message: string;
+    activationEmailSent: true;
+    activationEmailSentAt: Date;
+  }> {
+    this.assertResendable(user);
     const lastSent = user.activationEmailSentAt?.getTime() ?? 0;
     if (Date.now() - lastSent < ACTIVATION_RESEND_COOLDOWN_MS) {
       throw new HttpException(
@@ -1344,7 +1808,7 @@ export class UsersService {
         HttpStatus.TOO_MANY_REQUESTS,
       );
     }
-    if (!(await this.sendActivationEmail(user))) {
+    if (!(await this.sendActivationEmail(user, inviter))) {
       throw new ServiceUnavailableException(
         'No se pudo enviar el correo de activación. Inténtalo de nuevo en unos minutos.',
       );

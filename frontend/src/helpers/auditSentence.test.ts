@@ -57,6 +57,11 @@ const CATALOG: Case[] = [
   ['FAMILIES UPDATE', { module: 'FAMILIES', action: 'UPDATE', entityType: 'Family', entityLabel: 'Unidad A-101' }, 'Carla Rojas cambió una familia de la Unidad A-101'],
   ['FAMILIES UPDATE restaurada', { module: 'FAMILIES', action: 'UPDATE', entityType: 'Family', entityLabel: null, description: 'Familia restaurada' }, 'Carla Rojas restauró una familia'],
   ['FAMILIES DELETE', { module: 'FAMILIES', action: 'DELETE', entityType: 'Family', entityLabel: 'Unidad A-101' }, 'Carla Rojas eliminó una familia de la Unidad A-101'],
+  ['FAMILIES INVITATION_REQUEST', { module: 'FAMILIES', action: 'INVITATION_REQUEST', entityType: 'HouseholdInvitation', entityLabel: null }, 'Carla Rojas pidió sumar a un familiar a su hogar'],
+  ['FAMILIES INVITATION_APPROVE', { module: 'FAMILIES', action: 'INVITATION_APPROVE', entityType: 'HouseholdInvitation', entityLabel: null }, 'Carla Rojas aprobó la solicitud para sumar a un familiar'],
+  ['FAMILIES INVITATION_REJECT', { module: 'FAMILIES', action: 'INVITATION_REJECT', entityType: 'HouseholdInvitation', entityLabel: null }, 'Carla Rojas rechazó la solicitud para sumar a un familiar'],
+  ['FAMILIES INVITATION_CANCEL', { module: 'FAMILIES', action: 'INVITATION_CANCEL', entityType: 'HouseholdInvitation', entityLabel: null }, 'Carla Rojas canceló su solicitud para sumar a un familiar'],
+  ['FAMILIES INVITATION_EXPIRE sin actor', { module: 'FAMILIES', action: 'INVITATION_EXPIRE', entityType: 'HouseholdInvitation', entityLabel: null, ...NO_ACTOR }, 'Venció una solicitud para sumar a un familiar'],
   ['VEHICLES CREATE', { module: 'VEHICLES', action: 'CREATE', entityType: 'Vehicle', entityLabel: 'AB**12' }, 'Carla Rojas registró el vehículo AB••12'],
   ['VEHICLES UPDATE', { module: 'VEHICLES', action: 'UPDATE', entityType: 'Vehicle', entityLabel: 'AB**12' }, 'Carla Rojas cambió el vehículo AB••12'],
   ['VEHICLES DELETE', { module: 'VEHICLES', action: 'DELETE', entityType: 'Vehicle', entityLabel: 'AB**12' }, 'Carla Rojas eliminó el vehículo AB••12'],
@@ -162,6 +167,52 @@ describe('buildAuditSentence', () => {
     )
     expect(sentence.plain).toBe('El kiosco rechazó un código de visita')
     expect(sentence.detail).toBe('El código venció')
+  })
+
+  it('las solicitudes de invitación no nombran al invitado y el rechazo dice si lleva motivo', () => {
+    const base = { module: 'FAMILIES', entityType: 'HouseholdInvitation', entityLabel: null } as const
+    const request = buildAuditSentence(makeAuditRow({ ...base, action: 'INVITATION_REQUEST' }))
+    expect(request.detail).toBe('Espera la aprobación de la administración')
+    const approve = buildAuditSentence(makeAuditRow({ ...base, action: 'INVITATION_APPROVE', newValue: { email: 'p***@correo.cl', createdUserId: 'u9' } }))
+    expect(approve.detail).toBe('Se creó la cuenta y salió el correo de activación')
+    expect(approve.plain).not.toContain('correo.cl')
+    expect(buildAuditSentence(makeAuditRow({ ...base, action: 'INVITATION_REJECT', newValue: { rejectionReasonProvided: true } })).detail).toBe('Con motivo para el titular')
+    expect(buildAuditSentence(makeAuditRow({ ...base, action: 'INVITATION_REJECT', newValue: { rejectionReasonProvided: false } })).detail).toBeNull()
+    const expired = buildAuditSentence(makeAuditRow({ ...base, action: 'INVITATION_EXPIRE', ...NO_ACTOR }))
+    expect(expired.detail).toBe('Pasaron 30 días sin respuesta')
+  })
+
+  it('una aprobación sin correo de activación no dice que el correo salió', () => {
+    const base = { module: 'FAMILIES', action: 'INVITATION_APPROVE', entityType: 'HouseholdInvitation', entityLabel: null } as const
+    const notSent = buildAuditSentence(makeAuditRow({ ...base, newValue: { activationEmailSent: false } }))
+    expect(notSent.detail).toBe('Se creó la cuenta, pero el correo de activación no salió')
+    expect(notSent.detail).not.toContain('y salió')
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { activationEmailSent: true } })).detail).toBe('Se creó la cuenta y salió el correo de activación')
+  })
+
+  it('la cancelación automática del sistema se lee bien sin actor', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({ module: 'FAMILIES', action: 'INVITATION_CANCEL', entityType: 'HouseholdInvitation', entityLabel: null, ...NO_ACTOR }),
+    )
+    expect(sentence.plain).toBe('Se canceló automáticamente una solicitud para sumar a un familiar')
+  })
+
+  it('el reenvío de la activación por el titular tiene frase propia y una acción desconocida cae en la genérica', () => {
+    const action = 'ACTIVATION_RESEND' as unknown as AuditLogRow['action']
+    const resend = buildAuditSentence(makeAuditRow({ module: 'FAMILIES', action, entityType: 'User', entityLabel: null }))
+    expect(resend.plain).toBe('Carla Rojas reenvió el correo de activación de un familiar')
+
+    const unknown = 'SOMETHING_NEW' as unknown as AuditLogRow['action']
+    expect(() => buildAuditSentence(makeAuditRow({ module: 'FAMILIES', action: unknown, entityType: 'User', entityLabel: null }))).not.toThrow()
+    expect(buildAuditSentence(makeAuditRow({ module: 'FAMILIES', action: unknown, entityType: 'User', entityLabel: null })).plain.length).toBeGreaterThan(0)
+  })
+
+  it('una aprobación que falló dice que se intentó', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({ module: 'FAMILIES', action: 'INVITATION_APPROVE', entityType: 'HouseholdInvitation', entityLabel: null, description: 'Aprobación - FAILED: conflicto' }),
+    )
+    expect(sentence.plain).toBe('Carla Rojas intentó aprobar la solicitud para sumar a un familiar')
+    expect(sentence.failed).toBe(true)
   })
 
   it('un ingreso fallido sin correo legible no inventa uno', () => {

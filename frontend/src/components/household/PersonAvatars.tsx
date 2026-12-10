@@ -21,7 +21,7 @@ export function PersonAvatars({ people, total, max = 3, className }: PersonAvata
   if (shown.length === 0) return null
 
   return (
-    <span aria-hidden="true" className={clsx('flex shrink-0 items-center -space-x-2', className)}>
+    <span aria-hidden="true" className={clsx('flex shrink-0 items-center -space-x-1', className)}>
       {shown.map((person) => (
         <span
           key={person.id}

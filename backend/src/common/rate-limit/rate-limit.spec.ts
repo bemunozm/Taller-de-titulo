@@ -17,6 +17,7 @@ import { PedestrianPassagesController } from '../../pedestrian-passages/pedestri
 import { GateSafetyController } from '../../gate-safety/gate-safety.controller';
 import { VisitsController } from '../../visits/visits.controller';
 import { VehiclesController } from '../../vehicles/vehicles.controller';
+import { HomeController } from '../../home/home.controller';
 import { ServiceApiKeyGuard } from '../../auth/guards/service-api-key.guard';
 import {
   DEFAULT_THROTTLER_NAME,
@@ -197,6 +198,8 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     ],
     ['POST /streams/whep', StreamsController, 'whep', 'streams-whep'],
     ['POST /visits/lookup', VisitsController, 'lookup', 'visits-lookup'],
+    ['GET /home/admin', HomeController, 'getAdmin', 'home-summary'],
+    ['GET /home/resident', HomeController, 'getResident', 'home-summary'],
     ['GET /vehicles', VehiclesController, 'list', 'vehicles-read'],
     ['GET /vehicles/stats', VehiclesController, 'stats', 'vehicles-read'],
     [
@@ -260,9 +263,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     StreamsController,
     VisitsController,
     VehiclesController,
+    HomeController,
   ];
 
-  it('exactamente estas 35 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 37 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -281,7 +285,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(35);
+    expect(limited).toHaveLength(37);
   });
 
   it.each(ROUTES)(
@@ -329,6 +333,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'privacy-data-export': { limit: 5, ttl: 60 * minute },
       'privacy-erasure': { limit: 20, ttl: 60 * minute },
       'access-manual-open': { limit: 6, ttl: minute },
+      'home-summary': { limit: 60, ttl: minute },
       'detection-approve': { limit: 10, ttl: minute },
       'pedestrian-passage-ingest': { limit: 60, ttl: minute },
       'gate-safety-presence': { limit: 2400, ttl: minute },
@@ -341,6 +346,8 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'notifications-push-register': { limit: 30, ttl: minute },
       'notifications-push-test': { limit: 5, ttl: minute },
       'notifications-push-release': { limit: 20, ttl: minute },
+      'household-invite': { limit: 10, ttl: 60 * minute },
+      'household-resend-activation': { limit: 10, ttl: 60 * minute },
     });
   });
 

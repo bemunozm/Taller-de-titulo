@@ -74,6 +74,9 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'families.delete',
       'families.add-member',
       'families.remove-member',
+      // Necesario para asignar el rol Residente: `RoleAssignmentPolicy` exige que
+      // el actor tenga todos los permisos del rol que otorga.
+      'families.invite-own-member',
 
       // Gestión de unidades
       'units.create',
@@ -258,8 +261,9 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'vehicles.update',
       'vehicles.delete',
 
-      // Familia propia
+      // Familia propia (invitar además exige ser el titular del hogar)
       'families.read',
+      'families.invite-own-member',
 
       // Unidad propia - Solo lectura
       'units.read',
@@ -309,6 +313,9 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'families.read',
       'families.create',
       'families.update',
+      // Necesario para asignar el rol Residente (`RoleAssignmentPolicy`: el actor
+      // debe tener todos los permisos del rol que otorga).
+      'families.invite-own-member',
 
       // Unidades
       'units.read',

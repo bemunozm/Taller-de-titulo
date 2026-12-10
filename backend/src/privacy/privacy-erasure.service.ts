@@ -48,6 +48,8 @@ export interface PrivacyErasureResult {
     detections: number;
     accessAttempts: number;
     users: number;
+    /** Solicitudes de invitación del hogar con ese RUT (la fila se conserva, sin los datos del invitado). */
+    invitations: number;
   };
   deleted: {
     notifications: number;
@@ -89,6 +91,7 @@ function emptyResult(
       detections: 0,
       accessAttempts: 0,
       users: 0,
+      invitations: 0,
     },
     deleted: { notifications: 0, pendingActions: 0, visitorVehicles: 0 },
     skipped: {
@@ -125,6 +128,8 @@ async function boundedBatch<T>(
  * supresión u oposición ejercida ante la administración del condominio.
  * Runbook: privacy/README.md.
  *
+ *  - Por RUT: también depura las solicitudes de invitación del hogar con ese
+ *    RUT (las pendientes se cancelan y quedan auditadas; la fila se conserva).
  *  - Por RUT o patente: en UNA transacción y en el condominio, anonimiza las
  *    visitas y sesiones del conserje terminales (las visitas sueltan su
  *    vehículo), las detecciones sin intento pendiente (con sus intentos),
@@ -288,6 +293,7 @@ export class PrivacyErasureService {
       },
       limit,
     );
+    result.anonymized.invitations = await tx.purgeHouseholdInvitations(request);
     result.deleted.pendingActions = await tx.deletePendingActions(
       request.organizationId,
       sessionKeysOf(sessions.rows),

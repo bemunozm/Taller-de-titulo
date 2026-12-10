@@ -134,6 +134,60 @@
     }
   }
 
+  /* Cada paso de la configuración inicial entra con un fundido y 10 px de subida. */
+  --animate-step-in: step-in 260ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes step-in {
+    from {
+      opacity: 0;
+      translate: 0 10px;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  /*
+   * "Solicitud enviada": el círculo aparece (220 ms), el visto se dibuja (320 ms, 120 ms después) y el texto sube
+   * 8 px escalonado cada 60 ms (el escalón va en `animation-delay`). Solo `transform`, `opacity` y el trazo del
+   * visto; nada rebota. Se aplican siempre con `motion-safe:`: con "reducir movimiento" todo aparece en su lugar.
+   */
+  --animate-confirm-circle: confirm-circle 220ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  --animate-confirm-check: confirm-check 320ms cubic-bezier(0.23, 1, 0.32, 1) 120ms both;
+  --animate-confirm-rise: confirm-rise 260ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes confirm-circle {
+    from {
+      opacity: 0;
+      transform: scale(0.92);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @keyframes confirm-check {
+    from {
+      stroke-dashoffset: 1;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes confirm-rise {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
   /*
    * Detalle de un vehículo: en PC el panel entra con opacidad y 8 px de desplazamiento lateral; en
    * celular la página entra desde la derecha. Usan `translate` (no `transform`) para no pisar otros

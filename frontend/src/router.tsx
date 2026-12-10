@@ -13,8 +13,8 @@ import { StackedLayout } from "./layouts/StackedLayout";
 import { AppUpdateNotice } from './components/AppUpdateNotice'
 import { GlobalApprovalDialogs } from './components/GlobalApprovalDialogs'
 import { RealtimeConnection } from './components/RealtimeConnection'
-import DashboardView from "./views/DashboardView";
-import ResidentDashboardView from "./views/ResidentDashboardView";
+import { DashboardView } from "./views/DashboardView";
+import { ResidentDashboardView } from "./views/ResidentDashboardView";
 import { SettingsView } from "./views/SettingsView";
 import { SETTINGS_ENTRY_PERMISSIONS } from "@/helpers/settingsAccess";
 import { NotificationTestView } from "./views/NotificationTestView";
@@ -45,6 +45,9 @@ import { MoreView } from "./views/MoreView";
 import LandingPage from "./views/LandingPage";
 import { PRIVACY_POLICY_ROUTE } from "@/helpers/privacyPolicy";
 import { HomeRedirect } from "@/components/auth/HomeRedirect";
+import { OnboardingGate } from "@/components/auth/OnboardingGate";
+import { WelcomeView } from "./views/WelcomeView";
+import { ONBOARDING_PATH } from "@/helpers/homePath";
 
 export default function Router() {
   return (
@@ -57,6 +60,12 @@ export default function Router() {
           de StackedLayout, que redirige al login sin sesión.
         */}
         <Route path={PRIVACY_POLICY_ROUTE} element={<PrivacyPolicyView />} />
+
+        {/*
+          Configuración guiada del residente: pantalla propia, sin el shell de navegación (que invita a
+          salirse a medias). `WelcomeView` exige sesión y redirige a quien ya la terminó.
+        */}
+        <Route path={ONBOARDING_PATH} element={<WelcomeView />} />
         <Route
           element={
             <StackedLayout />
@@ -64,7 +73,7 @@ export default function Router() {
         >
           {/* Rutas protegidas por permisos */}
           
-          {/* Dashboard Administrativo - Solo Admin y Conserje */}
+          {/* Inicio de Administración (permiso admin.dashboard: Administrador, Super Administrador, Desarrollador) */}
           <Route 
             path="/dashboard" 
             element={
@@ -74,10 +83,16 @@ export default function Router() {
             } 
           />
           
-          <Route 
-            path="/resident" 
-            element={<ResidentDashboardView />} 
+          {/* Inicio del residente: sin permiso, accesible con sesión */}
+          <Route
+            path="/resident"
+            element={
+              <OnboardingGate>
+                <ResidentDashboardView />
+              </OnboardingGate>
+            }
           />
+
           
           {/* Gestión de Familias: la canónica es /settings/families (cualquiera con families.read la abre) */}
           <Route path="/families" element={<FamiliesRedirect />} />
@@ -94,9 +109,11 @@ export default function Router() {
           <Route 
             path="/vehicles" 
             element={
-              <ProtectedRoute permission="vehicles.read">
-                <VehiclesView />
-              </ProtectedRoute>
+              <OnboardingGate>
+                <ProtectedRoute permission="vehicles.read">
+                  <VehiclesView />
+                </ProtectedRoute>
+              </OnboardingGate>
             } 
           />
           
@@ -104,9 +121,11 @@ export default function Router() {
           <Route 
             path="/visits" 
             element={
-              <ProtectedRoute permission="visits.read">
-                <VisitsView />
-              </ProtectedRoute>
+              <OnboardingGate>
+                <ProtectedRoute permission="visits.read">
+                  <VisitsView />
+                </ProtectedRoute>
+              </OnboardingGate>
             } 
           />
           
@@ -342,8 +361,10 @@ export default function Router() {
             element={<ConfirmAccountView />}
           />
           <Route path="/auth/request-code" element={<RequestCodeView />} />
-          <Route path="/auth/new-password" element={<NewPasswordView />} />
         </Route>
+
+        {/* Crear o restablecer contraseña: su vista trae su propia página, sin el marco de iniciar sesión */}
+        <Route path="/auth/new-password" element={<NewPasswordView />} />
 
         {/* Conserje Digital */}
           <Route 
