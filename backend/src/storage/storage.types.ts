@@ -53,7 +53,16 @@ export interface StorageDriver {
   delete(key: string): Promise<void>;
   deleteMany(keys: readonly string[]): Promise<DeleteManyResult>;
   exists(key: string): Promise<boolean>;
+  /**
+   * Claves que empiezan con `prefix` (a lo sumo `LIST_KEYS_MAX`; el prefijo
+   * debe terminar en `/`). Lanza `StorageUnavailableError` si el
+   * almacenamiento falla.
+   */
+  listKeys(prefix: string): Promise<string[]>;
 }
+
+/** Tope de claves que devuelve `listKeys` (defensivo: un prefijo por persona). */
+export const LIST_KEYS_MAX = 1_000;
 
 export interface PutOptions {
   /** Corta la subida pasado este plazo (ms). */

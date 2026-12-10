@@ -21,6 +21,13 @@ export interface AuditableOptions {
    * para que se puedan comparar. Ver `audit-snapshots.ts`.
    */
   snapshot?: AuditSnapshotter;
+  /**
+   * El handler PUEDE pedir no registrar la operación fijando `request.auditSkip`
+   * (acción idempotente sin cambios, rechazo esperado y frecuente). Sin esta
+   * opción el interceptor ignora `auditSkip`: un handler no puede silenciar su
+   * propia auditoría por accidente.
+   */
+  allowSkip?: boolean;
 }
 
 export const AUDITABLE_KEY = 'auditable';

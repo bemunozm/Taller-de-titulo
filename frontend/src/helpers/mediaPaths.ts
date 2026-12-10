@@ -57,6 +57,11 @@ export function profilePicturePath(user: HasProfilePicture | null | undefined): 
   return user?.hasProfilePicture === true ? `/users/${enc(user.id)}/profile-picture` : null
 }
 
+/** Recorte alineado (112x112) de una pose propia del registro del rostro. */
+export function faceEnrollmentImagePath(enrollment: { id: string } | null | undefined): string | null {
+  return enrollment ? `/biometrics/me/enrollments/${enc(enrollment.id)}/image` : null
+}
+
 /** ¿La detección tiene al menos una imagen (recorte o cuadro completo)? */
 export function hasPlateImage(detection: DetectionImageSource | null | undefined): boolean {
   return detection?.hasCrop === true || detection?.hasFrame === true

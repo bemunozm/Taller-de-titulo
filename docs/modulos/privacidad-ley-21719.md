@@ -40,6 +40,7 @@ La ley no fija plazos: son **criterio propio** justificado por la proporcionalid
 | Pasos peatonales: la fila (dirección, hora, cámara; §10) | Borrar | **90 días** | `RETENTION_ANOMALIES_DAYS` |
 | Solicitudes de invitación del hogar rechazadas, canceladas o vencidas: RUT, nombre, correo, teléfono, edad y motivo del rechazo del invitado | Poner en NULL (la fila se conserva) | **90 días** desde la decisión | `RETENTION_INVITATIONS_CLOSED_DAYS` |
 | Solicitudes de invitación aprobadas (sus datos ya viven en la cuenta creada) | Poner en NULL los mismos campos (la fila se conserva) | **30 días** desde la decisión | `RETENTION_INVITATIONS_APPROVED_DAYS` |
+| Biometría del rostro (vectores y recortes de poses) | Revocar y purgar el vector y el recorte | **365 días** sin actividad (consentimiento, última toma o sesión viva); antes, en el acto al revocar, deshabilitar o anonimizar, suprimir o si la edad pasa a < 18. Los respaldos de la base conservan los vectores hasta que expiren (plazo pendiente; ver [biometria.md](biometria.md) §6) | `RETENTION_BIOMETRICS_INACTIVE_DAYS` |
 | Notificaciones (copian los datos del visitante) | Borrar | **90 días** | `RETENTION_NOTIFICATIONS_DAYS` |
 | Acciones pendientes terminales (`input`, `contextSnapshot`, `result`) | Borrar | **90 días** | `RETENTION_PENDING_ACTIONS_DAYS` |
 | Auditoría (`audit_logs`) | Borrar | **365 días** | `RETENTION_AUDIT_DAYS` |

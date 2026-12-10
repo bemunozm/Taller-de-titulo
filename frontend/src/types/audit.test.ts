@@ -16,6 +16,7 @@ import {
 const BACKEND_MODULES = [
   'AUTH', 'USERS', 'ROLES', 'PERMISSIONS', 'FAMILIES', 'CAMERAS', 'STREAMS', 'VISITS', 'VEHICLES',
   'DETECTIONS', 'NOTIFICATIONS', 'DIGITAL_CONCIERGE', 'MEDIAMTX', 'PRIVACY', 'UNITS',
+  'BIOMETRICS',
 ]
 
 const BACKEND_ACTIONS = [
@@ -27,6 +28,7 @@ const BACKEND_ACTIONS = [
   'DATA_EXPORT', 'DATA_ERASURE', 'RETENTION_SWEEP',
   'INVITATION_REQUEST', 'INVITATION_APPROVE', 'INVITATION_REJECT', 'INVITATION_CANCEL', 'INVITATION_EXPIRE',
   'ACTIVATION_RESEND',
+  'CONSENT_GRANT', 'CONSENT_REVOKE', 'FACE_ENROLL', 'FACE_DELETE', 'FACE_ENROLL_REJECTED_BURST',
 ]
 
 describe('enums de auditoría', () => {
@@ -53,9 +55,19 @@ describe('enums de auditoría', () => {
     expect(getAuditActionLabel('RETENTION_SWEEP')).toBe('Limpieza por plazo de conservación')
   })
 
-  it('los módulos que se ofrecen son los 13 con emisor', () => {
-    expect(EMITTED_AUDIT_MODULES).toHaveLength(13)
-    expect(EMITTED_AUDIT_MODULES).not.toContain('NOTIFICATIONS')
+  it('las etiquetas del registro del rostro existen', () => {
+    expect(getAuditModuleLabel('BIOMETRICS')).toBe('Reconocimiento facial')
+    expect(getAuditActionLabel('CONSENT_GRANT')).toBe('Autorización de reconocimiento facial')
+    expect(getAuditActionLabel('CONSENT_REVOKE')).toBe('Revocación de autorización facial')
+    expect(getAuditActionLabel('FACE_ENROLL')).toBe('Registro de rostro')
+    expect(getAuditActionLabel('FACE_DELETE')).toBe('Borrado de toma de rostro')
+    expect(getAuditActionLabel('FACE_ENROLL_REJECTED_BURST')).toBe('Muchos intentos rechazados al registrar el rostro')
+  })
+
+  it('los módulos que se ofrecen son los 15 con emisor (igual a backend/src/audit/audit-catalog.ts)', () => {
+    expect(EMITTED_AUDIT_MODULES).toHaveLength(15)
+    expect(EMITTED_AUDIT_MODULES).toContain('BIOMETRICS')
+    expect(EMITTED_AUDIT_MODULES).toContain('NOTIFICATIONS')
     expect(EMITTED_AUDIT_MODULES).not.toContain('MEDIAMTX')
   })
 })

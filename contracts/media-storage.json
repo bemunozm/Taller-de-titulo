@@ -14,6 +14,7 @@
     "plateCrop": "org/{organizationId}/plates/{yyyy}/{mm}/{dd}/{uuid}-crop.jpg",
     "plateFrame": "org/{organizationId}/plates/{yyyy}/{mm}/{dd}/{uuid}-frame.jpg",
     "profilePicture": "users/{userId}/profile/{uuid}.{ext}",
+    "faceEnrollment": "users/{userId}/face/{uuid}.jpg",
     "lifecycle": "El bucket borra solo los objetos bajo org/ con más de 120 días: es una red de seguridad para huérfanos, NO la retención (esa la aplica el backend)."
   },
   "columns": {
@@ -21,6 +22,7 @@
     "pedestrian_passages": ["snapshotKey", "faceKey"],
     "plate_detections": ["plateCropKey", "fullFrameKey"],
     "user": ["profilePictureKey"],
+    "face_enrollments": ["photoKey"],
     "legacy": "anomaly_events.snapshotJpegB64, pedestrian_passages.snapshotJpegB64, plate_detections.meta.snapshot_jpeg_b64, plate_detections.full_frame_path y user.profilePicture/image dejan de escribirse. Un traspaso idempotente mueve su contenido a R2 y los deja en null; las columnas se eliminan en un PR posterior."
   },
   "ingest": {
@@ -40,6 +42,10 @@
       "flags": ["hasCrop", "hasFrame"],
       "endpoints": ["GET /detections/plates/:id/crop", "GET /detections/plates/:id/frame"],
       "note": "Los flags van en cada detección allí donde hoy viaja la detección (listado de placas, intentos, pendientes, sightings de una pasada). meta.snapshot_jpeg_b64, meta.full_frame_jpeg_b64 y full_frame_path NO salen en ninguna respuesta. La notificación de vehículo pendiente lleva detectionId y hasFrame en vez de fullFramePath."
+    },
+    "faceEnrollment": {
+      "endpoint": "GET /biometrics/me/enrollments/:id/image",
+      "note": "Recorte alineado de una pose propia (solo el titular de la cuenta; ajeno, purgado o inexistente: 404). Sin caché, con rate limit y auditoría de lectura. La foto original que sube la persona NUNCA se guarda: solo el vector y este recorte (contracts/biometrics.json)."
     },
     "profilePicture": {
       "flag": "hasProfilePicture",

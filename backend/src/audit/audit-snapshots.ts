@@ -534,3 +534,49 @@ export const notificationPreferencesAuditSnapshot: AuditSnapshotter = (
   }
   return snapshot;
 };
+
+/**
+ * Consentimiento biométrico de una persona: quién, qué versión del texto, si
+ * declaró ser mayor de edad, cuándo se dio y, si se revocó, cuándo, quién y
+ * por qué (valor corto de un conjunto cerrado). Sin datos del rostro.
+ */
+export const biometricConsentAuditSnapshot: AuditSnapshotter = (value) => {
+  const source = asRecord(value);
+  if (!source) {
+    return null;
+  }
+  return pick(source, [
+    'id',
+    'organizationId',
+    'userId',
+    'textVersion',
+    'adultDeclared',
+    'grantedAt',
+    'revokedAt',
+    'revokedById',
+    'revokeReason',
+  ]);
+};
+
+/**
+ * Una pose registrada del rostro: id, persona, pose, modelo y calidad. NUNCA
+ * el vector (`embedding`), la clave del recorte en el almacenamiento
+ * (`photoKey`) ni ninguna imagen: la lista es cerrada, no un "todo menos".
+ */
+export const faceEnrollmentAuditSnapshot: AuditSnapshotter = (value) => {
+  const source = asRecord(value);
+  if (!source) {
+    return null;
+  }
+  return pick(source, [
+    'id',
+    'organizationId',
+    'userId',
+    'consentId',
+    'pose',
+    'model',
+    'quality',
+    'source',
+    'createdAt',
+  ]);
+};

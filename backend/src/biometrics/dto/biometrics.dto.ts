@@ -1,0 +1,72 @@
+import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger';
+import {
+  IsBoolean,
+  IsIn,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from 'class-validator';
+import { PagedQueryDto } from '../../common/validation/paged-query.dto';
+import {
+  CONSENT_TEXT_VERSION_MAX_LENGTH,
+  FACE_POSES,
+  REVOKE_NOTE_MAX_LENGTH,
+  type FacePose,
+} from '../biometrics.constants';
+
+/** Body de `POST /biometrics/me/consent`. */
+export class GrantBiometricConsentDto {
+  @ApiProperty({
+    description:
+      'Versión del texto de consentimiento que la persona leyó y aceptó (debe ser la vigente: `consentTextVersion` de GET /biometrics/me)',
+    example: '1.0',
+    maxLength: CONSENT_TEXT_VERSION_MAX_LENGTH,
+  })
+  @IsString({ message: 'La versión del texto debe ser una cadena de texto' })
+  @IsNotEmpty({ message: 'La versión del texto es obligatoria' })
+  @MaxLength(CONSENT_TEXT_VERSION_MAX_LENGTH, {
+    message: `La versión del texto no puede exceder los ${CONSENT_TEXT_VERSION_MAX_LENGTH} caracteres`,
+  })
+  textVersion: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Declara ser mayor de 18 años. Obligatorio (true) SIEMPRE, también si la cuenta registra una edad >= 18',
+  })
+  @IsOptional()
+  @IsBoolean({ message: 'adultDeclared debe ser verdadero o falso' })
+  adultDeclared?: boolean;
+}
+
+/**
+ * Campos de texto de `POST /biometrics/me/enrollments` (multipart). El archivo
+ * (`file`) lo lee multer; el `ValidationPipe` valida solo `pose`.
+ */
+export class EnrollFaceDto {
+  @ApiProperty({ enum: FACE_POSES, description: 'Pose que muestra la foto' })
+  @IsIn(FACE_POSES, {
+    message: `La pose debe ser una de: ${FACE_POSES.join(', ')}`,
+  })
+  pose: FacePose;
+}
+
+/** Query de `GET /biometrics/users`: solo paginación (sin búsqueda de texto). */
+export class ListBiometricUsersQueryDto extends OmitType(PagedQueryDto, [
+  'search',
+] as const) {}
+
+/** Body (opcional) de `DELETE /biometrics/users/:userId/consent`. */
+export class AdminRevokeBiometricConsentDto {
+  @ApiPropertyOptional({
+    description:
+      'Nota del administrador (queda en la auditoría de la acción, nunca el rostro)',
+    maxLength: REVOKE_NOTE_MAX_LENGTH,
+  })
+  @IsOptional()
+  @IsString({ message: 'El motivo debe ser una cadena de texto' })
+  @MaxLength(REVOKE_NOTE_MAX_LENGTH, {
+    message: `El motivo no puede exceder los ${REVOKE_NOTE_MAX_LENGTH} caracteres`,
+  })
+  reason?: string;
+}

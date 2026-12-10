@@ -26,6 +26,10 @@ import { firstNumber, requiredString, rowsOf, stringOrNull } from './sql-rows';
 import type { SubjectErasureRequest } from './erasure-request';
 import { VehicleAccessLevel } from '../vehicles/vehicle-access';
 import { cancelPendingInvitations } from '../families/household-invitation-cancellation';
+import {
+  revokeAndPurgeBiometrics,
+  type PendingPhoto,
+} from '../biometrics/biometric-purge';
 
 /**
  * Qué parte de las coincidencias se pide: las que se pueden suprimir ya
@@ -115,6 +119,19 @@ export interface ErasureTransaction {
   purgeHouseholdInvitations: (
     request: SubjectErasureRequest,
   ) => Promise<number>;
+  /**
+   * Biometría (módulo `biometrics`): solo solicitudes por RUT. Revoca el
+   * consentimiento vigente (`erasure`) y purga las poses de las cuentas del
+   * condominio con ese RUT, dentro de esta misma transacción. Los recortes en
+   * R2 los borra el servicio DESPUÉS de confirmar (`photos`).
+   */
+  purgeBiometrics: (request: SubjectErasureRequest) => Promise<{
+    consentsRevoked: number;
+    posesPurged: number;
+    photos: PendingPhoto[];
+    /** Cuentas alcanzadas (para barrer sus recortes huérfanos en R2). */
+    userIds: string[];
+  }>;
 }
 
 /**
@@ -166,6 +183,10 @@ function statusFilter(
 @Injectable()
 export class ErasureRepository {
   constructor(@InjectDataSource() private readonly dataSource: DataSource) {}
+
+  /** Ejecutor suelto, fuera de transacción (borrado de recortes tras confirmar). */
+  readonly execute: SqlExecutor = (sql, params) =>
+    this.dataSource.query(sql, params);
 
   /** Corre `work` en una transacción con las operaciones de la supresión. */
   async inTransaction<T>(
@@ -417,6 +438,31 @@ export function createErasureTransaction(
          ) SELECT count(*)::int AS "affected" FROM affected`,
         [request.organizationId, request.key],
       );
+    },
+
+    async purgeBiometrics(request) {
+      // Solo el RUT identifica a una cuenta (la patente no).
+      if (request.kind !== 'rut') {
+        return { consentsRevoked: 0, posesPurged: 0, photos: [], userIds: [] };
+      }
+      const userIds = await ids(
+        `SELECT DISTINCT c."userId" AS "id"
+           FROM "biometric_consents" c JOIN "user" u ON u."id" = c."userId"
+          WHERE c."organizationId" = $1 AND ${rutKeySql('u."rut"')} = $2`,
+        [request.organizationId, request.key],
+      );
+      const outcome = await revokeAndPurgeBiometrics(
+        execute,
+        userIds,
+        'erasure',
+        null,
+      );
+      return {
+        consentsRevoked: outcome.consentIds.length,
+        posesPurged: outcome.enrollmentsPurged,
+        photos: outcome.photos,
+        userIds: outcome.userIds,
+      };
     },
 
     async deletePendingActions(organizationId, sessionKeys, limit) {

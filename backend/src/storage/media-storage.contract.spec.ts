@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { LARGE_BODY_ROUTES } from '../common/http/body-limits';
 import {
   anomalySnapshotKey,
+  faceEnrollmentKey,
+  isObjectKey,
   pedestrianPassageFaceKey,
   pedestrianPassageSnapshotKey,
   plateCropKey,
@@ -27,6 +29,7 @@ interface MediaStorageContract {
     pedestrianPassageFace: { flag: string; endpoint: string };
     plateDetection: { flags: string[]; endpoints: string[] };
     profilePicture: { flag: string; endpoint: string };
+    faceEnrollment: { endpoint: string };
   };
   config: { env: string[] };
 }
@@ -72,6 +75,7 @@ describe('contracts/media-storage.json', () => {
       [contract.objectKeys.plateCrop, plateCropKey(UUID, AT)],
       [contract.objectKeys.plateFrame, plateFrameKey(UUID, AT)],
       [contract.objectKeys.profilePicture, profilePictureKey(UUID, 'png')],
+      [contract.objectKeys.faceEnrollment, faceEnrollmentKey(UUID)],
     ];
     for (const [template, key] of cases) {
       expect(key).toMatch(templateToRegex(template));
@@ -101,6 +105,7 @@ describe('contracts/media-storage.json', () => {
         'pedestrian-passages/entities/pedestrian-passage.entity.ts',
       plate_detections: 'detections/entities/plate-detection.entity.ts',
       user: 'users/entities/user.entity.ts',
+      face_enrollments: 'biometrics/entities/face-enrollment.entity.ts',
     };
     for (const [table, file] of Object.entries(entities)) {
       const columns = contract.columns[table] as string[];
@@ -135,6 +140,21 @@ describe('contracts/media-storage.json', () => {
         `@${method[0]}${method.slice(1).toLowerCase()}('${rest.join('/')}')`,
       );
     }
+  });
+
+  it('el recorte del rostro del residente vive bajo users/ (sin borrado automático a 120 días) y su endpoint existe', () => {
+    const key = faceEnrollmentKey(UUID);
+    expect(key.startsWith('users/')).toBe(true);
+    expect(isObjectKey(key)).toBe(true);
+    expect(isObjectKey(`org/${UUID}/face/${UUID}.jpg`)).toBe(false);
+
+    const [method, path] = contract.read.faceEnrollment.endpoint.split(' ');
+    const [, prefix, ...rest] = path.split('/');
+    const code = source('biometrics/biometrics.controller.ts');
+    expect(code).toContain(`@Controller('${prefix}')`);
+    expect(code).toContain(
+      `@${method[0]}${method.slice(1).toLowerCase()}('${rest.join('/')}')`,
+    );
   });
 
   it('los flags del contrato están en el código que arma cada respuesta', () => {

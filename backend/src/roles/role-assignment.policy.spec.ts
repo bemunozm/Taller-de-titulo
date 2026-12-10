@@ -339,6 +339,65 @@ describe('RoleAssignmentPolicy con los DEFAULT_ROLES reales (corrección P5)', (
     );
   });
 
+  describe('biometrics.manage-own / biometrics.manage (enrolamiento facial)', () => {
+    it.each(['Residente', 'Administrador', 'Desarrollador'])(
+      '%s tiene biometrics.manage-own',
+      (name) => {
+        expect(roleByName.get(name)?.permissions).toContain(
+          'biometrics.manage-own',
+        );
+      },
+    );
+
+    it('biometrics.manage solo lo tiene el Administrador (no el Residente, el Conserje, Seguridad ni el Desarrollador)', () => {
+      const holders = DEFAULT_ROLES.filter((role) =>
+        role.permissions.includes('biometrics.manage'),
+      ).map((role) => role.name);
+      expect(holders).toEqual(['Administrador']);
+    });
+
+    it('el Administrador, que asigna el rol Residente, tiene todos sus permisos (también el biométrico): sigue pudiendo asignarlo', () => {
+      const missing = (roleByName.get('Residente')?.permissions ?? []).filter(
+        (permission) => !ADMIN_REAL.permissionNames.has(permission),
+      );
+      expect(missing).toEqual([]);
+      expect(decisionFor('Residente')).toEqual({ allowed: true });
+    });
+
+    it('un actor sin biometrics.manage-own NO puede asignar el rol Residente (la política exige el permiso del rol)', () => {
+      const actor: PolicyActor = {
+        ...ADMIN_REAL,
+        permissionNames: new Set(
+          (administrador?.permissions ?? []).filter(
+            (permission) => permission !== 'biometrics.manage-own',
+          ),
+        ),
+      };
+
+      expect(
+        evaluateRoleAssignment({
+          actor,
+          target: NEW_ACCOUNT_IN_A,
+          rolesToGrant: [assignable('Residente')],
+          changesRoles: true,
+        }),
+      ).toEqual(
+        expect.objectContaining({
+          allowed: false,
+          reason: 'permissions-not-subset',
+        }),
+      );
+    });
+
+    it('el Administrador sigue sin poder asignar al Desarrollador por otros permisos que le faltan, no por el biométrico', () => {
+      const missing = (
+        roleByName.get('Desarrollador')?.permissions ?? []
+      ).filter((permission) => !ADMIN_REAL.permissionNames.has(permission));
+      expect(missing).not.toContain('biometrics.manage-own');
+      expect(missing.length).toBeGreaterThan(0);
+    });
+  });
+
   describe('families.invite-own-member (aprobar una invitación asigna el rol Residente)', () => {
     it.each(['Residente', 'Administrador', 'Desarrollador'])(
       '%s tiene el permiso',

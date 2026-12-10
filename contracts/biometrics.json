@@ -1,0 +1,200 @@
+{
+  "description": "Consentimiento biometrico y enrolamiento del rostro del residente (entrega 3.B, backend). Contrato compartido por el backend, el frontend y el servidor de vision (lpr/); cada lado lo prueba contra este archivo. Modulo backend/src/biometrics; detalle y despliegue en docs/modulos/biometria.md.",
+  "constants": {
+    "poses": ["front", "left", "right", "down", "up"],
+    "requiredPoses": ["front"],
+    "minPoses": 3,
+    "maxEnrollments": 8,
+    "consentTextVersion": "1.0",
+    "minAdultAge": 18,
+    "upload": { "field": "file", "contentType": "image/jpeg (validado por firma de bytes FF D8 FF, no por el mimetype declarado)", "maxBytes": 2097152, "poseField": "pose" },
+    "embedding": { "dimensions": 512, "dtype": "float32 little-endian", "bytes": 2048, "norm": "~1 (tolerancia 0,02)" },
+    "alignedCrop": { "size": "112x112", "contentType": "image/jpeg", "maxBytes": 65536 },
+    "sources": ["selfie", "camera"],
+    "sourcesNote": "Solo `selfie` esta implementado; `camera` queda reservado en el enum.",
+    "revokeReasons": ["self", "admin_on_request", "account_disabled", "erasure", "text_changed", "underage", "inactive"],
+    "revokeReasonsNote": "self/admin_on_request: revocacion expresa (por persona Y condominio); account_disabled/erasure: la cuenta se deshabilita o anonimiza, o se suprime por RUT (todos los condominios); text_changed: la persona acepta una version nueva del texto; underage: la edad registrada de la cuenta pasa a menos de 18 (perfil propio o edicion por administracion; todos los condominios); inactive: sin actividad por RETENTION_BIOMETRICS_INACTIVE_DAYS (barrido de retencion, por condominio).",
+    "rejectionReasons": ["no_face", "multiple_faces", "face_too_small", "blurry", "wrong_pose", "low_quality", "different_person"],
+    "managerRejectionReasons": ["no_face", "multiple_faces", "face_too_small", "blurry", "wrong_pose", "low_quality"],
+    "rejectionReasonsNote": "El backend responde 422 con rejectionReasons; el manager solo puede devolver managerRejectionReasons. different_person lo decide el backend: el vector de la pose no se parece al de la pose frontal ya registrada (o, al reemplazar la frontal, al de alguna de las demas).",
+    "sameFace": {
+      "metric": "similitud coseno entre vectores L2-normalizados (producto punto)",
+      "minSimilarity": 0.2,
+      "calibrated": false,
+      "note": "ESTIMACION SIN CALIBRAR, deliberadamente baja (un mismo rostro de perfil o inclinado baja mucho la similitud): solo descarta a alguien claramente distinto. Medir con datos del piloto antes de usarla como verificacion. Ver docs/modulos/biometria.md."
+    },
+    "rejectionBurst": { "threshold": 20, "windowHours": 24, "auditAction": "FACE_ENROLL_REJECTED_BURST", "note": "Los 422 no se auditan uno a uno: se cuentan por consentimiento (biometric_consents.rejectedCount) y al llegar al umbral dentro de la ventana se deja UNA entrada de auditoria por ventana, sin datos de la imagen." },
+    "managerImageLimits": {
+      "maxBytes": "LPR_FACE_ENROLL_MAX_IMAGE_BYTES (default de lpr/settings.py; el test de contrato cruzado exige que sea >= upload.maxBytes)",
+      "maxSidePx": 4096,
+      "maxPixels": 8000000,
+      "note": "lpr/face/enroll_request.py rechaza (413, que el backend traduce a 400) una foto cuyo lado mayor supere maxSidePx o cuya area supere maxPixels, ANTES de decodificarla. El cliente debe REDUCIR la foto antes de subirla (p. ej. a ~1280 px de lado mayor, JPEG calidad ~0.85): una selfie de camara moderna (12 MP o mas) no pasa el limite de area."
+    }
+  },
+  "state": {
+    "description": "Forma del estado que devuelven GET /biometrics/me, POST /biometrics/me/consent, DELETE /biometrics/me/consent, DELETE /biometrics/me/enrollments/:id y, dentro de `state`, POST /biometrics/me/enrollments. Nunca lleva vectores, imagenes ni claves de objeto.",
+    "fields": {
+      "enabled": "boolean (interruptor global FACE_ENROLLMENT_ENABLED)",
+      "eligible": "boolean (false si la cuenta declara age < 18)",
+      "ineligibleReason": "null | 'underage'",
+      "adultDeclarationRequired": "boolean (true mientras la persona sea elegible: el consentimiento exige SIEMPRE adultDeclared: true, tambien si la cuenta registra edad >= 18; false solo si eligible es false)",
+      "consentTextVersion": "string (version vigente del texto)",
+      "consentText": "string (texto EXACTO, en espanol, de la version vigente; la pantalla debe mostrar este texto y no otro. Se guarda su SHA-256 junto al consentimiento; cambiar el texto exige subir consentTextVersion)",
+      "consent": "null | { grantedAt: ISO 8601, textVersion: string, current: boolean (textVersion === consentTextVersion) }",
+      "enrollments": "[{ id: uuid, pose, quality: number, createdAt: ISO 8601 }] (solo poses activas, mas antigua primero)",
+      "poses": "constants.poses",
+      "requiredPoses": "constants.requiredPoses",
+      "minPoses": "constants.minPoses",
+      "maxEnrollments": "constants.maxEnrollments",
+      "enrolled": "boolean: consentimiento vigente CON la version de texto actual + pose `front` + al menos minPoses poses activas"
+    }
+  },
+  "endpoints": {
+    "description": "Todo bajo /api/v1/biometrics, con AuthGuard + AuthorizationGuard. El usuario y el condominio salen SIEMPRE de la sesion en las rutas `me` (nunca del body ni de la URL); una cuenta sin condominio (super-admin) recibe 403. Las rutas `me` se declaran antes de las que llevan parametro.",
+    "state": {
+      "method": "GET", "path": "/biometrics/me", "permission": "biometrics.manage-own", "rateLimit": "biometrics-state",
+      "response": "state"
+    },
+    "grantConsent": {
+      "method": "POST", "path": "/biometrics/me/consent", "permission": "biometrics.manage-own", "rateLimit": "biometrics-state",
+      "body": { "textVersion": "string (obligatorio, debe ser la vigente)", "adultDeclared": "boolean (obligatorio true SIEMPRE)" },
+      "evidence": "Al otorgar se guardan textSha256 (hash del texto vigente), ageAtGrant (edad registrada, o null), ip (<= 64) y userAgent (<= 300). ip y userAgent se borran al anonimizar la cuenta o suprimir sus datos; nada de esto sale en las respuestas.",
+      "scope": "El consentimiento es por persona Y condominio: aceptar o revocar en un condominio no toca el de otro.",
+      "success": "201 + state",
+      "errors": {
+        "400": "textVersion no es la vigente, o adultDeclared no es true",
+        "403": "la cuenta declara age < 18",
+        "503": "{ code: 'FACE_UNAVAILABLE' } con el interruptor apagado"
+      },
+      "idempotent": "con un consentimiento vigente de esa version responde 201 + state sin cambios (no se audita). Con uno vigente de OTRA version lo reemplaza (revokeReason text_changed) y traspasa las poses activas al nuevo.",
+      "audit": "module BIOMETRICS, action CONSENT_GRANT, entityType BiometricConsent"
+    },
+    "revokeConsent": {
+      "method": "DELETE", "path": "/biometrics/me/consent", "permission": "biometrics.manage-own", "rateLimit": "biometrics-state",
+      "success": "200 + state",
+      "behaviour": "Revoca el consentimiento y purga TODAS las poses en la misma operacion. Idempotente. Funciona aunque el interruptor global este apagado.",
+      "audit": "module BIOMETRICS, action CONSENT_REVOKE, entityType BiometricConsent (revokeReason self; no se audita si no habia nada que revocar)"
+    },
+    "enroll": {
+      "method": "POST", "path": "/biometrics/me/enrollments", "permission": "biometrics.manage-own", "rateLimit": "biometrics-enroll", "consumes": "multipart/form-data",
+      "body": { "file": "JPEG, hasta 2 MB", "pose": "front | left | right | down | up" },
+      "success": "201 { accepted: true, enrollment: { id, pose, quality, createdAt }, state }. Subir de nuevo una pose reemplaza la anterior (la vieja se purga).",
+      "rejection": "422 { accepted: false, reason: rejectionReasons, detectedPose: string | null } cuando el analisis rechaza la foto o (different_person) el rostro no es el de la pose frontal. NO es un error del servidor, no guarda nada y NO se audita uno a uno (ver rejectionBurst).",
+      "sameFace": "Toda pose distinta de front exige una pose front activa (409 FRONT_REQUIRED, sin llamar al manager) y su vector debe parecerse al de front (constants.sameFace); al reemplazar front habiendo otras poses, la nueva se compara con todas las demas. Para empezar de nuevo con otra cara, borrar las demas poses o revocar el consentimiento.",
+      "concurrency": "Un registro en curso por persona (429 FACE_IN_PROGRESS) y un tope por proceso de analisis simultaneos hacia el manager (FACE_ANALYSIS_MAX_CONCURRENT, default 2; excedido: 429 FACE_BUSY). Si el manager responde 429 (o 503 con detalle 'busy') tambien es 429 FACE_BUSY. Ambos 429 de rostro traen { code, message, retryAfterSeconds } y son reintentables.",
+      "errors": {
+        "400": "archivo ausente, no es JPEG (firma), pesa mas de 2 MiB, campos de formulario de mas o con nombre/valor fuera de limites (multipart: 1 archivo y solo el campo pose), o pose invalida; tambien si el servidor de vision rechaza la imagen (p. ej. dimensiones demasiado grandes: ver managerImageLimits)",
+        "403": "la cuenta declara age < 18",
+        "409": "{ code: 'CONSENT_REQUIRED' } sin consentimiento vigente de la version actual; { code: 'ENROLLMENT_LIMIT' } con maxEnrollments activas; { code: 'ENROLLMENT_CONFLICT' } dos subidas simultaneas de la misma pose; { code: 'FRONT_REQUIRED' } se sube otra pose sin una pose front activa",
+        "429": "rate limit (30 por 10 minutos por usuario); { code: 'FACE_IN_PROGRESS', retryAfterSeconds } ya hay una foto de esa persona en analisis; { code: 'FACE_BUSY', retryAfterSeconds } el servicio de rostro esta saturado (reintentable)",
+        "503": "{ code: 'FACE_UNAVAILABLE' } con el interruptor apagado, sin WORKER_MANAGER_URL, o si el servidor de vision responde 503, 401/403, agota el timeout o contesta algo que no cumple el contrato"
+      },
+      "privacy": "La foto original NUNCA se persiste: solo el vector (bytea 2048 bytes) y el recorte alineado 112x112 en R2.",
+      "audit": "module BIOMETRICS, action FACE_ENROLL, entityType FaceEnrollment (los rechazos 422 no se auditan uno a uno; una rafaga deja FACE_ENROLL_REJECTED_BURST)"
+    },
+    "deleteEnrollment": {
+      "method": "DELETE", "path": "/biometrics/me/enrollments/:id", "permission": "biometrics.manage-own", "rateLimit": "biometrics-state",
+      "success": "200 + state",
+      "errors": { "404": "la pose no es suya, no existe o ya no esta activa" },
+      "behaviour": "Purga el vector y el recorte de esa pose. Funciona con el interruptor apagado.",
+      "audit": "module BIOMETRICS, action FACE_DELETE, entityType FaceEnrollment"
+    },
+    "image": {
+      "method": "GET", "path": "/biometrics/me/enrollments/:id/image", "permission": "biometrics.manage-own", "rateLimit": "biometrics-image-read",
+      "success": "200 image/jpeg (recorte alineado 112x112), Cache-Control: private, no-store",
+      "errors": { "404": "ajeno, purgado o inexistente" },
+      "audit": "module BIOMETRICS, action READ, entityType FaceEnrollment"
+    },
+    "adminList": {
+      "method": "GET", "path": "/biometrics/users", "permission": "biometrics.manage", "rateLimit": "biometrics-admin",
+      "query": { "page": "int >= 1 (default 1)", "limit": "int 1..100 (default 25)" },
+      "response": "{ items: [{ userId, name, consentGrantedAt, activePoses: number, enrolled: boolean }], total, page, limit }. Solo personas con consentimiento vigente, acotado al condominio del actor (super-admin: todos). Sin imagenes ni vectores.",
+      "audit": "module BIOMETRICS, action READ, entityType BiometricConsent (la consulta del listado queda registrada)"
+    },
+    "adminRevoke": {
+      "method": "DELETE", "path": "/biometrics/users/:userId/consent", "permission": "biometrics.manage", "rateLimit": "biometrics-admin",
+      "body": { "reason": "string? (max 300; queda en la auditoria)" },
+      "success": "200 { userId, revoked: boolean, purgedEnrollments: number }",
+      "errors": { "404": "la persona no tiene biometria en el condominio del actor (no se revela si existe en otro)" },
+      "behaviour": "Revoca y purga a pedido de la persona EN EL CONDOMINIO del actor (revokeReason admin_on_request, revokedById = el administrador; el consentimiento de otro condominio no se toca; el super-administrador, sin condominio, alcanza todos). Idempotente. Funciona con el interruptor apagado.",
+      "audit": "module BIOMETRICS, action CONSENT_REVOKE, entityType BiometricConsent, con el actor administrador"
+    }
+  },
+  "permissions": {
+    "biometrics.manage-own": "Residente, Administrador, Desarrollador (el Administrador y el Desarrollador asignan el rol Residente: RoleAssignmentPolicy exige que el actor tenga todos sus permisos). El Super Administrador recibe todos.",
+    "biometrics.manage": "Administrador (y Super Administrador)."
+  },
+  "rateLimits": {
+    "biometrics-enroll": { "limit": 30, "windowMinutes": 10, "per": "usuario" },
+    "biometrics-state": { "limit": 60, "windowMinutes": 1, "per": "usuario" },
+    "biometrics-image-read": { "limit": 120, "windowMinutes": 1, "per": "usuario" },
+    "biometrics-admin": { "limit": 60, "windowMinutes": 1, "per": "usuario" }
+  },
+  "audit": {
+    "module": "BIOMETRICS",
+    "actions": ["CONSENT_GRANT", "CONSENT_REVOKE", "FACE_ENROLL", "FACE_DELETE", "FACE_ENROLL_REJECTED_BURST", "READ"],
+    "never": "Nunca se guarda el vector, la clave del objeto ni ninguna imagen. Los consentimientos auditan { id, organizationId, userId, textVersion, adultDeclared, grantedAt, revokedAt, revokedById, revokeReason } (sin ip ni userAgent). Los handlers solo pueden omitir su auditoria si declaran @Auditable({ allowSkip: true })."
+  },
+  "config": {
+    "description": "Ninguna es obligatoria (ni en produccion). deploy/docker-compose.prod.yml las pasa con default.",
+    "env": {
+      "FACE_ENROLLMENT_ENABLED": "boolean, default false. Interruptor global: apagado => GET /biometrics/me responde enabled:false y las escrituras (consentimiento y subida) 503; revocar y purgar siempre funcionan.",
+      "WORKER_FACE_TIMEOUT_MS": "entero 1000..120000, default 30000. Timeout de POST /face/analyze (debe superar el presupuesto de la peticion del manager). El backend no sigue redirecciones ni usa proxy de entorno hacia el manager.",
+      "FACE_ANALYSIS_MAX_CONCURRENT": "entero 1..32, default 2. Analisis de rostro simultaneos hacia el manager por proceso del backend; el resto recibe 429 FACE_BUSY.",
+      "RETENTION_BIOMETRICS_INACTIVE_DAYS": "entero 1..1825, default 365. Dias sin actividad (sesion viva, nueva toma o consentimiento) tras los que se revoca (revokeReason inactive) y purga la biometria. No hay una columna fiable de ultimo acceso (better-auth borra las sesiones al vencer): sin sesion viva ni tomas nuevas el rostro caduca ese plazo despues de consentirlo.",
+      "WORKER_MANAGER_URL": "ya existente: sin ella el analisis responde 503 FACE_UNAVAILABLE.",
+      "WORKER_MANAGER_SECRET": "ya existente: Bearer del manager."
+    }
+  },
+  "managerChannel": {
+    "description": "Canal del backend al manager de vision (lpr/). El backend NUNCA confia en la forma de la respuesta: la valida en tiempo de ejecucion.",
+    "request": {
+      "method": "POST",
+      "url": "{WORKER_MANAGER_URL}/face/analyze",
+      "headers": { "Authorization": "Bearer {WORKER_MANAGER_SECRET}", "Content-Type": "application/json" },
+      "body": { "image_b64": "JPEG en base64 (sin prefijo data:)", "expected_pose": "front | left | right | down | up" }
+    },
+    "response200": {
+      "accepted": "boolean",
+      "reason": "null | no_face | multiple_faces | face_too_small | blurry | wrong_pose | low_quality (obligatorio y conocido cuando accepted es false)",
+      "expected_pose": "pose",
+      "detected_pose": "string | null",
+      "yaw": "number | null",
+      "pitch": "number | null",
+      "face_px": "number | null",
+      "quality": "number | null (obligatorio, finito, cuando accepted es true)",
+      "embedding_b64": "string | null; accepted:true exige base64 de EXACTAMENTE 2048 bytes (512 float32 LE), valores finitos y norma ~1",
+      "aligned_jpeg_b64": "string | null; accepted:true exige un JPEG (firma) de hasta 64 KB",
+      "model": "string (1..64)"
+    },
+    "errors": {
+      "400": "imagen invalida => el backend responde 400 al cliente",
+      "413": "imagen demasiado grande => el backend responde 400 al cliente",
+      "401/403": "secreto invalido => el backend responde 503 FACE_UNAVAILABLE",
+      "429": "{ detail: 'face analysis busy' } => el backend responde 429 FACE_BUSY (reintentable)",
+      "503": "modelos no disponibles => el backend responde 503 FACE_UNAVAILABLE; un 503 cuyo detail contiene 'busy' (espera vencida en el manager) => 429 FACE_BUSY",
+      "timeout/red/respuesta mal formada": "503 FACE_UNAVAILABLE"
+    },
+    "logging": "El backend nunca registra la imagen, el vector ni el recorte (ni en logs ni en system_logs)."
+  },
+  "storage": {
+    "key": "users/{userId}/face/{uuid}.jpg (contracts/media-storage.json -> objectKeys.faceEnrollment). Va bajo users/ a proposito: el prefijo org/ tiene borrado automatico a los 120 dias.",
+    "read": "GET /biometrics/me/enrollments/:id/image"
+  },
+  "dataModel": {
+    "biometric_consents": "id, organizationId, userId (FK user ON DELETE CASCADE), textVersion, textSha256, adultDeclared, ageAtGrant (int | null), ip, userAgent, grantedAt, revokedAt (null = vigente), revokedById (FK user SET NULL; null si lo revoco la propia persona o el sistema), revokeReason (enum), rejectedCount, rejectedWindowStartedAt, lastRejectedAt, createdAt, updatedAt. UNIQUE parcial: un solo consentimiento vigente por usuario Y condominio. Las filas nunca se borran.",
+    "face_enrollments": "id, organizationId, userId, consentId (FK ON DELETE RESTRICT), pose, embedding (bytea 2048 | NULL al purgar), model, photoKey (clave R2 | NULL al purgar), quality, source, createdAt, deletedAt (baja logica), purgedAt (vector Y objeto R2 ya borrados). UNIQUE parcial: una pose activa por usuario, condominio y pose.",
+    "hardRule": "No puede existir una pose activa (deletedAt NULL) sin un consentimiento vigente de la misma persona Y el mismo condominio: lo exige el servicio y la base (trigger; ademas exige vector de 2048 bytes y recorte en toda pose activa y rechaza revocar un consentimiento con poses activas).",
+    "orphans": "Al purgar a una persona (revocar, deshabilitar, anonimizar, suprimir, edad < 18, inactividad) tambien se listan y borran los objetos de users/{userId}/face/ que ninguna fila referencia (recortes subidos a R2 cuya fila nunca se inserto).",
+    "purge": "Purgar = embedding y photoKey en NULL, objeto borrado en R2, deletedAt y purgedAt fijados; la fila queda como rastro. El vector se anula en la misma transaccion que la baja; el objeto de R2 se borra al confirmar y, si falla, la fila conserva photoKey y el barrido de retencion `faceEnrollmentsPurge` (tecnico: corre aunque RETENTION_ENABLED sea false) lo reintenta."
+  },
+  "privacyHooks": {
+    "underage": "Si la edad de la cuenta pasa a menos de 18 (POST /auth/profile o edicion por administracion) se revoca el consentimiento (underage) y se purgan las poses en la misma transaccion que guarda la edad.",
+    "inactivity": "Barrido de retencion biometricsInactive (RETENTION_BIOMETRICS_INACTIVE_DAYS): revoca (inactive) y purga.",
+    "disableAccount": "UsersService.disable revoca el consentimiento (account_disabled) y purga las poses en la misma transaccion de la baja.",
+    "anonymizeAccount": "UsersService.anonymizeDisabledUser lo repite (erasure, idempotente).",
+    "erasureByRut": "POST /privacy/erasure por RUT revoca y purga las cuentas del condominio con ese RUT (erasure). La respuesta suma anonymized.biometricConsents y deleted.biometricPoses.",
+    "dataExport": "GET /auth/me/data-export (formatVersion 4) suma `biometrics: { consents: [{ textVersion, grantedAt, revokedAt, revokeReason }], enrollments: [{ pose, createdAt, quality }] }`. Sin vectores, imagenes ni claves.",
+    "textVersionChange": "Si cambia la version del texto, consent.current pasa a false y enrolled a false hasta que la persona acepte de nuevo; no se purga nada automaticamente. Al aceptar la version nueva las poses activas pasan al consentimiento nuevo."
+  }
+}

@@ -2,6 +2,7 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   type S3Client,
 } from '@aws-sdk/client-s3';
@@ -127,6 +128,35 @@ describe('R2StorageDriver (cliente S3 simulado)', () => {
 
     expect(result.deleted.sort()).toEqual(['k1', 'k3']);
     expect(result.failed).toEqual(['k2']);
+  });
+
+  it('listKeys: ListObjectsV2 con el prefijo, sigue la paginación y falla como StorageUnavailableError', async () => {
+    send
+      .mockResolvedValueOnce({
+        Contents: [{ Key: 'users/u/face/a.jpg' }],
+        IsTruncated: true,
+        NextContinuationToken: 'tok',
+      })
+      .mockResolvedValueOnce({ Contents: [{ Key: 'users/u/face/b.jpg' }] });
+
+    await expect(driver.listKeys('users/u/face/')).resolves.toEqual([
+      'users/u/face/a.jpg',
+      'users/u/face/b.jpg',
+    ]);
+    const first = callArgs(0)[0] as ListObjectsV2Command;
+    expect(first).toBeInstanceOf(ListObjectsV2Command);
+    expect(first.input).toMatchObject({
+      Bucket: 'bucket-privado',
+      Prefix: 'users/u/face/',
+    });
+    expect((callArgs(1)[0] as ListObjectsV2Command).input).toMatchObject({
+      ContinuationToken: 'tok',
+    });
+
+    send.mockRejectedValue(httpError('InternalError', 500));
+    await expect(driver.listKeys('users/u/face/')).rejects.toBeInstanceOf(
+      StorageUnavailableError,
+    );
   });
 
   it('exists: Head; 404 = false', async () => {

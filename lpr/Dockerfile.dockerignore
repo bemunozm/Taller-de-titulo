@@ -20,6 +20,10 @@ lpr/frames
 **/*.avi
 **/*.mov
 lpr/**/replay-*.json
+# Salidas de `face_replay` (rostros recortados = datos personales, trazas, resumen)
+lpr/**/faces/
+lpr/**/tracks.jsonl
+lpr/**/summary.txt
 
 # Modelos: se descargan al construir (con sha256), no se copian del equipo
 **/*.pt

@@ -42,6 +42,7 @@ import { TenantModule } from './common/tenant/tenant.module';
 import { OnboardingModule } from './onboarding/onboarding.module';
 import { AgentModule } from './agent/agent.module';
 import { PrivacyModule } from './privacy/privacy.module';
+import { BiometricsModule } from './biometrics/biometrics.module';
 import { StorageModule } from './storage/storage.module';
 import { MediaBackfillModule } from './media-backfill/media-backfill.module';
 
@@ -116,6 +117,8 @@ import { MediaBackfillModule } from './media-backfill/media-backfill.module';
     AgentModule,
     // Fase 4 · P7.R: retención diaria y supresión (Ley 21.719).
     PrivacyModule,
+    // Consentimiento biométrico y enrolamiento del rostro del residente.
+    BiometricsModule,
     // Cloudflare R2: TODAS las imágenes del sistema (contracts/media-storage.json).
     StorageModule,
     // Traspaso temporal de las imágenes legacy (BD/Cloudinary) a R2; se elimina con las columnas legacy.

@@ -46,6 +46,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       householdInvitationsApproved: 'RETENTION_INVITATIONS_APPROVED_DAYS',
       notifications: 'RETENTION_NOTIFICATIONS_DAYS',
       pushDevices: null,
+      faceEnrollmentsPurge: null,
       pendingActions: 'RETENTION_PENDING_ACTIONS_DAYS',
       auditLogs: 'RETENTION_AUDIT_DAYS',
       systemLogs: 'RETENTION_SYSTEM_LOGS_DAYS',
@@ -70,6 +71,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       householdInvitationsApproved: 'anonymize',
       notifications: 'delete',
       pushDevices: 'delete',
+      faceEnrollmentsPurge: 'purge-images',
       pendingActions: 'delete',
       auditLogs: 'delete',
       systemLogs: 'delete',
@@ -86,6 +88,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       ),
     ).toEqual([
       'pushDevices',
+      'faceEnrollmentsPurge',
       'systemLogs',
       'authSessions',
       'authVerifications',
@@ -333,7 +336,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
   });
 
   describe('categorías con imagen en R2 (mediaKeyColumn)', () => {
-    it('solo anomalías y pasos (imágenes y filas) llevan la columna de la clave', () => {
+    it('solo anomalías, pasos (imágenes y filas) y los recortes biométricos dados de baja llevan la columna de la clave', () => {
       expect(
         SET_BASED_SWEEPS.filter((s) => s.mediaKeyColumn).map((s) => s.category),
       ).toEqual([
@@ -341,7 +344,29 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
         'pedestrianPassageImages',
         'anomalies',
         'pedestrianPassages',
+        'faceEnrollmentsPurge',
       ]);
+    });
+
+    it('faceEnrollmentsPurge: solo poses ya dadas de baja con su recorte, técnica y sin plazo; vacía la clave y fija purgedAt', () => {
+      const face = sweep('faceEnrollmentsPurge');
+      expect(face.kind).toBe('technical');
+      expect(face.period).toBeNull();
+      expect(face.table).toBe('face_enrollments');
+      expect(face.where).toContain('"deletedAt" IS NOT NULL');
+      expect(face.where).toContain('"photoKey" IS NOT NULL');
+      expect(face.set).toBe('"photoKey" = NULL, "purgedAt" = now()');
+      // El vector se anula al dar de baja: el barrido NO lo toca ni lo necesita.
+      expect(face.set).not.toContain('embedding');
+      const { sql, params } = mediaApplyStatement(face, [
+        { id: 'e1', mediaKey: 'users/u/face/e1.jpg' },
+      ]);
+      expect(sql).toContain(
+        'UPDATE "face_enrollments" t SET "photoKey" = NULL',
+      );
+      // Condicionado a la clave leída: si cambió entretanto, la fila no se toca.
+      expect(sql).toContain('t."photoKey" IS NOT DISTINCT FROM k."rowKey"');
+      expect(params).toEqual([['e1'], ['users/u/face/e1.jpg']]);
     });
 
     it('el lote lee id + clave, excluye lo que falló y respeta el orden y el LIMIT', () => {

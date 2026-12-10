@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import os
 import re
+import asyncio
 import sys
 import time
 import hmac
+import json
 import secrets
 import threading
 import subprocess
@@ -14,6 +16,7 @@ from typing import Dict, Iterable, Optional
 import requests
 
 from fastapi import FastAPI, HTTPException, Request, status, Depends
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from lpr.mode_host import (
     CONTROL_TOKEN_ENV, CONTROL_TOKEN_HEADER, OMP_ENV_DEFAULTS, THREAD_ENV_VARS, MODES as HOST_MODES,
@@ -479,6 +482,150 @@ def get_status(auth: bool = Depends(_check_secret)):
         return _camera_views()
 
 
+# --- Enrolamiento facial: POST /face/analyze -------------------------------------------------
+# Servicio con candado PROPIO (no `_LOCK`): un analisis lento no bloquea register-camera/status.
+# El manager no importa cv2/onnx al arrancar: todo `lpr.face.enroll_*` se importa al primer uso.
+_ENROLL_SERVICE = None
+_ENROLL_GATE = None
+_ENROLL_SERVICE_INIT_LOCK = threading.Lock()
+
+
+def _get_enroll_service():
+    global _ENROLL_SERVICE
+    with _ENROLL_SERVICE_INIT_LOCK:
+        if _ENROLL_SERVICE is None:
+            from lpr.face.enroll_service import build_default_service
+            _ENROLL_SERVICE = build_default_service()
+        return _ENROLL_SERVICE
+
+
+def _enroll_model_id() -> str:
+    from lpr.face.enroll_service import model_id
+    return model_id(settings.LPR_FACE_DETECTOR_FILE, settings.LPR_FACE_EMBEDDER_FILE)
+
+
+async def _read_limited_body(request: Request, limit: int) -> bytes:
+    declared = request.headers.get('content-length')
+    if declared and declared.isdigit() and int(declared) > limit:
+        raise HTTPException(status_code=413, detail='body too large')
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail='body too large')
+        chunks.append(chunk)
+    return b''.join(chunks)
+
+
+def _get_enroll_gate():
+    global _ENROLL_GATE
+    with _ENROLL_SERVICE_INIT_LOCK:
+        if _ENROLL_GATE is None:
+            from lpr.face.enroll_admission import AdmissionGate
+            _ENROLL_GATE = AdmissionGate(int(settings.LPR_FACE_ENROLL_MAX_CONCURRENT),
+                                         int(settings.LPR_FACE_ENROLL_MAX_QUEUE))
+        return _ENROLL_GATE
+
+
+def _run_enroll_analysis(raw_jpeg: bytes, expected_pose: str, gate, deadline: float):
+    """Wait for a turn, decode + analyse + build the answer (blocking: runs in the thread pool).
+
+    Owns the admission slot (taken by the endpoint): it is given back here, when the work really ends,
+    even if the HTTP answer (503 on the request budget) was already sent. The image is decoded INSIDE
+    the turn, so the number of decoded images alive is bounded by the gate's capacity."""
+    from lpr.face.enroll_request import EnrollRequestError, build_response, decode_image
+    from lpr.face.enroll_service import EnrollmentTimeout, EnrollmentUnavailable
+    started = time.monotonic()
+    wait = max(0.0, min(float(settings.LPR_FACE_ENROLL_WAIT_SECONDS), deadline - started))
+    try:
+        if not gate.acquire_turn(wait):
+            raise HTTPException(status_code=503, detail='face analysis timed out')
+        try:
+            if time.monotonic() >= deadline:
+                # The turn came after the request expired: drop it without decoding or analysing.
+                raise HTTPException(status_code=503, detail='face analysis timed out')
+            image = decode_image(raw_jpeg)
+            result = _get_enroll_service().analyze(
+                image, expected_pose, lock_timeout=float(settings.LPR_FACE_ENROLL_WAIT_SECONDS), deadline=deadline)
+            body = build_response(result, _enroll_model_id())
+        finally:
+            gate.release_turn()
+    except EnrollRequestError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+    except EnrollmentTimeout:
+        raise HTTPException(status_code=503, detail='face analysis timed out')
+    except EnrollmentUnavailable:
+        raise HTTPException(status_code=503, detail='face models unavailable')
+    finally:
+        gate.leave()
+    # One line per request; never the image, the vector or the crop.
+    logger.info('[FACE-ENROLL] expected=%s accepted=%s reason=%s detected=%s ms=%d', expected_pose,
+                result.accepted, result.reason, result.detected_pose, int((time.monotonic() - started) * 1000))
+    return body
+
+
+async def _discard_body(request: Request, limit: int) -> None:
+    """Consume (without keeping or parsing) what the client is still sending, so a refusal reaches it
+    as an HTTP answer and not as a connection reset. Bounded by `limit`."""
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            break
+
+
+def _log_enroll_job_failure(task) -> None:
+    # The HTTP answer may already be gone (request budget): nothing else would read this outcome.
+    if not task.cancelled() and task.exception() is not None and not isinstance(task.exception(), HTTPException):
+        logger.error('[FACE-ENROLL] analysis failed after its request ended', exc_info=task.exception())
+
+
+@APP.post('/face/analyze')
+async def face_analyze(request: Request, auth: bool = Depends(_check_secret)):
+    """Contract: 200 analysis | 400 invalid body/image | 413 too large | 429 `face analysis busy` (no room,
+    retry later) | 503 `face analysis timed out` (waited too long / request budget) or
+    `face models unavailable` | 500. The request budget (`LPR_FACE_ENROLL_REQUEST_BUDGET_SECONDS`) runs
+    from the arrival of the request; the backend's own timeout must be longer."""
+    from lpr.face.enroll_request import EnrollRequestError, check_dimensions, max_body_bytes, parse_payload
+    deadline = time.monotonic() + float(settings.LPR_FACE_ENROLL_REQUEST_BUDGET_SECONDS)
+    max_image = int(settings.LPR_FACE_ENROLL_MAX_IMAGE_BYTES)
+    limit = max_body_bytes(max_image)
+    gate = _get_enroll_gate()
+    if not gate.try_admit():
+        await _discard_body(request, limit)
+        raise HTTPException(status_code=429, detail='face analysis busy')
+    handed_off = False
+    try:
+        body = await _read_limited_body(request, limit)
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail='body must be valid JSON')
+        try:
+            expected_pose, raw_jpeg = parse_payload(payload, max_image)
+            check_dimensions(raw_jpeg)
+        except EnrollRequestError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail)
+        del body, payload
+        job = asyncio.ensure_future(run_in_threadpool(_run_enroll_analysis, raw_jpeg, expected_pose, gate, deadline))
+        handed_off = True                   # the job gives the slot back, whatever happens to this request
+    finally:
+        if not handed_off:
+            gate.leave()
+    job.add_done_callback(_log_enroll_job_failure)
+    try:
+        # shield: on timeout the work (e.g. a model load) is NOT cancelled, it finishes for the next request.
+        return await asyncio.wait_for(asyncio.shield(job), timeout=max(0.0, deadline - time.monotonic()))
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail='face analysis timed out')
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception('[FACE-ENROLL] analysis failed')
+        raise HTTPException(status_code=500, detail='face analysis failed')
+
+
 @APP.get('/')
 def index():
     return {'ok': True}
@@ -740,6 +887,8 @@ def _stop_background_threads():
     if _LEGACY_CLEANUP_THREAD is not None:
         _LEGACY_CLEANUP_THREAD.join(timeout=5)
     _terminate_all_children()
+    if _ENROLL_SERVICE is not None:
+        _ENROLL_SERVICE.close()
 
 
 def _backend_auth_headers() -> Dict[str, str]:

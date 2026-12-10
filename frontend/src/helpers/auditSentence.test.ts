@@ -27,6 +27,22 @@ const CATALOG: Case[] = [
     { module: 'PRIVACY', action: 'RETENTION_SWEEP', entityType: 'RetentionRun', entityLabel: null, ...NO_ACTOR, description: 'Barrido de retención de datos personales' },
     'El sistema ejecutó la limpieza de datos por plazo de conservación',
   ],
+  ['BIOMETRICS CONSENT_GRANT', { module: 'BIOMETRICS', action: 'CONSENT_GRANT', entityType: 'BiometricConsent', entityLabel: null }, 'Carla Rojas autorizó el reconocimiento en el acceso'],
+  [
+    'BIOMETRICS CONSENT_REVOKE (propia)',
+    { module: 'BIOMETRICS', action: 'CONSENT_REVOKE', entityType: 'BiometricConsent', entityLabel: null, newValue: { revokeReason: 'self' } },
+    'Carla Rojas revocó su autorización de reconocimiento en el acceso',
+  ],
+  [
+    'BIOMETRICS CONSENT_REVOKE (a pedido, por la administración)',
+    { module: 'BIOMETRICS', action: 'CONSENT_REVOKE', entityType: 'BiometricConsent', entityLabel: null, newValue: { revokeReason: 'admin_on_request' } },
+    'Carla Rojas revocó, a pedido de la persona, su autorización de reconocimiento en el acceso',
+  ],
+  ['BIOMETRICS FACE_ENROLL', { module: 'BIOMETRICS', action: 'FACE_ENROLL', entityType: 'FaceEnrollment', entityLabel: null, newValue: { pose: 'left' } }, 'Carla Rojas registró una toma de su rostro'],
+  ['BIOMETRICS FACE_DELETE', { module: 'BIOMETRICS', action: 'FACE_DELETE', entityType: 'FaceEnrollment', entityLabel: null, oldValue: { pose: 'front' } }, 'Carla Rojas borró una toma de su rostro'],
+  ['BIOMETRICS FACE_ENROLL_REJECTED_BURST', { module: 'BIOMETRICS', action: 'FACE_ENROLL_REJECTED_BURST', entityType: 'FaceEnrollment', entityLabel: null }, 'Carla Rojas acumuló muchos intentos rechazados al registrar su rostro'],
+  ['BIOMETRICS READ (listado)', { module: 'BIOMETRICS', action: 'READ', entityType: 'BiometricConsent', entityLabel: null }, 'Carla Rojas consultó la lista de personas con reconocimiento en el acceso'],
+  ['BIOMETRICS READ (recorte)', { module: 'BIOMETRICS', action: 'READ', entityType: 'FaceEnrollment', entityLabel: null }, 'Carla Rojas consultó el recorte de una de sus tomas'],
   ['USERS CREATE', { module: 'USERS', action: 'CREATE', entityType: 'User', entityLabel: null }, 'Carla Rojas creó una cuenta'],
   ['USERS UPDATE perfil', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Usuario actualizó su perfil' }, 'Carla Rojas actualizó su perfil'],
   ['USERS UPDATE foto', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Usuario actualizó su foto de perfil' }, 'Carla Rojas cambió su foto de perfil'],
@@ -327,6 +343,49 @@ describe('buildAuditSentence', () => {
       expect(isFailedLog({ description: 'Cámara eliminada del sistema', metadata: { statusCode: 403 } })).toBe(true)
       expect(isFailedLog({ description: 'Cámara eliminada del sistema', metadata: { statusCode: 200 } })).toBe(false)
     })
+  })
+})
+
+describe('registro del rostro', () => {
+  it('la toma dice la pose en la segunda línea, sin imágenes ni nombres', () => {
+    const enroll = buildAuditSentence(makeAuditRow({ module: 'BIOMETRICS', action: 'FACE_ENROLL', entityType: 'FaceEnrollment', entityLabel: null, newValue: { pose: 'left' } }))
+    expect(enroll.detail).toBe('Toma hacia la izquierda')
+    const remove = buildAuditSentence(makeAuditRow({ module: 'BIOMETRICS', action: 'FACE_DELETE', entityType: 'FaceEnrollment', entityLabel: null, oldValue: { pose: 'bogus' } }))
+    expect(remove.detail).toBeNull()
+  })
+
+  it('la revocación a pedido se distingue de la propia solo por el motivo guardado', () => {
+    const base = { module: 'BIOMETRICS', action: 'CONSENT_REVOKE', entityType: 'BiometricConsent', entityLabel: null } as const
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { revokeReason: 'admin_on_request' } })).plain).toContain('a pedido de la persona')
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { revokeReason: 'self' } })).plain).not.toContain('a pedido')
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: null })).plain).not.toContain('a pedido')
+  })
+
+  it.each([
+    ['underage', 'la edad registrada de la cuenta pasó a ser menor de 18 años'],
+    ['inactive', 'por inactividad'],
+    ['account_disabled', 'se deshabilitó la cuenta'],
+    ['erasure', 'supresión de datos'],
+  ])('la revocación automática (%s), sin actor, la hace el sistema y no nombra a nadie', (revokeReason, fragment) => {
+    const row = makeAuditRow({ module: 'BIOMETRICS', action: 'CONSENT_REVOKE', entityType: 'BiometricConsent', entityLabel: null, user: null, newValue: { revokeReason } })
+    const sentence = buildAuditSentence(row)
+    expect(sentence.plain).toMatch(/^Se revocó automáticamente/)
+    expect(sentence.plain).toContain(fragment)
+    expect(sentence.detail).toBe('Se borraron todas sus tomas')
+  })
+
+  it('un cambio de versión del texto no se cuenta como una revocación', () => {
+    const row = makeAuditRow({ module: 'BIOMETRICS', action: 'CONSENT_REVOKE', entityType: 'BiometricConsent', entityLabel: null, newValue: { revokeReason: 'text_changed' } })
+    expect(buildAuditSentence(row).plain).toBe('Carla Rojas aceptó la versión actualizada de la autorización de reconocimiento en el acceso')
+  })
+
+  it('una revocación que falló dice que se intentó', () => {
+    const row = makeAuditRow({ module: 'BIOMETRICS', action: 'CONSENT_REVOKE', entityType: 'BiometricConsent', entityLabel: null, description: 'x - FAILED: boom' })
+    expect(buildAuditSentence(row).plain).toBe('Carla Rojas intentó revocar su autorización de reconocimiento en el acceso')
+  })
+
+  it('el área se llama "Reconocimiento facial"', () => {
+    expect(rowAreaLabel({ module: 'BIOMETRICS', action: 'FACE_ENROLL', entityType: 'FaceEnrollment' })).toBe('Reconocimiento facial')
   })
 })
 
