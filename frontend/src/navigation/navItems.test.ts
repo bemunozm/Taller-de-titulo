@@ -43,6 +43,16 @@ describe('visibleNavItems', () => {
     expect(ids(items)).toEqual(['home', 'visits', 'vehicles'])
   })
 
+  it('residente del seed (con familia y permisos de cámaras): Inicio a /resident y Cámaras como entrada aparte', () => {
+    const resident = {
+      ...accessUser('Residente', ['cameras.read', 'cameras.view-stream', 'streams.read', 'visits.read', 'vehicles.read']),
+    }
+    const items = visibleNavItems(resident)
+
+    expect(items[0]).toMatchObject({ id: 'home', label: 'Inicio', to: '/resident' })
+    expect(ids(items)).toEqual(['home', 'cameras', 'visits', 'vehicles'])
+  })
+
   it('Trazabilidad y Familias exigen permiso Y rol, como su ProtectedRoute', () => {
     expect(ids(visibleNavItems(accessUser('Residente', ['visits.read', 'detections.read', 'families.read'])))).toEqual([
       'home',

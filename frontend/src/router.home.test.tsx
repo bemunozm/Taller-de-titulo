@@ -23,8 +23,8 @@ vi.mock('@/lib/axios', () => ({
 
 // Paneles y piezas globales con efectos propios (sockets, polling): aquí solo importa a dónde se llega.
 vi.mock('./views/LandingPage', () => ({ default: () => <h1>Landing pública</h1> }))
-vi.mock('./views/DashboardView', () => ({ default: () => <h1>Panel admin</h1> }))
-vi.mock('./views/ResidentDashboardView', () => ({ default: () => <h1>Panel residente</h1> }))
+vi.mock('./views/DashboardView', () => ({ DashboardView: () => <h1>Panel admin</h1> }))
+vi.mock('./views/ResidentDashboardView', () => ({ ResidentDashboardView: () => <h1>Panel residente</h1> }))
 vi.mock('./views/CamerasView', () => ({ default: () => <h1>Cámaras</h1> }))
 vi.mock('./components/RealtimeConnection', () => ({ RealtimeConnection: () => null }))
 vi.mock('./components/GlobalApprovalDialogs', () => ({ GlobalApprovalDialogs: () => null }))
@@ -32,9 +32,10 @@ vi.mock('./components/NotificationBell', () => ({ NotificationBell: () => null }
 vi.mock('./components/GlobalSecurityNotifications', () => ({ GlobalSecurityNotifications: () => null }))
 vi.mock('@/components/GlobalSecurityNotifications', () => ({ GlobalSecurityNotifications: () => null }))
 
-function sessionUser(...permissions: string[]) {
+function sessionUser(permissions: string[], withFamily = false) {
   const now = new Date().toISOString()
   return {
+    ...(withFamily ? { family: { id: '44444444-4444-4444-8444-444444444444', name: 'Casa 22', createdAt: now, updatedAt: now, active: true } } : {}),
     id: '11111111-1111-4111-8111-111111111111',
     rut: null,
     name: 'Ana',
@@ -61,8 +62,12 @@ function sessionUser(...permissions: string[]) {
 }
 
 function signIn(...permissions: string[]) {
+  signInWith(permissions, false)
+}
+
+function signInWith(permissions: string[], withFamily: boolean) {
   axiosMock.api.mockImplementation(async (url: string) => {
-    if (url === '/auth/user') return { data: sessionUser(...permissions) }
+    if (url === '/auth/user') return { data: sessionUser(permissions, withFamily) }
     throw httpError(404)
   })
 }
@@ -113,8 +118,16 @@ describe('Router: Inicio / logo / raíz llevan al panel del usuario', () => {
     expect(screen.getByRole('heading', { name: 'Panel residente' })).toBeInTheDocument()
   })
 
+  it('con sesión de Residente del seed (permisos de cámaras, sin vista de todo), "/" redirige a /resident, con o sin familia', async () => {
+    signInWith(['cameras.read', 'cameras.view-stream', 'streams.read', 'visits.read', 'vehicles.read'], false)
+    renderAt('/')
+
+    expect(await screen.findByRole('heading', { name: 'Panel residente' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/resident')
+  })
+
   it('con sesión de Conserje, "/" redirige a /cameras', async () => {
-    signIn('cameras.read', 'visits.read')
+    signIn('condominium.view-all', 'cameras.read', 'visits.read')
     renderAt('/')
 
     expect(await screen.findByRole('heading', { name: 'Cámaras' })).toBeInTheDocument()
@@ -142,6 +155,21 @@ describe('Router: Inicio / logo / raíz llevan al panel del usuario', () => {
       expect(logo).toHaveAttribute('href', '/dashboard')
     }
     expect(document.querySelector('a[href="/"]')).toBeNull()
+  })
+
+  it('el Residente del seed ve "Inicio" (a /resident) y "Cámaras" como entradas separadas del menú', async () => {
+    signInWith(['cameras.read', 'cameras.view-stream', 'streams.read', 'visits.read', 'vehicles.read'], true)
+    renderAt('/my-profile')
+
+    await waitFor(() => {
+      for (const link of screen.getAllByRole('link', { name: 'Inicio' })) {
+        expect(link).toHaveAttribute('href', '/resident')
+      }
+      expect(screen.getAllByRole('link', { name: 'Cámaras' }).length).toBeGreaterThan(0)
+      for (const link of screen.getAllByRole('link', { name: 'Cámaras' })) {
+        expect(link).toHaveAttribute('href', '/cameras')
+      }
+    })
   })
 
   it('"Inicio" de un Residente apunta a /resident', async () => {
