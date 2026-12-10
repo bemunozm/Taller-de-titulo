@@ -111,6 +111,17 @@ describe('Ciclo de vida de las cuentas', () => {
       );
     });
 
+    it('el enlace de activación apunta a /auth/new-password con intent=activate (la recuperación no lo lleva)', async () => {
+      await service.sendActivationEmail({ id: 'u-1', email: 'a@x.cl' });
+
+      expect(requestPasswordReset).toHaveBeenCalledWith({
+        body: {
+          email: 'a@x.cl',
+          redirectTo: 'http://localhost:5173/auth/new-password?intent=activate',
+        },
+      });
+    });
+
     it('fallo de better-auth: false (no lanza) y no guarda la fecha', async () => {
       requestPasswordReset.mockRejectedValue(new Error('smtp'));
       await expect(

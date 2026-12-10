@@ -28,6 +28,7 @@ import {
   PENDING_RUT_UNIQUE_INDEX,
 } from './entities/household-invitation.entity';
 import {
+  countHouseholdOccupancies,
   countHouseholdOccupancy,
   isLockNotAvailable,
   type LockedHousehold,
@@ -114,8 +115,23 @@ export interface InvitationAdminView {
   createdUserId: string | null;
 }
 
+/** Ocupación del hogar de la solicitud frente a su tope (el mismo cálculo que `GET /families/mine`). */
+export interface InvitationHouseholdOccupancy {
+  /** Miembros vigentes (activos + pendientes de activación) + solicitudes pendientes. */
+  currentMembers: number;
+  maxMembers: number;
+  /** Solicitudes `pending` del hogar. */
+  pendingInvitations: number;
+}
+
+/** Fila de `GET /families/invitations`: la vista de administración más la ocupación del hogar. */
+export interface InvitationAdminListItem extends InvitationAdminView {
+  /** `null` si la familia ya no existe (eliminada). */
+  household: InvitationHouseholdOccupancy | null;
+}
+
 export interface InvitationListResult {
-  items: InvitationAdminView[];
+  items: InvitationAdminListItem[];
   total: number;
   page: number;
   limit: number;
@@ -314,8 +330,29 @@ export class HouseholdInvitationsService {
         [...params, limit, offset],
       ),
     );
+    const liveFamilyIds = rows
+      .map(liveFamilyIdOf)
+      .filter((id): id is string => id !== null);
+    const occupancies = await countHouseholdOccupancies(
+      this.dataSource,
+      liveFamilyIds,
+    );
+    const maxMembers = this.householdService.maxMembers();
     return {
-      items: rows.map(toAdminView),
+      items: rows.map((row) => {
+        const familyId = liveFamilyIdOf(row);
+        const occupancy = familyId ? occupancies.get(familyId) : undefined;
+        return {
+          ...toAdminView(row),
+          household: occupancy
+            ? {
+                currentMembers: occupiedSlots(occupancy),
+                maxMembers,
+                pendingInvitations: occupancy.pendingInvitations,
+              }
+            : null,
+        };
+      }),
       total: Number(countRow?.total ?? 0),
       page,
       limit,
@@ -971,6 +1008,7 @@ function scopeOf(actor: TenantActor): { organizationId: string | null } {
 const ADMIN_SELECT = `
   SELECT i.*,
          f."name" AS "familyName",
+         f."deletedAt" AS "familyDeletedAt",
          un."id" AS "unitId", un."identifier" AS "unitIdentifier",
          ru."name" AS "requestedByName",
          du."name" AS "decidedByName"
@@ -979,6 +1017,15 @@ const ADMIN_SELECT = `
     LEFT JOIN "units" un ON un."id" = f."unit_id"
     LEFT JOIN "user" ru ON ru."id" = i."requestedById"
     LEFT JOIN "user" du ON du."id" = i."decidedById"`;
+
+/** Id de la familia de la solicitud, o `null` si la familia ya no existe (sin fila o eliminada). */
+function liveFamilyIdOf(row: SqlRow): string | null {
+  return typeof row.familyId === 'string' &&
+    typeof row.familyName === 'string' &&
+    !row.familyDeletedAt
+    ? row.familyId
+    : null;
+}
 
 function str(value: unknown): string | null {
   return typeof value === 'string' ? value : null;

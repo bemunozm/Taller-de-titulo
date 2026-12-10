@@ -1,4 +1,5 @@
 import { Client } from 'pg';
+import { activationRedirectUrl } from '../../src/auth/activation-link';
 import type { E2eResponse } from './support/http-client';
 import { asObject, ensureStatus, isJsonObject, stringAt } from './support/json';
 import type { JsonObject } from './support/json';
@@ -1902,6 +1903,119 @@ describe('Unidades, Familias y Usuarios (e2e, Postgres real)', () => {
         (await admin.http.get(`${API}/units/search?term=${'a'.repeat(5000)}`))
           .status,
       ).toBe(200);
+    });
+  });
+
+  describe('Solicitudes de hogar: ocupación y enlace de activación', () => {
+    it('GET /families/invitations trae household con el mismo cálculo del tope (vigentes + pendientes de activación, sin deshabilitados; más solicitudes pendientes) y null si la familia fue eliminada', async () => {
+      const family = await createFamily();
+      const familyId = String(family.id);
+      // Dos miembros pendientes de activación (cuentan) y uno deshabilitado (no cuenta).
+      ensureStatus(await createUserRaw({ familyId }), [201], 'miembro 1');
+      ensureStatus(await createUserRaw({ familyId }), [201], 'miembro 2');
+      const gone = obj(
+        ensureStatus(await createUserRaw({ familyId }), [201], 'miembro 3')
+          .json,
+      );
+      ensureStatus(
+        await admin.http.delete(`${API}/users/${String(obj(gone.user).id)}`),
+        [200],
+        'deshabilitar',
+      );
+      const insertInvitation = async (
+        status: string,
+        familyIdOf: string,
+      ): Promise<void> => {
+        await db.query(
+          `INSERT INTO "household_invitations"
+             ("organizationId", "familyId", "rut", "name", "email", "status")
+           VALUES ($1, $2, $3, $4, $5, $6::household_invitations_status_enum)`,
+          [
+            condo.id,
+            familyIdOf,
+            randomRut(),
+            'Solicitado',
+            uniqueEmail('sol'),
+            status,
+          ],
+        );
+      };
+      await insertInvitation('pending', familyId);
+      await insertInvitation('pending', familyId);
+      await insertInvitation('approved', familyId);
+
+      const response = obj(
+        ensureStatus(
+          await admin.http.get(
+            `${API}/families/invitations?familyId=${familyId}`,
+          ),
+          [200],
+          'listar solicitudes',
+        ).json,
+      );
+      const items = list(response);
+      expect(items).toHaveLength(3);
+      for (const item of items) {
+        // 2 miembros vigentes + 2 solicitudes pendientes.
+        expect(item.household).toEqual({
+          currentMembers: 4,
+          maxMembers: 10,
+          pendingInvitations: 2,
+        });
+      }
+
+      // Familia eliminada: la solicitud sigue en la lista y household es null.
+      ensureStatus(
+        await admin.http.delete(`${API}/families/${familyId}`),
+        [200],
+        'eliminar familia',
+      );
+      const after = list(
+        ensureStatus(
+          await admin.http.get(
+            `${API}/families/invitations?familyId=${familyId}`,
+          ),
+          [200],
+          'listar solicitudes',
+        ).json,
+      );
+      expect(after.length).toBeGreaterThan(0);
+      for (const item of after) {
+        expect(item.household).toBeNull();
+      }
+    });
+
+    it('el redirectTo de activación (intent=activate) pasa por better-auth real: el token es válido y el destino conserva intent y token', async () => {
+      const created = obj(
+        ensureStatus(await createUserRaw({}), [201], 'crear').json,
+      );
+      const userId = String(obj(created.user).id);
+      const identifier = (
+        await db.query<{ identifier: string }>(
+          `SELECT identifier FROM verification
+            WHERE value = $1 AND identifier LIKE 'reset-password:%'
+            ORDER BY "createdAt" DESC LIMIT 1`,
+          [userId],
+        )
+      ).rows[0]?.identifier;
+      expect(identifier).toBeDefined();
+      const token = String(identifier).slice('reset-password:'.length);
+
+      const callbackURL = encodeURIComponent(
+        activationRedirectUrl(scenario.state.frontendOrigin),
+      );
+      const response = await scenario
+        .newClient()
+        .get(`/api/auth/reset-password/${token}?callbackURL=${callbackURL}`);
+
+      expect(response.status).toBe(302);
+      const location = new URL(String(response.headers.location));
+      expect(location.origin + location.pathname).toBe(
+        `${scenario.state.frontendOrigin}/auth/new-password`,
+      );
+      expect(location.searchParams.get('intent')).toBe('activate');
+      expect(location.searchParams.get('token')).toBe(token);
+      expect(location.searchParams.get('error')).toBeNull();
     });
   });
 });

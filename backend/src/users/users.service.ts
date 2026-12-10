@@ -50,6 +50,7 @@ import {
   CONDOMINIUM_VIEW_ALL_PERMISSION,
   isPlatformPermission,
 } from '../common/constants/default-permissions.constant';
+import { activationRedirectUrl } from '../auth/activation-link';
 import { getUserPermissionNames } from '../auth/utils/permissions.util';
 import {
   USER_SESSION_LOAD,
@@ -514,7 +515,7 @@ export class UsersService {
         this.betterAuthService.api.requestPasswordReset({
           body: {
             email: user.email,
-            redirectTo: `${frontendUrl}/auth/new-password`,
+            redirectTo: activationRedirectUrl(frontendUrl),
           },
         }),
       );
