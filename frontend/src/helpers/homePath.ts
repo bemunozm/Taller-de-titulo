@@ -12,6 +12,13 @@ export const ONBOARDING_PATH = '/welcome'
 export const ADMIN_DASHBOARD_PERMISSION = 'admin.dashboard'
 /** Los mismos que exige la ruta `/cameras` en el router (basta uno). */
 export const CAMERA_PERMISSIONS: ReadonlyArray<string> = ['cameras.read', 'cameras.view-stream', 'streams.read']
+/**
+ * Trabajo de portería (Conserje, Seguridad): quien registra ingresos o valida pases. El Residente también puede
+ * ver cámaras, así que el permiso de cámaras por sí solo no distingue al personal.
+ */
+export const GATE_DESK_PERMISSIONS: ReadonlyArray<string> = ['visits.check-in', 'visits.validate-qr']
+/** Permiso propio de quien vive en un hogar del condominio (rol Residente). */
+export const HOUSEHOLD_MEMBER_PERMISSION = 'families.invite-own-member'
 
 interface HomePathUser {
   roles?: ReadonlyArray<{ permissions?: ReadonlyArray<{ name: string }> | null }> | null
@@ -29,7 +36,12 @@ function naturalPathFor(user: HomePathUser): string {
   }
 
   if (granted.has(ADMIN_DASHBOARD_PERMISSION)) return ADMIN_DASHBOARD_PATH
-  if (CAMERA_PERMISSIONS.some((permission) => granted.has(permission))) return CAMERAS_PATH
+  const seesCameras = CAMERA_PERMISSIONS.some((permission) => granted.has(permission))
+  // El personal de portería va a cámaras aunque también viva en el condominio.
+  if (seesCameras && GATE_DESK_PERMISSIONS.some((permission) => granted.has(permission))) return CAMERAS_PATH
+  // El Residente real también tiene permisos de cámaras: su inicio es su panel, no la vista de cámaras.
+  if (granted.has(HOUSEHOLD_MEMBER_PERMISSION)) return RESIDENT_DASHBOARD_PATH
+  if (seesCameras) return CAMERAS_PATH
   return RESIDENT_DASHBOARD_PATH
 }
 
@@ -48,8 +60,10 @@ export function needsOnboarding(user: HomePathUser | null | undefined): boolean 
  * `ProtectedRoute`/`Protected`, no nombres de rol):
  *
  * - `admin.dashboard` (Super Administrador, Administrador, Desarrollador) → `/dashboard`
- * - cámaras (Conserje, Seguridad) → `/cameras`
- * - cualquier otro con sesión (Residente) → `/resident`, que no exige permiso:
+ * - portería (Conserje, Seguridad: cámaras + registrar ingresos o validar pases) → `/cameras`
+ * - quien vive en un hogar (Residente, aunque también pueda ver cámaras) → `/resident`
+ * - solo cámaras, sin lo anterior → `/cameras`
+ * - cualquier otro con sesión → `/resident`, que no exige permiso:
  *   así un usuario sin permisos nunca rebota en una ruta que lo rechace. Mientras no termine su
  *   configuración inicial (`onboardingCompletedAt` en `null`) → `/welcome`.
  * - sin sesión → la landing pública.

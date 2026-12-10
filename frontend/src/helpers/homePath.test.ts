@@ -47,6 +47,49 @@ describe('homePathFor', () => {
     }
   })
 
+  // Permisos reales de los roles por defecto (backend/src/common/constants/default-roles.constant.ts).
+  const RESIDENT_ROLE = [
+    'cameras.read', 'cameras.view-stream', 'streams.read', 'users.profile', 'users.update-profile',
+    'users.change-password', 'visits.create', 'visits.read', 'visits.update', 'visits.delete', 'vehicles.create',
+    'vehicles.read', 'vehicles.update', 'vehicles.delete', 'families.read', 'families.invite-own-member',
+    'units.read', 'notifications.read', 'notifications.mark-read', 'notifications.delete', 'detections.read',
+  ]
+  const CONCIERGE_ROLE = [
+    'visits.create', 'visits.read', 'visits.check-in', 'visits.check-out', 'visits.validate-qr', 'vehicles.read',
+    'families.read', 'cameras.read', 'cameras.view-stream', 'streams.read', 'detections.read',
+    'digital-concierge.access',
+  ]
+  const SECURITY_ROLE = [
+    'cameras.read', 'cameras.view-stream', 'streams.read', 'detections.read', 'visits.read', 'visits.check-in',
+    'visits.check-out', 'visits.validate-qr', 'vehicles.read', 'families.read', 'digital-concierge.access',
+  ]
+
+  it('el Residente real (que también puede ver cámaras) va a /resident, no a /cameras', () => {
+    expect(homePathFor(userWith({ name: 'Residente', permissions: RESIDENT_ROLE }))).toBe(RESIDENT_DASHBOARD_PATH)
+  })
+
+  it('el Residente real sin onboarding va a /welcome', () => {
+    const user = { ...userWith({ name: 'Residente', permissions: RESIDENT_ROLE }), onboardingCompletedAt: null }
+    expect(needsOnboarding(user)).toBe(true)
+    expect(homePathFor(user)).toBe(ONBOARDING_PATH)
+  })
+
+  it('Conserje y Seguridad reales van a /cameras y nunca al onboarding', () => {
+    for (const permissions of [CONCIERGE_ROLE, SECURITY_ROLE]) {
+      const user = { ...userWith({ name: 'Portería', permissions }), onboardingCompletedAt: null }
+      expect(homePathFor(user)).toBe(CAMERAS_PATH)
+      expect(needsOnboarding(user)).toBe(false)
+    }
+  })
+
+  it('quien es de portería y además vive en el condominio va a /cameras', () => {
+    const user = userWith(
+      { name: 'Conserje', permissions: CONCIERGE_ROLE },
+      { name: 'Residente', permissions: RESIDENT_ROLE },
+    )
+    expect(homePathFor(user)).toBe(CAMERAS_PATH)
+  })
+
   it('el Residente va a /resident', () => {
     expect(
       homePathFor(userWith({ name: 'Residente', permissions: ['visits.read', 'vehicles.read', 'detections.read'] })),
