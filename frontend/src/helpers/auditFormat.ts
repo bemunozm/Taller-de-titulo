@@ -62,6 +62,8 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   DoorOpenHold: 'Espera de apertura',
   DoorOpenRejected: 'Orden no ejecutada',
   RetentionRun: 'Limpieza por plazo de conservación',
+  BiometricConsent: 'Autorización de reconocimiento facial',
+  FaceEnrollment: 'Toma del rostro',
 }
 
 export function entityTypeLabel(entityType: string | null): string {

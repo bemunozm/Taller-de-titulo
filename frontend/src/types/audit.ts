@@ -22,6 +22,8 @@ export const AuditModule = {
   PRIVACY: 'PRIVACY',
   // Unidades del condominio (crear, editar, desactivar, eliminar y restaurar).
   UNITS: 'UNITS',
+  // Consentimiento biométrico y registro del rostro del residente.
+  BIOMETRICS: 'BIOMETRICS',
 } as const
 
 export type AuditModule = (typeof AuditModule)[keyof typeof AuditModule]
@@ -86,6 +88,13 @@ export const AuditAction = {
   DATA_EXPORT: 'DATA_EXPORT',
   DATA_ERASURE: 'DATA_ERASURE',
   RETENTION_SWEEP: 'RETENTION_SWEEP',
+
+  // Registro del rostro del residente (módulo BIOMETRICS)
+  CONSENT_GRANT: 'CONSENT_GRANT',
+  CONSENT_REVOKE: 'CONSENT_REVOKE',
+  FACE_ENROLL: 'FACE_ENROLL',
+  FACE_DELETE: 'FACE_DELETE',
+  FACE_ENROLL_REJECTED_BURST: 'FACE_ENROLL_REJECTED_BURST',
 } as const
 
 export type AuditAction = (typeof AuditAction)[keyof typeof AuditAction]
@@ -106,6 +115,7 @@ export const AUDIT_MODULE_LABELS: Record<AuditModule, string> = {
   MEDIAMTX: 'Servidor de video',
   PRIVACY: 'Privacidad',
   UNITS: 'Unidades',
+  BIOMETRICS: 'Reconocimiento facial',
 }
 
 export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
@@ -149,6 +159,11 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   DATA_EXPORT: 'Exportación de datos personales',
   DATA_ERASURE: 'Supresión de datos personales',
   RETENTION_SWEEP: 'Limpieza por plazo de conservación',
+  CONSENT_GRANT: 'Autorización de reconocimiento facial',
+  CONSENT_REVOKE: 'Revocación de autorización facial',
+  FACE_ENROLL: 'Registro de rostro',
+  FACE_DELETE: 'Borrado de toma de rostro',
+  FACE_ENROLL_REJECTED_BURST: 'Muchos intentos rechazados al registrar el rostro',
 }
 
 function isAuditModule(value: string): value is AuditModule {
@@ -170,7 +185,7 @@ export function getAuditActionLabel(value: string): string {
 
 /**
  * Módulos con algún emisor hoy (verificado contra el backend). Es el respaldo si
- * `GET /audit/catalog` no responde: `NOTIFICATIONS` y `MEDIAMTX` nunca tendrían filas.
+ * `GET /audit/catalog` no responde: `MEDIAMTX` nunca tendría filas. Igual a `EMITTED_AUDIT_MODULES` del backend.
  */
 export const EMITTED_AUDIT_MODULES: ReadonlyArray<AuditModule> = [
   AuditModule.AUTH,
@@ -183,9 +198,11 @@ export const EMITTED_AUDIT_MODULES: ReadonlyArray<AuditModule> = [
   AuditModule.VISITS,
   AuditModule.VEHICLES,
   AuditModule.DETECTIONS,
+  AuditModule.NOTIFICATIONS,
   AuditModule.DIGITAL_CONCIERGE,
   AuditModule.PRIVACY,
   AuditModule.UNITS,
+  AuditModule.BIOMETRICS,
 ]
 
 /**
@@ -216,6 +233,11 @@ export const EMITTED_AUDIT_ACTIONS: ReadonlyArray<AuditAction> = [
   AuditAction.INVITATION_CANCEL,
   AuditAction.INVITATION_EXPIRE,
   AuditAction.ACTIVATION_RESEND,
+  AuditAction.CONSENT_GRANT,
+  AuditAction.CONSENT_REVOKE,
+  AuditAction.FACE_ENROLL,
+  AuditAction.FACE_DELETE,
+  AuditAction.FACE_ENROLL_REJECTED_BURST,
 ]
 
 /** Agrupaciones del listado (`GET /audit?kind=`). */

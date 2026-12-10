@@ -60,6 +60,7 @@ const AREA_FILTER_LABELS: Record<string, string> = {
   DIGITAL_CONCIERGE: 'Portón y citófono',
   PRIVACY: 'Privacidad',
   UNITS: 'Unidades',
+  BIOMETRICS: 'Reconocimiento facial',
 }
 
 export function areaFilterLabel(module: string): string {
@@ -463,6 +464,66 @@ function resolvePrivacy(ctx: Context): Phrase | null {
   }
 }
 
+const BIOMETRIC_POSE_DETAIL: Record<string, string> = {
+  front: 'Toma de frente',
+  left: 'Toma hacia la izquierda',
+  right: 'Toma hacia la derecha',
+  down: 'Toma hacia abajo',
+  up: 'Toma hacia arriba',
+}
+
+function biometricPoseDetail(log: AuditLogRow): string | null {
+  for (const value of [log.newValue, log.oldValue]) {
+    if (isRecord(value) && typeof value.pose === 'string') return BIOMETRIC_POSE_DETAIL[value.pose] ?? null
+  }
+  return null
+}
+
+/** Revocaciones que hace el sistema (sin actor): cada una dice por qué, sin nombres. */
+const AUTOMATIC_REVOKE_PHRASES: Record<string, string> = {
+  underage: 'Se revocó automáticamente una autorización de reconocimiento en el acceso: la edad registrada de la cuenta pasó a ser menor de 18 años',
+  inactive: 'Se revocó automáticamente una autorización de reconocimiento en el acceso por inactividad',
+  account_disabled: 'Se revocó automáticamente una autorización de reconocimiento en el acceso porque se deshabilitó la cuenta',
+  erasure: 'Se revocó automáticamente una autorización de reconocimiento en el acceso por una solicitud de supresión de datos',
+}
+
+/** Nunca lleva nombres ni imágenes: el actor es quien hizo la acción y el rótulo no existe. */
+function resolveBiometrics(ctx: Context): Phrase | null {
+  switch (ctx.log.action) {
+    case 'CONSENT_GRANT':
+      return { subject: 'actor', parts: [plainPart('autorizó el reconocimiento en el acceso')] }
+    case 'CONSENT_REVOKE': {
+      // La administración revoca a pedido de la persona: lo dice el motivo guardado, no quién actúa.
+      const reason = ctx.newValue?.revokeReason
+      if (reason === 'admin_on_request') {
+        return { subject: 'actor', parts: [plainPart('revocó, a pedido de la persona, su autorización de reconocimiento en el acceso')], detail: 'Se borraron todas sus tomas' }
+      }
+      // Al aceptar una versión nueva del texto, la anterior queda reemplazada: no es una revocación que alguien pidió.
+      if (reason === 'text_changed') {
+        return { subject: 'actor', parts: [plainPart('aceptó la versión actualizada de la autorización de reconocimiento en el acceso')], detail: 'La autorización anterior quedó reemplazada' }
+      }
+      if (ctx.actor === null && typeof reason === 'string' && Object.prototype.hasOwnProperty.call(AUTOMATIC_REVOKE_PHRASES, reason)) {
+        return { subject: 'none', parts: [plainPart(AUTOMATIC_REVOKE_PHRASES[reason])], detail: 'Se borraron todas sus tomas' }
+      }
+      return { subject: 'actor', parts: [plainPart('revocó su autorización de reconocimiento en el acceso')], detail: 'Se borraron todas sus tomas' }
+    }
+    case 'FACE_ENROLL':
+      return { subject: 'actor', parts: [plainPart('registró una toma de su rostro')], detail: biometricPoseDetail(ctx.log) }
+    case 'FACE_DELETE':
+      return { subject: 'actor', parts: [plainPart('borró una toma de su rostro')], detail: biometricPoseDetail(ctx.log) }
+    case 'FACE_ENROLL_REJECTED_BURST':
+      return { subject: 'actor', parts: [plainPart('acumuló muchos intentos rechazados al registrar su rostro')], detail: 'No se guardó ninguna imagen' }
+    case 'READ':
+      // El listado de administración queda como lectura sobre los consentimientos; el recorte, sobre la toma.
+      if (ctx.log.entityType === 'BiometricConsent') {
+        return { subject: 'actor', parts: [plainPart('consultó la lista de personas con reconocimiento en el acceso')] }
+      }
+      return { subject: 'actor', parts: [plainPart('consultó el recorte de una de sus tomas')] }
+    default:
+      return null
+  }
+}
+
 /** Acciones que hoy nadie emite pero pueden estar en filas antiguas. */
 const LEGACY_ACTION_PHRASES: Record<string, string> = {
   ACCOUNT_CONFIRM: 'confirmó su cuenta',
@@ -535,6 +596,8 @@ function resolve(ctx: Context): Phrase {
         return resolveConcierge(ctx)
       case 'PRIVACY':
         return resolvePrivacy(ctx)
+      case 'BIOMETRICS':
+        return resolveBiometrics(ctx)
       default:
         return null
     }
@@ -569,6 +632,7 @@ const INFINITIVES: Record<string, string> = {
   reinició: 'reiniciar',
   renovó: 'renovar',
   revocó: 'revocar',
+  borró: 'borrar',
   restableció: 'restablecer',
   pidió: 'pedir',
   canceló: 'cancelar',
