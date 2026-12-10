@@ -74,6 +74,14 @@ export const AuditAction = {
   FAMILY_MEMBER_ADD: 'FAMILY_MEMBER_ADD',
   FAMILY_MEMBER_REMOVE: 'FAMILY_MEMBER_REMOVE',
 
+  // Solicitudes de invitación al hogar (el titular pide, la administración decide)
+  INVITATION_REQUEST: 'INVITATION_REQUEST',
+  INVITATION_APPROVE: 'INVITATION_APPROVE',
+  INVITATION_REJECT: 'INVITATION_REJECT',
+  INVITATION_CANCEL: 'INVITATION_CANCEL',
+  INVITATION_EXPIRE: 'INVITATION_EXPIRE',
+  ACTIVATION_RESEND: 'ACTIVATION_RESEND',
+
   // Privacidad (Fase 4 · P7.R, Ley 21.719)
   DATA_EXPORT: 'DATA_EXPORT',
   DATA_ERASURE: 'DATA_ERASURE',
@@ -132,6 +140,12 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   VEHICLE_REVOKE: 'Revocar vehículo',
   FAMILY_MEMBER_ADD: 'Agregar miembro',
   FAMILY_MEMBER_REMOVE: 'Quitar miembro',
+  INVITATION_REQUEST: 'Solicitud de invitación',
+  INVITATION_APPROVE: 'Aprobación de invitación',
+  INVITATION_REJECT: 'Rechazo de invitación',
+  INVITATION_CANCEL: 'Cancelación de invitación',
+  INVITATION_EXPIRE: 'Vencimiento de invitación',
+  ACTIVATION_RESEND: 'Reenvío de activación',
   DATA_EXPORT: 'Exportación de datos personales',
   DATA_ERASURE: 'Supresión de datos personales',
   RETENTION_SWEEP: 'Limpieza por plazo de conservación',
@@ -196,6 +210,12 @@ export const EMITTED_AUDIT_ACTIONS: ReadonlyArray<AuditAction> = [
   AuditAction.DATA_EXPORT,
   AuditAction.DATA_ERASURE,
   AuditAction.RETENTION_SWEEP,
+  AuditAction.INVITATION_REQUEST,
+  AuditAction.INVITATION_APPROVE,
+  AuditAction.INVITATION_REJECT,
+  AuditAction.INVITATION_CANCEL,
+  AuditAction.INVITATION_EXPIRE,
+  AuditAction.ACTIVATION_RESEND,
 ]
 
 /** Agrupaciones del listado (`GET /audit?kind=`). */

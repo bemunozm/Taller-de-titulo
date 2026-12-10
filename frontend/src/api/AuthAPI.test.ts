@@ -2,7 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { RATE_LIMIT_MESSAGE } from '@/helpers/httpErrors'
 import {
+  acceptPrivacyPolicy,
   authenticateUser,
+  completeOnboarding,
+  getUser,
   confirmAccount,
   forgotPassword,
   requestConfirmationCode,
@@ -11,7 +14,7 @@ import {
 } from './AuthAPI'
 
 const axiosMock = vi.hoisted(() => ({
-  api: { get: vi.fn(), post: vi.fn() },
+  api: Object.assign(vi.fn(), { get: vi.fn(), post: vi.fn() }),
   authApi: { get: vi.fn(), post: vi.fn() },
 }))
 vi.mock('@/lib/axios', () => ({ default: axiosMock.api, authApi: axiosMock.authApi }))
@@ -57,5 +60,85 @@ describe('AuthAPI: endpoints públicos con throttling', () => {
     axiosMock.api.post.mockRejectedValueOnce(new AxiosError('Network Error', 'ERR_NETWORK'))
 
     await expect(validateToken({ token: 't' })).rejects.toThrow('El enlace de recuperación es inválido o expiró')
+  })
+})
+
+describe('AuthAPI: onboarding del residente', () => {
+  it('accept-privacy envía la versión', async () => {
+    axiosMock.api.post.mockResolvedValueOnce({ data: {} })
+
+    await acceptPrivacyPolicy('3.0')
+
+    expect(axiosMock.api.post).toHaveBeenCalledWith('/auth/onboarding/accept-privacy', { version: '3.0' })
+  })
+
+  it('accept-privacy: el 400 (la versión no es la vigente) conserva el status y dice qué pasó', async () => {
+    axiosMock.api.post.mockRejectedValueOnce(httpError(400, {}))
+
+    await expect(acceptPrivacyPolicy('2.0')).rejects.toMatchObject({ status: 400, message: 'Esa versión de la política ya no es la vigente.' })
+  })
+
+  it('complete llama al endpoint sin cuerpo', async () => {
+    axiosMock.api.post.mockResolvedValueOnce({ data: {} })
+
+    await completeOnboarding()
+
+    expect(axiosMock.api.post).toHaveBeenCalledWith('/auth/onboarding/complete')
+  })
+
+  it('complete: el 409 (política sin aceptar o ya no vigente) conserva el status y explica qué falta', async () => {
+    axiosMock.api.post.mockRejectedValueOnce(httpError(409, {}))
+
+    await expect(completeOnboarding()).rejects.toMatchObject({
+      status: 409,
+      message: 'Antes de terminar tienes que aceptar la versión vigente de la política de privacidad.',
+    })
+  })
+})
+
+describe('AuthAPI: GET /auth/user tolerante', () => {
+  const BASE = {
+    id: '11111111-1111-4111-8111-111111111111',
+    rut: '11.111.111-1',
+    name: 'Ana',
+    email: 'ana@example.com',
+    phone: '+56911111111',
+    createdAt: '2026-10-01T00:00:00Z',
+    updatedAt: '2026-10-01T00:00:00Z',
+    deletedAt: null,
+  }
+
+  it('un backend antiguo (sin los campos nuevos) sigue parseando y no activa el onboarding', async () => {
+    axiosMock.api.mockResolvedValueOnce({ data: BASE })
+
+    const user = await getUser()
+
+    expect(user.onboardingCompletedAt).toBeUndefined()
+    expect(user.isHouseholdHead).toBeUndefined()
+  })
+
+  it('lee los campos del onboarding y del titular', async () => {
+    axiosMock.api.mockResolvedValueOnce({
+      data: { ...BASE, onboardingCompletedAt: null, privacyPolicyAcceptedVersion: '3.0', privacyPolicyAcceptedAt: '2026-12-09T10:00:00Z', isHouseholdHead: true, familyId: 'f-1' },
+    })
+
+    const user = await getUser()
+
+    expect(user).toMatchObject({ onboardingCompletedAt: null, privacyPolicyAcceptedVersion: '3.0', isHouseholdHead: true, familyId: 'f-1' })
+  })
+
+  it('lee la versión de la política que el servidor acepta hoy', async () => {
+    axiosMock.api.mockResolvedValueOnce({ data: { ...BASE, currentPrivacyPolicyVersion: '4.0' } })
+
+    expect((await getUser()).currentPrivacyPolicyVersion).toBe('4.0')
+  })
+
+  it('un campo con otra forma no rompe la sesión', async () => {
+    axiosMock.api.mockResolvedValueOnce({ data: { ...BASE, isHouseholdHead: 'si', onboardingCompletedAt: 42 } })
+
+    const user = await getUser()
+
+    expect(user.isHouseholdHead).toBeUndefined()
+    expect(user.onboardingCompletedAt).toBeUndefined()
   })
 })

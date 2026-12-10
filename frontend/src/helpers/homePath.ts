@@ -6,6 +6,8 @@ export const ADMIN_DASHBOARD_PATH = '/dashboard'
 export const CAMERAS_PATH = '/cameras'
 /** Panel del residente: ruta sin permiso, siempre accesible con sesión. */
 export const RESIDENT_DASHBOARD_PATH = '/resident'
+/** Configuración guiada de un residente nuevo; se muestra antes de su panel hasta que la termina. */
+export const ONBOARDING_PATH = '/welcome'
 
 export const ADMIN_DASHBOARD_PERMISSION = 'admin.dashboard'
 /** Los mismos que exige la ruta `/cameras` en el router (basta uno). */
@@ -13,21 +15,12 @@ export const CAMERA_PERMISSIONS: ReadonlyArray<string> = ['cameras.read', 'camer
 
 interface HomePathUser {
   roles?: ReadonlyArray<{ permissions?: ReadonlyArray<{ name: string }> | null }> | null
+  /** `null`: el onboarding está pendiente. `undefined` (backend antiguo): no hay onboarding. */
+  onboardingCompletedAt?: string | null
 }
 
-/**
- * Destino "Inicio" de un usuario según sus permisos (la misma fuente que
- * `ProtectedRoute`/`Protected`, no nombres de rol):
- *
- * - `admin.dashboard` (Super Administrador, Administrador, Desarrollador) → `/dashboard`
- * - cámaras (Conserje, Seguridad) → `/cameras`
- * - cualquier otro con sesión (Residente) → `/resident`, que no exige permiso:
- *   así un usuario sin permisos nunca rebota en una ruta que lo rechace.
- * - sin sesión → la landing pública.
- */
-export function homePathFor(user: HomePathUser | null | undefined): string {
-  if (!user) return LANDING_PATH
-
+/** Destino natural según los permisos, sin considerar el onboarding. */
+function naturalPathFor(user: HomePathUser): string {
   const granted = new Set<string>()
   for (const role of user.roles ?? []) {
     for (const permission of role.permissions ?? []) {
@@ -38,4 +31,31 @@ export function homePathFor(user: HomePathUser | null | undefined): string {
   if (granted.has(ADMIN_DASHBOARD_PERMISSION)) return ADMIN_DASHBOARD_PATH
   if (CAMERA_PERMISSIONS.some((permission) => granted.has(permission))) return CAMERAS_PATH
   return RESIDENT_DASHBOARD_PATH
+}
+
+/**
+ * ¿Hay que mandar a esta persona a la configuración guiada? Solo si su destino natural es el panel del
+ * residente y el servidor dice explícitamente que no la terminó (`null`). Los demás roles no se ven
+ * afectados, y un backend que aún no informa el campo (`undefined`) tampoco.
+ */
+export function needsOnboarding(user: HomePathUser | null | undefined): boolean {
+  if (!user) return false
+  return user.onboardingCompletedAt === null && naturalPathFor(user) === RESIDENT_DASHBOARD_PATH
+}
+
+/**
+ * Destino "Inicio" de un usuario según sus permisos (la misma fuente que
+ * `ProtectedRoute`/`Protected`, no nombres de rol):
+ *
+ * - `admin.dashboard` (Super Administrador, Administrador, Desarrollador) → `/dashboard`
+ * - cámaras (Conserje, Seguridad) → `/cameras`
+ * - cualquier otro con sesión (Residente) → `/resident`, que no exige permiso:
+ *   así un usuario sin permisos nunca rebota en una ruta que lo rechace. Mientras no termine su
+ *   configuración inicial (`onboardingCompletedAt` en `null`) → `/welcome`.
+ * - sin sesión → la landing pública.
+ */
+export function homePathFor(user: HomePathUser | null | undefined): string {
+  if (!user) return LANDING_PATH
+  if (needsOnboarding(user)) return ONBOARDING_PATH
+  return naturalPathFor(user)
 }

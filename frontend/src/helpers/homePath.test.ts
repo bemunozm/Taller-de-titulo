@@ -5,7 +5,9 @@ import {
   CAMERA_PERMISSIONS,
   LANDING_PATH,
   RESIDENT_DASHBOARD_PATH,
+  ONBOARDING_PATH,
   homePathFor,
+  needsOnboarding,
 } from './homePath'
 
 function userWith(...roles: Array<{ name: string; permissions?: string[] }>) {
@@ -69,5 +71,38 @@ describe('homePathFor', () => {
 
   it('no decide por el nombre del rol: "Administrador" sin admin.dashboard no va a /dashboard', () => {
     expect(homePathFor(userWith({ name: 'Administrador', permissions: ['users.read'] }))).toBe(RESIDENT_DASHBOARD_PATH)
+  })
+})
+
+describe('onboarding del residente', () => {
+  const resident = (onboardingCompletedAt: string | null | undefined) => ({ ...userWith({ name: 'Residente', permissions: ['visits.read'] }), onboardingCompletedAt })
+
+  it('un residente con el onboarding pendiente (null) va a /welcome', () => {
+    expect(homePathFor(resident(null))).toBe(ONBOARDING_PATH)
+    expect(needsOnboarding(resident(null))).toBe(true)
+  })
+
+  it('con el onboarding terminado va a su panel', () => {
+    expect(homePathFor(resident('2026-12-09T10:00:00.000Z'))).toBe(RESIDENT_DASHBOARD_PATH)
+    expect(needsOnboarding(resident('2026-12-09T10:00:00.000Z'))).toBe(false)
+  })
+
+  it('un backend antiguo (campo ausente) no manda a nadie a /welcome', () => {
+    expect(homePathFor(resident(undefined))).toBe(RESIDENT_DASHBOARD_PATH)
+    expect(needsOnboarding(resident(undefined))).toBe(false)
+  })
+
+  it('el resto de roles no se ve afectado aunque su onboarding figure pendiente', () => {
+    const admin = { ...userWith({ name: 'Administrador', permissions: ['admin.dashboard'] }), onboardingCompletedAt: null }
+    const concierge = { ...userWith({ name: 'Conserje', permissions: ['cameras.read'] }), onboardingCompletedAt: null }
+    expect(homePathFor(admin)).toBe(ADMIN_DASHBOARD_PATH)
+    expect(homePathFor(concierge)).toBe(CAMERAS_PATH)
+    expect(needsOnboarding(admin)).toBe(false)
+    expect(needsOnboarding(concierge)).toBe(false)
+  })
+
+  it('sin sesión no hay onboarding', () => {
+    expect(needsOnboarding(null)).toBe(false)
+    expect(needsOnboarding(undefined)).toBe(false)
   })
 })

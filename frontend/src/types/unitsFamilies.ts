@@ -149,6 +149,8 @@ export interface FamilyMember extends PersonPreview {
   rut?: string | null
   emailVerified?: boolean
   status?: 'active' | 'pending' | 'disabled' | 'anonymized'
+  /** Titular del hogar (si el detalle de la familia lo informa). */
+  isHead?: boolean
 }
 
 export interface Family {
@@ -184,6 +186,8 @@ export interface FamilyPreviousUnit {
 
 export interface FamilyDetail extends Family {
   members?: FamilyMember[]
+  /** Titular del hogar; `null` si la familia aún no tiene uno. */
+  headUserId?: string | null
   previousUnits?: FamilyPreviousUnit[]
   /** Desde cuándo vive en la unidad actual. */
   unitSince?: string | null

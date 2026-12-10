@@ -37,14 +37,23 @@ function Avatar({ name }: { name: string }) {
 
 function MemberRow({
   member,
+  isHead,
   canRemove,
   removing,
+  canSetHead,
+  settingHead,
   onRemove,
+  onToggleHead,
 }: {
   member: FamilyMember
+  isHead: boolean
   canRemove: boolean
   removing: boolean
+  /** `families.update`: puede cambiar quién es el titular. */
+  canSetHead: boolean
+  settingHead: boolean
   onRemove: (member: FamilyMember) => void
+  onToggleHead: (member: FamilyMember, makeHead: boolean) => void
 }) {
   const [armed, setArmed] = useState(false)
 
@@ -60,13 +69,29 @@ function MemberRow({
     <li className="flex items-center gap-3 py-2 [&:not(:last-child)]:border-b [&:not(:last-child)]:border-hairline">
       <Avatar name={member.name} />
       <span className="flex min-w-0 flex-1 flex-col">
-        <b title={member.name} className="truncate text-sm font-semibold text-fg">
-          {member.name}
-        </b>
+        <span className="flex min-w-0 items-center gap-2">
+          <b title={member.name} className="truncate text-sm font-semibold text-fg">
+            {member.name}
+          </b>
+          {isHead ? (
+            <span className="shrink-0 rounded-full bg-selected px-2 py-0.5 text-[11px] leading-4 font-semibold text-accent">Titular</span>
+          ) : null}
+        </span>
         {subtitle ? (
           <small title={subtitle} className={clsx('text-xs', armed ? 'leading-snug text-warning' : 'truncate text-fg-muted')}>
             {subtitle}
           </small>
+        ) : null}
+        {canSetHead && !armed ? (
+          <button
+            type="button"
+            disabled={settingHead}
+            onClick={() => onToggleHead(member, !isHead)}
+            aria-label={isHead ? `Quitar a ${member.name} como titular` : `Hacer titular a ${member.name}`}
+            className="mt-0.5 min-h-8 self-start text-xs font-semibold text-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent disabled:opacity-50"
+          >
+            {settingHead ? 'Guardando…' : isHead ? 'Quitar como titular' : 'Hacer titular'}
+          </button>
         ) : null}
       </span>
       {canRemove ? (
@@ -244,15 +269,19 @@ interface FamilyMembersSectionProps {
   actions: Actions
   /** No se agregan ni quitan miembros de una familia eliminada. */
   readOnly: boolean
+  /** Titular del hogar según el detalle de la familia; `null` o ausente: sin titular. */
+  headUserId?: string | null
 }
 
-export function FamilyMembersSection({ members, expectedCount, permissions, actions, readOnly }: FamilyMembersSectionProps) {
+export function FamilyMembersSection({ members, expectedCount, permissions, actions, readOnly, headUserId }: FamilyMembersSectionProps) {
   const canAdd = permissions.canAddMember && !readOnly
   const canRemove = permissions.canRemoveMember && !readOnly
   const [adding, setAdding] = useState(false)
   const isEmpty = members !== undefined && members.length === 0
   const showAdd = canAdd && (adding || isEmpty)
   const removingId = actions.removeMember.isPending ? actions.removeMember.variables?.id : undefined
+  const canSetHead = permissions.canUpdate && !readOnly
+  const settingHeadId = actions.setHead.isPending ? (actions.setHead.variables?.userId ?? headUserId ?? undefined) : undefined
 
   let body: ReactNode
   if (members === undefined) {
@@ -273,9 +302,13 @@ export function FamilyMembersSection({ members, expectedCount, permissions, acti
           <MemberRow
             key={member.id}
             member={member}
+            isHead={member.isHead === true || member.id === headUserId}
             canRemove={canRemove}
             removing={removingId === member.id}
+            canSetHead={canSetHead}
+            settingHead={settingHeadId === member.id}
             onRemove={(person) => actions.removeMember.mutate({ id: person.id, name: person.name })}
+            onToggleHead={(person, makeHead) => actions.setHead.mutate({ userId: makeHead ? person.id : null, name: person.name })}
           />
         ))}
       </ul>

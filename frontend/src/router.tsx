@@ -45,6 +45,9 @@ import { MoreView } from "./views/MoreView";
 import LandingPage from "./views/LandingPage";
 import { PRIVACY_POLICY_ROUTE } from "@/helpers/privacyPolicy";
 import { HomeRedirect } from "@/components/auth/HomeRedirect";
+import { OnboardingGate } from "@/components/auth/OnboardingGate";
+import { WelcomeView } from "./views/WelcomeView";
+import { ONBOARDING_PATH } from "@/helpers/homePath";
 
 export default function Router() {
   return (
@@ -57,6 +60,12 @@ export default function Router() {
           de StackedLayout, que redirige al login sin sesión.
         */}
         <Route path={PRIVACY_POLICY_ROUTE} element={<PrivacyPolicyView />} />
+
+        {/*
+          Configuración guiada del residente: pantalla propia, sin el shell de navegación (que invita a
+          salirse a medias). `WelcomeView` exige sesión y redirige a quien ya la terminó.
+        */}
+        <Route path={ONBOARDING_PATH} element={<WelcomeView />} />
         <Route
           element={
             <StackedLayout />
@@ -74,9 +83,13 @@ export default function Router() {
             } 
           />
           
-          <Route 
-            path="/resident" 
-            element={<ResidentDashboardView />} 
+          <Route
+            path="/resident"
+            element={
+              <OnboardingGate>
+                <ResidentDashboardView />
+              </OnboardingGate>
+            }
           />
           
           {/* Gestión de Familias: la canónica es /settings/families (cualquiera con families.read la abre) */}
@@ -94,9 +107,11 @@ export default function Router() {
           <Route 
             path="/vehicles" 
             element={
-              <ProtectedRoute permission="vehicles.read">
-                <VehiclesView />
-              </ProtectedRoute>
+              <OnboardingGate>
+                <ProtectedRoute permission="vehicles.read">
+                  <VehiclesView />
+                </ProtectedRoute>
+              </OnboardingGate>
             } 
           />
           
@@ -104,9 +119,11 @@ export default function Router() {
           <Route 
             path="/visits" 
             element={
-              <ProtectedRoute permission="visits.read">
-                <VisitsView />
-              </ProtectedRoute>
+              <OnboardingGate>
+                <ProtectedRoute permission="visits.read">
+                  <VisitsView />
+                </ProtectedRoute>
+              </OnboardingGate>
             } 
           />
           

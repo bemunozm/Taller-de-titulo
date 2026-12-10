@@ -42,40 +42,52 @@ export function formatPhoneDisplay(phone: string | null | undefined): string {
 
 export const PHONE_ERROR = 'Escribe un teléfono válido, por ejemplo +56 9 1234 5678 o 22 345 6789.'
 
+/** Reglas de cada campo de persona: las comparten el alta de administración y la invitación a un familiar. */
+export const userNameField = z
+  .string()
+  .trim()
+  .min(1, 'Escribe el nombre completo.')
+  .max(USER_NAME_MAX, `El nombre no puede tener más de ${USER_NAME_MAX} caracteres.`)
+
+export const userRutField = z
+  .string()
+  .trim()
+  .min(1, 'Escribe el RUT.')
+  .refine((value) => isValidRUT(value), 'Ese RUT no es válido. Ejemplo: 12.345.678-5.')
+
+export const userEmailField = z.string().trim().min(1, 'Escribe el correo.').email('Ese correo no es válido.').max(254, 'El correo es demasiado largo.')
+
+/** Teléfono y edad opcionales (texto del formulario): agrega los errores a sus campos. */
+export function checkPhoneAndAge(values: { phone: string; age: string }, context: z.RefinementCtx): void {
+  if (values.phone !== '' && normalizePhone(values.phone) === null) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['phone'], message: PHONE_ERROR })
+  }
+  if (values.age !== '') {
+    const age = Number(values.age)
+    if (!Number.isInteger(age)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['age'], message: 'La edad debe ser un número entero.' })
+    } else if (age < USER_AGE_MIN) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['age'], message: `La edad mínima es ${USER_AGE_MIN} años.` })
+    } else if (age > USER_AGE_MAX) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['age'], message: `La edad máxima es ${USER_AGE_MAX} años.` })
+    }
+  }
+}
+
 export const userFormSchema = z
   .object({
-    name: z
-      .string()
-      .trim()
-      .min(1, 'Escribe el nombre completo.')
-      .max(USER_NAME_MAX, `El nombre no puede tener más de ${USER_NAME_MAX} caracteres.`),
-    rut: z
-      .string()
-      .trim()
-      .min(1, 'Escribe el RUT.')
-      .refine((value) => isValidRUT(value), 'Ese RUT no es válido. Ejemplo: 12.345.678-5.'),
-    email: z.string().trim().min(1, 'Escribe el correo.').email('Ese correo no es válido.').max(254, 'El correo es demasiado largo.'),
+    name: userNameField,
+    rut: userRutField,
+    email: userEmailField,
     phone: z.string().trim(),
     age: z.string().trim(),
     roleIds: z.array(z.string()).min(1, 'Elige al menos un rol.'),
     familyId: z.string(),
     organizationId: z.string(),
+    /** Solo al crear, y solo con familia elegida: deja a la persona como titular de ese hogar. */
+    isHouseholdHead: z.boolean(),
   })
-  .superRefine((values, context) => {
-    if (values.phone !== '' && normalizePhone(values.phone) === null) {
-      context.addIssue({ code: z.ZodIssueCode.custom, path: ['phone'], message: PHONE_ERROR })
-    }
-    if (values.age !== '') {
-      const age = Number(values.age)
-      if (!Number.isInteger(age)) {
-        context.addIssue({ code: z.ZodIssueCode.custom, path: ['age'], message: 'La edad debe ser un número entero.' })
-      } else if (age < USER_AGE_MIN) {
-        context.addIssue({ code: z.ZodIssueCode.custom, path: ['age'], message: `La edad mínima es ${USER_AGE_MIN} años.` })
-      } else if (age > USER_AGE_MAX) {
-        context.addIssue({ code: z.ZodIssueCode.custom, path: ['age'], message: `La edad máxima es ${USER_AGE_MAX} años.` })
-      }
-    }
-  })
+  .superRefine(checkPhoneAndAge)
 
 export type UserFormValues = z.infer<typeof userFormSchema>
 
@@ -88,6 +100,7 @@ export const EMPTY_USER_FORM: UserFormValues = {
   roleIds: [],
   familyId: '',
   organizationId: '',
+  isHouseholdHead: false,
 }
 
 export function toUserFormValues(user: UserListItem): UserFormValues {
@@ -100,6 +113,7 @@ export function toUserFormValues(user: UserListItem): UserFormValues {
     roleIds: user.roles.map((role) => role.id),
     familyId: user.family?.id ?? '',
     organizationId: '',
+    isHouseholdHead: false,
   }
 }
 
@@ -124,7 +138,11 @@ export function toCreatePayload(values: UserFormValues, { sendOrganization }: Cr
   const phone = normalizePhone(values.phone)
   if (phone) payload.phone = phone
   if (values.age !== '') payload.age = Number(values.age)
-  if (values.familyId) payload.familyId = values.familyId
+  if (values.familyId) {
+    payload.familyId = values.familyId
+    // El servidor exige `familyId` para el titular: sin familia la casilla no cuenta.
+    if (values.isHouseholdHead) payload.isHouseholdHead = true
+  }
   if (sendOrganization && values.organizationId) payload.organizationId = values.organizationId
   return payload
 }

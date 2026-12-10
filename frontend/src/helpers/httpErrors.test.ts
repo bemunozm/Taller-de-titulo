@@ -65,6 +65,22 @@ describe('toApiError', () => {
     expect(error.status).toBe(429)
   })
 
+  it('429 con keepRateLimitMessage conserva el mensaje propio del servidor', () => {
+    const own = 'Espera 60 segundos antes de reenviar el correo a esta cuenta.'
+    const error = toApiError(httpError(429, { message: own }), 'fallback', {}, { keepRateLimitMessage: true })
+
+    expect(error.message).toBe(own)
+    expect(error.status).toBe(429)
+  })
+
+  it('429 con keepRateLimitMessage sigue ocultando el texto técnico del limitador y la falta de mensaje', () => {
+    const options = { keepRateLimitMessage: true }
+
+    expect(toApiError(httpError(429, { message: 'ThrottlerException: Too Many Requests' }), 'f', {}, options).message).toBe(RATE_LIMIT_MESSAGE)
+    expect(toApiError(httpError(429, { message: 'Too Many Requests' }), 'f', {}, options).message).toBe(RATE_LIMIT_MESSAGE)
+    expect(toApiError(httpError(429, {}), 'f', {}, options).message).toBe(RATE_LIMIT_MESSAGE)
+  })
+
   it('red caída o error no HTTP: sin código', () => {
     expect(toApiError(new AxiosError('Network Error', 'ERR_NETWORK'), 'fallback')).toMatchObject({
       message: 'fallback',

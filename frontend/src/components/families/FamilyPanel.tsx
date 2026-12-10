@@ -118,6 +118,7 @@ function FamilyBody({
           <FamilyMembersSection
             key={family.id}
             members={detail?.members}
+            headUserId={detail?.headUserId ?? ('headUserId' in family ? family.headUserId : null)}
             expectedCount={'memberCount' in family ? family.memberCount : 0}
             permissions={permissions}
             actions={actions}

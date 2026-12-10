@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { ONBOARDING_PATH, needsOnboarding } from '@/helpers/homePath'
 import { useAuth } from '@/hooks/useAuth'
 import {
   INVITATION_DELAY_MS,
@@ -9,9 +10,18 @@ import {
 } from '@/helpers/pushInvitation'
 import type { PushChannelStatus } from '@/hooks/usePushChannel'
 
-/** Rutas donde no se interrumpe: ya hay una invitación en la propia pantalla, o no hay sesión. */
+/**
+ * Rutas donde no se interrumpe: ya hay una invitación en la propia pantalla (el paso "Instala Vigilia y activa
+ * los permisos" del asistente de bienvenida, o "Avisos" del perfil), o no hay sesión.
+ */
 function isQuietRoute(pathname: string): boolean {
-  return pathname === '/' || pathname.startsWith('/auth') || pathname.startsWith('/profile/notifications')
+  return (
+    pathname === '/' ||
+    pathname.startsWith('/auth') ||
+    pathname.startsWith('/profile/notifications') ||
+    pathname === ONBOARDING_PATH ||
+    pathname.startsWith(`${ONBOARDING_PATH}/`)
+  )
 }
 
 /** Hay un diálogo abierto (p. ej. una visita esperando respuesta): no se pone otra hoja encima. */
@@ -43,7 +53,10 @@ export function usePushInvitation(status: PushChannelStatus, pathname: string): 
     if (userId) recordAppVisit()
   }, [userId])
 
-  const eligible = Boolean(userId) && (status === 'ready' || status === 'ios-install') && !isQuietRoute(pathname)
+  // Mientras la configuración guiada esté pendiente no se interrumpe en ninguna ruta: el asistente ya ofrece los
+  // avisos en su propio paso, y la persona decide ahí (si dijo "ahora no", `recordDismissal` ya la pospuso).
+  const suppressed = isQuietRoute(pathname) || needsOnboarding(user)
+  const eligible = Boolean(userId) && (status === 'ready' || status === 'ios-install') && !suppressed
 
   useEffect(() => {
     if (!eligible) return
@@ -66,5 +79,6 @@ export function usePushInvitation(status: PushChannelStatus, pathname: string): 
   }, [])
   const close = useCallback(() => setOpen(false), [])
 
-  return { open, dismiss, close }
+  // Una hoja que ya estaba abierta tampoco se queda encima del asistente si la persona llega a él.
+  return { open: open && !suppressed, dismiss, close }
 }

@@ -1,0 +1,266 @@
+import { DEVICES_ROUTE } from '@/helpers/notificationSettingsRoutes'
+import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
+
+/**
+ * Pasos de la configuración guiada del residente, como lista declarativa. Para sumar un paso (p. ej.
+ * "Reconocimiento en el acceso" entre Privacidad y Vehículos) se agrega aquí y su pantalla en
+ * `onboardingSteps.tsx`: el asistente, la barra de progreso y la reanudación no cambian.
+ *
+ * "Instalar y avisos" va justo después de Privacidad a propósito: en iPhone la persona instala Vigilia desde
+ * Safari y abre la app instalada, que es otra ventana con almacenamiento propio (el paso guardado en
+ * `localStorage` no la sigue). Sin dato guardado la reanudación parte del primer paso posterior a Privacidad,
+ * así que al iniciar sesión en la app instalada cae justo aquí.
+ */
+export const ONBOARDING_STEP_IDS = ['welcome', 'profile', 'privacy', 'device', 'vehicles', 'household', 'visits', 'done'] as const
+export type OnboardingStepId = (typeof ONBOARDING_STEP_IDS)[number]
+
+export interface OnboardingStepDefinition {
+  id: OnboardingStepId
+  /** Nombre corto, para el lector de pantalla y el resumen. */
+  title: string
+  /** Se puede dejar para después ("Ahora no"). */
+  optional: boolean
+}
+
+export const ONBOARDING_STEPS: readonly OnboardingStepDefinition[] = [
+  { id: 'welcome', title: 'Bienvenida', optional: false },
+  { id: 'profile', title: 'Tus datos', optional: true },
+  { id: 'privacy', title: 'Privacidad', optional: false },
+  { id: 'device', title: 'Instalar y avisos', optional: true },
+  { id: 'vehicles', title: 'Tus vehículos', optional: true },
+  { id: 'household', title: 'Tu hogar', optional: true },
+  { id: 'visits', title: 'Visitas', optional: true },
+  { id: 'done', title: 'Listo', optional: false },
+]
+
+/** El paso que ningún otro permite saltarse: hasta aceptar la política no se avanza más allá. */
+export const PRIVACY_STEP_ID: OnboardingStepId = 'privacy'
+
+interface PrivacyAcceptance {
+  privacyPolicyAcceptedVersion?: string | null
+  /** La versión que el servidor acepta hoy (`GET /auth/user`). */
+  currentPrivacyPolicyVersion?: string | null
+}
+
+/**
+ * La versión de la política que se acepta en el asistente: la que informa el servidor y, solo si el campo no
+ * viene (backend antiguo), la que trae esta aplicación.
+ */
+export function currentPrivacyVersion(user: Pick<PrivacyAcceptance, 'currentPrivacyPolicyVersion'> | null | undefined): string {
+  const fromServer = user?.currentPrivacyPolicyVersion
+  return typeof fromServer === 'string' && fromServer !== '' ? fromServer : PRIVACY_POLICY_VERSION
+}
+
+/** ¿Aceptó la versión vigente de la política? Una versión anterior pide aceptar de nuevo. */
+export function hasAcceptedCurrentPrivacy(user: PrivacyAcceptance | null | undefined): boolean {
+  return user != null && user.privacyPolicyAcceptedVersion === currentPrivacyVersion(user)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reanudación: el paso se guarda por persona en el navegador y se corrige con los datos reales
+// ---------------------------------------------------------------------------------------------
+
+const STORAGE_PREFIX = 'vigilia:onboarding:v1:'
+
+export function onboardingStorageKey(userId: string): string {
+  return `${STORAGE_PREFIX}${userId}`
+}
+
+function isStepId(value: unknown): value is OnboardingStepId {
+  return typeof value === 'string' && (ONBOARDING_STEP_IDS as readonly string[]).includes(value)
+}
+
+function getStorage(): Storage | null {
+  try {
+    return typeof window === 'undefined' ? null : window.localStorage
+  } catch {
+    // Algunos navegadores bloquean el almacenamiento (modo privado, permisos): se sigue sin reanudar.
+    return null
+  }
+}
+
+export function loadOnboardingStep(userId: string, storage: Storage | null = getStorage()): OnboardingStepId | null {
+  if (!storage) return null
+  try {
+    const raw = storage.getItem(onboardingStorageKey(userId))
+    if (raw === null) return null
+    const parsed: unknown = JSON.parse(raw)
+    const step = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>).step : undefined
+    return isStepId(step) ? step : null
+  } catch {
+    return null
+  }
+}
+
+export function saveOnboardingStep(userId: string, step: OnboardingStepId, storage: Storage | null = getStorage()): void {
+  if (!storage) return
+  try {
+    storage.setItem(onboardingStorageKey(userId), JSON.stringify({ step }))
+  } catch {
+    // Sin cupo o sin permiso: no pasa nada, solo no se podrá retomar en el mismo paso.
+  }
+}
+
+export function clearOnboardingStep(userId: string, storage: Storage | null = getStorage()): void {
+  if (!storage) return
+  try {
+    storage.removeItem(onboardingStorageKey(userId))
+  } catch {
+    // Igual que al guardar.
+  }
+}
+
+interface InitialStepInput {
+  steps?: readonly OnboardingStepDefinition[]
+  /** Lo último que se guardó en este navegador, si hay algo. */
+  stored: OnboardingStepId | null
+  privacyAccepted: boolean
+}
+
+/**
+ * Índice del paso en que se retoma. Sin política aceptada nunca pasa del paso de privacidad (aunque el
+ * navegador recuerde uno posterior); con ella aceptada y sin nada guardado (otro equipo, datos del
+ * navegador borrados) se retoma justo después de la privacidad, que es lo último que el servidor sabe.
+ */
+export function resolveInitialStepIndex({ steps = ONBOARDING_STEPS, stored, privacyAccepted }: InitialStepInput): number {
+  const privacyIndex = steps.findIndex((step) => step.id === PRIVACY_STEP_ID)
+  const storedIndex = stored === null ? -1 : steps.findIndex((step) => step.id === stored)
+  const last = steps.length - 1
+
+  if (!privacyAccepted) {
+    const wanted = storedIndex < 0 ? 0 : storedIndex
+    return privacyIndex < 0 ? Math.min(wanted, last) : Math.min(wanted, privacyIndex)
+  }
+  if (storedIndex >= 0) return Math.min(storedIndex, last)
+  return Math.min(privacyIndex < 0 ? 0 : privacyIndex + 1, last)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pendientes que el panel recuerda tras la configuración
+// ---------------------------------------------------------------------------------------------
+
+export type OnboardingReminderId = 'vehicles' | 'household' | 'phone' | 'device'
+
+export interface OnboardingReminder {
+  id: OnboardingReminderId
+  title: string
+  detail: string
+  /** Destino de la acción; `null` cuando la acción abre una hoja en el mismo panel. */
+  to: string | null
+  actionLabel: string
+  /** Se puede descartar para siempre (queda guardado por persona). */
+  dismissible: boolean
+}
+
+/**
+ * Lo que el navegador dice de este equipo, leído en vivo (nunca guardado):
+ * - `installed`: Vigilia corre como app instalada.
+ * - `notifications`: `active` ya recibe avisos; `pending` se pueden activar (o falta instalar/desbloquear);
+ *   `unavailable` este equipo no puede (no es un pendiente de la persona); `undefined` todavía se averigua.
+ */
+export interface DeviceSignals {
+  installed?: boolean
+  notifications?: 'active' | 'pending' | 'unavailable'
+}
+
+interface ReminderInput {
+  /** `undefined` mientras cargan: sin dato no se recuerda nada (evita parpadeos). */
+  vehicleCount: number | undefined
+  /** Es el titular del hogar. */
+  isHouseholdHead: boolean
+  /** Puede invitar (titular con el permiso); por defecto, lo mismo que `isHouseholdHead`. */
+  canInvite?: boolean
+  /** Miembros vigentes del hogar, incluido el titular; `undefined` si no se pudo leer. */
+  householdMemberCount: number | undefined
+  /** Solicitudes de invitación pendientes de aprobar. */
+  pendingInvitations?: number
+  hasPhone: boolean
+  /** La persona ya descartó el recordatorio del teléfono. */
+  phoneDismissed?: boolean
+  device?: DeviceSignals
+}
+
+export function computeOnboardingReminders({
+  vehicleCount,
+  isHouseholdHead,
+  canInvite = isHouseholdHead,
+  householdMemberCount,
+  pendingInvitations = 0,
+  hasPhone,
+  phoneDismissed = false,
+  device,
+}: ReminderInput): OnboardingReminder[] {
+  const reminders: OnboardingReminder[] = []
+  if (vehicleCount === 0) {
+    reminders.push({
+      id: 'vehicles',
+      title: 'Registra tu vehículo',
+      detail: 'Así el portón te reconoce por la patente y te abre solo.',
+      to: '/vehicles?new=1',
+      actionLabel: 'Registrar',
+      dismissible: false,
+    })
+  }
+  // Deja de recordarse apenas hay alguien más en el hogar o una solicitud esperando a la administración.
+  if (canInvite && householdMemberCount !== undefined && householdMemberCount <= 1 && pendingInvitations === 0) {
+    reminders.push({
+      id: 'household',
+      title: 'Invita a tu familia',
+      detail: 'Envía una solicitud por cada persona de tu hogar: la administración la aprueba y cada una recibe su propia cuenta para registrar vehículos y visitas.',
+      to: null,
+      actionLabel: 'Invitar',
+      dismissible: false,
+    })
+  }
+  // El teléfono es opcional: solo se le sugiere al titular (la conserjería lo llama a él) y puede descartarse.
+  if (isHouseholdHead && !hasPhone && !phoneDismissed) {
+    reminders.push({
+      id: 'phone',
+      title: 'Agrega tu teléfono',
+      detail: 'La conserjería lo usa para avisarte cuando llega alguien.',
+      to: '/my-profile',
+      actionLabel: 'Agregar',
+      dismissible: true,
+    })
+  }
+  // Si este equipo no puede recibir avisos no es un pendiente de la persona: no se recuerda.
+  if (device?.notifications === 'pending') {
+    reminders.push({
+      id: 'device',
+      title: 'Instala Vigilia y activa los avisos',
+      detail: 'Así te enteras al instante cuando llega una visita o la conserjería te llama, aunque tengas Vigilia cerrada.',
+      to: DEVICES_ROUTE,
+      actionLabel: 'Activar',
+      dismissible: false,
+    })
+  }
+  return reminders
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recordatorios descartados: se guardan por persona en este navegador
+// ---------------------------------------------------------------------------------------------
+
+const DISMISSED_PREFIX = 'vigilia:onboarding-reminder-dismissed:v1:'
+
+export function dismissedReminderKey(userId: string, id: OnboardingReminderId): string {
+  return `${DISMISSED_PREFIX}${userId}:${id}`
+}
+
+export function isReminderDismissed(userId: string, id: OnboardingReminderId, storage: Storage | null = getStorage()): boolean {
+  if (!storage) return false
+  try {
+    return storage.getItem(dismissedReminderKey(userId, id)) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function dismissReminder(userId: string, id: OnboardingReminderId, storage: Storage | null = getStorage()): void {
+  if (!storage) return
+  try {
+    storage.setItem(dismissedReminderKey(userId, id), '1')
+  } catch {
+    // Sin almacenamiento: el recordatorio vuelve a aparecer en la próxima visita, no pasa nada más.
+  }
+}

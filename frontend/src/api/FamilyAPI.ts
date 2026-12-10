@@ -1,5 +1,5 @@
 import api from '@/lib/axios'
-import { toApiError } from '@/helpers/httpErrors'
+import { ApiError, RATE_LIMIT_MESSAGE, toApiError } from '@/helpers/httpErrors'
 import type {
   AvailableUser,
   AvailableUsersParams,
@@ -10,6 +10,10 @@ import type {
   ListFamiliesParams,
   UpdateFamilyPayload,
 } from '@/types/index'
+import { parseCancelInvitationResult, parseHousehold, parseInviteMemberResult } from '@/types/household'
+import type { CancelInvitationResult, Household, InviteMemberPayload, InviteMemberResult } from '@/types/household'
+
+export const INVITE_RATE_LIMIT_MESSAGE = 'Enviaste muchas solicitudes. Inténtalo de nuevo en una hora.'
 
 /** Listado paginado en el servidor: búsqueda, estado y conteos (`GET /families`). */
 export async function listFamilies(params: ListFamiliesParams = {}): Promise<FamilyPage> {
@@ -120,5 +124,97 @@ export async function getAvailableUsers(params: AvailableUsersParams = {}): Prom
     return data
   } catch (error) {
     throw toApiError(error, 'No pudimos buscar personas.')
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mi hogar: lo que hace el residente sobre su propia familia
+// ---------------------------------------------------------------------------------------------
+
+/** El hogar de quien tiene la sesión. `null` si no tiene familia (el servidor responde 404). */
+export async function getMyFamily(): Promise<Household | null> {
+  try {
+    const { data } = await api.get<unknown>('/families/mine')
+    return parseHousehold(data)
+  } catch (error) {
+    const apiError = toApiError(error, 'No pudimos cargar tu hogar.')
+    if (apiError.status === 404) return null
+    throw apiError
+  }
+}
+
+/**
+ * El titular pide sumar a un familiar: queda una SOLICITUD pendiente que la administración aprueba. Todavía no
+ * se crea ninguna cuenta ni sale ningún correo.
+ * 400: datos inválidos, RUT con dígito verificador incorrecto u hogar lleno. 403: no es el titular.
+ * 409 (`field` = rut o email): ya hay una solicitud pendiente o una persona de su propio hogar con ese dato.
+ */
+export async function inviteFamilyMember(payload: InviteMemberPayload): Promise<InviteMemberResult> {
+  try {
+    const { data } = await api.post<unknown>('/families/mine/invitations', payload)
+    return parseInviteMemberResult(data)
+  } catch (error) {
+    const apiError = toApiError(
+      error,
+      'No pudimos enviar la solicitud. Inténtalo de nuevo.',
+      {
+        403: 'Solo el titular del hogar puede invitar a otras personas.',
+        409: 'Ese RUT o ese correo ya están en tu hogar o en una solicitud pendiente.',
+      },
+      { keepRateLimitMessage: true },
+    )
+    // El límite es de 10 solicitudes por hora: si el servidor no dijo nada legible, no se promete "un momento".
+    if (apiError.status === 429 && apiError.message === RATE_LIMIT_MESSAGE) {
+      throw new ApiError(INVITE_RATE_LIMIT_MESSAGE, 429)
+    }
+    throw apiError
+  }
+}
+
+/** El titular cancela una solicitud que sigue pendiente. */
+export async function cancelHouseholdInvitation(invitationId: string): Promise<CancelInvitationResult> {
+  try {
+    const { data } = await api.delete<unknown>(`/families/mine/invitations/${invitationId}`)
+    return parseCancelInvitationResult(data, invitationId)
+  } catch (error) {
+    throw toApiError(error, 'No pudimos cancelar la solicitud. Inténtalo de nuevo.', {
+      403: 'Solo el titular del hogar puede cancelar solicitudes.',
+      404: 'Esa solicitud ya no existe.',
+      409: 'Esa solicitud ya no está pendiente, así que no se puede cancelar.',
+    })
+  }
+}
+
+/**
+ * Reenvía el correo de activación a un familiar cuya solicitud ya se aprobó y que aún no creó su contraseña.
+ * El 429 trae un mensaje del servidor que dice qué tope se alcanzó (60 s entre envíos, 3 en 24 h, 5 en total):
+ * se muestra tal cual.
+ */
+export async function resendFamilyMemberActivation(userId: string): Promise<void> {
+  try {
+    await api.post(`/families/mine/members/${userId}/resend-activation`)
+  } catch (error) {
+    throw toApiError(
+      error,
+      'No pudimos reenviar el correo.',
+      {
+        403: 'Solo el titular del hogar puede reenviar invitaciones.',
+        404: 'No encontramos a esa persona en tu hogar.',
+        409: 'Esa cuenta ya está activa o fue deshabilitada.',
+        503: 'No pudimos enviar el correo. Inténtalo de nuevo en unos minutos.',
+      },
+      { keepRateLimitMessage: true },
+    )
+  }
+}
+
+/** Administración: define quién es el titular del hogar (`null` lo deja sin titular). Exige `families.update`. */
+export async function setFamilyHead({ familyId, userId }: { familyId: string; userId: string | null }): Promise<void> {
+  try {
+    await api.patch(`/families/${familyId}/head`, { userId })
+  } catch (error) {
+    throw toApiError(error, 'No pudimos cambiar el titular del hogar.', {
+      403: 'No tienes permiso para cambiar el titular del hogar.',
+    })
   }
 }
