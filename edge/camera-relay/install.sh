@@ -17,7 +17,7 @@
 #   apagados y unattended-upgrades (seguridad + Raspberry Pi, sin reinicio);
 # - usuarios de sistema vigilia-relay (MediaMTX) y vigilia-probe (ffprobe),
 #   ambos en /etc/cron.deny;
-# - el kit en /opt/vigilia-relay (conserva mediamtx.prev) y MediaMTX v1.15.2
+# - el kit en /opt/vigilia-relay (conserva mediamtx.prev) y MediaMTX v1.22.1
 #   con SHA256 fijado (solo el binario: el tar trae un mediamtx.yml con todo
 #   abierto);
 # - /etc/vigilia-relay, las unidades systemd y sshd (solo clave, solo el
@@ -49,13 +49,13 @@
 # =============================================================================
 set -euo pipefail
 
-MEDIAMTX_VERSION="v1.15.2"
+MEDIAMTX_VERSION="v1.22.1"
 MEDIAMTX_TARBALL="mediamtx_${MEDIAMTX_VERSION}_linux_arm64.tar.gz"
-# checksums.sha256 del release v1.15.2 (= digest del asset en la API de GitHub).
-MEDIAMTX_SHA256="c9ad9ae5f93c1a84a3a52055f630687498b98566e735b5177ed604fefa7072b5"
+# checksums.sha256 del release v1.22.1 (= digest del asset en la API de GitHub).
+MEDIAMTX_SHA256="8e87db9faa4f875a1edbae708cfc817ded30ea24a0a249a7f30ae46015d53bf7"
 # SHA256 del binario `mediamtx` dentro de ese tar: decide si ya está instalado
 # (un --version se puede falsificar; el hash no).
-MEDIAMTX_BINARY_SHA256="3785d687628169df5a1686b763af564e10050bf1a4cffc85e6b4e8d2d38c4be0"
+MEDIAMTX_BINARY_SHA256="f02bca188f6faef3e226fa2dcbe9bc0a472b00d479d4172a600b1c590ba89c4b"
 MEDIAMTX_URL="https://github.com/bluenviron/mediamtx/releases/download/${MEDIAMTX_VERSION}/${MEDIAMTX_TARBALL}"
 EXPECTED_ARCH="aarch64"
 EXPECTED_DPKG_ARCH="arm64"
@@ -570,6 +570,13 @@ install_mediamtx() {
         info "MediaMTX $MEDIAMTX_VERSION ya instalado (SHA256 del binario verificado)"
         return
     fi
+    # Antes de tocar el binario: la config activa tiene que poder migrarse a
+    # esta versión. Si no, se aborta con el binario anterior todavía en su
+    # lugar (el nuevo, con una config vieja, arrancaría con MoQ abierto o no
+    # arrancaría).
+    if [[ -x "$CLI" ]] && ! "$CLI" init --check; then
+        error "La config actual no se puede migrar a MediaMTX $MEDIAMTX_VERSION: no se cambió el binario"
+    fi
     temp_dir
     local tarball="$TEMP_DIR/$MEDIAMTX_TARBALL"
     if [[ -f "$KIT_DIR/$MEDIAMTX_TARBALL" ]]; then
@@ -617,9 +624,23 @@ configure_etc() {
             chmod 600 "$ETC_DIR/$file"
         fi
     done
-    local output
-    output="$("$CLI" init)"
+    # init comparte el lock con apply y follow-nvr (timer cada 5 min): si justo
+    # hay uno en curso (código 8), se espera en vez de abortar con el binario
+    # ya cambiado.
+    local output status attempt
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        status=0
+        output="$("$CLI" init)" || status=$?
+        if [[ $status -ne 8 ]]; then
+            break
+        fi
+        info "Otro comando de vigilia-relay está en curso: reintentando init ($attempt/12)"
+        sleep 5
+    done
     echo "  $output"
+    if [[ $status -ne 0 ]]; then
+        error "vigilia-relay init falló (código $status): revisa el mensaje de arriba y vuelve a correr install.sh"
+    fi
     if [[ "$output" != *"sin cambios"* ]]; then
         CHANGES=$((CHANGES + 1))
     fi

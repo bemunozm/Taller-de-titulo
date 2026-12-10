@@ -64,9 +64,9 @@ def test_readme_documents_follow_nvr() -> None:
         assert code in readme
 
 
-def test_version_files_agree_on_0_4_0() -> None:
-    assert (KIT / "VERSION").read_text(encoding="utf-8").strip() == "0.4.0"
-    assert 'KIT_VERSION = "0.4.0"' in (KIT / "vigilia_relay.py").read_text(encoding="utf-8")
+def test_version_files_agree_on_0_5_0() -> None:
+    assert (KIT / "VERSION").read_text(encoding="utf-8").strip() == "0.5.0"
+    assert 'KIT_VERSION = "0.5.0"' in (KIT / "vigilia_relay.py").read_text(encoding="utf-8")
 
 
 def test_iot_nginx_unit_contract() -> None:
