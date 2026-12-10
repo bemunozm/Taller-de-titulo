@@ -1018,7 +1018,10 @@ iot_render_profile() {
         printf 'channel=%s\n' "$channel"
     fi
     printf 'ap-isolation=1\n\n'
-    printf '[wifi-security]\nkey-mgmt=wpa-psk\nproto=rsn\npairwise=ccmp\ngroup=ccmp\npsk=%s\n\n' "$IOT_PSK"
+    # pmf=1 (tramas de gestión protegidas DESACTIVADAS): con el valor por defecto de NetworkManager
+    # el AP de la Pi 3B (brcmfmac) las anuncia y los módulos ESP32 no logran asociarse. Sin esta
+    # línea el AP levanta bien y el portón queda sin red (pasó en el condominio, 2026-12-10).
+    printf '[wifi-security]\nkey-mgmt=wpa-psk\nproto=rsn\npairwise=ccmp\ngroup=ccmp\npmf=1\npsk=%s\n\n' "$IOT_PSK"
     printf '[ipv4]\nmethod=shared\naddress1=%s\n\n[ipv6]\nmethod=disabled\n\n[proxy]\n' "$IOT_ADDRESS"
 }
 
@@ -1049,12 +1052,15 @@ iot_profile_diff() {
     [[ "$value" == 100 ]] || IOT_DIFF_SOFT+=("autoconnect-priority")
     value="$(nm_keyfile_get "$file" interface-name connection || true)"
     [[ "$value" == "$IOT_IFACE" ]] || IOT_DIFF_SOFT+=("interface-name")
+    # NetworkManager escribe estas tres como listas ("rsn;"): el ';' final no es una diferencia.
     value="$(nm_keyfile_get "$file" proto wifi-security 802-11-wireless-security || true)"
-    [[ "$value" == rsn ]] || IOT_DIFF_SOFT+=("proto=rsn")
+    [[ "${value%;}" == rsn ]] || IOT_DIFF_SOFT+=("proto=rsn")
     value="$(nm_keyfile_get "$file" pairwise wifi-security 802-11-wireless-security || true)"
-    [[ "$value" == ccmp ]] || IOT_DIFF_SOFT+=("pairwise=ccmp")
+    [[ "${value%;}" == ccmp ]] || IOT_DIFF_SOFT+=("pairwise=ccmp")
     value="$(nm_keyfile_get "$file" group wifi-security 802-11-wireless-security || true)"
-    [[ "$value" == ccmp ]] || IOT_DIFF_SOFT+=("group=ccmp")
+    [[ "${value%;}" == ccmp ]] || IOT_DIFF_SOFT+=("group=ccmp")
+    value="$(nm_keyfile_get "$file" pmf wifi-security 802-11-wireless-security || true)"
+    [[ "$value" == 1 ]] || IOT_DIFF_SOFT+=("pmf=1")
     value="$(nm_keyfile_get "$file" method ipv6 || true)"
     [[ "$value" == disabled || "$value" == ignore ]] || IOT_DIFF_SOFT+=("ipv6")
     if [[ -n "$IOT_CHANNEL" ]]; then
