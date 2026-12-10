@@ -116,10 +116,12 @@ def test_low_mean_similarity_means_unidentified(gallery, basis):
 
 
 def test_mean_similarity_is_over_all_frames_not_only_the_winning_ones(gallery, basis):
-    # 2 of 3 frames are great, the third is a miss: mean 0.5667 passes 0.45 ... but 0.6 does not
+    # 2 of 3 frames are great, the third is a miss: the mean is (1 + 1 + 0.1) / 3 = 0.70. It passes 0.5
+    # and fails 0.8. Never compare against 0.7 itself: the mean lands on either side of it depending on
+    # floating point rounding, which made this test fail on some machines.
     queries = [basis[0], basis[0], at(basis[0], basis[2], 0.1)]
     assert mt.FaceMatcher(gallery, threshold=0.5).match(queries).identity_id == 'ana'
-    assert mt.FaceMatcher(gallery, threshold=0.7).match(queries).reason == mt.REASON_LOW_SCORE
+    assert mt.FaceMatcher(gallery, threshold=0.8).match(queries).reason == mt.REASON_LOW_SCORE
 
 
 def test_two_similar_identities_without_margin_are_not_identified(basis):
