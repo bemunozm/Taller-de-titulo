@@ -151,7 +151,13 @@ export function FamiliesView() {
       [FAMILY_PARAMS.family]: null,
     })
   const changeInvitationStatus = (next: InvitationStatusFilter) =>
-    updateParams({ [INVITATION_PARAMS.status]: next === 'pending' ? null : next, [INVITATION_PARAMS.section]: REQUESTS_SECTION })
+    updateParams({
+      [INVITATION_PARAMS.status]: next === 'pending' ? null : next,
+      [INVITATION_PARAMS.section]: REQUESTS_SECTION,
+      [INVITATION_PARAMS.invitation]: null,
+    })
+  const selectInvitation = (id: string | null) =>
+    updateParams({ [INVITATION_PARAMS.invitation]: id, [INVITATION_PARAMS.section]: REQUESTS_SECTION })
 
   const changeStatus = (next: FamilyStatus) => updateParams({ ...familyStatusChanges(next), [FAMILY_PARAMS.family]: null })
   const clearFilters = () => {
@@ -340,7 +346,13 @@ export function FamiliesView() {
       ) : null}
 
       {requestsOpen ? (
-        <HouseholdInvitationsSection status={invitationStatus} onStatusChange={changeInvitationStatus} highlightId={highlightedInvitation} />
+        <HouseholdInvitationsSection
+          status={invitationStatus}
+          onStatusChange={changeInvitationStatus}
+          highlightId={highlightedInvitation}
+          onSelect={selectInvitation}
+          pendingCount={pendingInvitations}
+        />
       ) : (
         <>
           {canViewAll ? (

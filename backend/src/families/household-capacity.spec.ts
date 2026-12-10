@@ -1,4 +1,5 @@
 import {
+  countHouseholdOccupancies,
   countHouseholdOccupancy,
   isLockNotAvailable,
   lockHouseholdFamily,
@@ -24,6 +25,36 @@ describe('household-capacity', () => {
     expect(sql).toContain('"anonymizedAt" IS NULL');
     // Solo las pendientes ocupan cupo.
     expect(sql).toContain(`"status" = 'pending'`);
+  });
+
+  it('countHouseholdOccupancies: una consulta para varias familias, mismo criterio que la individual', async () => {
+    const query = jest.fn().mockResolvedValue([
+      { familyId: 'fam-1', members: 3, pending: '2' },
+      { familyId: 'fam-2', members: 0, pending: 0 },
+    ]);
+
+    const result = await countHouseholdOccupancies({ query }, [
+      'fam-1',
+      'fam-2',
+      'fam-1',
+    ]);
+
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(result.get('fam-1')).toEqual({ members: 3, pendingInvitations: 2 });
+    expect(result.get('fam-2')).toEqual({ members: 0, pendingInvitations: 0 });
+    const [sql, params] = query.mock.calls[0] as [string, unknown[]];
+    expect(params).toEqual([['fam-1', 'fam-2']]);
+    expect(sql).toContain('"deletedAt" IS NULL AND "anonymizedAt" IS NULL');
+    expect(sql).toContain(`"status" = 'pending'`);
+  });
+
+  it('countHouseholdOccupancies: sin ids no consulta', async () => {
+    const query = jest.fn();
+
+    const result = await countHouseholdOccupancies({ query }, []);
+
+    expect(result.size).toBe(0);
+    expect(query).not.toHaveBeenCalled();
   });
 
   it('lockHouseholdFamily: FOR NO KEY UPDATE (no FOR UPDATE) acotado al condominio y a familias no eliminadas; devuelve titular y estado', async () => {

@@ -1,11 +1,12 @@
-import { ArrowLeftIcon } from '@heroicons/react/16/solid'
+import { ArrowLeftIcon, CheckIcon } from '@heroicons/react/16/solid'
 import clsx from 'clsx'
 import { useEffect, useRef, type ComponentType, type ReactNode, type SVGProps } from 'react'
 import { Button } from '@/components/ui/Button'
-import { BRAND_BUTTON_FIT, SECONDARY_BUTTON, TEXT_BUTTON } from '@/components/visits/visitButtonStyles'
+import { SECONDARY_BUTTON, TEXT_BUTTON } from '@/components/visits/visitButtonStyles'
+import { useVisualViewportBox } from '@/hooks/useVisualViewportBox'
 
 // ---------------------------------------------------------------------------------------------
-// Marco de la página: logo, progreso y la columna donde vive cada paso
+// Marco de la página: cabecera fija, contenido con su propio scroll y pie fuera del scroll
 // ---------------------------------------------------------------------------------------------
 
 interface OnboardingFrameProps {
@@ -13,16 +14,31 @@ interface OnboardingFrameProps {
   stepIndex: number
   stepCount: number
   stepTitle: string
+  /** Los pasos en orden, para la lista lateral de PC. */
+  steps?: ReadonlyArray<{ id: string; title: string }>
+  /** Normalmente un `StepScaffold`, que aporta la zona con scroll y el pie. */
   children: ReactNode
 }
 
-export function OnboardingFrame({ stepIndex, stepCount, stepTitle, children }: OnboardingFrameProps) {
+/**
+ * Tres zonas con el alto de la pantalla: cabecera (logo, "Paso n de 8", barra), contenido que se desplaza por
+ * dentro y pie propio, opaco y fuera del scroll. Nada queda detrás del pie. En celular, con el teclado abierto
+ * el marco se acota a la zona visible (como las hojas) y la cabecera se esconde para dar sitio. En PC (desde
+ * 1024 px) la lista de pasos va al costado y el contenido vive en una tarjeta; la cabecera pasa a ser solo para
+ * lectores de pantalla.
+ */
+export function OnboardingFrame({ stepIndex, stepCount, stepTitle, steps, children }: OnboardingFrameProps) {
   const position = stepIndex + 1
   const percent = Math.round((position / stepCount) * 100)
+  const keyboard = useVisualViewportBox(true)
 
   return (
-    <div className="flex min-h-dvh flex-col bg-bg text-fg">
-      <header className="mx-auto flex w-full max-w-xl flex-col gap-3 px-5 pt-[max(1.25rem,env(safe-area-inset-top))] pb-2 sm:pt-8">
+    <div
+      data-keyboard={keyboard ? '' : undefined}
+      style={keyboard ? { top: keyboard.top, height: keyboard.height, bottom: 'auto' } : undefined}
+      className="group fixed inset-0 flex flex-col overflow-hidden bg-bg text-fg"
+    >
+      <header className="mx-auto flex w-full max-w-xl shrink-0 flex-col gap-3 px-5 pt-[max(1.25rem,env(safe-area-inset-top))] pb-3 sm:pt-8 max-lg:group-data-[keyboard]:hidden lg:sr-only">
         <div className="flex items-center justify-between gap-3">
           <span className="text-lg font-bold tracking-tight">
             Vigil<span className="text-brand-light">IA+</span>
@@ -38,27 +54,80 @@ export function OnboardingFrame({ stepIndex, stepCount, stepTitle, children }: O
           aria-valuemax={stepCount}
           aria-valuenow={position}
           aria-valuetext={`Paso ${position} de ${stepCount}: ${stepTitle}`}
-          className="h-1.5 overflow-hidden rounded-full bg-surface-2"
+          className="flex h-1.5 gap-1"
         >
-          <div
-            className="h-full rounded-full bg-brand transition-[width] duration-300 ease-(--ease-out) motion-reduce:transition-none"
-            style={{ width: `${percent}%` }}
-          />
+          {Array.from({ length: stepCount }, (_unused, slot) => (
+            <span
+              key={slot}
+              className={clsx(
+                'h-full flex-1 rounded-full transition-colors duration-300 ease-(--ease-out) motion-reduce:transition-none',
+                slot < position ? 'bg-brand' : 'bg-surface-2',
+              )}
+            />
+          ))}
         </div>
+        <span className="sr-only">{percent} % completado</span>
       </header>
-      <main className="mx-auto flex w-full max-w-xl flex-1 flex-col">{children}</main>
+
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:justify-center lg:gap-16 lg:px-8 lg:py-10">
+        {steps ? <StepRail steps={steps} currentIndex={stepIndex} /> : null}
+        <main className="flex min-h-0 w-full min-w-0 flex-1 flex-col lg:max-w-[686px] lg:overflow-hidden lg:rounded-[22px] lg:bg-surface lg:shadow-card">
+          {children}
+        </main>
+      </div>
+    </div>
+  )
+}
+
+/** Lista de los pasos al costado (solo PC). Repite lo que ya dice la barra de avance, por eso no se lee dos veces. */
+function StepRail({ steps, currentIndex }: { steps: ReadonlyArray<{ id: string; title: string }>; currentIndex: number }) {
+  return (
+    <div aria-hidden="true" className="hidden lg:flex lg:w-52 lg:shrink-0 lg:flex-col lg:gap-9 lg:pt-1">
+      <span className="text-lg font-bold tracking-tight">
+        Vigil<span className="text-brand-light">IA+</span>
+      </span>
+      <ol className="flex flex-col gap-3.5">
+        {steps.map((step, slot) => {
+          const done = slot < currentIndex
+          const current = slot === currentIndex
+          return (
+            <li key={step.id} className={clsx('flex items-center gap-3 text-sm', current ? 'font-semibold text-fg' : 'text-fg-muted')}>
+              <span
+                className={clsx(
+                  'flex size-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold',
+                  done && 'bg-success/15 text-success',
+                  current && 'bg-brand text-brand-fg',
+                  !done && !current && 'bg-surface-2 text-fg-muted',
+                )}
+              >
+                {done ? <CheckIcon className="size-4" /> : slot + 1}
+              </span>
+              {step.title}
+            </li>
+          )
+        })}
+      </ol>
+      <p className="text-xs leading-snug text-fg-muted">Puedes cerrar y seguir después: retomamos en el paso donde quedaste.</p>
     </div>
   )
 }
 
 // ---------------------------------------------------------------------------------------------
-// Un paso: título, contenido y barra de acciones fija abajo
+// Un paso: título y contenido con scroll propio, y el pie de acciones aparte
 // ---------------------------------------------------------------------------------------------
 
 type Icon = ComponentType<SVGProps<SVGSVGElement>>
 
+/**
+ * Botón principal del pie: una sola línea siempre (el pie mantiene su alto) y relleno justo para que quepa junto a
+ * la flecha y "Ahora no" en celulares de 360 a 430 px.
+ */
+const PRIMARY_FOOTER_BUTTON = 'min-h-11 items-center! rounded-xl! px-2.5! text-sm! whitespace-nowrap max-[359px]:text-[13px]! lg:px-4!'
+
 export interface StepPrimaryAction {
   label: string
+  /** Versión visual más corta para menos de 360 px; el nombre accesible sigue siendo `label`. */
+  shortLabel?: string
   onClick: () => void
   disabled?: boolean
   /** Texto mientras se guarda; el botón queda deshabilitado. */
@@ -76,16 +145,16 @@ interface StepScaffoldProps {
   onBack: (() => void) | null
   /** "Ahora no": solo en los pasos opcionales que aún no se hicieron. */
   onSkip?: (() => void) | null
-  /** Acción extra junto al botón principal (p. ej. "Agregar otro"). */
-  secondary?: { label: string; onClick: () => void; disabled?: boolean }
+  /** Zona sobre la fila de botones, dentro del pie (la casilla de Privacidad). */
+  footerTop?: ReactNode
 }
 
 /**
- * Estructura común de los pasos. El título recibe el foco al entrar: quien usa lector de pantalla oye en qué
- * paso está y quien navega con teclado parte desde arriba. Los botones quedan fijos al pie, a la altura
- * del pulgar, con la zona segura del iPhone descontada.
+ * Estructura común de los pasos. Devuelve dos hermanos dentro del marco: la zona que hace scroll y el pie. El pie
+ * no es hijo de la zona con scroll ni usa `sticky`: es una franja propia, opaca y de alto estable, con UNA sola
+ * fila (Atrás, "Ahora no" y el botón principal). El título recibe el foco al entrar.
  */
-export function StepScaffold({ icon: StepIcon, title, lead, children, primary, onBack, onSkip, secondary }: StepScaffoldProps) {
+export function StepScaffold({ icon: StepIcon, title, lead, children, primary, onBack, onSkip, footerTop }: StepScaffoldProps) {
   const headingRef = useRef<HTMLHeadingElement>(null)
 
   useEffect(() => {
@@ -95,53 +164,66 @@ export function StepScaffold({ icon: StepIcon, title, lead, children, primary, o
   const primaryBusy = primary.pending === true
 
   return (
-    <div className="flex flex-1 flex-col motion-safe:animate-step-in">
-      <div className="flex flex-col gap-6 px-5 pt-6 pb-8 sm:pt-10">
-        <div className="flex flex-col gap-3">
-          <span aria-hidden="true" className="flex size-12 items-center justify-center rounded-2xl bg-selected text-accent">
-            <StepIcon className="size-6" />
-          </span>
-          <h1
-            ref={headingRef}
-            tabIndex={-1}
-            className="text-[26px] leading-tight font-semibold tracking-[-0.015em] text-balance text-fg outline-none sm:text-3xl"
-          >
-            {title}
-          </h1>
-          {lead ? <div className="text-[15px] leading-relaxed text-fg-muted">{lead}</div> : null}
+    <>
+      <div data-onboarding-scroll="" className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
+        <div className="mx-auto flex w-full max-w-xl flex-col gap-6 px-5 pt-5 pb-8 sm:pt-8 lg:max-w-none lg:px-8 lg:pt-8 motion-safe:animate-step-in">
+          <div className="flex flex-col gap-3">
+            <span aria-hidden="true" className="flex size-12 items-center justify-center rounded-2xl bg-selected text-accent">
+              <StepIcon className="size-6" />
+            </span>
+            <h1
+              ref={headingRef}
+              tabIndex={-1}
+              className="text-[26px] leading-tight font-semibold tracking-[-0.015em] text-balance text-fg outline-none sm:text-3xl"
+            >
+              {title}
+            </h1>
+            {lead ? <div className="text-[15px] leading-relaxed text-fg-muted">{lead}</div> : null}
+          </div>
+          {children}
         </div>
-        {children}
       </div>
 
-      <div className="sticky bottom-0 z-10 mt-auto border-t border-hairline bg-bg/95 px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur supports-[backdrop-filter]:bg-bg/85">
-        <div className="flex items-center gap-2.5">
-          {onBack ? (
-            <button type="button" onClick={onBack} className={clsx(SECONDARY_BUTTON, 'shrink-0 px-3.5')} aria-label="Atrás">
-              <ArrowLeftIcon aria-hidden="true" className="size-4" />
-              <span className="hidden min-[400px]:inline">Atrás</span>
-            </button>
-          ) : null}
-          {secondary ? (
-            <button type="button" onClick={secondary.onClick} disabled={secondary.disabled} className={clsx(SECONDARY_BUTTON, 'min-w-0 flex-1')}>
-              {secondary.label}
-            </button>
-          ) : null}
-          <Button
-            type="button"
-            color="brand"
-            disabled={primary.disabled || primaryBusy}
-            onClick={primary.onClick}
-            className={clsx(BRAND_BUTTON_FIT, 'min-w-0 flex-[1.6]')}
-          >
-            {primaryBusy ? (primary.pendingLabel ?? 'Guardando…') : primary.label}
-          </Button>
+      <footer data-onboarding-footer="" className="shrink-0 border-t border-hairline bg-surface shadow-[0_-8px_20px_-14px_rgb(15_23_42/0.25)] lg:shadow-none">
+        <div className="mx-auto flex w-full max-w-xl flex-col gap-3 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] group-data-[keyboard]:pb-3 sm:px-5 lg:max-w-none lg:px-8 lg:pt-4 lg:pb-5">
+          {footerTop}
+          <div className="flex items-center gap-2 lg:gap-2.5">
+            {onBack ? (
+              <button type="button" onClick={onBack} className={clsx(SECONDARY_BUTTON, 'min-w-11 shrink-0 max-lg:px-3!')} aria-label="Atrás">
+                <ArrowLeftIcon aria-hidden="true" className="size-4" />
+                {/* Con "Ahora no" al lado, en celular queda solo la flecha: el botón principal necesita el sitio. */}
+                <span className={onSkip ? 'hidden lg:inline' : 'hidden min-[400px]:inline'}>Atrás</span>
+              </button>
+            ) : null}
+            {onSkip ? (
+              <button type="button" onClick={onSkip} disabled={primaryBusy} className={clsx(TEXT_BUTTON, 'shrink-0 max-lg:px-2.5!')}>
+                Ahora no
+              </button>
+            ) : null}
+            <Button
+              type="button"
+              color="brand"
+              disabled={primary.disabled || primaryBusy}
+              onClick={primary.onClick}
+              className={clsx(PRIMARY_FOOTER_BUTTON, 'min-w-0 flex-1 lg:ml-auto lg:flex-none lg:min-w-48')}
+            >
+              {primaryBusy ? (
+                (primary.pendingLabel ?? 'Guardando…')
+              ) : primary.shortLabel ? (
+                <>
+                  {/* El nombre accesible es siempre el completo; la versión corta solo se ve en pantallas muy angostas. */}
+                  <span className="max-[359px]:sr-only">{primary.label}</span>
+                  <span aria-hidden="true" className="hidden max-[359px]:inline">
+                    {primary.shortLabel}
+                  </span>
+                </>
+              ) : (
+                primary.label
+              )}
+            </Button>
+          </div>
         </div>
-        {onSkip ? (
-          <button type="button" onClick={onSkip} disabled={primaryBusy} className={clsx(TEXT_BUTTON, 'mt-1 w-full text-fg-muted')}>
-            Ahora no
-          </button>
-        ) : null}
-      </div>
-    </div>
+      </footer>
+    </>
   )
 }

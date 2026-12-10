@@ -9,6 +9,20 @@ import { INVITATION_STATUSES, type HouseholdInvitationStatus } from '@/types/hou
 const personRefSchema = z.object({ id: z.string().min(1), name: z.string().catch('') })
 const unitRefSchema = z.object({ id: z.string().catch(''), identifier: z.string().catch('') })
 
+/** Ocupación del hogar al momento de pedir la lista (la manda el backend nuevo; uno anterior no la trae). */
+const occupancySchema = z.object({
+  currentMembers: z.number().int().nonnegative(),
+  maxMembers: z.number().int().positive(),
+  pendingInvitations: z.number().int().nonnegative(),
+})
+
+export interface HouseholdOccupancy {
+  /** Miembros vigentes + solicitudes pendientes (lo que cuenta contra el tope). */
+  currentMembers: number
+  maxMembers: number
+  pendingInvitations: number
+}
+
 const nullableText = z.string().nullable().optional().catch(null)
 
 export const adminInvitationSchema = z.object({
@@ -33,6 +47,8 @@ export const adminInvitationSchema = z.object({
   decidedBy: personRefSchema.nullable().optional().catch(null),
   rejectionReason: nullableText,
   createdUserId: nullableText,
+  // Opcional a propósito: un backend anterior no manda `household` y la pantalla simplemente no muestra la ocupación.
+  household: occupancySchema.nullable().optional().catch(null),
 })
 
 export interface AdminInvitation {
@@ -50,6 +66,8 @@ export interface AdminInvitation {
   decidedBy: { id: string; name: string } | null
   rejectionReason: string | null
   createdUserId: string | null
+  /** `null` si el backend no la manda o el hogar ya no existe. */
+  household: HouseholdOccupancy | null
 }
 
 export function normalizeAdminInvitation(raw: z.infer<typeof adminInvitationSchema>): AdminInvitation {
@@ -68,6 +86,7 @@ export function normalizeAdminInvitation(raw: z.infer<typeof adminInvitationSche
     decidedBy: raw.decidedBy ?? null,
     rejectionReason: raw.rejectionReason ?? null,
     createdUserId: raw.createdUserId ?? null,
+    household: raw.household ?? null,
   }
 }
 

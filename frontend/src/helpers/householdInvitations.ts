@@ -1,6 +1,24 @@
 import { ApiError } from '@/helpers/httpErrors'
 import type { HouseholdInvitation, HouseholdInvitationStatus } from '@/types/household'
 
+/**
+ * Ocupación del hogar en el detalle de una solicitud. El servidor cuenta `currentMembers` = miembros vigentes +
+ * solicitudes pendientes; aquí siempre se dicen las personas reales (sin las pendientes) y las pendientes aparte.
+ */
+export function describeOccupancy(
+  household: { currentMembers: number; maxMembers: number; pendingInvitations: number },
+  status: HouseholdInvitationStatus,
+): string {
+  const pending = Math.max(household.pendingInvitations, 0)
+  const people = Math.max(household.currentMembers - pending, 0)
+  const base = `${people} de ${household.maxMembers} personas`
+  if (status === 'pending') {
+    return pending <= 1 ? `${base}, más esta solicitud` : `${base}, más ${pending} solicitudes pendientes (incluida esta)`
+  }
+  if (pending === 0) return base
+  return `${base}, más ${pending === 1 ? '1 solicitud pendiente' : `${pending} solicitudes pendientes`}`
+}
+
 /** Cuántas solicitudes ya resueltas se muestran sin pedirlo; el resto queda tras "Ver anteriores". */
 export const RECENT_RESOLVED_VISIBLE = 3
 

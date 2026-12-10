@@ -487,6 +487,9 @@ describe('HouseholdInvitationsService', () => {
   describe('list (administración)', () => {
     beforeEach(() => {
       onQuery = (sql) => {
+        if (sql.includes('unnest(')) {
+          return [{ familyId: FAMILY_ID, members: 4, pending: 2 }];
+        }
         if (sql.includes('count(*)::int')) {
           return [{ total: 3 }];
         }
@@ -538,6 +541,12 @@ describe('HouseholdInvitationsService', () => {
             decidedBy: { id: 'admin-1', name: 'Admin' },
             rejectionReason: null,
             createdUserId: 'new-user',
+            // 4 miembros vigentes + 2 solicitudes pendientes = 6 ocupan cupo.
+            household: {
+              currentMembers: 6,
+              maxMembers: 10,
+              pendingInvitations: 2,
+            },
           },
         ],
         total: 3,
@@ -549,6 +558,80 @@ describe('HouseholdInvitationsService', () => {
       expect(select?.sql).toContain('i."status" = $2');
       expect(select?.sql).toContain('i."familyId" = $3');
       expect(select?.params).toEqual([ORG_A, 'approved', FAMILY_ID, 10, 10]);
+    });
+
+    it('la ocupación de todas las familias de la página sale de UNA sola consulta (sin N+1)', async () => {
+      const OTHER = '5e6f7a8b-1c2d-4e3f-9a4b-5c6d7e8f9012';
+      onQuery = (sql) => {
+        if (sql.includes('unnest(')) {
+          return [
+            { familyId: FAMILY_ID, members: 1, pending: 0 },
+            { familyId: OTHER, members: 3, pending: 1 },
+          ];
+        }
+        if (sql.includes('count(*)::int')) {
+          return [{ total: 3 }];
+        }
+        if (sql.includes('"familyName"')) {
+          return [
+            row({ id: 'i-1', familyName: 'A' }),
+            row({ id: 'i-2', familyName: 'A' }),
+            row({ id: 'i-3', familyId: OTHER, familyName: 'B' }),
+          ];
+        }
+        return undefined;
+      };
+
+      const { items } = await service.list(adminActor(), {});
+
+      const occupancyQueries = queries.filter((q) => q.sql.includes('unnest('));
+      expect(occupancyQueries).toHaveLength(1);
+      // Ids sin repetir.
+      expect(occupancyQueries[0].params).toEqual([[FAMILY_ID, OTHER]]);
+      expect(items.map((i) => i.household)).toEqual([
+        {
+          currentMembers: 1,
+          maxMembers: 10,
+          pendingInvitations: 0,
+        },
+        {
+          currentMembers: 1,
+          maxMembers: 10,
+          pendingInvitations: 0,
+        },
+        {
+          currentMembers: 4,
+          maxMembers: 10,
+          pendingInvitations: 1,
+        },
+      ]);
+    });
+
+    it('household es null si la familia ya no existe (sin fila o eliminada) y no se consulta su ocupación', async () => {
+      onQuery = (sql) => {
+        if (sql.includes('unnest(')) {
+          return [];
+        }
+        if (sql.includes('count(*)::int')) {
+          return [{ total: 2 }];
+        }
+        if (sql.includes('"familyName"')) {
+          return [
+            row({ id: 'i-1', familyName: null }),
+            row({
+              id: 'i-2',
+              familyName: 'Eliminada',
+              familyDeletedAt: new Date('2026-12-02T00:00:00.000Z'),
+            }),
+          ];
+        }
+        return undefined;
+      };
+
+      const { items } = await service.list(adminActor(), {});
+
+      expect(items.map((i) => i.household)).toEqual([null, null]);
+      expect(queries.some((q) => q.sql.includes('unnest('))).toBe(false);
     });
 
     it('un actor sin condominio (y no super-admin): 403', async () => {

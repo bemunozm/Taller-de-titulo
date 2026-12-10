@@ -139,3 +139,17 @@ describe('HouseholdInvitationsList', () => {
     expect(screen.getByRole('button', { name: 'Ver menos' })).toHaveAttribute('aria-expanded', 'true')
   })
 })
+
+describe('HouseholdInvitationsList: successFeedback="none" (asistente de bienvenida)', () => {
+  it('cancelar se confirma en una línea de la lista, sin aviso flotante', async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<HouseholdInvitationsList canCancel successFeedback="none" invitations={[makeInvitation()]} />)
+
+    await user.click(screen.getByRole('button', { name: 'Cancelar la solicitud de Pedro Rojas' }))
+    await user.click(await screen.findByRole('button', { name: 'Cancelar solicitud' }))
+
+    expect(await screen.findByText('Cancelaste la solicitud de Pedro Rojas.')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Cancelaste la solicitud de Pedro Rojas.')
+    expect(toastMock.success).not.toHaveBeenCalled()
+  })
+})

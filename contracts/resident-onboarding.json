@@ -90,7 +90,7 @@
       "endpoint": "GET /families/invitations?status=pending|approved|rejected|cancelled|expired&familyId=<uuid>&page=&limit=",
       "permission": "users.create, acotado al condominio del actor (el super-admin ve todos)",
       "response200": {
-        "items": "[{ id, family: { id, name, unit: { id, identifier } | null }, requestedBy: { id, name } | null, rut, name, email, phone, age (los datos personales son null si la solicitud fue depurada), status, createdAt, decidedAt: ISO|null, decidedBy: { id, name } | null, rejectionReason: string|null, createdUserId: uuid|null }]",
+        "items": "[{ id, family: { id, name, unit: { id, identifier } | null }, requestedBy: { id, name } | null, rut, name, email, phone, age (los datos personales son null si la solicitud fue depurada), status, createdAt, decidedAt: ISO|null, decidedBy: { id, name } | null, rejectionReason: string|null, createdUserId: uuid|null, household: { currentMembers: number, maxMembers: number, pendingInvitations: number } | null }]  (household = ocupacion del hogar de la solicitud, solo en la lista: currentMembers = miembros vigentes (activos + pendientes de activacion, sin deshabilitados) + solicitudes pendientes, el mismo calculo que GET /families/mine y que el tope; maxMembers = FAMILY_MAX_MEMBERS; pendingInvitations = solicitudes pending del hogar; null si la familia ya no existe)",
         "total": "number",
         "page": "number",
         "limit": "number (default 25, maximo 100)"

@@ -89,7 +89,10 @@ describe('InviteMemberSheet', () => {
       phone: '+56912345678',
       age: 34,
     })
-    expect(await screen.findByRole('heading', { name: 'Solicitud enviada' })).toBeInTheDocument()
+    const sentHeading = await screen.findByRole('heading', { name: 'Solicitud enviada' })
+    expect(sentHeading).toBeInTheDocument()
+    // Al llegar, el foco va al título para que el lector de pantalla lo anuncie.
+    expect(sentHeading).toHaveFocus()
     const status = screen.getByRole('status')
     expect(status).toHaveTextContent('Todavía no se crea ninguna cuenta')
     expect(status).toHaveTextContent('la administración debe aprobar tu solicitud antes de que llegue el correo de activación a pedro@correo.cl')
@@ -172,5 +175,46 @@ describe('InviteMemberSheet', () => {
 
     resolve({ id: 'inv-1', email: 'pedro@correo.cl' })
     expect(await screen.findByRole('heading', { name: 'Solicitud enviada' })).toBeInTheDocument()
+  })
+})
+
+describe('InviteMemberSheet: "Solicitud enviada"', () => {
+  async function openSent() {
+    renderSheet()
+    await fillForm()
+    await send()
+    await screen.findByRole('heading', { name: 'Solicitud enviada' })
+  }
+
+  it('cuenta lo que sigue en tres pasos, con el nombre y el correo de la persona', async () => {
+    await openSent()
+
+    expect(screen.getByText(/Pediste sumar a/)).toHaveTextContent('Pediste sumar a Pedro Rojas a tu hogar.')
+    expect(screen.getByText('Enviaste la solicitud')).toBeInTheDocument()
+    expect(screen.getByText('La administración la revisa')).toBeInTheDocument()
+    expect(screen.getByText('Pedro activa su cuenta')).toBeInTheDocument()
+  })
+
+  it('la animación es solo CSS con transform/opacity y está protegida con motion-safe (movimiento reducido la omite)', async () => {
+    await openSent()
+
+    const animated = Array.from(document.querySelectorAll<HTMLElement>('[class*="animate-confirm"], [class*="animate-confirm"] *'))
+    expect(animated.length).toBeGreaterThan(0)
+    for (const element of animated) {
+      const classes = (element.getAttribute('class') ?? '').split(/\s+/).filter((name) => name.includes('animate-confirm'))
+      for (const name of classes) expect(name.startsWith('motion-safe:')).toBe(true)
+    }
+    // El visto se dibuja con el trazo, no con otra propiedad.
+    const check = document.querySelector('path[stroke-dasharray]')
+    expect(check?.getAttribute('class')).toContain('motion-safe:animate-confirm-check')
+  })
+
+  it('"Listo" y "Enviar otra solicitud" están disponibles desde el primer instante (fuera de lo animado)', async () => {
+    await openSent()
+
+    const done = screen.getByRole('button', { name: 'Listo' })
+    expect(done).toBeEnabled()
+    expect(done.closest('[class*="animate-confirm"]')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Enviar otra solicitud' })).toBeEnabled()
   })
 })

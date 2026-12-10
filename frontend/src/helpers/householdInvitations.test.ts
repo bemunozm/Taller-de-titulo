@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { ApiError } from '@/helpers/httpErrors'
 import { makeInvitation } from '@/test/onboardingFixtures'
 import {
+  describeOccupancy,
   describeApproveError,
   describeOwnInvitation,
   formatInvitationDate,
@@ -82,5 +83,27 @@ describe('filtros de la URL de solicitudes', () => {
     expect(isRequestsSection(new URLSearchParams('invitation=abc'))).toBe(true)
     expect(isRequestsSection(new URLSearchParams('section=requests'))).toBe(true)
     expect(isRequestsSection(new URLSearchParams('family=abc'))).toBe(false)
+  })
+})
+
+describe('describeOccupancy', () => {
+  // currentMembers = vigentes + pendientes (así lo cuenta el servidor): aquí 3 personas y K pendientes.
+  const hogar = (pendingInvitations: number) => ({ currentMembers: 3 + pendingInvitations, maxMembers: 10, pendingInvitations })
+
+  it('solicitud pendiente, única pendiente: "más esta solicitud"', () => {
+    expect(describeOccupancy(hogar(1), 'pending')).toBe('3 de 10 personas, más esta solicitud')
+  })
+
+  it('solicitud pendiente con varias pendientes: las cuenta e indica que incluye esta', () => {
+    expect(describeOccupancy(hogar(3), 'pending')).toBe('3 de 10 personas, más 3 solicitudes pendientes (incluida esta)')
+  })
+
+  it('solicitud ya resuelta sin pendientes: solo las personas', () => {
+    expect(describeOccupancy(hogar(0), 'approved')).toBe('3 de 10 personas')
+  })
+
+  it('solicitud ya resuelta con pendientes en el hogar: las dice aparte, en singular o plural', () => {
+    expect(describeOccupancy(hogar(1), 'rejected')).toBe('3 de 10 personas, más 1 solicitud pendiente')
+    expect(describeOccupancy(hogar(2), 'cancelled')).toBe('3 de 10 personas, más 2 solicitudes pendientes')
   })
 })

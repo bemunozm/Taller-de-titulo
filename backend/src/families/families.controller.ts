@@ -342,7 +342,7 @@ export class FamiliesController {
   @ApiOperation({
     summary: 'Solicitudes de invitación de los hogares (administración)',
     description:
-      'Paginado ({ items, total, page, limit }), acotado al condominio del actor. Filtros: status (pending | approved | rejected | cancelled | expired) y familyId. Cada ítem trae { id, family: { id, name, unit }, requestedBy, rut, name, email, phone, age, status, createdAt, decidedAt, decidedBy, rejectionReason, createdUserId }. Requiere permiso "users.create".',
+      'Paginado ({ items, total, page, limit }), acotado al condominio del actor. Filtros: status (pending | approved | rejected | cancelled | expired) y familyId. Cada ítem trae { id, family: { id, name, unit }, requestedBy, rut, name, email, phone, age, status, createdAt, decidedAt, decidedBy, rejectionReason, createdUserId, household }, con household = { currentMembers, maxMembers, pendingInvitations } | null (ocupación del hogar frente a su tope, calculada igual que en GET /families/mine; null si la familia ya no existe). Requiere permiso "users.create".',
   })
   listInvitations(
     @Query() query: ListHouseholdInvitationsQueryDto,

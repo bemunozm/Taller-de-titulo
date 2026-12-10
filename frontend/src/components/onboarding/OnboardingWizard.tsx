@@ -48,7 +48,7 @@ export function OnboardingWizard({ user }: OnboardingWizardProps) {
   const Screen = ONBOARDING_SCREENS[stepId]
 
   return (
-    <OnboardingFrame stepIndex={index} stepCount={ONBOARDING_STEPS.length} stepTitle={step.title}>
+    <OnboardingFrame stepIndex={index} stepCount={ONBOARDING_STEPS.length} stepTitle={step.title} steps={ONBOARDING_STEPS}>
       <Screen key={stepId} user={user} onNext={next} onBack={index > 0 ? back : null} onSkip={next} goToStep={goToStep} />
     </OnboardingFrame>
   )

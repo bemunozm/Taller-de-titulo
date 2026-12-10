@@ -361,8 +361,10 @@ export default function Router() {
             element={<ConfirmAccountView />}
           />
           <Route path="/auth/request-code" element={<RequestCodeView />} />
-          <Route path="/auth/new-password" element={<NewPasswordView />} />
         </Route>
+
+        {/* Crear o restablecer contraseña: su vista trae su propia página, sin el marco de iniciar sesión */}
+        <Route path="/auth/new-password" element={<NewPasswordView />} />
 
         {/* Conserje Digital */}
           <Route 

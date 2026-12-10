@@ -23,6 +23,11 @@ export function occupiedSlots(occupancy: HouseholdOccupancy): number {
   return occupancy.members + occupancy.pendingInvitations;
 }
 
+/** Quién cuenta como miembro vigente (único lugar donde se define; lo usan todas las consultas de ocupación). */
+const LIVE_MEMBER_FILTER = `"deletedAt" IS NULL AND "anonymizedAt" IS NULL`;
+/** Solo las solicitudes `pending` ocupan cupo. */
+const PENDING_INVITATION_FILTER = `"status" = 'pending'`;
+
 /**
  * Ocupación de una familia. Una sola consulta (dos subconsultas), para usarla
  * dentro de la transacción que ya tiene la fila de la familia bloqueada: así
@@ -36,9 +41,9 @@ export async function countHouseholdOccupancy(
     await manager.query(
       `SELECT
          (SELECT count(*)::int FROM "user"
-           WHERE "familyId" = $1 AND "deletedAt" IS NULL AND "anonymizedAt" IS NULL) AS "members",
+           WHERE "familyId" = $1 AND ${LIVE_MEMBER_FILTER}) AS "members",
          (SELECT count(*)::int FROM "household_invitations"
-           WHERE "familyId" = $1 AND "status" = 'pending') AS "pending"`,
+           WHERE "familyId" = $1 AND ${PENDING_INVITATION_FILTER}) AS "pending"`,
       [familyId],
     ),
   );
@@ -46,6 +51,42 @@ export async function countHouseholdOccupancy(
     members: Number(row?.members ?? 0),
     pendingInvitations: Number(row?.pending ?? 0),
   };
+}
+
+/**
+ * Ocupación de VARIAS familias en una sola consulta (listados: sin N+1). Mismo
+ * criterio que `countHouseholdOccupancy`. Toda familia pedida aparece en el
+ * mapa (con ceros si no tiene miembros ni solicitudes).
+ */
+export async function countHouseholdOccupancies(
+  manager: Pick<EntityManager, 'query'>,
+  familyIds: readonly string[],
+): Promise<Map<string, HouseholdOccupancy>> {
+  const result = new Map<string, HouseholdOccupancy>();
+  const ids = [...new Set(familyIds)];
+  if (ids.length === 0) {
+    return result;
+  }
+  const rows = rowsOf(
+    await manager.query(
+      `SELECT f."id" AS "familyId",
+         (SELECT count(*)::int FROM "user"
+           WHERE "familyId" = f."id" AND ${LIVE_MEMBER_FILTER}) AS "members",
+         (SELECT count(*)::int FROM "household_invitations"
+           WHERE "familyId" = f."id" AND ${PENDING_INVITATION_FILTER}) AS "pending"
+        FROM unnest($1::uuid[]) AS f("id")`,
+      [ids],
+    ),
+  );
+  for (const row of rows) {
+    if (typeof row.familyId === 'string') {
+      result.set(row.familyId, {
+        members: Number(row.members ?? 0),
+        pendingInvitations: Number(row.pending ?? 0),
+      });
+    }
+  }
+  return result;
 }
 
 /** Lo que se lee de la familia al bloquearla. */

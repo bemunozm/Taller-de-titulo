@@ -161,7 +161,9 @@ export function unitPlace(unit: unknown): string | null {
   const isHouse =
     typeof type === 'string' && type.trim().toLowerCase() === 'casa' && (typeof block !== 'string' || block.trim() === '')
   // Si el identificador ya empieza con "Casa" no se repite.
-  return isHouse && !/^casa\b/i.test(id) ? `Casa ${id}` : id
+  if (isHouse && !/^casa\b/i.test(id)) return `Casa ${id}`
+  // Sin tipo (`GET /families/mine` solo trae el identificador), la regla compartida nombra la casa numérica.
+  return householdUnitLabel(unit) ?? id
 }
 
 /**

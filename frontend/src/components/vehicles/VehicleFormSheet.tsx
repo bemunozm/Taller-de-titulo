@@ -60,6 +60,8 @@ interface VehicleFormSheetProps {
   onSaved: (vehicle: Vehicle, mode: VehicleFormMode) => void
   /** "Ver ese vehículo" en el aviso de patente duplicada. */
   onViewExisting?: (vehicleId: string) => void
+  /** `none`: no muestra el aviso flotante de éxito (el asistente de bienvenida confirma en el lugar). */
+  successFeedback?: 'toast' | 'none'
 }
 
 const ACCESS_CHOICE_HINT = 'Elige cómo entra este vehículo.'
@@ -81,7 +83,7 @@ const CHOICE_ICONS: Record<'residente' | 'visitante' | 'servicio', ComponentType
  * diálogo. La patente se escribe sobre una patente dibujada y el acceso se elige con un control y una
  * frase que explica qué hará el portón.
  */
-export function VehicleFormSheet({ target, onClose, onSaved, onViewExisting }: VehicleFormSheetProps) {
+export function VehicleFormSheet({ target, onClose, onSaved, onViewExisting, successFeedback = 'toast' }: VehicleFormSheetProps) {
   // El último destino se conserva mientras la hoja se cierra; cada apertura monta un formulario nuevo.
   const [shown, setShown] = useState<{ target: VehicleFormTarget; key: number } | null>(null)
   if (target && target !== shown?.target) {
@@ -102,6 +104,7 @@ export function VehicleFormSheet({ target, onClose, onSaved, onViewExisting }: V
           onSavingChange={setSaving}
           onClose={onClose}
           onSaved={onSaved}
+          successFeedback={successFeedback}
           onViewExisting={onViewExisting}
         />
       ) : null}
@@ -116,6 +119,7 @@ interface VehicleFormBodyProps {
   onClose: () => void
   onSaved: (vehicle: Vehicle, mode: VehicleFormMode) => void
   onViewExisting?: (vehicleId: string) => void
+  successFeedback: 'toast' | 'none'
 }
 
 type SaveInput =
@@ -161,7 +165,7 @@ function toOptionalYear(value: unknown): number | undefined {
   return Number.isNaN(year) ? undefined : year
 }
 
-function VehicleFormBody({ target, savingRef, onSavingChange, onClose, onSaved, onViewExisting }: VehicleFormBodyProps) {
+function VehicleFormBody({ target, savingRef, onSavingChange, onClose, onSaved, onViewExisting, successFeedback }: VehicleFormBodyProps) {
   const idPrefix = useId()
   const fieldId = (name: string) => `${idPrefix}-${name}`
   const queryClient = useQueryClient()
@@ -225,7 +229,7 @@ function VehicleFormBody({ target, savingRef, onSavingChange, onClose, onSaved, 
     mutationFn: (input: SaveInput) =>
       input.mode === 'edit' ? updateVehicle({ id: input.id, formData: input.payload }) : createVehicle(input.payload),
     onSuccess: (vehicle) => {
-      toast.success(isEditing ? 'Cambios guardados' : 'Vehículo registrado')
+      if (successFeedback === 'toast') toast.success(isEditing ? 'Cambios guardados' : 'Vehículo registrado')
       onSaved(vehicle, mode)
     },
     onError: (error: Error, input) => {
