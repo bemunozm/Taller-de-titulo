@@ -319,6 +319,11 @@ export class HubGateway
   private readonly logger = new Logger(HubGateway.name);
   private readonly connectedHubs = new Map<string, ConnectedHubInfo>();
   /**
+   * Cuándo se cayó cada hub por última vez desde que arrancó este proceso
+   * (solo en memoria, igual que `connectedHubs`: se pierde al reiniciar).
+   */
+  private readonly lastDroppedAt = new Map<string, Date>();
+  /**
    * Contador de revocaciones por hub (`disconnectHub`). Un handshake que
    * empezó antes de rotar el secret o desactivar el hub, y termina después,
    * no se acepta ni se registra (ver `authenticateHandshake` y
@@ -493,6 +498,8 @@ export class HubGateway
     }
 
     const previous = this.connectedHubs.get(identity.hubId);
+    // Reconectó: ya no está caído (la fecha de caída solo vale mientras lo está).
+    this.lastDroppedAt.delete(identity.hubId);
     this.connectedHubs.set(identity.hubId, {
       socket: client,
       lastSeen: new Date(),
@@ -544,6 +551,7 @@ export class HubGateway
     const entry = this.connectedHubs.get(hubId);
     if (entry?.socket.id === client.id) {
       this.connectedHubs.delete(hubId);
+      this.lastDroppedAt.set(hubId, new Date());
       this.logger.log(`❌ Hub desconectado: ${hubId}`);
     }
   }
@@ -723,6 +731,23 @@ export class HubGateway
       type: data.type,
       lastSeen: data.lastSeen,
     }));
+  }
+
+  /**
+   * Conexión de un hub, sin telemetría ni datos de red: si está conectado y
+   * `since` = la última vez que reportó (heartbeat o evento); si no, `since` =
+   * cuándo se cayó, o `null` cuando no se puede saber de forma fiable (nunca
+   * se vio conectado desde que arrancó este proceso). Todo en memoria.
+   */
+  getConnectionState(hubId: string): {
+    connected: boolean;
+    since: Date | null;
+  } {
+    const entry = this.connectedHubs.get(hubId);
+    if (entry) {
+      return { connected: true, since: entry.lastSeen };
+    }
+    return { connected: false, since: this.lastDroppedAt.get(hubId) ?? null };
   }
 
   /** Última telemetría de heartbeat de un hub conectado (`undefined` si no está conectado o no mandó). */
@@ -1155,6 +1180,7 @@ export class HubGateway
     }
 
     this.connectedHubs.delete(hubId);
+    this.lastDroppedAt.set(hubId, new Date());
     entry.socket.disconnect(true);
     this.logger.warn(`Hub ${hubId} desconectado por el servidor: ${reason}`);
     return true;

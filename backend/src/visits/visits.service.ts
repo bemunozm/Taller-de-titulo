@@ -1,3 +1,4 @@
+import { applyVisitFamilyScope } from './visit-family-scope';
 import {
   Injectable,
   NotFoundException,
@@ -1023,22 +1024,7 @@ export class VisitsService {
     query: SelectQueryBuilder<Visit>,
     familyScope: FamilyScope | null,
   ): void {
-    if (!familyScope) {
-      return;
-    }
-    if (familyScope.familyId) {
-      query.andWhere(
-        '(visit.familyId = :scopeFamilyId OR visit.hostId = :scopeUserId)',
-        {
-          scopeFamilyId: familyScope.familyId,
-          scopeUserId: familyScope.userId,
-        },
-      );
-      return;
-    }
-    query.andWhere('visit.hostId = :scopeUserId', {
-      scopeUserId: familyScope.userId,
-    });
+    applyVisitFamilyScope(query, 'visit', familyScope);
   }
 
   /**

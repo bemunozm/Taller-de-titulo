@@ -1,5 +1,4 @@
 import api from '@/lib/axios'
-import { isAxiosError } from 'axios'
 import { ApiError, toApiError } from '@/helpers/httpErrors'
 import {
   parseAnomalyEvent,
@@ -65,18 +64,6 @@ export type AccessAttempt = {
   passage?: AttemptPassage | null
   /** Cámara que pidió la aprobación (puede ser otra que la de `detection`); ausente en datos antiguos. */
   requestedByCamera?: { id: string; name: string | null } | null
-}
-
-export async function listPlateDetections(): Promise<PlateDetection[]> {
-  try {
-    const { data } = await api.get<PlateDetection[]>('/detections/plates')
-    return data || []
-  } catch (error) {
-    if (isAxiosError(error) && error.response) {
-      throw new Error(error.response.data.message)
-    }
-    throw error
-  }
 }
 
 /** Filtros de `GET /detections/plates/attempts`: se aplican en el servidor. */

@@ -49,6 +49,10 @@ export interface RateLimitPolicy {
  *  - `access-manual-open`: apertura manual del portón o la puerta desde la web
  *    (`POST /access/manual-open`, por usuario). Acciona un relé físico: 6 por
  *    minuto.
+ *  - `home-summary`: resúmenes de Inicio (`GET /home/admin`, `GET /home/resident`,
+ *    por usuario). Cada uno arma varias consultas agregadas y la pantalla lo
+ *    refresca cada 30 s (más los eventos del socket): 60 por minuto deja
+ *    margen a varias pestañas y frena un script.
  *  - `detection-approve`: el conserje responde un paso pendiente de patente
  *    (`PATCH /detections/pending/:id/respond`, por usuario). Aprobar ordena la
  *    apertura del portón: 10 por minuto cubre una portería con varios pasos
@@ -122,6 +126,7 @@ export const RATE_LIMIT_POLICIES = {
   'privacy-data-export': { limit: 5, ttl: 60 * MINUTE_MS },
   'privacy-erasure': { limit: 20, ttl: 60 * MINUTE_MS },
   'access-manual-open': { limit: 6, ttl: MINUTE_MS },
+  'home-summary': { limit: 60, ttl: MINUTE_MS },
   'detection-approve': { limit: 10, ttl: MINUTE_MS },
   'pedestrian-passage-ingest': { limit: 60, ttl: MINUTE_MS },
   'gate-safety-presence': { limit: 2400, ttl: MINUTE_MS },

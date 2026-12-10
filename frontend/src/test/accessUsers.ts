@@ -17,6 +17,7 @@ export const ADMIN_PERMISSIONS = [
 ]
 
 export const CONCIERGE_PERMISSIONS = [
+  'condominium.view-all',
   'cameras.read',
   'access.manual-open',
   'visits.read',
