@@ -1,7 +1,7 @@
 import { CanceledError } from 'axios'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/helpers/httpErrors'
-import { CONSENT_TEXT, makeBiometricStateWire } from '@/test/biometricsFixtures'
+import { CONSENT_TEXT, makeBiometricStateWire, makeBiometricUserRow, makeBiometricUserRowWire } from '@/test/biometricsFixtures'
 import {
   deleteBiometricEnrollment,
   getBiometricState,
@@ -201,7 +201,7 @@ describe('administración', () => {
   it('lista con página y límite y descarta filas ilegibles', async () => {
     apiMock.get.mockResolvedValueOnce({
       data: {
-        items: [{ userId: 'u1', name: 'Ana', consentGrantedAt: '2026-12-10T09:00:00Z', activePoses: 3, enrolled: true }, { name: 'sin id' }],
+        items: [makeBiometricUserRowWire(), { name: 'sin id' }],
         total: 2,
         page: 2,
         limit: 10,
@@ -211,8 +211,43 @@ describe('administración', () => {
     const page = await listBiometricUsers({ page: 2, limit: 10 })
 
     expect(apiMock.get).toHaveBeenCalledWith('/biometrics/users', { params: { page: 2, limit: 10 } })
-    expect(page.items).toEqual([{ userId: 'u1', name: 'Ana', consentGrantedAt: '2026-12-10T09:00:00Z', activePoses: 3, enrolled: true }])
+    expect(page.items).toEqual([makeBiometricUserRow()])
     expect(page).toMatchObject({ total: 2, page: 2, limit: 10 })
+  })
+
+  it('una fila sin hogar deja unit y family en null y conserva el condominio', async () => {
+    apiMock.get.mockResolvedValueOnce({ data: { items: [makeBiometricUserRowWire({ unit: null, family: null })], total: 1, page: 1, limit: 25 } })
+    const page = await listBiometricUsers()
+    expect(page.items).toEqual([makeBiometricUserRow({ unit: null, family: null })])
+  })
+
+  it('una fila de un backend anterior (sin organization, unit ni family) llega con esos campos en null', async () => {
+    const legacy = makeBiometricUserRowWire()
+    delete legacy.organization
+    delete legacy.unit
+    delete legacy.family
+    apiMock.get.mockResolvedValueOnce({ data: { items: [legacy], total: 1, page: 1, limit: 25 } })
+    const page = await listBiometricUsers()
+    expect(page.items).toEqual([makeBiometricUserRow({ organization: null, unit: null, family: null })])
+  })
+
+  it('organization, unit y family mal formados caen en null sin descartar la fila', async () => {
+    apiMock.get.mockResolvedValueOnce({
+      data: {
+        items: [
+          makeBiometricUserRowWire({ organization: 'org-1', unit: { id: 7, identifier: 'Casa' }, family: [] }),
+          makeBiometricUserRowWire({ userId: 'u2', organization: { name: 'sin id' }, unit: { identifier: 'sin id' }, family: { name: 'sin id' } }),
+        ],
+        total: 2,
+        page: 1,
+        limit: 25,
+      },
+    })
+    const page = await listBiometricUsers()
+    expect(page.items).toEqual([
+      makeBiometricUserRow({ organization: null, unit: null, family: null }),
+      makeBiometricUserRow({ userId: 'u2', organization: null, unit: null, family: null }),
+    ])
   })
 
   it('revocar a pedido manda el motivo recortado en el cuerpo del DELETE', async () => {
@@ -222,6 +257,22 @@ describe('administración', () => {
 
     expect(apiMock.delete).toHaveBeenCalledWith('/biometrics/users/u%201/consent', { data: { reason: 'lo pidió por escrito' } })
     expect(result).toEqual({ userId: 'u1', revoked: true, purgedEnrollments: 4 })
+  })
+
+  it('con organizationId lo manda por query y no en el cuerpo', async () => {
+    apiMock.delete.mockResolvedValueOnce({ data: { userId: 'u1', revoked: true, purgedEnrollments: 2 } })
+
+    await revokeBiometricConsentForUser({ userId: 'u1', reason: 'pedido', organizationId: 'org-1' })
+
+    expect(apiMock.delete).toHaveBeenCalledWith('/biometrics/users/u1/consent', { data: { reason: 'pedido' }, params: { organizationId: 'org-1' } })
+  })
+
+  it('un 400 por falta de organizationId llega con el mensaje del servidor o uno legible', async () => {
+    apiMock.delete.mockRejectedValueOnce(http(400, { message: 'organizationId es obligatorio' }))
+    await expect(revokeBiometricConsentForUser({ userId: 'u1' })).rejects.toMatchObject({ status: 400, message: 'organizationId es obligatorio' })
+
+    apiMock.delete.mockRejectedValueOnce(http(400, {}))
+    await expect(revokeBiometricConsentForUser({ userId: 'u1' })).rejects.toMatchObject({ status: 400, message: expect.stringContaining('condominio') })
   })
 
   it('sin motivo manda un cuerpo vacío y un 404 es legible', async () => {

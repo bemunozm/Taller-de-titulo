@@ -786,6 +786,7 @@ describe('Retención (Fase 4 · P7.R)', () => {
       RETENTION_INVITATIONS_CLOSED_DAYS: 90,
       RETENTION_INVITATIONS_APPROVED_DAYS: 30,
       RETENTION_BIOMETRICS_INACTIVE_DAYS: 365,
+      RETENTION_BIOMETRIC_EVIDENCE_DAYS: 365,
     });
   });
 
@@ -806,7 +807,12 @@ describe('Retención (Fase 4 · P7.R)', () => {
     }
   });
 
-  it.each(NAMES)(
+  // La evidencia biométrica admite 0 (= se anula al revocar): el único plazo con mínimo 0.
+  const MIN_ZERO: readonly RetentionPeriodName[] = [
+    'RETENTION_BIOMETRIC_EVIDENCE_DAYS',
+  ];
+
+  it.each(NAMES.filter((name) => !MIN_ZERO.includes(name)))(
     '%s rechaza 0, negativos, decimales, texto y más que el máximo',
     (name) => {
       const { maxDays } = RETENTION_PERIODS[name];
@@ -826,6 +832,26 @@ describe('Retención (Fase 4 · P7.R)', () => {
       }
     },
   );
+
+  it('RETENTION_BIOMETRIC_EVIDENCE_DAYS: acepta 0 (se anula al revocar), default 365, máximo 1825; rechaza negativos, decimales y texto', () => {
+    const name = 'RETENTION_BIOMETRIC_EVIDENCE_DAYS';
+    for (const value of ['0', '1', '365', ' 1825 ']) {
+      expect(() => validateEnv(validEnv({ [name]: value }))).not.toThrow();
+    }
+    for (const value of ['-1', '1.5', 'abc', '1826']) {
+      expect(() => validateEnv(validEnv({ [name]: value }))).toThrow(
+        new RegExp(`${name}: debe ser un entero de días entre 0 y 1825`),
+      );
+    }
+    expect(parseRetentionDays(name, undefined)).toBe(365);
+    expect(parseRetentionDays(name, '  ')).toBe(365);
+    expect(parseRetentionDays(name, '0')).toBe(0);
+    expect(() => parseRetentionDays(name, '-1')).toThrow(new RegExp(name));
+    // Los demás plazos siguen sin aceptar 0.
+    expect(() => parseRetentionDays('RETENTION_IMAGES_DAYS', '0')).toThrow(
+      /entre 1 y 365/,
+    );
+  });
 
   it('los máximos son razonables (imágenes y logs hasta 1 año, auditoría hasta 10)', () => {
     expect(RETENTION_PERIODS.RETENTION_IMAGES_DAYS.maxDays).toBe(365);

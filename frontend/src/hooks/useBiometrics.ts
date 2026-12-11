@@ -8,7 +8,7 @@ import {
   revokeBiometricConsent,
   revokeBiometricConsentForUser,
 } from '@/api/BiometricsAPI'
-import type { BiometricState, GrantConsentPayload } from '@/types/biometrics'
+import type { BiometricState, GrantConsentPayload, RevokeBiometricForUserInput } from '@/types/biometrics'
 
 /** Raíz de la caché del registro del rostro (propia: no cuelga de `['family']` ni de `['users']`). */
 export const BIOMETRICS_KEY = ['biometrics'] as const
@@ -69,7 +69,7 @@ export function useBiometricUsers(page: number, limit: number = BIOMETRIC_USERS_
 export function useRevokeBiometricForUser() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: { userId: string; reason?: string }) => revokeBiometricConsentForUser(input),
+    mutationFn: (input: RevokeBiometricForUserInput) => revokeBiometricConsentForUser(input),
     onSettled: () => queryClient.invalidateQueries({ queryKey: [...BIOMETRICS_KEY, 'users'] }),
   })
 }

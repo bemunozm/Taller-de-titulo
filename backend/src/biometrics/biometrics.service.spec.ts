@@ -369,6 +369,12 @@ class FakeRepository {
           userId: c.userId,
           name: `Persona ${c.userId.slice(0, 4)}`,
           consentId: c.id,
+          organization: {
+            id: c.organizationId,
+            name: `Condominio ${c.organizationId.slice(0, 4)}`,
+          },
+          unit: { id: 'unit-1', identifier: 'A-101' },
+          family: { id: 'fam-1', name: 'Familia Pérez' },
           consentGrantedAt: c.grantedAt,
           activePoses: this.enrollments.filter(
             (e) => e.userId === c.userId && e.active,
@@ -1448,6 +1454,9 @@ describe('BiometricsService', () => {
       expect(page.items[0]).toEqual({
         userId: USER,
         name: expect.any(String) as string,
+        organization: { id: ORG, name: expect.any(String) as string },
+        unit: { id: 'unit-1', identifier: 'A-101' },
+        family: { id: 'fam-1', name: 'Familia Pérez' },
         consentGrantedAt: expect.any(Date) as Date,
         activePoses: 0,
         enrolled: false,
@@ -1473,9 +1482,13 @@ describe('BiometricsService', () => {
       );
     });
 
-    it('el super-admin ve todos los condominios', async () => {
+    it('el super-admin ve todos los condominios y cada fila dice cuál', async () => {
       const { service, repository } = build();
-      await service.listConsentedUsers(
+      repository.consents.push(
+        baseConsent('c1', USER, ORG),
+        baseConsent('c2', OTHER_USER, OTHER_ORG),
+      );
+      const page = await service.listConsentedUsers(
         admin({ organizationId: null, isSuperAdmin: true }),
         {},
       );
@@ -1484,6 +1497,27 @@ describe('BiometricsService', () => {
         CURRENT,
         25,
         0,
+      );
+      expect(page.items.map((item) => item.organization.id).sort()).toEqual(
+        [ORG, OTHER_ORG].sort(),
+      );
+    });
+
+    it('la fila de la lista no filtra campos internos (consentId) ni datos del rostro', async () => {
+      const { service, repository } = build();
+      repository.consents.push(baseConsent('c1', USER, ORG));
+      const page = await service.listConsentedUsers(admin(), {});
+      expect(Object.keys(page.items[0]).sort()).toEqual(
+        [
+          'activePoses',
+          'consentGrantedAt',
+          'enrolled',
+          'family',
+          'name',
+          'organization',
+          'unit',
+          'userId',
+        ].sort(),
       );
     });
 
@@ -1549,15 +1583,66 @@ describe('BiometricsService', () => {
       });
     });
 
-    it('funciona con el interruptor apagado y el super-admin alcanza cualquier condominio', async () => {
-      const { service, repository } = build({});
-      repository.consents.push(baseConsent('c2', OTHER_USER, OTHER_ORG));
-      await expect(
-        service.revokeForAdmin(
-          admin({ organizationId: null, isSuperAdmin: true }),
-          OTHER_USER,
-        ),
-      ).resolves.toMatchObject({ revoked: true });
+    describe('el super-administrador debe indicar el condominio al revocar', () => {
+      const superAdmin = () =>
+        admin({ organizationId: null, isSuperAdmin: true });
+
+      it('funciona con el interruptor apagado y alcanza cualquier condominio SI lo indica', async () => {
+        const { service, repository } = build({});
+        repository.consents.push(baseConsent('c2', OTHER_USER, OTHER_ORG));
+        await expect(
+          service.revokeForAdmin(
+            superAdmin(),
+            OTHER_USER,
+            undefined,
+            OTHER_ORG,
+          ),
+        ).resolves.toMatchObject({ revoked: true });
+      });
+
+      it('sin organizationId: 400 y no se toca nada', async () => {
+        const { service, repository } = build();
+        repository.consents.push(baseConsent('c2', OTHER_USER, OTHER_ORG));
+        await expect(
+          service.revokeForAdmin(superAdmin(), OTHER_USER),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(repository.consents[0].revokedAt).toBeNull();
+      });
+
+      it('la misma persona con consentimiento en dos condominios: revoca SOLO el indicado', async () => {
+        const { service, repository } = build();
+        repository.consents.push(
+          baseConsent('c1', USER, ORG),
+          baseConsent('c3', USER, OTHER_ORG),
+        );
+        await service.revokeForAdmin(superAdmin(), USER, undefined, OTHER_ORG);
+        const byId = (id: string) =>
+          repository.consents.find((c) => c.id === id);
+        expect(byId('c3')?.revokedAt).not.toBeNull();
+        expect(byId('c1')?.revokedAt).toBeNull();
+      });
+
+      it('un condominio donde la persona no tiene consentimiento: 404', async () => {
+        const { service, repository } = build();
+        repository.consents.push(baseConsent('c1', USER, ORG));
+        await expect(
+          service.revokeForAdmin(superAdmin(), USER, undefined, OTHER_ORG),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(repository.consents[0].revokedAt).toBeNull();
+      });
+
+      it('el administrador de condominio usa SIEMPRE el de su sesión: un organizationId ajeno se ignora', async () => {
+        const { service, repository } = build();
+        repository.consents.push(
+          baseConsent('c1', USER, ORG),
+          baseConsent('c3', USER, OTHER_ORG),
+        );
+        await service.revokeForAdmin(admin(), USER, undefined, OTHER_ORG);
+        const byId = (id: string) =>
+          repository.consents.find((c) => c.id === id);
+        expect(byId('c1')?.revokedAt).not.toBeNull();
+        expect(byId('c3')?.revokedAt).toBeNull();
+      });
     });
 
     it('un administrador sin condominio (no super-admin) recibe 403', async () => {

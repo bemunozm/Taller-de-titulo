@@ -140,6 +140,12 @@ export interface BiometricUsersPage {
   items: Array<{
     userId: string;
     name: string;
+    /** Condominio del consentimiento (el super-administrador ve varios). */
+    organization: { id: string; name: string };
+    /** Unidad de la familia de la persona en ese condominio, o null. */
+    unit: { id: string; identifier: string } | null;
+    /** Familia (hogar) de la persona en ese condominio, o null. */
+    family: { id: string; name: string } | null;
     consentGrantedAt: Date;
     activePoses: number;
     enrolled: boolean;
@@ -488,6 +494,9 @@ export class BiometricsService {
       items: items.map((item) => ({
         userId: item.userId,
         name: item.name,
+        organization: item.organization,
+        unit: item.unit,
+        family: item.family,
         consentGrantedAt: item.consentGrantedAt,
         activePoses: item.activePoses,
         enrolled: item.enrolled,
@@ -503,8 +512,9 @@ export class BiometricsService {
     actor: TenantActor,
     userId: string,
     reason?: string,
+    organizationId?: string,
   ): Promise<AdminRevokeResult> {
-    const scope = this.adminScope(actor);
+    const scope = this.revokeScope(actor, organizationId);
     const known = await this.repository.findLatestConsent(userId, scope);
     if (!known) {
       throw new NotFoundException('La persona no tiene biometría registrada');
@@ -540,6 +550,25 @@ export class BiometricsService {
       );
     }
     return actor.organizationId;
+  }
+
+  /**
+   * Alcance de una revocación de administración. El administrador de
+   * condominio usa SIEMPRE el de su sesión (un `organizationId` del cliente se
+   * ignora). El super-administrador no tiene condominio en la sesión y una
+   * persona puede tener consentimiento en varios: debe indicar CUÁL
+   * (`organizationId`), para no revocar en otro condominio por error.
+   */
+  private revokeScope(actor: TenantActor, organizationId?: string): string {
+    if (!actor.isSuperAdmin) {
+      return this.requireOrganization(actor);
+    }
+    if (!organizationId) {
+      throw new BadRequestException(
+        'Indica el condominio (organizationId) del consentimiento que se revoca',
+      );
+    }
+    return organizationId;
   }
 
   /** Super-admin: todo (`null`); el resto, solo su condominio. */

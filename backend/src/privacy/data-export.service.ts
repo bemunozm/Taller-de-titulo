@@ -8,7 +8,7 @@ import { Visit } from '../visits/entities/visit.entity';
 import { requiredString, rowsOf } from './sql-rows';
 
 /** Versión del formato del archivo (cambia si cambia la forma). */
-export const DATA_EXPORT_FORMAT_VERSION = 4;
+export const DATA_EXPORT_FORMAT_VERSION = 5;
 
 /**
  * Archivo que entrega `GET /auth/me/data-export` (Fase 4 · P7.R, Ley 21.719
@@ -31,10 +31,11 @@ export interface PersonalDataExport {
 }
 
 /**
- * Datos biométricos del titular (formatVersion 4). Solo el rastro: cuándo dio
- * y revocó el consentimiento, con qué versión del texto, y qué poses tiene
- * registradas (pose, fecha y calidad). NUNCA el vector del rostro, el recorte
- * ni la clave del objeto.
+ * Datos biométricos del titular (formatVersion 5). El rastro: cuándo dio y
+ * revocó el consentimiento, con qué versión del texto, la evidencia que se
+ * guardó (IP, user-agent, edad al otorgar y declaración de mayoría de edad:
+ * son datos de la propia persona) y qué poses tiene registradas (pose, fecha
+ * y calidad). NUNCA el vector del rostro, el recorte ni la clave del objeto.
  */
 export interface ExportedBiometrics {
   /** Todos los consentimientos (vigente y revocados), del más nuevo al más antiguo. */
@@ -42,8 +43,16 @@ export interface ExportedBiometrics {
     textVersion: string;
     grantedAt: string;
     revokedAt: string | null;
-    /** self | admin_on_request | account_disabled | erasure | text_changed */
+    /** self | admin_on_request | account_disabled | erasure | text_changed | underage | inactive */
     revokeReason: string | null;
+    /** Edad registrada en la cuenta al otorgar (null si no constaba). */
+    ageAtGrant: number | null;
+    /** Declaró ser mayor de 18 años al otorgar. */
+    adultDeclared: boolean;
+    /** IP de la request del consentimiento; null una vez vencido su plazo (RETENTION_BIOMETRIC_EVIDENCE_DAYS) o suprimida. */
+    ip: string | null;
+    /** User-agent de la request del consentimiento; mismo plazo que la IP. */
+    userAgent: string | null;
   }>;
   /** Poses ACTIVAS hoy (las purgadas no se listan). */
   enrollments: Array<{
@@ -225,7 +234,8 @@ export class DataExportService {
   private async findBiometrics(userId: string): Promise<ExportedBiometrics> {
     const [consents, enrollments] = await Promise.all<unknown>([
       this.dataSource.query(
-        `SELECT "textVersion", "grantedAt", "revokedAt", "revokeReason"
+        `SELECT "textVersion", "grantedAt", "revokedAt", "revokeReason",
+                "ageAtGrant", "adultDeclared", "ip", "userAgent"
            FROM "biometric_consents" WHERE "userId" = $1
           ORDER BY "grantedAt" DESC, "id" DESC`,
         [userId],
@@ -244,6 +254,10 @@ export class DataExportService {
         revokedAt: iso(row.revokedAt as Date | null),
         revokeReason:
           typeof row.revokeReason === 'string' ? row.revokeReason : null,
+        ageAtGrant: typeof row.ageAtGrant === 'number' ? row.ageAtGrant : null,
+        adultDeclared: row.adultDeclared === true,
+        ip: typeof row.ip === 'string' ? row.ip : null,
+        userAgent: typeof row.userAgent === 'string' ? row.userAgent : null,
       })),
       enrollments: rowsOf(enrollments).map((row) => ({
         pose: requiredString(row.pose, 'pose'),

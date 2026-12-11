@@ -585,6 +585,115 @@ suite('Biometría (Postgres real)', () => {
       expect(all.total).toBeGreaterThanOrEqual(2);
     });
 
+    it('la fila del listado trae condominio, unidad y familia DE ESE condominio (una sola consulta); sin hogar, null', async () => {
+      const orgB = await createOrganization();
+      const unitId = randomUUID();
+      const familyId = randomUUID();
+      await dataSource.query(
+        `INSERT INTO "units" ("id", "organizationId", "number", "identifier") VALUES ($1, $2, '101', 'A-101')`,
+        [unitId, organizationId],
+      );
+      await dataSource.query(
+        `INSERT INTO "families" ("id", "organizationId", "name", "unit_id") VALUES ($1, $2, 'Familia Pérez', $3)`,
+        [familyId, organizationId, unitId],
+      );
+      await dataSource.query(
+        `UPDATE "user" SET "familyId" = $1 WHERE "id" = $2`,
+        [familyId, userId],
+      );
+      const homeless = await createUser();
+      await grant();
+      await grant('1.0', userId, orgB);
+      await grant('1.0', homeless, organizationId);
+
+      const queries: string[] = [];
+      const real = dataSource.query.bind(dataSource) as (
+        sql: string,
+        params?: unknown[],
+      ) => Promise<never>;
+      const counting = jest
+        .spyOn(dataSource, 'query')
+        .mockImplementation((sql: string, params?: unknown[]) => {
+          queries.push(sql);
+          return real(sql, params);
+        });
+      const inA = await repository.listConsentedUsers(
+        organizationId,
+        '1.0',
+        25,
+        0,
+      );
+      counting.mockRestore();
+
+      // Un conteo y UNA consulta de filas, sin importar cuántas personas haya (sin N+1).
+      expect(queries).toHaveLength(2);
+      const mine = inA.items.find((item) => item.userId === userId);
+      expect(mine).toMatchObject({
+        organization: { id: organizationId, name: 'Condominio' },
+        unit: { id: unitId, identifier: 'A-101' },
+        family: { id: familyId, name: 'Familia Pérez' },
+      });
+      const other = inA.items.find((item) => item.userId === homeless);
+      expect(other).toMatchObject({ unit: null, family: null });
+
+      // En OTRO condominio la misma persona NO muestra la casa del primero.
+      const all = await repository.listConsentedUsers(null, '1.0', 100, 0);
+      const inOtherOrg = all.items.find(
+        (item) => item.userId === userId && item.organization.id === orgB,
+      );
+      expect(inOtherOrg).toMatchObject({
+        organization: { id: orgB, name: 'Otro condominio' },
+        unit: null,
+        family: null,
+      });
+      // La lista del super-administrador (sin acotar) dice de qué condominio es cada fila.
+      expect(
+        all.items
+          .filter((item) => item.userId === userId)
+          .map((i) => i.organization.id)
+          .sort(),
+      ).toEqual([organizationId, orgB].sort());
+    });
+
+    it('una familia o unidad dada de baja (borrado lógico) no sale en la fila', async () => {
+      const unitId = randomUUID();
+      const familyId = randomUUID();
+      await dataSource.query(
+        `INSERT INTO "units" ("id", "organizationId", "number", "identifier", "deletedAt") VALUES ($1, $2, '7', '7', now())`,
+        [unitId, organizationId],
+      );
+      await dataSource.query(
+        `INSERT INTO "families" ("id", "organizationId", "name", "unit_id") VALUES ($1, $2, 'Familia', $3)`,
+        [familyId, organizationId, unitId],
+      );
+      await dataSource.query(
+        `UPDATE "user" SET "familyId" = $1 WHERE "id" = $2`,
+        [familyId, userId],
+      );
+      await grant();
+      const page = await repository.listConsentedUsers(
+        organizationId,
+        '1.0',
+        25,
+        0,
+      );
+      expect(page.items[0]).toMatchObject({
+        family: { id: familyId, name: 'Familia' },
+        unit: null,
+      });
+      await dataSource.query(
+        `UPDATE "families" SET "deletedAt" = now() WHERE "id" = $1`,
+        [familyId],
+      );
+      const after = await repository.listConsentedUsers(
+        organizationId,
+        '1.0',
+        25,
+        0,
+      );
+      expect(after.items[0]).toMatchObject({ family: null, unit: null });
+    });
+
     it('findOwnPhotoKey y deleteEnrollment respetan al titular y el condominio', async () => {
       await grant();
       const { enrollment: row } = await repository.storeEnrollment(
@@ -1144,6 +1253,190 @@ suite('Biometría (Postgres real)', () => {
       await ageConsent(consent.id, 400);
       await repository.revokeAndPurge([userId], 'self', null);
       expect(await found()).not.toContain(userId);
+    });
+  });
+
+  describe('evidencia del consentimiento revocado (RETENTION_BIOMETRIC_EVIDENCE_DAYS)', () => {
+    let retention: RetentionRepository;
+    const original = process.env.RETENTION_BIOMETRIC_EVIDENCE_DAYS;
+    const sweep = SET_BASED_SWEEPS.find(
+      (entry) => entry.category === 'biometricConsentEvidence',
+    );
+    beforeAll(() => {
+      retention = new RetentionRepository(dataSource);
+    });
+    afterEach(() => {
+      if (original === undefined) {
+        delete process.env.RETENTION_BIOMETRIC_EVIDENCE_DAYS;
+      } else {
+        process.env.RETENTION_BIOMETRIC_EVIDENCE_DAYS = original;
+      }
+    });
+
+    async function evidenceOf(consentId: string) {
+      const [row] = rowsOf(
+        await dataSource.query(
+          `SELECT "ip", "userAgent", "textVersion", "textSha256", "ageAtGrant", "adultDeclared", "grantedAt", "revokedAt", "revokeReason"
+             FROM "biometric_consents" WHERE "id" = $1`,
+          [consentId],
+        ),
+      );
+      return row;
+    }
+
+    async function revokedDaysAgo(consentId: string, days: number) {
+      await dataSource.query(
+        `UPDATE "biometric_consents" SET "revokedAt" = now() - make_interval(days => $2) WHERE "id" = $1`,
+        [consentId, days],
+      );
+    }
+
+    it('revocado hace MÁS del plazo: IP y user-agent se anulan y el resto de la fila se conserva; hace MENOS, no se toca', async () => {
+      delete process.env.RETENTION_BIOMETRIC_EVIDENCE_DAYS;
+      const old = await grant();
+      await repository.revokeAndPurge([userId], 'self', null);
+      await revokedDaysAgo(old.consent.id, 400);
+      const recentUser = await createUser();
+      const recent = await grant('1.0', recentUser);
+      await repository.revokeAndPurge([recentUser], 'self', null);
+      await revokedDaysAgo(recent.consent.id, 10);
+      // Antes del barrido, la evidencia sigue ahí (con el plazo por defecto no se anula al revocar).
+      expect(await evidenceOf(recent.consent.id)).toMatchObject({
+        ip: '203.0.113.9',
+        userAgent: 'jest',
+      });
+
+      const affected = await retention.runSetBasedBatch(
+        sweep as never,
+        365,
+        500,
+      );
+
+      expect(affected).toBeGreaterThanOrEqual(1);
+      expect(await evidenceOf(old.consent.id)).toMatchObject({
+        ip: null,
+        userAgent: null,
+        textVersion: '1.0',
+        textSha256: BIOMETRIC_CONSENT_TEXT_SHA256,
+        ageAtGrant: 30,
+        adultDeclared: true,
+        revokeReason: 'self',
+      });
+      expect((await evidenceOf(old.consent.id)).revokedAt).toBeInstanceOf(Date);
+      expect(await evidenceOf(recent.consent.id)).toMatchObject({
+        ip: '203.0.113.9',
+        userAgent: 'jest',
+      });
+      // Idempotente: una segunda pasada ya no toca esa fila.
+      expect(await retention.countSetBased(sweep as never, 365)).toBe(0);
+    });
+
+    it('un consentimiento VIGENTE nunca se toca, por viejo que sea', async () => {
+      const { consent } = await grant();
+      await dataSource.query(
+        `UPDATE "biometric_consents" SET "grantedAt" = now() - interval '900 days' WHERE "id" = $1`,
+        [consent.id],
+      );
+
+      await retention.runSetBasedBatch(sweep as never, 0, 500);
+
+      expect(await evidenceOf(consent.id)).toMatchObject({
+        ip: '203.0.113.9',
+        userAgent: 'jest',
+      });
+    });
+
+    it('cada motivo de revocación queda cubierto por el mismo barrido (self, admin, baja, menor, inactividad, cambio de texto)', async () => {
+      delete process.env.RETENTION_BIOMETRIC_EVIDENCE_DAYS;
+      const ids: string[] = [];
+      for (const reason of [
+        'self',
+        'admin_on_request',
+        'account_disabled',
+        'underage',
+      ] as const) {
+        const who = await createUser();
+        const { consent } = await grant('1.0', who);
+        await repository.revokeAndPurge([who], reason, null);
+        await revokedDaysAgo(consent.id, 500);
+        ids.push(consent.id);
+      }
+      const inactive = await createUser();
+      const inactiveConsent = await grant('1.0', inactive);
+      await retention.revokeInactiveBiometrics(inactive, organizationId);
+      await revokedDaysAgo(inactiveConsent.consent.id, 500);
+      ids.push(inactiveConsent.consent.id);
+      // Cambio de texto: aceptar la versión 2.0 revoca la 1.0 (text_changed).
+      const changed = await createUser();
+      const first = await grant('1.0', changed);
+      await grant('2.0', changed);
+      await revokedDaysAgo(first.consent.id, 500);
+      ids.push(first.consent.id);
+
+      for (const id of ids) {
+        expect((await evidenceOf(id)).ip).toBe('203.0.113.9');
+      }
+      await retention.runSetBasedBatch(sweep as never, 365, 500);
+      for (const id of ids) {
+        expect(await evidenceOf(id)).toMatchObject({
+          ip: null,
+          userAgent: null,
+        });
+      }
+    });
+
+    it('con plazo 0 la evidencia se anula AL REVOCAR (propia, de administración y cambio de texto)', async () => {
+      process.env.RETENTION_BIOMETRIC_EVIDENCE_DAYS = '0';
+      const mine = await grant();
+      await repository.revokeAndPurge([userId], 'self', null);
+      expect(await evidenceOf(mine.consent.id)).toMatchObject({
+        ip: null,
+        userAgent: null,
+        revokeReason: 'self',
+      });
+
+      const admin = await createUser();
+      const adminConsent = await grant('1.0', admin);
+      await repository.revokeAndPurge(
+        [admin],
+        'admin_on_request',
+        userId,
+        organizationId,
+      );
+      expect(await evidenceOf(adminConsent.consent.id)).toMatchObject({
+        ip: null,
+        userAgent: null,
+      });
+
+      const changed = await createUser();
+      const first = await grant('1.0', changed);
+      const second = await grant('2.0', changed);
+      expect(await evidenceOf(first.consent.id)).toMatchObject({
+        ip: null,
+        userAgent: null,
+        revokeReason: 'text_changed',
+      });
+      // El consentimiento nuevo (vigente) conserva su evidencia.
+      expect(await evidenceOf(second.consent.id)).toMatchObject({
+        ip: '203.0.113.9',
+      });
+    });
+
+    it('con el plazo por defecto, revocar NO anula la evidencia en el acto; la supresión (erasure) sí', async () => {
+      delete process.env.RETENTION_BIOMETRIC_EVIDENCE_DAYS;
+      const kept = await grant();
+      await repository.revokeAndPurge([userId], 'self', null);
+      expect(await evidenceOf(kept.consent.id)).toMatchObject({
+        ip: '203.0.113.9',
+        userAgent: 'jest',
+      });
+      const erased = await createUser();
+      const erasedConsent = await grant('1.0', erased);
+      await repository.revokeAndPurge([erased], 'erasure', null);
+      expect(await evidenceOf(erasedConsent.consent.id)).toMatchObject({
+        ip: null,
+        userAgent: null,
+      });
     });
   });
 });

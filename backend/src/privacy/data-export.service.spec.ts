@@ -172,6 +172,10 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
                 grantedAt: T0,
                 revokedAt: null,
                 revokeReason: null,
+                ageAtGrant: 34,
+                adultDeclared: true,
+                ip: '203.0.113.7',
+                userAgent: 'Mozilla/5.0 (test)',
                 // Lo que el SELECT NO pide y nunca debe salir.
                 id: 'consent-secret',
               },
@@ -317,6 +321,10 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
             grantedAt: T0.toISOString(),
             revokedAt: null,
             revokeReason: null,
+            ageAtGrant: 34,
+            adultDeclared: true,
+            ip: '203.0.113.7',
+            userAgent: 'Mozilla/5.0 (test)',
           },
         ],
         enrollments: [
@@ -329,7 +337,7 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
   it('biometría: fechas, versión y poses con calidad; NUNCA el vector, el recorte ni su clave', async () => {
     const exported = await service.exportForUser(USER_ID, NOW);
 
-    expect(exported.formatVersion).toBe(4);
+    expect(exported.formatVersion).toBe(5);
     const serialized = JSON.stringify(exported.biometrics);
     for (const secret of [
       'embedding',
@@ -346,6 +354,56 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
       ),
       [USER_ID],
     );
+  });
+
+  it('biometría: la evidencia del consentimiento es dato de la persona; anulada, sale null (y adultDeclared nunca null)', async () => {
+    query.mockImplementation((sql: string) =>
+      Promise.resolve(
+        sql.includes('"biometric_consents"')
+          ? [
+              {
+                textVersion: '1.0',
+                grantedAt: T0,
+                revokedAt: T0,
+                revokeReason: 'self',
+                ageAtGrant: null,
+                adultDeclared: true,
+                ip: null,
+                userAgent: null,
+              },
+            ]
+          : [],
+      ),
+    );
+
+    const { biometrics } = await service.exportForUser(USER_ID, NOW);
+
+    expect(biometrics.consents).toEqual([
+      {
+        textVersion: '1.0',
+        grantedAt: T0.toISOString(),
+        revokedAt: T0.toISOString(),
+        revokeReason: 'self',
+        ageAtGrant: null,
+        adultDeclared: true,
+        ip: null,
+        userAgent: null,
+      },
+    ]);
+    // El SELECT pide exactamente las columnas de la lista blanca.
+    const calls = query.mock.calls as Array<[string, ...unknown[]]>;
+    const sql = String(
+      calls.find(([text]) => text.includes('"biometric_consents"'))?.[0],
+    );
+    for (const column of [
+      'ageAtGrant',
+      'adultDeclared',
+      '"ip"',
+      '"userAgent"',
+    ]) {
+      expect(sql).toContain(column);
+    }
+    expect(sql).not.toContain('textSha256');
   });
 
   it('sin datos de terceros: ni RUT, teléfono, patente ni QR del visitante', async () => {

@@ -47,6 +47,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       notifications: 'RETENTION_NOTIFICATIONS_DAYS',
       pushDevices: null,
       faceEnrollmentsPurge: null,
+      biometricConsentEvidence: 'RETENTION_BIOMETRIC_EVIDENCE_DAYS',
       pendingActions: 'RETENTION_PENDING_ACTIONS_DAYS',
       auditLogs: 'RETENTION_AUDIT_DAYS',
       systemLogs: 'RETENTION_SYSTEM_LOGS_DAYS',
@@ -72,6 +73,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       notifications: 'delete',
       pushDevices: 'delete',
       faceEnrollmentsPurge: 'purge-images',
+      biometricConsentEvidence: 'anonymize',
       pendingActions: 'delete',
       auditLogs: 'delete',
       systemLogs: 'delete',
@@ -109,9 +111,52 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       'householdInvitationsClosed',
       'householdInvitationsApproved',
       'notifications',
+      'biometricConsentEvidence',
       'pendingActions',
       'auditLogs',
     ]);
+  });
+
+  describe('evidencia del consentimiento biométrico revocado (IP y user-agent)', () => {
+    const evidence = SET_BASED_SWEEPS.find(
+      (s) => s.category === 'biometricConsentEvidence',
+    );
+
+    it('solo toca consentimientos REVOCADOS vencidos y con algo que anular; nunca uno vigente', () => {
+      expect(evidence?.kind).toBe('personal');
+      expect(evidence?.where).toContain('"revokedAt" IS NOT NULL');
+      expect(evidence?.where).toContain(
+        '"revokedAt" < now() - make_interval(days => $1::int)',
+      );
+      expect(evidence?.where).toContain(
+        '("ip" IS NOT NULL OR "userAgent" IS NOT NULL)',
+      );
+      expect(evidence?.table).toBe('biometric_consents');
+    });
+
+    it('anula solo IP y user-agent: la fila y el hash del texto se conservan', () => {
+      expect(evidence?.set).toContain('"ip" = NULL');
+      expect(evidence?.set).toContain('"userAgent" = NULL');
+      for (const kept of [
+        'textVersion',
+        'textSha256',
+        'ageAtGrant',
+        'revokedAt',
+        'revokeReason',
+        'grantedAt',
+      ]) {
+        expect(evidence?.set).not.toContain(kept);
+      }
+      expect(evidence?.action).toBe('anonymize');
+      expect(evidence?.mediaKeyColumn).toBeUndefined();
+    });
+
+    it('el lote lo actualiza (no lo borra) con el plazo como primer parámetro', () => {
+      const statement = batchStatement(evidence as SetBasedSweep, 365, 500);
+      expect(statement.sql).toContain('UPDATE "biometric_consents" t SET');
+      expect(statement.sql).not.toContain('DELETE FROM');
+      expect(statement.params).toEqual([365, 500]);
+    });
   });
 
   describe('solicitudes de invitación del hogar: datos del invitado a NULL, la fila se conserva', () => {

@@ -1,4 +1,4 @@
-import type { BiometricEnrollment, BiometricPose, BiometricState } from '@/types/biometrics'
+import type { BiometricEnrollment, BiometricPose, BiometricState, BiometricUserRow } from '@/types/biometrics'
 
 /** Texto de consentimiento de las pruebas (el real lo entrega el servidor). */
 export const CONSENT_TEXT = 'Autorizo el uso de mi rostro para reconocerme en el acceso del condominio.'
@@ -48,3 +48,33 @@ export function makeBiometricState(overrides: Partial<BiometricState> = {}): Bio
 }
 
 export const CURRENT_CONSENT = { grantedAt: '2026-12-10T09:00:00.000Z', textVersion: '1.0', current: true } as const
+
+/** Fila de `GET /biometrics/users` tal como llega por la red (JSON). */
+export function makeBiometricUserRowWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    userId: 'u1',
+    name: 'Ana',
+    organization: { id: 'org-1', name: 'Condominio Los Aromos' },
+    unit: { id: 'unit-1', identifier: 'Casa 12' },
+    family: { id: 'fam-1', name: 'Familia Pérez' },
+    consentGrantedAt: '2026-12-10T09:00:00Z',
+    activePoses: 3,
+    enrolled: true,
+    ...overrides,
+  }
+}
+
+/** Fila ya parseada. */
+export function makeBiometricUserRow(overrides: Partial<BiometricUserRow> = {}): BiometricUserRow {
+  return {
+    userId: 'u1',
+    name: 'Ana',
+    organization: { id: 'org-1', name: 'Condominio Los Aromos' },
+    unit: { id: 'unit-1', identifier: 'Casa 12' },
+    family: { id: 'fam-1', name: 'Familia Pérez' },
+    consentGrantedAt: '2026-12-10T09:00:00Z',
+    activePoses: 3,
+    enrolled: true,
+    ...overrides,
+  }
+}

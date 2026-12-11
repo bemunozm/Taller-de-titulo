@@ -171,6 +171,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       'pushDevices',
       'biometricsInactive',
       'faceEnrollmentsPurge',
+      'biometricConsentEvidence',
       'pendingActions',
       'auditLogs',
       'disabledUsers',
@@ -330,6 +331,36 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
         }),
       );
     });
+  });
+
+  it('evidencia del consentimiento biométrico: usa RETENTION_BIOMETRIC_EVIDENCE_DAYS (también 0) y su default de 365', async () => {
+    await build().run();
+    expect(
+      batchCallsFor('biometricConsentEvidence').map(([, days]) => days),
+    ).toEqual([365]);
+
+    repository = fakeRepository();
+    await build({ RETENTION_BIOMETRIC_EVIDENCE_DAYS: '0' }).run();
+    expect(
+      batchCallsFor('biometricConsentEvidence').map(([, days]) => days),
+    ).toEqual([0]);
+
+    repository = fakeRepository();
+    const dry = await build({
+      RETENTION_BIOMETRIC_EVIDENCE_DAYS: '30',
+      RETENTION_DRY_RUN: 'true',
+    }).run();
+    expect(dry.categories.biometricConsentEvidence).toMatchObject({
+      action: 'anonymize',
+      days: 30,
+    });
+    expect(batchCallsFor('biometricConsentEvidence')).toHaveLength(0);
+  });
+
+  it('con RETENTION_ENABLED=false la evidencia del consentimiento NO se barre (dato personal)', async () => {
+    const summary = await build({ RETENTION_ENABLED: 'false' }).run();
+    expect(summary.categories).not.toHaveProperty('biometricConsentEvidence');
+    expect(batchCallsFor('biometricConsentEvidence')).toHaveLength(0);
   });
 
   it('RETENTION_ENABLED=false: solo corre la limpieza técnica (push_devices, system_logs y better-auth)', async () => {

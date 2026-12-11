@@ -126,6 +126,7 @@ export type SetBasedCategory =
   | 'notifications'
   | 'pushDevices'
   | 'faceEnrollmentsPurge'
+  | 'biometricConsentEvidence'
   | 'pendingActions'
   | 'auditLogs'
   | 'systemLogs'
@@ -342,6 +343,23 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     orderBy: '"deletedAt"',
     set: '"photoKey" = NULL, "purgedAt" = now()',
     mediaKeyColumn: 'photoKey',
+  },
+  {
+    // Biometría: evidencia (IP y user-agent) de un consentimiento YA REVOCADO.
+    // Se conserva RETENTION_BIOMETRIC_EVIDENCE_DAYS desde `revokedAt` y luego se
+    // anula; la fila, `textVersion`, `textSha256`, `ageAtGrant`, las fechas y el
+    // motivo se quedan (no identifican por sí solos). NUNCA toca un
+    // consentimiento vigente (`revokedAt IS NOT NULL`). La revocación por
+    // supresión o con plazo 0 ya la anula en el acto (`revokeAndPurgeBiometrics`).
+    category: 'biometricConsentEvidence',
+    kind: 'personal',
+    action: 'anonymize',
+    period: 'RETENTION_BIOMETRIC_EVIDENCE_DAYS',
+    table: 'biometric_consents',
+    where: `"revokedAt" IS NOT NULL AND ("ip" IS NOT NULL OR "userAgent" IS NOT NULL) AND "revokedAt" < ${cutoff('$1')}`,
+    params: DAYS_PARAM,
+    orderBy: '"revokedAt"',
+    set: '"ip" = NULL, "userAgent" = NULL, "updatedAt" = now()',
   },
   {
     category: 'pendingActions',

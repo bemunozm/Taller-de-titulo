@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { rowsOf, type SqlRow } from '../privacy/sql-rows';
 import {
+  evidenceRetentionDays,
   revokeAndPurgeBiometrics,
   photosOf,
   type BiometricPurgeOutcome,
@@ -66,6 +67,12 @@ export interface ConsentedUserRow {
   userId: string;
   name: string;
   consentId: string;
+  /** Condominio del consentimiento (el consentimiento es por persona Y condominio). */
+  organization: { id: string; name: string };
+  /** Unidad (casa o departamento) de la familia vigente de la persona EN ese condominio. */
+  unit: { id: string; identifier: string } | null;
+  /** Familia (hogar) de la persona EN ese condominio. */
+  family: { id: string; name: string } | null;
   consentGrantedAt: Date;
   activePoses: number;
   enrolled: boolean;
@@ -275,9 +282,11 @@ export class BiometricsRepository {
           }
           await manager.query(
             `UPDATE "biometric_consents" SET "revokedAt" = now(), "revokedById" = NULL,
-                    "revokeReason" = 'text_changed', "updatedAt" = now()
+                    "revokeReason" = 'text_changed', "updatedAt" = now(),
+                    "ip" = CASE WHEN $2::int = 0 THEN NULL ELSE "ip" END,
+                    "userAgent" = CASE WHEN $2::int = 0 THEN NULL ELSE "userAgent" END
               WHERE "id" = $1`,
-            [current.id],
+            [current.id, evidenceRetentionDays()],
           );
         }
         const [created] = rowsOf(
@@ -558,10 +567,17 @@ export class BiometricsRepository {
     const rows = rowsOf(
       await this.dataSource.query(
         `SELECT c."userId", u."name", c."id" AS "consentId", c."grantedAt",
+                c."organizationId", o."name" AS "organizationName",
+                f."id" AS "familyId", f."name" AS "familyName",
+                un."id" AS "unitId", un."identifier" AS "unitIdentifier",
                 p."active" AS "activePoses",
                 (c."textVersion" = $${scope.length + 1} AND p."hasFront" AND p."active" >= ${MIN_POSES}) AS "enrolled"
            FROM "biometric_consents" c
            JOIN "user" u ON u."id" = c."userId"
+           LEFT JOIN "organization" o ON o."id" = c."organizationId"
+           LEFT JOIN "families" f ON f."id" = u."familyId"
+                AND f."organizationId" = c."organizationId" AND f."deletedAt" IS NULL
+           LEFT JOIN "units" un ON un."id" = f."unit_id" AND un."deletedAt" IS NULL
            CROSS JOIN LATERAL (
              SELECT count(*)::int AS "active", COALESCE(bool_or(e."pose" = 'front'), false) AS "hasFront"
                FROM "face_enrollments" e
@@ -579,6 +595,22 @@ export class BiometricsRepository {
         userId: str(row, 'userId'),
         name: typeof row.name === 'string' ? row.name : '',
         consentId: str(row, 'consentId'),
+        organization: {
+          id: str(row, 'organizationId'),
+          name:
+            typeof row.organizationName === 'string'
+              ? row.organizationName
+              : '',
+        },
+        unit:
+          typeof row.unitId === 'string' &&
+          typeof row.unitIdentifier === 'string'
+            ? { id: row.unitId, identifier: row.unitIdentifier }
+            : null,
+        family:
+          typeof row.familyId === 'string' && typeof row.familyName === 'string'
+            ? { id: row.familyId, name: row.familyName }
+            : null,
         consentGrantedAt: date(row, 'grantedAt'),
         activePoses: Number(row.activePoses ?? 0),
         enrolled: row.enrolled === true,

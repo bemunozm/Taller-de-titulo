@@ -197,9 +197,33 @@ export function parseRejectedUpload(data: unknown): Extract<EnrollmentUploadResu
 // Administración
 // ---------------------------------------------------------------------------------------------
 
+/** Condominio de la fila. Para el super-administrador (que ve todos) dice a cuál pertenece la persona. */
+export interface BiometricUserOrganization {
+  id: string
+  name: string
+}
+
+/** Casa de la persona en ese condominio. */
+export interface BiometricUserUnit {
+  id: string
+  identifier: string
+}
+
+/** Hogar (familia) de la persona en ese condominio. */
+export interface BiometricUserFamily {
+  id: string
+  name: string
+}
+
 export interface BiometricUserRow {
   userId: string
   name: string
+  /** `null` si el servidor no la mandó o llegó ilegible (backend anterior): no se puede identificar el condominio. */
+  organization: BiometricUserOrganization | null
+  /** `null`: sin familia, o su familia no tiene unidad (o el dato no vino bien formado). */
+  unit: BiometricUserUnit | null
+  /** `null`: sin familia (o el dato no vino bien formado). */
+  family: BiometricUserFamily | null
   consentGrantedAt: string
   activePoses: number
   enrolled: boolean
@@ -212,9 +236,16 @@ export interface BiometricUserPage {
   limit: number
 }
 
+const organizationSchema = z.object({ id: z.string().min(1), name: z.string().catch('') })
+const unitSchema = z.object({ id: z.string().min(1), identifier: z.string().catch('') })
+const familySchema = z.object({ id: z.string().min(1), name: z.string().catch('') })
+
 const userRowSchema = z.object({
   userId: z.string().min(1),
   name: z.string().catch(''),
+  organization: organizationSchema.nullable().catch(null),
+  unit: unitSchema.nullable().catch(null),
+  family: familySchema.nullable().catch(null),
   consentGrantedAt: z.string().catch(''),
   activePoses: z.number().int().nonnegative().catch(0),
   enrolled: z.boolean().catch(false),
@@ -252,6 +283,14 @@ export function parseAdminRevokeResult(data: unknown, userId: string): AdminRevo
     revoked: record.revoked === true,
     purgedEnrollments: typeof record.purgedEnrollments === 'number' && record.purgedEnrollments >= 0 ? record.purgedEnrollments : 0,
   }
+}
+
+export interface RevokeBiometricForUserInput {
+  userId: string
+  /** Hasta 300 caracteres; queda en la auditoría. */
+  reason?: string
+  /** UUID del condominio. Obligatorio para el super-administrador; el servidor lo ignora para un administrador de condominio. */
+  organizationId?: string
 }
 
 export interface ListBiometricUsersParams {

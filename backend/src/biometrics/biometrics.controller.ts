@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -50,6 +51,7 @@ import { BiometricsService } from './biometrics.service';
 import { FaceUploadInterceptor } from './face-upload.interceptor';
 import {
   AdminRevokeBiometricConsentDto,
+  AdminRevokeBiometricConsentQueryDto,
   EnrollFaceDto,
   GrantBiometricConsentDto,
   ListBiometricUsersQueryDto,
@@ -306,7 +308,7 @@ export class BiometricsController {
   @ApiOperation({
     summary: 'Personas con consentimiento biométrico vigente',
     description:
-      'Paginado { items: [{ userId, name, consentGrantedAt, activePoses, enrolled }], total, page, limit }, acotado al condominio del actor. Sin imágenes ni vectores. Requiere permiso "biometrics.manage".',
+      'Paginado { items: [{ userId, name, organization: { id, name }, unit: { id, identifier } | null, family: { id, name } | null, consentGrantedAt, activePoses, enrolled }], total, page, limit }, acotado al condominio del actor (el super-administrador ve todos los condominios y cada fila dice cuál). Sin imágenes ni vectores. Requiere permiso "biometrics.manage".',
   })
   listUsers(
     @Query() query: ListBiometricUsersQueryDto,
@@ -329,7 +331,7 @@ export class BiometricsController {
   @ApiOperation({
     summary: 'Revocar y purgar a pedido de la persona',
     description:
-      'Body opcional { reason } (máx. 300). Revoca el consentimiento y purga todas las poses (admin_on_request). 404 si la persona no tiene biometría en este condominio. Idempotente. Requiere permiso "biometrics.manage".',
+      'Body opcional { reason } (máx. 300). Revoca el consentimiento y purga todas las poses (admin_on_request) del condominio de la sesión; el super-administrador debe indicar organizationId (query o body, UUID; 400 si falta). 404 si la persona no tiene biometría en ese condominio. Idempotente. Requiere permiso "biometrics.manage".',
   })
   @ApiParam({ name: 'userId', description: 'ID de la persona', type: String })
   @ApiBody({ type: AdminRevokeBiometricConsentDto, required: false })
@@ -339,14 +341,27 @@ export class BiometricsController {
   })
   async revokeForUser(
     @Param('userId', ParseUUIDPipe) userId: string,
+    @Query() query: AdminRevokeBiometricConsentQueryDto,
     @Body() dto: AdminRevokeBiometricConsentDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
+    const queryOrg = query?.organizationId;
+    const bodyOrg = dto?.organizationId;
+    if (
+      queryOrg &&
+      bodyOrg &&
+      queryOrg.toLowerCase() !== bodyOrg.toLowerCase()
+    ) {
+      throw new BadRequestException(
+        'organizationId del query y del body no coinciden',
+      );
+    }
     const result = await this.biometrics.revokeForAdmin(
       actor,
       userId,
       dto?.reason,
+      queryOrg ?? bodyOrg,
     );
     if (!result.revoked && result.purgedEnrollments === 0) {
       request.auditSkip = true;
