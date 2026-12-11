@@ -31,6 +31,7 @@ function camera(overrides: Partial<Camera>): Camera {
     registeredInMediamtx: true,
     enableLpr: true,
     enableGuardian: false,
+    guardianFaceMode: 'off',
     guardianZones: [],
     guardianPassageLine: null,
     lprSettings: null,

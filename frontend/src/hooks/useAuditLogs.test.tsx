@@ -48,8 +48,8 @@ describe('useAuditAreas y useAuditActions', () => {
     const actions = renderHook(() => useAuditActions(), { wrapper: wrapperFor() })
     expect(areas.result.current).toBe(EMITTED_AUDIT_MODULES)
     expect(actions.result.current).toBe(EMITTED_AUDIT_ACTIONS)
-    expect(EMITTED_AUDIT_ACTIONS).toHaveLength(23)
-    expect(EMITTED_AUDIT_MODULES).toHaveLength(13)
+    expect(EMITTED_AUDIT_ACTIONS).toHaveLength(28)
+    expect(EMITTED_AUDIT_MODULES).toHaveLength(15)
   })
 
   it('un catálogo sin ninguna opción con emisor también cae en la lista conocida', async () => {

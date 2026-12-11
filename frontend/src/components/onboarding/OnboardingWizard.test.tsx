@@ -243,14 +243,14 @@ describe('Paso de privacidad (obligatorio)', () => {
 
   it('acepta la versión que el servidor da por vigente, no la de esta aplicación', async () => {
     const user = userEvent.setup()
-    renderWizard(makeSessionUser({ currentPrivacyPolicyVersion: '4.0' }))
+    renderWizard(makeSessionUser({ currentPrivacyPolicyVersion: '5.0' }))
 
     await heading('Tu privacidad')
-    expect(screen.getByText('Versión 4.0.')).toBeInTheDocument()
+    expect(screen.getByText('Versión 5.0.')).toBeInTheDocument()
     await user.click(screen.getByRole('checkbox', { name: /He leído y acepto/ }))
     await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
 
-    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith('4.0'))
+    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith('5.0'))
     expect(await heading('Instala Vigilia y activa los permisos')).toBeInTheDocument()
   })
 
@@ -278,10 +278,10 @@ describe('Paso de privacidad (obligatorio)', () => {
     await user.click(screen.getByRole('checkbox', { name: /He leído y acepto/ }))
     expect(screen.getByRole('checkbox', { name: /He leído y acepto/ })).toBeChecked()
 
-    queryClient.setQueryData<User>(['user'], { ...serverSession, currentPrivacyPolicyVersion: '4.0' })
+    queryClient.setQueryData<User>(['user'], { ...serverSession, currentPrivacyPolicyVersion: '5.0' })
 
     await waitFor(() => expect(screen.getByRole('checkbox', { name: /He leído y acepto/ })).not.toBeChecked())
-    expect(screen.getByText('Versión 4.0.')).toBeInTheDocument()
+    expect(screen.getByText('Versión 5.0.')).toBeInTheDocument()
   })
 
   it('si el servidor falla muestra el error y se queda en el paso', async () => {

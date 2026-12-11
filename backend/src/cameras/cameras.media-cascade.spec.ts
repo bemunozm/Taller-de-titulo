@@ -110,6 +110,49 @@ describe('CamerasService.remove: fotos de pasos peatonales en R2', () => {
     expect(update[1][1].sort()).toEqual([key(1), key(3)]);
   });
 
+  it('borra también los recortes de rostro (faceKey) del paso, junto con las fotos', async () => {
+    const faceKey = `org/${ORG}/pedestrian-passages/2026/10/01/00000000-0000-4000-8000-0000000000f1-face.jpg`;
+    kit.seed(faceKey);
+    repo.query.mockImplementation((sql: string) =>
+      sql.startsWith('SELECT')
+        ? Promise.resolve([
+            { snapshotKey: key(1), faceKey },
+            { snapshotKey: key(2), faceKey: null },
+            { snapshotKey: null, faceKey: key(3) },
+          ])
+        : Promise.resolve(undefined),
+    );
+
+    await service.remove(CAM);
+
+    expect(kit.driver.objects.size).toBe(0);
+    expect(String(repo.query.mock.calls[0][0])).toContain('"faceKey"');
+    expect(repo.delete).toHaveBeenCalledWith(CAM);
+  });
+
+  it('si R2 falla en un rostro: 503, la cámara NO se borra y se vacía la clave ya borrada de cada columna', async () => {
+    const faceKey = `org/${ORG}/pedestrian-passages/2026/10/01/00000000-0000-4000-8000-0000000000f2-face.jpg`;
+    kit.seed(faceKey);
+    kit.driver.failDeleteOf.add(faceKey);
+    repo.query.mockImplementation((sql: string) =>
+      sql.startsWith('SELECT')
+        ? Promise.resolve([{ snapshotKey: key(1), faceKey }])
+        : Promise.resolve(undefined),
+    );
+
+    await expect(service.remove(CAM)).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
+
+    expect(repo.delete).not.toHaveBeenCalled();
+    expect(kit.driver.objects.has(faceKey)).toBe(true);
+    const update = repo.query.mock.calls.find(([sql]) =>
+      String(sql).startsWith('UPDATE'),
+    ) as [string, [string, string[]]];
+    expect(update[0]).toContain('"faceKey" = CASE');
+    expect(update[1][1]).toEqual([key(1)]);
+  });
+
   it('el reintento tras el fallo completa el borrado', async () => {
     kit.driver.failDeleteOf.add(key(2));
     await expect(service.remove(CAM)).rejects.toBeInstanceOf(

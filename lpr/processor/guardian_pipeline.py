@@ -164,6 +164,10 @@ class FrameResult:
     gate_active: bool = False
     gate_state: Optional[bool] = None
     gate_changed: bool = False
+    # Personas seguidas de ESTE cuadro: [(track_id, (x1, y1, x2, y2), conf)] (lo que recibieron las
+    # reglas). Solo informacion para quien quiera mirar a cada persona (modulo de rostro); no
+    # altera ninguna decision. Vacio si no hubo inferencia.
+    person_tracks: List[Detection] = field(default_factory=list)
 
 
 def extract_detections(results: Any) -> List[Detection]:
@@ -262,7 +266,8 @@ class GuardianPipeline:
         people = count_people(results)
         if people:
             self.gate.note_people(now)
-        decisions = self.rules.update(now, extract_detections(results), (w, h))
+        detections = extract_detections(results)
+        decisions = self.rules.update(now, detections, (w, h))
         gate_changed = False
         if gate_active:
             occupied = zone_occupied(extract_person_boxes(results), safety_polys, self.gate_min_overlap)
@@ -272,4 +277,4 @@ class GuardianPipeline:
                            ran_inference=True, motion=gate.motion,
                            retained=gate.retained, people=people, inference_ms=ms,
                            gate_active=gate_active, gate_state=safety.state if gate_active else None,
-                           gate_changed=gate_changed)
+                           gate_changed=gate_changed, person_tracks=detections)

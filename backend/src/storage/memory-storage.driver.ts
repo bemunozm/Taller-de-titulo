@@ -69,6 +69,13 @@ export class MemoryStorageDriver implements StorageDriver {
     return result;
   }
 
+  async listKeys(prefix: string): Promise<string[]> {
+    this.guard('list');
+    return Promise.resolve(
+      [...this.objects.keys()].filter((key) => key.startsWith(prefix)),
+    );
+  }
+
   async exists(key: string): Promise<boolean> {
     this.guard('exists');
     return Promise.resolve(this.objects.has(key));

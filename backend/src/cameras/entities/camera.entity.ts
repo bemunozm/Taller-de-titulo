@@ -2,6 +2,10 @@ import { Role } from 'src/roles/entities/role.entity';
 import type { LprSettings } from '../lpr-settings';
 import type { GuardianPassageLine } from '../guardian-passage-line';
 import {
+	DEFAULT_GUARDIAN_FACE_MODE,
+	type GuardianFaceMode,
+} from '../guardian-face-mode';
+import {
 	guardianZonesTransformer,
 	type GuardianZoneConfig,
 } from '../guardian-zones';
@@ -73,6 +77,12 @@ export class Camera {
 	// `GET /anomalies/cameras/:id/zones` (clave `passageLine`).
 	@Column({ type: 'jsonb', nullable: true })
 	guardianPassageLine: GuardianPassageLine | null;
+
+	// Nivel del modulo de rostro del Guardian (`off` | `bestshot`; ver
+	// `guardian-face-mode.ts`). Lo valida `UpdateGuardianFaceDto` y lo lee el
+	// worker en `GET /anomalies/cameras/:id/zones` (clave `faceMode`).
+	@Column({ type: 'varchar', length: 16, default: DEFAULT_GUARDIAN_FACE_MODE })
+	guardianFaceMode: GuardianFaceMode;
 
 	// Configuración de visión LPR por cámara (acción, dirección, zona, recorte,
 	// etc.). `null` = defaults del worker. La valida `UpdateLprSettingsDto` y la

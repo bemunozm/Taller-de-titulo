@@ -37,7 +37,7 @@ export function routeGet(routes: ReadonlyArray<Route>) {
 }
 
 /** Ruta que sirve una imagen cualquiera para las fotos de evidencia. */
-export const IMAGE_ROUTE: Route = [/\/(frame|crop|snapshot)$/, () => imageBlob()]
+export const IMAGE_ROUTE: Route = [/\/(frame|crop|snapshot|face)$/, () => imageBlob()]
 
 export const CAMERAS_ROUTE: Route = [
   '/cameras',
@@ -121,6 +121,8 @@ export function makePassage(overrides: Partial<PedestrianPassage> = {}): Pedestr
     direction: 'entry',
     crossedAt: new Date(2026, 11, 5, 18, 6, 31).toISOString(),
     hasSnapshot: true,
+    hasFace: false,
+    faceQuality: null,
     ...overrides,
   }
 }

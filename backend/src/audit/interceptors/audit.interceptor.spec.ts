@@ -28,6 +28,7 @@ interface FakeRequest {
   url: string;
   method: string;
   auditNewValue?: unknown;
+  auditSkip?: boolean;
 }
 
 /**
@@ -118,6 +119,100 @@ describe('AuditInterceptor — organizationId (Fase 4 · P5.A)', () => {
       previousStatus: 'open',
     });
     expect(JSON.stringify(entry)).not.toContain('nota libre');
+  });
+
+  describe('auditSkip: el handler pide no registrar la operación', () => {
+    async function settle(): Promise<void> {
+      for (let i = 0; i < 5; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+
+    /** Interceptor cuyo handler declara `allowSkip: true`. */
+    function skippable(): AuditInterceptor {
+      return new AuditInterceptor(
+        { get: () => ({ ...CONFIG, allowSkip: true }) } as unknown as Reflector,
+        auditService as unknown as AuditService,
+        membership as unknown as OrganizationMembershipService,
+      );
+    }
+
+    it('SIN allowSkip el handler no puede silenciar la auditoría (éxito y error se registran igual)', async () => {
+      const ok = request();
+      await lastValueFrom(
+        interceptor.intercept(contextFor(ok), {
+          handle: () => {
+            ok.auditSkip = true;
+            return of({ id: 'target-1' });
+          },
+        }),
+      );
+      await settle();
+      expect(auditService.log).toHaveBeenCalledTimes(1);
+
+      const failing = request();
+      await lastValueFrom(
+        interceptor.intercept(contextFor(failing), {
+          handle: () => {
+            failing.auditSkip = true;
+            return throwError(() => new Error('falló'));
+          },
+        }),
+      ).catch(() => undefined);
+      await settle();
+      expect(auditService.log).toHaveBeenCalledTimes(2);
+    });
+
+    it('un éxito con auditSkip no se registra', async () => {
+      const req = request({
+        tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
+      });
+      await lastValueFrom(
+        skippable().intercept(contextFor(req), {
+          handle: () => {
+            req.auditSkip = true;
+            return of({ id: 'target-1' });
+          },
+        }),
+      );
+      await settle();
+
+      expect(auditService.log).not.toHaveBeenCalled();
+    });
+
+    it('un error con auditSkip tampoco se registra (rechazo esperado, p. ej. una foto descartada)', async () => {
+      const req = request({
+        tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
+      });
+      await lastValueFrom(
+        skippable().intercept(contextFor(req), {
+          handle: () => {
+            req.auditSkip = true;
+            return throwError(() => new Error('rechazada'));
+          },
+        }),
+      ).catch(() => undefined);
+      await settle();
+
+      expect(auditService.log).not.toHaveBeenCalled();
+    });
+
+    it('sin auditSkip se sigue registrando el éxito y el error', async () => {
+      const ok = request();
+      await lastValueFrom(
+        interceptor.intercept(contextFor(ok), { handle: () => of({}) }),
+      );
+      await settle();
+      expect(auditService.log).toHaveBeenCalledTimes(1);
+
+      await lastValueFrom(
+        interceptor.intercept(contextFor(request()), {
+          handle: () => throwError(() => new Error('falló')),
+        }),
+      ).catch(() => undefined);
+      await settle();
+      expect(auditService.log).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('super-admin (sin condominio): organizationId null, sin buscar membresía', async () => {

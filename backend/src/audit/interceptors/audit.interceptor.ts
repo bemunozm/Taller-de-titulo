@@ -51,6 +51,14 @@ interface AuditedRequest {
    * traen (p. ej. una acción del usuario sobre su propia cuenta).
    */
   auditEntityId?: string;
+  /**
+   * El handler pide NO registrar esta operación (ni como éxito ni como error):
+   * una acción idempotente que no cambió nada o un rechazo esperado y frecuente
+   * (p. ej. una foto que el análisis de rostro descarta) que solo sería ruido.
+   * Se fija ANTES de terminar el handler. Solo se respeta si el handler declara
+   * `@Auditable({ allowSkip: true })`; si no, se audita igual.
+   */
+  auditSkip?: boolean;
   /** Lo deja `TenantInterceptor` (o un guard de dispositivo) antes del handler. */
   tenantContext?: TenantContext;
 }
@@ -157,6 +165,9 @@ export class AuditInterceptor implements NestInterceptor {
     statusCode: number,
   ): Promise<void> {
     const { config, request } = audit;
+    if (request.auditSkip && config.allowSkip === true) {
+      return;
+    }
     try {
       await this.auditService.log({
         module: config.module,
@@ -201,6 +212,9 @@ export class AuditInterceptor implements NestInterceptor {
     error: unknown,
   ): Promise<void> {
     const { config, request } = audit;
+    if (request.auditSkip && config.allowSkip === true) {
+      return;
+    }
     try {
       await this.auditService.log({
         module: config.module,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { classifyCameraFailure } from '@/helpers/cameraFailure'
 
 /**
  * - `closed`: la cámara está apagada.
@@ -34,13 +35,6 @@ const JPEG_QUALITY = 0.95
 
 function stopStream(stream: MediaStream | null): void {
   stream?.getTracks().forEach((track) => track.stop())
-}
-
-function classifyFailure(error: unknown): CameraCaptureStatus {
-  const name = error instanceof DOMException || error instanceof Error ? error.name : ''
-  if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError') return 'denied'
-  if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') return 'unavailable'
-  return 'error'
 }
 
 /**
@@ -92,7 +86,7 @@ export function useCameraCapture({ onCapture, facingMode = 'user', fileName = 'p
         setStatus('live')
       })
       .catch((error: unknown) => {
-        if (attempt === attemptRef.current) setStatus(classifyFailure(error))
+        if (attempt === attemptRef.current) setStatus(classifyCameraFailure(error))
       })
   }, [facingMode, release])
 

@@ -346,6 +346,19 @@ export const directionLineSchema = z
         message: 'La línea de dirección es demasiado corta',
     })
 
+/**
+ * Nivel de rostro del Guardián por cámara (`Camera.guardianFaceMode`). Hoy: `off` y `bestshot` (guarda el mejor
+ * recorte del rostro, sin identificar). Se sumarán más valores: uno desconocido se lee como `off`.
+ */
+export const GUARDIAN_FACE_MODES = ['off', 'bestshot'] as const
+export type GuardianFaceMode = (typeof GUARDIAN_FACE_MODES)[number]
+export const guardianFaceModeSchema = z.enum(GUARDIAN_FACE_MODES).catch('off')
+
+/** Lee un `guardianFaceMode` venga como venga: ausente o desconocido = `off`. */
+export function parseGuardianFaceMode(raw: unknown): GuardianFaceMode {
+  return guardianFaceModeSchema.parse(raw)
+}
+
 /** Línea de paso de la bitácora peatonal (`Camera.guardianPassageLine`): misma forma y reglas que la línea de dirección; `exitSide` = lado que queda AFUERA. */
 export const passageLineSchema = directionLineSchema
 export const passageLineReadSchema = directionLineReadSchema
@@ -462,6 +475,8 @@ export const cameraSchema = z.object({
     guardianZones: z.array(guardianZoneReadSchema).optional(),
     // Línea de la bitácora peatonal; null/ausente = sin bitácora.
     guardianPassageLine: directionLineReadSchema.nullish(),
+    // Nivel de rostro del Guardián; desconocido = off y ausente = undefined (léelo con parseGuardianFaceMode).
+    guardianFaceMode: guardianFaceModeSchema.optional(),
     // Configuración de patentes de la cámara (solo con cameras.update); null/ausente = valores del lector.
     lprSettings: lprSettingsSchema.nullish(),
     // Condominio de la cámara; el nombre solo lo recibe el super administrador.

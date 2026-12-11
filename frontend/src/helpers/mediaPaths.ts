@@ -38,6 +38,11 @@ export function pedestrianPassageSnapshotPath(passage: HasSnapshot | null | unde
   return passage?.hasSnapshot === true ? `/pedestrian-passages/${enc(passage.id)}/snapshot` : null
 }
 
+/** Mejor captura del rostro de un paso peatonal (`null` si el paso no tiene rostro). */
+export function pedestrianPassageFacePath(passage: { id: string; hasFace?: boolean } | null | undefined): string | null {
+  return passage?.hasFace === true ? `/pedestrian-passages/${enc(passage.id)}/face` : null
+}
+
 /** Recorte de la patente. */
 export function plateCropPath(detection: DetectionImageSource | null | undefined): string | null {
   return detection?.hasCrop === true ? `/detections/plates/${enc(detection.id)}/crop` : null
@@ -50,6 +55,11 @@ export function plateFramePath(detection: DetectionImageSource | null | undefine
 
 export function profilePicturePath(user: HasProfilePicture | null | undefined): string | null {
   return user?.hasProfilePicture === true ? `/users/${enc(user.id)}/profile-picture` : null
+}
+
+/** Recorte alineado (112x112) de una pose propia del registro del rostro. */
+export function faceEnrollmentImagePath(enrollment: { id: string } | null | undefined): string | null {
+  return enrollment ? `/biometrics/me/enrollments/${enc(enrollment.id)}/image` : null
 }
 
 /** ¿La detección tiene al menos una imagen (recorte o cuadro completo)? */

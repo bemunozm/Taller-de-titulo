@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import type { TenantActor } from '../common/tenant/tenant-actor';
 import { UsersService } from '../users/users.service';
+import {
+  releasePurgedPhotos,
+  type PendingPhoto,
+} from '../biometrics/biometric-purge';
 import { MediaService } from '../storage/media.service';
 import { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
 import type { PrivacyErasureDto } from './dto/privacy-erasure.dto';
@@ -50,10 +54,14 @@ export interface PrivacyErasureResult {
     users: number;
     /** Solicitudes de invitación del hogar con ese RUT (la fila se conserva, sin los datos del invitado). */
     invitations: number;
+    /** Consentimientos biométricos revocados de las cuentas con ese RUT (solo por RUT). */
+    biometricConsents: number;
   };
   deleted: {
     notifications: number;
     pendingActions: number;
+    /** Poses del rostro purgadas (vector anulado y recorte borrado) de esas cuentas. */
+    biometricPoses: number;
     /** Vehículos de visita (sin dueño) que ya ninguna visita usaba. */
     visitorVehicles: number;
   };
@@ -92,8 +100,14 @@ function emptyResult(
       accessAttempts: 0,
       users: 0,
       invitations: 0,
+      biometricConsents: 0,
     },
-    deleted: { notifications: 0, pendingActions: 0, visitorVehicles: 0 },
+    deleted: {
+      notifications: 0,
+      pendingActions: 0,
+      biometricPoses: 0,
+      visitorVehicles: 0,
+    },
     skipped: {
       visits: 0,
       conciergeSessions: 0,
@@ -161,9 +175,23 @@ export class PrivacyErasureService {
     actor: TenantActor,
   ): Promise<PrivacyErasureResult> {
     const request = resolveErasureRequest(dto, actor);
-    return request.kind === 'userId'
-      ? this.eraseUser(request, actor)
-      : this.repository.inTransaction((tx) => this.eraseSubject(tx, request));
+    if (request.kind === 'userId') {
+      return this.eraseUser(request, actor);
+    }
+    // Los recortes del rostro se borran en R2 DESPUÉS de confirmar la transacción.
+    const biometricPhotos: PendingPhoto[] = [];
+    const biometricUserIds: string[] = [];
+    const result = await this.repository.inTransaction((tx) =>
+      this.eraseSubject(tx, request, biometricPhotos, biometricUserIds),
+    );
+    const pending = await releasePurgedPhotos(
+      this.media,
+      this.repository.execute,
+      biometricPhotos,
+      biometricUserIds,
+    );
+    result.imagesPendingDeletion += pending;
+    return result;
   }
 
   private async eraseUser(
@@ -185,6 +213,8 @@ export class PrivacyErasureService {
   private async eraseSubject(
     tx: ErasureTransaction,
     request: SubjectErasureRequest,
+    biometricPhotos: PendingPhoto[],
+    biometricUserIds: string[],
   ): Promise<PrivacyErasureResult> {
     const result = emptyResult(request.kind, request.organizationId);
     const limit = ERASURE_MAX_ROWS_PER_CATEGORY;
@@ -294,6 +324,12 @@ export class PrivacyErasureService {
       limit,
     );
     result.anonymized.invitations = await tx.purgeHouseholdInvitations(request);
+    // Biometría de las cuentas con ese RUT: consentimiento revocado y poses purgadas.
+    const biometrics = await tx.purgeBiometrics(request);
+    result.anonymized.biometricConsents = biometrics.consentsRevoked;
+    result.deleted.biometricPoses = biometrics.posesPurged;
+    biometricPhotos.push(...biometrics.photos);
+    biometricUserIds.push(...biometrics.userIds);
     result.deleted.pendingActions = await tx.deletePendingActions(
       request.organizationId,
       sessionKeysOf(sessions.rows),

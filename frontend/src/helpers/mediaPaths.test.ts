@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   anomalySnapshotPath,
+  faceEnrollmentImagePath,
   hasPlateImage,
   pedestrianPassageSnapshotPath,
   plateCropPath,
@@ -35,6 +36,18 @@ function contractPathFor(endpoint: string, id: string): string {
   expect(method).toBe('GET')
   return (route as string).replace(':id', id)
 }
+
+describe('faceEnrollmentImagePath', () => {
+  it('ruta del recorte propio, con el id codificado', () => {
+    expect(faceEnrollmentImagePath({ id: 'abc-123' })).toBe('/biometrics/me/enrollments/abc-123/image')
+    expect(faceEnrollmentImagePath({ id: 'a/b' })).toBe('/biometrics/me/enrollments/a%2Fb/image')
+  })
+
+  it('sin toma no hay ruta', () => {
+    expect(faceEnrollmentImagePath(null)).toBeNull()
+    expect(faceEnrollmentImagePath(undefined)).toBeNull()
+  })
+})
 
 describe('rutas de imágenes (contracts/media-storage.json)', () => {
   it('anomalía: flag hasSnapshot → GET /anomalies/:id/snapshot', () => {

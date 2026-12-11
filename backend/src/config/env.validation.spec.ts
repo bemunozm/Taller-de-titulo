@@ -785,6 +785,7 @@ describe('Retención (Fase 4 · P7.R)', () => {
       RETENTION_DISABLED_USERS_DAYS: 30,
       RETENTION_INVITATIONS_CLOSED_DAYS: 90,
       RETENTION_INVITATIONS_APPROVED_DAYS: 30,
+      RETENTION_BIOMETRICS_INACTIVE_DAYS: 365,
     });
   });
 
@@ -1266,6 +1267,49 @@ describe('Cloudflare R2 (contracts/media-storage.json -> config)', () => {
       validateEnv(validEnv({ MEDIA_BACKFILL_ENABLED: 'quizas' })),
     ).toThrow(/MEDIA_BACKFILL_ENABLED/);
   });
+});
+
+/** Enrolamiento facial del residente: ninguna variable es obligatoria. */
+describe('FACE_ENROLLMENT_ENABLED y WORKER_FACE_TIMEOUT_MS (biometría)', () => {
+  it('en producción sin ninguna de las dos el backend arranca (nunca obligatorias)', () => {
+    const env = validEnv({ NODE_ENV: 'production' });
+    delete env.FACE_ENROLLMENT_ENABLED;
+    delete env.WORKER_FACE_TIMEOUT_MS;
+    expect(() => validateEnv(env)).not.toThrow();
+  });
+
+  it.each(['true', 'false'])('FACE_ENROLLMENT_ENABLED acepta %s', (value) => {
+    expect(() =>
+      validateEnv(validEnv({ FACE_ENROLLMENT_ENABLED: value })),
+    ).not.toThrow();
+  });
+
+  it.each(['quizas', 'TRUE', '1', 'yes'])(
+    'FACE_ENROLLMENT_ENABLED rechaza %s',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ FACE_ENROLLMENT_ENABLED: value })),
+      ).toThrow(/FACE_ENROLLMENT_ENABLED/);
+    },
+  );
+
+  it.each(['1000', '20000', '120000'])(
+    'WORKER_FACE_TIMEOUT_MS acepta %s',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ WORKER_FACE_TIMEOUT_MS: value })),
+      ).not.toThrow();
+    },
+  );
+
+  it.each(['999', '120001', '0', '-5', '20s', '1.5'])(
+    'WORKER_FACE_TIMEOUT_MS rechaza %s',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ WORKER_FACE_TIMEOUT_MS: value })),
+      ).toThrow(/WORKER_FACE_TIMEOUT_MS/);
+    },
+  );
 });
 
 /**

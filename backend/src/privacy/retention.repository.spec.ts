@@ -13,6 +13,10 @@ function build(rows: unknown[] = [{ affected: 1, count: 1 }]) {
 
 const anomalies = SET_BASED_SWEEPS.find((s) => s.category === 'anomalies')!;
 
+const passages = SET_BASED_SWEEPS.find(
+  (s) => s.category === 'pedestrianPassages',
+)!;
+
 const READ_ABC = [
   { id: 'a', plateCropKey: 'c1', fullFrameKey: null },
   { id: 'b', plateCropKey: null, fullFrameKey: 'f2' },
@@ -142,5 +146,22 @@ describe('RetentionRepository: imágenes en R2', () => {
     ).resolves.toBe(2);
     await expect(repository.applyMediaBatch(anomalies, [])).resolves.toBe(0);
     expect(query).toHaveBeenCalledTimes(2);
+  });
+
+  it('findMediaBatch de pasos peatonales: lee también la clave del rostro (extraKeys)', async () => {
+    const { query, repository } = build([
+      { id: 'p1', mediaKey: 'k.jpg', extraKey0: 'k-face.jpg' },
+      { id: 'p2', mediaKey: null, extraKey0: null },
+    ]);
+
+    await expect(
+      repository.findMediaBatch(passages, 90, 500, []),
+    ).resolves.toEqual([
+      { id: 'p1', mediaKey: 'k.jpg', extraKeys: ['k-face.jpg'] },
+      { id: 'p2', mediaKey: null, extraKeys: [null] },
+    ]);
+    expect((query.mock.calls[0] as [string])[0]).toContain(
+      '"faceKey" AS "extraKey0"',
+    );
   });
 });

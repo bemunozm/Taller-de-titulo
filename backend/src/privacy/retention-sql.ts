@@ -125,6 +125,7 @@ export type SetBasedCategory =
   | 'householdInvitationsApproved'
   | 'notifications'
   | 'pushDevices'
+  | 'faceEnrollmentsPurge'
   | 'pendingActions'
   | 'auditLogs'
   | 'systemLogs'
@@ -164,6 +165,12 @@ export interface SetBasedSweep {
    * filas cuyo borrado remoto tuvo éxito (ver `RetentionService`).
    */
   readonly mediaKeyColumn?: string;
+  /**
+   * Otras columnas con la clave de un objeto de R2 de la MISMA fila (p. ej. el
+   * recorte del rostro de un paso peatonal, `faceKey`). Se borran junto con la
+   * principal; si el borrado de cualquiera falla, la fila se conserva entera.
+   */
+  readonly extraMediaKeyColumns?: readonly string[];
 }
 
 const DAYS_PARAM = (days: number): unknown[] => [days];
@@ -195,11 +202,13 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     action: 'purge-images',
     period: 'RETENTION_IMAGES_DAYS',
     table: 'pedestrian_passages',
-    where: `("snapshotKey" IS NOT NULL OR "snapshotJpegB64" IS NOT NULL) AND "crossedAt" < ${cutoff('$1')}`,
+    where: `("snapshotKey" IS NOT NULL OR "snapshotJpegB64" IS NOT NULL OR "faceKey" IS NOT NULL) AND "crossedAt" < ${cutoff('$1')}`,
     params: DAYS_PARAM,
     orderBy: '"crossedAt"',
-    set: '"snapshotKey" = NULL, "snapshotJpegB64" = NULL',
+    // El recorte del rostro (modulo de rostro) vence con la misma ventana.
+    set: '"snapshotKey" = NULL, "snapshotJpegB64" = NULL, "faceKey" = NULL, "faceQuality" = NULL',
     mediaKeyColumn: 'snapshotKey',
+    extraMediaKeyColumns: ['faceKey'],
   },
   {
     category: 'visits',
@@ -263,6 +272,7 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     params: DAYS_PARAM,
     orderBy: '"crossedAt"',
     mediaKeyColumn: 'snapshotKey',
+    extraMediaKeyColumns: ['faceKey'],
   },
   {
     // Solicitudes de invitación que nadie aprobó (rechazadas, canceladas o
@@ -312,6 +322,26 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     where: `"deletedAt" IS NOT NULL AND "deletedAt" < now() - interval '30 days'`,
     params: () => [],
     orderBy: '"deletedAt"',
+  },
+  {
+    // Biometría: recortes del rostro de poses YA dadas de baja (reemplazadas,
+    // borradas o purgadas al revocar el consentimiento) cuyo objeto no se pudo
+    // borrar en R2 en el momento. El vector ya está anulado en la base; acá se
+    // reintenta el borrado del objeto y recién entonces se vacía `photoKey` y se
+    // fija `purgedAt`. Es limpieza TÉCNICA (corre aunque RETENTION_ENABLED sea
+    // false): una revocación no puede quedar a medias por un apagado de la
+    // retención. Margen de 10 minutos: la propia operación borra el objeto en el
+    // acto y no debe competir con este barrido.
+    category: 'faceEnrollmentsPurge',
+    kind: 'technical',
+    action: 'purge-images',
+    period: null,
+    table: 'face_enrollments',
+    where: `"deletedAt" IS NOT NULL AND "photoKey" IS NOT NULL AND "deletedAt" < now() - interval '10 minutes'`,
+    params: () => [],
+    orderBy: '"deletedAt"',
+    set: '"photoKey" = NULL, "purgedAt" = now()',
+    mediaKeyColumn: 'photoKey',
   },
   {
     category: 'pendingActions',
@@ -431,8 +461,11 @@ export function mediaBatchStatement(
   const params = sweep.params(days);
   const excludeParam = `$${params.length + 1}`;
   const limitParam = `$${params.length + 2}`;
+  const extras = (sweep.extraMediaKeyColumns ?? [])
+    .map((extra, index) => `, "${extra}" AS "extraKey${index}"`)
+    .join('');
   return {
-    sql: `SELECT "id", "${column}" AS "mediaKey" FROM "${sweep.table}" WHERE ${sweep.where} AND NOT ("id" = ANY(${excludeParam}::uuid[])) ORDER BY ${sweep.orderBy} LIMIT ${limitParam}`,
+    sql: `SELECT "id", "${column}" AS "mediaKey"${extras} FROM "${sweep.table}" WHERE ${sweep.where} AND NOT ("id" = ANY(${excludeParam}::uuid[])) ORDER BY ${sweep.orderBy} LIMIT ${limitParam}`,
     params: [...params, [...excludeIds], limit],
   };
 }
@@ -441,6 +474,8 @@ export function mediaBatchStatement(
 export interface MediaRowKey {
   readonly id: string;
   readonly mediaKey: string | null;
+  /** Claves leídas de `extraMediaKeyColumns`, en el mismo orden. */
+  readonly extraKeys?: readonly (string | null)[];
 }
 
 /**
@@ -458,14 +493,33 @@ export function mediaApplyStatement(
   rows: readonly MediaRowKey[],
 ): SqlStatement {
   const column = requireMediaKeyColumn(sweep);
-  const target = `unnest($1::uuid[], $2::text[]) AS k("rowId", "rowKey") WHERE t."id" = k."rowId" AND t."${column}" IS NOT DISTINCT FROM k."rowKey" RETURNING 1`;
+  const extraColumns = sweep.extraMediaKeyColumns ?? [];
+  const extraAliases = extraColumns
+    .map((_extra, index) => `, "rowExtra${index}"`)
+    .join('');
+  const extraArrays = extraColumns
+    .map((_extra, index) => `, $${index + 3}::text[]`)
+    .join('');
+  const extraConditions = extraColumns
+    .map(
+      (extra, index) =>
+        ` AND t."${extra}" IS NOT DISTINCT FROM k."rowExtra${index}"`,
+    )
+    .join('');
+  const target = `unnest($1::uuid[], $2::text[]${extraArrays}) AS k("rowId", "rowKey"${extraAliases}) WHERE t."id" = k."rowId" AND t."${column}" IS NOT DISTINCT FROM k."rowKey"${extraConditions} RETURNING 1`;
   const mutation =
     sweep.action === 'delete'
       ? `DELETE FROM "${sweep.table}" t USING ${target}`
       : `UPDATE "${sweep.table}" t SET ${requireSet(sweep)} FROM ${target}`;
   return {
     sql: `WITH affected AS (${mutation}) SELECT count(*)::int AS "affected" FROM affected`,
-    params: [rows.map((row) => row.id), rows.map((row) => row.mediaKey)],
+    params: [
+      rows.map((row) => row.id),
+      rows.map((row) => row.mediaKey),
+      ...extraColumns.map((_extra, index) =>
+        rows.map((row) => row.extraKeys?.[index] ?? null),
+      ),
+    ],
   };
 }
 

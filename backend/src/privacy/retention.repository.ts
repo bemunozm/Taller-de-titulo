@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
+import {
+  revokeAndPurgeBiometrics,
+  type BiometricPurgeOutcome,
+} from '../biometrics/biometric-purge';
 import { parseLprPassageWindowSeconds } from '../config/env.validation';
 import { MASKED_PLATE } from './privacy-identifiers';
 import {
@@ -32,6 +36,8 @@ export interface MediaRow {
   id: string;
   /** Clave en R2; null si la fila solo tenía la columna legacy. */
   mediaKey: string | null;
+  /** Claves de las columnas extra de la categoría (p. ej. `faceKey`), si las tiene. */
+  extraKeys?: (string | null)[];
 }
 
 /**
@@ -168,9 +174,17 @@ export class RetentionRepository {
     const rows = rowsOf(
       await this.dataSource.query(statement.sql, [...statement.params]),
     );
+    const extraCount = sweep.extraMediaKeyColumns?.length ?? 0;
     return rows.map((row) => ({
       id: requiredString(row.id, 'id'),
       mediaKey: stringOrNull(row.mediaKey),
+      ...(extraCount > 0
+        ? {
+            extraKeys: Array.from({ length: extraCount }, (_unused, index) =>
+              stringOrNull(row[`extraKey${index}`]),
+            ),
+          }
+        : {}),
     }));
   }
 
@@ -340,6 +354,74 @@ export class RetentionRepository {
     );
     return rows.map((row) => ({ id: requiredString(row.id, 'id') }));
   }
+
+  // --- Biometría inactiva (RETENTION_BIOMETRICS_INACTIVE_DAYS) -------------
+
+  /**
+   * Consentimientos biométricos vigentes cuya persona no registra actividad
+   * hace más de `days`. NO existe una columna fiable de «último acceso»
+   * (better-auth borra la sesión al vencer: `authSessions`), así que la
+   * actividad es la más reciente de: el consentimiento, la última pose
+   * registrada en ese condominio y la última escritura de una sesión que aún
+   * exista. En la práctica: sin sesión viva ni nuevas tomas, el rostro caduca
+   * `days` días después de consentirlo (o de su última toma).
+   */
+  private static readonly INACTIVE_BIOMETRICS_WHERE = `c."revokedAt" IS NULL AND
+    GREATEST(
+      c."grantedAt",
+      COALESCE((SELECT max(e."createdAt") FROM "face_enrollments" e WHERE e."userId" = c."userId" AND e."organizationId" = c."organizationId"), c."grantedAt"),
+      COALESCE((SELECT max(s."updatedAt") FROM "session" s WHERE s."userId" = c."userId"), c."grantedAt")
+    ) < now() - make_interval(days => $1::int)`;
+
+  async countInactiveBiometricConsents(days: number): Promise<number> {
+    return this.number(
+      {
+        sql: `SELECT count(*)::int AS "count" FROM "biometric_consents" c WHERE ${RetentionRepository.INACTIVE_BIOMETRICS_WHERE}`,
+        params: [days],
+      },
+      'count',
+    );
+  }
+
+  async findInactiveBiometricConsents(
+    days: number,
+    limit: number,
+    excludeIds: readonly string[],
+  ): Promise<Array<{ id: string; userId: string; organizationId: string }>> {
+    const rows = rowsOf(
+      await this.dataSource.query(
+        `SELECT c."id", c."userId", c."organizationId" FROM "biometric_consents" c
+          WHERE ${RetentionRepository.INACTIVE_BIOMETRICS_WHERE} AND NOT (c."id" = ANY($2::uuid[]))
+          ORDER BY c."grantedAt" LIMIT $3`,
+        [days, [...excludeIds], limit],
+      ),
+    );
+    return rows.map((row) => ({
+      id: requiredString(row.id, 'id'),
+      userId: requiredString(row.userId, 'userId'),
+      organizationId: requiredString(row.organizationId, 'organizationId'),
+    }));
+  }
+
+  /** Revoca (`inactive`) y purga la biometría de la persona en ESE condominio. */
+  async revokeInactiveBiometrics(
+    userId: string,
+    organizationId: string,
+  ): Promise<BiometricPurgeOutcome> {
+    return this.dataSource.transaction((manager) =>
+      revokeAndPurgeBiometrics(
+        (sql, params) => manager.query(sql, params),
+        [userId],
+        'inactive',
+        null,
+        organizationId,
+      ),
+    );
+  }
+
+  /** Ejecutor SQL suelto (borrado de recortes tras confirmar). */
+  readonly execute = (sql: string, params: unknown[]): Promise<unknown> =>
+    this.dataSource.query(sql, params);
 
   private async number(
     statement: SqlStatement,

@@ -2,6 +2,45 @@ import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { LogsService } from '../logs/logs.service';
 import { v4 as uuidv4 } from 'uuid';
+import type { FacePose } from '../biometrics/biometrics.constants';
+import {
+  FaceAnalysisBusyError,
+  FaceAnalysisImageError,
+  FaceAnalysisUnavailableError,
+  parseFaceAnalysis,
+  type FaceAnalysis,
+} from './face-analysis';
+
+/** Timeout por defecto de `POST /face/analyze` (WORKER_FACE_TIMEOUT_MS). */
+export const DEFAULT_FACE_TIMEOUT_MS = 30_000;
+/** Tope de la respuesta del manager (vector + recorte en base64 ocupan ~90 KB). */
+const FACE_RESPONSE_MAX_BYTES = 512 * 1024;
+/** Tope del cuerpo que se envía (foto de hasta 2 MB en base64). */
+const FACE_REQUEST_MAX_BYTES = 4 * 1024 * 1024;
+
+/**
+ * 503 reintentable del manager: la espera por turno o el plazo de la petición
+ * vencieron (`face analysis timed out`) o respondió «busy». Otro 503 (p. ej.
+ * `face models unavailable`) NO es reintentable.
+ */
+function isBusyAnswer(response: { status: number; data?: unknown }): boolean {
+  if (response.status !== 503) {
+    return false;
+  }
+  const data = response.data;
+  const detail =
+    typeof data === 'object' && data !== null
+      ? (data as { detail?: unknown }).detail
+      : undefined;
+  return typeof detail === 'string' && /busy|timed out/i.test(detail);
+}
+
+function faceTimeoutMs(): number {
+  const parsed = Number.parseInt(process.env.WORKER_FACE_TIMEOUT_MS ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0
+    ? parsed
+    : DEFAULT_FACE_TIMEOUT_MS;
+}
 
 @Injectable()
 export class WorkerNotifierService {
@@ -122,6 +161,93 @@ export class WorkerNotifierService {
         correlationId,
       });
     }
+  }
+
+  /**
+   * Analiza una foto de rostro en el manager (`POST /face/analyze`): detecta,
+   * valida la pose y devuelve el vector y el recorte alineado. A diferencia de
+   * los demás métodos, DEVUELVE datos y PROPAGA errores tipados:
+   *  - `FaceAnalysisUnavailableError`: sin `WORKER_MANAGER_URL`, red, timeout
+   *    (`WORKER_FACE_TIMEOUT_MS`, default 30000), 401/403 (secreto mal
+   *    configurado), 503 (modelos no disponibles) o cualquier otro 5xx.
+   *  - `FaceAnalysisBusyError`: el manager respondió 429 (o 503 con detalle
+   *    «busy»): saturado, reintentable.
+   *  - `FaceAnalysisImageError`: el manager rechazó la imagen (400) o por
+   *    tamaño (413).
+   *  - `FaceAnalysisInvalidResponseError`: la respuesta no cumple el contrato
+   *    (forma, vector de 2048 bytes finitos de norma ~1, recorte JPEG <= 64 KB).
+   * NUNCA registra la imagen, el vector ni el recorte: ni en logs ni en
+   * `system_logs` (por eso no usa `LogsService`) y los errores de axios (cuya
+   * `config` lleva el cuerpo) no se loguean enteros.
+   */
+  async analyzeFace(
+    imageJpeg: Buffer,
+    expectedPose: FacePose,
+  ): Promise<FaceAnalysis> {
+    if (!this.baseUrl) {
+      throw new FaceAnalysisUnavailableError(
+        'WORKER_MANAGER_URL no configurada',
+      );
+    }
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (this.secret) headers['Authorization'] = `Bearer ${this.secret}`;
+
+    let data: unknown;
+    try {
+      const response = await axios.post<unknown>(
+        `${this.baseUrl.replace(/\/$/, '')}/face/analyze`,
+        {
+          image_b64: imageJpeg.toString('base64'),
+          expected_pose: expectedPose,
+        },
+        {
+          timeout: faceTimeoutMs(),
+          headers,
+          maxContentLength: FACE_RESPONSE_MAX_BYTES,
+          maxBodyLength: FACE_REQUEST_MAX_BYTES,
+          // La foto va en el cuerpo y el secreto en la cabecera: ni se sigue una
+          // redirección (reenviaría ambos a otro destino) ni se pasa por un proxy
+          // de entorno (HTTP(S)_PROXY): el manager es un servicio interno.
+          maxRedirects: 0,
+          proxy: false,
+          // Los 4xx/5xx se tratan abajo con su tipo; nunca se loguea el error crudo.
+          validateStatus: () => true,
+        },
+      );
+      if (response.status === 400 || response.status === 413) {
+        throw new FaceAnalysisImageError(response.status);
+      }
+      if (response.status === 429 || isBusyAnswer(response)) {
+        // El manager aplica su propio tope de concurrencia: reintentable.
+        this.logger.warn(`El manager está ocupado (${response.status})`);
+        throw new FaceAnalysisBusyError();
+      }
+      if (response.status !== 200) {
+        // 401/403: el secreto no coincide; 503: modelos no disponibles; 5xx.
+        this.logger.warn(
+          `El manager respondió ${response.status} a /face/analyze`,
+        );
+        throw new FaceAnalysisUnavailableError(
+          `El manager respondió ${response.status}`,
+        );
+      }
+      data = response.data;
+    } catch (error) {
+      if (
+        error instanceof FaceAnalysisImageError ||
+        error instanceof FaceAnalysisBusyError ||
+        error instanceof FaceAnalysisUnavailableError
+      ) {
+        throw error;
+      }
+      const code = axios.isAxiosError(error) ? (error.code ?? 'ERR') : 'ERR';
+      this.logger.warn(`No se pudo llamar a /face/analyze (${code})`);
+      throw new FaceAnalysisUnavailableError(`Manager inalcanzable (${code})`);
+    }
+    // `parseFaceAnalysis` lanza `FaceAnalysisInvalidResponseError` (sin contenido).
+    return parseFaceAnalysis(data);
   }
 
   /**

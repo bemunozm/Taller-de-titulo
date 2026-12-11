@@ -8,7 +8,7 @@ import { Visit } from '../visits/entities/visit.entity';
 import { requiredString, rowsOf } from './sql-rows';
 
 /** Versión del formato del archivo (cambia si cambia la forma). */
-export const DATA_EXPORT_FORMAT_VERSION = 3;
+export const DATA_EXPORT_FORMAT_VERSION = 4;
 
 /**
  * Archivo que entrega `GET /auth/me/data-export` (Fase 4 · P7.R, Ley 21.719
@@ -26,6 +26,31 @@ export interface PersonalDataExport {
   /** Solicitudes de invitación que el titular pidió para su hogar. */
   householdInvitations: ExportedHouseholdInvitation[];
   notifications: ExportedNotification[];
+  /** Consentimiento biométrico y poses del rostro registradas (sin vectores ni imágenes). */
+  biometrics: ExportedBiometrics;
+}
+
+/**
+ * Datos biométricos del titular (formatVersion 4). Solo el rastro: cuándo dio
+ * y revocó el consentimiento, con qué versión del texto, y qué poses tiene
+ * registradas (pose, fecha y calidad). NUNCA el vector del rostro, el recorte
+ * ni la clave del objeto.
+ */
+export interface ExportedBiometrics {
+  /** Todos los consentimientos (vigente y revocados), del más nuevo al más antiguo. */
+  consents: Array<{
+    textVersion: string;
+    grantedAt: string;
+    revokedAt: string | null;
+    /** self | admin_on_request | account_disabled | erasure | text_changed */
+    revokeReason: string | null;
+  }>;
+  /** Poses ACTIVAS hoy (las purgadas no se listan). */
+  enrollments: Array<{
+    pose: string;
+    createdAt: string;
+    quality: number;
+  }>;
 }
 
 export interface ExportedProfile {
@@ -168,14 +193,21 @@ export class DataExportService {
     if (!user) {
       throw new NotFoundException('Usuario no encontrado');
     }
-    const [condominium, vehicles, visits, invitations, notifications] =
-      await Promise.all([
-        this.findCondominium(userId),
-        this.findVehicles(userId),
-        this.findVisitsHosted(userId),
-        this.findHouseholdInvitations(userId),
-        this.findNotifications(userId),
-      ]);
+    const [
+      condominium,
+      vehicles,
+      visits,
+      invitations,
+      notifications,
+      biometrics,
+    ] = await Promise.all([
+      this.findCondominium(userId),
+      this.findVehicles(userId),
+      this.findVisitsHosted(userId),
+      this.findHouseholdInvitations(userId),
+      this.findNotifications(userId),
+      this.findBiometrics(userId),
+    ]);
     return {
       formatVersion: DATA_EXPORT_FORMAT_VERSION,
       generatedAt: now.toISOString(),
@@ -185,6 +217,39 @@ export class DataExportService {
       visitsHosted: visits,
       householdInvitations: invitations,
       notifications,
+      biometrics,
+    };
+  }
+
+  /** Consentimientos y poses activas: lista blanca de columnas (sin `embedding` ni `photoKey`). */
+  private async findBiometrics(userId: string): Promise<ExportedBiometrics> {
+    const [consents, enrollments] = await Promise.all<unknown>([
+      this.dataSource.query(
+        `SELECT "textVersion", "grantedAt", "revokedAt", "revokeReason"
+           FROM "biometric_consents" WHERE "userId" = $1
+          ORDER BY "grantedAt" DESC, "id" DESC`,
+        [userId],
+      ),
+      this.dataSource.query(
+        `SELECT "pose", "createdAt", "quality"
+           FROM "face_enrollments" WHERE "userId" = $1 AND "deletedAt" IS NULL
+          ORDER BY "createdAt", "id"`,
+        [userId],
+      ),
+    ]);
+    return {
+      consents: rowsOf(consents).map((row) => ({
+        textVersion: requiredString(row.textVersion, 'textVersion'),
+        grantedAt: isoRequired(row.grantedAt as Date),
+        revokedAt: iso(row.revokedAt as Date | null),
+        revokeReason:
+          typeof row.revokeReason === 'string' ? row.revokeReason : null,
+      })),
+      enrollments: rowsOf(enrollments).map((row) => ({
+        pose: requiredString(row.pose, 'pose'),
+        createdAt: isoRequired(row.createdAt as Date),
+        quality: Number(row.quality),
+      })),
     };
   }
 

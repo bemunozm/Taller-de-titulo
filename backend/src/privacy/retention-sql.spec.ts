@@ -46,6 +46,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       householdInvitationsApproved: 'RETENTION_INVITATIONS_APPROVED_DAYS',
       notifications: 'RETENTION_NOTIFICATIONS_DAYS',
       pushDevices: null,
+      faceEnrollmentsPurge: null,
       pendingActions: 'RETENTION_PENDING_ACTIONS_DAYS',
       auditLogs: 'RETENTION_AUDIT_DAYS',
       systemLogs: 'RETENTION_SYSTEM_LOGS_DAYS',
@@ -70,6 +71,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       householdInvitationsApproved: 'anonymize',
       notifications: 'delete',
       pushDevices: 'delete',
+      faceEnrollmentsPurge: 'purge-images',
       pendingActions: 'delete',
       auditLogs: 'delete',
       systemLogs: 'delete',
@@ -86,6 +88,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       ),
     ).toEqual([
       'pushDevices',
+      'faceEnrollmentsPurge',
       'systemLogs',
       'authSessions',
       'authVerifications',
@@ -323,17 +326,17 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       500,
     );
     expect(sql).toContain(
-      'UPDATE "pedestrian_passages" t SET "snapshotKey" = NULL, "snapshotJpegB64" = NULL',
+      'UPDATE "pedestrian_passages" t SET "snapshotKey" = NULL, "snapshotJpegB64" = NULL, "faceKey" = NULL, "faceQuality" = NULL',
     );
     expect(sql).toContain(
-      'FROM "pedestrian_passages" WHERE ("snapshotKey" IS NOT NULL OR "snapshotJpegB64" IS NOT NULL) AND "crossedAt" < now() - make_interval(days => $1::int)',
+      'FROM "pedestrian_passages" WHERE ("snapshotKey" IS NOT NULL OR "snapshotJpegB64" IS NOT NULL OR "faceKey" IS NOT NULL) AND "crossedAt" < now() - make_interval(days => $1::int)',
     );
     expect(sql).toContain('ORDER BY "crossedAt" LIMIT $2');
     expect(params).toEqual([30, 500]);
   });
 
   describe('categorías con imagen en R2 (mediaKeyColumn)', () => {
-    it('solo anomalías y pasos (imágenes y filas) llevan la columna de la clave', () => {
+    it('solo anomalías, pasos (imágenes y filas) y los recortes biométricos dados de baja llevan la columna de la clave', () => {
       expect(
         SET_BASED_SWEEPS.filter((s) => s.mediaKeyColumn).map((s) => s.category),
       ).toEqual([
@@ -341,7 +344,29 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
         'pedestrianPassageImages',
         'anomalies',
         'pedestrianPassages',
+        'faceEnrollmentsPurge',
       ]);
+    });
+
+    it('faceEnrollmentsPurge: solo poses ya dadas de baja con su recorte, técnica y sin plazo; vacía la clave y fija purgedAt', () => {
+      const face = sweep('faceEnrollmentsPurge');
+      expect(face.kind).toBe('technical');
+      expect(face.period).toBeNull();
+      expect(face.table).toBe('face_enrollments');
+      expect(face.where).toContain('"deletedAt" IS NOT NULL');
+      expect(face.where).toContain('"photoKey" IS NOT NULL');
+      expect(face.set).toBe('"photoKey" = NULL, "purgedAt" = now()');
+      // El vector se anula al dar de baja: el barrido NO lo toca ni lo necesita.
+      expect(face.set).not.toContain('embedding');
+      const { sql, params } = mediaApplyStatement(face, [
+        { id: 'e1', mediaKey: 'users/u/face/e1.jpg' },
+      ]);
+      expect(sql).toContain(
+        'UPDATE "face_enrollments" t SET "photoKey" = NULL',
+      );
+      // Condicionado a la clave leída: si cambió entretanto, la fila no se toca.
+      expect(sql).toContain('t."photoKey" IS NOT DISTINCT FROM k."rowKey"');
+      expect(params).toEqual([['e1'], ['users/u/face/e1.jpg']]);
     });
 
     it('el lote lee id + clave, excluye lo que falló y respeta el orden y el LIMIT', () => {
@@ -360,12 +385,12 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
         [{ id: 'p1', mediaKey: 'k/p1.jpg' }],
       );
       expect(sql).toContain(
-        'UPDATE "pedestrian_passages" t SET "snapshotKey" = NULL, "snapshotJpegB64" = NULL FROM unnest($1::uuid[], $2::text[]) AS k("rowId", "rowKey") WHERE t."id" = k."rowId" AND t."snapshotKey" IS NOT DISTINCT FROM k."rowKey"',
+        'UPDATE "pedestrian_passages" t SET "snapshotKey" = NULL, "snapshotJpegB64" = NULL, "faceKey" = NULL, "faceQuality" = NULL FROM unnest($1::uuid[], $2::text[], $3::text[]) AS k("rowId", "rowKey", "rowExtra0") WHERE t."id" = k."rowId" AND t."snapshotKey" IS NOT DISTINCT FROM k."rowKey" AND t."faceKey" IS NOT DISTINCT FROM k."rowExtra0"',
       );
       expect(
         sql.endsWith('SELECT count(*)::int AS "affected" FROM affected'),
       ).toBe(true);
-      expect(params).toEqual([['p1'], ['k/p1.jpg']]);
+      expect(params).toEqual([['p1'], ['k/p1.jpg'], [null]]);
     });
 
     it('filas: borra la fila SOLO si su clave sigue siendo la leída (sin clave = NULL)', () => {
@@ -376,6 +401,53 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
         'DELETE FROM "anomaly_events" t USING unnest($1::uuid[], $2::text[]) AS k("rowId", "rowKey") WHERE t."id" = k."rowId" AND t."snapshotKey" IS NOT DISTINCT FROM k."rowKey"',
       );
       expect(params).toEqual([['a1'], [null]]);
+    });
+
+    it('los pasos peatonales (imágenes y filas) borran también faceKey, y nadie más lo hace', () => {
+      expect(
+        SET_BASED_SWEEPS.filter((s) => s.extraMediaKeyColumns).map((s) => [
+          s.category,
+          s.extraMediaKeyColumns,
+        ]),
+      ).toEqual([
+        ['pedestrianPassageImages', ['faceKey']],
+        ['pedestrianPassages', ['faceKey']],
+      ]);
+    });
+
+    it('el lote de pasos lee también la clave del rostro (extraKey0)', () => {
+      const { sql, params } = mediaBatchStatement(
+        sweep('pedestrianPassages'),
+        90,
+        500,
+        [],
+      );
+      expect(sql).toBe(
+        'SELECT "id", "snapshotKey" AS "mediaKey", "faceKey" AS "extraKey0" FROM "pedestrian_passages" WHERE "crossedAt" < now() - make_interval(days => $1::int) AND NOT ("id" = ANY($2::uuid[])) ORDER BY "crossedAt" LIMIT $3',
+      );
+      expect(params).toEqual([90, [], 500]);
+    });
+
+    it('filas de pasos: se borran SOLO si la clave del rostro sigue siendo la leída', () => {
+      const { sql, params } = mediaApplyStatement(sweep('pedestrianPassages'), [
+        { id: 'p1', mediaKey: 'k/p1.jpg', extraKeys: ['k/p1-face.jpg'] },
+        { id: 'p2', mediaKey: null, extraKeys: [null] },
+      ]);
+      expect(sql).toContain(
+        'DELETE FROM "pedestrian_passages" t USING unnest($1::uuid[], $2::text[], $3::text[]) AS k("rowId", "rowKey", "rowExtra0") WHERE t."id" = k."rowId" AND t."snapshotKey" IS NOT DISTINCT FROM k."rowKey" AND t."faceKey" IS NOT DISTINCT FROM k."rowExtra0"',
+      );
+      expect(params).toEqual([
+        ['p1', 'p2'],
+        ['k/p1.jpg', null],
+        ['k/p1-face.jpg', null],
+      ]);
+    });
+
+    it('una categoría sin extras mantiene el SQL de siempre (anomalías)', () => {
+      const { sql } = mediaApplyStatement(sweep('anomalies'), [
+        { id: 'a', mediaKey: 'k' },
+      ]);
+      expect(sql).not.toContain('rowExtra');
     });
 
     it('una categoría sin mediaKeyColumn no admite estos lotes', () => {

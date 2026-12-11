@@ -24,6 +24,7 @@ export function makeCamera(overrides: Partial<Camera> = {}): Camera {
     enableGuardian: false,
     guardianZones: [],
     guardianPassageLine: null,
+    guardianFaceMode: 'off',
     lprSettings: null,
     roles: [{ id: ROLE_ADMIN, name: 'Administrador' }],
     ...overrides,

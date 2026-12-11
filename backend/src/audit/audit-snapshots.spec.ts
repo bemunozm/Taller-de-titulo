@@ -1,5 +1,7 @@
 import { redactPersonalData } from '../common/privacy/pii-redaction';
 import {
+  biometricConsentAuditSnapshot,
+  faceEnrollmentAuditSnapshot,
   cameraAuditSnapshot,
   familyAuditSnapshot,
   householdInvitationAuditSnapshot,
@@ -518,5 +520,92 @@ describe('instantáneas de avisos con la app cerrada y preferencias (rediseño d
       expect(redacted.version).toBe('3.0');
       expect(redacted.acceptedAt).toEqual(new Date('2026-12-02T10:00:00.000Z'));
     });
+  });
+});
+
+describe('instantáneas de biometría (consentimiento y poses del rostro)', () => {
+  const consent = {
+    id: 'consent-1',
+    organizationId: 'org-1',
+    userId: 'user-1',
+    textVersion: '1.0',
+    adultDeclared: true,
+    grantedAt: new Date('2026-12-10T12:00:00.000Z'),
+    revokedAt: new Date('2026-12-11T09:00:00.000Z'),
+    revokedById: 'admin-1',
+    revokeReason: 'admin_on_request',
+    // Cualquier relación cargada no debe pasar.
+    user: { name: 'Ana Residente', email: 'ana@example.com' },
+  };
+
+  it('consentimiento: quién, versión, mayoría declarada, fechas y motivo; nada más', () => {
+    expect(biometricConsentAuditSnapshot(consent)).toEqual({
+      id: 'consent-1',
+      organizationId: 'org-1',
+      userId: 'user-1',
+      textVersion: '1.0',
+      adultDeclared: true,
+      grantedAt: '2026-12-10T12:00:00.000Z',
+      revokedAt: '2026-12-11T09:00:00.000Z',
+      revokedById: 'admin-1',
+      revokeReason: 'admin_on_request',
+    });
+    expect(
+      JSON.stringify(biometricConsentAuditSnapshot(consent)),
+    ).not.toContain('Ana');
+  });
+
+  it('pose: id, persona, pose, modelo y calidad; NUNCA el vector, la clave del objeto ni imágenes', () => {
+    const snapshot = faceEnrollmentAuditSnapshot({
+      id: 'enroll-1',
+      organizationId: 'org-1',
+      userId: 'user-1',
+      consentId: 'consent-1',
+      pose: 'front',
+      model: 'face-model',
+      quality: 0.93,
+      source: 'selfie',
+      createdAt: new Date('2026-12-10T12:30:00.000Z'),
+      embedding: Buffer.from('vector-secreto'),
+      photoKey: 'users/u/face/clave-secreta.jpg',
+      imageB64: '/9j/AAAA',
+      alignedJpeg: Buffer.from('jpeg'),
+    });
+
+    expect(snapshot).toEqual({
+      id: 'enroll-1',
+      organizationId: 'org-1',
+      userId: 'user-1',
+      consentId: 'consent-1',
+      pose: 'front',
+      model: 'face-model',
+      quality: 0.93,
+      source: 'selfie',
+      createdAt: '2026-12-10T12:30:00.000Z',
+    });
+    const serialized = JSON.stringify(snapshot);
+    for (const forbidden of [
+      'embedding',
+      'photoKey',
+      'clave-secreta',
+      'vector-secreto',
+      '/9j/',
+      'alignedJpeg',
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+  });
+
+  it('no son entidades: devuelven null si no hay objeto', () => {
+    expect(biometricConsentAuditSnapshot(null)).toBeNull();
+    expect(faceEnrollmentAuditSnapshot('texto')).toBeNull();
+  });
+
+  it('sobreviven a la redacción de la bitácora con sus ids y su motivo', () => {
+    const redacted = JSON.stringify(
+      redactPersonalData(biometricConsentAuditSnapshot(consent)),
+    );
+    expect(redacted).toContain('admin_on_request');
+    expect(redacted).toContain('user-1');
   });
 });

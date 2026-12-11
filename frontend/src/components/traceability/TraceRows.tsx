@@ -97,7 +97,12 @@ export function PersonRow({ passage, ...base }: PersonRowProps) {
       thumbPath={pedestrianPassageSnapshotPath(passage)}
       title={meta.sentence}
       subtitle={passage.cameraName ?? NO_CAMERA}
-      tags={<TraceTag label={meta.label} tone={passage.direction === 'entry' ? 'success' : 'accent'} />}
+      tags={
+        <>
+          <TraceTag label={meta.label} tone={passage.direction === 'entry' ? 'success' : 'accent'} />
+          {passage.hasFace ? <TraceTag label="Con rostro" tone="muted" /> : null}
+        </>
+      }
     />
   )
 }

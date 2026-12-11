@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
 import { useEffect, useId, useMemo, useState, type ChangeEvent } from 'react'
 import { toast } from 'react-toastify'
-import { updateCameraGuardianPassageLine, updateCameraGuardianZones } from '@/api/CameraAPI'
+import { updateCameraGuardianFace, updateCameraGuardianPassageLine, updateCameraGuardianZones } from '@/api/CameraAPI'
 import { BottomSheet } from '@/components/ui/BottomSheet'
 import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/SegmentedControl'
 import { FormField } from '@/components/visits/VisitFormFields'
@@ -18,13 +18,14 @@ import {
   parseGuardianZones,
   type Camera,
   type DirectionLine,
+  type GuardianFaceMode,
   type GuardianZoneType,
 } from '@/types/index'
 import { GUARDIAN_ZONE_COLOR, LINE_COLOR } from '../editor/editorColors'
 import { hasPendingDrawing, toGuardianZoneList, type EditorZone } from '../editor/editorState'
 import { ImageEditor } from '../editor/ImageEditor'
 import { useImageEditor } from '../editor/useImageEditor'
-import { ToolCard } from './controls'
+import { ToggleSwitch, ToolCard } from './controls'
 import { SAVED_MESSAGE } from './platesCopy'
 import {
   ConfirmOverlay,
@@ -43,14 +44,18 @@ export interface GuardianSheetCamera extends SheetCamera {
   enableGuardian: boolean
   guardianZones?: Camera['guardianZones']
   guardianPassageLine?: Camera['guardianPassageLine']
+  /** Nivel de rostro guardado; ausente = apagado. */
+  guardianFaceMode?: GuardianFaceMode
 }
 
 export type GuardianSheetTool = 'zones' | 'passage-line'
 
 export interface GuardianSheetProps {
   camera: GuardianSheetCamera
-  /** Con `cameras.update`; sin él la hoja es de solo lectura. */
+  /** Con `cameras.update`; sin él las zonas y la línea son de solo lectura. */
   canEdit: boolean
+  /** Con `cameras.enable-ia`; sin él el interruptor de la foto del rostro es de solo lectura. */
+  canEditFace: boolean
   /** Herramienta con la que abre: las zonas o la línea de paso. */
   initialTool: GuardianSheetTool
   open: boolean
@@ -83,11 +88,24 @@ const TYPE_OPTIONS: ReadonlyArray<SegmentedControlOption<GuardianZoneType>> = GU
   label: ZONE_TYPE_LABELS[value],
 }))
 
+type SavePart = 'las zonas' | 'la línea de paso' | 'la foto del rostro'
+
+const RETRY_LABEL: Record<SavePart, string> = {
+  'las zonas': 'solo las zonas',
+  'la línea de paso': 'solo la línea',
+  'la foto del rostro': 'solo la foto del rostro',
+}
+
+function failureTitle(parts: ReadonlyArray<SavePart>): string {
+  if (parts.length === 1) return parts[0] === 'las zonas' ? 'No se guardaron las zonas' : `No se guardó ${parts[0]}`
+  return `No se guardaron ${parts.join(' ni ')}`
+}
+
 const FULL_WIDTH_SEGMENTS = 'flex! w-full *:min-w-0 *:flex-1'
 
 const LOITER_RANGE_MESSAGE = `El tiempo va de ${LOITER_SECONDS.min} a ${LOITER_SECONDS.max} segundos (10 minutos).`
 
-export function GuardianSheet({ camera, canEdit, initialTool, open, onClose, onSaved }: GuardianSheetProps) {
+export function GuardianSheet({ camera, canEdit, canEditFace, initialTool, open, onClose, onSaved }: GuardianSheetProps) {
   const exit = useSheetExit(open, onClose)
 
   return (
@@ -101,7 +119,7 @@ export function GuardianSheet({ camera, canEdit, initialTool, open, onClose, onS
       dismissible={!exit.guard.busy}
       onCloseAttempt={exit.guard.dirty ? exit.attemptClose : undefined}
     >
-      <GuardianSheetForm camera={camera} canEdit={canEdit} initialTool={initialTool} onClose={onClose} onSaved={onSaved} exit={exit} />
+      <GuardianSheetForm camera={camera} canEdit={canEdit} canEditFace={canEditFace} initialTool={initialTool} onClose={onClose} onSaved={onSaved} exit={exit} />
     </BottomSheet>
   )
 }
@@ -109,6 +127,7 @@ export function GuardianSheet({ camera, canEdit, initialTool, open, onClose, onS
 interface FormProps {
   camera: GuardianSheetCamera
   canEdit: boolean
+  canEditFace: boolean
   initialTool: GuardianSheetTool
   onClose: () => void
   onSaved?: () => void
@@ -123,7 +142,7 @@ function lineKeyOf(line: DirectionLine | null): string {
   return JSON.stringify(line)
 }
 
-function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exit }: FormProps) {
+function GuardianSheetForm({ camera, canEdit, canEditFace, initialTool, onClose, onSaved, exit }: FormProps) {
   const queryClient = useQueryClient()
   const sectionId = useId()
 
@@ -139,6 +158,8 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
   // Lo ya guardado en el servidor: guardar envía solo lo que cambió y un fallo parcial no se repite entero.
   const [savedZonesKey, setSavedZonesKey] = useState(() => zonesKeyOf(editor.state.zones))
   const [savedLineKey, setSavedLineKey] = useState(() => lineKeyOf(editor.state.line))
+  const [faceOn, setFaceOn] = useState(camera.guardianFaceMode === 'bestshot')
+  const [savedFaceOn, setSavedFaceOn] = useState(camera.guardianFaceMode === 'bestshot')
   const [saving, setSaving] = useState(false)
   const [alert, setAlert] = useState<{ title: string; detail?: string; tone: 'danger' | 'warning' } | null>(null)
   const [loiterDraft, setLoiterDraft] = useState<{ zone: number; text: string } | null>(null)
@@ -146,9 +167,11 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
 
   const zonesDirty = zonesKeyOf(state.zones) !== savedZonesKey
   const lineDirty = lineKeyOf(state.line) !== savedLineKey
+  const faceDirty = faceOn !== savedFaceOn
   const pending = hasPendingDrawing(state)
   const draftInvalid = loiterDraft !== null
-  const dirty = canEdit && (zonesDirty || lineDirty || pending || draftInvalid)
+  const faceChanged = canEditFace && faceDirty
+  const dirty = (canEdit && (zonesDirty || lineDirty || pending || draftInvalid)) || faceChanged
 
   const { setGuard } = exit
   useEffect(() => setGuard({ dirty, busy: saving }), [dirty, saving, setGuard])
@@ -213,7 +236,7 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
       setAlert({ tone: 'warning', title: 'Revisa el tiempo de merodeo', detail: LOITER_RANGE_MESSAGE })
       return
     }
-    if (!zonesDirty && !lineDirty) {
+    if (!zonesDirty && !lineDirty && !faceChanged) {
       toast.info('No hay cambios para guardar')
       onClose()
       return
@@ -226,7 +249,7 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
     setSaving(true)
     const zonesToSave = toGuardianZoneList(state.zones)
     const lineToSave = state.line
-    const failures: { part: 'las zonas' | 'la línea de paso'; message: string }[] = []
+    const failures: { part: SavePart; message: string }[] = []
     const saved: string[] = []
     if (zonesDirty) {
       try {
@@ -246,6 +269,16 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
         failures.push({ part: 'la línea de paso', message: getUserFacingErrorMessage(error, 'Error al guardar la línea de paso.') })
       }
     }
+    if (faceChanged) {
+      const modeToSave: GuardianFaceMode = faceOn ? 'bestshot' : 'off'
+      try {
+        await updateCameraGuardianFace(camera.id, modeToSave)
+        setSavedFaceOn(faceOn)
+        saved.push('la foto del rostro')
+      } catch (error) {
+        failures.push({ part: 'la foto del rostro', message: getUserFacingErrorMessage(error, 'Error al guardar la foto del rostro.') })
+      }
+    }
     setSaving(false)
 
     if (saved.length > 0) {
@@ -261,7 +294,7 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
     const failedParts = failures.map((failure) => failure.part)
     const detail = failures.map((failure) => failure.message).join(' ')
     if (saved.length > 0) {
-      const retry = failedParts[0] === 'la línea de paso' ? 'solo la línea' : 'solo las zonas'
+      const retry = failedParts.length === 1 ? RETRY_LABEL[failedParts[0]] : 'solo lo que falló'
       setAlert({
         tone: 'warning',
         title: `Se guardó ${saved.join(' y ')}, pero no ${failedParts[0]}`,
@@ -271,7 +304,7 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
     }
     setAlert({
       tone: 'danger',
-      title: failedParts.length === 2 ? 'No se guardaron las zonas ni la línea de paso' : failedParts[0] === 'las zonas' ? 'No se guardaron las zonas' : 'No se guardó la línea de paso',
+      title: failureTitle(failedParts),
       detail,
     })
   }
@@ -293,7 +326,11 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
 
   const controls = (
     <div className="flex flex-col gap-5 pb-2">
-      {!canEdit ? <ReadOnlyBanner>Solo lectura. No tienes permiso para cambiar las zonas ni la línea de paso de esta cámara.</ReadOnlyBanner> : null}
+      {!canEdit && !canEditFace ? (
+        <ReadOnlyBanner>Solo lectura. No tienes permiso para cambiar las zonas, la línea de paso ni la foto del rostro de esta cámara.</ReadOnlyBanner>
+      ) : !canEdit ? (
+        <ReadOnlyBanner>Solo lectura en las zonas y la línea de paso: no tienes permiso para cambiarlas. Sí puedes cambiar la foto del rostro.</ReadOnlyBanner>
+      ) : null}
 
       <section aria-labelledby={`${sectionId}-zones`} className="flex flex-col gap-2.5">
         <SectionHeading
@@ -433,6 +470,28 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
           <Notice tone="warning">El Guardián está apagado en esta cámara. La línea se guarda, pero no contará personas hasta que lo enciendas.</Notice>
         ) : null}
       </section>
+
+      <section aria-labelledby={`${sectionId}-face`} className="flex flex-col gap-2.5 border-t border-hairline pt-5">
+        <SectionHeading id={`${sectionId}-face`}>Foto del rostro</SectionHeading>
+        <div className="flex items-start gap-3 rounded-[14px] border border-hairline bg-surface px-3.5 py-3">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <span className="text-sm font-semibold text-fg">
+              Mejor foto del rostro
+            </span>
+            <p className="text-[13px] leading-snug text-fg-muted">
+              Guarda un recorte del rostro mejor captado de cada persona que pasa. No identifica a las personas. Se conserva el mismo tiempo que las fotos de los pasos.
+            </p>
+          </div>
+          <ToggleSwitch label="Mejor foto del rostro" checked={faceOn} disabled={!canEditFace || guardianOff || saving} onChange={setFaceOn} />
+        </div>
+        {guardianOff ? (
+          <p className="px-0.5 text-[13px] leading-snug text-fg-muted">Enciende el Guardián en esta cámara para usar la mejor foto del rostro.</p>
+        ) : !canEditFace ? (
+          <p className="px-0.5 text-[13px] leading-snug text-fg-muted">Cambiar la foto del rostro requiere el permiso para activar o desactivar la IA de una cámara.</p>
+        ) : faceOn && !state.line ? (
+          <Notice tone="warning">Sin una línea de paso no se registran pasos, así que no habrá fotos del rostro.</Notice>
+        ) : null}
+      </section>
     </div>
   )
 
@@ -444,7 +503,7 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
       controls={controls}
       footer={
         <SheetFooterBar
-          canEdit={canEdit}
+          canEdit={canEdit || canEditFace}
           dirty={dirty}
           saving={saving}
           busy={saving}
@@ -458,7 +517,7 @@ function GuardianSheetForm({ camera, canEdit, initialTool, onClose, onSaved, exi
         exit.confirming ? (
           <ConfirmOverlay
             title="¿Salir sin guardar?"
-            description="Hay cambios sin guardar en las zonas o la línea de paso. Si sales, se pierden."
+            description="Hay cambios sin guardar en las zonas, la línea de paso o la foto del rostro. Si sales, se pierden."
             confirmLabel="Salir sin guardar"
             cancelLabel="Seguir editando"
             onConfirm={exit.leave}

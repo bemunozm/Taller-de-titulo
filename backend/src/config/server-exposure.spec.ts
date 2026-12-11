@@ -286,6 +286,8 @@ describe('backend/.env.example', () => {
     'R2_SECRET_ACCESS_KEY',
     'STORAGE_LOCAL_DIR',
     'MEDIA_BACKFILL_ENABLED',
+    'FACE_ENROLLMENT_ENABLED',
+    'WORKER_FACE_TIMEOUT_MS',
   ])('documenta %s', (name) => {
     expect(example).toMatch(new RegExp(`^#? ?${name}=`, 'm'));
   });

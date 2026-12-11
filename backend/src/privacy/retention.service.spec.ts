@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import type { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
+import type { BiometricPurgeOutcome } from '../biometrics/biometric-purge';
 import type { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
 import { createMediaServiceKit } from '../test-utils/media-service.fake';
 import type {
@@ -62,6 +63,23 @@ function fakeRepository() {
       Promise<Array<{ id: string }>>,
       [number, number, readonly string[]]
     >(() => Promise.resolve([])),
+    countInactiveBiometricConsents: jest.fn(() => Promise.resolve(0)),
+    findInactiveBiometricConsents: jest.fn<
+      Promise<Array<{ id: string; userId: string; organizationId: string }>>,
+      [number, number, readonly string[]]
+    >(() => Promise.resolve([])),
+    revokeInactiveBiometrics: jest.fn<
+      Promise<BiometricPurgeOutcome>,
+      [string, string]
+    >((userId) =>
+      Promise.resolve({
+        consentIds: ['c-1'],
+        enrollmentsPurged: 1,
+        photos: [],
+        userIds: [userId],
+      }),
+    ),
+    execute: jest.fn(() => Promise.resolve([])),
   };
 }
 
@@ -151,6 +169,8 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       'householdInvitationsApproved',
       'notifications',
       'pushDevices',
+      'biometricsInactive',
+      'faceEnrollmentsPurge',
       'pendingActions',
       'auditLogs',
       'disabledUsers',
@@ -285,6 +305,18 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       expect(summary.categories.notifications?.rows).toBe(1);
     });
 
+    it('biometría inactiva: en dry-run solo cuenta', async () => {
+      repository.countInactiveBiometricConsents.mockResolvedValue(4);
+      const summary = await build({ RETENTION_DRY_RUN: 'true' }).run();
+      expect(summary.categories.biometricsInactive).toMatchObject({
+        action: 'purge-images',
+        days: 365,
+        rows: 4,
+      });
+      expect(repository.findInactiveBiometricConsents).not.toHaveBeenCalled();
+      expect(repository.revokeInactiveBiometrics).not.toHaveBeenCalled();
+    });
+
     it('queda registrado en la auditoría como dry-run', async () => {
       await build({ RETENTION_DRY_RUN: 'true' }).run();
 
@@ -307,11 +339,20 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
     expect(summary.personalDataEnabled).toBe(false);
     expect(Object.keys(summary.categories)).toEqual([
       'pushDevices',
+      'faceEnrollmentsPurge',
       'systemLogs',
       'authSessions',
       'authVerifications',
       'authRateLimits',
     ]);
+    // `faceEnrollmentsPurge` tiene objeto en R2: va por el camino con medios
+    // (findMediaBatch), no por runSetBasedBatch.
+    expect(repository.findMediaBatch).toHaveBeenCalledWith(
+      expect.objectContaining({ category: 'faceEnrollmentsPurge' }),
+      0,
+      expect.any(Number),
+      [],
+    );
     expect(
       repository.runSetBasedBatch.mock.calls.map(([sweep]) => sweep.category),
     ).toEqual([
@@ -586,6 +627,49 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       });
     });
 
+    it('rostro del paso: borra snapshot Y rostro en R2; si falla el rostro la fila se conserva entera', async () => {
+      const face = (n: number): string =>
+        `${keyOf('pedestrian-passages', n).replace('.jpg', '')}-face.jpg`;
+      kit.seed(keyOf('pedestrian-passages', 1));
+      kit.seed(face(1));
+      kit.seed(keyOf('pedestrian-passages', 2));
+      kit.seed(face(2));
+      kit.driver.failDeleteOf.add(face(2));
+      repository.findMediaBatch.mockImplementation((sweep) =>
+        Promise.resolve(
+          sweep.category === 'pedestrianPassageImages'
+            ? [
+                {
+                  id: 'p1',
+                  mediaKey: keyOf('pedestrian-passages', 1),
+                  extraKeys: [face(1)],
+                },
+                {
+                  id: 'p2',
+                  mediaKey: keyOf('pedestrian-passages', 2),
+                  extraKeys: [face(2)],
+                },
+                { id: 'p3', mediaKey: null, extraKeys: [face(3)] },
+              ]
+            : [],
+        ),
+      );
+
+      const summary = await build().run();
+
+      const call = repository.applyMediaBatch.mock.calls.find(
+        ([s]) => s.category === 'pedestrianPassageImages',
+      )!;
+      // p2 conserva sus claves (el rostro no se pudo borrar); p1 y p3 se vacían.
+      expect(call[1].map((row) => row.id)).toEqual(['p1', 'p3']);
+      expect(kit.driver.objects.has(face(1))).toBe(false);
+      expect(kit.driver.objects.has(face(2))).toBe(true);
+      expect(summary.categories.pedestrianPassageImages).toMatchObject({
+        rows: 2,
+        imagesPending: 1,
+      });
+    });
+
     it('sin avance (todo falló en un lote lleno) corta en vez de repetirlo', async () => {
       const rows = Array.from({ length: RETENTION_BATCH_SIZE }, (_, i) => ({
         id: `p${i}`,
@@ -831,5 +915,80 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       }
     };
     visit(summary satisfies RetentionRunSummary);
+  });
+});
+
+describe('RetentionService — biometría inactiva', () => {
+  it('revoca y purga cada consentimiento candidato con el plazo configurado, libera sus recortes y no repite al que falla', async () => {
+    const kit = createMediaServiceKit();
+    const repository = fakeRepository();
+    repository.findInactiveBiometricConsents
+      .mockResolvedValueOnce([
+        { id: 'c-1', userId: 'u-1', organizationId: 'o-1' },
+        { id: 'c-2', userId: 'u-2', organizationId: 'o-1' },
+      ])
+      .mockResolvedValue([]);
+    repository.revokeInactiveBiometrics.mockImplementation((userId) =>
+      userId === 'u-2'
+        ? Promise.reject(new Error('db caída'))
+        : Promise.resolve({
+            consentIds: ['c-1'],
+            enrollmentsPurged: 2,
+            photos: [],
+            userIds: [userId],
+          }),
+    );
+    const service = new RetentionService(
+      repository as unknown as RetentionRepository,
+      kit.media,
+      fakeAnonymizer() as unknown as DisabledUserAnonymizer,
+      {
+        log: jest.fn().mockResolvedValue(undefined),
+      } as unknown as AuditService,
+      {
+        get: (name: string) =>
+          name === 'RETENTION_BIOMETRICS_INACTIVE_DAYS' ? '200' : undefined,
+      } as unknown as ConfigService,
+    );
+
+    const summary = await service.run();
+
+    expect(repository.findInactiveBiometricConsents).toHaveBeenCalledWith(
+      200,
+      expect.any(Number),
+      expect.any(Array),
+    );
+    expect(repository.revokeInactiveBiometrics).toHaveBeenCalledWith(
+      'u-1',
+      'o-1',
+    );
+    expect(repository.revokeInactiveBiometrics).toHaveBeenCalledWith(
+      'u-2',
+      'o-1',
+    );
+    expect(summary.categories.biometricsInactive).toMatchObject({
+      days: 200,
+      rows: 1,
+      failed: 1,
+    });
+  });
+
+  it('con RETENTION_ENABLED=false NO corre (es un dato personal)', async () => {
+    const repository = fakeRepository();
+    const service = new RetentionService(
+      repository as unknown as RetentionRepository,
+      createMediaServiceKit().media,
+      fakeAnonymizer() as unknown as DisabledUserAnonymizer,
+      {
+        log: jest.fn().mockResolvedValue(undefined),
+      } as unknown as AuditService,
+      {
+        get: (name: string) =>
+          name === 'RETENTION_ENABLED' ? 'false' : undefined,
+      } as unknown as ConfigService,
+    );
+    const summary = await service.run();
+    expect(summary.categories.biometricsInactive).toBeUndefined();
+    expect(repository.findInactiveBiometricConsents).not.toHaveBeenCalled();
   });
 });

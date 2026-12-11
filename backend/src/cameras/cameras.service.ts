@@ -24,6 +24,7 @@ import type {
   WorkerLprSettingsView,
 } from './lpr-settings';
 import { Camera } from './entities/camera.entity';
+import type { GuardianFaceMode } from './guardian-face-mode';
 import {
   normalizeGuardianZones,
   type GuardianZoneConfig,
@@ -1076,18 +1077,21 @@ export class CamerasService {
   private async purgePassageSnapshots(cameraId: string): Promise<void> {
     if (!this.media) return;
     const rows: unknown = await this.cameraRepository.query(
-      'SELECT "snapshotKey" FROM "pedestrian_passages" WHERE "cameraId" = $1 AND "snapshotKey" IS NOT NULL',
+      'SELECT "snapshotKey", "faceKey" FROM "pedestrian_passages" WHERE "cameraId" = $1 AND ("snapshotKey" IS NOT NULL OR "faceKey" IS NOT NULL)',
       [cameraId],
     );
     const keys = (Array.isArray(rows) ? rows : [])
-      .map((row: { snapshotKey?: unknown }) => row.snapshotKey)
+      .flatMap((row: { snapshotKey?: unknown; faceKey?: unknown }) => [
+        row.snapshotKey,
+        row.faceKey,
+      ])
       .filter((key): key is string => typeof key === 'string');
     if (keys.length === 0) return;
     const { deleted, failed } = await this.media.deleteImages(keys);
     if (failed.length === 0) return;
     if (deleted.length > 0) {
       await this.cameraRepository.query(
-        'UPDATE "pedestrian_passages" SET "snapshotKey" = NULL WHERE "cameraId" = $1 AND "snapshotKey" = ANY($2::text[])',
+        'UPDATE "pedestrian_passages" SET "snapshotKey" = CASE WHEN "snapshotKey" = ANY($2::text[]) THEN NULL ELSE "snapshotKey" END, "faceKey" = CASE WHEN "faceKey" = ANY($2::text[]) THEN NULL ELSE "faceKey" END WHERE "cameraId" = $1 AND ("snapshotKey" = ANY($2::text[]) OR "faceKey" = ANY($2::text[]))',
         [cameraId, deleted],
       );
     }
@@ -1571,6 +1575,37 @@ export class CamerasService {
       );
       throw new InternalServerErrorException(
         'Error al guardar las zonas de intrusión',
+      );
+    }
+  }
+
+  /**
+   * Fija el nivel del módulo de rostro del Guardián (`off` | `bestshot`) en
+   * una cámara del condominio del actor (otra o inexistente: 404). El nivel
+   * ya llega validado por `UpdateGuardianFaceDto`. NO notifica al worker
+   * manager: el worker Guardián lo recoge por pull en
+   * `GET /anomalies/cameras/:id/zones`, y el backend lo vuelve a aplicar al
+   * recibir cada paso.
+   */
+  async updateGuardianFace(cameraId: string, faceMode: GuardianFaceMode) {
+    const camera = await this.loadScopedOrFail(cameraId);
+    camera.guardianFaceMode = faceMode;
+    try {
+      const updated = await this.cameraRepository.save(camera);
+      this.logger.log(
+        `Nivel de rostro del Guardián ${updated.guardianFaceMode} en la cámara ${camera.name} (${camera.id})`,
+      );
+      return {
+        id: updated.id,
+        name: updated.name,
+        guardianFaceMode: updated.guardianFaceMode,
+      };
+    } catch (error) {
+      this.logger.error(
+        `Error al guardar el nivel de rostro de la cámara ${cameraId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw new InternalServerErrorException(
+        'Error al guardar el nivel de rostro',
       );
     }
   }

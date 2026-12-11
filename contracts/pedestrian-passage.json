@@ -5,12 +5,13 @@
     "example": { "from": { "x": 0.30, "y": 0.60 }, "to": { "x": 0.70, "y": 0.60 }, "exitSide": "left" }
   },
   "workerConfig": {
-    "description": "GET /anomalies/cameras/:id/zones (API key de servicio) suma la clave `passageLine` (objeto o null) a su respuesta actual.",
-    "example": { "id": "cam-uuid", "enableGuardian": true, "guardianZones": [], "passageLine": null }
+    "description": "GET /anomalies/cameras/:id/zones (API key de servicio) suma las claves `passageLine` (objeto o null) y `faceMode` (nivel del módulo de rostro de la cámara: 'off' | 'bestshot'; un worker que no lo entienda debe tratarlo como 'off') a su respuesta actual.",
+    "example": { "id": "cam-uuid", "enableGuardian": true, "guardianZones": [], "passageLine": null, "faceMode": "off" },
+    "faceModes": ["off", "bestshot"]
   },
   "ingest": {
     "description": "POST /pedestrian-passages (API key de servicio, header x-api-key). Responde 201 { id }. Rechaza con 400 claves desconocidas (forbidNonWhitelisted) y con 403 una cámara ajena al condominio de la key.",
-    "keys": ["cameraId", "direction", "crossedAt", "trackId", "confidence", "snapshot_jpeg_b64"],
+    "keys": ["cameraId", "direction", "crossedAt", "trackId", "confidence", "snapshot_jpeg_b64", "face_jpeg_b64", "face_quality"],
     "required": ["cameraId", "direction", "crossedAt"],
     "directions": ["entry", "exit"],
     "example": {
@@ -19,13 +20,17 @@
       "crossedAt": 1796420000000,
       "trackId": 12,
       "confidence": 0.87,
-      "snapshot_jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q=="
+      "snapshot_jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
+      "face_jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
+      "face_quality": 0.62
     },
     "rules": {
       "crossedAt": "milisegundos desde epoch (entero)",
       "trackId": "entero 0..2147483647, opcional",
       "confidence": "número 0..1, opcional",
-      "snapshot_jpeg_b64": "JPEG en base64 sin prefijo data:, opcional, hasta 3.000.000 caracteres; el backend lo sube a R2 y guarda solo la clave"
+      "snapshot_jpeg_b64": "JPEG en base64 sin prefijo data:, opcional, hasta 3.000.000 caracteres; el backend lo sube a R2 y guarda solo la clave",
+      "face_jpeg_b64": "recorte del rostro (nivel bestshot): JPEG en base64 sin prefijo data:, opcional, lado mayor <= 320 px, hasta 200.000 caracteres; el backend lo sube a R2 y guarda solo la clave (faceKey). Un worker con el rostro apagado no lo manda",
+      "face_quality": "número 0..1, opcional; calidad del rostro elegido"
     }
   },
   "read": {
@@ -33,10 +38,15 @@
     "list": "GET /pedestrian-passages — misma paginación y nombres de query que GET /anomalies, más los filtros cameraId, direction, from, to (ISO 8601)",
     "listItem": { "id": "uuid", "cameraId": "cam-uuid", "cameraName": "Acceso HD", "direction": "entry", "crossedAt": "2026-12-04T23:40:00.000Z" },
     "detail": "GET /pedestrian-passages/:id — listItem + hasSnapshot (boolean)",
+    "face": "listItem y detail traen además hasFace (boolean) y faceQuality (número 0..1 o null). La imagen del rostro NO viaja en el JSON: se pide a GET /pedestrian-passages/:id/face (mismos permisos y alcance que :id/snapshot; 404 si no hay rostro). Ver contracts/media-storage.json.",
     "stats": "GET /pedestrian-passages/stats?from=ISO&to=ISO[&cameraId=] -> { entries: number, exits: number }"
   },
   "configWrite": {
     "description": "PATCH /cameras/:id/guardian-passage-line, permiso cameras.update, auditado. Las lecturas de cámara incluyen guardianPassageLine.",
-    "body": { "passageLine": "objeto passageLine o null" }
+    "body": { "passageLine": "objeto passageLine o null" },
+    "face": {
+      "description": "PATCH /cameras/:id/guardian-face, permiso cameras.enable-ia (como los demás interruptores de análisis), auditado. Las lecturas de cámara (vista de administración) incluyen guardianFaceMode (default 'off'). El nivel 'bestshot' solo adjunta la mejor foto del rostro al paso: no identifica a nadie ni calcula vectores. La lista de niveles se ampliará ('shadow', 'identify') en una fase posterior.",
+      "body": { "faceMode": "'off' | 'bestshot'" }
+    }
   }
 }

@@ -36,8 +36,8 @@ describe('hasAcceptedCurrentPrivacy', () => {
   })
 
   it('con la versión del servidor manda ella: una versión nueva pide aceptar de nuevo', () => {
-    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: '4.0', currentPrivacyPolicyVersion: '4.0' })).toBe(true)
-    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION, currentPrivacyPolicyVersion: '4.0' })).toBe(false)
+    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: '5.0', currentPrivacyPolicyVersion: '5.0' })).toBe(true)
+    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION, currentPrivacyPolicyVersion: '5.0' })).toBe(false)
   })
 })
 

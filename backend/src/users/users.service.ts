@@ -18,7 +18,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { User } from './entities/user.entity';
 import { Role } from '../roles/entities/role.entity';
 import { Family } from '../families/entities/family.entity';
-import { In, IsNull, Raw, Repository } from 'typeorm';
+import { EntityManager, In, IsNull, Raw, Repository } from 'typeorm';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
 import { MediaService } from '../storage/media.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -63,6 +63,13 @@ import {
 import { clearHeadOfUser, setFamilyHead } from '../families/family-head';
 import { purgeInvitationPersonalData } from '../families/household-invitation-privacy';
 import { CURRENT_PRIVACY_POLICY_VERSION } from '../privacy/privacy-policy-version';
+import {
+  lockBiometricConsents,
+  releasePurgedPhotos,
+  revokeAndPurgeBiometrics,
+  type BiometricPurgeOutcome,
+} from '../biometrics/biometric-purge';
+import { MIN_ENROLLMENT_AGE } from '../biometrics/biometrics.constants';
 
 export { canSeeUserDetail, USERS_DETAIL_PERMISSION } from './user-summary';
 
@@ -698,6 +705,61 @@ export class UsersService {
   }
 
   /**
+   * Recortes del rostro en R2 y objetos huérfanos del prefijo de la persona
+   * (nunca lanza; si falla, la retención reintenta).
+   */
+  private async releaseBiometrics(
+    outcome: BiometricPurgeOutcome | null,
+  ): Promise<void> {
+    if (!outcome) {
+      return;
+    }
+    await releasePurgedPhotos(
+      this.media,
+      (sql, params) => this.userRepository.manager.query(sql, params),
+      outcome.photos,
+      outcome.userIds,
+    );
+  }
+
+  /**
+   * Guarda al usuario. Si la edad que queda registrada es menor de 18, en la
+   * MISMA transacción se revoca el consentimiento biométrico y se purgan las
+   * poses (motivo `underage`); los recortes en R2 se borran después.
+   * `afterSave` corre dentro de la transacción (p. ej. la titularidad del hogar).
+   */
+  private async saveWithAgePolicy(
+    user: User,
+    afterSave?: (manager: EntityManager, saved: User) => Promise<void>,
+  ): Promise<User> {
+    const underage =
+      typeof user.age === 'number' && user.age < MIN_ENROLLMENT_AGE;
+    if (!underage && !afterSave) {
+      return this.userRepository.save(user);
+    }
+    let biometrics: BiometricPurgeOutcome | null = null;
+    const saved = await this.userRepository.manager.transaction(
+      async (manager) => {
+        const persisted = await manager.getRepository(User).save(user);
+        if (afterSave) {
+          await afterSave(manager, persisted);
+        }
+        if (underage) {
+          biometrics = await revokeAndPurgeBiometrics(
+            (sql, params) => manager.query(sql, params),
+            [user.id],
+            'underage',
+            null,
+          );
+        }
+        return persisted;
+      },
+    );
+    await this.releaseBiometrics(biometrics);
+    return saved;
+  }
+
+  /**
    * Actualiza el usuario. `options.resetEmailVerification` (corrección P5,
    * cyber B2): si otro actor le cambió el email, queda sin verificar.
    */
@@ -764,12 +826,10 @@ export class UsersService {
           ? // Si cambió de familia (o quedó sin ella), deja de ser titular de la
             // anterior: el cambio y la limpieza van en la MISMA transacción
             // (nunca queda una familia con un titular que ya no es de ella).
-            await this.userRepository.manager.transaction(async (manager) => {
-              const saved = await manager.getRepository(User).save(user);
-              await clearHeadOfUser(manager, id, saved.family?.id ?? null);
-              return saved;
-            })
-          : await this.userRepository.save(user);
+            await this.saveWithAgePolicy(user, (manager, saved) =>
+              clearHeadOfUser(manager, id, saved.family?.id ?? null),
+            )
+          : await this.saveWithAgePolicy(user);
       if (
         updateUserDto.email !== undefined &&
         updateUserDto.email.toLowerCase() !==
@@ -793,7 +853,7 @@ export class UsersService {
 
   async save(user: User) {
     try {
-      return await this.userRepository.save(user);
+      return await this.saveWithAgePolicy(user);
     } catch (error) {
       const conflict = userUniqueConflictFrom(error);
       if (conflict) {
@@ -998,6 +1058,7 @@ export class UsersService {
    */
   async disable(id: string, actorId: string | null = null) {
     let affected: number | undefined;
+    let biometricOutcome: BiometricPurgeOutcome | null = null;
     try {
       const user = await this.userRepository.findOne({ where: { id } });
       if (!user) {
@@ -1005,8 +1066,10 @@ export class UsersService {
       }
 
       // La baja, quién la hizo ("Deshabilitada el … por …"; se limpia al
-      // habilitar) y la titularidad del hogar van en UNA transacción: la cuenta
-      // nunca queda deshabilitada y todavía como titular de su hogar.
+      // habilitar), la titularidad del hogar y la biometría (consentimiento
+      // revocado y poses purgadas) van en UNA transacción: la cuenta nunca
+      // queda deshabilitada y todavía como titular de su hogar o con su rostro
+      // registrado.
       affected = await this.userRepository.manager.transaction(
         async (manager) => {
           const users = manager.getRepository(User);
@@ -1016,6 +1079,13 @@ export class UsersService {
           }
           await users.update({ id }, { deletedById: actorId });
           await clearHeadOfUser(manager, id);
+          const biometrics = await revokeAndPurgeBiometrics(
+            (sql, params) => manager.query(sql, params),
+            [id],
+            'account_disabled',
+            actorId,
+          );
+          biometricOutcome = biometrics;
           return result.affected;
         },
       );
@@ -1027,6 +1097,9 @@ export class UsersService {
         'Error al deshabilitar el usuario',
       );
     }
+
+    // Recortes del rostro en R2 (nunca lanza; si falla, la retención reintenta).
+    await this.releaseBiometrics(biometricOutcome);
 
     try {
       await this.revokeUserSessions(
@@ -1221,78 +1294,103 @@ export class UsersService {
       'No se pudieron cerrar las sesiones del usuario; no se anonimizó. Vuelve a intentarlo.',
     );
 
-    return await this.userRepository.manager.transaction(async (manager) => {
-      const [locked] = rowsOf(
-        await manager.query(
-          'SELECT "deletedAt", "email", "profilePictureKey" FROM "user" WHERE "id" = $1 FOR UPDATE',
+    let biometricOutcome: BiometricPurgeOutcome | null = null;
+    const outcome = await this.userRepository.manager.transaction(
+      async (manager) => {
+        // Orden de bloqueo del módulo de biometría: consentimiento ANTES que la
+        // fila de la persona (una subida bloquea el consentimiento y luego toma
+        // un KEY SHARE sobre `user`: al revés, las dos transacciones se
+        // interbloquean).
+        await lockBiometricConsents(
+          (sql, params) => manager.query(sql, params),
           [id],
-        ),
-      );
-      if (!locked) {
-        throw userNotFound(id);
-      }
-      // Revalidación bajo el lock: un `enable` concurrente gana.
-      if (locked.deletedAt === null || locked.deletedAt === undefined) {
-        throw new ConflictException(ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED);
-      }
-      const previousEmail =
-        typeof locked.email === 'string' ? locked.email : null;
-      if (options.expectedKey !== undefined) {
-        const lockedKey =
-          typeof locked.profilePictureKey === 'string'
-            ? locked.profilePictureKey
-            : null;
-        if (lockedKey !== options.expectedKey) {
-          return 'key-changed' as const;
+        );
+        const [locked] = rowsOf(
+          await manager.query(
+            'SELECT "deletedAt", "email", "profilePictureKey" FROM "user" WHERE "id" = $1 FOR UPDATE',
+            [id],
+          ),
+        );
+        if (!locked) {
+          throw userNotFound(id);
         }
-      }
+        // Revalidación bajo el lock: un `enable` concurrente gana.
+        if (locked.deletedAt === null || locked.deletedAt === undefined) {
+          throw new ConflictException(ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED);
+        }
+        const previousEmail =
+          typeof locked.email === 'string' ? locked.email : null;
+        if (options.expectedKey !== undefined) {
+          const lockedKey =
+            typeof locked.profilePictureKey === 'string'
+              ? locked.profilePictureKey
+              : null;
+          if (lockedKey !== options.expectedKey) {
+            return 'key-changed' as const;
+          }
+        }
 
-      await manager.update(
-        User,
-        { id },
-        {
-          name: DELETED_USER_NAME,
-          email: deletedUserEmail(id),
-          emailVerified: false,
-          rut: null,
-          phone: null,
-          age: null,
-          ...(options.keepPictures
-            ? {}
-            : {
-                image: null,
-                profilePicture: null,
-                profilePictureKey: null,
-              }),
-          // El avance del onboarding y la aceptación de la política son datos
-          // de la persona: se borran junto con su identidad.
-          onboardingCompletedAt: null,
-          privacyPolicyAcceptedVersion: null,
-          privacyPolicyAcceptedAt: null,
-          anonymizedAt: () => 'COALESCE("anonymizedAt", now())',
-        },
-      );
-      await clearHeadOfUser(manager, id);
-      // Los datos de terceros (o del propio invitado) de sus solicitudes de invitación.
-      await purgeInvitationPersonalData(manager, id);
-      await manager.query('DELETE FROM "account" WHERE "userId" = $1', [id]);
-      await manager.query('DELETE FROM "session" WHERE "userId" = $1', [id]);
-      await manager.query('DELETE FROM "token" WHERE "userId" = $1', [id]);
-      await manager.query(
-        'DELETE FROM "verification" WHERE "value" = $1 OR "identifier" = $2',
-        [id, previousEmail ?? deletedUserEmail(id)],
-      );
-      await manager.query(
-        'DELETE FROM "notifications" WHERE "recipientId" = $1',
-        [id],
-      );
-      await manager.query(
-        'UPDATE "visits" SET "vehicleId" = NULL WHERE "vehicleId" IN (SELECT "id" FROM "vehicles" WHERE "ownerId" = $1)',
-        [id],
-      );
-      await manager.query('DELETE FROM "vehicles" WHERE "ownerId" = $1', [id]);
-      return 'anonymized' as const;
-    });
+        await manager.update(
+          User,
+          { id },
+          {
+            name: DELETED_USER_NAME,
+            email: deletedUserEmail(id),
+            emailVerified: false,
+            rut: null,
+            phone: null,
+            age: null,
+            ...(options.keepPictures
+              ? {}
+              : {
+                  image: null,
+                  profilePicture: null,
+                  profilePictureKey: null,
+                }),
+            // El avance del onboarding y la aceptación de la política son datos
+            // de la persona: se borran junto con su identidad.
+            onboardingCompletedAt: null,
+            privacyPolicyAcceptedVersion: null,
+            privacyPolicyAcceptedAt: null,
+            anonymizedAt: () => 'COALESCE("anonymizedAt", now())',
+          },
+        );
+        await clearHeadOfUser(manager, id);
+        // Los datos de terceros (o del propio invitado) de sus solicitudes de invitación.
+        await purgeInvitationPersonalData(manager, id);
+        // Biometría: al deshabilitar ya se purgó; esto la barre de nuevo por si
+        // algo quedó (idempotente, mismo orden de bloqueos que el servicio).
+        const biometrics = await revokeAndPurgeBiometrics(
+          (sql, params) => manager.query(sql, params),
+          [id],
+          'erasure',
+          null,
+        );
+        biometricOutcome = biometrics;
+        await manager.query('DELETE FROM "account" WHERE "userId" = $1', [id]);
+        await manager.query('DELETE FROM "session" WHERE "userId" = $1', [id]);
+        await manager.query('DELETE FROM "token" WHERE "userId" = $1', [id]);
+        await manager.query(
+          'DELETE FROM "verification" WHERE "value" = $1 OR "identifier" = $2',
+          [id, previousEmail ?? deletedUserEmail(id)],
+        );
+        await manager.query(
+          'DELETE FROM "notifications" WHERE "recipientId" = $1',
+          [id],
+        );
+        await manager.query(
+          'UPDATE "visits" SET "vehicleId" = NULL WHERE "vehicleId" IN (SELECT "id" FROM "vehicles" WHERE "ownerId" = $1)',
+          [id],
+        );
+        await manager.query('DELETE FROM "vehicles" WHERE "ownerId" = $1', [
+          id,
+        ]);
+        return 'anonymized' as const;
+      },
+    );
+    // Recortes del rostro en R2 (nunca lanza; si falla, la retención reintenta).
+    await this.releaseBiometrics(biometricOutcome);
+    return outcome;
   }
 
   /**

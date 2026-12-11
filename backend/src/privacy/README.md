@@ -18,6 +18,8 @@ Diseño y plazos: `docs/modulos/privacidad-ley-21719.md` §3 (retención) y §4 
 | `householdInvitationsClosed`, `householdInvitationsApproved` | Anonimiza las solicitudes de invitación del hogar: RUT, nombre, correo, teléfono, edad y motivo del rechazo a NULL (la fila se conserva; nunca las pendientes). | `RETENTION_INVITATIONS_CLOSED_DAYS` (rechazadas, canceladas, vencidas) y `RETENTION_INVITATIONS_APPROVED_DAYS` (aprobadas), desde `decidedAt` |
 | `anomalies`, `pedestrianPassages` (bitácora peatonal), `notifications`, `pendingActions` (todas), `auditLogs` | Borra. | Su `RETENTION_*_DAYS` (los pasos peatonales usan `RETENTION_ANOMALIES_DAYS`) |
 | `disabledUsers` | Anonimiza la cuenta, borra sus vehículos y la foto de perfil en R2. | `RETENTION_DISABLED_USERS_DAYS` desde la baja |
+| `biometricsInactive` | Biometría: revoca el consentimiento (`inactive`) y purga vectores y recortes de quien no registra actividad (consentimiento, última pose en ese condominio o sesión viva) hace más del plazo; por condominio. Los recortes se borran en R2 en el acto; si falla, `faceEnrollmentsPurge` los reintenta. Dato personal: no corre con `RETENTION_ENABLED=false`. | `RETENTION_BIOMETRICS_INACTIVE_DAYS` (365) |
+| `faceEnrollmentsPurge` | Biometría: reintenta el borrado en R2 del recorte de poses ya dadas de baja (el vector ya está anulado) y recién entonces vacía `photoKey` y fija `purgedAt`. Técnica: corre aunque `RETENTION_ENABLED=false`. | Poses con baja hace más de 10 minutos |
 | `systemLogs`, `authSessions`, `authVerifications`, `authRateLimits` | Borra (limpieza técnica). | `RETENTION_SYSTEM_LOGS_DAYS`, vencimiento propio y 1 día |
 
 - `RETENTION_ENABLED=false` apaga **solo** las categorías de datos personales. La limpieza técnica corre siempre.
