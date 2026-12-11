@@ -1,8 +1,10 @@
 import { hasAcceptedCurrentPrivacy, type DeviceSignals, type OnboardingStepId } from '@/helpers/onboarding'
+import { buildFaceSummaryRow } from '@/helpers/biometrics'
+import type { BiometricState } from '@/types/biometrics'
 import type { Household } from '@/types/household'
 
 export interface OnboardingSummaryRow {
-  id: 'privacy' | 'profile' | 'device' | 'vehicles' | 'household' | 'visits'
+  id: 'privacy' | 'profile' | 'device' | 'face' | 'vehicles' | 'household' | 'visits'
   label: string
   done: boolean
   /** No depende de la persona: este equipo no puede (p. ej. no admite avisos). Cuenta como "no pendiente". */
@@ -27,6 +29,8 @@ interface SummaryInput {
   household: Household | null | undefined
   /** Lo que el navegador dice de este equipo, en vivo. Sin él no se agrega la fila. */
   device?: DeviceSignals
+  /** Estado del registro del rostro; sin él (carga, error o no se ofrece) no se agrega la fila. */
+  face?: BiometricState | null
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -76,7 +80,8 @@ function deviceRow(device: DeviceSignals): OnboardingSummaryRow {
 }
 
 /** Lo configurado y lo pendiente, para la pantalla final. */
-export function buildOnboardingSummary({ user, vehicleCount, visitCount, household, device }: SummaryInput): OnboardingSummaryRow[] {
+export function buildOnboardingSummary({ user, vehicleCount, visitCount, household, device, face }: SummaryInput): OnboardingSummaryRow[] {
+  const faceRow = buildFaceSummaryRow(face)
   const hasPhone = typeof user.phone === 'string' && user.phone.trim() !== ''
   const isHead = user.isHouseholdHead === true
   const privacyDone = hasAcceptedCurrentPrivacy(user)
@@ -97,6 +102,7 @@ export function buildOnboardingSummary({ user, vehicleCount, visitCount, househo
       fixStep: 'profile',
     },
     ...(device ? [deviceRow(device)] : []),
+    ...(faceRow ? [faceRow] : []),
     {
       id: 'vehicles',
       label: 'Tus vehículos',

@@ -33,9 +33,9 @@ describe('mensajes del registro del rostro', () => {
     expect(describeRejection('algo-nuevo' as FaceRejectionReason)).toBe(REJECTION_MESSAGES.unknown)
   })
 
-  it('different_person dice que la toma no parece ser de la misma persona que la de frente', () => {
+  it('different_person dice que la toma no coincide con la de frente', () => {
     expect(FACE_REJECTION_REASONS).toContain('different_person')
-    expect(describeRejection('different_person')).toContain('no parece ser de la misma persona que la de frente')
+    expect(describeRejection('different_person')).toBe('Esta toma no coincide con tu toma de frente. Tiene que ser la misma persona en todas.')
   })
 
   it('los tres códigos nuevos de la subida tienen un mensaje propio y distinto de límite de intentos', () => {
@@ -64,10 +64,15 @@ describe('mensajes del registro del rostro', () => {
 
   it('wrong_pose nombra la pose detectada cuando viene y no inventa una cuando no', () => {
     expect(describeRejection('wrong_pose', 'left', 'front')).toContain('hacia la izquierda')
-    expect(describeRejection('wrong_pose', 'left', 'front')).toContain('Pedimos: mira de frente a la cámara')
+    expect(describeRejection('wrong_pose', 'left', 'front')).toBe('Parece que miras hacia la izquierda. Mira de frente a la cámara y toma otra.')
     expect(describeRejection('wrong_pose', 'left')).toContain('hacia la izquierda')
     expect(describeRejection('wrong_pose', null, 'front')).toBe(REJECTION_MESSAGES.wrong_pose)
     expect(describeRejection('wrong_pose', 'front', 'front')).toBe(REJECTION_MESSAGES.wrong_pose)
+  })
+
+  it('la redacción no tiene género ni rayas largas', () => {
+    const all = [...Object.values(REJECTION_MESSAGES), ...Object.values(ENROLLMENT_ERROR_MESSAGES), ...Object.values(CAMERA_MESSAGES)].join(' ')
+    expect(all).not.toMatch(/quieto|quieta|solo o sola|—/i)
   })
 
   it('los mensajes no hablan de privacidad ni de qué se hace con el rostro', () => {

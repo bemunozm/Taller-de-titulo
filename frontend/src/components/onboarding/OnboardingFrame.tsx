@@ -1,6 +1,6 @@
 import { ArrowLeftIcon, CheckIcon } from '@heroicons/react/16/solid'
 import clsx from 'clsx'
-import { useEffect, useRef, type ComponentType, type ReactNode, type SVGProps } from 'react'
+import { useEffect, useRef, type ComponentType, type ReactNode, type Ref, type SVGProps } from 'react'
 import { Button } from '@/components/ui/Button'
 import { SECONDARY_BUTTON, TEXT_BUTTON } from '@/components/visits/visitButtonStyles'
 import { useVisualViewportBox } from '@/hooks/useVisualViewportBox'
@@ -130,14 +130,24 @@ export interface StepPrimaryAction {
   shortLabel?: string
   onClick: () => void
   disabled?: boolean
+  /** Icono antes del texto (decorativo). */  icon?: Icon
+  /** Para devolverle el foco al botón (la captura del rostro lo deshabilita mientras revisa una foto). */
+  buttonRef?: Ref<HTMLButtonElement>
   /** Texto mientras se guarda; el botón queda deshabilitado. */
   pending?: boolean
   pendingLabel?: string
 }
 
 interface StepScaffoldProps {
-  icon: Icon
+  /** Sin icono, la cabecera lleva solo el título. */
+  icon?: Icon
   title: string
+  /** En celular, el título (y el texto de apoyo) solo para lectores de pantalla: la pantalla ya se explica sola (la cámara en vivo). En PC se ve siempre. */
+  hideHeading?: boolean
+  /** En celular el contenido toma el alto de la zona con scroll y un hijo flexible (la cámara) se ajusta a lo que sobra; si ni así cabe, hace scroll. */
+  fill?: boolean
+  /** Pantalla de logro: cabecera centrada con el icono grande en un círculo de éxito (el resultado de un registro). */
+  hero?: boolean
   lead?: ReactNode
   children: ReactNode
   primary: StepPrimaryAction
@@ -145,6 +155,10 @@ interface StepScaffoldProps {
   onBack: (() => void) | null
   /** "Ahora no": solo en los pasos opcionales que aún no se hicieron. */
   onSkip?: (() => void) | null
+  /** Texto de la salida; por defecto "Ahora no". */
+  skipLabel?: string
+  /** `secondary`: botón con borde (una salida que también cuenta como terminar). */
+  skipVariant?: 'text' | 'secondary'
   /** Zona sobre la fila de botones, dentro del pie (la casilla de Privacidad). */
   footerTop?: ReactNode
 }
@@ -154,7 +168,21 @@ interface StepScaffoldProps {
  * no es hijo de la zona con scroll ni usa `sticky`: es una franja propia, opaca y de alto estable, con UNA sola
  * fila (Atrás, "Ahora no" y el botón principal). El título recibe el foco al entrar.
  */
-export function StepScaffold({ icon: StepIcon, title, lead, children, primary, onBack, onSkip, footerTop }: StepScaffoldProps) {
+export function StepScaffold({
+  icon: StepIcon,
+  title,
+  hideHeading = false,
+  fill = false,
+  hero = false,
+  lead,
+  children,
+  primary,
+  onBack,
+  onSkip,
+  skipLabel = 'Ahora no',
+  skipVariant = 'text',
+  footerTop,
+}: StepScaffoldProps) {
   const headingRef = useRef<HTMLHeadingElement>(null)
 
   useEffect(() => {
@@ -166,19 +194,35 @@ export function StepScaffold({ icon: StepIcon, title, lead, children, primary, o
   return (
     <>
       <div data-onboarding-scroll="" className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
-        <div className="mx-auto flex w-full max-w-xl flex-col gap-6 px-5 pt-5 pb-8 sm:pt-8 lg:max-w-none lg:px-8 lg:pt-8 motion-safe:animate-step-in">
-          <div className="flex flex-col gap-3">
-            <span aria-hidden="true" className="flex size-12 items-center justify-center rounded-2xl bg-selected text-accent">
-              <StepIcon className="size-6" />
-            </span>
+        <div
+          className={clsx(
+            'mx-auto flex w-full max-w-xl flex-col gap-6 px-5 pt-5 pb-8 sm:pt-8 lg:max-w-none lg:px-8 lg:pt-8 motion-safe:animate-step-in',
+            fill && 'max-lg:h-full max-lg:gap-3 max-lg:pb-4',
+          )}
+        >
+          <div className={clsx('flex flex-col gap-3', fill && 'max-lg:gap-1', hero && 'items-center text-center', hideHeading && 'max-lg:sr-only')}>
+            {StepIcon ? (
+              hero ? (
+                <span aria-hidden="true" className="mb-2 flex size-20 items-center justify-center rounded-full bg-success/15 text-success ring-8 ring-success/10">
+                  <StepIcon className="size-9" />
+                </span>
+              ) : (
+                <span aria-hidden="true" className="flex size-12 items-center justify-center rounded-2xl bg-selected text-accent">
+                  <StepIcon className="size-6" />
+                </span>
+              )
+            ) : null}
             <h1
               ref={headingRef}
               tabIndex={-1}
-              className="text-[26px] leading-tight font-semibold tracking-[-0.015em] text-balance text-fg outline-none sm:text-3xl"
+              className={clsx(
+                'text-[26px] leading-tight font-semibold tracking-[-0.015em] text-balance text-fg outline-none sm:text-3xl',
+                fill && 'max-lg:text-2xl',
+              )}
             >
               {title}
             </h1>
-            {lead ? <div className="text-[15px] leading-relaxed text-fg-muted">{lead}</div> : null}
+            {lead ? <div className={clsx('text-[15px] leading-relaxed text-fg-muted', fill && 'max-lg:text-sm max-lg:leading-snug')}>{lead}</div> : null}
           </div>
           {children}
         </div>
@@ -196,11 +240,17 @@ export function StepScaffold({ icon: StepIcon, title, lead, children, primary, o
               </button>
             ) : null}
             {onSkip ? (
-              <button type="button" onClick={onSkip} disabled={primaryBusy} className={clsx(TEXT_BUTTON, 'shrink-0 max-lg:px-2.5!')}>
-                Ahora no
+              <button
+                type="button"
+                onClick={onSkip}
+                disabled={primaryBusy}
+                className={clsx(skipVariant === 'secondary' ? SECONDARY_BUTTON : TEXT_BUTTON, 'shrink-0 max-lg:px-2.5!')}
+              >
+                {skipLabel}
               </button>
             ) : null}
             <Button
+              ref={primary.buttonRef}
               type="button"
               color="brand"
               disabled={primary.disabled || primaryBusy}
@@ -216,6 +266,11 @@ export function StepScaffold({ icon: StepIcon, title, lead, children, primary, o
                   <span aria-hidden="true" className="hidden max-[359px]:inline">
                     {primary.shortLabel}
                   </span>
+                </>
+              ) : primary.icon ? (
+                <>
+                  <primary.icon aria-hidden="true" className="size-4 shrink-0" />
+                  {primary.label}
                 </>
               ) : (
                 primary.label

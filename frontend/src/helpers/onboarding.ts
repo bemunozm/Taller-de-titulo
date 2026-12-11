@@ -1,17 +1,21 @@
 import { DEVICES_ROUTE } from '@/helpers/notificationSettingsRoutes'
+import { FACE_ONBOARDING_STEP, isFaceEnrollmentOffered } from '@/helpers/biometrics'
 import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
+import type { BiometricState } from '@/types/biometrics'
 
 /**
- * Pasos de la configuración guiada del residente, como lista declarativa. Para sumar un paso (p. ej.
- * "Reconocimiento en el acceso" entre Privacidad y Vehículos) se agrega aquí y su pantalla en
- * `onboardingSteps.tsx`: el asistente, la barra de progreso y la reanudación no cambian.
+ * Pasos de la configuración guiada del residente, como lista declarativa. Para sumar un paso se agrega su id
+ * aquí (en el orden canónico) y su pantalla en `onboardingSteps.tsx`: el asistente, la barra de progreso y la
+ * reanudación no cambian. Los pasos condicionales (como "Reconocimiento en el acceso") no están en
+ * `ONBOARDING_STEPS`: `buildOnboardingSteps` los suma según lo que el servidor ofrece.
  *
  * "Instalar y avisos" va justo después de Privacidad a propósito: en iPhone la persona instala Vigilia desde
  * Safari y abre la app instalada, que es otra ventana con almacenamiento propio (el paso guardado en
  * `localStorage` no la sigue). Sin dato guardado la reanudación parte del primer paso posterior a Privacidad,
- * así que al iniciar sesión en la app instalada cae justo aquí.
+ * así que al iniciar sesión en la app instalada cae justo aquí. Por eso el paso del rostro va DESPUÉS de
+ * "Instalar y avisos" y nunca entre Privacidad y él.
  */
-export const ONBOARDING_STEP_IDS = ['welcome', 'profile', 'privacy', 'device', 'vehicles', 'household', 'visits', 'done'] as const
+export const ONBOARDING_STEP_IDS = ['welcome', 'profile', 'privacy', 'device', 'face', 'vehicles', 'household', 'visits', 'done'] as const
 export type OnboardingStepId = (typeof ONBOARDING_STEP_IDS)[number]
 
 export interface OnboardingStepDefinition {
@@ -32,6 +36,35 @@ export const ONBOARDING_STEPS: readonly OnboardingStepDefinition[] = [
   { id: 'visits', title: 'Visitas', optional: true },
   { id: 'done', title: 'Listo', optional: false },
 ]
+
+/**
+ * Los pasos que de verdad se muestran: los de siempre y, solo si el servidor ofrece el registro del rostro
+ * (función encendida y cuenta elegible), "Reconocimiento en el acceso" justo después de "Instalar y avisos".
+ * Mientras el estado carga o falla (`undefined`) la lista es la de siempre: el paso no se cuenta.
+ */
+export function buildOnboardingSteps(biometrics: BiometricState | null | undefined): readonly OnboardingStepDefinition[] {
+  if (!isFaceEnrollmentOffered(biometrics)) return ONBOARDING_STEPS
+  const deviceIndex = ONBOARDING_STEPS.findIndex((step) => step.id === 'device')
+  const steps = [...ONBOARDING_STEPS]
+  steps.splice(deviceIndex + 1, 0, { ...FACE_ONBOARDING_STEP })
+  return steps
+}
+
+/**
+ * Posición de un paso en la lista. Si el paso ya no se ofrece (p. ej. quedó guardado `face` y la función se
+ * apagó) cae en el siguiente paso del orden canónico que sí está; `-1` solo con un id desconocido.
+ */
+export function indexOfStep(steps: readonly OnboardingStepDefinition[], id: OnboardingStepId): number {
+  const exact = steps.findIndex((step) => step.id === id)
+  if (exact >= 0) return exact
+  const canonical = ONBOARDING_STEP_IDS.indexOf(id)
+  if (canonical < 0) return -1
+  for (const later of ONBOARDING_STEP_IDS.slice(canonical + 1)) {
+    const found = steps.findIndex((step) => step.id === later)
+    if (found >= 0) return found
+  }
+  return -1
+}
 
 /** El paso que ningún otro permite saltarse: hasta aceptar la política no se avanza más allá. */
 export const PRIVACY_STEP_ID: OnboardingStepId = 'privacy'
@@ -124,7 +157,7 @@ interface InitialStepInput {
  */
 export function resolveInitialStepIndex({ steps = ONBOARDING_STEPS, stored, privacyAccepted }: InitialStepInput): number {
   const privacyIndex = steps.findIndex((step) => step.id === PRIVACY_STEP_ID)
-  const storedIndex = stored === null ? -1 : steps.findIndex((step) => step.id === stored)
+  const storedIndex = stored === null ? -1 : indexOfStep(steps, stored)
   const last = steps.length - 1
 
   if (!privacyAccepted) {
@@ -139,7 +172,11 @@ export function resolveInitialStepIndex({ steps = ONBOARDING_STEPS, stored, priv
 // Pendientes que el panel recuerda tras la configuración
 // ---------------------------------------------------------------------------------------------
 
-export type OnboardingReminderId = 'vehicles' | 'household' | 'phone' | 'device'
+/**
+ * `face`, `face-finish` y `face-review` son tres avisos distintos del registro del rostro (configurar, terminar,
+ * revisar la autorización): cada uno se descarta por separado, para que descartar uno no oculte para siempre otro.
+ */
+export type OnboardingReminderId = 'vehicles' | 'household' | 'phone' | 'device' | 'face' | 'face-finish' | 'face-review'
 
 export interface OnboardingReminder {
   id: OnboardingReminderId

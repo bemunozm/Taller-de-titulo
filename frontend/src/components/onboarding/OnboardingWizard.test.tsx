@@ -3,10 +3,12 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import api from '@/lib/axios'
 import { ApiError } from '@/helpers/httpErrors'
 import { loadOnboardingStep, onboardingStorageKey } from '@/helpers/onboarding'
 import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
 import type { PushChannel } from '@/hooks/usePushChannel'
+import { makeBiometricStateWire } from '@/test/biometricsFixtures'
 import { ME_ID, acceptedPrivacy, makeHousehold, makeInvitation, makeMember, makeSessionUser } from '@/test/onboardingFixtures'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import type { User } from '@/types/index'
@@ -243,14 +245,14 @@ describe('Paso de privacidad (obligatorio)', () => {
 
   it('acepta la versión que el servidor da por vigente, no la de esta aplicación', async () => {
     const user = userEvent.setup()
-    renderWizard(makeSessionUser({ currentPrivacyPolicyVersion: '5.0' }))
+    renderWizard(makeSessionUser({ currentPrivacyPolicyVersion: '6.0' }))
 
     await heading('Tu privacidad')
-    expect(screen.getByText('Versión 5.0.')).toBeInTheDocument()
+    expect(screen.getByText('Versión 6.0.')).toBeInTheDocument()
     await user.click(screen.getByRole('checkbox', { name: /He leído y acepto/ }))
     await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
 
-    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith('5.0'))
+    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith('6.0'))
     expect(await heading('Instala Vigilia y activa los permisos')).toBeInTheDocument()
   })
 
@@ -278,10 +280,10 @@ describe('Paso de privacidad (obligatorio)', () => {
     await user.click(screen.getByRole('checkbox', { name: /He leído y acepto/ }))
     expect(screen.getByRole('checkbox', { name: /He leído y acepto/ })).toBeChecked()
 
-    queryClient.setQueryData<User>(['user'], { ...serverSession, currentPrivacyPolicyVersion: '5.0' })
+    queryClient.setQueryData<User>(['user'], { ...serverSession, currentPrivacyPolicyVersion: '6.0' })
 
     await waitFor(() => expect(screen.getByRole('checkbox', { name: /He leído y acepto/ })).not.toBeChecked())
-    expect(screen.getByText('Versión 5.0.')).toBeInTheDocument()
+    expect(screen.getByText('Versión 6.0.')).toBeInTheDocument()
   })
 
   it('si el servidor falla muestra el error y se queda en el paso', async () => {
@@ -631,5 +633,107 @@ describe('Paso final: terminar', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Servicio no disponible')
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(/Casi listo|Todo listo/)
+  })
+})
+
+describe('Paso de reconocimiento en el acceso en el asistente', () => {
+  const offered = (overrides: Record<string, unknown> = {}) => vi.mocked(api.get).mockResolvedValue({ data: makeBiometricStateWire(overrides) })
+
+  beforeEach(() => {
+    vi.mocked(api.get).mockReset()
+  })
+
+  it('con la función ofrecida el asistente tiene 9 pasos y el nuevo va después de instalar y avisos', async () => {
+    offered()
+    renderWizard(makeSessionUser())
+
+    await waitFor(() => expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuetext', 'Paso 1 de 9: Bienvenida'))
+    expect(within(screen.getByRole('main')).getByText('Te damos la bienvenida, Ana')).toBeInTheDocument()
+  })
+
+  it('desde instalar y avisos, Continuar lleva al paso del rostro (5 de 9)', async () => {
+    offered()
+    renderWizard(acceptedPrivacy())
+
+    expect(await heading('Instala Vigilia y activa los permisos')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuemax', '9'))
+    await userEvent.click(screen.getByRole('button', { name: 'Continuar' }))
+
+    expect(await heading('Reconocimiento en el acceso')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuetext', 'Paso 5 de 9: Reconocimiento en el acceso')
+    // "Ahora no" sigue con vehículos.
+    await userEvent.click(screen.getByRole('button', { name: 'Ahora no' }))
+    expect(await heading(/vehículos/i)).toBeInTheDocument()
+  })
+
+  it('con la función apagada o sin estado siguen siendo 8 pasos', async () => {
+    offered({ enabled: false })
+    renderWizard(makeSessionUser())
+
+    expect(await heading('Te damos la bienvenida, Ana')).toBeInTheDocument()
+    await waitFor(() => expect(vi.mocked(api.get)).toHaveBeenCalled())
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuetext', 'Paso 1 de 8: Bienvenida')
+  })
+
+  it('si quedó guardado el paso del rostro y se ofrece, retoma ahí', async () => {
+    offered()
+    window.localStorage.setItem(onboardingStorageKey(ME_ID), JSON.stringify({ step: 'face' }))
+    renderWizard(acceptedPrivacy())
+
+    expect(await heading('Reconocimiento en el acceso')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '5')
+  })
+
+  it('si quedó guardado el paso del rostro y ya no se ofrece, cae en el siguiente paso válido (vehículos)', async () => {
+    offered({ enabled: false })
+    window.localStorage.setItem(onboardingStorageKey(ME_ID), JSON.stringify({ step: 'face' }))
+    renderWizard(acceptedPrivacy())
+
+    expect(await heading(/vehículos/i)).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuemax', '8')
+    // Con la función apagada se sigue en el siguiente paso, pero lo guardado se conserva hasta que la persona avance.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(loadOnboardingStep(ME_ID)).toBe('face')
+    await userEvent.click(screen.getByRole('button', { name: 'Ahora no' }))
+    await waitFor(() => expect(loadOnboardingStep(ME_ID)).toBe('household'))
+  })
+
+  it('si quedó guardado el paso del rostro y el estado falla, cae en vehículos pero conserva `face` guardado hasta que la persona avance', async () => {
+    vi.mocked(api.get).mockRejectedValue(new Error('sin conexión'))
+    window.localStorage.setItem(onboardingStorageKey(ME_ID), JSON.stringify({ step: 'face' }))
+    renderWizard(acceptedPrivacy())
+
+    expect(await heading(/vehículos/i)).toBeInTheDocument()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(loadOnboardingStep(ME_ID)).toBe('face')
+
+    // Al avanzar por su cuenta, el guardado sigue a la persona.
+    await userEvent.click(screen.getByRole('button', { name: 'Ahora no' }))
+    await waitFor(() => expect(loadOnboardingStep(ME_ID)).toBe('household'))
+  })
+
+  it('mientras el estado carga muestra "Retomando donde quedaste…" y no sobrescribe lo guardado', async () => {
+    vi.mocked(api.get).mockReturnValue(new Promise(() => undefined))
+    window.localStorage.setItem(onboardingStorageKey(ME_ID), JSON.stringify({ step: 'face' }))
+    renderWizard(acceptedPrivacy())
+
+    expect(await screen.findByText('Retomando donde quedaste…')).toBeInTheDocument()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(loadOnboardingStep(ME_ID)).toBe('face')
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+  })
+
+  it('con el estado resuelto el aviso "Retomando…" desaparece: ofrecido va al paso, con error o apagado sigue en vehículos', async () => {
+    offered()
+    window.localStorage.setItem(onboardingStorageKey(ME_ID), JSON.stringify({ step: 'face' }))
+    const first = renderWizard(acceptedPrivacy())
+    expect(await heading('Reconocimiento en el acceso')).toBeInTheDocument()
+    expect(screen.queryByText('Retomando donde quedaste…')).not.toBeInTheDocument()
+    first.unmount()
+
+    vi.mocked(api.get).mockRejectedValue(new Error('sin conexión'))
+    renderWizard(acceptedPrivacy())
+    expect(await heading(/vehículos/i)).toBeInTheDocument()
+    expect(screen.queryByText('Retomando donde quedaste…')).not.toBeInTheDocument()
   })
 })

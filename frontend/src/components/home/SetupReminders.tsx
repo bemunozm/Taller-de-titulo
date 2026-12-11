@@ -1,5 +1,5 @@
 import type { ComponentType, SVGProps } from 'react'
-import { BellAlertIcon, PhoneIcon, TruckIcon, UserPlusIcon } from '@heroicons/react/24/outline'
+import { BellAlertIcon, PhoneIcon, TruckIcon, UserPlusIcon, ViewfinderCircleIcon } from '@heroicons/react/24/outline'
 import { ChevronRightIcon } from '@heroicons/react/16/solid'
 import { Link } from 'react-router-dom'
 import type { OnboardingReminder, OnboardingReminderId } from '@/helpers/onboarding'
@@ -13,6 +13,9 @@ const ICONS: Record<OnboardingReminderId, Icon> = {
   household: UserPlusIcon,
   phone: PhoneIcon,
   device: BellAlertIcon,
+  face: ViewfinderCircleIcon,
+  'face-finish': ViewfinderCircleIcon,
+  'face-review': ViewfinderCircleIcon,
 }
 
 interface SetupRemindersProps {

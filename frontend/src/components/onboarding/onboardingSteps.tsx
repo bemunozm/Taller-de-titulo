@@ -3,6 +3,7 @@ import type { OnboardingStepId } from '@/helpers/onboarding'
 import type { OnboardingStepScreenProps } from '@/components/onboarding/onboardingStepProps'
 import { DeviceStep } from '@/components/onboarding/steps/DeviceStep'
 import { DoneStep } from '@/components/onboarding/steps/DoneStep'
+import { FaceStep } from '@/components/onboarding/steps/FaceStep'
 import { HouseholdStep } from '@/components/onboarding/steps/HouseholdStep'
 import { PrivacyStep } from '@/components/onboarding/steps/PrivacyStep'
 import { ProfileStep } from '@/components/onboarding/steps/ProfileStep'
@@ -19,6 +20,7 @@ export const ONBOARDING_SCREENS: Record<OnboardingStepId, ComponentType<Onboardi
   profile: ProfileStep,
   privacy: PrivacyStep,
   device: DeviceStep,
+  face: FaceStep,
   vehicles: VehiclesStep,
   household: HouseholdStep,
   visits: VisitsStep,

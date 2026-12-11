@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
+import { makeBiometricState } from '@/test/biometricsFixtures'
 import {
   ONBOARDING_STEPS,
+  buildOnboardingSteps,
+  indexOfStep,
   clearOnboardingStep,
   computeOnboardingReminders,
   currentPrivacyVersion,
@@ -36,8 +39,8 @@ describe('hasAcceptedCurrentPrivacy', () => {
   })
 
   it('con la versión del servidor manda ella: una versión nueva pide aceptar de nuevo', () => {
-    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: '5.0', currentPrivacyPolicyVersion: '5.0' })).toBe(true)
-    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION, currentPrivacyPolicyVersion: '5.0' })).toBe(false)
+    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: '6.0', currentPrivacyPolicyVersion: '6.0' })).toBe(true)
+    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION, currentPrivacyPolicyVersion: '6.0' })).toBe(false)
   })
 })
 
@@ -191,5 +194,50 @@ describe('recordatorios descartados', () => {
     } as unknown as Storage
     expect(() => dismissReminder('u1', 'phone', broken)).not.toThrow()
     expect(isReminderDismissed('u1', 'phone', broken)).toBe(false)
+  })
+})
+
+describe('buildOnboardingSteps', () => {
+  const ids = (steps: readonly OnboardingStepDefinition[]) => steps.map((step) => step.id as string)
+
+  it('sin estado (carga o error), con la función apagada o sin ser elegible, son los 8 pasos de siempre', () => {
+    expect(buildOnboardingSteps(undefined)).toBe(ONBOARDING_STEPS)
+    expect(buildOnboardingSteps(null)).toBe(ONBOARDING_STEPS)
+    expect(buildOnboardingSteps(makeBiometricState({ enabled: false }))).toBe(ONBOARDING_STEPS)
+    expect(buildOnboardingSteps(makeBiometricState({ eligible: false, ineligibleReason: 'underage' }))).toBe(ONBOARDING_STEPS)
+    expect(ONBOARDING_STEPS).toHaveLength(8)
+  })
+
+  it('con el registro ofrecido suma "Reconocimiento en el acceso" justo después de instalar y avisos', () => {
+    const steps = buildOnboardingSteps(makeBiometricState())
+    expect(steps).toHaveLength(9)
+    expect(ids(steps)).toEqual(['welcome', 'profile', 'privacy', 'device', 'face', 'vehicles', 'household', 'visits', 'done'])
+    expect(steps.find((step) => step.id === 'face')?.optional).toBe(true)
+  })
+
+  it('instalar y avisos sigue justo después de privacidad', () => {
+    const steps = buildOnboardingSteps(makeBiometricState())
+    expect(steps.findIndex((step) => step.id === 'device')).toBe(steps.findIndex((step) => step.id === 'privacy') + 1)
+  })
+})
+
+describe('reanudación con el paso del rostro', () => {
+  const withFace = buildOnboardingSteps(makeBiometricState())
+
+  it('retoma en el paso guardado cuando se ofrece', () => {
+    expect(resolveInitialStepIndex({ steps: withFace, stored: 'face', privacyAccepted: true })).toBe(4)
+  })
+
+  it('si quedó guardado face y ya no se ofrece, cae en el siguiente paso válido', () => {
+    expect(resolveInitialStepIndex({ stored: 'face', privacyAccepted: true })).toBe(indexOf('vehicles'))
+    expect(indexOfStep(ONBOARDING_STEPS, 'face')).toBe(indexOf('vehicles'))
+  })
+
+  it('sin política aceptada no pasa de privacidad aunque quede guardado face', () => {
+    expect(resolveInitialStepIndex({ steps: withFace, stored: 'face', privacyAccepted: false })).toBe(2)
+  })
+
+  it('un paso guardado desconocido no existe', () => {
+    expect(indexOfStep(withFace, 'nada' as never)).toBe(-1)
   })
 })
