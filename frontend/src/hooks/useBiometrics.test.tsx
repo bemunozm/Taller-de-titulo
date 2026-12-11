@@ -17,7 +17,7 @@ function setup() {
   return { client, wrapper }
 }
 
-const CONSENT = { grantedAt: '2026-12-10T09:00:00Z', textVersion: '1.0', current: true }
+const CONSENT = { grantedAt: '2026-12-10T09:00:00Z', textVersion: '1.1', current: true }
 
 beforeEach(() => vi.clearAllMocks())
 
@@ -28,7 +28,7 @@ describe('useBiometricState', () => {
 
     const { result } = renderHook(() => useBiometricState(), { wrapper })
 
-    await waitFor(() => expect(result.current.data?.consentTextVersion).toBe('1.0'))
+    await waitFor(() => expect(result.current.data?.consentTextVersion).toBe('1.1'))
     expect(client.getQueryData(BIOMETRIC_STATE_KEY)).toBe(result.current.data)
     expect(BIOMETRIC_STATE_KEY[0]).toBe('biometrics')
   })
@@ -56,10 +56,10 @@ describe('useBiometricMutations', () => {
     const { result } = renderHook(() => useBiometricMutations(), { wrapper })
 
     await act(async () => {
-      await result.current.grantConsent.mutateAsync({ textVersion: '1.0', adultDeclared: true })
+      await result.current.grantConsent.mutateAsync({ textVersion: '1.1', adultDeclared: true })
     })
-    expect(apiMock.post.mock.calls[0]).toEqual(['/biometrics/me/consent', { textVersion: '1.0', adultDeclared: true }])
-    expect(client.getQueryData(BIOMETRIC_STATE_KEY)).toMatchObject({ consent: { textVersion: '1.0', current: true } })
+    expect(apiMock.post.mock.calls[0]).toEqual(['/biometrics/me/consent', { textVersion: '1.1', adultDeclared: true }])
+    expect(client.getQueryData(BIOMETRIC_STATE_KEY)).toMatchObject({ consent: { textVersion: '1.1', current: true } })
 
     await act(async () => {
       await result.current.revokeConsent.mutateAsync()
@@ -102,7 +102,7 @@ describe('useBiometricMutations', () => {
     const { result } = renderHook(() => useBiometricMutations(), { wrapper })
 
     await act(async () => {
-      await expect(result.current.grantConsent.mutateAsync({ textVersion: '1.0', adultDeclared: true })).rejects.toBeInstanceOf(Error)
+      await expect(result.current.grantConsent.mutateAsync({ textVersion: '1.1', adultDeclared: true })).rejects.toBeInstanceOf(Error)
     })
 
     expect(client.getQueryData(BIOMETRIC_STATE_KEY)).toBe('previo')

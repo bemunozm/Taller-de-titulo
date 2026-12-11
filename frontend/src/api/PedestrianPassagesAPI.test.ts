@@ -145,6 +145,13 @@ describe('updateCameraGuardianPassageLine', () => {
     expect(apiMock.patch).not.toHaveBeenCalled()
   })
 
+  it('409 (función de rostro apagada) y 403 sin mensaje del servidor tienen texto legible', async () => {
+    apiMock.patch.mockRejectedValueOnce(httpError(409, {}))
+    await expect(updateCameraGuardianFace(ID, 'shadow')).rejects.toMatchObject({ status: 409, message: expect.stringContaining('apagada') })
+    apiMock.patch.mockRejectedValueOnce(httpError(403, {}))
+    await expect(updateCameraGuardianFace(ID, 'shadow')).rejects.toMatchObject({ status: 403, message: expect.stringContaining('permiso') })
+  })
+
   it('propaga el mensaje del backend', async () => {
     apiMock.patch.mockRejectedValue(httpError(403, { message: 'Sin permiso' }))
 
@@ -175,7 +182,7 @@ describe('pasos peatonales con rostro', () => {
 })
 
 describe('updateCameraGuardianFace', () => {
-  it.each(['bestshot', 'off'] as const)('PATCH /cameras/:id/guardian-face con { faceMode: %s }', async (mode) => {
+  it.each(['bestshot', 'off', 'shadow'] as const)('PATCH /cameras/:id/guardian-face con { faceMode: %s }', async (mode) => {
     apiMock.patch.mockResolvedValue({ data: { id: ID, guardianFaceMode: mode } })
 
     await expect(updateCameraGuardianFace(ID, mode)).resolves.toBe(mode)

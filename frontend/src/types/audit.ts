@@ -95,6 +95,7 @@ export const AuditAction = {
   FACE_ENROLL: 'FACE_ENROLL',
   FACE_DELETE: 'FACE_DELETE',
   FACE_ENROLL_REJECTED_BURST: 'FACE_ENROLL_REJECTED_BURST',
+  FACE_IDENTIFICATION_REVIEW: 'FACE_IDENTIFICATION_REVIEW',
 } as const
 
 export type AuditAction = (typeof AuditAction)[keyof typeof AuditAction]
@@ -164,6 +165,7 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   FACE_ENROLL: 'Registro de rostro',
   FACE_DELETE: 'Borrado de toma de rostro',
   FACE_ENROLL_REJECTED_BURST: 'Muchos intentos rechazados al registrar el rostro',
+  FACE_IDENTIFICATION_REVIEW: 'Revisión de identificación facial',
 }
 
 function isAuditModule(value: string): value is AuditModule {
@@ -238,6 +240,7 @@ export const EMITTED_AUDIT_ACTIONS: ReadonlyArray<AuditAction> = [
   AuditAction.FACE_ENROLL,
   AuditAction.FACE_DELETE,
   AuditAction.FACE_ENROLL_REJECTED_BURST,
+  AuditAction.FACE_IDENTIFICATION_REVIEW,
 ]
 
 /** Agrupaciones del listado (`GET /audit?kind=`). */
