@@ -36,6 +36,12 @@ export interface RateLimitPolicy {
  *    (`MediamtxCallerGuard`), el secreto del callback (validado antes de tocar
  *    la BD) y el límite por usuario de `streams-whep`. Va holgado (3000/min)
  *    para que un usuario no pueda agotarlo y dejar sin video a los demás.
+ *    El límite no se cambió (sigue en 3000/min). Con WORKERS_READ_FROM_MEDIAMTX
+ *    los workers lpr suman 2 llamadas por
+ *    conexión RTSP (el intento sin credenciales y el real): ~30 lectores
+ *    reconectando cada 2 s serían ~1800/min, aún bajo el tope; un lazo de
+ *    reconexión más agresivo sí lo agotaría (vigilar si cambia el backoff
+ *    de lpr).
  *  - `streams-whep`: negociación WHEP desde la web (`POST /streams/whep`, por
  *    usuario; cada una dispara un callback de `mediamtx-auth`). 120 por minuto
  *    cubre un panel de ~15 cámaras que se pausan, reanudan y reintentan (3

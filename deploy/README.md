@@ -15,6 +15,7 @@ backend --> mediamtx:9997 / :8889  (Control API + WHEP, private, shared-secret a
 mediamtx --> backend:3000/api/v1/internal/mediamtx/auth   (auth hook, source IP 172.30.0.10)
 backend --> lpr:8000               (manager, WORKER_MANAGER_SECRET)
 lpr --> backend:3000/api/v1        (service API key)
+lpr --> mediamtx:8554              (RTSP read, user vigilia-vision; only with WORKERS_READ_FROM_MEDIAMTX=true)
 browsers <--UDP 8189--> mediamtx   (WebRTC media, published on the host)
 ESP32 modules --Tailscale--> host:3000 (backend)
 ```
@@ -30,6 +31,7 @@ private `vigilia` bridge (172.30.0.0/24), so service names keep resolving.
 | 3000/tcp (backend) | yes | ESP32 gate modules reach the backend over Tailscale. The Hetzner firewall must block it from the internet; public traffic uses Traefik. |
 | 8189/udp (mediamtx) | yes | WebRTC ICE media to browsers. Open it in the Hetzner firewall. |
 | 8889, 9997 (mediamtx) | no | WHEP signaling and Control API: only the backend uses them. |
+| 8554/tcp (mediamtx) | no | RTSP for the vision workers (`lpr`) only, over the private network. Never publish it. |
 | 5432, 8000, 80 | no | postgres, LPR manager and nginx are reached only through the private network / Traefik. |
 
 `MEDIAMTX_AUTH_ALLOWED_IPS=172.30.0.10` is the fixed IP of `mediamtx`; the
@@ -57,6 +59,58 @@ backend only accepts the auth hook from that socket address.
    Put it in `LPR_SERVICE_API_KEY` and redeploy `lpr` only.
 5. Register cameras from the UI: the backend creates the MediaMTX paths through
    the Control API and notifies the LPR manager.
+
+## Vision workers reading from MediaMTX
+
+By default each `lpr` worker pulls every camera straight from the relay, so an HD
+camera is uploaded two or three times (Guardian, plate HD, plate substream).
+With `WORKERS_READ_FROM_MEDIAMTX=true` the workers read from this stack's MediaMTX,
+which already pulls each path from the relay once and shares it among readers.
+
+Variables (backend; the compose already wires them):
+
+| Variable | Meaning |
+|----------|---------|
+| `WORKERS_READ_FROM_MEDIAMTX` | `true` / `false` (default `false`). Also passed to `lpr`, informational: changing it recreates that container. |
+| `MEDIAMTX_VISION_SECRET` | Password of the read-only RTSP user `vigilia-vision`. >= 32 chars, only `[A-Za-z0-9_-]` (it travels inside an RTSP URL; any other character makes the backend refuse to start), different from `MEDIAMTX_AUTH_SECRET`. Required when the switch is `true` (the backend refuses to start without it). |
+| `MEDIAMTX_VISION_ALLOWED_IPS` | IPs from which MediaMTX may report a vision read. Set in the compose to `172.30.0.20`, the **fixed IP of the `lpr` container**: if you change one, change the other. Required when the switch is `true`; in production it cannot contain loopback or `MEDIAMTX_AUTH_ALLOWED_IPS` (MediaMTX's own IP). |
+| `MEDIAMTX_RTSP_URL` | Where workers reach MediaMTX: `rtsp://mediamtx:8554` (fixed in the compose; `rtsp://host[:port]`, no credentials or path). |
+
+How it works: the backend gives the workers `rtsp://vigilia-vision:<password>@mediamtx:8554/<mount>`
+(never the camera/relay URL) and, for LPR cameras whose source ends in `-hd`, a
+companion path `<mount>__sub` (the substream) that it registers in MediaMTX. The
+password is **per camera and path**: `HMAC-SHA256(MEDIAMTX_VISION_SECRET, "<cameraId>:<path>")` in hex (the camera id is a UUID that is never recycled, unlike mounts). The master
+secret never leaves the backend, so a leaked URL (or the one a condominium admin can
+read through a service API key) opens only its own path. The MediaMTX auth hook allows that
+user only to **read** over **rtsp**, only from the `lpr` container IP, only the path whose
+HMAC it presents, and only for active cameras (and the `__sub` of those with LPR);
+everything else is denied. Camera source URLs that point at MediaMTX itself (user
+`vigilia-vision`, or the `MEDIAMTX_RTSP_URL` host:port while the switch is on) are rejected
+when saving.
+
+Turn on:
+
+1. Generate the secret (`openssl rand -hex 32`) and set `MEDIAMTX_VISION_SECRET`
+   in Dokploy's environment. `CAMERAS_REGISTER_IN_MEDIAMTX` must be `true` (the compose
+   default); with the switch on, the backend refuses to start otherwise.
+2. Make sure the running MediaMTX has the new `mediamtx.yml` (`rtsp: yes`,
+   `rtspTransports: [tcp]`): redeploy so the `mediamtx` container restarts.
+3. Set `WORKERS_READ_FROM_MEDIAMTX=true` and redeploy. `backend` and `lpr` are
+   recreated; on startup the backend registers the `__sub` paths and `lpr`
+   reconciles every camera with the new URLs.
+4. Check: the backend log has no startup error; `docker compose logs mediamtx`
+   shows RTSP readers (`vigilia-vision`) on the camera paths and ONE session per
+   source path; relay egress (Tailscale) drops to one stream per camera.
+
+Roll back: set `WORKERS_READ_FROM_MEDIAMTX=false` (the secret can stay) and
+redeploy. The workers get the camera URLs again and the hook denies the vision
+user at once. Restart `mediamtx` as well to clear the leftover `__sub` paths
+(they live in memory only and are harmless: nobody can read them).
+
+Operational notes: while the switch is on, MediaMTX is a single point of failure for
+vision (if it restarts, the workers reconnect by themselves and the backend
+re-registers the paths within ~30 s). Each RTSP connection makes two calls to the
+auth hook; they share the `mediamtx-auth` rate limit (3000/min) with WHEP.
 
 ## Operations notes
 

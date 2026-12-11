@@ -37,6 +37,33 @@ def test_los_timeouts_van_como_parametros_de_open(stream_settings, monkeypatch):
     )]
 
 
+def test_open_capture_fija_tcp_de_forma_determinista(stream_settings, monkeypatch):
+    """Antes de abrir, OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp (el MediaMTX central solo sirve TCP)."""
+    monkeypatch.delenv('OPENCV_FFMPEG_CAPTURE_OPTIONS', raising=False)
+    seen = []
+
+    class FakeCapture:
+        def open(self, url, backend, params):
+            seen.append(capture.os.environ.get('OPENCV_FFMPEG_CAPTURE_OPTIONS'))
+            return True
+
+    monkeypatch.setattr(capture.cv2, 'VideoCapture', FakeCapture)
+    capture.open_capture('rtsp://relay.test/acceso-hd')
+    assert seen == ['rtsp_transport;tcp']
+
+
+def test_open_capture_respeta_las_opciones_del_operador(stream_settings, monkeypatch):
+    monkeypatch.setenv('OPENCV_FFMPEG_CAPTURE_OPTIONS', 'rtsp_transport;udp')
+
+    class FakeCapture:
+        def open(self, url, backend, params):
+            return True
+
+    monkeypatch.setattr(capture.cv2, 'VideoCapture', FakeCapture)
+    capture.open_capture('rtsp://relay.test/acceso-hd')
+    assert capture.os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] == 'rtsp_transport;udp'
+
+
 @pytest.mark.parametrize(
     ('failures', 'read_seconds', 'since_frame', 'expected'),
     [

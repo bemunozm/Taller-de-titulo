@@ -391,9 +391,10 @@ def worker_module(monkeypatch):
     return importlib.import_module('lpr.processor.worker')
 
 
-def make_worker(worker_module, tmp_path, url):
+def make_worker(worker_module, tmp_path, url, sub_url=None):
     cfg = WorkerConfig(camera_id='6f1c2a40-0000-4000-8000-000000000001', backend_url='http://b.test/api/v1/d',
-                       detections_dir=str(tmp_path), sample_fps=8.0, poll_interval=0.125, rtsp_url=url)
+                       detections_dir=str(tmp_path), sample_fps=8.0, poll_interval=0.125, rtsp_url=url,
+                       sub_rtsp_url=sub_url)
     return worker_module.LprWorker(cfg, lambda _f, _c: [], SimpleNamespace())
 
 
@@ -420,6 +421,55 @@ def test_worker_reposo_sin_sufijo_hd_cae_al_bucle_normal(worker_module, tmp_path
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton')
     assert w._rest_substream_url() is None
     w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_prefiere_el_sub_stream_explicito(worker_module, tmp_path, rest_env):
+    """Con los workers leyendo del MediaMTX central la URL principal ya no termina en "-hd":
+    el backend manda el sub explicito y manda sobre la derivacion."""
+    w = make_worker(worker_module, tmp_path, 'rtsp://u:p@mediamtx:8554/porton',
+                    sub_url='rtsp://u:p@mediamtx:8554/porton__sub')
+    assert w._rest_substream_url() == 'rtsp://u:p@mediamtx:8554/porton__sub'
+    w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_explicito_gana_incluso_si_la_url_si_es_derivable(worker_module, tmp_path, rest_env):
+    w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd', sub_url='rtsp://otro:8554/sub')
+    assert w._rest_substream_url() == 'rtsp://otro:8554/sub'
+    w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_sin_sub_explicito_sigue_derivando(worker_module, tmp_path, rest_env):
+    w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd', sub_url=None)
+    assert w._rest_substream_url() == 'rtsp://relay:8554/porton'
+    w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_explicito_sin_pyav_cae_al_bucle_normal(worker_module, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, 'LPR_REST_MODE', True)
+    monkeypatch.setattr('lpr.utils.stream_reader.av_available', lambda: False)
+    w = make_worker(worker_module, tmp_path, 'rtsp://m/porton', sub_url='rtsp://m/porton__sub')
+    assert w._rest_substream_url() is None
+    w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_apagado_ignora_el_sub_explicito(worker_module, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, 'LPR_REST_MODE', False)
+    w = make_worker(worker_module, tmp_path, 'rtsp://m/porton', sub_url='rtsp://m/porton__sub')
+    assert w._rest_substream_url() is None
+    w.executor.shutdown(wait=False)
+
+
+def test_config_del_worker_no_filtra_las_urls_en_el_repr():
+    cfg = WorkerConfig(camera_id='cam', rtsp_url='rtsp://u:clave@m/porton', sub_rtsp_url='rtsp://u:clave@m/porton__sub')
+    assert 'clave' not in repr(cfg) and 'clave' not in str(cfg)
+
+
+def test_build_worker_config_lleva_el_sub_stream():
+    from lpr.settings import build_worker_config
+    cfg = build_worker_config('rtsp://m/porton', 'cam-1', None, None, sub_rtsp_url='rtsp://m/porton__sub')
+    assert cfg.sub_rtsp_url == 'rtsp://m/porton__sub'
+    assert build_worker_config('rtsp://m/porton', 'cam-1', None, None).sub_rtsp_url is None
+    assert build_worker_config('rtsp://m/porton', 'cam-1', None, None, sub_rtsp_url='').sub_rtsp_url is None
 
 
 def test_worker_reposo_sin_pyav_cae_al_bucle_normal(worker_module, tmp_path, monkeypatch):

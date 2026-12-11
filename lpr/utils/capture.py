@@ -14,6 +14,7 @@ helper viviera en `cli.py`, `processor/worker.py` tendría que importar
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Optional
 
@@ -43,10 +44,26 @@ def capture_open_params() -> list[int]:
     ]
 
 
+# Transporte RTSP de las lecturas cv2/FFmpeg. Con los workers leyendo del MediaMTX central
+# (`rtspTransports: [tcp]`), FFmpeg intentaria UDP primero y recien despues de un SETUP
+# rechazado caeria a TCP: se fija TCP de entrada. `setdefault`: un valor ya presente en el
+# entorno (un operador que quiere otras opciones) manda.
+CAPTURE_OPTIONS_ENV = 'OPENCV_FFMPEG_CAPTURE_OPTIONS'
+CAPTURE_OPTIONS_TCP = 'rtsp_transport;tcp'
+
+
+def ensure_tcp_transport() -> None:
+    """Fija `OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp` si nadie lo definio. OpenCV
+    lo lee en cada `open()`, asi que basta con hacerlo antes de abrir."""
+    os.environ.setdefault(CAPTURE_OPTIONS_ENV, CAPTURE_OPTIONS_TCP)
+
+
 def open_capture(rtsp_url: str) -> 'cv2.VideoCapture':
     """Abre un `VideoCapture` FFmpeg con timeouts de apertura/lectura (ver
     `capture_open_params`): sin ellos, un stream caído o congelado deja
-    `cap.read()` bloqueado 30 s por intento."""
+    `cap.read()` bloqueado 30 s por intento. El transporte RTSP es TCP, de forma
+    determinista (ver `ensure_tcp_transport`)."""
+    ensure_tcp_transport()
     cap = cv2.VideoCapture()
     cap.open(rtsp_url, cv2.CAP_FFMPEG, capture_open_params())
     return cap

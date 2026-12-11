@@ -30,6 +30,8 @@ ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 ARG YOLO11N_URL=https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt
 ARG YOLO11N_SHA256=0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1
 
+# OPENCV_FFMPEG_CAPTURE_OPTIONS: RTSP por TCP de forma determinista en las lecturas cv2 (el
+# MediaMTX central solo sirve TCP). `lpr/utils/capture.py` lo fija tambien con setdefault.
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -40,7 +42,8 @@ ENV PYTHONUNBUFFERED=1 \
     XDG_CACHE_HOME=/opt/vigilia/cache \
     YOLO_AUTOINSTALL=False \
     WORKER_MANAGER_HOST=0.0.0.0 \
-    WORKER_MANAGER_PORT=8000
+    WORKER_MANAGER_PORT=8000 \
+    OPENCV_FFMPEG_CAPTURE_OPTIONS="rtsp_transport;tcp"
 
 # libgomp1: OpenMP de torch/onnxruntime. libglib2.0-0: OpenCV. tini: PID 1 que
 # reenvía SIGTERM al manager (apaga los procesos por modo y libera pendientes) y
