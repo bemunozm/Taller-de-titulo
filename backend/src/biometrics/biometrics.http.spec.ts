@@ -64,6 +64,12 @@ const ACTORS: Record<string, TestActor> = {
     permissions: ['visits.read'],
     tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
   },
+  // Sin condominio en la sesión: ve todos y debe indicar cuál al revocar.
+  superAdmin: {
+    id: 'super-1',
+    permissions: ['biometrics.manage'],
+    tenantContext: { organizationId: null, isSuperAdmin: true },
+  },
   otherOrg: {
     id: 'resident-9',
     permissions: ['biometrics.manage-own'],
@@ -850,6 +856,7 @@ describe('Rutas de /biometrics (enrolamiento facial)', () => {
         expect.objectContaining({ userId: 'admin-1', organizationId: ORG_A }),
         TARGET_USER,
         'Lo pidió por correo',
+        undefined,
       );
       expect((auditLog.mock.calls as unknown[][])[0][0]).toMatchObject({
         module: AuditModule.BIOMETRICS,
@@ -881,13 +888,99 @@ describe('Rutas de /biometrics (enrolamiento facial)', () => {
       expect(
         (
           await call('delete', `/users/${TARGET_USER}/consent`, 'admin', {
-            organizationId: ORG_B,
+            campoAjeno: 'x',
           })
         ).status,
       ).toBe(400);
       expect(
         (await call('delete', '/users/no-es-uuid/consent', 'admin')).status,
       ).toBe(400);
+    });
+
+    describe('organizationId del super-administrador (query o body, UUID)', () => {
+      const path = `/users/${TARGET_USER}/consent`;
+
+      it('por query: llega al servicio como cuarto argumento', async () => {
+        const response = await call(
+          'delete',
+          `${path}?organizationId=${ORG_B}`,
+          'superAdmin',
+        );
+        expect(response.status).toBe(200);
+        expect(service.revokeForAdmin).toHaveBeenCalledWith(
+          expect.objectContaining({ isSuperAdmin: true, organizationId: null }),
+          TARGET_USER,
+          undefined,
+          ORG_B,
+        );
+      });
+
+      it('por body: llega al servicio como cuarto argumento', async () => {
+        const response = await call('delete', path, 'superAdmin', {
+          reason: 'por escrito',
+          organizationId: ORG_B,
+        });
+        expect(response.status).toBe(200);
+        expect(service.revokeForAdmin).toHaveBeenCalledWith(
+          expect.objectContaining({ isSuperAdmin: true }),
+          TARGET_USER,
+          'por escrito',
+          ORG_B,
+        );
+      });
+
+      it('query y body que coinciden (sin distinguir mayúsculas) pasan; si difieren: 400', async () => {
+        expect(
+          (
+            await call(
+              'delete',
+              `${path}?organizationId=${ORG_B.toUpperCase()}`,
+              'superAdmin',
+              { organizationId: ORG_B },
+            )
+          ).status,
+        ).toBe(200);
+        service.revokeForAdmin.mockClear();
+        expect(
+          (
+            await call(
+              'delete',
+              `${path}?organizationId=${ORG_A}`,
+              'superAdmin',
+              { organizationId: ORG_B },
+            )
+          ).status,
+        ).toBe(400);
+        expect(service.revokeForAdmin).not.toHaveBeenCalled();
+      });
+
+      it.each(['no-es-uuid', '123', ''])(
+        'organizationId=%p no es un UUID: 400 y no se llama al servicio',
+        async (value) => {
+          const response = await call(
+            'delete',
+            `${path}?organizationId=${value}`,
+            'superAdmin',
+          );
+          expect(response.status).toBe(400);
+          expect(service.revokeForAdmin).not.toHaveBeenCalled();
+        },
+      );
+
+      it('el administrador de condominio puede mandarlo: el servicio lo ignora y usa el de la sesión', async () => {
+        const response = await call(
+          'delete',
+          `${path}?organizationId=${ORG_B}`,
+          'admin',
+        );
+        expect(response.status).toBe(200);
+        expect(service.revokeForAdmin).toHaveBeenCalledWith(
+          expect.objectContaining({ organizationId: ORG_A }),
+          TARGET_USER,
+          undefined,
+          ORG_B,
+        );
+      });
     });
 
     it('una persona de otro condominio: 404 (lo decide el servicio) y no se audita como éxito', async () => {

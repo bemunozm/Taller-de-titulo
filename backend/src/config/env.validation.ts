@@ -424,9 +424,28 @@ export const RETENTION_PERIODS = {
   // Biometría (rostro): se revoca y purga a quien no registra actividad hace
   // más de este plazo (ver `RetentionRepository.findInactiveBiometricConsents`).
   RETENTION_BIOMETRICS_INACTIVE_DAYS: { defaultDays: 365, maxDays: 1825 },
-} as const satisfies Record<string, { defaultDays: number; maxDays: number }>;
+  // Biometría: evidencia del consentimiento (IP y user-agent) de un
+  // consentimiento YA REVOCADO; se conserva este plazo desde `revokedAt` y
+  // después se anula (la fila y el hash del texto se quedan). 0 = se anula al
+  // revocar. Un consentimiento vigente nunca se toca.
+  RETENTION_BIOMETRIC_EVIDENCE_DAYS: {
+    defaultDays: 365,
+    maxDays: 1825,
+    minDays: 0,
+  },
+} as const satisfies Record<
+  string,
+  { defaultDays: number; maxDays: number; minDays?: number }
+>;
 
 export type RetentionPeriodName = keyof typeof RETENTION_PERIODS;
+
+/** Plazo mínimo de un período (1 salvo que admita 0, como la evidencia biométrica). */
+function retentionMinDays(name: RetentionPeriodName): number {
+  const entry: { minDays?: number } & Record<string, unknown> =
+    RETENTION_PERIODS[name];
+  return entry.minDays ?? 1;
+}
 
 /**
  * Interpreta un plazo de retención (`RETENTION_*_DAYS`). Ausente o vacío ->
@@ -438,7 +457,14 @@ export function parseRetentionDays(
   raw: string | undefined,
 ): number {
   const { defaultDays, maxDays } = RETENTION_PERIODS[name];
-  return parseIntegerDuration(name, raw, defaultDays, maxDays, 'días');
+  return parseIntegerDuration(
+    name,
+    raw,
+    defaultDays,
+    maxDays,
+    'días',
+    retentionMinDays(name),
+  );
 }
 
 /**
@@ -1012,7 +1038,11 @@ function retentionPeriodFields(): Record<
 
 function optionalRetentionDays(name: RetentionPeriodName) {
   return optionalNonBlank(
-    integerDuration(RETENTION_PERIODS[name].maxDays, 'días'),
+    integerDuration(
+      RETENTION_PERIODS[name].maxDays,
+      'días',
+      retentionMinDays(name),
+    ),
   );
 }
 

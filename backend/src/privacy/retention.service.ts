@@ -258,6 +258,7 @@ export class RetentionService {
         run: (context) => this.sweepInactiveBiometrics(context),
       },
       setBased('faceEnrollmentsPurge'),
+      setBased('biometricConsentEvidence'),
       setBased('pendingActions'),
       setBased('auditLogs'),
       {

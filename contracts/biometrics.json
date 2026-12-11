@@ -6,6 +6,7 @@
     "minPoses": 3,
     "maxEnrollments": 8,
     "consentTextVersion": "1.0",
+    "consentTextNote": "El texto de 1.0 se corrigio (donde se revoca, que mide la caducidad, que hoy el rostro solo se registra, constancia que se guarda) SIN subir la version porque nadie la habia aceptado: la funcion nunca se encendio en ningun ambiente. Desde el primer despliegue con FACE_ENROLLMENT_ENABLED=true, todo cambio de texto exige version nueva.",
     "minAdultAge": 18,
     "upload": { "field": "file", "contentType": "image/jpeg (validado por firma de bytes FF D8 FF, no por el mimetype declarado)", "maxBytes": 2097152, "poseField": "pose" },
     "embedding": { "dimensions": 512, "dtype": "float32 little-endian", "bytes": 2048, "norm": "~1 (tolerancia 0,02)" },
@@ -58,7 +59,7 @@
     "grantConsent": {
       "method": "POST", "path": "/biometrics/me/consent", "permission": "biometrics.manage-own", "rateLimit": "biometrics-state",
       "body": { "textVersion": "string (obligatorio, debe ser la vigente)", "adultDeclared": "boolean (obligatorio true SIEMPRE)" },
-      "evidence": "Al otorgar se guardan textSha256 (hash del texto vigente), ageAtGrant (edad registrada, o null), ip (<= 64) y userAgent (<= 300). ip y userAgent se borran al anonimizar la cuenta o suprimir sus datos; nada de esto sale en las respuestas.",
+      "evidence": "Al otorgar se guardan textSha256 (hash del texto vigente), ageAtGrant (edad registrada, o null), ip (<= 64) y userAgent (<= 300). ip y userAgent se borran en el acto al anonimizar la cuenta o suprimir sus datos (erasure) y, tras cualquier otra revocacion, RETENTION_BIOMETRIC_EVIDENCE_DAYS despues de revokedAt; nada de esto sale en las respuestas del modulo (si en la exportacion de datos de la propia persona).",
       "scope": "El consentimiento es por persona Y condominio: aceptar o revocar en un condominio no toca el de otro.",
       "success": "201 + state",
       "errors": {
@@ -108,15 +109,17 @@
     "adminList": {
       "method": "GET", "path": "/biometrics/users", "permission": "biometrics.manage", "rateLimit": "biometrics-admin",
       "query": { "page": "int >= 1 (default 1)", "limit": "int 1..100 (default 25)" },
-      "response": "{ items: [{ userId, name, consentGrantedAt, activePoses: number, enrolled: boolean }], total, page, limit }. Solo personas con consentimiento vigente, acotado al condominio del actor (super-admin: todos). Sin imagenes ni vectores.",
+      "response": "{ items: [{ userId, name, organization: { id, name }, unit: { id, identifier } | null, family: { id, name } | null, consentGrantedAt, activePoses: number, enrolled: boolean }], total, page, limit }. Solo personas con consentimiento vigente, acotado al condominio del actor. El super-administrador (sin condominio en la sesion) ve TODOS los condominios y cada fila dice cual en `organization`. `unit` y `family` son la casa y el hogar de la persona EN ese condominio (null si no tiene familia o su familia no tiene unidad). Una sola consulta (sin N+1). Sin imagenes ni vectores.",
+      "rowShape": { "userId": "uuid", "name": "string", "organization": "{ id: uuid, name: string }", "unit": "{ id: uuid, identifier: string } | null", "family": "{ id: uuid, name: string } | null", "consentGrantedAt": "ISO 8601", "activePoses": "number", "enrolled": "boolean" },
       "audit": "module BIOMETRICS, action READ, entityType BiometricConsent (la consulta del listado queda registrada)"
     },
     "adminRevoke": {
       "method": "DELETE", "path": "/biometrics/users/:userId/consent", "permission": "biometrics.manage", "rateLimit": "biometrics-admin",
-      "body": { "reason": "string? (max 300; queda en la auditoria)" },
+      "query": { "organizationId": "uuid? (OBLIGATORIO para el super-administrador; se ignora para el administrador de condominio, que usa el de su sesion)" },
+      "body": { "reason": "string? (max 300; queda en la auditoria)", "organizationId": "uuid? (alternativa al query; si vienen los dos deben coincidir, si no 400)" },
       "success": "200 { userId, revoked: boolean, purgedEnrollments: number }",
-      "errors": { "404": "la persona no tiene biometria en el condominio del actor (no se revela si existe en otro)" },
-      "behaviour": "Revoca y purga a pedido de la persona EN EL CONDOMINIO del actor (revokeReason admin_on_request, revokedById = el administrador; el consentimiento de otro condominio no se toca; el super-administrador, sin condominio, alcanza todos). Idempotente. Funciona con el interruptor apagado.",
+      "errors": { "400": "el super-administrador no indico organizationId, organizationId no es un UUID, o query y body no coinciden", "404": "la persona no tiene biometria en ese condominio (no se revela si existe en otro)" },
+      "behaviour": "Revoca y purga a pedido de la persona EN UN SOLO CONDOMINIO (revokeReason admin_on_request, revokedById = el administrador; el consentimiento de otro condominio no se toca): el de la sesion del administrador de condominio, o el `organizationId` explicito del super-administrador. Idempotente. Funciona con el interruptor apagado.",
       "audit": "module BIOMETRICS, action CONSENT_REVOKE, entityType BiometricConsent, con el actor administrador"
     }
   },
@@ -141,6 +144,7 @@
       "FACE_ENROLLMENT_ENABLED": "boolean, default false. Interruptor global: apagado => GET /biometrics/me responde enabled:false y las escrituras (consentimiento y subida) 503; revocar y purgar siempre funcionan.",
       "WORKER_FACE_TIMEOUT_MS": "entero 1000..120000, default 30000. Timeout de POST /face/analyze (debe superar el presupuesto de la peticion del manager). El backend no sigue redirecciones ni usa proxy de entorno hacia el manager.",
       "FACE_ANALYSIS_MAX_CONCURRENT": "entero 1..32, default 2. Analisis de rostro simultaneos hacia el manager por proceso del backend; el resto recibe 429 FACE_BUSY.",
+      "RETENTION_BIOMETRIC_EVIDENCE_DAYS": "entero 0..1825, default 365. Dias que se conservan la IP y el user-agent (evidencia) de un consentimiento YA REVOCADO, contados desde revokedAt; despues se anulan en el barrido de retencion `biometricConsentEvidence` (conserva la fila, textVersion, textSha256, ageAtGrant, fechas y motivo). 0 = se anulan al revocar. Un consentimiento vigente nunca se toca; con revokeReason erasure se anulan en el acto. Opcional; es un dato personal: no corre con RETENTION_ENABLED=false.",
       "RETENTION_BIOMETRICS_INACTIVE_DAYS": "entero 1..1825, default 365. Dias sin actividad (sesion viva, nueva toma o consentimiento) tras los que se revoca (revokeReason inactive) y purga la biometria. No hay una columna fiable de ultimo acceso (better-auth borra las sesiones al vencer): sin sesion viva ni tomas nuevas el rostro caduca ese plazo despues de consentirlo.",
       "WORKER_MANAGER_URL": "ya existente: sin ella el analisis responde 503 FACE_UNAVAILABLE.",
       "WORKER_MANAGER_SECRET": "ya existente: Bearer del manager."
@@ -194,7 +198,7 @@
     "disableAccount": "UsersService.disable revoca el consentimiento (account_disabled) y purga las poses en la misma transaccion de la baja.",
     "anonymizeAccount": "UsersService.anonymizeDisabledUser lo repite (erasure, idempotente).",
     "erasureByRut": "POST /privacy/erasure por RUT revoca y purga las cuentas del condominio con ese RUT (erasure). La respuesta suma anonymized.biometricConsents y deleted.biometricPoses.",
-    "dataExport": "GET /auth/me/data-export (formatVersion 4) suma `biometrics: { consents: [{ textVersion, grantedAt, revokedAt, revokeReason }], enrollments: [{ pose, createdAt, quality }] }`. Sin vectores, imagenes ni claves.",
+    "dataExport": "GET /auth/me/data-export (formatVersion 5) suma `biometrics: { consents: [{ textVersion, grantedAt, revokedAt, revokeReason, ageAtGrant: number | null, adultDeclared: boolean, ip: string | null, userAgent: string | null }], enrollments: [{ pose, createdAt, quality }] }`. ip y userAgent son null una vez vencido su plazo (RETENTION_BIOMETRIC_EVIDENCE_DAYS) o suprimidos. Sin vectores, imagenes ni claves ni el hash del texto.",
     "textVersionChange": "Si cambia la version del texto, consent.current pasa a false y enrolled a false hasta que la persona acepte de nuevo; no se purga nada automaticamente. Al aceptar la version nueva las poses activas pasan al consentimiento nuevo."
   }
 }

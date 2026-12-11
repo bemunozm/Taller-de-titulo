@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { parseRetentionDays } from '../config/env.validation';
 import {
   requiredString,
   rowsOf,
@@ -7,6 +8,19 @@ import {
 } from '../privacy/sql-rows';
 import { faceEnrollmentPrefix } from '../storage/object-keys';
 import type { RevokeReason } from './biometrics.constants';
+
+/**
+ * Plazo (días) de conservación de la evidencia de un consentimiento revocado.
+ * Se lee del entorno en cada revocación (igual que `LPR_PASSAGE_WINDOW_SECONDS`
+ * en el repositorio de retención): `validateEnv` ya rechaza un valor inválido
+ * al arrancar y acá un valor inválido lanza (fail-closed).
+ */
+export function evidenceRetentionDays(): number {
+  return parseRetentionDays(
+    'RETENTION_BIOMETRIC_EVIDENCE_DAYS',
+    process.env.RETENTION_BIOMETRIC_EVIDENCE_DAYS,
+  );
+}
 
 /** Ejecuta una sentencia parametrizada (`manager.query` o `dataSource.query`). */
 export type SqlExecutor = (sql: string, params: unknown[]) => Promise<unknown>;
@@ -74,7 +88,10 @@ export async function lockBiometricConsents(
  *
  * Con motivo `erasure` también se borran la IP y el user-agent que quedaron
  * como evidencia en TODOS los consentimientos de la persona (el hash del
- * texto no es un dato personal y se conserva).
+ * texto no es un dato personal y se conserva). Con cualquier otro motivo la
+ * evidencia de lo revocado se conserva `RETENTION_BIOMETRIC_EVIDENCE_DAYS`
+ * desde `revokedAt` (el barrido `biometricConsentEvidence` la anula después);
+ * con ese plazo en 0 se anula acá mismo, al revocar.
  *
  * El objeto de R2 NO se borra acá: lo hace `releasePurgedPhotos` al confirmar
  * (un fallo del almacenamiento no debe deshacer la revocación) y, si falla, el
@@ -91,6 +108,8 @@ export async function revokeAndPurgeBiometrics(
     return { consentIds: [], enrollmentsPurged: 0, photos: [], userIds: [] };
   }
   const ids = [...userIds];
+  // Antes de escribir nada: un plazo inválido en el entorno corta la operación.
+  const evidenceDays = evidenceRetentionDays();
   await lockBiometricConsents(execute, ids, organizationId);
   const purged = rowsOf(
     await execute(
@@ -118,15 +137,24 @@ export async function revokeAndPurgeBiometrics(
       [ids, revokedById, reason, organizationId],
     ),
   );
+  const consentIds = revoked.map((row) => requiredString(row.id, 'id'));
   if (reason === 'erasure') {
     await execute(
       `UPDATE "biometric_consents" SET "ip" = NULL, "userAgent" = NULL
         WHERE "userId" = ANY($1::uuid[]) AND ("ip" IS NOT NULL OR "userAgent" IS NOT NULL)`,
       [ids],
     );
+  } else if (consentIds.length > 0 && evidenceDays === 0) {
+    // Plazo 0: la evidencia de lo que se acaba de revocar no se conserva. Con
+    // un plazo mayor la anula el barrido `biometricConsentEvidence`.
+    await execute(
+      `UPDATE "biometric_consents" SET "ip" = NULL, "userAgent" = NULL
+        WHERE "id" = ANY($1::uuid[]) AND ("ip" IS NOT NULL OR "userAgent" IS NOT NULL)`,
+      [consentIds],
+    );
   }
   return {
-    consentIds: revoked.map((row) => requiredString(row.id, 'id')),
+    consentIds,
     enrollmentsPurged: purged.length,
     photos: photosOf(purged),
     userIds: ids,

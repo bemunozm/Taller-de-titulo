@@ -8,6 +8,8 @@ import {
 } from '../common/constants/default-permissions.constant';
 import { DEFAULT_ROLES } from '../common/constants/default-roles.constant';
 import { RATE_LIMIT_POLICIES } from '../common/rate-limit/rate-limit.policies';
+import { RETENTION_PERIODS } from '../config/env.validation';
+import { SET_BASED_SWEEPS } from '../privacy/retention-sql';
 import { faceEnrollmentKey } from '../storage/object-keys';
 import { BIOMETRIC_CONSENT_TEXT_VERSION } from './biometric-consent-version';
 import {
@@ -322,6 +324,62 @@ describe('contracts/biometrics.json', () => {
         'utf8',
       ),
     ).toContain(`${name}: { defaultDays: 365`);
+  });
+
+  it('el plazo de la evidencia del consentimiento revocado está en el contrato, los ejemplos, el despliegue, la validación (mínimo 0) y la retención', () => {
+    const name = 'RETENTION_BIOMETRIC_EVIDENCE_DAYS';
+    expect(Object.keys(contract.config.env)).toContain(name);
+    for (const file of [
+      join(ROOT, 'backend', '.env.example'),
+      join(ROOT, 'deploy', '.env.example'),
+    ]) {
+      expect(readFileSync(file, 'utf8')).toMatch(
+        new RegExp(`^#? ?${name}=365`, 'm'),
+      );
+    }
+    expect(
+      readFileSync(join(ROOT, 'deploy', 'docker-compose.prod.yml'), 'utf8'),
+    ).toMatch(new RegExp(`${name}: \\$\\{${name}:-365\\}`));
+    expect(RETENTION_PERIODS[name]).toEqual({
+      defaultDays: 365,
+      maxDays: 1825,
+      minDays: 0,
+    });
+    const sweep = SET_BASED_SWEEPS.find(
+      (entry) => entry.category === 'biometricConsentEvidence',
+    );
+    expect(sweep?.period).toBe(name);
+    expect(sweep?.where).toContain('"revokedAt" IS NOT NULL');
+    expect(contract.config.env[name]).toContain('0..1825');
+  });
+
+  it('la lista de administración y la revocación del contrato: forma de la fila y organizationId del super-administrador', () => {
+    const list = contract.endpoints.adminList as Endpoint & {
+      rowShape: Record<string, string>;
+    };
+    expect(Object.keys(list.rowShape)).toEqual([
+      'userId',
+      'name',
+      'organization',
+      'unit',
+      'family',
+      'consentGrantedAt',
+      'activePoses',
+      'enrolled',
+    ]);
+    const revoke = contract.endpoints.adminRevoke as Endpoint & {
+      query: Record<string, string>;
+      body: Record<string, string>;
+    };
+    expect(Object.keys(revoke.query)).toEqual(['organizationId']);
+    expect(Object.keys(revoke.body)).toEqual(['reason', 'organizationId']);
+    expect(controllerSource).toContain('AdminRevokeBiometricConsentQueryDto');
+  });
+
+  it('el contrato deja dicho por qué el texto 1.0 se corrigió sin subir la versión', () => {
+    const constants = contract.constants as unknown as Record<string, string>;
+    expect(constants.consentTextNote).toContain('SIN subir la version');
+    expect(constants.consentTextNote).toContain('FACE_ENROLLMENT_ENABLED=true');
   });
 
   it('el canal al manager: URL, cuerpo y tope del recorte del contrato', () => {

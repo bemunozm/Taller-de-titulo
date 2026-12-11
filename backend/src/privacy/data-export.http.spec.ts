@@ -25,7 +25,7 @@ import {
 
 function exportOf(userId: string): PersonalDataExport {
   return {
-    formatVersion: 4,
+    formatVersion: 5,
     generatedAt: '2026-10-09T15:30:00.000Z',
     user: {
       id: userId,

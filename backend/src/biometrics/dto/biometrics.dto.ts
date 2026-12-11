@@ -5,6 +5,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsUUID,
   MaxLength,
 } from 'class-validator';
 import { PagedQueryDto } from '../../common/validation/paged-query.dto';
@@ -56,8 +57,33 @@ export class ListBiometricUsersQueryDto extends OmitType(PagedQueryDto, [
   'search',
 ] as const) {}
 
+/**
+ * Query de `DELETE /biometrics/users/:userId/consent`. `organizationId` es
+ * OBLIGATORIO para el super-administrador (no tiene condominio en la sesión);
+ * el administrador de condominio usa el de su sesión y lo ignora.
+ */
+export class AdminRevokeBiometricConsentQueryDto {
+  @ApiPropertyOptional({
+    description:
+      'Condominio del consentimiento que se revoca. Obligatorio para el super-administrador (query o body); se ignora para el administrador de condominio',
+    format: 'uuid',
+  })
+  @IsOptional()
+  @IsUUID('all', { message: 'organizationId debe ser un UUID' })
+  organizationId?: string;
+}
+
 /** Body (opcional) de `DELETE /biometrics/users/:userId/consent`. */
 export class AdminRevokeBiometricConsentDto {
+  @ApiPropertyOptional({
+    description:
+      'Alternativa al query: condominio del consentimiento que se revoca (obligatorio para el super-administrador, query o body)',
+    format: 'uuid',
+  })
+  @IsOptional()
+  @IsUUID('all', { message: 'organizationId debe ser un UUID' })
+  organizationId?: string;
+
   @ApiPropertyOptional({
     description:
       'Nota del administrador (queda en la auditoría de la acción, nunca el rostro)',
