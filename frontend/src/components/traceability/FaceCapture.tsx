@@ -26,7 +26,7 @@ export function FaceCapture({ path, alt, downloadName }: FaceCaptureProps) {
   let frame: ReactNode
   let note: string
   if (image.status === 'ready' && image.src !== null && image.blob !== null) {
-    note = `Se borra a los ${RETENTION_DAYS.images} días, igual que la foto del paso. No identifica a la persona.`
+    note = `Se borra a los ${RETENTION_DAYS.images} días, igual que la foto del paso. Aquí no se muestra quién es la persona.`
     frame = (
       <button
         type="button"

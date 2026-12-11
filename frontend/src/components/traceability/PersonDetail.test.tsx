@@ -44,12 +44,12 @@ describe('PersonDetail', () => {
     expect(screen.getByText('Cruzó la línea de paso hacia afuera')).toBeInTheDocument()
   })
 
-  it('aclara que no se identifica a las personas y cuánto se conserva', async () => {
+  it('aclara que ahí no se muestra quién es la persona y cuánto se conserva', async () => {
     serve(makePassage())
     renderDetail()
 
     const note = await screen.findByRole('note')
-    expect(note).toHaveTextContent('El sistema no identifica a las personas')
+    expect(note).toHaveTextContent('Aquí no se muestra quién es la persona')
     expect(note).toHaveTextContent('La foto se borra a los 30 días y el registro a los 90')
   })
 
@@ -84,6 +84,10 @@ describe('PersonDetail', () => {
     expect(http.get).toHaveBeenCalledWith(`/pedestrian-passages/${ID}/face`, expect.anything())
     expect(screen.getByRole('button', { name: 'Ampliar la foto' })).toBeInTheDocument()
     expect(screen.getByRole('note')).toHaveTextContent('La foto y el rostro se borran a los 30 días y el registro a los 90')
+    expect(screen.getByRole('note')).toHaveTextContent('Aquí no se muestra quién es la persona')
+    // La nota del recorte vale igual con la comparación apagada o encendida: no afirma ni niega nada sobre identificar.
+    expect(within(section).getByText(/Se borra a los 30 días, igual que la foto del paso\. Aquí no se muestra quién es la persona\./)).toBeInTheDocument()
+    expect(screen.queryByText(/no se usa para identificar/)).not.toBeInTheDocument()
   })
 
   it('sin rostro: el detalle queda como siempre, sin hueco ni petición del rostro', async () => {

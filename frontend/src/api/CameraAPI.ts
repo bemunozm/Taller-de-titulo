@@ -131,9 +131,9 @@ export async function updateCameraGuardianFace(id: string, faceMode: GuardianFac
     const { data } = await api.patch<unknown>(`/cameras/${id}/guardian-face`, { faceMode })
     return parseGuardianFaceMode((data as { guardianFaceMode?: unknown } | null)?.guardianFaceMode ?? faceMode)
   } catch (error) {
-    throw toApiError(error, 'No se pudo guardar la mejor foto del rostro', {
-      403: 'No tienes permiso para cambiar este nivel del rostro.',
-      409: 'No se pudo activar: la función de rostro está apagada.',
+    throw toApiError(error, 'No se pudo guardar el rostro de quien cruza', {
+      403: 'Necesitas permiso para administrar el registro de rostros.',
+      409: 'El registro de rostros está apagado en esta instalación.',
     })
   }
 }

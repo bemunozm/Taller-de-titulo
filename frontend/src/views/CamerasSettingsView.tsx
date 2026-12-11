@@ -22,9 +22,12 @@ import { TraceSearch } from '@/components/traceability/TraceSearch'
 import { Button } from '@/components/ui/Button'
 import { BRAND_BUTTON_FIT } from '@/components/visits/visitButtonStyles'
 import { filterCameras } from '@/helpers/cameras'
+import { selectableFaceModes } from '@/helpers/guardianFaceMode'
+import { useBiometricState } from '@/hooks/useBiometrics'
 import { useCameraPermissions } from '@/hooks/useCameraPermissions'
 import { CAMERAS_KEY, useCamerasStatus } from '@/hooks/useCamerasStatus'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
+import { usePermissions } from '@/hooks/usePermissions'
 import { parseGuardianFaceMode, type Camera } from '@/types/index'
 
 const SEARCH_LABEL = 'Buscar por nombre o lugar'
@@ -64,6 +67,7 @@ export function CamerasSettingsView() {
   const [params, setParams] = useSearchParams()
   const isDesktop = useIsDesktop()
   const permissions = useCameraPermissions()
+  const { hasPermission } = usePermissions()
   const { canCreate, canUpdate, isSuperAdmin, isLoading: permissionsLoading } = permissions
 
   const camerasQuery = useQuery({ queryKey: CAMERAS_KEY, queryFn: listCameras })
@@ -165,6 +169,13 @@ export function CamerasSettingsView() {
   )
   const shownSheet = useRetained(sheetRequest)
   const closeSheet = () => updateParams({ [PARAMS.sheet]: null })
+
+  // Niveles de rostro que esta persona puede poner y si la función está encendida. El estado de la función se lee solo
+  // para quien podría elegir "comparar" y solo con la hoja del Guardián abierta; si no se puede leer, el servidor decide (409).
+  const faceModes = selectableFaceModes(hasPermission)
+  const canCompareFace = faceModes.some((mode) => mode === 'shadow')
+  const guardianSheetOpen = sheetRequest !== null && sheetRequest.kind !== 'plates'
+  const faceState = useBiometricState(canCompareFace && guardianSheetOpen)
 
   // --- Contenido ---
   let content: ReactNode
@@ -268,7 +279,8 @@ export function CamerasSettingsView() {
             guardianFaceMode: parseGuardianFaceMode(shownSheet.camera.guardianFaceMode),
           }}
           canEdit={canUpdate}
-          canEditFace={permissions.canEnableIa}
+          faceModes={faceModes}
+          faceFunctionEnabled={faceState.data?.enabled}
           initialTool={shownSheet.kind === 'passage' ? 'passage-line' : 'zones'}
           open={sheetRequest !== null}
           onClose={closeSheet}

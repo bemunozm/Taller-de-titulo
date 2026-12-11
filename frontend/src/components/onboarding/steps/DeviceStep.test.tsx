@@ -110,7 +110,7 @@ describe('Paso "Instala Vigilia y activa los permisos"', () => {
     }
     expect(screen.getByText(/Vigilia queda en tu pantalla de inicio/)).toBeInTheDocument()
     expect(screen.getByText('Te avisamos aunque tengas Vigilia cerrada: cuando llega una visita y cuando el conserje te llama.')).toBeInTheDocument()
-    expect(screen.getByText('La usamos para tu foto de perfil. Solo se enciende cuando tú lo pides.')).toBeInTheDocument()
+    expect(screen.getByText('La usamos para tu foto de perfil y, si lo autorizas, para registrar tu rostro. Solo se enciende cuando tú lo pides.')).toBeInTheDocument()
 
     // Nada se pide solo: ni el permiso de avisos, ni la cámara, ni el diálogo de instalación.
     expect(mediaDevices.getUserMedia).not.toHaveBeenCalled()

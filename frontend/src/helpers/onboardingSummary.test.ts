@@ -70,7 +70,7 @@ describe('buildOnboardingSummary', () => {
 
   it('la política vigente es la que informa el servidor', () => {
     const rows = buildOnboardingSummary({
-      user: { ...user, currentPrivacyPolicyVersion: '5.0' },
+      user: { ...user, currentPrivacyPolicyVersion: '6.0' },
       vehicleCount: 1,
       visitCount: 1,
       household: HOUSEHOLD,

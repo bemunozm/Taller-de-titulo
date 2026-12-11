@@ -4,8 +4,8 @@ import { BIOMETRIC_POSES } from '@/types/biometrics'
 import type { BiometricPose, BiometricState, GrantConsentPayload } from '@/types/biometrics'
 
 /**
- * Lógica pura del registro del rostro: sin red, sin React, sin conectar a ninguna pantalla. Las pantallas (el
- * paso del asistente, Mi perfil, Inicio) las consumen; nada de aquí modifica el asistente ni el panel.
+ * Lógica pura del registro del rostro: sin red y sin React. La consumen el paso del asistente, Mi perfil, Inicio
+ * y la lista de administración de Usuarios.
  */
 
 // ---------------------------------------------------------------------------------------------
@@ -132,18 +132,17 @@ export function enrollmentForPose(state: BiometricState, pose: BiometricPose) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Paso del asistente, fila del resumen y recordatorio de Inicio (sin conectar)
+// Paso del asistente, fila del resumen y recordatorio de Inicio
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Descriptor del paso. NO está en `ONBOARDING_STEPS` ni en `ONBOARDING_STEP_IDS` (`helpers/onboarding.ts`):
- * quien lo conecte lo agrega ahí, entre "Privacidad" y "Vehículos", junto con su pantalla y la versión nueva de
- * la política de privacidad. Mientras tanto no cambia nada del asistente.
+ * Descriptor del paso. Está en `ONBOARDING_STEP_IDS` y `buildOnboardingSteps` (`helpers/onboarding.ts`), justo
+ * después de "Instalar y avisos", y solo se cuenta cuando la función se ofrece (`isFaceEnrollmentOffered`).
  */
 export const FACE_ONBOARDING_STEP = { id: 'face', title: 'Reconocimiento en el acceso', optional: true } as const satisfies Pick<OnboardingStepDefinition, 'title' | 'optional'> & { id: string }
 export type FaceOnboardingStepId = typeof FACE_ONBOARDING_STEP.id
 
-/** Misma forma que `OnboardingSummaryRow`, con el id y el paso propios (el tipo del resumen aún no los incluye). */
+/** Misma forma que `OnboardingSummaryRow`, con el id y el paso propios del rostro. */
 export type FaceSummaryRow = Omit<OnboardingSummaryRow, 'id' | 'fixStep'> & { id: FaceOnboardingStepId; fixStep: FaceOnboardingStepId | null }
 
 function pluralTakes(count: number): string {
@@ -171,13 +170,21 @@ export function buildFaceSummaryRow(state: BiometricState | null | undefined): F
   }
 }
 
-export type FaceReminder = Omit<OnboardingReminder, 'id'> & { id: FaceOnboardingStepId }
+/**
+ * Cada aviso se descarta por separado (su id es su clave de descarte): quien descarta "Reconocimiento en el acceso" o
+ * "Termina tu registro" no deja de ver "Revisa tu autorización", que es otro aviso y puede aparecer después.
+ */
+export type FaceReminderId = Extract<OnboardingReminder['id'], 'face' | 'face-finish' | 'face-review'>
+export type FaceReminder = Omit<OnboardingReminder, 'id'> & { id: FaceReminderId }
+
+/** Los tres avisos posibles, para pedir el descarte de cada uno. */
+export const FACE_REMINDER_IDS: readonly FaceReminderId[] = ['face', 'face-finish', 'face-review']
 
 interface FaceReminderInput {
   /** `undefined` mientras carga o si falló: sin dato no se recuerda nada. */
   state: BiometricState | null | undefined
-  /** La persona ya descartó el recordatorio (queda guardado por persona, como los demás). */
-  dismissed?: boolean
+  /** Los avisos que la persona ya descartó (queda guardado por persona, como los demás). */
+  dismissed?: ReadonlyArray<FaceReminderId>
   /** Destino de la acción; `null` si abre una hoja en el mismo panel. */
   to?: string | null
 }
@@ -186,16 +193,18 @@ interface FaceReminderInput {
  * Recordatorio de Inicio para este paso, con la forma de `computeOnboardingReminders` (que no lo incluye aún).
  * Aparece mientras falta algo: sin autorización, con una versión vieja del texto, o con tomas incompletas.
  */
-export function computeFaceReminder({ state, dismissed = false, to = null }: FaceReminderInput): FaceReminder | null {
-  if (dismissed || !isFaceEnrollmentOffered(state)) return null
+export function computeFaceReminder({ state, dismissed = [], to = null }: FaceReminderInput): FaceReminder | null {
+  if (!isFaceEnrollmentOffered(state)) return null
   const status = faceEnrollmentStatus(state)
   if (status === 'enrolled') return null
-  const action = { to, dismissible: true, id: 'face' } as const
+  const action = { to, dismissible: true } as const
+  let reminder: FaceReminder
   if (status === 'consent_outdated') {
-    return { ...action, title: 'Revisa tu autorización', detail: 'La autorización cambió y hay que aceptarla de nuevo para seguir con tu registro.', actionLabel: 'Revisar' }
+    reminder = { ...action, id: 'face-review', title: 'Revisa tu autorización', detail: 'La autorización cambió y hay que aceptarla de nuevo para seguir con tu registro.', actionLabel: 'Revisar' }
+  } else if (status === 'incomplete') {
+    reminder = { ...action, id: 'face-finish', title: 'Termina tu registro', detail: `Faltan ${pluralTakes(faceProgress(state).remaining)} para completarlo.`, actionLabel: 'Continuar' }
+  } else {
+    reminder = { ...action, id: 'face', title: 'Reconocimiento en el acceso', detail: 'Puedes configurarlo cuando quieras, con unas tomas desde la cámara de tu equipo.', actionLabel: 'Configurar' }
   }
-  if (status === 'incomplete') {
-    return { ...action, title: 'Termina tu registro', detail: `Faltan ${pluralTakes(faceProgress(state).remaining)} para completarlo.`, actionLabel: 'Continuar' }
-  }
-  return { ...action, title: 'Reconocimiento en el acceso', detail: 'Puedes configurarlo cuando quieras, con unas tomas desde la cámara de tu equipo.', actionLabel: 'Configurar' }
+  return dismissed.includes(reminder.id) ? null : reminder
 }

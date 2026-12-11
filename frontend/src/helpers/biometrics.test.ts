@@ -179,10 +179,12 @@ describe('faceProgress', () => {
   })
 })
 
-describe('paso del asistente (sin conectar)', () => {
-  it('el descriptor tiene la forma de un paso, y NO está en el asistente', () => {
+describe('paso del asistente', () => {
+  it('el descriptor tiene la forma de un paso y su id está en los del asistente, tras instalar y avisos', () => {
     expect(FACE_ONBOARDING_STEP).toEqual({ id: 'face', title: 'Reconocimiento en el acceso', optional: true })
-    expect(ONBOARDING_STEP_IDS as readonly string[]).not.toContain('face')
+    expect(ONBOARDING_STEP_IDS as readonly string[]).toContain('face')
+    expect(ONBOARDING_STEP_IDS.indexOf('face')).toBe(ONBOARDING_STEP_IDS.indexOf('device') + 1)
+    // La lista fija es la de 8 pasos: el del rostro solo entra con buildOnboardingSteps.
     expect(ONBOARDING_STEPS.map((step) => step.id as string)).not.toContain('face')
   })
 
@@ -191,6 +193,20 @@ describe('paso del asistente (sin conectar)', () => {
     expect(summary.map((row) => row.id as string)).not.toContain('face')
     const reminders = computeOnboardingReminders({ vehicleCount: 0, isHouseholdHead: true, householdMemberCount: 1, hasPhone: false })
     expect(reminders.map((reminder) => reminder.id as string)).not.toContain('face')
+  })
+})
+
+describe('resumen final con el paso del rostro', () => {
+  const base = { user: makeSessionUser(), vehicleCount: 0, visitCount: 0, household: makeHousehold(), device: { installed: true, notifications: 'active' as const } }
+
+  it('suma la fila del rostro justo después de instalación y avisos', () => {
+    const ids = buildOnboardingSummary({ ...base, face: makeBiometricState() }).map((row) => row.id as string)
+    expect(ids).toEqual(['privacy', 'profile', 'device', 'face', 'vehicles', 'household', 'visits'])
+  })
+
+  it('sin estado o con la función apagada no hay fila', () => {
+    expect(buildOnboardingSummary({ ...base, face: undefined }).map((row) => row.id as string)).not.toContain('face')
+    expect(buildOnboardingSummary({ ...base, face: makeBiometricState({ enabled: false }) }).map((row) => row.id as string)).not.toContain('face')
   })
 })
 
@@ -247,8 +263,25 @@ describe('computeFaceReminder', () => {
   it('sin dato, no se ofrece, descartado o completo: sin recordatorio', () => {
     expect(computeFaceReminder({ state: undefined })).toBeNull()
     expect(computeFaceReminder({ state: makeBiometricState({ enabled: false }) })).toBeNull()
-    expect(computeFaceReminder({ state: makeBiometricState(), dismissed: true })).toBeNull()
+    expect(computeFaceReminder({ state: makeBiometricState(), dismissed: ['face'] })).toBeNull()
     expect(computeFaceReminder({ state: consented({ enrolled: true }) })).toBeNull()
+  })
+
+  it('cada aviso se descarta por separado: descartar uno no oculta los otros', () => {
+    const outdated = makeBiometricState({ consent: { ...CURRENT_CONSENT, current: false } })
+    const incomplete = consented({ enrollments: [makeEnrollment('front')] })
+
+    expect(computeFaceReminder({ state: makeBiometricState() })).toMatchObject({ id: 'face' })
+    expect(computeFaceReminder({ state: incomplete })).toMatchObject({ id: 'face-finish' })
+    expect(computeFaceReminder({ state: outdated })).toMatchObject({ id: 'face-review' })
+
+    // Descartar "Reconocimiento en el acceso" y "Termina tu registro" NO oculta "Revisa tu autorización".
+    expect(computeFaceReminder({ state: outdated, dismissed: ['face', 'face-finish'] })).toMatchObject({ id: 'face-review', title: 'Revisa tu autorización' })
+    expect(computeFaceReminder({ state: incomplete, dismissed: ['face', 'face-review'] })).toMatchObject({ id: 'face-finish' })
+    expect(computeFaceReminder({ state: makeBiometricState(), dismissed: ['face-finish', 'face-review'] })).toMatchObject({ id: 'face' })
+    // Sí se oculta el aviso que se descartó.
+    expect(computeFaceReminder({ state: outdated, dismissed: ['face-review'] })).toBeNull()
+    expect(computeFaceReminder({ state: incomplete, dismissed: ['face-finish'] })).toBeNull()
   })
 
   it('cambia según lo que falta y usa el destino que se le pase', () => {

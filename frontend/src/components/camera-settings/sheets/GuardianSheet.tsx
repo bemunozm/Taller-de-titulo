@@ -8,13 +8,16 @@ import { BottomSheet } from '@/components/ui/BottomSheet'
 import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/SegmentedControl'
 import { FormField } from '@/components/visits/VisitFormFields'
 import { fieldA11y, fieldClasses } from '@/components/visits/visitFieldUtils'
-import { getUserFacingErrorMessage } from '@/helpers/httpErrors'
+import { faceModeCapturesFace, faceModeCompares, faceModeExtraPermission } from '@/helpers/guardianFaceMode'
+import { getApiErrorStatus, getUserFacingErrorMessage } from '@/helpers/httpErrors'
 import { directionLineLength } from '@/helpers/directionLine'
 import { describePassageLine } from '@/helpers/pedestrianPassage'
 import {
   DIRECTION_LINE_MIN_LENGTH,
+  GUARDIAN_FACE_MODES,
   GUARDIAN_ZONE_TYPES,
   LOITER_SECONDS,
+  parseGuardianFaceMode,
   parseGuardianZones,
   type Camera,
   type DirectionLine,
@@ -25,7 +28,8 @@ import { GUARDIAN_ZONE_COLOR, LINE_COLOR } from '../editor/editorColors'
 import { hasPendingDrawing, toGuardianZoneList, type EditorZone } from '../editor/editorState'
 import { ImageEditor } from '../editor/ImageEditor'
 import { useImageEditor } from '../editor/useImageEditor'
-import { ToggleSwitch, ToolCard } from './controls'
+import { ToolCard } from './controls'
+import { FaceModeChoice, type FaceModeOption } from './FaceModeChoice'
 import { SAVED_MESSAGE } from './platesCopy'
 import {
   ConfirmOverlay,
@@ -54,8 +58,13 @@ export interface GuardianSheetProps {
   camera: GuardianSheetCamera
   /** Con `cameras.update`; sin él las zonas y la línea son de solo lectura. */
   canEdit: boolean
-  /** Con `cameras.enable-ia`; sin él el interruptor de la foto del rostro es de solo lectura. */
-  canEditFace: boolean
+  /**
+   * Niveles del rostro que la persona puede poner (`selectableFaceModes`): vacío sin `cameras.enable-ia` (el selector es de
+   * solo lectura) y sin `shadow` si le falta `biometrics.manage`.
+   */
+  faceModes: ReadonlyArray<GuardianFaceMode>
+  /** La función de rostro del condominio está encendida; `undefined` = no se sabe (el servidor responde 409 si está apagada). */
+  faceFunctionEnabled?: boolean
   /** Herramienta con la que abre: las zonas o la línea de paso. */
   initialTool: GuardianSheetTool
   open: boolean
@@ -88,12 +97,42 @@ const TYPE_OPTIONS: ReadonlyArray<SegmentedControlOption<GuardianZoneType>> = GU
   label: ZONE_TYPE_LABELS[value],
 }))
 
-type SavePart = 'las zonas' | 'la línea de paso' | 'la foto del rostro'
+const FACE_MODE_OPTIONS: ReadonlyArray<FaceModeOption> = [
+  { value: 'off', title: 'Apagado', description: 'No se guarda nada del rostro.' },
+  {
+    value: 'bestshot',
+    title: 'Guardar el mejor recorte',
+    description: 'Junto a la foto del paso se guarda un recorte del rostro, para revisar quién cruzó. No se compara con nadie.',
+  },
+  {
+    value: 'shadow',
+    title: 'Comparar con rostros registrados (en prueba)',
+    description:
+      'Además compara el rostro de quien cruza con los residentes que registraron el suyo. El resultado solo lo ve la administración, no abre nada ni avisa a nadie.',
+  },
+]
+
+const FACE_NEEDS_PERMISSION = 'Necesitas permiso para administrar el registro de rostros.'
+const FACE_FUNCTION_OFF = 'El registro de rostros está apagado en esta instalación.'
+const FACE_COMPARE_NOTICE =
+  'Se procesará el rostro de todas las personas que crucen por esta cámara, también de quienes no se registraron. Asegúrate de tener un aviso visible en el acceso.'
+
+type FaceBlock = 'permission' | 'function-off'
+
+/** El servidor puede rechazar `shadow` con 403 (falta permiso) o 409 (función apagada); se explica sin tecnicismos. */
+function faceBlockOf(error: unknown): FaceBlock | null {
+  const status = getApiErrorStatus(error)
+  if (status === 403) return 'permission'
+  if (status === 409) return 'function-off'
+  return null
+}
+
+type SavePart = 'las zonas' | 'la línea de paso' | 'el rostro de quien cruza'
 
 const RETRY_LABEL: Record<SavePart, string> = {
   'las zonas': 'solo las zonas',
   'la línea de paso': 'solo la línea',
-  'la foto del rostro': 'solo la foto del rostro',
+  'el rostro de quien cruza': 'solo el rostro',
 }
 
 function failureTitle(parts: ReadonlyArray<SavePart>): string {
@@ -105,7 +144,7 @@ const FULL_WIDTH_SEGMENTS = 'flex! w-full *:min-w-0 *:flex-1'
 
 const LOITER_RANGE_MESSAGE = `El tiempo va de ${LOITER_SECONDS.min} a ${LOITER_SECONDS.max} segundos (10 minutos).`
 
-export function GuardianSheet({ camera, canEdit, canEditFace, initialTool, open, onClose, onSaved }: GuardianSheetProps) {
+export function GuardianSheet({ camera, canEdit, faceModes, faceFunctionEnabled, initialTool, open, onClose, onSaved }: GuardianSheetProps) {
   const exit = useSheetExit(open, onClose)
 
   return (
@@ -119,7 +158,16 @@ export function GuardianSheet({ camera, canEdit, canEditFace, initialTool, open,
       dismissible={!exit.guard.busy}
       onCloseAttempt={exit.guard.dirty ? exit.attemptClose : undefined}
     >
-      <GuardianSheetForm camera={camera} canEdit={canEdit} canEditFace={canEditFace} initialTool={initialTool} onClose={onClose} onSaved={onSaved} exit={exit} />
+      <GuardianSheetForm
+        camera={camera}
+        canEdit={canEdit}
+        faceModes={faceModes}
+        faceFunctionEnabled={faceFunctionEnabled}
+        initialTool={initialTool}
+        onClose={onClose}
+        onSaved={onSaved}
+        exit={exit}
+      />
     </BottomSheet>
   )
 }
@@ -127,7 +175,8 @@ export function GuardianSheet({ camera, canEdit, canEditFace, initialTool, open,
 interface FormProps {
   camera: GuardianSheetCamera
   canEdit: boolean
-  canEditFace: boolean
+  faceModes: ReadonlyArray<GuardianFaceMode>
+  faceFunctionEnabled?: boolean
   initialTool: GuardianSheetTool
   onClose: () => void
   onSaved?: () => void
@@ -142,7 +191,7 @@ function lineKeyOf(line: DirectionLine | null): string {
   return JSON.stringify(line)
 }
 
-function GuardianSheetForm({ camera, canEdit, canEditFace, initialTool, onClose, onSaved, exit }: FormProps) {
+function GuardianSheetForm({ camera, canEdit, faceModes, faceFunctionEnabled, initialTool, onClose, onSaved, exit }: FormProps) {
   const queryClient = useQueryClient()
   const sectionId = useId()
 
@@ -158,8 +207,10 @@ function GuardianSheetForm({ camera, canEdit, canEditFace, initialTool, onClose,
   // Lo ya guardado en el servidor: guardar envía solo lo que cambió y un fallo parcial no se repite entero.
   const [savedZonesKey, setSavedZonesKey] = useState(() => zonesKeyOf(editor.state.zones))
   const [savedLineKey, setSavedLineKey] = useState(() => lineKeyOf(editor.state.line))
-  const [faceOn, setFaceOn] = useState(camera.guardianFaceMode === 'bestshot')
-  const [savedFaceOn, setSavedFaceOn] = useState(camera.guardianFaceMode === 'bestshot')
+  // Parte del nivel REAL de la cámara (también `shadow`): guardar otros campos no lo cambia.
+  const [faceMode, setFaceMode] = useState<GuardianFaceMode>(() => parseGuardianFaceMode(camera.guardianFaceMode))
+  const [savedFaceMode, setSavedFaceMode] = useState<GuardianFaceMode>(() => parseGuardianFaceMode(camera.guardianFaceMode))
+  const [faceBlock, setFaceBlock] = useState<FaceBlock | null>(null)
   const [saving, setSaving] = useState(false)
   const [alert, setAlert] = useState<{ title: string; detail?: string; tone: 'danger' | 'warning' } | null>(null)
   const [loiterDraft, setLoiterDraft] = useState<{ zone: number; text: string } | null>(null)
@@ -167,7 +218,8 @@ function GuardianSheetForm({ camera, canEdit, canEditFace, initialTool, onClose,
 
   const zonesDirty = zonesKeyOf(state.zones) !== savedZonesKey
   const lineDirty = lineKeyOf(state.line) !== savedLineKey
-  const faceDirty = faceOn !== savedFaceOn
+  const canEditFace = faceModes.length > 0
+  const faceDirty = faceMode !== savedFaceMode
   const pending = hasPendingDrawing(state)
   const draftInvalid = loiterDraft !== null
   const faceChanged = canEditFace && faceDirty
@@ -270,13 +322,21 @@ function GuardianSheetForm({ camera, canEdit, canEditFace, initialTool, onClose,
       }
     }
     if (faceChanged) {
-      const modeToSave: GuardianFaceMode = faceOn ? 'bestshot' : 'off'
       try {
-        await updateCameraGuardianFace(camera.id, modeToSave)
-        setSavedFaceOn(faceOn)
-        saved.push('la foto del rostro')
+        await updateCameraGuardianFace(camera.id, faceMode)
+        setSavedFaceMode(faceMode)
+        setFaceBlock(null)
+        saved.push('el rostro de quien cruza')
       } catch (error) {
-        failures.push({ part: 'la foto del rostro', message: getUserFacingErrorMessage(error, 'Error al guardar la foto del rostro.') })
+        const block = faceBlockOf(error)
+        setFaceBlock(block)
+        const message =
+          block === 'permission'
+            ? FACE_NEEDS_PERMISSION
+            : block === 'function-off'
+              ? FACE_FUNCTION_OFF
+              : getUserFacingErrorMessage(error, 'Error al guardar el rostro de quien cruza.')
+        failures.push({ part: 'el rostro de quien cruza', message })
       }
     }
     setSaving(false)
@@ -324,12 +384,22 @@ function GuardianSheetForm({ camera, canEdit, canEditFace, initialTool, onClose,
     />
   )
 
+  const unavailableFaceModes: Partial<Record<GuardianFaceMode, string>> = {}
+  if (canEditFace) {
+    for (const mode of GUARDIAN_FACE_MODES) {
+      const needsExtra = faceModeExtraPermission(mode) !== null
+      if (needsExtra && (!faceModes.includes(mode) || faceBlock === 'permission')) unavailableFaceModes[mode] = FACE_NEEDS_PERMISSION
+      else if (faceModeCompares(mode) && (faceFunctionEnabled === false || faceBlock === 'function-off')) unavailableFaceModes[mode] = FACE_FUNCTION_OFF
+    }
+  }
+  const comparingIsNew = canEditFace && faceModeCompares(faceMode) && !faceModeCompares(savedFaceMode)
+
   const controls = (
     <div className="flex flex-col gap-5 pb-2">
       {!canEdit && !canEditFace ? (
-        <ReadOnlyBanner>Solo lectura. No tienes permiso para cambiar las zonas, la línea de paso ni la foto del rostro de esta cámara.</ReadOnlyBanner>
+        <ReadOnlyBanner>Solo lectura. No tienes permiso para cambiar las zonas, la línea de paso ni el rostro de quien cruza por esta cámara.</ReadOnlyBanner>
       ) : !canEdit ? (
-        <ReadOnlyBanner>Solo lectura en las zonas y la línea de paso: no tienes permiso para cambiarlas. Sí puedes cambiar la foto del rostro.</ReadOnlyBanner>
+        <ReadOnlyBanner>Solo lectura en las zonas y la línea de paso: no tienes permiso para cambiarlas. Sí puedes cambiar el rostro de quien cruza.</ReadOnlyBanner>
       ) : null}
 
       <section aria-labelledby={`${sectionId}-zones`} className="flex flex-col gap-2.5">
@@ -445,7 +515,7 @@ function GuardianSheetForm({ camera, canEdit, canEditFace, initialTool, onClose,
           title="Línea de paso"
           description={
             state.line
-              ? 'Dibujada sobre la puerta. Cuenta quién entra y quién sale, sin identificar a nadie.'
+              ? 'Dibujada sobre la puerta. Cuenta quién entra y quién sale.'
               : describePassageLine(null)
           }
           selected={state.tool === 'line'}
@@ -472,24 +542,31 @@ function GuardianSheetForm({ camera, canEdit, canEditFace, initialTool, onClose,
       </section>
 
       <section aria-labelledby={`${sectionId}-face`} className="flex flex-col gap-2.5 border-t border-hairline pt-5">
-        <SectionHeading id={`${sectionId}-face`}>Foto del rostro</SectionHeading>
-        <div className="flex items-start gap-3 rounded-[14px] border border-hairline bg-surface px-3.5 py-3">
-          <div className="flex min-w-0 flex-1 flex-col gap-1">
-            <span className="text-sm font-semibold text-fg">
-              Mejor foto del rostro
-            </span>
-            <p className="text-[13px] leading-snug text-fg-muted">
-              Guarda un recorte del rostro mejor captado de cada persona que pasa. No identifica a las personas. Se conserva el mismo tiempo que las fotos de los pasos.
-            </p>
-          </div>
-          <ToggleSwitch label="Mejor foto del rostro" checked={faceOn} disabled={!canEditFace || guardianOff || saving} onChange={setFaceOn} />
-        </div>
+        <SectionHeading id={`${sectionId}-face`}>Rostro de quien cruza</SectionHeading>
+        <FaceModeChoice
+          labelledBy={`${sectionId}-face`}
+          options={FACE_MODE_OPTIONS}
+          value={faceMode}
+          onChange={setFaceMode}
+          disabled={!canEditFace || guardianOff || saving}
+          unavailable={unavailableFaceModes}
+        />
         {guardianOff ? (
-          <p className="px-0.5 text-[13px] leading-snug text-fg-muted">Enciende el Guardián en esta cámara para usar la mejor foto del rostro.</p>
+          <p className="px-0.5 text-[13px] leading-snug text-fg-muted">Enciende el Guardián en esta cámara para cambiar el rostro de quien cruza.</p>
         ) : !canEditFace ? (
-          <p className="px-0.5 text-[13px] leading-snug text-fg-muted">Cambiar la foto del rostro requiere el permiso para activar o desactivar la IA de una cámara.</p>
-        ) : faceOn && !state.line ? (
-          <Notice tone="warning">Sin una línea de paso no se registran pasos, así que no habrá fotos del rostro.</Notice>
+          <p className="px-0.5 text-[13px] leading-snug text-fg-muted">Cambiar el rostro de quien cruza requiere el permiso para activar o desactivar la IA de una cámara.</p>
+        ) : null}
+        {comparingIsNew && !guardianOff ? (
+          <Notice tone="warning" role="status">
+            {FACE_COMPARE_NOTICE}
+          </Notice>
+        ) : null}
+        {faceModeCapturesFace(faceMode) && !state.line && !guardianOff ? (
+          <Notice tone="warning">
+            {faceModeCompares(faceMode)
+              ? 'Sin una línea de paso no se registran pasos, así que no habrá fotos del rostro ni comparación.'
+              : 'Sin una línea de paso no se registran pasos, así que no habrá fotos del rostro.'}
+          </Notice>
         ) : null}
       </section>
     </div>
@@ -517,7 +594,7 @@ function GuardianSheetForm({ camera, canEdit, canEditFace, initialTool, onClose,
         exit.confirming ? (
           <ConfirmOverlay
             title="¿Salir sin guardar?"
-            description="Hay cambios sin guardar en las zonas, la línea de paso o la foto del rostro. Si sales, se pierden."
+            description="Hay cambios sin guardar en las zonas, la línea de paso o el rostro de quien cruza. Si sales, se pierden."
             confirmLabel="Salir sin guardar"
             cancelLabel="Seguir editando"
             onConfirm={exit.leave}

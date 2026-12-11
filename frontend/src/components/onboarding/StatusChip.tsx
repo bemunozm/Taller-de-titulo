@@ -3,7 +3,8 @@ import clsx from 'clsx'
 export type StatusChipTone = 'success' | 'warning' | 'danger' | 'accent' | 'muted'
 
 const TONE_CLASS: Record<StatusChipTone, string> = {
-  success: 'bg-success/12 text-success',
+  // En claro el verde de marca sobre su propio tinte da 3,9:1 con 11 px: se oscurece hasta pasar de 4,5:1.
+  success: 'bg-success/12 text-[color-mix(in_srgb,var(--c-success),black_20%)] dark:text-success',
   warning: 'bg-warning/15 text-warning',
   danger: 'bg-danger/12 text-danger',
   accent: 'bg-selected text-accent',

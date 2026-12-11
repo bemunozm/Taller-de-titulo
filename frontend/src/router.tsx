@@ -47,7 +47,8 @@ import { PRIVACY_POLICY_ROUTE } from "@/helpers/privacyPolicy";
 import { HomeRedirect } from "@/components/auth/HomeRedirect";
 import { OnboardingGate } from "@/components/auth/OnboardingGate";
 import { WelcomeView } from "./views/WelcomeView";
-import { ONBOARDING_PATH } from "@/helpers/homePath";
+import { PolicyUpdateView } from "./views/PolicyUpdateView";
+import { ONBOARDING_PATH, POLICY_UPDATE_PATH } from "@/helpers/homePath";
 
 export default function Router() {
   return (
@@ -66,6 +67,12 @@ export default function Router() {
           salirse a medias). `WelcomeView` exige sesión y redirige a quien ya la terminó.
         */}
         <Route path={ONBOARDING_PATH} element={<WelcomeView />} />
+
+        {/*
+          "La política cambió": pantalla propia, sin el shell. Exige sesión; la compuerta que manda aquí vive en
+          StackedLayout (PolicyAcceptanceGate), así que esta ruta no puede entrar en bucle consigo misma.
+        */}
+        <Route path={POLICY_UPDATE_PATH} element={<PolicyUpdateView />} />
         <Route
           element={
             <StackedLayout />

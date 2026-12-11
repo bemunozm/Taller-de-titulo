@@ -80,7 +80,7 @@ export function PersonDetail({ id, initial, onClose }: PersonDetailProps) {
       <p role="note" className="flex gap-2.5 rounded-xl bg-surface-2 p-3.5 text-sm text-fg-muted">
         <InformationCircleIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
         <span>
-          El sistema no identifica a las personas: solo registra que alguien cruzó. La foto{facePath ? ' y el rostro se borran' : ' se borra'} a los {RETENTION_DAYS.images} días y el
+          Aquí no se muestra quién es la persona: solo se anota que alguien cruzó. La foto{facePath ? ' y el rostro se borran' : ' se borra'} a los {RETENTION_DAYS.images} días y el
           registro a los {RETENTION_DAYS.pedestrianLog}.
         </span>
       </p>

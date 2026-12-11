@@ -2,11 +2,13 @@ import { useEffect } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '@/hooks/useAuth'
 import { GlobalSecurityNotifications } from '@/components/GlobalSecurityNotifications'
+import { PolicyAcceptanceGate } from '@/components/auth/PolicyAcceptanceGate'
 import { AppShell } from '@/components/shell/AppShell'
 
 /**
  * Layout de las rutas autenticadas: exige sesión (redirige al login) y monta el
- * shell de navegación más los avisos de seguridad globales.
+ * shell de navegación más los avisos de seguridad globales. Es también el punto único de la compuerta de la
+ * política de privacidad: quien no aceptó la vigente va a `/policy-update` antes de ver cualquier ruta protegida.
  */
 export function StackedLayout() {
   const location = useLocation()
@@ -25,11 +27,11 @@ export function StackedLayout() {
   }, [user, isError, isLoading, navigate, location.pathname])
 
   return (
-    <>
+    <PolicyAcceptanceGate>
       <AppShell />
 
       {/* Security Listener */}
       <GlobalSecurityNotifications />
-    </>
+    </PolicyAcceptanceGate>
   )
 }

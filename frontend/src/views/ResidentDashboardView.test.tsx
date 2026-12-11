@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DeviceSignals } from '@/helpers/onboarding'
 import { dismissedReminderKey } from '@/helpers/onboarding'
+import { makeBiometricStateWire } from '@/test/biometricsFixtures'
 import { accessUser } from '@/test/accessUsers'
 import { makeHousehold, makeResidentHome } from '@/test/homeFixtures'
 import { makeHousehold as makeMyHousehold, makeInvitation, makeMember } from '@/test/onboardingFixtures'
@@ -67,13 +68,16 @@ interface Replies {
   mine?: unknown
   /** `true`: `GET /families/mine` falla. */
   mineFails?: boolean
+  /** Respuesta de `GET /biometrics/me`; sin ella, la consulta falla. */
+  face?: unknown
 }
 
 /** Cada ruta responde lo suyo: el resumen de Inicio y el hogar son consultas distintas. */
-function reply({ home = makeResidentHome(), mine = myHousehold(), mineFails = false }: Replies = {}) {
+function reply({ home = makeResidentHome(), mine = myHousehold(), mineFails = false, face }: Replies = {}) {
   apiMock.get.mockImplementation((url: string) => {
     if (url === '/home/resident') return Promise.resolve({ data: home })
     if (url === MINE_PATH) return mineFails ? Promise.reject(new Error('Network Error')) : Promise.resolve({ data: mine })
+    if (url === '/biometrics/me') return face ? Promise.resolve({ data: face }) : Promise.reject(new Error('Network Error'))
     return Promise.reject(new Error(`ruta inesperada: ${url}`))
   })
 }
@@ -554,6 +558,50 @@ describe('Te falta completar (recordatorios de la configuración inicial)', () =
     first.unmount()
     await renderLoaded()
     expect(screen.queryByText('Agrega tu teléfono')).not.toBeInTheDocument()
+  })
+
+  it('el registro del rostro se recuerda con la función ofrecida, lleva a Mi perfil y se puede descartar', async () => {
+    const user = userEvent.setup()
+    signIn([...RESIDENT_PERMISSIONS, 'biometrics.manage-own'])
+    reply({ face: makeBiometricStateWire() })
+    const first = await renderLoaded()
+
+    const reminders = await screen.findByRole('region', { name: 'Te falta completar' })
+    expect(within(reminders).getByText('Reconocimiento en el acceso')).toBeInTheDocument()
+    expect(within(reminders).getByRole('link', { name: 'Configurar: Reconocimiento en el acceso' })).toHaveAttribute('href', '/my-profile#reconocimiento')
+
+    await user.click(within(reminders).getByRole('button', { name: 'Descartar: Reconocimiento en el acceso' }))
+    expect(screen.queryByText('Reconocimiento en el acceso')).not.toBeInTheDocument()
+    expect(window.localStorage.getItem(dismissedReminderKey('res-1', 'face'))).toBe('1')
+
+    first.unmount()
+    reply({ face: makeBiometricStateWire() })
+    await renderLoaded()
+    expect(screen.queryByText('Reconocimiento en el acceso')).not.toBeInTheDocument()
+  })
+
+  it('descartar "Reconocimiento en el acceso" o "Termina tu registro" no oculta para siempre "Revisa tu autorización"', async () => {
+    const user = userEvent.setup()
+    signIn([...RESIDENT_PERMISSIONS, 'biometrics.manage-own'])
+    window.localStorage.setItem(dismissedReminderKey('res-1', 'face'), '1')
+    window.localStorage.setItem(dismissedReminderKey('res-1', 'face-finish'), '1')
+    reply({ face: makeBiometricStateWire({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '0.9', current: false } }) })
+    await renderLoaded()
+
+    const reminders = await screen.findByRole('region', { name: 'Te falta completar' })
+    expect(within(reminders).getByText('Revisa tu autorización')).toBeInTheDocument()
+    expect(within(reminders).getByRole('link', { name: 'Revisar: Revisa tu autorización' })).toHaveAttribute('href', '/my-profile#reconocimiento')
+
+    // Cada aviso se descarta con su propia clave.
+    await user.click(within(reminders).getByRole('button', { name: 'Descartar: Revisa tu autorización' }))
+    expect(window.localStorage.getItem(dismissedReminderKey('res-1', 'face-review'))).toBe('1')
+    expect(screen.queryByText('Revisa tu autorización')).not.toBeInTheDocument()
+  })
+
+  it('sin el permiso, con la función apagada o si falla la consulta no se recuerda el rostro', async () => {
+    reply({ face: makeBiometricStateWire() })
+    await renderLoaded()
+    expect(screen.queryByText('Reconocimiento en el acceso')).not.toBeInTheDocument()
   })
 
   it('"Registra tu vehículo" aparece sin vehículos y lleva a registrarlo', async () => {

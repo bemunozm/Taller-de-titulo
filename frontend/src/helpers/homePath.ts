@@ -8,6 +8,11 @@ export const CAMERAS_PATH = '/cameras'
 export const RESIDENT_DASHBOARD_PATH = '/resident'
 /** Configuración guiada de un residente nuevo; se muestra antes de su panel hasta que la termina. */
 export const ONBOARDING_PATH = '/welcome'
+/** Pantalla "La política cambió": se muestra antes de cualquier ruta protegida mientras la política vigente no esté aceptada. */
+export const POLICY_UPDATE_PATH = '/policy-update'
+
+/** Mi perfil: es lo único que deja ver la compuerta de la política a un residente que aún no la acepta (ejercer sus derechos). */
+export const PROFILE_PATH = '/my-profile'
 
 export const ADMIN_DASHBOARD_PERMISSION = 'admin.dashboard'
 /** Ver todo el condominio y no solo la propia familia (lo tiene el personal; el Residente no). */
@@ -19,6 +24,10 @@ interface HomePathUser {
   roles?: ReadonlyArray<{ permissions?: ReadonlyArray<{ name: string }> | null }> | null
   /** `null`: el onboarding está pendiente. `undefined` (backend antiguo): no hay onboarding. */
   onboardingCompletedAt?: string | null
+  /** Versión de la política que la persona aceptó (`null`: nunca aceptó; `undefined`: el servidor no lo informó). */
+  privacyPolicyAcceptedVersion?: string | null
+  /** Versión vigente según el servidor; si falta (respuesta vieja o incompleta) no se bloquea a nadie. */
+  currentPrivacyPolicyVersion?: string
 }
 
 /** Destino natural según los permisos, sin considerar el onboarding. */
@@ -45,6 +54,40 @@ function naturalPathFor(user: HomePathUser): string {
 export function needsOnboarding(user: HomePathUser | null | undefined): boolean {
   if (!user) return false
   return user.onboardingCompletedAt === null && naturalPathFor(user) === RESIDENT_DASHBOARD_PATH
+}
+
+/**
+ * ¿Hay que pedirle que acepte la política vigente antes de seguir? Sí si la versión que aceptó es distinta de la
+ * vigente (o nunca aceptó), salvo que le falte el asistente: el residente que aún lo debe hacer acepta la política en
+ * su paso "Privacidad". Si el servidor no informa la versión vigente o la aceptada (respuesta vieja o incompleta)
+ * no se bloquea: ante la duda, la persona sigue.
+ */
+export function needsPolicyAcceptance(user: HomePathUser | null | undefined): boolean {
+  if (!user) return false
+  const current = user.currentPrivacyPolicyVersion
+  if (!current || user.privacyPolicyAcceptedVersion === undefined) return false
+  if (needsOnboarding(user)) return false
+  return user.privacyPolicyAcceptedVersion !== current
+}
+
+/** `/policy-update` puede estar pendiente para cualquiera; qué hace la app con eso depende del tipo de cuenta. */
+export type PolicyAcceptanceMode = 'none' | 'blocking' | 'notice'
+
+/**
+ * Cómo afecta la política pendiente a esta cuenta:
+ * - `none`: no hay nada pendiente.
+ * - `blocking`: es residente (su destino natural es `/resident`, la misma noción de `needsOnboarding`) y debe
+ *   aceptar antes de usar la app; solo ve la pantalla de la política y, para ejercer sus derechos, su perfil.
+ * - `notice`: es personal (administrador, conserje, seguridad, etc.): nunca se redirige, solo ve un aviso.
+ */
+export function policyAcceptanceMode(user: HomePathUser | null | undefined): PolicyAcceptanceMode {
+  if (!user || !needsPolicyAcceptance(user)) return 'none'
+  return naturalPathFor(user) === RESIDENT_DASHBOARD_PATH ? 'blocking' : 'notice'
+}
+
+/** ¿La política pendiente bloquea el uso de la app a esta cuenta? Solo a los residentes. */
+export function isPolicyBlocking(user: HomePathUser | null | undefined): boolean {
+  return policyAcceptanceMode(user) === 'blocking'
 }
 
 /**

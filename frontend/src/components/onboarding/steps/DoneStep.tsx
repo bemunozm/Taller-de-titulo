@@ -15,6 +15,7 @@ import { getApiErrorStatus } from '@/helpers/httpErrors'
 import { RESIDENT_DASHBOARD_PATH } from '@/helpers/homePath'
 import { clearOnboardingStep } from '@/helpers/onboarding'
 import { buildOnboardingSummary } from '@/helpers/onboardingSummary'
+import { useBiometricState } from '@/hooks/useBiometrics'
 import { useDeviceSignals } from '@/hooks/useDeviceSignals'
 import { useMyHousehold } from '@/hooks/useMyHousehold'
 import type { User } from '@/types/index'
@@ -27,6 +28,8 @@ export function DoneStep({ user, onBack, goToStep }: OnboardingStepScreenProps) 
   const household = useMyHousehold()
   // Instalada y avisos se leen del navegador en vivo, no de lo que la persona hizo en el paso.
   const device = useDeviceSignals()
+  // El registro del rostro solo cuenta si se ofrece: sin estado (carga o error) no hay fila.
+  const face = useBiometricState()
 
   const finish = useMutation({
     mutationFn: completeOnboarding,
@@ -50,13 +53,14 @@ export function DoneStep({ user, onBack, goToStep }: OnboardingStepScreenProps) 
     },
   })
 
-  const loading = vehicles.isLoading || visits.isLoading || household.isLoading || device.notifications === undefined
+  const loading = vehicles.isLoading || visits.isLoading || household.isLoading || face.isLoading || device.notifications === undefined
   const rows = buildOnboardingSummary({
     user,
     vehicleCount: vehicles.data?.length,
     visitCount: visits.data?.length,
     household: household.isError ? undefined : household.data,
     device,
+    face: face.data,
   })
   const pending = rows.filter((row) => !row.done)
 

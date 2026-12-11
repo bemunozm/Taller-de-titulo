@@ -11,9 +11,12 @@ import { SetupReminders } from '@/components/home/SetupReminders'
 import { VehiclesCard } from '@/components/home/VehiclesCard'
 import { VisitsTodayCard } from '@/components/home/VisitsTodayCard'
 import { InviteMemberSheet } from '@/components/onboarding/InviteMemberSheet'
+import { computeFaceReminder, type FaceReminderId } from '@/helpers/biometrics'
+import { FACE_PROFILE_ROUTE } from '@/helpers/faceProfile'
 import { computeOnboardingReminders, type OnboardingReminderId } from '@/helpers/onboarding'
 import { buildSummary, householdPlace } from '@/helpers/residentHome'
 import { useAuth } from '@/hooks/useAuth'
+import { useBiometricState } from '@/hooks/useBiometrics'
 import { useDeviceSignals } from '@/hooks/useDeviceSignals'
 import { useDismissedReminder } from '@/hooks/useDismissedReminder'
 import { useMyHousehold } from '@/hooks/useMyHousehold'
@@ -109,11 +112,24 @@ export function ResidentDashboardView() {
   const canInvite = isHead && myHousehold?.canInvite === true
 
   const [phoneDismissed, dismissPhone] = useDismissedReminder(user?.id, 'phone')
+  // Los tres avisos del rostro se descartan por separado: descartar uno no oculta para siempre otro.
+  const [faceDismissed, dismissFace] = useDismissedReminder(user?.id, 'face')
+  const [faceFinishDismissed, dismissFaceFinish] = useDismissedReminder(user?.id, 'face-finish')
+  const [faceReviewDismissed, dismissFaceReview] = useDismissedReminder(user?.id, 'face-review')
   const device = useDeviceSignals()
+  // Solo quien puede registrar su propio rostro consulta el estado; sin dato no se recuerda nada.
+  const biometrics = useBiometricState(hasPermission('biometrics.manage-own'))
+  const dismissedFace: FaceReminderId[] = [
+    ...(faceDismissed ? (['face'] as const) : []),
+    ...(faceFinishDismissed ? (['face-finish'] as const) : []),
+    ...(faceReviewDismissed ? (['face-review'] as const) : []),
+  ]
+  const faceReminder = computeFaceReminder({ state: biometrics.data, dismissed: dismissedFace, to: FACE_PROFILE_ROUTE })
   const vehicleRows = dataOf(data?.vehicles)
   const reminders = loading
     ? []
-    : computeOnboardingReminders({
+    : [
+        ...computeOnboardingReminders({
         vehicleCount: vehicleRows ? vehicleRows.length : undefined,
         isHouseholdHead: isHead,
         canInvite,
@@ -123,10 +139,15 @@ export function ResidentDashboardView() {
         hasPhone: !user || (typeof user.phone === 'string' && user.phone.trim() !== ''),
         phoneDismissed,
         device,
-      })
+      }),
+        ...(faceReminder ? [faceReminder] : []),
+      ]
 
   const handleDismiss = (id: OnboardingReminderId) => {
     if (id === 'phone') dismissPhone()
+    if (id === 'face') dismissFace()
+    if (id === 'face-finish') dismissFaceFinish()
+    if (id === 'face-review') dismissFaceReview()
   }
 
   const wantsHousehold = params.get(HOUSEHOLD_PARAM) === '1'

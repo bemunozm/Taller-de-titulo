@@ -147,7 +147,7 @@ describe('updateCameraGuardianPassageLine', () => {
 
   it('409 (función de rostro apagada) y 403 sin mensaje del servidor tienen texto legible', async () => {
     apiMock.patch.mockRejectedValueOnce(httpError(409, {}))
-    await expect(updateCameraGuardianFace(ID, 'shadow')).rejects.toMatchObject({ status: 409, message: expect.stringContaining('apagada') })
+    await expect(updateCameraGuardianFace(ID, 'shadow')).rejects.toMatchObject({ status: 409, message: expect.stringContaining('apagado') })
     apiMock.patch.mockRejectedValueOnce(httpError(403, {}))
     await expect(updateCameraGuardianFace(ID, 'shadow')).rejects.toMatchObject({ status: 403, message: expect.stringContaining('permiso') })
   })

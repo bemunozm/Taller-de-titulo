@@ -38,7 +38,7 @@ const features = [
     delay: 0.4
   },
   {
-    // Antes "Control Biométrico": Vigilia no usa biometría (ver la política de privacidad).
+    // Antes "Control Biométrico": hoy ninguna función de acceso usa el rostro (el registro opcional del residente aún no abre nada); ver la política de privacidad.
     title: 'Control de Accesos',
     desc: 'Sincronización con el citófono y los dispositivos de acceso para un ecosistema unificado.',
     icon: KeyIcon,
