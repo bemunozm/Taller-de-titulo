@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { cleanup, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DeviceSignals } from '@/helpers/onboarding'
@@ -90,6 +90,7 @@ function signIn(permissions: ReadonlyArray<string> = RESIDENT_PERMISSIONS, overr
     name: 'Marcela Díaz',
     phone: '+56912345678',
     isHouseholdHead: true,
+    familyId: 'fam-1',
     ...accessUser('Residente', permissions),
     ...overrides,
   }
@@ -596,6 +597,23 @@ describe('Te falta completar (recordatorios de la configuración inicial)', () =
     await user.click(within(reminders).getByRole('button', { name: 'Descartar: Revisa tu autorización' }))
     expect(window.localStorage.getItem(dismissedReminderKey('res-1', 'face-review'))).toBe('1')
     expect(screen.queryByText('Revisa tu autorización')).not.toBeInTheDocument()
+  })
+
+  it('sin familia no se invita a registrar el rostro, pero sí se recuerda terminar o revisar', async () => {
+    signIn([...RESIDENT_PERMISSIONS, 'biometrics.manage-own'], { familyId: null })
+    reply({ face: makeBiometricStateWire() })
+    await renderLoaded()
+    expect(screen.queryByText('Reconocimiento en el acceso')).not.toBeInTheDocument()
+    cleanup()
+
+    reply({ face: makeBiometricStateWire({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '0.9', current: false } }) })
+    await renderLoaded()
+    expect(await screen.findByText('Revisa tu autorización')).toBeInTheDocument()
+    cleanup()
+
+    reply({ face: makeBiometricStateWire({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '1.1', current: true } }) })
+    await renderLoaded()
+    expect(await screen.findByText('Termina tu registro')).toBeInTheDocument()
   })
 
   it('sin el permiso, con la función apagada o si falla la consulta no se recuerda el rostro', async () => {

@@ -39,6 +39,17 @@ export function isFaceEnrollmentOffered(state: BiometricState | null | undefined
 }
 
 /**
+ * ¿Se invita activamente a registrar el rostro (paso del asistente, fila del resumen, recordatorio de Inicio)?
+ * La función debe ofrecerse y, además, la cuenta tener familia (`invite`); quien ya empezó (autorización vigente
+ * o desactualizada, o tomas registradas) sigue viéndolo aunque no tenga familia, para no dejar a nadie a medias.
+ * Mi perfil no usa esto: ahí el registro está disponible para cualquier cuenta con el permiso.
+ */
+export function isFaceInvitationDue(state: BiometricState | null | undefined, invite: boolean): state is BiometricState {
+  if (!isFaceEnrollmentOffered(state)) return false
+  return invite || faceEnrollmentStatus(state) !== 'no_consent'
+}
+
+/**
  * ¿Hay que pedir la declaración de mayoría de edad junto con la autorización? Mientras la persona sea elegible,
  * SIEMPRE: el servidor la exige también si la cuenta registra edad >= 18 (`adultDeclarationRequired`).
  */
@@ -153,8 +164,8 @@ function pluralTakes(count: number): string {
  * Fila del resumen final para este paso, con la forma de `buildOnboardingSummary`. `null` si no corresponde
  * mostrarla: el estado aún no llega (o falló) o la persona no puede usarlo. Sin dato no se afirma nada.
  */
-export function buildFaceSummaryRow(state: BiometricState | null | undefined): FaceSummaryRow | null {
-  if (!isFaceEnrollmentOffered(state)) return null
+export function buildFaceSummaryRow(state: BiometricState | null | undefined, invite = true): FaceSummaryRow | null {
+  if (!isFaceInvitationDue(state, invite)) return null
   const label = FACE_ONBOARDING_STEP.title
   const status = faceEnrollmentStatus(state)
   const progress = faceProgress(state)
@@ -187,14 +198,16 @@ interface FaceReminderInput {
   dismissed?: ReadonlyArray<FaceReminderId>
   /** Destino de la acción; `null` si abre una hoja en el mismo panel. */
   to?: string | null
+  /** La cuenta pertenece a una familia: sin ella solo se recuerda a quien ya empezó. Por defecto, sí. */
+  invite?: boolean
 }
 
 /**
  * Recordatorio de Inicio para este paso, con la forma de `computeOnboardingReminders` (que no lo incluye aún).
  * Aparece mientras falta algo: sin autorización, con una versión vieja del texto, o con tomas incompletas.
  */
-export function computeFaceReminder({ state, dismissed = [], to = null }: FaceReminderInput): FaceReminder | null {
-  if (!isFaceEnrollmentOffered(state)) return null
+export function computeFaceReminder({ state, dismissed = [], to = null, invite = true }: FaceReminderInput): FaceReminder | null {
+  if (!isFaceInvitationDue(state, invite)) return null
   const status = faceEnrollmentStatus(state)
   if (status === 'enrolled') return null
   const action = { to, dismissible: true } as const

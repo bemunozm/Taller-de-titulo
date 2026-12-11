@@ -737,3 +737,49 @@ describe('Paso de reconocimiento en el acceso en el asistente', () => {
     expect(screen.queryByText('Retomando donde quedaste…')).not.toBeInTheDocument()
   })
 })
+
+describe('Rostro según la familia de la cuenta', () => {
+  const wire = (overrides: Record<string, unknown> = {}) => vi.mocked(api.get).mockResolvedValue({ data: makeBiometricStateWire(overrides) })
+
+  beforeEach(() => {
+    vi.mocked(api.get).mockReset()
+  })
+
+  it('una cuenta sin familia tiene 8 pasos aunque el rostro se ofrezca', async () => {
+    wire()
+    renderWizard(makeSessionUser({ familyId: null }))
+
+    expect(await heading('Te damos la bienvenida, Ana')).toBeInTheDocument()
+    await waitFor(() => expect(vi.mocked(api.get)).toHaveBeenCalled())
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuetext', 'Paso 1 de 8: Bienvenida')
+  })
+
+  it('sin familia, con el registro a medias, el paso se mantiene (9 pasos)', async () => {
+    wire({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '1.1', current: true } })
+    renderWizard(makeSessionUser({ familyId: null }))
+
+    await waitFor(() => expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuemax', '9'))
+  })
+
+  it('sin familia, un paso del rostro guardado cae en vehículos', async () => {
+    wire()
+    window.localStorage.setItem(onboardingStorageKey(ME_ID), JSON.stringify({ step: 'face' }))
+    renderWizard(acceptedPrivacy({ familyId: null }))
+
+    expect(await heading(/vehículos/i)).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuemax', '8')
+  })
+
+  it('el resumen final no trae la fila del rostro sin familia y sí con familia', async () => {
+    window.localStorage.setItem(onboardingStorageKey(ME_ID), JSON.stringify({ step: 'done' }))
+    wire()
+    const first = renderWizard(acceptedPrivacy({ familyId: null, phone: '+56912345678' }))
+    const summary = await screen.findByRole('list', { name: 'Resumen de tu configuración' })
+    expect(within(summary).queryByText('Reconocimiento en el acceso')).not.toBeInTheDocument()
+    first.unmount()
+
+    renderWizard(acceptedPrivacy({ phone: '+56912345678' }))
+    const withFamily = await screen.findByRole('list', { name: 'Resumen de tu configuración' })
+    expect(await within(withFamily).findByText('Aún no lo configuras.')).toBeInTheDocument()
+  })
+})

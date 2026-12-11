@@ -31,6 +31,8 @@ interface SummaryInput {
   device?: DeviceSignals
   /** Estado del registro del rostro; sin él (carga, error o no se ofrece) no se agrega la fila. */
   face?: BiometricState | null
+  /** La cuenta pertenece a una familia: sin ella la fila del rostro solo sale si ya empezó. Por defecto, sí. */
+  inviteFace?: boolean
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -80,8 +82,8 @@ function deviceRow(device: DeviceSignals): OnboardingSummaryRow {
 }
 
 /** Lo configurado y lo pendiente, para la pantalla final. */
-export function buildOnboardingSummary({ user, vehicleCount, visitCount, household, device, face }: SummaryInput): OnboardingSummaryRow[] {
-  const faceRow = buildFaceSummaryRow(face)
+export function buildOnboardingSummary({ user, vehicleCount, visitCount, household, device, face, inviteFace = true }: SummaryInput): OnboardingSummaryRow[] {
+  const faceRow = buildFaceSummaryRow(face, inviteFace)
   const hasPhone = typeof user.phone === 'string' && user.phone.trim() !== ''
   const isHead = user.isHouseholdHead === true
   const privacyDone = hasAcceptedCurrentPrivacy(user)

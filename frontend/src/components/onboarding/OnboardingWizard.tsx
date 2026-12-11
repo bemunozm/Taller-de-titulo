@@ -11,6 +11,7 @@ import {
   saveOnboardingStep,
   type OnboardingStepId,
 } from '@/helpers/onboarding'
+import { belongsToHousehold } from '@/helpers/belongsToHousehold'
 import { useBiometricState } from '@/hooks/useBiometrics'
 import type { User } from '@/types/index'
 
@@ -30,7 +31,9 @@ interface OnboardingWizardProps {
 export function OnboardingWizard({ user }: OnboardingWizardProps) {
   const privacyAccepted = hasAcceptedCurrentPrivacy(user)
   const biometrics = useBiometricState()
-  const steps = useMemo(() => buildOnboardingSteps(biometrics.data), [biometrics.data])
+  // Se invita a registrar el rostro solo a quien pertenece a una familia (o ya empezó): `buildOnboardingSteps`.
+  const inviteFace = belongsToHousehold(user)
+  const steps = useMemo(() => buildOnboardingSteps(biometrics.data, inviteFace), [biometrics.data, inviteFace])
   const [stored] = useState(() => loadOnboardingStep(user.id))
   const [chosenId, setChosenId] = useState<OnboardingStepId | null>(null)
 

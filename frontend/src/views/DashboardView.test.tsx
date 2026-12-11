@@ -1,7 +1,9 @@
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { dismissedReminderKey } from '@/helpers/onboarding'
 import { accessUser } from '@/test/accessUsers'
+import { makeBiometricStateWire } from '@/test/biometricsFixtures'
 import { isoAgo, isoIn, makeAdminHome, makeChanges, makeCleanSystem, makeHousehold, makeHouseholdVehicles } from '@/test/homeFixtures'
 import { makeHousehold as makeMyHousehold } from '@/test/onboardingFixtures'
 import { renderWithProviders } from '@/test/renderWithProviders'
@@ -433,5 +435,96 @@ describe('DashboardView (Inicio de Administración)', () => {
     // Lo último que llegó sigue a la vista.
     expect(screen.getByRole('region', { name: 'Hoy' })).toBeInTheDocument()
     expect(screen.getByText('Pasos por el acceso')).toBeInTheDocument()
+  })
+})
+
+describe('DashboardView: invitación a registrar el rostro en "Tu casa"', () => {
+  const FACE_PERMISSIONS = [...ADMIN_PERMISSIONS, 'biometrics.manage-own']
+
+  function replyWithFace(face: unknown, { household = true }: { household?: boolean } = {}) {
+    apiMock.get.mockImplementation((url: string) => {
+      if (url === '/biometrics/me') return face ? Promise.resolve({ data: face }) : Promise.reject(new Error('Network Error'))
+      if (url === '/families/mine') return Promise.resolve({ data: makeMyHousehold() })
+      return Promise.resolve({ data: makeAdminHome(household ? { household: { ok: true, data: makeHousehold() } } : {}) })
+    })
+  }
+  const biometricCalls = () => apiMock.get.mock.calls.filter(([url]) => url === '/biometrics/me').length
+
+  beforeEach(() => window.localStorage.clear())
+
+  it('con familia, permiso y sin registro: la fila aparece con su enlace a Mi perfil', async () => {
+    signIn(FACE_PERMISSIONS)
+    replyWithFace(makeBiometricStateWire())
+    await renderLoaded()
+
+    const house = screen.getByRole('region', { name: 'Tu casa' })
+    const row = await within(house).findByRole('group', { name: 'Reconocimiento en el acceso' })
+    expect(within(row).getByRole('link', { name: 'Configurar: Reconocimiento en el acceso' })).toHaveAttribute('href', '/my-profile#reconocimiento')
+    expect(within(row).getByRole('button', { name: 'Descartar: Reconocimiento en el acceso' })).toBeInTheDocument()
+  })
+
+  it('sin el permiso no aparece y no se consulta GET /biometrics/me', async () => {
+    signIn()
+    replyWithFace(makeBiometricStateWire())
+    await renderLoaded()
+
+    await screen.findByRole('region', { name: 'Tu casa' })
+    expect(screen.queryByRole('group', { name: 'Reconocimiento en el acceso' })).not.toBeInTheDocument()
+    expect(biometricCalls()).toBe(0)
+  })
+
+  it('con la función apagada o la cuenta no elegible no aparece', async () => {
+    signIn(FACE_PERMISSIONS)
+    replyWithFace(makeBiometricStateWire({ enabled: false }))
+    const first = await renderLoaded()
+    await waitFor(() => expect(biometricCalls()).toBe(1))
+    expect(screen.queryByRole('group', { name: 'Reconocimiento en el acceso' })).not.toBeInTheDocument()
+    first.unmount()
+
+    replyWithFace(makeBiometricStateWire({ eligible: false, ineligibleReason: 'underage' }))
+    await renderLoaded()
+    await waitFor(() => expect(biometricCalls()).toBe(2))
+    expect(screen.queryByRole('group', { name: 'Reconocimiento en el acceso' })).not.toBeInTheDocument()
+  })
+
+  it('ya registrado: no aparece', async () => {
+    signIn(FACE_PERMISSIONS)
+    replyWithFace(
+      makeBiometricStateWire({
+        consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '1.1', current: true },
+        enrolled: true,
+      }),
+    )
+    await renderLoaded()
+    await waitFor(() => expect(biometricCalls()).toBe(1))
+    expect(screen.queryByRole('group', { name: 'Reconocimiento en el acceso' })).not.toBeInTheDocument()
+  })
+
+  it('descartar la oculta y queda descartada con la misma clave que usa el panel del residente', async () => {
+    const user = userEvent.setup()
+    signIn(FACE_PERMISSIONS)
+    replyWithFace(makeBiometricStateWire())
+    const first = await renderLoaded()
+
+    await user.click(await screen.findByRole('button', { name: 'Descartar: Reconocimiento en el acceso' }))
+    expect(screen.queryByRole('group', { name: 'Reconocimiento en el acceso' })).not.toBeInTheDocument()
+    expect(window.localStorage.getItem(dismissedReminderKey('admin-1', 'face'))).toBe('1')
+
+    first.unmount()
+    replyWithFace(makeBiometricStateWire())
+    await renderLoaded()
+    await waitFor(() => expect(biometricCalls()).toBe(2))
+    expect(screen.queryByRole('group', { name: 'Reconocimiento en el acceso' })).not.toBeInTheDocument()
+  })
+
+  it('sin familia no hay "Tu casa", ni fila, ni consulta del estado', async () => {
+    signIn(FACE_PERMISSIONS)
+    replyWithFace(makeBiometricStateWire(), { household: false })
+    await renderLoaded()
+
+    await screen.findByRole('region', { name: 'Hoy' })
+    expect(screen.queryByRole('region', { name: 'Tu casa' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('group', { name: 'Reconocimiento en el acceso' })).not.toBeInTheDocument()
+    expect(biometricCalls()).toBe(0)
   })
 })
