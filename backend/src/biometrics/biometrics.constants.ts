@@ -79,6 +79,11 @@ export const MIN_ENROLLMENT_AGE = 18;
 
 /** Código de la respuesta 503 cuando el servicio de rostro no está disponible. */
 export const FACE_UNAVAILABLE_CODE = 'FACE_UNAVAILABLE';
+/**
+ * 403: la cuenta no está en el piloto (`FACE_ENROLLMENT_PILOT_ONLY` encendido
+ * y sin el permiso `biometrics.pilot`) e intenta dar consentimiento o subir una pose.
+ */
+export const NOT_IN_PILOT_CODE = 'NOT_IN_PILOT';
 /** Código de la respuesta 409 cuando falta un consentimiento vigente y actual. */
 export const CONSENT_REQUIRED_CODE = 'CONSENT_REQUIRED';
 /** 409: se intenta registrar otra pose sin una pose `front` activa. */

@@ -35,9 +35,9 @@
   "state": {
     "description": "Forma del estado que devuelven GET /biometrics/me, POST /biometrics/me/consent, DELETE /biometrics/me/consent, DELETE /biometrics/me/enrollments/:id y, dentro de `state`, POST /biometrics/me/enrollments. Nunca lleva vectores, imagenes ni claves de objeto.",
     "fields": {
-      "enabled": "boolean (interruptor global FACE_ENROLLMENT_ENABLED)",
-      "eligible": "boolean (false si la cuenta declara age < 18)",
-      "ineligibleReason": "null | 'underage'",
+      "enabled": "boolean (SOLO el interruptor global FACE_ENROLLMENT_ENABLED; no depende de la cuenta ni del piloto: el selector de nivel de las camaras lo lee como funcion encendida en la instalacion)",
+      "eligible": "boolean (false si la cuenta declara age < 18, o si el piloto esta restringido y la cuenta no tiene biometrics.pilot)",
+      "ineligibleReason": "null | 'underage' | 'not_in_pilot' (con FACE_ENROLLMENT_PILOT_ONLY encendido y sin el permiso biometrics.pilot; si ademas es menor de edad gana 'underage')",
       "adultDeclarationRequired": "boolean (true mientras la persona sea elegible: el consentimiento exige SIEMPRE adultDeclared: true, tambien si la cuenta registra edad >= 18; false solo si eligible es false)",
       "consentTextVersion": "string (version vigente del texto)",
       "consentText": "string (texto EXACTO, en espanol, de la version vigente; la pantalla debe mostrar este texto y no otro. Se guarda su SHA-256 junto al consentimiento; cambiar el texto exige subir consentTextVersion)",
@@ -64,7 +64,7 @@
       "success": "201 + state",
       "errors": {
         "400": "textVersion no es la vigente, o adultDeclared no es true",
-        "403": "la cuenta declara age < 18",
+        "403": "la cuenta declara age < 18; o { code: 'NOT_IN_PILOT' } si FACE_ENROLLMENT_PILOT_ONLY esta encendido y la cuenta no tiene biometrics.pilot",
         "503": "{ code: 'FACE_UNAVAILABLE' } con el interruptor apagado"
       },
       "idempotent": "con un consentimiento vigente de esa version responde 201 + state sin cambios (no se audita). Con uno vigente de OTRA version lo reemplaza (revokeReason text_changed) y traspasa las poses activas al nuevo.",
@@ -85,7 +85,7 @@
       "concurrency": "Un registro en curso por persona (429 FACE_IN_PROGRESS) y un tope por proceso de analisis simultaneos hacia el manager (FACE_ANALYSIS_MAX_CONCURRENT, default 2; excedido: 429 FACE_BUSY). Si el manager responde 429 (o 503 con detalle 'busy') tambien es 429 FACE_BUSY. Ambos 429 de rostro traen { code, message, retryAfterSeconds } y son reintentables.",
       "errors": {
         "400": "archivo ausente, no es JPEG (firma), pesa mas de 2 MiB, campos de formulario de mas o con nombre/valor fuera de limites (multipart: 1 archivo y solo el campo pose), o pose invalida; tambien si el servidor de vision rechaza la imagen (p. ej. dimensiones demasiado grandes: ver managerImageLimits)",
-        "403": "la cuenta declara age < 18",
+        "403": "la cuenta declara age < 18; o { code: 'NOT_IN_PILOT' } (piloto restringido y sin biometrics.pilot, mismo mensaje que en el consentimiento)",
         "409": "{ code: 'CONSENT_REQUIRED' } sin consentimiento vigente de la version actual; { code: 'ENROLLMENT_LIMIT' } con maxEnrollments activas; { code: 'ENROLLMENT_CONFLICT' } dos subidas simultaneas de la misma pose; { code: 'FRONT_REQUIRED' } se sube otra pose sin una pose front activa",
         "429": "rate limit (30 por 10 minutos por usuario); { code: 'FACE_IN_PROGRESS', retryAfterSeconds } ya hay una foto de esa persona en analisis; { code: 'FACE_BUSY', retryAfterSeconds } el servicio de rostro esta saturado (reintentable)",
         "503": "{ code: 'FACE_UNAVAILABLE' } con el interruptor apagado, sin WORKER_MANAGER_URL, o si el servidor de vision responde 503, 401/403, agota el timeout o contesta algo que no cumple el contrato"
@@ -126,6 +126,7 @@
   "permissions": {
     "biometrics.manage-own": "Residente, Administrador, Desarrollador (el Administrador y el Desarrollador asignan el rol Residente: RoleAssignmentPolicy exige que el actor tenga todos sus permisos). El Super Administrador recibe todos.",
     "biometrics.manage": "Administrador (y Super Administrador).",
+    "biometrics.pilot": "NINGUN rol de sistema lo trae (los roles de sistema son inmutables por la API): se entrega con un rol personalizado asignado a las personas del piloto. El Super Administrador lo recibe como todos los permisos (sync al arrancar). Solo pesa con FACE_ENROLLMENT_PILOT_ONLY=true; no sustituye a biometrics.manage-own (ambos hacen falta para usar las rutas me). Regla por cuenta: puede dar consentimiento y subir poses si FACE_ENROLLMENT_ENABLED && (!FACE_ENROLLMENT_PILOT_ONLY || tiene biometrics.pilot). Revocar, borrar una pose y leer el propio recorte funcionan siempre. La galeria del worker, la ingesta de identidad, la revision y el nivel de camara NO miran el piloto: quien ya esta registrado y pierde el permiso sigue en la galeria hasta que revoque o la administracion lo purgue.",
     "biometrics.review": "Administrador (y Super Administrador). Revisión de la identificación facial en sombra (shadow.review). El Conserje y el Residente NO lo tienen. Poner una cámara en 'shadow' exige además biometrics.manage."
   },
   "rateLimits": {
@@ -146,6 +147,7 @@
     "description": "Ninguna es obligatoria (ni en produccion). deploy/docker-compose.prod.yml las pasa con default.",
     "env": {
       "FACE_ENROLLMENT_ENABLED": "boolean, default false. Interruptor global: apagado => GET /biometrics/me responde enabled:false y las escrituras (consentimiento y subida) 503; revocar y purgar siempre funcionan.",
+      "FACE_ENROLLMENT_PILOT_ONLY": "boolean, default false. Con true (y FACE_ENROLLMENT_ENABLED encendido) solo las cuentas con el permiso biometrics.pilot pueden dar consentimiento y subir poses: el resto recibe en GET /biometrics/me eligible:false + ineligibleReason:'not_in_pilot' (enabled sigue true) y 403 { code: 'NOT_IN_PILOT' } en esas dos escrituras. Apagarlo vuelve a habilitar a todas las cuentas con biometrics.manage-own.",
       "WORKER_FACE_TIMEOUT_MS": "entero 1000..120000, default 30000. Timeout de POST /face/analyze (debe superar el presupuesto de la peticion del manager). El backend no sigue redirecciones ni usa proxy de entorno hacia el manager.",
       "FACE_ANALYSIS_MAX_CONCURRENT": "entero 1..32, default 2. Analisis de rostro simultaneos hacia el manager por proceso del backend; el resto recibe 429 FACE_BUSY.",
       "RETENTION_BIOMETRIC_EVIDENCE_DAYS": "entero 0..1825, default 365. Dias que se conservan la IP y el user-agent (evidencia) de un consentimiento YA REVOCADO, contados desde revokedAt; despues se anulan en el barrido de retencion `biometricConsentEvidence` (conserva la fila, textVersion, textSha256, ageAtGrant, fechas y motivo). 0 = se anulan al revocar. Un consentimiento vigente nunca se toca; con revokeReason erasure se anulan en el acto. Opcional; es un dato personal: no corre con RETENTION_ENABLED=false.",
