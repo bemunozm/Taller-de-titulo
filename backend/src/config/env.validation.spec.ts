@@ -1319,20 +1319,6 @@ describe('FACE_ENROLLMENT_ENABLED y WORKER_FACE_TIMEOUT_MS (biometría)', () => 
     },
   );
 
-  it('FACE_ENROLLMENT_PILOT_ONLY es opcional también en producción y acepta true/false', () => {
-    const env = validEnv({ NODE_ENV: 'production' });
-    delete env.FACE_ENROLLMENT_PILOT_ONLY;
-    expect(() => validateEnv(env)).not.toThrow();
-    for (const value of ['true', 'false']) {
-      expect(() =>
-        validateEnv(validEnv({ FACE_ENROLLMENT_PILOT_ONLY: value })),
-      ).not.toThrow();
-    }
-    expect(() =>
-      validateEnv(validEnv({ FACE_ENROLLMENT_PILOT_ONLY: 'quizas' })),
-    ).toThrow(/FACE_ENROLLMENT_PILOT_ONLY/);
-  });
-
   it.each(['1000', '20000', '120000'])(
     'WORKER_FACE_TIMEOUT_MS acepta %s',
     (value) => {

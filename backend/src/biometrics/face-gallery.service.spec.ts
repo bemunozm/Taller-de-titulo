@@ -111,24 +111,6 @@ describe('FaceGalleryService', () => {
     expect(eligibilityCalls()).toHaveLength(0);
   });
 
-  it('FACE_ENROLLMENT_PILOT_ONLY NO toca la galería: depende solo del interruptor global', async () => {
-    eligibility = [[{ id: 'p1', userId: U1, createdAt: T }]];
-    const piloted = {
-      get: (name: string) =>
-        name === 'FACE_ENROLLMENT_ENABLED'
-          ? 'true'
-          : name === 'FACE_ENROLLMENT_PILOT_ONLY'
-            ? 'true'
-            : undefined,
-    } as unknown as ConfigService;
-    const service = new FaceGalleryService(piloted, repo);
-
-    await service.getGallery(ORG, 'm');
-
-    // Con el piloto restringido igual se consulta a los registrados.
-    expect(eligibilityCalls().length).toBeGreaterThan(0);
-  });
-
   it('sin ninguna cámara del condominio en shadow: galería vacía con su versión y sin cargar vectores', async () => {
     shadowCameras = [];
     eligibility = [[{ id: 'p1', userId: U1, createdAt: T }]];

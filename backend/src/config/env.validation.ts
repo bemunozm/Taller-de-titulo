@@ -920,9 +920,6 @@ const envFieldsSchema = z.object({
   // `enabled: false` y las escrituras 503. `WORKER_FACE_TIMEOUT_MS` es el
   // timeout de `POST /face/analyze` del manager (default 30000).
   FACE_ENROLLMENT_ENABLED: optionalNonBlank(booleanString),
-  // Piloto (opcional, default false): con el interruptor encendido, solo las
-  // cuentas con el permiso `biometrics.pilot` pueden registrar su rostro.
-  FACE_ENROLLMENT_PILOT_ONLY: optionalNonBlank(booleanString),
   WORKER_FACE_TIMEOUT_MS: optionalNonBlank(
     integerDuration(120_000, 'milisegundos', 1_000),
   ),
