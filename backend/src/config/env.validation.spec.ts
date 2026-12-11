@@ -1685,6 +1685,44 @@ describe('WORKERS_READ_FROM_MEDIAMTX / MEDIAMTX_VISION_SECRET / MEDIAMTX_RTSP_UR
     ).toThrow(/MEDIAMTX_VISION_SECRET: .*placeholder/);
   });
 
+  it.each(['true', 'false'])(
+    'CAMERAS_PREVIEW_SUB_STREAM acepta %s',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ CAMERAS_PREVIEW_SUB_STREAM: value })),
+      ).not.toThrow();
+    },
+  );
+
+  it('CAMERAS_PREVIEW_SUB_STREAM es opcional (default true) y en blanco cuenta como ausente', () => {
+    expect(() => validateEnv(validEnv({}))).not.toThrow();
+    for (const value of [undefined, '', '   ']) {
+      expect(() =>
+        validateEnv(validEnv({ CAMERAS_PREVIEW_SUB_STREAM: value })),
+      ).not.toThrow();
+    }
+  });
+
+  it.each(['yes', '1', 'TRUE', 'on', 'si'])(
+    'CAMERAS_PREVIEW_SUB_STREAM rechaza %p',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ CAMERAS_PREVIEW_SUB_STREAM: value })),
+      ).toThrow(/CAMERAS_PREVIEW_SUB_STREAM: debe ser "true" o "false"/);
+    },
+  );
+
+  it('CAMERAS_PREVIEW_SUB_STREAM=true sin CAMERAS_REGISTER_IN_MEDIAMTX no hace fallar el arranque', () => {
+    expect(() =>
+      validateEnv(
+        validEnv({
+          CAMERAS_PREVIEW_SUB_STREAM: 'true',
+          CAMERAS_REGISTER_IN_MEDIAMTX: undefined,
+        }),
+      ),
+    ).not.toThrow();
+  });
+
   it('WORKERS_READ_FROM_MEDIAMTX solo acepta true o false', () => {
     expect(() =>
       validateEnv(validEnv({ WORKERS_READ_FROM_MEDIAMTX: 'yes' })),

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { isAxiosError } from 'axios'
 import api from '@/lib/axios'
+import type { StreamQuality } from '@/types/index'
 
 export type WhepStatus = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'failed'
 export type WhepFailure = 'forbidden' | 'unreachable'
@@ -45,11 +46,19 @@ interface UseWhepStreamOptions {
    * tras una pausa.
    */
   startDelayMs?: number
+  /**
+   * Calidad pedida (por defecto `main`). Solo `sub` viaja en la petición, así un
+   * backend sin sub-stream recibe exactamente lo de siempre. Cambiarla con el
+   * hook montado cierra la conexión y negocia otra.
+   */
+  quality?: StreamQuality
   /** Fuente de azar del jitter del backoff (inyectable en tests). */
   random?: () => number
 }
 
 interface WhepStream extends WhepState {
+  /** Calidad que el servidor sirvió de verdad (puede ser `main` aunque se pidiera `sub`). */
+  servedQuality: StreamQuality
   /** Vuelve a conectar desde cero (tras agotar los reintentos). */
   retry: () => void
 }
@@ -100,9 +109,11 @@ export function useWhepStream({
   enabled,
   videoRef,
   startDelayMs = 0,
+  quality = 'main',
   random = Math.random,
 }: UseWhepStreamOptions): WhepStream {
   const [state, setState] = useState<WhepState>(enabled ? CONNECTING : IDLE)
+  const [servedQuality, setServedQuality] = useState<StreamQuality>('main')
   const [session, setSession] = useState(0)
   const hasStartedRef = useRef(false)
   const startDelayRef = useRef(startDelayMs)
@@ -115,10 +126,12 @@ export function useWhepStream({
   useEffect(() => {
     if (!enabled) {
       setState(IDLE)
+      setServedQuality('main')
       return
     }
 
     setState(CONNECTING)
+    setServedQuality('main')
 
     const video = videoRef.current
     const abort = new AbortController()
@@ -197,13 +210,20 @@ export function useWhepStream({
         // Auth por cookie httpOnly (better-auth): `api` ya envía `withCredentials`.
         const response = await api.post(
           '/streams/whep',
-          { offer: current.localDescription?.sdp ?? offer.sdp, cameraMount: cameraId },
+          {
+            offer: current.localDescription?.sdp ?? offer.sdp,
+            cameraMount: cameraId,
+            ...(quality === 'sub' ? { quality } : {}),
+          },
           { signal: abort.signal },
         )
         if (pc !== current) return
 
         const answer: unknown = response.data?.answer ?? response.data
         if (typeof answer !== 'string') throw new Error('invalid-whep-answer')
+        // Antes de aplicar la respuesta: `live` solo llega después, así que nunca se ve "en vivo" con la calidad aún por conocer.
+        // Un backend viejo no informa la calidad: era la principal.
+        setServedQuality(response.data?.quality === 'sub' ? 'sub' : 'main')
         await current.setRemoteDescription({ type: 'answer', sdp: answer })
       } catch (error) {
         // Una conexión reemplazada o cerrada ya no es asunto de nadie.
@@ -235,7 +255,7 @@ export function useWhepStream({
       closeConnection()
       releaseVideo(video)
     }
-  }, [cameraId, enabled, session, videoRef])
+  }, [cameraId, enabled, quality, session, videoRef])
 
-  return { ...state, retry }
+  return { ...state, servedQuality, retry }
 }

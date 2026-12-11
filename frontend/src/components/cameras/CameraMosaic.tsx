@@ -58,6 +58,7 @@ export function CameraMosaic({ cameras, onOpen }: CameraMosaicProps) {
                 location={camera.location}
                 variant="tile"
                 autoPause
+                quality={camera.hasSubStream === true ? 'sub' : 'main'}
                 startDelayMs={Math.min(index * TILE_START_STAGGER_MS, TILE_START_DELAY_MAX_MS)}
                 unavailableReason={getUnavailableReason(camera)}
                 onExpand={() => onOpen(camera.id)}

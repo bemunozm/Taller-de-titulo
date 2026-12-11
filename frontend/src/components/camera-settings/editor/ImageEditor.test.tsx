@@ -65,6 +65,14 @@ beforeEach(() => {
   latest = null
 })
 
+describe('ImageEditor: calidad del video', () => {
+  it('el dibujo de zonas siempre ve la calidad principal', async () => {
+    await renderEditor()
+
+    expect(screen.getByTestId('video')).toHaveAttribute('data-quality', 'main')
+  })
+})
+
 describe('ImageEditor: toques con el dedo', () => {
   it('un toque agrega un punto y con 3 se enciende "Cerrar zona"', async () => {
     const { surface } = await renderEditor()

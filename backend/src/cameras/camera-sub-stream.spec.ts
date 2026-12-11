@@ -1,6 +1,9 @@
 import {
   baseMountOfSub,
+  companionSubSource,
   deriveSubstreamUrl,
+  isPreviewSubStreamEnabled,
+  previewSubSource,
   subMountOf,
   SUB_PATH_SUFFIX,
 } from './camera-sub-stream';
@@ -80,5 +83,84 @@ describe('path compañero', () => {
       expect(slug(name)).not.toContain('_');
       expect(baseMountOfSub(slug(name))).toBeNull();
     }
+  });
+});
+
+describe('companionSubSource / previewSubSource (criterio único del path compañero)', () => {
+  const SOURCE_HD = 'rtsp://admin:pw@10.0.0.1/a-hd';
+  const SOURCE_SUB = 'rtsp://admin:pw@10.0.0.1/a';
+  const BASE = { CAMERAS_REGISTER_IN_MEDIAMTX: 'true' };
+  const active = { active: true, enableLpr: false };
+  const activeLpr = { active: true, enableLpr: true };
+
+  it('isPreviewSubStreamEnabled: default true, "false" apaga, requiere el registro automático', () => {
+    expect(isPreviewSubStreamEnabled(BASE)).toBe(true);
+    expect(
+      isPreviewSubStreamEnabled({ ...BASE, CAMERAS_PREVIEW_SUB_STREAM: '' }),
+    ).toBe(true);
+    expect(
+      isPreviewSubStreamEnabled({
+        ...BASE,
+        CAMERAS_PREVIEW_SUB_STREAM: 'true',
+      }),
+    ).toBe(true);
+    expect(
+      isPreviewSubStreamEnabled({
+        ...BASE,
+        CAMERAS_PREVIEW_SUB_STREAM: 'false',
+      }),
+    ).toBe(false);
+    expect(isPreviewSubStreamEnabled({})).toBe(false);
+    expect(
+      isPreviewSubStreamEnabled({ CAMERAS_REGISTER_IN_MEDIAMTX: 'false' }),
+    ).toBe(false);
+  });
+
+  it('vista previa encendida: toda cámara activa con sub derivable, con o sin LPR', () => {
+    expect(companionSubSource(active, SOURCE_HD, BASE)).toBe(SOURCE_SUB);
+    expect(companionSubSource(activeLpr, SOURCE_HD, BASE)).toBe(SOURCE_SUB);
+    expect(previewSubSource(active, SOURCE_HD, BASE)).toBe(SOURCE_SUB);
+  });
+
+  it('cámara inactiva, origen sin sub o ausente: ninguno', () => {
+    expect(
+      companionSubSource({ active: false, enableLpr: true }, SOURCE_HD, BASE),
+    ).toBeNull();
+    expect(companionSubSource(active, SOURCE_SUB, BASE)).toBeNull();
+    expect(companionSubSource(active, null, BASE)).toBeNull();
+  });
+
+  it('un sub que apunta al propio MediaMTX no se ofrece', () => {
+    expect(
+      companionSubSource(
+        active,
+        'rtsp://vigilia-vision:x@mediamtx:8554/cam-hd',
+        BASE,
+      ),
+    ).toBeNull();
+  });
+
+  it('vista previa apagada: solo el LPR con visión central conserva el compañero', () => {
+    const off = { ...BASE, CAMERAS_PREVIEW_SUB_STREAM: 'false' };
+    const offVision = { ...off, WORKERS_READ_FROM_MEDIAMTX: 'true' };
+
+    expect(companionSubSource(active, SOURCE_HD, off)).toBeNull();
+    expect(companionSubSource(activeLpr, SOURCE_HD, off)).toBeNull();
+    expect(companionSubSource(active, SOURCE_HD, offVision)).toBeNull();
+    expect(companionSubSource(activeLpr, SOURCE_HD, offVision)).toBe(
+      SOURCE_SUB,
+    );
+    // ...pero la app no lo ve: previewSubSource exige la vista previa.
+    expect(previewSubSource(activeLpr, SOURCE_HD, offVision)).toBeNull();
+  });
+
+  it('sin registro automático nada se registra (función inerte)', () => {
+    expect(companionSubSource(active, SOURCE_HD, {})).toBeNull();
+    expect(
+      companionSubSource(activeLpr, SOURCE_HD, {
+        WORKERS_READ_FROM_MEDIAMTX: 'true',
+      }),
+    ).toBeNull();
+    expect(previewSubSource(active, SOURCE_HD, {})).toBeNull();
   });
 });

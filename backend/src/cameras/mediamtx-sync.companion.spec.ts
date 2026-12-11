@@ -17,6 +17,7 @@ const SOURCE_SUB = 'rtsp://admin:Sup3rSecreta@10.0.0.1/a';
 const ENV_KEYS = [
   'CAMERAS_ENCRYPTION_KEY',
   'CAMERAS_REGISTER_IN_MEDIAMTX',
+  'CAMERAS_PREVIEW_SUB_STREAM',
   'WORKERS_READ_FROM_MEDIAMTX',
 ] as const;
 
@@ -50,7 +51,11 @@ describe('MediamtxSyncService — path sub compañero', () => {
   const previous: Record<string, string | undefined> = {};
   let rows: Camera[];
   let repo: { find: jest.Mock; update: jest.Mock };
-  let mediamtx: { getHealth: jest.Mock; registerSource: jest.Mock };
+  let mediamtx: {
+    getHealth: jest.Mock;
+    registerSource: jest.Mock;
+    deregisterSource: jest.Mock;
+  };
   let logged: string[];
   let service: MediamtxSyncService;
 
@@ -74,6 +79,8 @@ describe('MediamtxSyncService — path sub compañero', () => {
   beforeEach(() => {
     process.env.CAMERAS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
     process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
+    // Aísla el compañero del LPR: la vista previa se prueba más abajo.
+    process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
     delete process.env.WORKERS_READ_FROM_MEDIAMTX;
     rows = [
       camera({ id: CAM_A, mountPath: 'cam-a' }),
@@ -89,6 +96,7 @@ describe('MediamtxSyncService — path sub compañero', () => {
     mediamtx = {
       getHealth: jest.fn().mockResolvedValue(UP),
       registerSource: jest.fn().mockResolvedValue(undefined),
+      deregisterSource: jest.fn().mockResolvedValue(undefined),
     };
     logged = [];
     for (const level of ['log', 'warn', 'error'] as const) {
@@ -174,5 +182,132 @@ describe('MediamtxSyncService — path sub compañero', () => {
     });
     expect(repo.update).not.toHaveBeenCalled();
     expect(logged.join('\n')).not.toMatch(/Sup3rSecreta/);
+  });
+
+  describe('vista previa en sub-stream (CAMERAS_PREVIEW_SUB_STREAM)', () => {
+    beforeEach(() => {
+      delete process.env.CAMERAS_PREVIEW_SUB_STREAM; // default: encendida
+    });
+
+    it('registra el compañero de toda cámara activa con sub derivable, también SIN LPR', async () => {
+      const result = await service.resyncAll();
+
+      expect(result).toEqual({ registered: 3, failed: 0, skipped: 0 });
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        'cam-a__sub',
+        SOURCE_SUB,
+      );
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        'cam-b__sub',
+        SOURCE_SUB,
+      );
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        `${CAM_C}__sub`,
+        SOURCE_SUB,
+      );
+    });
+
+    it('la lectura de cámaras pide también active (el criterio es único)', async () => {
+      await service.resyncAll();
+
+      const options = repo.find.mock.calls[0][0] as {
+        select: Record<string, boolean>;
+      };
+      expect(options.select.active).toBe(true);
+      expect(options.select.enableLpr).toBe(true);
+    });
+
+    it('una fuente sin sub derivable no genera compañero y borra uno viejo', async () => {
+      rows = [
+        camera({
+          id: CAM_A,
+          mountPath: 'cam-a',
+          encryptedSourceUrl: encryptString(SOURCE_SUB),
+        }),
+      ];
+
+      await service.resyncAll();
+
+      expect(mediamtx.registerSource).toHaveBeenCalledTimes(1);
+      expect(mediamtx.deregisterSource).toHaveBeenCalledWith('cam-a__sub');
+    });
+
+    it('colisión: si <mount>__sub es el mountPath real de otra cámara no se registra ni se borra', async () => {
+      rows = [
+        camera({ id: CAM_A, mountPath: 'cam-a' }),
+        camera({ id: CAM_B, mountPath: 'cam-a__sub' }),
+      ];
+
+      await service.resyncAll();
+
+      expect(mediamtx.registerSource).toHaveBeenCalledWith('cam-a', SOURCE_HD);
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        'cam-a__sub',
+        SOURCE_HD,
+      ); // el principal REAL de B, no el compañero de A
+      expect(mediamtx.registerSource).not.toHaveBeenCalledWith(
+        'cam-a__sub',
+        SOURCE_SUB,
+      );
+      expect(mediamtx.deregisterSource).not.toHaveBeenCalledWith('cam-a__sub');
+    });
+
+    it('un sub que apunta al propio MediaMTX no se registra', async () => {
+      rows = [
+        camera({
+          id: CAM_A,
+          mountPath: 'cam-a',
+          encryptedSourceUrl: encryptString(
+            'rtsp://vigilia-vision:x@mediamtx:8554/cam-hd',
+          ),
+        }),
+      ];
+
+      await service.resyncAll();
+
+      expect(mediamtx.registerSource).not.toHaveBeenCalledWith(
+        'cam-a__sub',
+        expect.anything(),
+      );
+    });
+
+    it('vista previa apagada y visión encendida: queda solo el compañero del LPR, y el resto se borra', async () => {
+      process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
+      process.env.WORKERS_READ_FROM_MEDIAMTX = 'true';
+
+      await service.resyncAll();
+
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        'cam-a__sub',
+        SOURCE_SUB,
+      );
+      expect(mediamtx.registerSource).not.toHaveBeenCalledWith(
+        'cam-b__sub',
+        expect.anything(),
+      );
+      expect(mediamtx.deregisterSource).toHaveBeenCalledWith('cam-b__sub');
+      expect(mediamtx.deregisterSource).not.toHaveBeenCalledWith('cam-a__sub');
+    });
+
+    it('vista previa apagada y visión apagada: no toca compañeros', async () => {
+      process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
+
+      await service.resyncAll();
+
+      expect(mediamtx.registerSource).toHaveBeenCalledTimes(3);
+      expect(mediamtx.deregisterSource).not.toHaveBeenCalled();
+    });
+
+    it('si falla el borrado de un compañero que sobra no cuenta como fallo', async () => {
+      process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
+      process.env.WORKERS_READ_FROM_MEDIAMTX = 'true';
+      mediamtx.deregisterSource.mockRejectedValue(new Error('boom'));
+
+      await expect(service.resyncAll()).resolves.toEqual({
+        registered: 3,
+        failed: 0,
+        skipped: 0,
+      });
+    });
   });
 });

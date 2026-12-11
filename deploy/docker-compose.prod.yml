@@ -97,6 +97,10 @@ services:
       WORKERS_READ_FROM_MEDIAMTX: ${WORKERS_READ_FROM_MEDIAMTX:-false}
       MEDIAMTX_VISION_SECRET: ${MEDIAMTX_VISION_SECRET:-}
       MEDIAMTX_RTSP_URL: rtsp://mediamtx:8554
+      # The app's camera mosaic watches the normal-quality sub-stream (`<mount>__sub`
+      # path in MediaMTX); HD is requested only when a single camera is opened. On by
+      # default; "false" makes every viewer use HD again. Needs CAMERAS_REGISTER_IN_MEDIAMTX.
+      CAMERAS_PREVIEW_SUB_STREAM: ${CAMERAS_PREVIEW_SUB_STREAM:-true}
       # The hook only accepts the vision reader from the lpr container's fixed IP (below);
       # it must not be MediaMTX's own IP (172.30.0.10) or loopback.
       MEDIAMTX_VISION_ALLOWED_IPS: 172.30.0.20
