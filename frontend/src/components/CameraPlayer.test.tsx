@@ -66,8 +66,8 @@ describe('CameraPlayer: calidad', () => {
   })
 })
 
-describe('CameraPlayer: captura según la calidad servida', () => {
-  it('en un cuadro en vivo con calidad servida "sub" no hay botón de captura', async () => {
+describe('CameraPlayer: botón de captura según la variante', () => {
+  it('un cuadro del mosaico en vivo nunca tiene botón de captura, con calidad servida "sub"', async () => {
     postMock.mockResolvedValue({ data: { answer: 'answer-sdp', quality: 'sub' } })
     await renderLivePlayer({ variant: 'tile', quality: 'sub', onExpand: () => undefined })
 
@@ -76,36 +76,42 @@ describe('CameraPlayer: captura según la calidad servida', () => {
     expect(screen.getByRole('button', { name: 'Ampliar cámara' })).toBeInTheDocument()
   })
 
-  it('si pidió "sub" pero el backend sirvió "main", el botón se ve como siempre', async () => {
+  it('ni con calidad servida "main" (pidió "sub" y el backend cayó a la principal)', async () => {
     postMock.mockResolvedValue({ data: { answer: 'answer-sdp', quality: 'main' } })
     await renderLivePlayer({ variant: 'tile', quality: 'sub', onExpand: () => undefined })
 
-    expect(screen.getByRole('button', { name: 'Capturar foto' })).toBeInTheDocument()
+    expect(getStatus()).toBe('live')
+    expect(screen.queryByRole('button', { name: 'Capturar foto' })).not.toBeInTheDocument()
   })
 
-  it('un backend viejo (sin quality en la respuesta) deja el botón', async () => {
-    await renderLivePlayer({ variant: 'tile', quality: 'sub', onExpand: () => undefined })
+  it('ni con un backend viejo ni en un cuadro pedido como principal', async () => {
+    await renderLivePlayer({ variant: 'tile', quality: 'main', onExpand: () => undefined })
 
-    expect(screen.getByRole('button', { name: 'Capturar foto' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Capturar foto' })).not.toBeInTheDocument()
   })
 
-  it('la vista de una cámara (stage, principal) conserva el botón', async () => {
+  it('el cuadro sin ampliar tampoco tiene botón de captura', async () => {
+    await renderLivePlayer({ variant: 'tile' })
+
+    expect(screen.queryByRole('button', { name: 'Capturar foto' })).not.toBeInTheDocument()
+  })
+
+  it('la vista de una cámara (stage) en vivo sí lo tiene', async () => {
     await renderLivePlayer({ variant: 'stage', quality: 'main' })
 
     expect(screen.getByRole('button', { name: 'Capturar foto' })).toBeInTheDocument()
   })
 
-  it('no aparece en ningún instante al renegociar de principal a sub', async () => {
-    const { rerender } = await renderLivePlayer({ variant: 'tile', quality: 'main', onExpand: () => undefined })
-    expect(screen.getByRole('button', { name: 'Capturar foto' })).toBeInTheDocument()
-
-    postMock.mockResolvedValue({ data: { answer: 'answer-sdp', quality: 'sub' } })
-    rerender(<CameraPlayer cameraId="mount-1" name="Acceso principal" variant="tile" quality="sub" onExpand={() => undefined} />)
-    expect(screen.queryByRole('button', { name: 'Capturar foto' })).not.toBeInTheDocument()
+  it('el stage no lo muestra antes de estar en vivo', async () => {
+    renderPlayer({ variant: 'stage' })
     await flush()
-    act(() => FakePeerConnection.last.setConnectionState('connected'))
 
-    expect(getStatus()).toBe('live')
+    expect(screen.queryByRole('button', { name: 'Capturar foto' })).not.toBeInTheDocument()
+  })
+
+  it('el modo minimal no lo tiene', async () => {
+    await renderLivePlayer({ variant: 'minimal' })
+
     expect(screen.queryByRole('button', { name: 'Capturar foto' })).not.toBeInTheDocument()
   })
 })
@@ -457,9 +463,6 @@ describe('CameraPlayer: controles y pantalla completa', () => {
     await renderLivePlayer({ variant: 'tile', onExpand })
 
     fireEvent.click(screen.getByRole('group'))
-    expect(onExpand).toHaveBeenCalledTimes(1)
-
-    fireEvent.click(screen.getByRole('button', { name: 'Capturar foto' }))
     expect(onExpand).toHaveBeenCalledTimes(1)
 
     fireEvent.click(screen.getByRole('button', { name: 'Ampliar cámara' }))

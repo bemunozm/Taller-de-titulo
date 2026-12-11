@@ -226,8 +226,8 @@ export function CameraPlayer({
   const dimmed = view === 'reconnecting' || (view === 'paused' && hasBeenActive)
   const opaqueBackdrop = view === 'failed' || view === 'unavailable'
 
-  // Una foto del sub-stream saldría en calidad baja: solo se ofrece con la calidad principal servida.
-  const showCapture = !isMinimal && view === 'live' && stream.servedQuality === 'main'
+  // La foto solo se ofrece en la vista de una cámara: en el mosaico el cuadro puede ser el sub-stream y el botón variaría de un cuadro a otro.
+  const showCapture = variant === 'stage' && view === 'live'
   const showExpand = isTile && onExpand !== undefined
   const showFullscreen = !isMinimal && !showExpand && canFullscreen && (view !== 'unavailable' || isFullscreen)
   const hasControls = showCapture || showExpand || showFullscreen
