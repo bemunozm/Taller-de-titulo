@@ -1,6 +1,8 @@
 import { PersonAvatars } from '@/components/household/PersonAvatars'
+import type { FaceReminder } from '@/helpers/biometrics'
 import { householdPlace, householdSummary } from '@/helpers/residentHome'
 import type { HomeSection, Household, VehicleRow } from '@/types/home'
+import { FaceReminderRow } from './FaceReminderRow'
 import { HomeCard, type HomeCardLink } from './HomeCard'
 import { HomeSkeleton, SectionState } from './HomeStates'
 import { VehicleRows } from './VehicleRows'
@@ -37,10 +39,13 @@ interface HouseholdCardProps {
   vehicles?: HomeSection<VehicleRow[]>
   now?: Date
   highlighted?: boolean
+  /** Invitación a registrar el rostro, al pie de la tarjeta. Sin ella la tarjeta no cambia. */
+  faceReminder?: FaceReminder | null
+  onDismissFaceReminder?: () => void
 }
 
 /** La familia de quien inicia sesión: la casa, cuántas personas son, quiénes y, si se pide, sus vehículos. */
-export function HouseholdCard({ title, section, loading, onRetry, link, place, vehicles, now, highlighted }: HouseholdCardProps) {
+export function HouseholdCard({ title, section, loading, onRetry, link, place, vehicles, now, highlighted, faceReminder, onDismissFaceReminder }: HouseholdCardProps) {
   return (
     <HomeCard id="household" title={title} link={link} highlighted={highlighted}>
       <SectionState
@@ -69,6 +74,7 @@ export function HouseholdCard({ title, section, loading, onRetry, link, place, v
           </SectionState>
         </div>
       ) : null}
+      {faceReminder ? <FaceReminderRow reminder={faceReminder} onDismiss={onDismissFaceReminder} /> : null}
     </HomeCard>
   )
 }

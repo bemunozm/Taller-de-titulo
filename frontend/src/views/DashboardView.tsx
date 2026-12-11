@@ -15,6 +15,7 @@ import { condominiumPlace } from '@/helpers/homeFormat'
 import { unitPlace } from '@/helpers/residentHome'
 import { useAdminHome } from '@/hooks/useAdminHome'
 import { useAuth } from '@/hooks/useAuth'
+import { useFaceReminder } from '@/hooks/useFaceReminder'
 import { useMyHousehold } from '@/hooks/useMyHousehold'
 import { useNow } from '@/hooks/useNow'
 import { usePermissions } from '@/hooks/usePermissions'
@@ -62,6 +63,8 @@ export function DashboardView() {
   // El resumen solo trae el identificador de la unidad ("7"); con su tipo se escribe "Casa 7" como en Familias.
   const mine = useMyHousehold(showHousehold && hasPermission('families.read'))
   const householdUnit = unitPlace(mine.data?.unit)
+  // Quien tiene "Tu casa" pertenece a una familia: se le invita; el estado solo se consulta si la tarjeta existe.
+  const { reminder: faceReminder, dismiss: dismissFace } = useFaceReminder({ invite: true, enabled: showHousehold })
 
   return (
     <div className="flex flex-col gap-5 lg:gap-6">
@@ -138,6 +141,8 @@ export function DashboardView() {
                     now={serverNow}
                     loading={false}
                     onRetry={home.refetch}
+                    faceReminder={faceReminder}
+                    onDismissFaceReminder={faceReminder ? () => dismissFace(faceReminder.id) : undefined}
                     link={link(HOME_ACCESS.families, '/settings/families', 'Ver')}
                   />
                 </Slot>
