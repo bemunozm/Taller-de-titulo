@@ -88,7 +88,7 @@ def read_jsonl(out: Path):
 def test_replay_writes_crops_tracks_and_a_summary(clip, tmp_path):
     out = tmp_path / 'out'
     embedder = AdaFaceEmbedder(FakeEmbedderSession())
-    replay = fr.FaceReplay(FakeFaceDetector(), embedder, out, k=5, min_separation_s=0.2)
+    replay = fr.FaceReplay(FakeFaceDetector(), embedder, out, k=5, min_separation_s=0.2, dump_vectors=True)
     pipeline = make_pipeline(FakePersonModel())
     replay.run_clip(clip, clip.stem, pipeline, fps=2.0)
     replay.close()
@@ -122,7 +122,8 @@ def test_replay_writes_crops_tracks_and_a_summary(clip, tmp_path):
 
 
 def test_person_without_a_face_still_gets_a_line(clip, tmp_path):
-    replay = fr.FaceReplay(FakeFaceDetector(faces=False), ConstEmbedder(np.eye(512)[0]), tmp_path / 'out')
+    replay = fr.FaceReplay(FakeFaceDetector(faces=False), ConstEmbedder(np.eye(512)[0]), tmp_path / 'out',
+                           dump_vectors=True)
     pipeline = make_pipeline(FakePersonModel())
     replay.run_clip(clip, clip.stem, pipeline, fps=2.0)
     replay.close()
@@ -193,3 +194,184 @@ def test_main_reports_missing_weights_with_exit_code_2(clip, tmp_path, capsys):
 def test_main_without_clips_exits_1(tmp_path, capsys):
     (tmp_path / 'empty').mkdir()
     assert fr.main(['--clips', str(tmp_path / 'empty'), '--out', str(tmp_path / 'o')]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Nivel `shadow`: vectores de enrolamiento reales, verdad de terreno y barrido de umbrales
+# ---------------------------------------------------------------------------
+from face_doubles import MODEL_ID, b64_vector, blend, gallery_body, person_entry, unit_vector  # noqa: E402
+
+ANA, BETO = '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'
+
+
+def test_vectors_are_not_written_unless_asked(clip, tmp_path):
+    for dump, out in ((False, tmp_path / 'plain'), (True, tmp_path / 'dump')):
+        replay = fr.FaceReplay(FakeFaceDetector(), AdaFaceEmbedder(FakeEmbedderSession()), out, dump_vectors=dump)
+        replay.run_clip(clip, clip.stem, make_pipeline(FakePersonModel()), fps=2.0)
+        replay.close()
+    plain, dumped = read_jsonl(tmp_path / 'plain')[0], read_jsonl(tmp_path / 'dump')[0]
+    assert 'vectors' not in plain and plain['chosen']
+    assert len(dumped['vectors']) == len(dumped['chosen']) and len(dumped['vectors'][0]) == 512
+    assert '"vectors"' not in (tmp_path / 'plain' / 'tracks.jsonl').read_text(encoding='utf-8')
+
+
+def test_load_gallery_vectors_accepts_the_people_list_and_the_whole_response(tmp_path):
+    people = [person_entry(ANA, unit_vector(0), unit_vector(1)), person_entry(BETO, unit_vector(2)),
+              {'userId': 'malo', 'vectors': ['basura']}]
+    (tmp_path / 'list.json').write_text(json.dumps(people), encoding='utf-8')
+    (tmp_path / 'full.json').write_text(json.dumps(gallery_body('v1', *people)), encoding='utf-8')
+    for name in ('list.json', 'full.json'):
+        gallery, counts = fr.load_gallery_vectors(tmp_path / name, expected_model=MODEL_ID)
+        assert gallery.identities == [ANA, BETO] and counts == {ANA: 2, BETO: 1}
+    # se puede sumar a una galeria existente (--gallery + --gallery-vectors)
+    merged, _ = fr.load_gallery_vectors(tmp_path / 'list.json', into=FaceGallery.from_mapping({'carpeta': unit_vector(9)[None]}))
+    assert merged.identities == ['carpeta', ANA, BETO]
+
+
+def test_load_gallery_vectors_rejects_another_model_and_bad_shapes(tmp_path):
+    (tmp_path / 'other.json').write_text(json.dumps(gallery_body('v1', person_entry(ANA, unit_vector(0)),
+                                                                 model='otro+modelo')), encoding='utf-8')
+    with pytest.raises(ValueError, match='otro\\+modelo'):
+        fr.load_gallery_vectors(tmp_path / 'other.json', expected_model=MODEL_ID)
+    (tmp_path / 'bad.json').write_text('{"people": 3}', encoding='utf-8')
+    with pytest.raises(ValueError):
+        fr.load_gallery_vectors(tmp_path / 'bad.json')
+
+
+def test_load_truth_validates_its_shape(tmp_path):
+    (tmp_path / 't.json').write_text(json.dumps({'c#1': ANA, 'c#2': 'unknown'}), encoding='utf-8')
+    assert fr.load_truth(tmp_path / 't.json') == {'c#1': ANA, 'c#2': 'unknown'}
+    for bad in ('[1]', '{"c#1": 3}', '{"c#1": ""}'):
+        (tmp_path / 'b.json').write_text(bad, encoding='utf-8')
+        with pytest.raises(ValueError):
+            fr.load_truth(tmp_path / 'b.json')
+
+
+def m(key, candidate, score, margin, votes=3, frames=3):
+    return {'key': key, 'candidate_id': candidate, 'score': score, 'margin': margin, 'votes': votes, 'frames': frames}
+
+
+def test_decide_follows_the_matcher_rule_from_the_raw_numbers():
+    ok = m('a', ANA, 0.5, 0.2)
+    assert fr.decide(ok, 0.35, 0.05) == ANA
+    assert fr.decide(ok, 0.51, 0.05) is None and fr.decide(ok, 0.35, 0.21) is None      # umbral / margen
+    assert fr.decide(m('a', ANA, 0.9, 0.9, votes=1, frames=2), 0.0, 0.0) is None          # sin mayoria estricta
+    assert fr.decide(m('a', None, 0.0, 0.0, votes=0, frames=0), 0.0, 0.0) is None          # sin candidato
+    assert fr.decide(m('a', ANA, 0.35, 0.05), 0.35, 0.05) == ANA                            # el limite incluye
+
+
+@pytest.mark.parametrize('truth, decided, outcome', [
+    (ANA, ANA, 'correct'), (ANA, BETO, 'confused'), (ANA, None, 'unidentified'),
+    ('unknown', None, 'correct_reject'), ('unknown', BETO, 'false_accept'),
+])
+def test_classify(truth, decided, outcome):
+    assert fr.classify(truth, decided) == outcome
+
+
+def test_evaluate_reports_each_person_totals_and_the_sweep():
+    log = [m('c#1', ANA, 0.60, 0.30),                  # Ana: acierto con casi cualquier umbral
+           m('c#2', ANA, 0.30, 0.10),                  # Beto etiquetado, el matcher cree Ana: confusion si el umbral baja
+           m('c#3', BETO, 0.45, 0.20),                 # un extrano parecido a Beto: falso aceptado si el umbral baja
+           m('c#4', None, 0.0, 0.0, votes=0, frames=0),  # un extrano sin rostro: bien rechazado
+           m('c#9', ANA, 0.9, 0.9)]                    # sin etiqueta: se ignora
+    truth = {'c#1': ANA, 'c#2': BETO, 'c#3': 'unknown', 'c#4': 'unknown', 'c#5': ANA}      # c#5 nunca se vio
+    ev = fr.evaluate(log, truth, threshold=0.35, min_margin=0.05)
+    outcomes = {p['key']: p['outcome'] for p in ev['people']}
+    assert outcomes == {'c#1': 'correct', 'c#2': 'unidentified', 'c#3': 'false_accept', 'c#4': 'correct_reject',
+                        'c#5': 'unidentified'}
+    assert ev['totals'] == {'correct': 1, 'confused': 0, 'unidentified': 2, 'correct_reject': 1, 'false_accept': 1}
+    assert (ev['labelled'], ev['known'], ev['unknown'], ev['unlabelled_seen']) == (5, 3, 2, 1)
+    assert [p['seen'] for p in ev['people'] if p['key'] == 'c#5'] == [False]
+    sweep = {(r['threshold'], r['min_margin']): r for r in ev['sweep']}
+    assert len(sweep) == len(fr.SWEEP_THRESHOLDS) * len(fr.SWEEP_MARGINS) == 40
+    assert fr.SWEEP_THRESHOLDS[0] == 0.15 and fr.SWEEP_THRESHOLDS[-1] == 0.6
+    # umbral 0.15 / margen 0: acepta a todos los que tienen candidato y mayoria
+    low = sweep[(0.15, 0.0)]
+    assert (low['correct'], low['false_accept'], low['rejected']) == (1, 2, 2)        # c#1 ok; c#2 confusion y c#3 falso; c#4 y c#5 rechazados
+    # umbral 0.5: solo c#1 pasa
+    assert (sweep[(0.5, 0.0)]['correct'], sweep[(0.5, 0.0)]['false_accept']) == (1, 0)
+    # umbral 0.45: c#3 (0.45) sigue aceptado como falso, c#2 no
+    assert sweep[(0.45, 0.05)]['false_accept'] == 1 and sweep[(0.5, 0.05)]['false_accept'] == 0
+    for row in ev['sweep']:
+        assert row['correct'] + row['false_accept'] + row['rejected'] == 5
+
+
+def test_format_evaluation_lists_every_person_and_the_table():
+    ev = fr.evaluate([m('c#1', ANA, 0.6, 0.3)], {'c#1': ANA, 'c#2': 'unknown'}, 0.35, 0.05)
+    text = fr.format_evaluation(ev)
+    assert 'c#1: truth=' in text and '-> correct' in text and 'c#2: truth=unknown -> correct_reject' in text
+    assert '(track not seen in the replay)' in text and 'threshold margin | correct false_accept rejected' in text
+    assert len([line for line in text.splitlines() if line.startswith('       ')]) == 40 or text.count('\n') > 40
+
+
+def test_replay_records_raw_match_numbers_for_the_evaluation(clip, tmp_path):
+    ana = np.eye(512, dtype=np.float32)[0]
+    matcher = FaceMatcher(FaceGallery.from_mapping({'ana': ana[None], 'beto': np.eye(512)[1][None]}))
+    replay = fr.FaceReplay(FakeFaceDetector(), ConstEmbedder(ana), tmp_path / 'out', matcher=matcher)
+    replay.run_clip(clip, clip.stem, make_pipeline(FakePersonModel()), fps=2.0)
+    replay.close()
+    assert len(replay.match_log) == 1
+    entry = replay.match_log[0]
+    assert entry['key'] == f'{clip.stem}#1' and entry['candidate_id'] == 'ana' and entry['score'] == pytest.approx(1.0)
+    ev = fr.evaluate(replay.match_log, {entry['key']: 'ana'}, 0.35, 0.05)
+    assert ev['totals']['correct'] == 1
+
+
+def test_main_with_truth_and_gallery_vectors_writes_the_evaluation_only_under_out(clip, tmp_path, monkeypatch, capsys):
+    import lpr.face.detector as detector_mod
+    import lpr.face.embedder as embedder_mod
+    import lpr.processor.guardian_pipeline as pipeline_mod
+    people = tmp_path / 'people.json'
+    people.write_text(json.dumps([person_entry(ANA, unit_vector(0)), person_entry(BETO, unit_vector(1))]), encoding='utf-8')
+    truth = tmp_path / 'truth.json'
+    truth.write_text(json.dumps({f'{clip.stem}#1': ANA}), encoding='utf-8')
+    detector = FakeFaceDetector()
+    detector.detect = lambda image: []                           # el calentamiento de main() llama a `detect`
+    monkeypatch.setattr(detector_mod, 'load_detector', lambda *a, **k: detector)
+    monkeypatch.setattr(embedder_mod, 'load_embedder', lambda *a, **k: ConstEmbedder(unit_vector(0)))
+    monkeypatch.setattr(pipeline_mod, 'load_model', lambda *a, **k: FakePersonModel())
+    monkeypatch.setattr(pipeline_mod, 'reset_tracker', lambda model: None)
+    monkeypatch.setattr(fr, 'iter_sampled_frames', lambda path, fps: iter([(0.0, np.zeros((240, 320, 3), np.uint8))]))
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / 'out'
+    rc = fr.main(['--clips', str(clip.parent), '--out', str(out), '--gallery-vectors', str(people),
+                  '--truth', str(truth), '--fps', '2'])
+    assert rc == 0
+    summary = (out / 'summary.txt').read_text(encoding='utf-8')
+    assert 'ground truth: 1 labelled tracks' in summary and 'threshold margin | correct' in summary
+    assert 'vectors' not in (out / 'tracks.jsonl').read_text(encoding='utf-8')
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['clips', 'out', 'people.json', 'truth.json']
+
+
+def test_main_truth_without_a_gallery_is_a_usage_error(clip, tmp_path):
+    truth = tmp_path / 't.json'
+    truth.write_text('{}', encoding='utf-8')
+    with pytest.raises(SystemExit):
+        fr.main(['--clips', str(clip.parent), '--out', str(tmp_path / 'o'), '--truth', str(truth)])
+
+
+def test_main_gallery_vectors_of_another_model_exits_2(clip, tmp_path, monkeypatch, capsys):
+    import lpr.face.detector as detector_mod
+    import lpr.face.embedder as embedder_mod
+    path = tmp_path / 'g.json'
+    path.write_text(json.dumps(gallery_body('v1', person_entry(ANA, unit_vector(0)), model='otro+modelo')), encoding='utf-8')
+    monkeypatch.setattr(detector_mod, 'load_detector', lambda *a, **k: FakeFaceDetector())
+    monkeypatch.setattr(embedder_mod, 'load_embedder', lambda *a, **k: ConstEmbedder(unit_vector(0)))
+    import lpr.processor.guardian_pipeline as pipeline_mod
+    monkeypatch.setattr(pipeline_mod, 'load_model', lambda *a, **k: FakePersonModel())
+    rc = fr.main(['--clips', str(clip.parent), '--out', str(tmp_path / 'o'), '--gallery-vectors', str(path)])
+    assert rc == 2 and 'otro+modelo' in capsys.readouterr().err
+
+
+def test_tracks_jsonl_omits_the_candidate_of_unidentified_people_unless_asked(clip, tmp_path):
+    stranger = np.eye(512, dtype=np.float32)[5]
+    matcher = FaceMatcher(FaceGallery.from_mapping({'ana': np.eye(512, dtype=np.float32)[0][None]}))
+    for flag, name in ((False, 'plain'), (True, 'cand')):
+        replay = fr.FaceReplay(FakeFaceDetector(), ConstEmbedder(stranger), tmp_path / name, matcher=matcher,
+                               dump_candidates=flag)
+        replay.run_clip(clip, clip.stem, make_pipeline(FakePersonModel()), fps=2.0)
+        replay.close()
+        assert replay.match_log[0]['candidate_id'] == 'ana'           # la medicion en memoria si lo usa
+    plain = read_jsonl(tmp_path / 'plain')[0]['match']
+    assert plain['identity_id'] is None and plain['candidate_id'] is None and plain['reason'] != 'identified'
+    assert read_jsonl(tmp_path / 'cand')[0]['match']['candidate_id'] == 'ana'

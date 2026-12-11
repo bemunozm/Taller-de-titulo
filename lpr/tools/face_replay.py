@@ -17,16 +17,29 @@ Usage (from the repo root; weights are read from LPR_FACE_MODELS_DIR, never down
     python -m lpr.tools.face_replay --clips ... --out ... --gallery lpr/eval-data/face-gallery \\
         --threshold 0.45 --min-margin 0.08
 
+    # with the REAL enrolment vectors (same shape as `people` of GET /workers/face-gallery:
+    # [{"userId": "...", "vectors": ["<base64 of 512 float32 LE>", ...]}, ...], or {"people": [...]}),
+    # plus the ground truth of who each track is, to measure and calibrate the `shadow` level
+    python -m lpr.tools.face_replay --clips ... --out ... --gallery-vectors people.json \\
+        --truth truth.json     # truth.json = {"<clip>#<track_id>": "<userId>" | "unknown"}
+
 Output (`--out DIR`):
   faces/<clip>__t<sec>__track<id>__<n>_q<quality>.jpg   aligned 112x112 crop of each chosen shot
   faces/<clip>__t<sec>__track<id>__ctx.jpg              context crop of the person
-  tracks.jsonl                                          one line per person (see `track_record`)
+  tracks.jsonl                                          one line per person (see `track_record`); the
+                                                        512-d vectors are NOT written unless --dump-vectors,
+                                                        nor the candidate of unidentified persons unless
+                                                        --dump-candidates
   summary.txt                                           people, usable faces, inter-ocular px,
-                                                        per-stage timings and effective fps
+                                                        per-stage timings and effective fps, and with
+                                                        --truth the per-person outcome plus the
+                                                        threshold x margin sweep (correct / false accept /
+                                                        rejected, computed from the raw similarities)
 
 PERSONAL DATA: the clips, the crops and the vectors identify people (Ley 21.719; face vectors are
 biometric data). They live OUTSIDE version control (`lpr/eval-data/` is git-ignored): point
---out/--gallery there or to another untracked folder, and delete them when the measurement is done.
+--out/--gallery/--gallery-vectors/--truth there or to another untracked folder, and delete them when the
+measurement is done. Everything this tool writes goes under --out; vectors only with --dump-vectors.
 
 Exit code: 0 whenever it runs (a measurement tool, not a gate); 2 if the weights are unavailable.
 """
@@ -38,7 +51,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -58,6 +71,7 @@ from lpr.face.detector import (  # noqa: F401  (pick_face is re-exported: the re
     crop_with_margin,
     pick_face,
 )
+from lpr.face.gallery import build_gallery
 from lpr.face.matcher import DEFAULT_MIN_MARGIN, DEFAULT_THRESHOLD, FaceGallery, FaceMatcher, MatchResult
 from lpr.face.models import FaceModelsUnavailable
 from lpr.face.quality import compute_quality
@@ -65,6 +79,11 @@ from lpr.tools.guardian_replay import build_rules, find_clips, load_passage_line
 from lpr.tools.replay_eval import iter_sampled_frames
 
 CONTEXT_MAX_SIDE = 360
+# Label of a track in the ground truth that is NOT an enrolled person (the system must not identify it).
+TRUTH_UNKNOWN = 'unknown'
+# Grid of the sweep table: every threshold x every margin.
+SWEEP_THRESHOLDS = tuple(round(0.15 + 0.05 * i, 2) for i in range(10))     # 0.15 .. 0.60
+SWEEP_MARGINS = (0.0, 0.05, 0.10, 0.15)
 IMAGE_SUFFIXES = ('.jpg', '.jpeg', '.png', '.bmp')
 STAGES = ('person_detector', 'scrfd', 'align_quality', 'adaface')
 
@@ -99,10 +118,12 @@ def distribution_line(values: Sequence[float]) -> str:
     return f'n={len(arr)} min={p[0]:.1f} p25={p[1]:.1f} median={p[2]:.1f} p75={p[3]:.1f} max={p[4]:.1f}'
 
 
-def load_gallery(directory: Path, embedder: Any) -> Tuple[FaceGallery, Dict[str, int]]:
+def load_gallery(directory: Path, embedder: Any, into: Optional[FaceGallery] = None
+                 ) -> Tuple[FaceGallery, Dict[str, int]]:
     """Folder with one sub-folder per identity holding aligned 112x112 crops -> `FaceGallery`.
-    Crops of another size are skipped with a warning (a wrong-size image is not aligned)."""
-    gallery = FaceGallery()
+    Crops of another size are skipped with a warning (a wrong-size image is not aligned).
+    `into` adds the identities to an existing gallery (e.g. the one of --gallery-vectors)."""
+    gallery = into if into is not None else FaceGallery()
     counts: Dict[str, int] = {}
     for sub in sorted(p for p in Path(directory).iterdir() if p.is_dir()):
         crops = []
@@ -118,9 +139,38 @@ def load_gallery(directory: Path, embedder: Any) -> Tuple[FaceGallery, Dict[str,
     return gallery, counts
 
 
-def match_to_dict(result: MatchResult) -> Dict[str, Any]:
+def load_gallery_vectors(path: Path, into: Optional[FaceGallery] = None, expected_model: Optional[str] = None
+                         ) -> Tuple[FaceGallery, Dict[str, int]]:
+    """JSON with the enrolment vectors -> `FaceGallery` (identity = `userId`). Accepts the `people` list of
+    `GET /workers/face-gallery` or the whole response object (`{"model": ..., "people": [...]}`). Each vector
+    goes through the SAME validation as the worker (2048 bytes, finite, norm ~ 1); invalid ones are dropped
+    and counted on stderr. A `model` that differs from `expected_model` raises `ValueError`: vectors of
+    another model are meaningless against this embedder."""
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    people = data.get('people') if isinstance(data, dict) else data
+    if not isinstance(people, list):
+        raise ValueError(f'{path}: expected a list of people or an object with a "people" list')
+    model = data.get('model') if isinstance(data, dict) else None
+    if expected_model is not None and isinstance(model, str) and model != expected_model:
+        raise ValueError(f'{path}: vectors are from model {model!r} but the local embedder is {expected_model!r}')
+    built, kept, bad_vectors, bad_people = build_gallery(people)
+    if bad_vectors or bad_people:
+        print(f'gallery-vectors: {bad_vectors} invalid vectors and {bad_people} people dropped', file=sys.stderr)
+    gallery = into if into is not None else FaceGallery()
+    counts: Dict[str, int] = {}
+    for identity in built.identities:
+        vectors = built.vectors_of(identity)
+        gallery.add(identity, vectors)
+        counts[identity] = int(vectors.shape[0])
+    return gallery, counts
+
+
+def match_to_dict(result: MatchResult, include_candidate: bool = True) -> Dict[str, Any]:
+    """`include_candidate=False` omits the closest candidate of a person who was NOT identified (data
+    minimisation: `tracks.jsonl` does not name third parties unless asked with `--dump-candidates`)."""
+    candidate = result.candidate_id if include_candidate or result.identity_id is not None else None
     return {'identity_id': result.identity_id, 'score': round(result.score, 4), 'margin': round(result.margin, 4),
-            'votes': result.votes, 'frames': result.frames, 'candidate_id': result.candidate_id,
+            'votes': result.votes, 'frames': result.frames, 'candidate_id': candidate,
             'reason': result.reason}
 
 
@@ -156,7 +206,8 @@ class FaceReplay:
                  min_separation_s: float = DEFAULT_MIN_SEPARATION_S, idle_expiry_s: float = DEFAULT_IDLE_EXPIRY_S,
                  box_margin: float = DEFAULT_BOX_MARGIN, head_fraction: float = 1.0,
                  min_face_score: float = DEFAULT_MIN_SCORE, min_quality: float = 0.0,
-                 matcher: Optional[FaceMatcher] = None) -> None:
+                 matcher: Optional[FaceMatcher] = None, dump_vectors: bool = False,
+                 dump_candidates: bool = False) -> None:
         self.detector, self.embedder = detector, embedder
         self.out_dir = Path(out_dir)
         self.faces_dir = self.out_dir / 'faces'
@@ -166,7 +217,12 @@ class FaceReplay:
         self.box_margin, self.head_fraction = box_margin, head_fraction
         self.min_face_score, self.min_quality = min_face_score, min_quality
         self.matcher = matcher
+        self.dump_vectors = dump_vectors
+        self.dump_candidates = dump_candidates
         self.totals = ReplayTotals()
+        # One entry per person matched, with the RAW (unrounded) numbers of the 1:N decision: the evaluation
+        # recomputes every threshold/margin from them. No vectors.
+        self.match_log: List[Dict[str, Any]] = []
 
     def close(self) -> None:
         self._jsonl.close()
@@ -268,25 +324,133 @@ class FaceReplay:
         if self.matcher is not None:
             self.totals.matched_persons += 1
             result = self.matcher.match(vectors)
-            match = match_to_dict(result)
+            match = match_to_dict(result, include_candidate=self.dump_candidates)
+            self.match_log.append(raw_match(clip, track_id, result))
             if result.identity_id is not None:
                 self.totals.identified += 1
-        record = track_record(clip, track_id, info, chosen, vectors, match)
+        record = track_record(clip, track_id, info, chosen, vectors, match, dump_vectors=self.dump_vectors)
         self._jsonl.write(json.dumps(record, ensure_ascii=False) + '\n')
         self._jsonl.flush()
 
 
 def track_record(clip: str, track_id: int, info: TrackInfo, chosen: List[Dict[str, Any]],
-                 vectors: np.ndarray, match: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """One `tracks.jsonl` line: one per person seen (also those without a usable face)."""
-    return {
+                 vectors: np.ndarray, match: Optional[Dict[str, Any]], dump_vectors: bool = False) -> Dict[str, Any]:
+    """One `tracks.jsonl` line: one per person seen (also those without a usable face). The 512-d vectors
+    are biometric data: they are included only with `dump_vectors` (`--dump-vectors`)."""
+    record: Dict[str, Any] = {
         'clip': clip, 'track_id': track_id,
         't_first': round(info.first_t, 2), 't_last': round(info.last_t, 2),
         'person_frames': info.person_frames, 'face_frames': info.face_frames,
         'chosen': chosen,
-        'vectors': [[round(float(x), 6) for x in row] for row in vectors],
         'match': match,
     }
+    if dump_vectors:
+        record['vectors'] = [[round(float(x), 6) for x in row] for row in vectors]
+    return record
+
+
+# --------------------------------------------------------------------------
+# Ground truth + evaluation (pure: tested without video or models)
+# --------------------------------------------------------------------------
+def truth_key(clip: str, track_id: int) -> str:
+    return f'{clip}#{track_id}'
+
+
+def raw_match(clip: str, track_id: int, result: MatchResult) -> Dict[str, Any]:
+    """The numbers of one 1:N decision, UNROUNDED, keyed like the ground truth."""
+    return {'key': truth_key(clip, track_id), 'candidate_id': result.candidate_id, 'score': float(result.score),
+            'margin': float(result.margin), 'votes': int(result.votes), 'frames': int(result.frames)}
+
+
+def load_truth(path: Path) -> Dict[str, str]:
+    """`{"<clip>#<track_id>": "<userId>" | "unknown"}`. Raises `ValueError` on any other shape."""
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) and v for k, v in data.items()):
+        raise ValueError(f'{path}: expected an object {{"<clip>#<track_id>": "<userId>" | "unknown"}}')
+    return dict(data)
+
+
+def decide(match: Mapping[str, Any], threshold: float, min_margin: float) -> Optional[str]:
+    """Who the matcher would identify with this threshold/margin, from the raw numbers of its decision
+    (same rule as `FaceMatcher.match`: strict majority of the frames, mean score, mean margin)."""
+    candidate = match.get('candidate_id')
+    frames, votes = int(match.get('frames', 0)), int(match.get('votes', 0))
+    if candidate is None or frames <= 0 or votes * 2 <= frames:
+        return None
+    if float(match['score']) < threshold or float(match['margin']) < min_margin:
+        return None
+    return str(candidate)
+
+
+OUTCOMES = ('correct', 'confused', 'unidentified', 'correct_reject', 'false_accept')
+
+
+def classify(truth: str, decided: Optional[str]) -> str:
+    """`correct` (right person), `confused` (another enrolled person), `unidentified` (an enrolled person the
+    matcher did not identify), `correct_reject` (a stranger, not identified), `false_accept` (a stranger taken
+    for an enrolled person)."""
+    if truth == TRUTH_UNKNOWN:
+        return 'correct_reject' if decided is None else 'false_accept'
+    if decided is None:
+        return 'unidentified'
+    return 'correct' if decided == truth else 'confused'
+
+
+def evaluate(match_log: Sequence[Mapping[str, Any]], truth: Mapping[str, str], threshold: float, min_margin: float,
+             thresholds: Sequence[float] = SWEEP_THRESHOLDS, margins: Sequence[float] = SWEEP_MARGINS
+             ) -> Dict[str, Any]:
+    """Compare the 1:N decisions with the ground truth. Only labelled tracks count; a labelled track the replay
+    never saw (or saw without a face) is listed in `missing` / counts as unidentified."""
+    by_key = {m['key']: m for m in match_log}
+    labelled = sorted(truth)
+    people: List[Dict[str, Any]] = []
+    for key in labelled:
+        match = by_key.get(key)
+        decided = decide(match, threshold, min_margin) if match is not None else None
+        people.append({'key': key, 'truth': truth[key], 'decided': decided, 'outcome': classify(truth[key], decided),
+                       'seen': match is not None,
+                       'score': None if match is None or match['candidate_id'] is None else match['score'],
+                       'margin': None if match is None or match['candidate_id'] is None else match['margin']})
+    totals = {o: sum(1 for p in people if p['outcome'] == o) for o in OUTCOMES}
+    sweep: List[Dict[str, Any]] = []
+    for thr in thresholds:
+        for mrg in margins:
+            row = {'threshold': thr, 'min_margin': mrg, 'correct': 0, 'false_accept': 0, 'rejected': 0}
+            for p in people:
+                match = by_key.get(p['key'])
+                outcome = classify(p['truth'], decide(match, thr, mrg) if match is not None else None)
+                if outcome == 'correct':
+                    row['correct'] += 1
+                elif outcome in ('confused', 'false_accept'):
+                    row['false_accept'] += 1
+                else:
+                    row['rejected'] += 1
+            sweep.append(row)
+    return {'threshold': threshold, 'min_margin': min_margin, 'people': people, 'totals': totals, 'sweep': sweep,
+            'labelled': len(people), 'known': sum(1 for p in people if p['truth'] != TRUTH_UNKNOWN),
+            'unknown': sum(1 for p in people if p['truth'] == TRUTH_UNKNOWN),
+            'unlabelled_seen': sum(1 for k in by_key if k not in truth)}
+
+
+def format_evaluation(ev: Mapping[str, Any]) -> str:
+    """Human-readable evaluation: per labelled person, totals and the threshold x margin sweep."""
+    lines = [f'ground truth: {ev["labelled"]} labelled tracks ({ev["known"]} enrolled people, {ev["unknown"]} '
+             f'strangers); {ev["unlabelled_seen"]} seen tracks without a label are ignored',
+             f'outcome at threshold={ev["threshold"]} min_margin={ev["min_margin"]}:']
+    for p in ev['people']:
+        score = 'n/a' if p['score'] is None else f'{p["score"]:.3f}'
+        margin = 'n/a' if p['margin'] is None else f'{p["margin"]:.3f}'
+        seen = '' if p['seen'] else '  (track not seen in the replay)'
+        lines.append(f'  {p["key"]}: truth={p["truth"]} -> {p["outcome"]} (score={score} margin={margin}){seen}')
+    totals = ev['totals']
+    lines.append('totals: ' + ' '.join(f'{o}={totals[o]}' for o in OUTCOMES))
+    lines.append('sweep (correct = right person; false_accept = wrong person or a stranger taken for someone; '
+                 'rejected = not identified):')
+    lines.append('  threshold margin | correct false_accept rejected')
+    for row in ev['sweep']:
+        lines.append(f'  {row["threshold"]:9.2f} {row["min_margin"]:6.2f} | {row["correct"]:7d} {row["false_accept"]:12d} '
+                     f'{row["rejected"]:8d}')
+    return '\n'.join(lines)
 
 
 def format_summary(totals: ReplayTotals, args: Optional[argparse.Namespace], n_clips: int,
@@ -329,6 +493,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument('--start', type=float, default=0.0, help='skip video time before this second')
     ap.add_argument('--end', type=float, help='stop at this video second')
     ap.add_argument('--gallery', help='directory with one sub-folder per identity of aligned 112x112 crops')
+    ap.add_argument('--gallery-vectors', help='JSON with the enrolment vectors (shape of `people` of '
+                    'GET /workers/face-gallery); can be combined with --gallery')
+    ap.add_argument('--truth', help='JSON {"<clip>#<track_id>": "<userId>" | "unknown"}: adds the per-person '
+                    'outcome and the threshold x margin sweep to the summary (needs a gallery)')
+    ap.add_argument('--dump-candidates', action='store_true',
+                    help='also write the closest candidate of persons NOT identified to tracks.jsonl')
+    ap.add_argument('--dump-vectors', action='store_true',
+                    help='also write the 512-d vectors of each person to tracks.jsonl (biometric data)')
     ap.add_argument('--threshold', type=float, default=DEFAULT_THRESHOLD, help='1:N mean similarity threshold')
     ap.add_argument('--min-margin', type=float, default=DEFAULT_MIN_MARGIN, help='1:N mean margin over the 2nd')
     ap.add_argument('-k', '--shots', type=int, default=DEFAULT_K, help='best shots kept per person')
@@ -351,6 +523,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error('--fps must be > 0')
     if not 0.0 < args.head_fraction <= 1.0:
         ap.error('--head-fraction must be in (0, 1]')
+    if args.truth and not (args.gallery or args.gallery_vectors):
+        ap.error('--truth needs a gallery (--gallery and/or --gallery-vectors)')
+    truth: Optional[Dict[str, str]] = None
+    if args.truth:
+        try:
+            truth = load_truth(Path(args.truth))
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
     logging.basicConfig(level=logging.WARNING)
 
     try:
@@ -379,8 +559,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     matcher: Optional[FaceMatcher] = None
     gallery_counts: Optional[Dict[str, int]] = None
-    if args.gallery:
-        gallery, gallery_counts = load_gallery(Path(args.gallery), embedder)
+    if args.gallery or args.gallery_vectors:
+        gallery, gallery_counts = FaceGallery(), {}
+        if args.gallery_vectors:
+            from lpr.face.gallery import current_model_id
+            try:
+                gallery, gallery_counts = load_gallery_vectors(Path(args.gallery_vectors),
+                                                               expected_model=current_model_id())
+            except (OSError, ValueError) as exc:     # JSONDecodeError is a ValueError
+                print(f'gallery-vectors: {exc}', file=sys.stderr)
+                return 2
+        if args.gallery:
+            gallery, folder_counts = load_gallery(Path(args.gallery), embedder, into=gallery)
+            gallery_counts = {**gallery_counts, **folder_counts}
         matcher = FaceMatcher(gallery, threshold=args.threshold, min_margin=args.min_margin)
 
     # Warm-up (lazy ONNX/YOLO init, first-call allocations) so it does not count as stage time.
@@ -392,7 +583,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     replay = FaceReplay(detector, embedder, Path(args.out), k=args.shots, min_separation_s=args.min_separation,
                         box_margin=args.box_margin, head_fraction=args.head_fraction,
-                        min_face_score=args.min_face_score, min_quality=args.min_quality, matcher=matcher)
+                        min_face_score=args.min_face_score, min_quality=args.min_quality, matcher=matcher,
+                        dump_vectors=args.dump_vectors, dump_candidates=args.dump_candidates)
     try:
         for clip_path in clips:
             reset_tracker(model)
@@ -404,6 +596,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         replay.close()
 
     summary = format_summary(replay.totals, args, len(clips), gallery_counts)
+    if truth is not None:
+        summary += '\n' + format_evaluation(evaluate(replay.match_log, truth, args.threshold, args.min_margin))
     summary += f'\nperson runtime: {usage_summary()}\n'
     (Path(args.out) / 'summary.txt').write_text(summary, encoding='utf-8')
     print(summary)

@@ -39,7 +39,7 @@ def is_placeholder_secret(value: str) -> bool:
 
 
 def _bad_face_mode(value: object) -> str:
-    logging.warning('[SETTINGS] LPR_FACE_MODE=%r is not valid (off | bestshot): the face module stays OFF',
+    logging.warning('[SETTINGS] LPR_FACE_MODE=%r is not valid (off | bestshot | shadow): the face module stays OFF',
                     value)
     return 'off'
 
@@ -185,13 +185,33 @@ class Settings(BaseSettings):
     # Nivel del modulo de rostro en este worker (Fase 2). Es el TECHO global: el nivel efectivo de
     # una camara es el minimo entre este y el `faceMode` que el backend le fija. `off` (por
     # defecto) = ningun worker carga modelos de rostro; `bestshot` = adjunta al paso peatonal la
-    # mejor foto del rostro (no identifica a nadie ni calcula vectores).
-    LPR_FACE_MODE: Literal['off', 'bestshot'] = 'off'
+    # mejor foto del rostro (no identifica a nadie ni calcula vectores); `shadow` = ademas compara
+    # el rostro con la galeria de enrolados y adjunta el resultado al paso (no muestra ni decide nada).
+    LPR_FACE_MODE: Literal['off', 'bestshot', 'shadow'] = 'off'
     # Calidad minima (0..1, `lpr/face/quality.py`) para que un rostro sea candidato a mejor foto.
     LPR_FACE_MIN_QUALITY: float = Field(0.25, ge=0.0, le=1.0)
     # Fraccion superior de la caja de la persona donde se busca el rostro (1 = cuerpo completo,
     # lo medido en la Fase 1; menos = busca solo en la cabeza y el torso, mas barato).
     LPR_FACE_HEAD_FRACTION: float = Field(1.0, gt=0.0, le=1.0)
+    # Nivel `shadow` (identificacion en sombra, `lpr/face/gallery.py` + `processor/face_identity.py`).
+    # Galeria de vectores de los enrolados: SOLO en memoria, un hilo por proceso la refresca cada
+    # `LPR_FACE_GALLERY_REFETCH_SECONDS` (minimo efectivo 15 s) y, si no logra refrescarla en
+    # `LPR_FACE_GALLERY_MAX_AGE_SECONDS`, se VACIA (falla cerrado: una persona revocada no debe seguir
+    # reconociendose). Umbral y margen son ESTIMACIONES SIN CALIBRAR (el unico dato real son seis
+    # recortes de una misma persona en esta camara, con similitudes entre 0,19 y 0,64): se calibran con
+    # `lpr/tools/face_replay.py`. El presupuesto acota cuanto puede retrasar el envio del paso la
+    # vectorizacion + comparacion (excedido: el paso se envia sin `identity`).
+    LPR_FACE_GALLERY_REFETCH_SECONDS: float = Field(60.0, gt=0.0, le=3600.0)
+    LPR_FACE_GALLERY_MAX_AGE_SECONDS: float = Field(900.0, ge=30.0, le=86400.0)
+    # Rangos = los del backend (`identity.threshold` / `identity.minMargin`: 0..1, ver
+    # `contracts/pedestrian-passage.json`); un test los compara. Un valor fuera de rango impide arrancar
+    # (validacion estricta, como el resto de numericos: no hay patron tolerante para ellos). Los defaults
+    # (0,35 / 0,05) difieren a proposito de `DEFAULT_THRESHOLD` / `DEFAULT_MIN_MARGIN` de `face/matcher.py`
+    # (0,45 / 0,08, conservadores para la herramienta offline `face_replay`): en sombra se prefiere medir
+    # mas candidatos para calibrar, y como no muestra ni decide nada un umbral laxo no tiene efecto operativo.
+    LPR_FACE_MATCH_THRESHOLD: float = Field(0.35, ge=0.0, le=1.0)
+    LPR_FACE_MATCH_MIN_MARGIN: float = Field(0.05, ge=0.0, le=1.0)
+    LPR_FACE_MATCH_BUDGET_SECONDS: float = Field(3.0, ge=0.1, le=30.0)
     # Cuadros por segundo a los que muestrea el Guardian una camara que tiene "linea de paso"
     # (bitacora peatonal): a 1 fps una persona cruza una linea en 1-2 cuadros y el cruce no es
     # fiable. Sin linea la camara muestrea como siempre. Si la camara ya muestrea mas rapido,
@@ -407,7 +427,7 @@ class Settings(BaseSettings):
         mode = value.strip().lower() if isinstance(value, str) else value
         if mode == '':
             return 'off'
-        return mode if mode in ('off', 'bestshot') else _bad_face_mode(value)
+        return mode if mode in ('off', 'bestshot', 'shadow') else _bad_face_mode(value)
 
     @field_validator('LPR_RUNTIME', mode='before')
     @classmethod

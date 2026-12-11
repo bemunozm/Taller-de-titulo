@@ -96,3 +96,75 @@ class FakeEmbedderSession:
         if self.two_outputs:
             return [feats * 3.0, np.linalg.norm(feats, axis=1, keepdims=True)]
         return [feats * 3.0]
+
+
+# ---------------------------------------------------------------------------
+# Nivel `shadow`: vectores, galeria del backend y embedder falsos
+# ---------------------------------------------------------------------------
+import base64  # noqa: E402
+
+MODEL_ID = 'scrfd_10g+adaface_ir101_webface12m'
+
+
+def unit_vector(index: int, dim: int = 512) -> np.ndarray:
+    vector = np.zeros(dim, dtype=np.float32)
+    vector[index] = 1.0
+    return vector
+
+
+def blend(i: int, j: int, weight: float = 0.5) -> np.ndarray:
+    """Vector unitario entre e_i y e_j (similitud coseno `weight`/norma con e_i)."""
+    vector = np.zeros(512, dtype=np.float32)
+    vector[i], vector[j] = weight, 1.0 - weight
+    return vector / np.linalg.norm(vector)
+
+
+def b64_vector(vector: np.ndarray) -> str:
+    """El formato del backend: 512 float32 little-endian en base64."""
+    return base64.b64encode(np.asarray(vector, dtype='<f4').tobytes()).decode('ascii')
+
+
+def person_entry(user_id: str, *vectors: np.ndarray) -> dict:
+    return {'userId': user_id, 'vectors': [b64_vector(v) for v in vectors]}
+
+
+def gallery_body(version: str, *people: dict, model: str = MODEL_ID) -> dict:
+    return {'version': version, 'model': model, 'people': list(people)}
+
+
+class FakeGalleryBackend:
+    """`fetch(backend_url, path, timeout)` del `GalleryService`: responde con la cola dada (la ultima se repite;
+    `None` = el pedido fallo) y registra los pedidos."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def __call__(self, backend_url, path, timeout):
+        self.calls.append((backend_url, path, timeout))
+        response = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        return response
+
+
+def aligned_crop(index: int) -> np.ndarray:
+    """Un recorte 112x112 cuyo pixel (0,0,0) dice que vector devuelve `IndexEmbedder`."""
+    return np.full((112, 112, 3), index, dtype=np.uint8)
+
+
+class IndexEmbedder:
+    """`embed(crops)` -> el vector unitario e_k con k = valor del primer pixel de cada recorte (o el de `table`)."""
+
+    def __init__(self, table=None, delay=None, fail=False):
+        self.table = table or {}
+        self.delay, self.fail, self.calls, self.threads = delay, fail, 0, []
+
+    def embed(self, faces):
+        import threading
+        self.calls += 1
+        self.threads.append(threading.current_thread().name)
+        if self.delay is not None:
+            self.delay.wait(10.0)
+        if self.fail:
+            raise RuntimeError('embedder roto')
+        rows = [self.table.get(int(f[0, 0, 0]), unit_vector(int(f[0, 0, 0]))) for f in faces]
+        return np.stack(rows).astype(np.float32) if rows else np.zeros((0, 512), np.float32)
