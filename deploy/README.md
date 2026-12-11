@@ -60,6 +60,29 @@ backend only accepts the auth hook from that socket address.
 5. Register cameras from the UI: the backend creates the MediaMTX paths through
    the Control API and notifies the LPR manager.
 
+## Camera preview in sub-stream
+
+The app's camera mosaic shows the normal-quality sub-stream instead of the HD
+stream, and asks for HD only when one camera is opened alone. The browser sends
+`quality: "main" | "sub"` in `POST /streams/whep`; with `"sub"` the backend
+negotiates with the companion path `<mount>__sub` in MediaMTX (the same path the
+LPR uses, derived from a source URL ending in `-hd`). A camera without a derivable
+sub-stream, or whose sub-stream has no video, is served in HD with no error; the
+response reports the quality actually served (`quality`). `GET /cameras` returns
+`hasSubStream` per camera.
+
+| Variable | Meaning |
+|----------|---------|
+| `CAMERAS_PREVIEW_SUB_STREAM` | `true` / `false` (default `true`). Wired in the compose. Needs `CAMERAS_REGISTER_IN_MEDIAMTX=true` (already set there); without it the feature does nothing. |
+
+The backend registers `<mount>__sub` for every active camera with a derivable
+sub-stream when this switch is on **or** when the LPR needs it
+(`WORKERS_READ_FROM_MEDIAMTX=true` and LPR enabled on the camera): turning the preview
+off never removes the LPR's sub-stream. To turn it off set
+`CAMERAS_PREVIEW_SUB_STREAM=false` and redeploy `backend`: `hasSubStream` becomes
+`false`, every viewer is served HD again and the MediaMTX hook denies `__sub` to the
+backend; on the next resync the paths that only the preview needed are deleted.
+
 ## Vision workers reading from MediaMTX
 
 By default each `lpr` worker pulls every camera straight from the relay, so an HD

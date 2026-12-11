@@ -1,6 +1,7 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Expose } from 'class-transformer';
-import { IsString } from 'class-validator';
+import { IsIn, IsString } from 'class-validator';
+import { STREAM_QUALITIES, type StreamQuality } from './whep-offer.dto';
 
 export class WhepAnswerDto {
   @ApiProperty({
@@ -9,4 +10,13 @@ export class WhepAnswerDto {
   @Expose()
   @IsString({ message: 'La respuesta debe ser una cadena de texto' })
   answer: string;
+
+  @ApiProperty({
+    description:
+      'Calidad realmente servida (puede ser main aunque se pidiera sub)',
+    enum: STREAM_QUALITIES,
+  })
+  @Expose()
+  @IsIn(STREAM_QUALITIES)
+  quality: StreamQuality;
 }

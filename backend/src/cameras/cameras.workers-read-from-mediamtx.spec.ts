@@ -43,6 +43,7 @@ function matchesWhere(row: Camera, where: Where): boolean {
 const ENV_KEYS = [
   'CAMERAS_ENCRYPTION_KEY',
   'CAMERAS_REGISTER_IN_MEDIAMTX',
+  'CAMERAS_PREVIEW_SUB_STREAM',
   'CAMERAS_STRICT_REGISTRATION',
   'WORKERS_READ_FROM_MEDIAMTX',
   'MEDIAMTX_VISION_SECRET',
@@ -124,6 +125,8 @@ describe('CamerasService — workers leen del MediaMTX central', () => {
   beforeEach(() => {
     process.env.CAMERAS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
     process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
+    // Aísla el compañero del LPR: la vista previa tiene su propio spec.
+    process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
     delete process.env.CAMERAS_STRICT_REGISTRATION;
     delete process.env.WORKERS_READ_FROM_MEDIAMTX;
     delete process.env.MEDIAMTX_VISION_SECRET;

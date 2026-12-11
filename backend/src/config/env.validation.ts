@@ -1070,6 +1070,10 @@ const envFieldsSchema = z.object({
   // por RTSP; distinta de MEDIAMTX_AUTH_SECRET). MEDIAMTX_RTSP_URL: dónde
   // llegan los workers al MediaMTX (red interna; en prod rtsp://mediamtx:8554).
   WORKERS_READ_FROM_MEDIAMTX: optionalNonBlank(booleanString),
+  // Vista previa en sub-stream: el mosaico de la app pide la calidad normal
+  // (`<mount>__sub`) y la HD solo al abrir una cámara sola. Default `true`;
+  // sin CAMERAS_REGISTER_IN_MEDIAMTX=true queda inerte (no falla el arranque).
+  CAMERAS_PREVIEW_SUB_STREAM: optionalNonBlank(booleanString),
   MEDIAMTX_VISION_SECRET: optionalNonBlank(urlSafeSecret),
   MEDIAMTX_RTSP_URL: optionalNonBlank(rtspBaseUrl('MEDIAMTX_RTSP_URL')),
   // IPs desde las que MediaMTX llama al endpoint interno de auth (default

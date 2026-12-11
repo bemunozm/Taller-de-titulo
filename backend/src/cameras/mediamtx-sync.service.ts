@@ -11,7 +11,11 @@ import { MediamtxService } from '../mediamtx/mediamtx.service';
 import { decryptString } from '../utils/crypto.util';
 import { isWorkersReadFromMediamtxEnabled } from '../mediamtx/mediamtx-credentials';
 import { isAllowedCameraSourceUrl } from './camera-source-url';
-import { deriveSubstreamUrl, subMountOf } from './camera-sub-stream';
+import {
+  companionSubSource,
+  isPreviewSubStreamEnabled,
+  subMountOf,
+} from './camera-sub-stream';
 import { Camera } from './entities/camera.entity';
 import { isMediamtxRegistrationEnabled } from './mediamtx-registration.util';
 
@@ -175,16 +179,24 @@ export class MediamtxSyncService
         encryptedSourceUrl: true,
         registeredInMediamtx: true,
         enableLpr: true,
+        active: true,
       },
     });
 
+    // Mounts reales de TODAS las cámaras (también inactivas): un compañero
+    // `<mount>__sub` que choque con uno no se registra ni se borra.
+    const mounts = new Set(
+      (await this.cameraRepository.find({ select: { mountPath: true } }))
+        .map((row) => row.mountPath)
+        .filter((mount): mount is string => Boolean(mount)),
+    );
     const result: MediamtxResyncResult = {
       registered: 0,
       failed: 0,
       skipped: 0,
     };
     for (const camera of cameras) {
-      const outcome = await this.resyncCamera(camera);
+      const outcome = await this.resyncCamera(camera, mounts);
       result[outcome] += 1;
     }
 
@@ -205,7 +217,9 @@ export class MediamtxSyncService
       | 'encryptedSourceUrl'
       | 'registeredInMediamtx'
       | 'enableLpr'
+      | 'active'
     >,
+    realMounts: ReadonlySet<string>,
   ): Promise<keyof MediamtxResyncResult> {
     if (!camera.encryptedSourceUrl) {
       return 'skipped';
@@ -245,24 +259,47 @@ export class MediamtxSyncService
         { registeredInMediamtx: registered },
       );
     }
-    // Path sub del LPR (solo con WORKERS_READ_FROM_MEDIAMTX): si falla cuenta
+    // Path sub (vista previa y/o LPR, ver `companionSubSource`): si falla cuenta
     // como fallida y se reintenta en el siguiente chequeo. Tras reiniciar
     // MediaMTX no queda ningún compañero stale que borrar.
-    const companionOk = await this.resyncCompanion(camera, mount, source);
+    const companionOk = await this.resyncCompanion(
+      camera,
+      mount,
+      source,
+      realMounts,
+    );
     return registered && companionOk ? 'registered' : 'failed';
   }
 
-  /** Registra el path `<mount>__sub` si corresponde. `false` solo si debía y falló. */
+  /**
+   * Deja el path `<mount>__sub` como corresponde (`companionSubSource`):
+   * lo registra si debe existir y, si no, lo borra (por ejemplo, vista previa
+   * apagada sin LPR: queda limpio un compañero viejo de un MediaMTX que no se
+   * reinició). `false` solo si debía registrarlo y falló; un fallo al borrar
+   * no cuenta (el hook ya lo niega).
+   */
   private async resyncCompanion(
-    camera: Pick<Camera, 'id' | 'enableLpr'>,
+    camera: Pick<Camera, 'id' | 'enableLpr' | 'active'>,
     mount: string,
     source: string,
+    realMounts: ReadonlySet<string>,
   ): Promise<boolean> {
-    if (!isWorkersReadFromMediamtxEnabled() || !camera.enableLpr) {
+    if (!isPreviewSubStreamEnabled() && !isWorkersReadFromMediamtxEnabled()) {
       return true;
     }
-    const subSource = deriveSubstreamUrl(source);
+    if (realMounts.has(subMountOf(mount))) {
+      this.logger.warn(
+        `El path sub '${subMountOf(mount)}' de la cámara ${camera.id} coincide con el mountPath de otra cámara: se omite el compañero`,
+      );
+      return true;
+    }
+    const subSource = companionSubSource(camera, source);
     if (subSource === null) {
+      try {
+        await this.mediamtxService.deregisterSource(subMountOf(mount));
+      } catch {
+        // `deregisterSource` ya logueó el motivo (redactado).
+      }
       return true;
     }
     try {

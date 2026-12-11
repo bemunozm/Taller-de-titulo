@@ -570,9 +570,11 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
   describe('desactivar corta todo (PATCH active=false)', () => {
     beforeEach(() => {
       process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
+      process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
     });
     afterEach(() => {
       delete process.env.CAMERAS_REGISTER_IN_MEDIAMTX;
+      delete process.env.CAMERAS_PREVIEW_SUB_STREAM;
     });
 
     it('activa -> inactiva: no re-registra, da de baja ambos workers y el path, y marca la cámara sin registrar', async () => {
@@ -661,9 +663,11 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
   describe('mountPath solo cambia si el nombre cambió de verdad', () => {
     beforeEach(() => {
       process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
+      process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
     });
     afterEach(() => {
       delete process.env.CAMERAS_REGISTER_IN_MEDIAMTX;
+      delete process.env.CAMERAS_PREVIEW_SUB_STREAM;
     });
 
     it('reenviar el mismo nombre no mueve el mountPath ni el path de MediaMTX', async () => {
@@ -851,6 +855,7 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
 
     beforeEach(() => {
       process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
+      process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
       process.env.CAMERAS_STRICT_REGISTRATION = 'true';
       queryRunner = {
         connect: jest.fn().mockResolvedValue(undefined),
@@ -877,6 +882,7 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
     });
     afterEach(() => {
       delete process.env.CAMERAS_REGISTER_IN_MEDIAMTX;
+      delete process.env.CAMERAS_PREVIEW_SUB_STREAM;
       delete process.env.CAMERAS_STRICT_REGISTRATION;
     });
 

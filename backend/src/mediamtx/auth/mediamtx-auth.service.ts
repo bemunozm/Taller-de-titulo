@@ -1,10 +1,15 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { IsNull, Repository } from 'typeorm';
+import { type FindOptionsSelect, IsNull, Repository } from 'typeorm';
 import { z } from 'zod';
 import { Camera } from '../../cameras/entities/camera.entity';
 import { errorMessage } from '../../common/utils/error-message.util';
-import { baseMountOfSub } from '../../cameras/camera-sub-stream';
+import {
+  baseMountOfSub,
+  isPreviewSubStreamEnabled,
+  previewSubSource,
+} from '../../cameras/camera-sub-stream';
+import { decryptString } from '../../utils/crypto.util';
 import {
   normalizeIp,
   parseMediamtxVisionAllowedIps,
@@ -94,7 +99,12 @@ function deny(reason: MediamtxAuthDenialReason): MediamtxAuthDecision {
  *       el host podía usarla (CSRF / DNS rebinding -> `runOnInit`);
  *     - `action === 'read'`, `protocol === 'webrtc'` y `path` = mount de una
  *       cámara registrada en Vigilia y activa (el mount es `mountPath` o, si
- *       la cámara no tiene, su id — `CamerasService.getMountPath`).
+ *       la cámara no tiene, su id — `CamerasService.getMountPath`);
+ *     - `action === 'read'`, `protocol === 'webrtc'` y `path` = `<mount>__sub`
+ *       (la vista previa en sub-stream, `CAMERAS_PREVIEW_SUB_STREAM`) de una
+ *       cámara activa que debe tener ese compañero (`previewSubSource`:
+ *       origen con sub-stream derivable). Con la vista previa apagada, un
+ *       `__sub` se niega aunque exista por el LPR.
  * Además, con `WORKERS_READ_FROM_MEDIAMTX=true`, el usuario de visión
  * `vigilia-vision:<MEDIAMTX_VISION_SECRET>` (los workers lpr) puede LEER por
  * RTSP el mount de una cámara activa o su path sub compañero (`<mount>__sub`)
@@ -114,6 +124,7 @@ export class MediamtxAuthService {
   private readonly logger = new Logger(MediamtxAuthService.name);
   private readonly secret = readMediamtxAuthSecret();
   private readonly visionEnabled = isWorkersReadFromMediamtxEnabled();
+  private readonly previewSubEnabled = isPreviewSubStreamEnabled();
   private readonly visionSecret = readMediamtxVisionSecret();
   private readonly visionAllowedIps = this.visionEnabled
     ? parseMediamtxVisionAllowedIps(process.env.MEDIAMTX_VISION_ALLOWED_IPS)
@@ -176,6 +187,23 @@ export class MediamtxAuthService {
     }
 
     try {
+      const baseMount = baseMountOfSub(request.path);
+      if (baseMount !== null) {
+        // Ante colisión gana el mount real: si una cámara tiene EXACTAMENTE
+        // este mountPath, es su principal (se autoriza si está activa) y
+        // nunca el compañero de otra.
+        const real = await this.cameraRepository.findOne({
+          where: { mountPath: request.path },
+          select: { id: true, active: true },
+        });
+        if (real) {
+          return real.active ? { allowed: true } : deny('unknown-path');
+        }
+        // `<mount>__sub`: solo para la vista previa (WHEP `quality: 'sub'`).
+        return (await this.canPreviewSubStream(baseMount))
+          ? { allowed: true }
+          : deny('unknown-path');
+      }
       const known = await this.findActiveCameraId(request.path);
       return known !== null ? { allowed: true } : deny('unknown-path');
     } catch (error: unknown) {
@@ -227,10 +255,15 @@ export class MediamtxAuthService {
 
     try {
       const baseMount = baseMountOfSub(request.path);
+      // Mount real exacto primero (aunque termine en `__sub`): ante colisión
+      // gana el principal de esa cámara, no el compañero de otra.
+      const exactId = await this.findActiveCameraId(request.path, false);
       const cameraId =
-        baseMount !== null
-          ? await this.findActiveCameraId(baseMount, true)
-          : await this.findActiveCameraId(request.path, false);
+        exactId !== null
+          ? exactId
+          : baseMount !== null
+            ? await this.findActiveCameraId(baseMount, true)
+            : null;
       const expected = visionPathPassword(
         this.visionSecret,
         cameraId ?? NO_CAMERA_ID,
@@ -250,6 +283,34 @@ export class MediamtxAuthService {
   }
 
   /**
+   * ¿La cámara ACTIVA dueña de `baseMount` debe tener el compañero `__sub` y
+   * la vista previa puede usarlo? Mismo criterio que `hasSubStream` y WHEP
+   * (`previewSubSource`): vista previa encendida, cámara activa y origen con
+   * sub-stream derivable. Un origen que no se puede descifrar se niega.
+   */
+  private async canPreviewSubStream(baseMount: string): Promise<boolean> {
+    if (!this.previewSubEnabled) {
+      return false;
+    }
+    const camera = await this.findActiveCamera(baseMount, false, {
+      id: true,
+      active: true,
+      enableLpr: true,
+      encryptedSourceUrl: true,
+    });
+    if (!camera?.encryptedSourceUrl) {
+      return false;
+    }
+    let source: string;
+    try {
+      source = decryptString(camera.encryptedSourceUrl);
+    } catch {
+      return false;
+    }
+    return previewSubSource(camera, source) !== null;
+  }
+
+  /**
    * Id de la cámara ACTIVA dueña de `path` (o `null`). Primero por
    * `mountPath` (único); si no, por id, solo para cámaras sin `mountPath`
    * propio (su mount es el id).
@@ -258,28 +319,37 @@ export class MediamtxAuthService {
     path: string,
     requireLpr = false,
   ): Promise<string | null> {
+    const camera = await this.findActiveCamera(path, requireLpr, { id: true });
+    return camera?.id ?? null;
+  }
+
+  /** Cámara ACTIVA dueña de `path` (mismo criterio que `findActiveCameraId`) con las columnas pedidas. */
+  private async findActiveCamera(
+    path: string,
+    requireLpr: boolean,
+    select: FindOptionsSelect<Camera>,
+  ): Promise<Camera | null> {
     if (path.length === 0) {
       return null;
     }
     const lpr = requireLpr ? { enableLpr: true } : {};
     const byMount = await this.cameraRepository.findOne({
       where: { mountPath: path, active: true, ...lpr },
-      select: { id: true },
+      select,
     });
     if (byMount) {
-      return byMount.id;
+      return byMount;
     }
     if (!UUID_PATTERN.test(path)) {
       return null;
     }
-    const byId = await this.cameraRepository.findOne({
+    return this.cameraRepository.findOne({
       where: [
         { id: path, active: true, mountPath: IsNull(), ...lpr },
         { id: path, active: true, mountPath: '', ...lpr },
       ],
-      select: { id: true },
+      select,
     });
-    return byId?.id ?? null;
   }
 
   private warnMissingSecretOnce(): void {

@@ -45,8 +45,15 @@ import {
   type WorkerStreamUrls,
 } from 'src/workers/worker-stream-url';
 import { isWorkersReadFromMediamtxEnabled } from 'src/mediamtx/mediamtx-credentials';
+import { isMediamtxRegistrationEnabled } from './mediamtx-registration.util';
 import { v4 as uuidv4 } from 'uuid';
-import { deriveSubstreamUrl, subMountOf } from './camera-sub-stream';
+import {
+  companionSubSource,
+  isPreviewSubStreamEnabled,
+  previewSubSource,
+  SUB_PATH_SUFFIX,
+  subMountOf,
+} from './camera-sub-stream';
 import {
   CAMERA_SOURCE_POINTS_AT_MEDIAMTX_MESSAGE,
   pointsAtOwnMediamtx,
@@ -88,7 +95,11 @@ export const CAMERA_ANALYSIS_FORBIDDEN_MESSAGE =
 /** Cámara de la lista de administración; el super-admin recibe además el nombre del condominio. */
 export type CameraWithOrganization = Camera & {
   organizationName?: string | null;
+  hasSubStream: boolean;
 };
+
+/** Cámara completa con `hasSubStream` (vista previa en sub-stream disponible). */
+export type CameraWithSubStream = Camera & { hasSubStream: boolean };
 
 /**
  * Fase 4 · P5.B (D12): todo método que atiende una request HTTP resuelve la
@@ -251,22 +262,23 @@ export class CamerasService {
   }
 
   /**
-   * ¿Se manejan paths compañeros (sub-stream) en MediaMTX? Solo con
-   * `WORKERS_READ_FROM_MEDIAMTX` encendido y el registro automático activo.
+   * ¿Se manejan paths compañeros (sub-stream) en MediaMTX? Con el registro
+   * automático activo y al menos un consumidor: la vista previa de la app
+   * (`CAMERAS_PREVIEW_SUB_STREAM`) o el LPR (`WORKERS_READ_FROM_MEDIAMTX`).
+   * QUÉ cámaras lo tienen lo decide `companionSubSource`.
    */
   private companionPathsEnabled(): boolean {
     return (
-      isWorkersReadFromMediamtxEnabled() &&
-      (process.env.CAMERAS_REGISTER_IN_MEDIAMTX || '').toLowerCase() ===
-        'true' &&
+      isMediamtxRegistrationEnabled() &&
+      (isPreviewSubStreamEnabled() || isWorkersReadFromMediamtxEnabled()) &&
       this.mediamtxService !== undefined
     );
   }
 
   /**
-   * Deja el path compañero (`<mount>__sub`) como corresponde: registrado si la
-   * cámara está ACTIVA, con LPR y su fuente tiene un sub-stream derivable;
-   * borrado si no. `previousMount`: el mount anterior si la cámara se renombró
+   * Deja el path compañero (`<mount>__sub`) como corresponde: registrado si
+   * `companionSubSource` lo exige (cámara ACTIVA con sub-stream derivable, y
+   * vista previa encendida o LPR con visión central); borrado si no. `previousMount`: el mount anterior si la cámara se renombró
    * (su compañero viejo se borra). Best-effort: nunca lanza (un fallo se loguea
    * redactado). Devuelve `false` solo si debía registrarlo y falló.
    */
@@ -279,16 +291,17 @@ export class CamerasService {
     const mount = this.mountOf(camera);
     try {
       if (previousMount !== undefined && previousMount !== mount) {
-        await this.mediamtxService.deregisterSource(subMountOf(previousMount));
+        await this.deregisterSubIfOwned(previousMount);
       }
-      const derived =
-        camera.active && camera.enableLpr
-          ? deriveSubstreamUrl(sourceUrl)
-          : null;
-      // Un origen guardado antes de esta regla que apunte al propio MediaMTX
-      // tampoco se registra como sub.
-      const subSource =
-        derived !== null && !pointsAtOwnMediamtx(derived) ? derived : null;
+      // Ante colisión gana el mount real: si `<mount>__sub` es el mount de
+      // OTRA cámara, no se registra encima ni se borra (sería su principal).
+      if (await this.realMountExists(subMountOf(mount))) {
+        this.logger.warn(
+          `El path sub '${subMountOf(mount)}' de la cámara ${camera.id} coincide con el mountPath de otra cámara: no se registra el compañero`,
+        );
+        return true;
+      }
+      const subSource = companionSubSource(camera, sourceUrl);
       if (subSource === null) {
         await this.mediamtxService.deregisterSource(subMountOf(mount));
         return true;
@@ -303,11 +316,31 @@ export class CamerasService {
     }
   }
 
+  /**
+   * ¿Algún mountPath de una cámara (de cualquier condominio y estado) es
+   * exactamente `path`? Sirve para que un compañero `<mount>__sub` nunca pise
+   * ni borre el stream principal real de otra cámara.
+   */
+  private async realMountExists(path: string): Promise<boolean> {
+    const found = await this.cameraRepository.findOne({
+      where: { mountPath: path },
+      select: { id: true },
+    });
+    return found !== null && found !== undefined;
+  }
+
+  /** Borra `<mount>__sub` salvo que sea el mount real de otra cámara. */
+  private async deregisterSubIfOwned(mount: string): Promise<void> {
+    if (!this.mediamtxService) return;
+    if (await this.realMountExists(subMountOf(mount))) return;
+    await this.mediamtxService.deregisterSource(subMountOf(mount));
+  }
+
   /** Borra el path compañero de un mount (cámara desactivada o eliminada). Nunca lanza. */
   private async removeCompanionPath(mount: string): Promise<void> {
     if (!this.companionPathsEnabled() || !this.mediamtxService) return;
     try {
-      await this.mediamtxService.deregisterSource(subMountOf(mount));
+      await this.deregisterSubIfOwned(mount);
     } catch (err) {
       this.logger.warn(
         `No se pudo borrar el path sub '${subMountOf(mount)}' en MediaMTX: ${err instanceof Error ? err.message : String(err)}`,
@@ -386,7 +419,11 @@ export class CamerasService {
 
   private assertCanReactivate(
     actor: CameraAnalysisActor | undefined,
-    requested: { active?: boolean; enableLpr?: boolean; enableGuardian?: boolean },
+    requested: {
+      active?: boolean;
+      enableLpr?: boolean;
+      enableGuardian?: boolean;
+    },
     current: Pick<Camera, 'active' | 'enableLpr' | 'enableGuardian'>,
   ): void {
     if (!actor || actor.permissionNames.has(CAMERA_ENABLE_IA_PERMISSION)) {
@@ -592,10 +629,17 @@ export class CamerasService {
     let attempt = 0;
     let candidate = base;
     while (true) {
-      const existing = await this.cameraRepository.findOne({
-        where: { mountPath: candidate },
-      });
-      if (!existing || (excludeId && existing.id === excludeId)) {
+      // Nunca un mount que termine en `__sub`: chocaría con el compañero de otra cámara.
+      const reserved = candidate.endsWith(SUB_PATH_SUFFIX);
+      const existing = reserved
+        ? null
+        : await this.cameraRepository.findOne({
+            where: { mountPath: candidate },
+          });
+      if (
+        !reserved &&
+        (!existing || (excludeId && existing.id === excludeId))
+      ) {
         return candidate;
       }
       attempt += 1;
@@ -659,15 +703,66 @@ export class CamerasService {
     actor: CameraActor,
   ): Promise<CameraWithOrganization[] | CameraSummary[]> {
     const cameras = await this.findAll();
+    // Mounts reales del listado: un compañero que choque con uno no se ofrece.
+    const mounts = new Set(
+      cameras.map((camera) => camera.mountPath).filter(Boolean),
+    );
     if (await this.hasFullCameraView(actor)) {
+      const withFlag = this.withSubStreamFlag(cameras, mounts);
       return (await this.tenantContext.getContext()).isSuperAdmin
-        ? this.withOrganizationNames(cameras)
-        : cameras;
+        ? this.withOrganizationNames(withFlag)
+        : withFlag;
     }
     const roleIds = roleIdsOf(actor);
     return cameras
       .filter((camera) => isCameraAssignedToRoles(camera, roleIds))
-      .map(toCameraSummary);
+      .map((camera) =>
+        toCameraSummary(camera, this.hasSubStreamOf(camera, mounts)),
+      );
+  }
+
+  /** Conjunto con el compañero de `camera` si choca con el mount real de otra cámara (consulta solo si hace falta). */
+  private async subCollisionSet(
+    camera: Pick<Camera, 'id' | 'mountPath' | 'active'>,
+  ): Promise<ReadonlySet<string>> {
+    if (!camera.active || !isPreviewSubStreamEnabled()) return new Set();
+    const sub = subMountOf(this.mountOf(camera));
+    return (await this.realMountExists(sub)) ? new Set([sub]) : new Set();
+  }
+
+  /**
+   * `hasSubStream`: la app puede pedir el sub-stream de esta cámara
+   * (`previewSubSource`: activa, origen con sub derivable y vista previa
+   * encendida). Descifra la URL de origen (sin consultas extra ni llamadas a
+   * MediaMTX) y nunca la expone; si no se puede descifrar, `false`.
+   */
+  private hasSubStreamOf(
+    camera: Pick<
+      Camera,
+      'id' | 'mountPath' | 'active' | 'enableLpr' | 'encryptedSourceUrl'
+    >,
+    realMounts: ReadonlySet<string>,
+  ): boolean {
+    if (!isPreviewSubStreamEnabled() || !camera.active) return false;
+    // Ante colisión gana el mount real de otra cámara.
+    if (realMounts.has(subMountOf(this.mountOf(camera)))) return false;
+    try {
+      return previewSubSource(camera, this.decryptSourceOf(camera)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Asigna `hasSubStream` sobre cada entidad (conserva su `toJSON`, que omite la URL cifrada). */
+  private withSubStreamFlag(
+    cameras: Camera[],
+    realMounts: ReadonlySet<string>,
+  ): CameraWithSubStream[] {
+    const flagged = cameras as CameraWithSubStream[];
+    for (const camera of flagged) {
+      camera.hasSubStream = this.hasSubStreamOf(camera, realMounts);
+    }
+    return flagged;
   }
 
   /**
@@ -678,7 +773,7 @@ export class CamerasService {
    * Si la consulta falla la lista sale igual, con `organizationName: null`.
    */
   private async withOrganizationNames(
-    cameras: Camera[],
+    cameras: CameraWithSubStream[],
   ): Promise<CameraWithOrganization[]> {
     const ids = [
       ...new Set(
@@ -722,13 +817,16 @@ export class CamerasService {
   async findOneForActor(
     id: string,
     actor: CameraActor,
-  ): Promise<Camera | CameraSummary> {
+  ): Promise<CameraWithSubStream | CameraSummary> {
     const camera = await this.findOne(id);
-    if (await this.hasFullCameraView(actor)) return camera;
+    const collisions = await this.subCollisionSet(camera);
+    if (await this.hasFullCameraView(actor)) {
+      return this.withSubStreamFlag([camera], collisions)[0];
+    }
     if (!isCameraAssignedToRoles(camera, roleIdsOf(actor))) {
       throw new NotFoundException(`Cámara con ID ${id} no encontrada`);
     }
-    return toCameraSummary(camera);
+    return toCameraSummary(camera, this.hasSubStreamOf(camera, collisions));
   }
 
   async update(
@@ -1320,6 +1418,10 @@ export class CamerasService {
         { registeredInMediamtx: registered },
       );
     }
+    if (registered) {
+      // También el path sub (MediaMTX reiniciado: se pierden los dos). Best-effort.
+      await this.syncCompanionPath(camera, source);
+    }
     return registered;
   }
 
@@ -1759,8 +1861,29 @@ export class CamerasService {
    */
   async getMountPath(cameraId: string): Promise<string> {
     const camera = await this.loadScopedOrFail(cameraId);
-    return camera.mountPath && camera.mountPath.length > 0
-      ? camera.mountPath
-      : camera.id;
+    return this.mountOf(camera);
+  }
+
+  /**
+   * Paths de MediaMTX para negociar WHEP con una cámara del condominio del
+   * actor: el mount principal y, si la vista previa puede usar el sub-stream
+   * (`previewSubSource`), el path compañero (`<mount>__sub`); si no, `null`.
+   * Otro condominio o inexistente: 404.
+   */
+  async getWhepPaths(cameraId: string): Promise<{
+    cameraId: string;
+    mountPath: string;
+    subMountPath: string | null;
+  }> {
+    const camera = await this.loadScopedOrFail(cameraId);
+    const mountPath = this.mountOf(camera);
+    const collisions = await this.subCollisionSet(camera);
+    return {
+      cameraId: camera.id,
+      mountPath,
+      subMountPath: this.hasSubStreamOf(camera, collisions)
+        ? subMountOf(mountPath)
+        : null,
+    };
   }
 }

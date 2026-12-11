@@ -113,6 +113,7 @@ export function CameraStage({ camera, position, total, onNavigate, animateChange
               name={name}
               location={camera.location}
               variant="stage"
+              quality="main"
               unavailableReason={getUnavailableReason(camera)}
               className="max-lg:rounded-none"
             />

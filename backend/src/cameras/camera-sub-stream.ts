@@ -8,7 +8,17 @@
  * `derive_substream_url`). Como ahora solo ve la URL del MediaMTX central, el
  * backend registra el sub-stream como un SEGUNDO path (el "compañero") y se
  * lo manda explícito.
+ *
+ * El mismo path compañero sirve además a la vista previa de la app
+ * (`CAMERAS_PREVIEW_SUB_STREAM`): el mosaico pide el sub-stream por WHEP y la
+ * calidad HD solo se pide al abrir una cámara sola. Por eso la pregunta
+ * "¿esta cámara debe tener path compañero?" vive acá, en UNA función
+ * (`companionSubSource`), que usan el registro, el resync, `hasSubStream`, el
+ * forward WHEP y el hook de auth.
  */
+import { isWorkersReadFromMediamtxEnabled } from '../mediamtx/mediamtx-credentials';
+import { pointsAtOwnMediamtx } from './camera-source-url';
+import { isMediamtxRegistrationEnabled } from './mediamtx-registration.util';
 
 /** Sufijo del último segmento del path que marca un stream HD. */
 const HD_SUFFIX = '-hd';
@@ -89,4 +99,73 @@ export function deriveSubstreamUrl(
     return null;
   }
   return `${url.slice(0, authorityEnd)}${head}/${base}${trailing}${tail}`;
+}
+
+/**
+ * ¿Está encendida la vista previa en sub-stream (`CAMERAS_PREVIEW_SUB_STREAM`,
+ * default `true`)? Solo tiene efecto con `CAMERAS_REGISTER_IN_MEDIAMTX=true`:
+ * sin registro automático nadie crea el path compañero, así que la función
+ * queda inerte (no es un error de arranque).
+ */
+export function isPreviewSubStreamEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!isMediamtxRegistrationEnabled(env)) {
+    return false;
+  }
+  const raw = (env.CAMERAS_PREVIEW_SUB_STREAM ?? '').trim().toLowerCase();
+  return raw !== 'false';
+}
+
+/** Lo único de la cámara que decide si tiene path compañero. */
+export interface CompanionCamera {
+  active: boolean;
+  enableLpr: boolean;
+}
+
+/**
+ * Fuente del path compañero (`<mount>__sub`) que esta cámara DEBE tener, o
+ * `null` si no debe tener ninguno. Criterio único:
+ *  - el registro automático en MediaMTX está activo;
+ *  - la cámara está ACTIVA;
+ *  - lo pide la vista previa (`CAMERAS_PREVIEW_SUB_STREAM`) o el LPR (con
+ *    `WORKERS_READ_FROM_MEDIAMTX` y `enableLpr`): apagar la vista previa no le
+ *    quita su sub al LPR;
+ *  - su origen tiene un sub-stream derivable y este no apunta al propio
+ *    MediaMTX (un origen guardado antes de esa regla no se registra como sub).
+ */
+export function companionSubSource(
+  camera: CompanionCamera,
+  sourceUrl: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (!isMediamtxRegistrationEnabled(env) || !camera.active) {
+    return null;
+  }
+  const wanted =
+    isPreviewSubStreamEnabled(env) ||
+    (isWorkersReadFromMediamtxEnabled(env) && camera.enableLpr);
+  if (!wanted) {
+    return null;
+  }
+  const derived = deriveSubstreamUrl(sourceUrl);
+  return derived !== null && !pointsAtOwnMediamtx(derived, env)
+    ? derived
+    : null;
+}
+
+/**
+ * Fuente del sub-stream que la VISTA PREVIA puede pedir (`hasSubStream`, WHEP
+ * `quality: 'sub'`, hook de auth del backend), o `null`. Es
+ * `companionSubSource` con la vista previa encendida: un compañero que existe
+ * solo por el LPR no se ofrece a la app.
+ */
+export function previewSubSource(
+  camera: CompanionCamera,
+  sourceUrl: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  return isPreviewSubStreamEnabled(env)
+    ? companionSubSource(camera, sourceUrl, env)
+    : null;
 }

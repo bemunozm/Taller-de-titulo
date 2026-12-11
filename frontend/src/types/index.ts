@@ -483,7 +483,12 @@ export const cameraSchema = z.object({
     // Condominio de la cámara; el nombre solo lo recibe el super administrador.
     organizationId: z.string().nullish(),
     organizationName: z.string().nullish(),
+    // La cámara tiene un sub-stream liviano para el mosaico; ausente (backend viejo) = no.
+    hasSubStream: z.boolean().optional(),
 })
+
+/** Calidad del video: `main` es la principal (puede ser HD) y `sub` la liviana del mosaico. */
+export type StreamQuality = 'main' | 'sub'
 
 export type Camera = z.infer<typeof cameraSchema>
 

@@ -619,6 +619,7 @@ function ImageEditorView({
           cameraId={cameraId}
           name={cameraName}
           variant="minimal"
+          quality="main"
           objectFit="contain"
           unavailableReason={active ? null : 'inactive'}
           videoRef={setVideoElement}
