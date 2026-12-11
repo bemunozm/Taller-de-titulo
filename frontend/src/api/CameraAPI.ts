@@ -122,14 +122,19 @@ export async function updateCameraGuardianPassageLine(id: string, passageLine: D
 
 /**
  * Nivel de rostro del Guardián (`PATCH /cameras/:id/guardian-face`, permiso `cameras.enable-ia`): `bestshot` guarda el
- * mejor recorte del rostro de cada persona que pasa; no identifica a nadie. Devuelve el modo ya guardado.
+ * mejor recorte del rostro de cada persona que pasa; `shadow` además lo compara con los rostros registrados, solo para la
+ * revisión de la administración, y exige también `biometrics.manage` (sin él, 403 con el mensaje del servidor).
+ * Devuelve el modo ya guardado.
  */
 export async function updateCameraGuardianFace(id: string, faceMode: GuardianFaceMode): Promise<GuardianFaceMode> {
   try {
     const { data } = await api.patch<unknown>(`/cameras/${id}/guardian-face`, { faceMode })
     return parseGuardianFaceMode((data as { guardianFaceMode?: unknown } | null)?.guardianFaceMode ?? faceMode)
   } catch (error) {
-    throw toApiError(error, 'No se pudo guardar la mejor foto del rostro')
+    throw toApiError(error, 'No se pudo guardar la mejor foto del rostro', {
+      403: 'No tienes permiso para cambiar este nivel del rostro.',
+      409: 'No se pudo activar: la función de rostro está apagada.',
+    })
   }
 }
 

@@ -82,6 +82,8 @@ export enum AuditAction {
   FACE_DELETE = 'FACE_DELETE',
   /** Una persona superó el umbral de fotos rechazadas en la ventana (un solo registro por ventana). */
   FACE_ENROLL_REJECTED_BURST = 'FACE_ENROLL_REJECTED_BURST',
+  /** Un administrador revisó (confirmó, descartó o marcó inutilizable) una identificación facial en sombra. */
+  FACE_IDENTIFICATION_REVIEW = 'FACE_IDENTIFICATION_REVIEW',
 }
 
 export enum AuditModule {

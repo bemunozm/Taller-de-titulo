@@ -582,6 +582,57 @@ describe('AuthService', () => {
       expect(result.organizationId).toBe(orgA);
     });
 
+    it('por defecto la key NO incluye la galería de rostros (permissions.face ausente)', async () => {
+      dataSource.query.mockResolvedValue([{ organizationId: orgA }]);
+
+      const result = await service.createServiceApiKey(requester, {
+        name: 'LPR',
+      });
+
+      expect(lastCreateCall().body.permissions).not.toHaveProperty('face');
+      expect(result.faceGallery).toBe(false);
+    });
+
+    it('un Administrador (no super-admin) que pide faceGallery: 403 y no emite ninguna key', async () => {
+      dataSource.query.mockResolvedValue([{ organizationId: orgA }]);
+
+      await expect(
+        service.createServiceApiKey(requester, {
+          name: 'LPR',
+          faceGallery: true,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(betterAuth.api.createApiKey).not.toHaveBeenCalled();
+    });
+
+    it('el super-administrador puede emitir la key con face:[gallery] y la respuesta lo dice', async () => {
+      dataSource.query.mockResolvedValue([{ organizationId: orgA }]);
+
+      const result = await service.createServiceApiKey(superAdmin, {
+        name: 'LPR',
+        targetUserId: 'admin-1',
+        faceGallery: true,
+      });
+
+      expect(lastCreateCall().body.permissions).toEqual({
+        service: ['lpr'],
+        org: [orgA],
+        face: ['gallery'],
+      });
+      expect(result.faceGallery).toBe(true);
+    });
+
+    it('faceGallery: false explícito de un no super-admin es igual al default (no es 403)', async () => {
+      dataSource.query.mockResolvedValue([{ organizationId: orgA }]);
+
+      await expect(
+        service.createServiceApiKey(requester, {
+          name: 'LPR',
+          faceGallery: false,
+        }),
+      ).resolves.toMatchObject({ faceGallery: false });
+    });
+
     it('emite la key SIN el límite por key del plugin (rateLimitEnabled: false)', async () => {
       dataSource.query.mockResolvedValue([{ organizationId: orgA }]);
 

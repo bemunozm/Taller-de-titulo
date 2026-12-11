@@ -1,3 +1,4 @@
+import { ConfigService } from '@nestjs/config';
 import {
   type CanActivate,
   type ExecutionContext,
@@ -36,6 +37,7 @@ import { PedestrianPassage } from './entities/pedestrian-passage.entity';
 import { PedestrianPassagesController } from './pedestrian-passages.controller';
 import { PedestrianPassagesService } from './pedestrian-passages.service';
 import { MediaService } from '../storage/media.service';
+import { FaceIdentificationRecorder } from '../biometrics/face-identification.recorder';
 import { StorageService } from '../storage/storage.service';
 import { MemoryStorageDriver } from '../storage/memory-storage.driver';
 import { MediaOutboxItem } from '../storage/entities/media-outbox-item.entity';
@@ -215,6 +217,11 @@ async function buildApp(options: { withThrottler: boolean }) {
       AuthorizationGuard,
       PedestrianPassagesService,
       MediaService,
+      {
+        provide: FaceIdentificationRecorder,
+        useValue: { record: jest.fn().mockResolvedValue(true) },
+      },
+      { provide: ConfigService, useValue: { get: () => 'true' } },
       { provide: StorageService, useValue: new StorageService(driver) },
       { provide: getRepositoryToken(MediaOutboxItem), useValue: outbox },
       { provide: getRepositoryToken(PedestrianPassage), useValue: passages },
@@ -341,6 +348,16 @@ describe('Bitácora peatonal por HTTP (guards reales, ValidationPipe de main.ts)
       expect(row.faceQuality).toBe(0.62);
       expect(ctx.driver.objects.size).toBe(before + 2);
       expect(JSON.stringify(row)).not.toContain('/9j/');
+    });
+
+    it('identity como arreglo (o como texto): 400 y no se guarda el paso', async () => {
+      const before = ctx.passages.rows.length;
+      await post(ingestBody({ identity: [] })).expect(400);
+      await post(ingestBody({ identity: [{ reason: 'identified' }] })).expect(
+        400,
+      );
+      await post(ingestBody({ identity: 'identified' })).expect(400);
+      expect(ctx.passages.rows).toHaveLength(before);
     });
 
     it('un face_quality fuera de 0..1 o un rostro que no es JPEG: 400 y no se guarda', async () => {

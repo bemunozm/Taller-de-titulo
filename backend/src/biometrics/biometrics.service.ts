@@ -10,7 +10,6 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
-import { parseBooleanFlag } from '../config/env.validation';
 import {
   resolvePaging,
   type PagedQueryDto,
@@ -57,6 +56,7 @@ import {
   type FaceRejectionReason,
 } from './biometrics.constants';
 import { FaceAnalysisLimiter, faceBusy } from './face-analysis-limiter';
+import { isFaceEnrollmentEnabled } from './face-enrollment-flag';
 import {
   BiometricsRepository,
   ConsentGoneError,
@@ -207,11 +207,7 @@ export class BiometricsService {
 
   /** Interruptor global `FACE_ENROLLMENT_ENABLED` (default apagado). */
   isEnabled(): boolean {
-    return parseBooleanFlag(
-      'FACE_ENROLLMENT_ENABLED',
-      this.config.get<string>('FACE_ENROLLMENT_ENABLED'),
-      false,
-    );
+    return isFaceEnrollmentEnabled(this.config);
   }
 
   // ---------------------------------------------------------------------

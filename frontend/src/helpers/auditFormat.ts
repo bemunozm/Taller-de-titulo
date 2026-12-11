@@ -64,6 +64,7 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   RetentionRun: 'Limpieza por plazo de conservación',
   BiometricConsent: 'Autorización de reconocimiento facial',
   FaceEnrollment: 'Toma del rostro',
+  FaceIdentification: 'Identificación facial en revisión',
 }
 
 export function entityTypeLabel(entityType: string | null): string {

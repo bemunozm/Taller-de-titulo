@@ -1,3 +1,4 @@
+import json
 import requests
 import logging
 import time
@@ -63,6 +64,9 @@ def _redact_dto_for_log(dto: dict) -> dict:
     safe = dict(dto)
     safe.pop('snapshot_jpeg_b64', None)  # bitácora peatonal: la foto viaja al nivel raíz
     safe.pop('face_jpeg_b64', None)      # y el recorte del rostro (modulo de rostro)
+    identity = safe.get('identity')
+    if identity is not None:             # identificacion en sombra: de ella solo el motivo (nada de userId/puntajes)
+        safe['identity'] = {'reason': identity.get('reason')} if isinstance(identity, dict) else '<redacted>'
     for key in ('plate', 'plate_raw'):
         if key in safe:
             safe[key] = mask_plate(safe[key])
@@ -110,6 +114,11 @@ def _post_request(url: str, dto: dict, dry_run: bool = True) -> int:
 # 400 sin imágenes de por medio no se reintenta (el cuerpo ya no cambiaría).
 _IMAGE_REJECTED_STATUSES = (400, 413)
 _image_fallback_warned: set = set()
+# El rechazo de `identity` es sistematico si el backend no la acepta (sin actualizar, o con una regla que la
+# rechaza siempre): un unico WARNING lo esconderia para siempre. Mientras siga ocurriendo se repite a lo sumo
+# cada `IDENTITY_REJECT_WARN_INTERVAL_S` con la cuenta de pasos afectados desde el aviso anterior.
+IDENTITY_REJECT_WARN_INTERVAL_S = 600.0
+_degrade_repeat: dict = {}     # clave de etapa -> [instante del ultimo WARNING, degradaciones desde entonces]
 
 
 def _without_paths(dto: dict, paths) -> Optional[dict]:
@@ -131,9 +140,10 @@ def _without_paths(dto: dict, paths) -> Optional[dict]:
 
 def _post_degrading_images(url: str, dto: dict, dry_run: bool, stages, what: str) -> int:
     """`_post_request` y, si el backend rechaza el cuerpo (400/413), reintenta sin las imágenes
-    de cada escalón de `stages` hasta que lo acepte. Avisa UNA vez por tipo de evento
-    (`what`) en WARNING; las siguientes veces en INFO, para no inundar el log mientras el
-    backend siga sin actualizar."""
+    de cada escalón de `stages` hasta que lo acepte. El aviso lleva clave por etapa (tipo de evento
+    `what` + claves que se quitan): la primera vez va en WARNING y las siguientes en INFO, para no
+    inundar el log mientras el backend siga sin actualizar; la etapa `identity` es la excepcion: repite
+    el WARNING cada 10 min con la cuenta de pasos afectados (nunca datos personales: solo estado HTTP)."""
     status = _post_request(url, dto, dry_run)
     current = dto
     for paths in stages:
@@ -142,10 +152,23 @@ def _post_degrading_images(url: str, dto: dict, dry_run: bool, stages, what: str
         reduced = _without_paths(current, paths)
         if reduced is None:
             continue
-        level = logging.INFO if what in _image_fallback_warned else logging.WARNING
-        _image_fallback_warned.add(what)
+        dropped = ', '.join('.'.join(p) for p in paths)
+        stage_key = f'{what}|{dropped}'
+        level = logging.INFO if stage_key in _image_fallback_warned else logging.WARNING
+        _image_fallback_warned.add(stage_key)
+        suffix = ''
+        if paths and paths[0] == ('identity',):
+            now = time.monotonic()
+            entry = _degrade_repeat.setdefault(stage_key, [float('-inf'), 0])
+            entry[1] += 1
+            if now - entry[0] >= IDENTITY_REJECT_WARN_INTERVAL_S:
+                level = logging.WARNING
+                suffix = ' (%d pasos afectados desde el ultimo aviso)' % entry[1]
+                entry[0], entry[1] = now, 0
+            else:
+                level = logging.INFO
         logging.log(level, 'El backend rechazó %s con %s: se reintenta sin %s (¿backend sin actualizar o '
-                    'foto sobre su tope?)', what, status, ', '.join('.'.join(p) for p in paths))
+                    'foto sobre su tope?)%s', what, status, dropped, suffix)
         status = _post_request(url, reduced, dry_run)
         current = reduced
     return status
@@ -165,7 +188,8 @@ def backend_base_url(backend_url: str) -> str:
     return base
 
 
-def fetch_camera_json(backend_url: str, path: str, timeout: float = 5.0) -> Optional[dict]:
+def fetch_camera_json(backend_url: str, path: str, timeout: float = 5.0,
+                      max_bytes: Optional[int] = None) -> Optional[dict]:
     """GET autenticado (API key de servicio) de una ruta de lectura del backend.
 
     Devuelve el JSON (objeto) solo ante un 200; ante cualquier otra cosa (4xx,
@@ -175,10 +199,12 @@ def fetch_camera_json(backend_url: str, path: str, timeout: float = 5.0) -> Opti
     interpretarse como "sin configuración". No se loguea el cuerpo ni los
     headers (la respuesta puede traer datos de la cámara; el request, la key).
     No aplica `dry_run`: es lectura, y un dry-run igual debe usar la config real.
+    Con `max_bytes` la respuesta se lee en streaming y se rechaza (None) si el cuerpo lo supera.
     """
     url = f"{backend_base_url(backend_url)}/{path.lstrip('/')}"
     try:
-        resp = requests.get(url, headers=service_headers(), timeout=timeout, allow_redirects=False)
+        resp = requests.get(url, headers=service_headers(), timeout=timeout, allow_redirects=False,
+                            **({'stream': True} if max_bytes is not None else {}))
     except Exception as exc:
         logging.warning('GET %s falló sin respuesta (%s)', path, type(exc).__name__)
         return None
@@ -186,7 +212,14 @@ def fetch_camera_json(backend_url: str, path: str, timeout: float = 5.0) -> Opti
         logging.warning('GET %s respondió %s', path, resp.status_code)
         return None
     try:
-        data = resp.json()
+        if max_bytes is not None:
+            body = _read_capped(resp, max_bytes)
+            if body is None:
+                logging.warning('GET %s respondió un cuerpo mayor a %d bytes: se descarta', path, max_bytes)
+                return None
+            data = json.loads(body)
+        else:
+            data = resp.json()
     except Exception:
         logging.warning('GET %s respondió 200 con un cuerpo que no es JSON', path)
         return None
@@ -194,6 +227,25 @@ def fetch_camera_json(backend_url: str, path: str, timeout: float = 5.0) -> Opti
         logging.warning('GET %s respondió 200 con un JSON que no es un objeto', path)
         return None
     return data
+
+
+def _read_capped(resp, max_bytes: int) -> Optional[bytes]:
+    """Cuerpo de `resp` (stream) o None si supera `max_bytes` (por Content-Length o leyendo)."""
+    try:
+        declared = int(resp.headers.get('Content-Length', ''))
+    except (TypeError, ValueError):
+        declared = -1
+    if declared > max_bytes:
+        resp.close()
+        return None
+    chunks, total = [], 0
+    for chunk in resp.iter_content(chunk_size=65536):
+        total += len(chunk)
+        if total > max_bytes:
+            resp.close()
+            return None
+        chunks.append(chunk)
+    return b''.join(chunks)
 
 
 def is_success(status_code: int) -> bool:
@@ -268,7 +320,7 @@ def passage_delivery_settled(status_code: int) -> bool:
 
 # Claves del cuerpo de `POST /pedestrian-passages` (contracts/pedestrian-passage.json, `ingest.keys`).
 PASSAGE_DTO_KEYS = ('cameraId', 'direction', 'crossedAt', 'trackId', 'confidence', 'snapshot_jpeg_b64',
-                    'face_jpeg_b64', 'face_quality')
+                    'face_jpeg_b64', 'face_quality', 'identity')
 
 
 def post_pedestrian_passage(backend_url: str, payload: dict, dry_run: bool = True) -> int:
@@ -277,13 +329,15 @@ def post_pedestrian_passage(backend_url: str, payload: dict, dry_run: bool = Tru
     Contrato: `contracts/pedestrian-passage.json` (`ingest`). El backend rechaza claves
     desconocidas, por eso el DTO se arma con una lista cerrada de claves. Los opcionales
     ausentes no se mandan. Si el backend rechaza el cuerpo por tamaño (400/413) o por no conocer
-    el rostro (backend sin actualizar), primero se descarta el rostro (imagen Y calidad: un backend que
-    no conoce `face_jpeg_b64` tampoco conoce `face_quality`) y luego la foto del cuadro: el registro del
-    paso vale mas que cualquiera de las dos imagenes."""
+    alguna clave (backend sin actualizar), se degrada en tres escalones: primero `identity` (la
+    identificacion en sombra), luego el rostro (imagen Y calidad: un backend que no conoce
+    `face_jpeg_b64` tampoco conoce `face_quality`) y por ultimo la foto del cuadro: el registro del
+    paso vale mas que cualquiera de ellos."""
     url = f'{backend_base_url(backend_url)}/pedestrian-passages'
     dto = {key: payload[key] for key in PASSAGE_DTO_KEYS if payload.get(key) is not None}
     return _post_degrading_images(url, dto, dry_run,
-                                  stages=[[('face_jpeg_b64',), ('face_quality',)], [('snapshot_jpeg_b64',)]], what='el paso peatonal')
+                                  stages=[[('identity',)], [('face_jpeg_b64',), ('face_quality',)], [('snapshot_jpeg_b64',)]],
+                                  what='el paso peatonal')
 
 
 # El latido de presencia del interlock es de alta frecuencia y caduca en segundos: UN intento,

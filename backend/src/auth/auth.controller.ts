@@ -620,6 +620,7 @@ export class AuthController {
       'El worker debe enviarla en el header `x-api-key` en cada request (default de better-auth). ' +
       'La key en texto plano SOLO se muestra en esta respuesta — better-auth solo guarda su hash. ' +
       'La key queda vinculada al condominio del solicitante (o del dueño, si emite un super-admin) y sin límite de requests por key. ' +
+      'Con `faceGallery: true` la key incluye además el permiso `face:gallery` (descargar la galería de vectores de rostro): solo el super-administrador puede pedirlo (403 para los demás) y queda en la auditoría de emisión. ' +
       'Requiere el permiso "auth.manage-service-tokens".',
   })
   @ApiResponse({
@@ -644,6 +645,11 @@ export class AuthController {
           format: 'uuid',
           description: 'Condominio al que queda vinculada la key',
         },
+        faceGallery: {
+          type: 'boolean',
+          description:
+            'La key incluye el permiso face:gallery (galería de rostros)',
+        },
         expiresAt: { type: 'string', format: 'date-time', nullable: true },
         createdAt: { type: 'string', format: 'date-time' },
       },
@@ -652,8 +658,8 @@ export class AuthController {
   @ApiUnauthorizedResponse({ description: 'Token inválido o expirado' })
   @ApiForbiddenResponse({
     description:
-      'No tiene el permiso "auth.manage-service-tokens", o intenta asignar la key a un usuario ' +
-      'fuera de su organización o a una cuenta de super-administrador',
+      'No tiene el permiso "auth.manage-service-tokens", intenta asignar la key a un usuario ' +
+      'fuera de su organización o a una cuenta de super-administrador, o pide faceGallery sin ser super-administrador',
   })
   @ApiNotFoundResponse({
     description: 'El usuario dueño de la key (targetUserId) no existe',
@@ -663,14 +669,18 @@ export class AuthController {
       'No hay condominio para vincular la key: el solicitante (o, si es super-admin, el dueño) no pertenece a ninguno',
   })
   @ApiBody({ type: CreateServiceApiKeyDto })
-  createServiceApiKey(
-    @Request() req: AuthenticatedRequest,
+  async createServiceApiKey(
+    @Request() req: AuthenticatedRequest & AuditCaptureRequest,
     @Body() createServiceApiKeyDto: CreateServiceApiKeyDto,
   ) {
-    return this.authService.createServiceApiKey(
+    const created = await this.authService.createServiceApiKey(
       req.user,
       createServiceApiKeyDto,
     );
+    // La auditoría de emisión deja constancia de si la key incluye la galería
+    // de rostros (la respuesta no se captura: lleva la key en claro).
+    req.auditNewValue = { faceGallery: created.faceGallery };
+    return created;
   }
 
   @Post('service-api-keys/:id/revoke')

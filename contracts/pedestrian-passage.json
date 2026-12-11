@@ -5,13 +5,13 @@
     "example": { "from": { "x": 0.30, "y": 0.60 }, "to": { "x": 0.70, "y": 0.60 }, "exitSide": "left" }
   },
   "workerConfig": {
-    "description": "GET /anomalies/cameras/:id/zones (API key de servicio) suma las claves `passageLine` (objeto o null) y `faceMode` (nivel del módulo de rostro de la cámara: 'off' | 'bestshot'; un worker que no lo entienda debe tratarlo como 'off') a su respuesta actual.",
+    "description": "GET /anomalies/cameras/:id/zones (API key de servicio) suma las claves `passageLine` (objeto o null) y `faceMode` (nivel del módulo de rostro de la cámara: 'off' | 'bestshot' | 'shadow'; un worker que no lo entienda debe tratarlo como 'off') a su respuesta actual.",
     "example": { "id": "cam-uuid", "enableGuardian": true, "guardianZones": [], "passageLine": null, "faceMode": "off" },
-    "faceModes": ["off", "bestshot"]
+    "faceModes": ["off", "bestshot", "shadow"]
   },
   "ingest": {
     "description": "POST /pedestrian-passages (API key de servicio, header x-api-key). Responde 201 { id }. Rechaza con 400 claves desconocidas (forbidNonWhitelisted) y con 403 una cámara ajena al condominio de la key.",
-    "keys": ["cameraId", "direction", "crossedAt", "trackId", "confidence", "snapshot_jpeg_b64", "face_jpeg_b64", "face_quality"],
+    "keys": ["cameraId", "direction", "crossedAt", "trackId", "confidence", "snapshot_jpeg_b64", "face_jpeg_b64", "face_quality", "identity"],
     "required": ["cameraId", "direction", "crossedAt"],
     "directions": ["entry", "exit"],
     "example": {
@@ -22,7 +22,8 @@
       "confidence": 0.87,
       "snapshot_jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
       "face_jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
-      "face_quality": 0.62
+      "face_quality": 0.62,
+      "identity": { "userId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "candidateUserId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "score": 0.62, "margin": 0.21, "votes": 5, "frames": 7, "reason": "identified", "model": "face-model", "galleryVersion": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "threshold": 0.40, "minMargin": 0.05 }
     },
     "rules": {
       "crossedAt": "milisegundos desde epoch (entero)",
@@ -30,7 +31,31 @@
       "confidence": "número 0..1, opcional",
       "snapshot_jpeg_b64": "JPEG en base64 sin prefijo data:, opcional, hasta 3.000.000 caracteres; el backend lo sube a R2 y guarda solo la clave",
       "face_jpeg_b64": "recorte del rostro (nivel bestshot): JPEG en base64 sin prefijo data:, opcional, lado mayor <= 320 px, hasta 200.000 caracteres; el backend lo sube a R2 y guarda solo la clave (faceKey). Un worker con el rostro apagado no lo manda",
-      "face_quality": "número 0..1, opcional; calidad del rostro elegido"
+      "face_quality": "número 0..1, opcional; calidad del rostro elegido",
+      "identity": "objeto opcional (solo nivel shadow; en otro nivel se descarta en silencio y el paso se registra igual). Claves desconocidas: 400. Un arreglo, un texto u otro valor que no sea objeto: 400. Ver identity más abajo"
+    },
+    "identity": {
+      "description": "Resultado de la identificación facial EN SOMBRA que el worker manda con el paso. El backend lo guarda en una tabla aparte (face_identifications) SOLO si la cámara está en shadow Y el interruptor global FACE_ENROLLMENT_ENABLED está encendido (si no, se descarta en silencio y el paso se registra igual). No abre ni decide nada.",
+      "keys": ["userId", "candidateUserId", "score", "margin", "votes", "frames", "reason", "model", "galleryVersion", "threshold", "minMargin"],
+      "required": ["votes", "frames", "reason", "model", "galleryVersion", "threshold", "minMargin"],
+      "example": { "userId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "candidateUserId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "score": 0.62, "margin": 0.21, "votes": 5, "frames": 7, "reason": "identified", "model": "face-model", "galleryVersion": "0123abcd...(64 hex)", "threshold": 0.40, "minMargin": 0.05 },
+      "rules": {
+        "userId": "uuid o null. Solo con reason 'identified'; si reason es 'identified' es obligatorio. Con cualquier otro motivo no nulo: 400",
+        "candidateUserId": "uuid o null. MINIMIZACIÓN: solo se acepta con reason 'identified' y debe ser igual a userId (otro valor: 400). Con cualquier otro motivo, si llega no nulo se DESCARTA en silencio (no hay 400: tolera un worker desfasado) y nunca se guarda. De quien no se identifica no se guarda a qué residente se parecía; el backend no tiene ninguna columna de candidato",
+        "score": "número -1..1 o null (similitud coseno cruda del mejor parecido)",
+        "margin": "número -1..2 o null (diferencia cruda con el segundo mejor)",
+        "votes": "entero 0..16",
+        "frames": "entero 0..16",
+        "reason": "identified | empty_gallery | no_frames | no_majority | low_score | low_margin",
+        "model": "string 1..64 (modelo con el que se comparó)",
+        "galleryVersion": "string 1..64 (version devuelta por GET /workers/face-gallery)",
+        "threshold": "número 0..1 (umbral de similitud con el que decidió el worker)",
+        "minMargin": "número 0..1 (margen mínimo con el que decidió el worker)"
+      },
+      "identifiedCoherence": "Con reason 'identified' los números deben ser coherentes con las reglas del worker, o 400 (y no se guarda ni el paso): score >= threshold, margin >= minMargin (ambos no nulos), 1 <= votes <= frames y votes*2 > frames. El worker redondea a 4 decimales: se compara con tolerancia 1e-4. Solo se valida cuando la identidad se va a guardar (shadow + interruptor encendido).",
+      "alwaysStored": "score, margin, votes, frames, reason, model, galleryVersion, threshold y minMargin se guardan siempre (son números; sirven para calibrar).",
+      "revocationDefence": "userId debe ser una persona REGISTRADA (consentimiento vigente de la versión actual del texto, cuenta activa, pose front y al menos 3 poses activas del model) del MISMO condominio EN ESE MOMENTO. Si ya no lo es (revocó entre la galería y el paso) NO se inserta ninguna fila: no queda rastro de quien revocó (el paso se registra igual, sin identidad). Revocar el registro también BORRA las filas ya guardadas donde esa persona fue identificada o confirmada.",
+      "neverBlocksPassage": "Una identidad nunca se guarda sin el paso, y un fallo al guardarla no impide registrar el paso."
     }
   },
   "read": {
@@ -39,14 +64,15 @@
     "listItem": { "id": "uuid", "cameraId": "cam-uuid", "cameraName": "Acceso HD", "direction": "entry", "crossedAt": "2026-12-04T23:40:00.000Z" },
     "detail": "GET /pedestrian-passages/:id — listItem + hasSnapshot (boolean)",
     "face": "listItem y detail traen además hasFace (boolean) y faceQuality (número 0..1 o null). La imagen del rostro NO viaja en el JSON: se pide a GET /pedestrian-passages/:id/face (mismos permisos y alcance que :id/snapshot; 404 si no hay rostro). Ver contracts/media-storage.json.",
+    "identityNotExposed": "Estas lecturas (GET /pedestrian-passages, /:id, /:id/snapshot, /:id/face y /stats) NO exponen nada de la identificación en sombra: ni la persona, ni un puntaje, ni un booleano. El resultado solo se lee por GET /biometrics/review/* (permiso biometrics.review, solo Administrador); ver contracts/biometrics.json (shadow).",
     "stats": "GET /pedestrian-passages/stats?from=ISO&to=ISO[&cameraId=] -> { entries: number, exits: number }"
   },
   "configWrite": {
     "description": "PATCH /cameras/:id/guardian-passage-line, permiso cameras.update, auditado. Las lecturas de cámara incluyen guardianPassageLine.",
     "body": { "passageLine": "objeto passageLine o null" },
     "face": {
-      "description": "PATCH /cameras/:id/guardian-face, permiso cameras.enable-ia (como los demás interruptores de análisis), auditado. Las lecturas de cámara (vista de administración) incluyen guardianFaceMode (default 'off'). El nivel 'bestshot' solo adjunta la mejor foto del rostro al paso: no identifica a nadie ni calcula vectores. La lista de niveles se ampliará ('shadow', 'identify') en una fase posterior.",
-      "body": { "faceMode": "'off' | 'bestshot'" }
+      "description": "PATCH /cameras/:id/guardian-face, permiso cameras.enable-ia (como los demás interruptores de análisis), auditado. Las lecturas de cámara (vista de administración) incluyen guardianFaceMode (default 'off'). El nivel 'bestshot' solo adjunta la mejor foto del rostro al paso: no identifica a nadie ni calcula vectores. El nivel 'shadow' además hace que el worker compare a quien cruza con los rostros registrados y mande el resultado en el campo identity del paso; ponerlo exige ADEMÁS el permiso biometrics.manage (403 si falta) y que el interruptor global FACE_ENROLLMENT_ENABLED esté encendido (409 si está apagado, con mensaje en español); bajar de 'shadow' a 'bestshot'/'off' solo exige cameras.enable-ia y NO borra los resultados ya guardados (siguen su retención). El nivel 'identify' (identificación con efecto) no existe.",
+      "body": { "faceMode": "'off' | 'bestshot' | 'shadow'" }
     }
   }
 }

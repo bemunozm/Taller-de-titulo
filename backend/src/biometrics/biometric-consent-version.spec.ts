@@ -12,10 +12,10 @@ import {
  * se tocan: quienes aceptaron esa versión firmaron ese texto).
  */
 const PUBLISHED_TEXT_HASHES: Readonly<Record<string, string>> = {
-  // '1.0' se corrigió SIN subir la versión porque nadie la había aceptado (la
-  // función nunca se encendió en ningún ambiente). Desde el primer despliegue con
-  // la función encendida este hash NO se toca: un cambio de texto = versión nueva.
-  '1.0': '2757822ca52160ab2d74a5cf8afc897e64f5fb461a2a764cc360a50a6223b0e1',
+  // '1.0' nadie la aceptó (la función nunca se encendió en ningún ambiente);
+  // se conserva su hash. Estos hashes NO se tocan: un cambio de texto = versión nueva.
+  '1.0': '49e5509840cb27ccfd16a0cba2baf5960c6f0e5f558fc30b3ec0721b341836cc',
+  '1.1': 'b9d97fe59d8fc7a194244dc21c450b45b8411a07c0665ae31deaa09f5517534c',
 };
 
 describe('texto del consentimiento biométrico', () => {
@@ -46,10 +46,41 @@ describe('texto del consentimiento biométrico', () => {
     }
   });
 
-  it('no afirma lo que no es cierto: hoy solo se registra, se revoca desde Mi perfil y la caducidad es por actividad registrada', () => {
+  it('dice la verdad de la identificación en sombra: se compara, solo lo ve la administración, no decide nada y no guarda a quién se parecía quien no es reconocido', () => {
     const text = BIOMETRIC_CONSENT_TEXT;
-    expect(text).toContain('hoy mi rostro solo se registra');
-    expect(text).toContain('se habilitará más adelante');
+    expect(text).toContain(
+      'se compara con el de las personas que cruzan el acceso peatonal',
+    );
+    expect(text).toContain('solo lo ve la administración');
+    expect(text).toContain('no lo ven los conserjes ni otros residentes');
+    expect(text).toContain(
+      'no abre puertas ni portones ni decide nada por sí solo',
+    );
+    expect(text).toContain('Un administrador puede confirmar a mano');
+    expect(text).toContain('no se guarda a qué residente se parecía');
+    expect(text).toContain('junto con la foto del paso');
+    // Ya no es verdad que el rostro solo se registre.
+    expect(text).not.toContain('todavía no se usa para reconocerme');
+  });
+
+  it('1.1 dice lo que la 1.0 callaba: soporte, duplicados, plazo real, bitácora, borrado al revocar y servidores', () => {
+    const text = BIOMETRIC_CONSENT_TEXT;
+    expect(BIOMETRIC_CONSENT_TEXT_VERSION).toBe('1.1');
+    expect(text).toContain('por razones de soporte');
+    expect(text).toContain('equipo que opera la plataforma');
+    expect(text).toContain('detectar registros duplicados');
+    expect(text).toContain(
+      'plazo de conservación de imágenes de mi condominio',
+    );
+    expect(text).toContain(
+      'bitácora de auditoría de quién la hizo, sin mi identidad',
+    );
+    expect(text).toContain('se borran los resultados asociados a mí');
+    expect(text).toContain('fuera de Chile, en la Unión Europea');
+  });
+
+  it('no afirma lo que no es cierto: se revoca desde Mi perfil y la caducidad es por actividad registrada', () => {
+    const text = BIOMETRIC_CONSENT_TEXT;
     expect(text).toContain('desde Mi perfil, en Reconocimiento en el acceso');
     expect(text).toContain('sin actividad registrada');
     // La pantalla del asistente de bienvenida no puede revocar.

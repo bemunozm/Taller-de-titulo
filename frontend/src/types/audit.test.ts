@@ -4,6 +4,7 @@ import {
   AUDIT_MODULE_LABELS,
   AuditAction,
   AuditModule,
+  EMITTED_AUDIT_ACTIONS,
   EMITTED_AUDIT_MODULES,
   getAuditActionLabel,
   getAuditModuleLabel,
@@ -28,7 +29,7 @@ const BACKEND_ACTIONS = [
   'DATA_EXPORT', 'DATA_ERASURE', 'RETENTION_SWEEP',
   'INVITATION_REQUEST', 'INVITATION_APPROVE', 'INVITATION_REJECT', 'INVITATION_CANCEL', 'INVITATION_EXPIRE',
   'ACTIVATION_RESEND',
-  'CONSENT_GRANT', 'CONSENT_REVOKE', 'FACE_ENROLL', 'FACE_DELETE', 'FACE_ENROLL_REJECTED_BURST',
+  'CONSENT_GRANT', 'CONSENT_REVOKE', 'FACE_ENROLL', 'FACE_DELETE', 'FACE_ENROLL_REJECTED_BURST', 'FACE_IDENTIFICATION_REVIEW',
 ]
 
 describe('enums de auditoría', () => {
@@ -53,6 +54,12 @@ describe('enums de auditoría', () => {
     expect(getAuditActionLabel('DATA_EXPORT')).toBe('Exportación de datos personales')
     expect(getAuditActionLabel('DATA_ERASURE')).toBe('Supresión de datos personales')
     expect(getAuditActionLabel('RETENTION_SWEEP')).toBe('Limpieza por plazo de conservación')
+  })
+
+  it('la revisión de la identificación facial tiene etiqueta y emisor', () => {
+    expect(getAuditActionLabel('FACE_IDENTIFICATION_REVIEW')).toBe('Revisión de identificación facial')
+    expect(EMITTED_AUDIT_ACTIONS).toContain('FACE_IDENTIFICATION_REVIEW')
+    expect(EMITTED_AUDIT_ACTIONS).toHaveLength(Object.values(AuditAction).length - 17)
   })
 
   it('las etiquetas del registro del rostro existen', () => {

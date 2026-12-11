@@ -791,6 +791,12 @@ export class AuthService {
         await this.assertCanAssignServiceApiKeyTo(requestingUser, targetUser);
       }
 
+      if (dto.faceGallery === true && !isPlatformSuperAdmin(requestingUser)) {
+        throw new ForbiddenException(
+          'Solo el super-administrador puede emitir una API key con acceso a la galería de rostros',
+        );
+      }
+
       const expiresIn =
         SERVICE_API_KEY_DURATIONS[
           dto.duration ?? DEFAULT_SERVICE_API_KEY_DURATION
@@ -814,7 +820,9 @@ export class AuthService {
           expiresIn,
           // Server-only (un cliente no puede fijarlos): el condominio
           // va en `permissions`, que es lo que lee ServiceApiKeyGuard.
-          permissions: buildServiceKeyPermissions(organizationId),
+          permissions: buildServiceKeyPermissions(organizationId, {
+            faceGallery: dto.faceGallery === true,
+          }),
           // Decisión de Benjamin (2026-10-08): sin el límite por key del
           // plugin (10 verificaciones / 24 h por defecto, ventana medida
           // desde el último request) el LPR no se corta en el request 11.
@@ -840,6 +848,7 @@ export class AuthService {
         ownerUserId: targetUserId,
         ownerEmail: targetUser.email,
         organizationId,
+        faceGallery: dto.faceGallery === true,
         expiresAt: result.expiresAt,
         createdAt: result.createdAt,
       };

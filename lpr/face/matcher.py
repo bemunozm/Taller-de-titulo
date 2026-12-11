@@ -80,6 +80,10 @@ class FaceGallery:
     def __len__(self) -> int:
         return len(self._vectors)
 
+    def vectors_of(self, identity_id: str) -> np.ndarray:
+        """`(n, d)` L2-normalized vectors of one identity (a copy; KeyError if unknown)."""
+        return self._vectors[identity_id].copy()
+
     def similarities(self, vectors: np.ndarray) -> np.ndarray:
         """(frames, identities) cosine similarity, the best vector of each identity. Columns follow `identities`."""
         queries = _normalize(vectors)

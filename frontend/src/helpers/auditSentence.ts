@@ -479,6 +479,25 @@ function biometricPoseDetail(log: AuditLogRow): string | null {
   return null
 }
 
+const FACE_REVIEW_OUTCOME_DETAIL: Record<string, string> = {
+  confirmed: 'Confirmó a una persona',
+  unknown: 'La marcó como no registrada',
+  unusable: 'La marcó como inutilizable',
+}
+
+/** Qué decidió la revisión (sin nombres ni puntajes: la auditoría no los guarda). */
+function faceReviewDetail(newValue: Record<string, unknown> | null): string | null {
+  const outcome = newValue?.outcome
+  return typeof outcome === 'string' ? (FACE_REVIEW_OUTCOME_DETAIL[outcome] ?? null) : null
+}
+
+/** El texto de la descripción llega sin tildes y en minúsculas (ver `ctx.description`). */
+function faceIdentificationReadPhrase(description: string): string {
+  if (description.includes('metricas')) return 'consultó los resultados de la identificación facial en revisión'
+  if (description.includes('duplicados')) return 'buscó rostros parecidos entre cuentas'
+  return 'consultó los pasos con identificación facial para revisar'
+}
+
 /** Revocaciones que hace el sistema (sin actor): cada una dice por qué, sin nombres. */
 const AUTOMATIC_REVOKE_PHRASES: Record<string, string> = {
   underage: 'Se revocó automáticamente una autorización de reconocimiento en el acceso: la edad registrada de la cuenta pasó a ser menor de 18 años',
@@ -513,7 +532,11 @@ function resolveBiometrics(ctx: Context): Phrase | null {
       return { subject: 'actor', parts: [plainPart('borró una toma de su rostro')], detail: biometricPoseDetail(ctx.log) }
     case 'FACE_ENROLL_REJECTED_BURST':
       return { subject: 'actor', parts: [plainPart('acumuló muchos intentos rechazados al registrar su rostro')], detail: 'No se guardó ninguna imagen' }
+    case 'FACE_IDENTIFICATION_REVIEW':
+      return { subject: 'actor', parts: [plainPart('revisó una identificación facial')], detail: faceReviewDetail(ctx.newValue) }
     case 'READ':
+      // La revisión de la identificación en sombra (listado, resultados o rostros parecidos): lecturas sobre FaceIdentification.
+      if (ctx.log.entityType === 'FaceIdentification') return { subject: 'actor', parts: [plainPart(faceIdentificationReadPhrase(ctx.description))] }
       // El listado de administración queda como lectura sobre los consentimientos; el recorte, sobre la toma.
       if (ctx.log.entityType === 'BiometricConsent') {
         return { subject: 'actor', parts: [plainPart('consultó la lista de personas con reconocimiento en el acceso')] }

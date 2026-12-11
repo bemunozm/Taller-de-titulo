@@ -10,7 +10,10 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { AuthService as BetterAuthService } from '@thallesp/nestjs-better-auth';
 import { isActiveMemberOfOrganization } from '../../common/tenant/tenant-context.util';
-import { extractServiceKeyOrganizationId } from '../service-api-key.permissions';
+import {
+  extractServiceKeyOrganizationId,
+  serviceKeyCanReadFaceGallery,
+} from '../service-api-key.permissions';
 import {
   extractServiceApiKey,
   previousServiceApiKeyVerification,
@@ -30,6 +33,8 @@ export interface ServiceKeyContext {
   keyId: string;
   organizationId: string;
   ownerUserId: string;
+  /** La key trae el permiso propio `face:gallery` (galería de rostros). Ausente = no. */
+  faceGallery?: boolean;
 }
 
 /**
@@ -58,6 +63,23 @@ export function requireServiceKeyOrganizationId(
     );
   }
   return organizationId;
+}
+
+/**
+ * Exige que la service key tenga el permiso propio de la galería de rostros
+ * (`face:gallery`). Fail-closed: sin él, o si el handler se alcanzó sin
+ * `ServiceApiKeyGuard`, responde 403.
+ */
+export function requireServiceKeyFaceGallery(
+  request: ServiceKeyRequest,
+): ServiceKeyContext {
+  const serviceKey = request.serviceKey;
+  if (!serviceKey?.faceGallery) {
+    throw new ForbiddenException(
+      'Esta API key no tiene permiso para descargar la galería de rostros',
+    );
+  }
+  return serviceKey;
 }
 
 /**
@@ -139,7 +161,12 @@ export class ServiceApiKeyGuard implements CanActivate {
     }
 
     request.serviceApiKey = key;
-    request.serviceKey = { keyId: key.id, organizationId, ownerUserId };
+    request.serviceKey = {
+      keyId: key.id,
+      organizationId,
+      ownerUserId,
+      faceGallery: serviceKeyCanReadFaceGallery(key.permissions),
+    };
     return true;
   }
 

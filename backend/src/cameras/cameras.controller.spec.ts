@@ -1,4 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import type { TenantActor } from '../common/tenant/tenant-actor';
 import { CamerasController } from './cameras.controller';
 import { CamerasService } from './cameras.service';
 import { CameraStatusService } from './camera-status.service';
@@ -150,6 +151,10 @@ describe('CamerasController', () => {
   });
 
   describe('PATCH /cameras/:id/guardian-face (módulo de rostro)', () => {
+    const ACTOR = {
+      permissionNames: new Set(['cameras.enable-ia']),
+    } as unknown as TenantActor;
+
     it('exige cameras.enable-ia, valida el id (UUID) y el body (UpdateGuardianFaceDto)', () => {
       expect(
         handlerMetadata(
@@ -202,9 +207,14 @@ describe('CamerasController', () => {
         CAMERA_ID,
         { faceMode: 'bestshot' },
         {},
+        ACTOR,
       );
 
-      expect(updateGuardianFace).toHaveBeenCalledWith(CAMERA_ID, 'bestshot');
+      expect(updateGuardianFace).toHaveBeenCalledWith(
+        CAMERA_ID,
+        'bestshot',
+        ACTOR,
+      );
     });
   });
 

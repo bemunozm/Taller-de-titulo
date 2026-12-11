@@ -347,10 +347,11 @@ export const directionLineSchema = z
     })
 
 /**
- * Nivel de rostro del Guardián por cámara (`Camera.guardianFaceMode`). Hoy: `off` y `bestshot` (guarda el mejor
- * recorte del rostro, sin identificar). Se sumarán más valores: uno desconocido se lee como `off`.
+ * Nivel de rostro del Guardián por cámara (`Camera.guardianFaceMode`): `off`; `bestshot` (guarda el mejor recorte del
+ * rostro, sin identificar); `shadow` (además compara contra los rostros registrados, solo para revisión de la
+ * administración; no abre ni decide nada). Un valor desconocido se lee como `off`. Helpers de niveles: `helpers/guardianFaceMode.ts`.
  */
-export const GUARDIAN_FACE_MODES = ['off', 'bestshot'] as const
+export const GUARDIAN_FACE_MODES = ['off', 'bestshot', 'shadow'] as const
 export type GuardianFaceMode = (typeof GUARDIAN_FACE_MODES)[number]
 export const guardianFaceModeSchema = z.enum(GUARDIAN_FACE_MODES).catch('off')
 

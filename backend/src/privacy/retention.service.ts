@@ -238,6 +238,7 @@ export class RetentionService {
       },
       setBased('anomalyImages'),
       setBased('pedestrianPassageImages'),
+      setBased('faceIdentifications'),
       setBased('visits'),
       setBased('conciergeSessions'),
       setBased('visitorVehicles'),

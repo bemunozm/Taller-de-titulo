@@ -11,9 +11,12 @@ tracks) viven en `guardian_pipeline.py` y `guardian_rules.py`, que comparte con
   paso (entrada/salida) a `POST /pedestrian-passages`, sin IA ni anomalía;
 * interlock del portón: si la cámara tiene una zona `gate-safety` informa al backend, desde un
   hilo de fondo, si hay una persona en la puerta peatonal (`gate_safety.py`);
-* módulo de rostro (nivel `bestshot`): si el nivel efectivo (mínimo entre `LPR_FACE_MODE` y el
+* módulo de rostro (niveles `bestshot` y `shadow`): si el nivel efectivo (mínimo entre `LPR_FACE_MODE` y el
   `faceMode` de la cámara) lo pide, un hilo PROPIO busca el mejor rostro de cada persona seguida
-  (`face_collector.py`) y el paso lo lleva como imagen aparte; nunca corre en el bucle de captura;
+  (`face_collector.py`) y el paso lo lleva como imagen aparte; nunca corre en el bucle de captura. En
+  `shadow`, además, al cerrar el paso se vectoriza y compara con la galería de enrolados
+  (`face_identity.py`, en el hilo de envío del paso y con presupuesto) y el resultado viaja como `identity`;
+  no se muestra ni decide nada;
 * heartbeat con métricas de rendimiento.
 """
 import concurrent.futures
@@ -38,13 +41,19 @@ from lpr.api.client import (
     post_gate_safety_presence,
     post_pedestrian_passage,
 )
+from lpr.face.gallery import get_gallery_service
+from lpr.face.shared_models import get_shared_models
 from lpr.processor.face_collector import (
     FACE_MODE_OFF,
+    FACE_MODE_SHADOW,
     FaceCollector,
     FaceShot,
+    FaceShots,
+    face_mode_at_least,
     min_face_mode,
     parse_face_mode,
 )
+from lpr.processor.face_identity import ShadowIdentifier
 from lpr.processor.gate_safety import GateSafetyMonitor, GateSafetyReporter
 from lpr.processor.guardian_pipeline import (
     GuardianPipeline,
@@ -68,6 +77,10 @@ from lpr.utils.direction import DirectionLine
 from lpr.utils.images import encode_evidence_b64
 
 HEARTBEAT_SECONDS = 30.0
+# Si el hilo de envio de pasos ya tiene mas de N pasos pendientes (cada uno puede esperar el presupuesto de la
+# comparacion de rostro), los siguientes se envian SIN comparar: la comparacion nunca acumula retraso.
+MAX_PENDING_PASSAGES_FOR_IDENTITY = 3
+BACKLOG_WARN_INTERVAL_S = 60.0
 # Un cuadro idéntico durante más de esto en una cámara con zona gate-safety = stream congelado.
 GATE_FROZEN_FRAME_SECONDS = 4.0
 
@@ -94,6 +107,8 @@ class _PendingPhoto:
 class GuardianWorker:
     # Defaults de clase: los dobles de test sin `__init__` y el primer fetch no los pisan.
     _passage_404_warned = False
+    _passages_pending = 0                      # pasos encolados o en envio (protegido por `_photos_lock`)
+    _backlog_warned_at = float('-inf')
     _invalid_passage_raw: Any = None
     _gate_reporter: Optional[GateSafetyReporter] = None
     _gate_reset_requested = False
@@ -102,6 +117,9 @@ class GuardianWorker:
     _face_camera_mode = FACE_MODE_OFF
     _face_collector: Optional[FaceCollector] = None
     _invalid_face_mode_raw: Any = None
+    # Nivel `shadow`: comparador de rostros (perezoso) y si esta camara figura como dueña de la galería.
+    _shadow_identifier: Optional[ShadowIdentifier] = None
+    _gallery_wanted = False
 
     def __init__(self, cfg, model: Any = None, model_path: Optional[Path] = None,
                  rules: Optional[GuardianRules] = None, start_zones_thread: bool = True):
@@ -264,6 +282,34 @@ class GuardianWorker:
         self._face_camera_mode = mode
         if not self._face_wanted and self._face_collector is not None:
             self._face_collector.reset()
+        self._sync_gallery()
+
+    @property
+    def _shadow_wanted(self) -> bool:
+        """Nivel efectivo `shadow` (con línea de paso): al cerrar el paso se compara el rostro con la galería."""
+        return self._face_wanted and face_mode_at_least(self.face_mode, FACE_MODE_SHADOW)
+
+    def _sync_gallery(self) -> None:
+        """Avisa al servicio de galería del proceso si ESTA cámara necesita la galería (una sola, compartida,
+        con un único hilo de refresco): corre solo mientras alguna cámara esté en `shadow`. Nunca lanza."""
+        wanted = self._shadow_wanted
+        if wanted == self._gallery_wanted:
+            return
+        try:
+            get_gallery_service().set_wanted(id(self), wanted, str(getattr(self.cfg, 'backend_url', '') or ''))
+            self._gallery_wanted = wanted
+        except Exception:
+            logging.exception('Error avisando a la galería de rostros de %s', self.cfg.camera_id)
+
+    def _shadow_identifier_or_create(self) -> ShadowIdentifier:
+        if self._shadow_identifier is None:
+            self._shadow_identifier = ShadowIdentifier(
+                lambda: get_shared_models(), lambda: get_gallery_service(),
+                threshold=float(settings.LPR_FACE_MATCH_THRESHOLD),
+                min_margin=float(settings.LPR_FACE_MATCH_MIN_MARGIN),
+                budget_seconds=float(settings.LPR_FACE_MATCH_BUDGET_SECONDS),
+                name=str(getattr(self.cfg, 'camera_id', 'cam')))
+        return self._shadow_identifier
 
     def _face_collector_or_create(self) -> FaceCollector:
         if self._face_collector is None:
@@ -449,6 +495,18 @@ class GuardianWorker:
             self._flush_passages(wait=True)
             if self._face_collector is not None:
                 self._face_collector.shutdown()
+            self._release_shadow()
+
+    def _release_shadow(self) -> None:
+        """Apagado: esta cámara deja de pedir la galería y se cierra su hilo de comparación."""
+        try:
+            if self._gallery_wanted:
+                get_gallery_service().set_wanted(id(self), False)
+                self._gallery_wanted = False
+            if self._shadow_identifier is not None:
+                self._shadow_identifier.shutdown()
+        except Exception:
+            logging.exception('Error liberando el módulo de rostro de %s', self.cfg.camera_id)
 
     def _maybe_heartbeat(self, now: float) -> None:
         elapsed = now - self.last_heartbeat
@@ -540,6 +598,42 @@ class GuardianWorker:
             return None
         return shot if self.face_mode != FACE_MODE_OFF else None
 
+    def _take_face_shots(self, track_id: int) -> FaceShots:
+        """Como `_take_face` pero con los recortes alineados de los candidatos (nivel `shadow`). Libera el track.
+        Nunca lanza: sin rostro el paso se envía igual (y sin `identity`)."""
+        collector = self._face_collector
+        if collector is None:
+            return FaceShots(best=None, aligned=[], detecting=False)
+        try:
+            shots = collector.take_shots(track_id)
+        except Exception:
+            logging.exception('Error leyendo el rostro del paso de %s', self.cfg.camera_id)
+            return FaceShots(best=None, aligned=[], detecting=False)
+        return shots if self.face_mode != FACE_MODE_OFF else FaceShots(best=None, aligned=[], detecting=False)
+
+    def _identity_backlogged(self) -> bool:
+        """True (con un aviso acotado) si el hilo de envio tiene mas de `MAX_PENDING_PASSAGES_FOR_IDENTITY` pasos
+        pendientes: este paso se envia sin comparar para no acumular retraso."""
+        with self._photos_lock:
+            pending = self._passages_pending
+        if pending <= MAX_PENDING_PASSAGES_FOR_IDENTITY:
+            return False
+        now = time.monotonic()
+        if now - self._backlog_warned_at >= BACKLOG_WARN_INTERVAL_S:
+            self._backlog_warned_at = now
+            logging.warning('[FACE] %s: %d pasos pendientes de envio: los pasos se envian sin comparar el rostro '
+                            'hasta que la cola baje', self.cfg.camera_id, pending)
+        return True
+
+    def _identify_passage(self, shots: FaceShots) -> Optional[Dict[str, Any]]:
+        """`identity` del paso (nivel `shadow`) o None. Corre en el hilo de envío del paso, con presupuesto
+        (`LPR_FACE_MATCH_BUDGET_SECONDS`); nunca lanza ni retrasa el paso más allá de él."""
+        try:
+            return self._shadow_identifier_or_create().identify(shots.aligned)
+        except Exception:
+            logging.exception('Error comparando el rostro del paso de %s', self.cfg.camera_id)
+            return None
+
     # -- interlock del portón: presencia en la puerta peatonal --------------
     def _report_gate_safety(self, result: Any) -> None:
         """Cada cuadro procesado de una cámara con zona `gate-safety` actualiza el casillero del
@@ -615,16 +709,24 @@ class GuardianWorker:
             return
         with self._photos_lock:
             photo = self._photos.pop(pid, None) or _PendingPhoto(event.decision)
+            self._passages_pending += 1
         try:
             fut = self._passage_executor.submit(self._send_passage, photo)
         except RuntimeError:
             # Ya se está apagando: el hilo de envío no acepta más; se envía aquí mismo.
-            self._send_passage(photo)
+            try:
+                self._send_passage(photo)
+            finally:
+                self._passage_done()
             return
         fut.add_done_callback(self._on_passage_sent)
 
-    @staticmethod
-    def _on_passage_sent(fut) -> None:
+    def _passage_done(self) -> None:
+        with self._photos_lock:
+            self._passages_pending = max(0, self._passages_pending - 1)
+
+    def _on_passage_sent(self, fut) -> None:
+        self._passage_done()
         try:
             fut.result()
         except Exception:
@@ -666,10 +768,19 @@ class GuardianWorker:
             'confidence': min(1.0, max(0.0, float(decision.conf))),
             'snapshot_jpeg_b64': snapshot_b64,
         }
-        face = self._take_face(decision.track_id)
+        shadow = self._shadow_wanted
+        if shadow:
+            shots = self._take_face_shots(decision.track_id)
+            face = shots.best
+        else:
+            shots, face = None, self._take_face(decision.track_id)
         if face is not None:
             payload['face_jpeg_b64'] = face.b64()
             payload['face_quality'] = round(min(1.0, max(0.0, face.quality)), 4)
+        if shadow and shots is not None and shots.detecting and not self._identity_backlogged():
+            identity = self._identify_passage(shots)
+            if identity is not None:
+                payload['identity'] = identity
         logging.info('[VIGILIA-BITACORA] PASO %s en %s. Tracker ID: %s', decision.direction,
                      self.cfg.camera_id, decision.track_id)
         status = post_pedestrian_passage(self.cfg.backend_url, payload, dry_run=self.cfg.dry_run)

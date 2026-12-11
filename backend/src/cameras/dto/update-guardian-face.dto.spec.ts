@@ -40,15 +40,15 @@ function validate(body: unknown): Promise<UpdateGuardianFaceDto> {
 }
 
 describe('UpdateGuardianFaceDto', () => {
-  it('los niveles del contrato son exactamente los del código (hoy off y bestshot)', () => {
+  it('los niveles del contrato son exactamente los del código (off, bestshot y shadow)', () => {
     expect([...GUARDIAN_FACE_MODES]).toEqual(contract.workerConfig.faceModes);
-    expect([...GUARDIAN_FACE_MODES]).toEqual(['off', 'bestshot']);
+    expect([...GUARDIAN_FACE_MODES]).toEqual(['off', 'bestshot', 'shadow']);
     expect(contract.workerConfig.faceModes).toContain(
       contract.workerConfig.example.faceMode,
     );
   });
 
-  it.each(['off', 'bestshot'])('acepta %s', async (faceMode) => {
+  it.each(['off', 'bestshot', 'shadow'])('acepta %s', async (faceMode) => {
     const dto = await validate({ faceMode });
 
     expect(dto.faceMode).toBe(faceMode);
@@ -58,7 +58,6 @@ describe('UpdateGuardianFaceDto', () => {
     ['body vacío', {}],
     ['faceMode undefined', { faceMode: undefined }],
     ['faceMode null', { faceMode: null }],
-    ['nivel de una fase posterior (shadow)', { faceMode: 'shadow' }],
     ['nivel de una fase posterior (identify)', { faceMode: 'identify' }],
     ['mayúsculas', { faceMode: 'BESTSHOT' }],
     ['vacío', { faceMode: '' }],

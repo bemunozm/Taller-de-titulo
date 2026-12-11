@@ -43,6 +43,10 @@ const CATALOG: Case[] = [
   ['BIOMETRICS FACE_ENROLL_REJECTED_BURST', { module: 'BIOMETRICS', action: 'FACE_ENROLL_REJECTED_BURST', entityType: 'FaceEnrollment', entityLabel: null }, 'Carla Rojas acumuló muchos intentos rechazados al registrar su rostro'],
   ['BIOMETRICS READ (listado)', { module: 'BIOMETRICS', action: 'READ', entityType: 'BiometricConsent', entityLabel: null }, 'Carla Rojas consultó la lista de personas con reconocimiento en el acceso'],
   ['BIOMETRICS READ (recorte)', { module: 'BIOMETRICS', action: 'READ', entityType: 'FaceEnrollment', entityLabel: null }, 'Carla Rojas consultó el recorte de una de sus tomas'],
+  ['BIOMETRICS FACE_IDENTIFICATION_REVIEW', { module: 'BIOMETRICS', action: 'FACE_IDENTIFICATION_REVIEW', entityType: 'FaceIdentification', entityLabel: null, newValue: { outcome: 'confirmed' } }, 'Carla Rojas revisó una identificación facial'],
+  ['BIOMETRICS READ (revisión, listado)', { module: 'BIOMETRICS', action: 'READ', entityType: 'FaceIdentification', entityLabel: null, description: 'Consulta de la revisión de la identificación facial en sombra' }, 'Carla Rojas consultó los pasos con identificación facial para revisar'],
+  ['BIOMETRICS READ (revisión, resultados)', { module: 'BIOMETRICS', action: 'READ', entityType: 'FaceIdentification', entityLabel: null, description: 'Consulta de las métricas de la identificación facial en sombra' }, 'Carla Rojas consultó los resultados de la identificación facial en revisión'],
+  ['BIOMETRICS READ (revisión, duplicados)', { module: 'BIOMETRICS', action: 'READ', entityType: 'FaceIdentification', entityLabel: null, description: 'Consulta de rostros duplicados entre cuentas' }, 'Carla Rojas buscó rostros parecidos entre cuentas'],
   ['USERS CREATE', { module: 'USERS', action: 'CREATE', entityType: 'User', entityLabel: null }, 'Carla Rojas creó una cuenta'],
   ['USERS UPDATE perfil', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Usuario actualizó su perfil' }, 'Carla Rojas actualizó su perfil'],
   ['USERS UPDATE foto', { module: 'USERS', action: 'UPDATE', entityType: 'User', entityLabel: null, description: 'Usuario actualizó su foto de perfil' }, 'Carla Rojas cambió su foto de perfil'],
@@ -382,6 +386,15 @@ describe('registro del rostro', () => {
   it('una revocación que falló dice que se intentó', () => {
     const row = makeAuditRow({ module: 'BIOMETRICS', action: 'CONSENT_REVOKE', entityType: 'BiometricConsent', entityLabel: null, description: 'x - FAILED: boom' })
     expect(buildAuditSentence(row).plain).toBe('Carla Rojas intentó revocar su autorización de reconocimiento en el acceso')
+  })
+
+  it('la revisión dice qué se decidió, sin nombres', () => {
+    const base = { module: 'BIOMETRICS', action: 'FACE_IDENTIFICATION_REVIEW', entityType: 'FaceIdentification', entityLabel: null } as const
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { outcome: 'confirmed', confirmedUserId: 'u-1' } })).detail).toBe('Confirmó a una persona')
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { outcome: 'unknown' } })).detail).toBe('La marcó como no registrada')
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { outcome: 'unusable' } })).detail).toBe('La marcó como inutilizable')
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { outcome: 'otra' } })).detail ?? null).toBeNull()
+    expect(buildAuditSentence(makeAuditRow({ ...base })).plain).toBe('Carla Rojas revisó una identificación facial')
   })
 
   it('el área se llama "Reconocimiento facial"', () => {

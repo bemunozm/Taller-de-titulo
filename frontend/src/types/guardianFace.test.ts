@@ -8,16 +8,18 @@ describe('guardianFaceMode de la cámara', () => {
   it('los valores conocidos se leen tal cual', () => {
     expect(parseGuardianFaceMode('off')).toBe('off')
     expect(parseGuardianFaceMode('bestshot')).toBe('bestshot')
+    expect(parseGuardianFaceMode('shadow')).toBe('shadow')
   })
 
   it('ausente, nulo o desconocido (incluidos niveles futuros) = off', () => {
-    for (const raw of [undefined, null, '', 'shadow', 'identify', 'BESTSHOT', 3, {}]) {
+    for (const raw of [undefined, null, '', 'SHADOW', 'identify', 'BESTSHOT', 3, {}]) {
       expect(parseGuardianFaceMode(raw)).toBe('off')
     }
   })
 
-  it('cameraSchema conserva bestshot, reduce un valor desconocido a off y acepta que falte', () => {
+  it('cameraSchema conserva bestshot y shadow, reduce un valor desconocido a off y acepta que falte', () => {
     expect(cameraSchema.parse({ ...BASE_CAMERA, guardianFaceMode: 'bestshot' }).guardianFaceMode).toBe('bestshot')
+    expect(cameraSchema.parse({ ...BASE_CAMERA, guardianFaceMode: 'shadow' }).guardianFaceMode).toBe('shadow')
     expect(cameraSchema.parse({ ...BASE_CAMERA, guardianFaceMode: 'identify' }).guardianFaceMode).toBe('off')
     const missing = cameraSchema.parse(BASE_CAMERA)
     expect(parseGuardianFaceMode(missing.guardianFaceMode)).toBe('off')

@@ -4,6 +4,7 @@ import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import {
   BIOMETRICS_MANAGE_OWN_PERMISSION,
   BIOMETRICS_MANAGE_PERMISSION,
+  BIOMETRICS_REVIEW_PERMISSION,
   DEFAULT_PERMISSIONS,
 } from '../common/constants/default-permissions.constant';
 import { DEFAULT_ROLES } from '../common/constants/default-roles.constant';
@@ -12,6 +13,7 @@ import { RETENTION_PERIODS } from '../config/env.validation';
 import { SET_BASED_SWEEPS } from '../privacy/retention-sql';
 import { faceEnrollmentKey } from '../storage/object-keys';
 import { BIOMETRIC_CONSENT_TEXT_VERSION } from './biometric-consent-version';
+import { FACE_GALLERY_MAX_PEOPLE } from './face-identification.constants';
 import {
   ALIGNED_CROP_MAX_BYTES,
   EMBEDDING_BYTES,
@@ -227,6 +229,7 @@ describe('contracts/biometrics.json', () => {
     expect(Object.keys(contract.permissions)).toEqual([
       BIOMETRICS_MANAGE_OWN_PERMISSION,
       BIOMETRICS_MANAGE_PERMISSION,
+      BIOMETRICS_REVIEW_PERMISSION,
     ]);
     for (const [, endpoint] of endpoints) {
       expect(names).toContain(endpoint.permission);
@@ -376,10 +379,10 @@ describe('contracts/biometrics.json', () => {
     expect(controllerSource).toContain('AdminRevokeBiometricConsentQueryDto');
   });
 
-  it('el contrato deja dicho por qué el texto 1.0 se corrigió sin subir la versión', () => {
+  it('el contrato explica la versión 1.1 del texto y que la 1.0 nadie la aceptó', () => {
     const constants = contract.constants as unknown as Record<string, string>;
-    expect(constants.consentTextNote).toContain('SIN subir la version');
-    expect(constants.consentTextNote).toContain('FACE_ENROLLMENT_ENABLED=true');
+    expect(constants.consentTextNote).toContain('nunca fue aceptada por nadie');
+    expect(constants.consentTextNote).toContain('Union Europea');
   });
 
   it('el canal al manager: URL, cuerpo y tope del recorte del contrato', () => {
@@ -406,5 +409,140 @@ describe('contracts/biometrics.json', () => {
     expect(faceEnrollmentKey('0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01')).toMatch(
       /^users\/0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01\/face\/[0-9a-f-]{36}\.jpg$/,
     );
+  });
+});
+
+/**
+ * Sección `shadow` del contrato (entrega 3.C): identificación facial en
+ * sombra. Fija el código contra el contrato y lo que NO debe existir.
+ */
+describe('contracts/biometrics.json: shadow (identificación en sombra)', () => {
+  interface ShadowContract {
+    shadow: {
+      minimization: string;
+      gallery: {
+        path: string;
+        rateLimit: string;
+        limits: { maxPeople: number; maxVectorsPerPerson: number };
+      };
+      review: Record<
+        string,
+        { method: string; path: string; rateLimit: string }
+      > & {
+        description: string;
+      };
+      dataModel: Record<string, string>;
+    };
+    permissions: Record<string, string>;
+    privacyHooks: Record<string, string>;
+    audit: { actions: string[] };
+  }
+  const shadowContract = JSON.parse(
+    readFileSync(join(__dirname, '../../../contracts/biometrics.json'), 'utf8'),
+  ) as ShadowContract;
+  const read = (file: string) => readFileSync(join(__dirname, file), 'utf8');
+
+  it('el permiso biometrics.review existe, se siembra y solo lo tiene el Administrador', () => {
+    expect(DEFAULT_PERMISSIONS.map((p) => p.name)).toContain(
+      BIOMETRICS_REVIEW_PERMISSION,
+    );
+    expect(Object.keys(shadowContract.permissions)).toContain(
+      BIOMETRICS_REVIEW_PERMISSION,
+    );
+    expect(
+      DEFAULT_ROLES.filter((role) =>
+        role.permissions.includes(BIOMETRICS_REVIEW_PERMISSION),
+      ).map((role) => role.name),
+    ).toEqual(['Administrador']);
+  });
+
+  it.each(['passages', 'reviewPassage', 'metrics', 'duplicates'])(
+    'la ruta de revisión %s: ruta, permiso y rate limit del contrato son los del código',
+    (key) => {
+      const endpoint = shadowContract.shadow.review[key];
+      const controller = read('face-review.controller.ts');
+      const route = endpoint.path.replace('/biometrics/review/', '');
+      const decorator = `@${endpoint.method[0]}${endpoint.method.slice(1).toLowerCase()}('${route.replace(
+        'passages/:passageId',
+        'passages/:passageId',
+      )}')`;
+      expect(controller).toContain(decorator);
+      expect(controller).toContain(`@RateLimit('${endpoint.rateLimit}')`);
+      expect(Object.keys(RATE_LIMIT_POLICIES)).toContain(endpoint.rateLimit);
+    },
+  );
+
+  it('toda la revisión exige biometrics.review (nada sin permiso)', () => {
+    const controller = read('face-review.controller.ts');
+    const handlers = controller.match(/@(Get|Put)\(/g) ?? [];
+    const guarded =
+      controller.match(
+        /@RequirePermissions\(BIOMETRICS_REVIEW_PERMISSION\)/g,
+      ) ?? [];
+    expect(handlers).toHaveLength(4);
+    expect(guarded).toHaveLength(4);
+  });
+
+  it('las rutas fijas de revisión van antes de la que lleva parámetro', () => {
+    const controller = read('face-review.controller.ts');
+    expect(controller.indexOf("@Get('passages')")).toBeLessThan(
+      controller.indexOf("@Put('passages/:passageId')"),
+    );
+  });
+
+  it('la galería: ruta, límites y política del contrato son los del código', () => {
+    const { gallery } = shadowContract.shadow;
+    expect(read('face-gallery.controller.ts')).toContain(
+      `@Get('face-gallery')`,
+    );
+    expect(gallery.path).toBe('/workers/face-gallery');
+    expect(gallery.rateLimit).toBe('face-gallery-read');
+    expect(gallery.limits).toEqual({
+      maxPeople: FACE_GALLERY_MAX_PEOPLE,
+      maxVectorsPerPerson: MAX_ENROLLMENTS,
+    });
+  });
+
+  it('minimización: no existe columna ni campo de candidato en ningún lado', () => {
+    const entity = read('entities/face-identification.entity.ts');
+    expect(entity).not.toMatch(/candidateUserId\s*:/);
+    expect(shadowContract.shadow.dataModel.face_identifications).toContain(
+      'NO hay candidateUserId',
+    );
+    expect(shadowContract.shadow.minimization).toContain(
+      'no tiene columna de candidato',
+    );
+    const migration = readFileSync(
+      join(
+        __dirname,
+        '../migrations/1791790000000-FaceShadowIdentification.ts',
+      ),
+      'utf8',
+    );
+    expect(migration).not.toMatch(/"candidateUserId"\s+uuid/);
+  });
+
+  it('la auditoría y la retención del contrato existen en el código', () => {
+    expect(shadowContract.audit.actions).toContain(
+      'FACE_IDENTIFICATION_REVIEW',
+    );
+    expect(AuditAction.FACE_IDENTIFICATION_REVIEW).toBe(
+      'FACE_IDENTIFICATION_REVIEW',
+    );
+    const sweep = SET_BASED_SWEEPS.find(
+      (s) => s.category === 'faceIdentifications',
+    );
+    expect(sweep).toMatchObject({
+      action: 'delete',
+      period: 'RETENTION_IMAGES_DAYS',
+      table: 'face_identifications',
+    });
+    expect(shadowContract.privacyHooks.faceIdentifications).toContain(
+      'RETENTION_IMAGES_DAYS',
+    );
+  });
+
+  it('el texto del consentimiento vigente es la 1.1', () => {
+    expect(BIOMETRIC_CONSENT_TEXT_VERSION).toBe('1.1');
   });
 });

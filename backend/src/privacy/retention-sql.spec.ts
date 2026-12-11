@@ -37,6 +37,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
     ).toEqual({
       anomalyImages: 'RETENTION_IMAGES_DAYS',
       pedestrianPassageImages: 'RETENTION_IMAGES_DAYS',
+      faceIdentifications: 'RETENTION_IMAGES_DAYS',
       visits: 'RETENTION_VISITS_DAYS',
       conciergeSessions: 'RETENTION_VISITS_DAYS',
       visitorVehicles: 'RETENTION_VISITS_DAYS',
@@ -63,6 +64,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
     ).toEqual({
       anomalyImages: 'purge-images',
       pedestrianPassageImages: 'purge-images',
+      faceIdentifications: 'delete',
       visits: 'anonymize',
       conciergeSessions: 'anonymize',
       visitorVehicles: 'delete',
@@ -103,6 +105,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
     ).toEqual([
       'anomalyImages',
       'pedestrianPassageImages',
+      'faceIdentifications',
       'visits',
       'conciergeSessions',
       'visitorVehicles',

@@ -83,6 +83,8 @@ def decode_jpeg(data):
 @pytest.mark.parametrize('global_mode, camera_mode, expected', [
     ('off', 'off', 'off'), ('off', 'bestshot', 'off'), ('bestshot', 'off', 'off'),
     ('bestshot', 'bestshot', 'bestshot'), ('bestshot', 'inventado', 'off'), ('inventado', 'bestshot', 'off'),
+    ('shadow', 'bestshot', 'bestshot'), ('bestshot', 'shadow', 'bestshot'), ('shadow', 'shadow', 'shadow'),
+    ('shadow', 'off', 'off'), ('off', 'shadow', 'off'), ('shadow', 'inventado', 'off'),
 ])
 def test_effective_level_is_the_minimum_of_global_and_camera(global_mode, camera_mode, expected):
     assert min_face_mode(global_mode, camera_mode) == expected
@@ -90,15 +92,25 @@ def test_effective_level_is_the_minimum_of_global_and_camera(global_mode, camera
 
 def test_parse_face_mode_only_knows_the_contract_levels():
     assert parse_face_mode('off') == 'off' and parse_face_mode('bestshot') == 'bestshot'
-    for raw in ('shadow', 'identify', 'BESTSHOT', '', None, 1, True):
+    assert parse_face_mode('shadow') == 'shadow'
+    for raw in ('identify', 'BESTSHOT', 'SHADOW', '', None, 1, True):
         assert parse_face_mode(raw) is None
     assert list(fc.FACE_MODES) == CONTRACT['workerConfig']['faceModes']
+
+
+def test_levels_are_ordered_and_shadow_includes_bestshot():
+    assert fc.FACE_MODES == ('off', 'bestshot', 'shadow')
+    at_least = fc.face_mode_at_least
+    assert at_least('shadow', 'bestshot') and at_least('shadow', 'shadow') and at_least('bestshot', 'bestshot')
+    assert not at_least('bestshot', 'shadow') and not at_least('off', 'bestshot')
+    assert not at_least('inventado', 'bestshot') and at_least('inventado', 'off')    # desconocido = off
 
 
 def test_settings_default_is_off_and_an_unknown_level_falls_back_to_off():
     from lpr.settings import Settings
     assert Settings.model_fields['LPR_FACE_MODE'].default == 'off'
     assert Settings(LPR_FACE_MODE='bestshot').LPR_FACE_MODE == 'bestshot'
+    assert Settings(LPR_FACE_MODE=' Shadow ').LPR_FACE_MODE == 'shadow'
     # A typo must not stop the worker (see test_face_mode_setting.py): it falls back to `off`.
     assert Settings(LPR_FACE_MODE='identify').LPR_FACE_MODE == 'off'
 
@@ -290,19 +302,30 @@ def test_reset_releases_every_candidate():
     assert collector.pending_tracks() == 0
 
 
-def test_missing_weights_warn_once_and_disable_the_collector(caplog):
+class Clock:
+    """Reloj manual para la espera de reintento."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_missing_weights_warn_once_and_pause_the_collector(caplog):
     calls = []
+    clock = Clock()
 
     def loader():
         calls.append(1)
         raise FaceModelsUnavailable('face models directory not found: /nope')
 
-    collector = FaceCollector(loader, name='t')
+    collector = FaceCollector(loader, name='t', clock=clock, retry_seconds=30.0)
     with caplog.at_level(logging.WARNING):
         assert collector.submit(FRAME, 1.0, [(1, PERSON, 0.9)]) is True
         collector._future.result(timeout=5)
         assert collector.disabled is True
-        # ya apagado: no vuelve a intentar ni a avisar
+        # en pausa: no vuelve a intentar ni a avisar
         assert collector.submit(FRAME, 2.0, [(1, PERSON, 0.9)]) is False
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING and '[FACE]' in r.getMessage()]
     assert len(warnings) == 1 and 'face models directory not found' in warnings[0].getMessage()
@@ -310,40 +333,49 @@ def test_missing_weights_warn_once_and_disable_the_collector(caplog):
     assert collector.take(1) is None
 
 
-def test_a_loader_failing_with_any_other_error_is_final_and_warns_once(caplog):
+def test_the_collector_retries_after_the_wait_when_the_weights_appear_later():
+    clock = Clock()
+    detector = QueueDetector([face_at(80)])
+    state = {'mounted': False, 'calls': 0}
+
+    def loader():
+        state['calls'] += 1
+        if not state['mounted']:
+            raise FaceModelsUnavailable('sin pesos')
+        return detector
+
+    collector = FaceCollector(loader, name='t', min_quality=0.0, clock=clock, retry_seconds=30.0)
+    run_one(collector, 1.0, [(1, PERSON, 0.9)])
+    assert collector.disabled is True and collector.take(1) is None
+    state['mounted'] = True
+    clock.now += 29.0
+    assert collector.submit(FRAME, 2.0, [(1, PERSON, 0.9)]) is False        # aun dentro de la espera
+    assert state['calls'] == 1
+    clock.now += 2.0                                                          # vencio: reintenta, ya no es definitivo
+    run_one(collector, 3.0, [(1, PERSON, 0.9)])
+    assert collector.disabled is False and state['calls'] == 2
+    assert collector.take(1) is not None
+
+
+def test_a_loader_failing_with_any_other_error_is_paused_not_final_and_warns_once(caplog):
     calls = []
+    clock = Clock()
 
     def loader():
         calls.append(1)
         raise RuntimeError('onnxruntime roto')
 
-    collector = FaceCollector(loader, name='t')
+    collector = FaceCollector(loader, name='t', clock=clock, retry_seconds=30.0)
     with caplog.at_level(logging.WARNING):
         assert collector.submit(FRAME, 1.0, [(1, PERSON, 0.9)]) is True
         collector._future.result(timeout=5)
         assert collector.disabled is True
-        assert collector.submit(FRAME, 2.0, [(1, PERSON, 0.9)]) is False     # no reintenta la sesion
+        assert collector.submit(FRAME, 2.0, [(1, PERSON, 0.9)]) is False     # no reconstruye la sesion en cada cuadro
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING and '[FACE]' in r.getMessage()]
     assert len(warnings) == 1 and 'onnxruntime roto' in warnings[0].getMessage()
     assert calls == [1] and collector.take(1) is None
-
-
-def test_a_loader_failing_with_any_other_error_is_final_and_warns_once(caplog):
-    calls = []
-
-    def loader():
-        calls.append(1)
-        raise RuntimeError('onnxruntime roto')
-
-    collector = FaceCollector(loader, name='t')
-    with caplog.at_level(logging.WARNING):
-        assert collector.submit(FRAME, 1.0, [(1, PERSON, 0.9)]) is True
-        collector._future.result(timeout=5)
-        assert collector.disabled is True
-        assert collector.submit(FRAME, 2.0, [(1, PERSON, 0.9)]) is False     # no reintenta la sesion
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and '[FACE]' in r.getMessage()]
-    assert len(warnings) == 1 and 'onnxruntime roto' in warnings[0].getMessage()
-    assert calls == [1] and collector.take(1) is None
+    clock.now += 31.0
+    assert collector.disabled is False                                        # tras la espera se reintenta
 
 
 def test_weights_are_loaded_lazily_in_the_collector_thread_and_only_once():
@@ -651,9 +683,9 @@ def test_python_side_of_the_contract():
 
 
 def test_documented_known_limits_stay_true():
-    """Point 7: the docstring documents the 4-people cap and the process-long shutdown; keep them in sync."""
+    """The docstring documents the 4-people cap and that the weights are retried (no restart needed)."""
     from lpr.processor import face_collector as fc
 
-    assert fc.MAX_PEOPLE_PER_FRAME == 4
+    assert fc.MAX_PEOPLE_PER_FRAME == 4 and fc.DEFAULT_RETRY_SECONDS == 30.0
     doc = fc.__doc__ or ''
-    assert 'MAX_PEOPLE_PER_FRAME' in doc and 'reiniciarlo' in doc
+    assert 'MAX_PEOPLE_PER_FRAME' in doc and 'REINTENTA' in doc and 'reiniciarlo' not in doc

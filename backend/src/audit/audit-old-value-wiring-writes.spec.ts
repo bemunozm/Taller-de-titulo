@@ -201,6 +201,7 @@ describe('captureOldValue en las escrituras auditadas que faltaban', () => {
         ID,
         { faceMode: 'bestshot' },
         request,
+        ACTOR,
       );
 
       expect(request.oldValue).toEqual({

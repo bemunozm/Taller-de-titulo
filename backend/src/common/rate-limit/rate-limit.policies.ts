@@ -132,6 +132,19 @@ export interface RateLimitPolicy {
  *    120 por minuto cubre mostrar las poses y frena el raspado.
  *  - `biometrics-admin`: listado y revocacion a pedido de la administracion
  *    (`/biometrics/users*`, por usuario). 60 por minuto.
+ *  - `biometrics-review`: revision de la identificacion facial en sombra (`GET
+ *    /biometrics/review/passages`, `PUT /biometrics/review/passages/:passageId`
+ *    y `GET /biometrics/review/metrics`, por usuario). 60 por minuto: el revisor
+ *    pasa de un paso a otro y confirma o descarta a mano.
+ *  - `biometrics-review-duplicates`: rostros duplicados entre cuentas (`GET
+ *    /biometrics/review/duplicates`, por usuario). Compara todos los pares de
+ *    personas del condominio (coste cuadratico, ~1 s de CPU con el tope): 6 por
+ *    minuto.
+ *  - `face-gallery-read`: galeria de rostros que el worker Guardian descarga para
+ *    identificar en sombra (`GET /workers/face-gallery`, por API key de
+ *    servicio). Es el UNICO camino por el que un vector sale del backend: 30 por
+ *    minuto cubre el sondeo del worker (que manda `version` y recibe `unchanged`)
+ *    y frena un uso como servicio de consulta.
  */
 export const RATE_LIMIT_POLICIES = {
   'concierge-session-start': { limit: 6, ttl: MINUTE_MS },
@@ -170,6 +183,9 @@ export const RATE_LIMIT_POLICIES = {
   'biometrics-state': { limit: 60, ttl: MINUTE_MS },
   'biometrics-image-read': { limit: 120, ttl: MINUTE_MS },
   'biometrics-admin': { limit: 60, ttl: MINUTE_MS },
+  'biometrics-review': { limit: 60, ttl: MINUTE_MS },
+  'biometrics-review-duplicates': { limit: 6, ttl: MINUTE_MS },
+  'face-gallery-read': { limit: 30, ttl: MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

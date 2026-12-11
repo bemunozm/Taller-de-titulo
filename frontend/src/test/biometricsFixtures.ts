@@ -10,7 +10,7 @@ export function makeBiometricStateWire(overrides: Record<string, unknown> = {}):
     eligible: true,
     ineligibleReason: null,
     adultDeclarationRequired: true,
-    consentTextVersion: '1.0',
+    consentTextVersion: '1.1',
     consentText: CONSENT_TEXT,
     consent: null,
     enrollments: [],
@@ -34,7 +34,7 @@ export function makeBiometricState(overrides: Partial<BiometricState> = {}): Bio
     eligible: true,
     ineligibleReason: null,
     adultDeclarationRequired: true,
-    consentTextVersion: '1.0',
+    consentTextVersion: '1.1',
     consentText: CONSENT_TEXT,
     consent: null,
     enrollments: [],
@@ -47,7 +47,7 @@ export function makeBiometricState(overrides: Partial<BiometricState> = {}): Bio
   }
 }
 
-export const CURRENT_CONSENT = { grantedAt: '2026-12-10T09:00:00.000Z', textVersion: '1.0', current: true } as const
+export const CURRENT_CONSENT = { grantedAt: '2026-12-10T09:00:00.000Z', textVersion: '1.1', current: true } as const
 
 /** Fila de `GET /biometrics/users` tal como llega por la red (JSON). */
 export function makeBiometricUserRowWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {

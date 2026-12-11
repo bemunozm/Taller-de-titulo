@@ -137,6 +137,11 @@ export async function revokeAndPurgeBiometrics(
       [ids, revokedById, reason, organizationId],
     ),
   );
+  // Identificación en sombra (entrega 3.C): los resultados donde la persona fue
+  // identificada o confirmada se BORRAN EN LA MISMA transacción, con el mismo
+  // alcance (condominio o todos). Con `erasure` (anonimizar la cuenta o
+  // suprimir por RUT) también se suelta a quien revisó.
+  await purgeFaceIdentifications(execute, ids, organizationId, reason);
   const consentIds = revoked.map((row) => requiredString(row.id, 'id'));
   if (reason === 'erasure') {
     await execute(
@@ -159,6 +164,34 @@ export async function revokeAndPurgeBiometrics(
     photos: photosOf(purged),
     userIds: ids,
   };
+}
+
+/**
+ * BORRA de `face_identifications` las filas donde la persona es
+ * `matchedUserId` o `confirmedUserId` (revocar borra de verdad: no queda
+ * ningún resultado asociado a ella) y, con `reason = erasure`, deja en NULL
+ * `reviewedById` donde la persona fue quien revisó. Mismo alcance que la
+ * revocación (`organizationId` o todos). Idempotente.
+ */
+export async function purgeFaceIdentifications(
+  execute: SqlExecutor,
+  userIds: readonly string[],
+  organizationId: string | null,
+  reason: RevokeReason,
+): Promise<void> {
+  const ids = [...userIds];
+  await execute(
+    `DELETE FROM "face_identifications"
+      WHERE ("matchedUserId" = ANY($1::uuid[]) OR "confirmedUserId" = ANY($1::uuid[]))
+        AND ($2::uuid IS NULL OR "organizationId" = $2::uuid)`,
+    [ids, organizationId],
+  );
+  if (reason === 'erasure') {
+    await execute(
+      `UPDATE "face_identifications" SET "reviewedById" = NULL WHERE "reviewedById" = ANY($1::uuid[])`,
+      [ids],
+    );
+  }
 }
 
 /** Recortes con objeto pendiente de las filas devueltas por una purga. */
