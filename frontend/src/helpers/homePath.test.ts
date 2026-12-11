@@ -9,6 +9,9 @@ import {
   VIEW_ALL_PERMISSION,
   homePathFor,
   needsOnboarding,
+  needsPolicyAcceptance,
+  isPolicyBlocking,
+  policyAcceptanceMode,
 } from './homePath'
 
 function userWith(...roles: Array<{ name: string; permissions?: string[] }>) {
@@ -165,5 +168,82 @@ describe('onboarding del residente', () => {
   it('sin sesión no hay onboarding', () => {
     expect(needsOnboarding(null)).toBe(false)
     expect(needsOnboarding(undefined)).toBe(false)
+  })
+})
+
+describe('policyAcceptanceMode / isPolicyBlocking', () => {
+  const pending = { onboardingCompletedAt: '2026-12-01T00:00:00Z', privacyPolicyAcceptedVersion: '4.0', currentPrivacyPolicyVersion: '5.0' }
+  const resident = userWith({ name: 'Residente', permissions: SEED.residente })
+  const roleLess = userWith()
+
+  it('sin sesión o sin nada pendiente: none', () => {
+    expect(policyAcceptanceMode(null)).toBe('none')
+    expect(policyAcceptanceMode(undefined)).toBe('none')
+    expect(policyAcceptanceMode({ ...resident, ...pending, privacyPolicyAcceptedVersion: '5.0' })).toBe('none')
+    expect(policyAcceptanceMode({ ...userWith({ name: 'Conserje', permissions: SEED.conserje }), ...pending, privacyPolicyAcceptedVersion: '5.0' })).toBe('none')
+  })
+
+  it('el residente (destino natural /resident) con la política pendiente queda bloqueado, también quien no tiene permisos', () => {
+    expect(policyAcceptanceMode({ ...resident, ...pending })).toBe('blocking')
+    expect(policyAcceptanceMode({ ...roleLess, ...pending })).toBe('blocking')
+    expect(isPolicyBlocking({ ...resident, ...pending })).toBe(true)
+  })
+
+  it('el personal (administrador, conserje, seguridad) solo recibe un aviso: nunca se bloquea', () => {
+    for (const permissions of [SEED.administrador, SEED.conserje, SEED.seguridad]) {
+      const staff = userWith({ name: 'Personal', permissions })
+      expect(policyAcceptanceMode({ ...staff, ...pending })).toBe('notice')
+      expect(isPolicyBlocking({ ...staff, ...pending })).toBe(false)
+    }
+  })
+
+  it('quien nunca aceptó también es aviso (personal) o bloqueo (residente), según su destino', () => {
+    expect(policyAcceptanceMode({ ...userWith({ name: 'Conserje', permissions: SEED.conserje }), ...pending, privacyPolicyAcceptedVersion: null })).toBe('notice')
+    expect(policyAcceptanceMode({ ...resident, ...pending, privacyPolicyAcceptedVersion: null })).toBe('blocking')
+  })
+
+  it('el residente con el asistente pendiente no tiene nada que aceptar aparte (lo hace en el paso Privacidad)', () => {
+    expect(policyAcceptanceMode({ ...resident, ...pending, onboardingCompletedAt: null })).toBe('none')
+  })
+
+  it('si el servidor no informa la versión vigente no se avisa ni se bloquea', () => {
+    expect(policyAcceptanceMode({ ...resident, ...pending, currentPrivacyPolicyVersion: undefined })).toBe('none')
+  })
+})
+
+describe('needsPolicyAcceptance', () => {
+  const resident = userWith({ name: 'Residente', permissions: SEED.residente })
+  const staff = userWith({ name: 'Conserje', permissions: SEED.conserje })
+
+  it('sin sesión no pide nada', () => {
+    expect(needsPolicyAcceptance(null)).toBe(false)
+    expect(needsPolicyAcceptance(undefined)).toBe(false)
+  })
+
+  it('quien aceptó una versión anterior debe aceptar la vigente', () => {
+    expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: '2026-12-01T00:00:00Z', privacyPolicyAcceptedVersion: '4.0', currentPrivacyPolicyVersion: '5.0' })).toBe(true)
+  })
+
+  it('quien nunca aceptó (versión nula) también, si no es un residente con el asistente pendiente', () => {
+    expect(needsPolicyAcceptance({ ...staff, onboardingCompletedAt: null, privacyPolicyAcceptedVersion: null, currentPrivacyPolicyVersion: '5.0' })).toBe(true)
+    expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: '2026-12-01T00:00:00Z', privacyPolicyAcceptedVersion: null, currentPrivacyPolicyVersion: '5.0' })).toBe(true)
+  })
+
+  it('quien ya aceptó la vigente no debe nada', () => {
+    expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: '2026-12-01T00:00:00Z', privacyPolicyAcceptedVersion: '5.0', currentPrivacyPolicyVersion: '5.0' })).toBe(false)
+  })
+
+  it('si falta la versión vigente en la sesión (respuesta vieja o incompleta) no bloquea a nadie', () => {
+    expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: '2026-12-01T00:00:00Z', privacyPolicyAcceptedVersion: '4.0' })).toBe(false)
+    expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: '2026-12-01T00:00:00Z', privacyPolicyAcceptedVersion: '4.0', currentPrivacyPolicyVersion: '' })).toBe(false)
+  })
+
+  it('si el servidor no informa lo aceptado tampoco bloquea', () => {
+    expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: '2026-12-01T00:00:00Z', currentPrivacyPolicyVersion: '5.0' })).toBe(false)
+  })
+
+  it('el residente con el asistente pendiente la acepta en el paso Privacidad: no se le pide aparte', () => {
+    expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: null, privacyPolicyAcceptedVersion: '4.0', currentPrivacyPolicyVersion: '5.0' })).toBe(false)
+    expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: null, privacyPolicyAcceptedVersion: null, currentPrivacyPolicyVersion: '5.0' })).toBe(false)
   })
 })
