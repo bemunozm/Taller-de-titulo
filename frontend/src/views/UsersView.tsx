@@ -7,6 +7,8 @@ import { ModuleHeader } from '@/components/settings/ModuleHeader'
 import { DetailFailure, DetailLoading } from '@/components/traceability/DetailStates'
 import { TraceSearch } from '@/components/traceability/TraceSearch'
 import { Button } from '@/components/ui/Button'
+import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/SegmentedControl'
+import { BiometricUsersList } from '@/components/biometrics/BiometricUsersList'
 import { UserDisableSheet, UserEraseSheet } from '@/components/users/UserAccountSheets'
 import { UserFilterBar } from '@/components/users/UserFilterBar'
 import { UserFormSheet, type UserFormMode, type UserFormTarget } from '@/components/users/UserFormSheet'
@@ -14,6 +16,15 @@ import { UserList } from '@/components/users/UserList'
 import { UserPanel, USER_DETAIL_LABEL, type ResendState } from '@/components/users/UserPanel'
 import { UserNotFound, UsersEmpty, UsersLoadError, UsersNoResults, UsersSkeleton } from '@/components/users/UsersPageStates'
 import { BRAND_BUTTON_FIT } from '@/components/visits/visitButtonStyles'
+import {
+  BIOMETRICS_MANAGE_PERMISSION,
+  FACE_PAGE_PARAM,
+  FACE_PERSON_PARAM,
+  FACE_VIEW_VALUE,
+  readUsersView,
+  USERS_VIEW_PARAM,
+  type UsersViewMode,
+} from '@/helpers/biometricAdmin'
 import {
   DEFAULT_USER_FILTERS,
   hasActiveUserFilters,
@@ -52,12 +63,60 @@ function focusRow(id: string): void {
 }
 
 /**
- * Usuarios de Configuración: una lista que dice quién es cada persona, qué puede hacer, dónde vive y en qué
+ * Usuarios de Configuración. Con el permiso `biometrics.manage` suma un control "Cuentas | Registro de rostro"
+ * (`?view=face`); sin él la vista es solo la de cuentas.
+ */
+export function UsersView() {
+  const { params, update } = useUpdateSearchParams()
+  const { hasPermission } = usePermissions()
+  const canManageFace = hasPermission(BIOMETRICS_MANAGE_PERMISSION)
+  const mode = readUsersView(params, canManageFace)
+
+  const changeMode = (next: UsersViewMode) =>
+    update(
+      next === 'face'
+        ? { [USERS_VIEW_PARAM]: FACE_VIEW_VALUE, [USER_PARAMS.user]: null, [USER_PARAMS.edit]: null, [USER_PARAMS.create]: null }
+        : { [USERS_VIEW_PARAM]: null, [FACE_PAGE_PARAM]: null, [FACE_PERSON_PARAM]: null },
+    )
+
+  const switcher = canManageFace ? (
+    <SegmentedControl
+      aria-label="Vista de usuarios"
+      options={VIEW_OPTIONS}
+      value={mode}
+      onChange={changeMode}
+      className="max-lg:w-full max-lg:[&>button]:flex-1 lg:[&>button]:min-h-11"
+    />
+  ) : null
+
+  if (mode === 'face') {
+    return (
+      <div>
+        <ModuleHeader title="Usuarios" actions={switcher} fullWidthActions />
+        <BiometricUsersList />
+      </div>
+    )
+  }
+  return <UsersAccountsView viewSwitch={switcher} />
+}
+
+const VIEW_OPTIONS: ReadonlyArray<SegmentedControlOption<UsersViewMode>> = [
+  { value: 'accounts', label: 'Cuentas' },
+  { value: 'face', label: 'Registro de rostro' },
+]
+
+interface UsersAccountsViewProps {
+  /** Control para pasar a "Registro de rostro"; `null` sin el permiso. */
+  viewSwitch: ReactNode
+}
+
+/**
+ * Las cuentas: una lista que dice quién es cada persona, qué puede hacer, dónde vive y en qué
  * estado está su cuenta, con un panel de detalle al lado (en celular, una página completa). Búsqueda, filtros,
  * totales y paginación son del servidor. Todo el estado vive en la URL: `?user=`, `?status=`, `?role=`, `?q=`,
  * `?new=1` y `?edit=`.
  */
-export function UsersView() {
+function UsersAccountsView({ viewSwitch }: UsersAccountsViewProps) {
   const { params, update: updateParams, open: openParams, dismiss: dismissParams, pushed } = useUpdateSearchParams()
   const location = useLocation()
   const navigate = useNavigate()
@@ -251,6 +310,7 @@ export function UsersView() {
 
   const headerActions = (
     <>
+      {viewSwitch}
       {isDesktop ? <TraceSearch value={search} onChange={setSearch} label={SEARCH_LABEL} className="lg:w-80" /> : null}
       {isDesktop ? null : (
         <button

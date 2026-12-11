@@ -23,6 +23,12 @@ vi.mock('@/api/UserAPI', () => userApi)
 
 vi.mock('@/lib/axios', () => ({ default: { get: vi.fn() } }))
 
+const biometricsApi = vi.hoisted(() => ({ listBiometricUsers: vi.fn() }))
+vi.mock('@/api/BiometricsAPI', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/api/BiometricsAPI')>()),
+  listBiometricUsers: biometricsApi.listBiometricUsers,
+}))
+
 const roleApi = vi.hoisted(() => ({ listRoles: vi.fn() }))
 vi.mock('@/api/RoleAPI', () => roleApi)
 
@@ -671,5 +677,58 @@ describe('UsersView: un filtro nuevo mientras llega la lista', () => {
     await waitFor(() => expect(screen.getByRole('list', { name: 'Usuarios' })).not.toHaveAttribute('aria-busy'))
     expect(screen.getByRole('list', { name: 'Usuarios' })).not.toHaveAttribute('inert')
     expect(within(screen.getByRole('list', { name: 'Usuarios' })).getAllByRole('link')).toHaveLength(1)
+  })
+})
+
+describe('UsersView: Registro de rostro', () => {
+  const FACE_ROW = { userId: 'u-1', name: 'Marcela Díaz', consentGrantedAt: '2026-12-10T14:00:00.000Z', activePoses: 5, enrolled: true }
+
+  beforeEach(() => {
+    biometricsApi.listBiometricUsers.mockResolvedValue({ items: [FACE_ROW], total: 1, page: 1, limit: 25 })
+  })
+
+  it('sin el permiso biometrics.manage no aparece el control y un enlace directo cae en "Cuentas"', async () => {
+    renderView('?view=face')
+
+    expect(await screen.findByRole('link', { name: /Camila Rojas/ })).toBeInTheDocument()
+    expect(screen.queryByRole('group', { name: 'Vista de usuarios' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Registro de rostro' })).not.toBeInTheDocument()
+    expect(biometricsApi.listBiometricUsers).not.toHaveBeenCalled()
+  })
+
+  it('con el permiso aparece "Cuentas | Registro de rostro", con Cuentas elegida', async () => {
+    session.permissions = [...ADMIN_PERMISSIONS, 'biometrics.manage']
+    renderView()
+
+    const group = await screen.findByRole('group', { name: 'Vista de usuarios' })
+    expect(within(group).getByRole('button', { name: 'Cuentas' })).toHaveAttribute('aria-pressed', 'true')
+    expect(within(group).getByRole('button', { name: 'Registro de rostro' })).toHaveAttribute('aria-pressed', 'false')
+    expect(await screen.findByRole('link', { name: /Camila Rojas/ })).toBeInTheDocument()
+  })
+
+  it('elegir "Registro de rostro" lo guarda en la URL, muestra la lista y se puede volver a las cuentas', async () => {
+    session.permissions = [...ADMIN_PERMISSIONS, 'biometrics.manage']
+    renderView()
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Registro de rostro' }))
+
+    expect(await screen.findByRole('heading', { name: 'Registro de rostro' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: /^Marcela Díaz/ })).toBeInTheDocument()
+    expect(currentSearch()).toContain('view=face')
+    expect(screen.getByRole('button', { name: 'Registro de rostro' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByRole('link', { name: /Camila Rojas/ })).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Cuentas' }))
+
+    expect(await screen.findByRole('link', { name: /Camila Rojas/ })).toBeInTheDocument()
+    expect(currentSearch()).not.toContain('view=')
+  })
+
+  it('un enlace directo con el permiso abre la lista de rostro', async () => {
+    session.permissions = [...ADMIN_PERMISSIONS, 'biometrics.manage']
+    renderView('?view=face')
+
+    expect(await screen.findByRole('button', { name: /^Marcela Díaz/ })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1, name: 'Usuarios' })).toBeInTheDocument()
   })
 })
