@@ -18,6 +18,7 @@ import type {
   EnrollmentUploadResult,
   GrantConsentPayload,
   ListBiometricUsersParams,
+  RevokeBiometricForUserInput,
 } from '@/types/biometrics'
 
 export const BIOMETRIC_USERS_PAGE_SIZE = 25
@@ -152,16 +153,22 @@ export async function listBiometricUsers(params: ListBiometricUsersParams = {}):
   }
 }
 
-/** Revoca y borra a pedido de la persona; `reason` (hasta 300 caracteres) queda en la auditoría. */
-export async function revokeBiometricConsentForUser({ userId, reason }: { userId: string; reason?: string }): Promise<AdminRevokeResult> {
+/**
+ * Revoca y borra a pedido de la persona; `reason` (hasta 300 caracteres) queda en la auditoría.
+ * `organizationId` va por query (no en el cuerpo) y solo si viene: el super-administrador debe indicarlo
+ * (sin él el servidor responde 400); para un administrador de condominio se ignora.
+ */
+export async function revokeBiometricConsentForUser({ userId, reason, organizationId }: RevokeBiometricForUserInput): Promise<AdminRevokeResult> {
   try {
     const trimmed = reason?.trim()
     const { data } = await api.delete<unknown>(`/biometrics/users/${encodeURIComponent(userId)}/consent`, {
       data: trimmed ? { reason: trimmed.slice(0, 300) } : {},
+      ...(organizationId ? { params: { organizationId } } : {}),
     })
     return parseAdminRevokeResult(data, userId)
   } catch (error) {
     throw toApiError(error, 'No pudimos revocar el registro. Inténtalo de nuevo.', {
+      400: 'Falta indicar el condominio del registro que quieres revocar.',
       404: 'Esa persona no tiene un registro de rostro en este condominio.',
       403: 'No tienes permiso para revocar registros de rostro.',
     })

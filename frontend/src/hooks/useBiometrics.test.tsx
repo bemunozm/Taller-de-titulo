@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { makeBiometricStateWire } from '@/test/biometricsFixtures'
+import { makeBiometricStateWire, makeBiometricUserRowWire } from '@/test/biometricsFixtures'
 import { BIOMETRIC_STATE_KEY, BIOMETRICS_KEY, useBiometricMutations, useBiometricState, useBiometricUsers, useRevokeBiometricForUser } from './useBiometrics'
 
 const apiMock = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), delete: vi.fn() }))
@@ -111,7 +111,7 @@ describe('useBiometricMutations', () => {
 
 describe('administración', () => {
   it('lista por página y revoca a pedido refrescando la lista', async () => {
-    apiMock.get.mockResolvedValue({ data: { items: [{ userId: 'u1', name: 'Ana', consentGrantedAt: '2026-12-10T09:00:00Z', activePoses: 3, enrolled: true }], total: 1, page: 1, limit: 25 } })
+    apiMock.get.mockResolvedValue({ data: { items: [makeBiometricUserRowWire()], total: 1, page: 1, limit: 25 } })
     apiMock.delete.mockResolvedValueOnce({ data: { userId: 'u1', revoked: true, purgedEnrollments: 3 } })
     const { client, wrapper } = setup()
     const users = renderHook(() => useBiometricUsers(1), { wrapper })
@@ -126,5 +126,17 @@ describe('administración', () => {
 
     expect(apiMock.delete).toHaveBeenCalledWith('/biometrics/users/u1/consent', { data: { reason: 'Lo pidió en conserjería' } })
     expect(invalidate).toHaveBeenCalledWith({ queryKey: [...BIOMETRICS_KEY, 'users'] })
+  })
+
+  it('revocar pasa organizationId por query al servidor', async () => {
+    apiMock.delete.mockResolvedValueOnce({ data: { userId: 'u1', revoked: true, purgedEnrollments: 3 } })
+    const { wrapper } = setup()
+    const revoke = renderHook(() => useRevokeBiometricForUser(), { wrapper })
+
+    await act(async () => {
+      await revoke.result.current.mutateAsync({ userId: 'u1', organizationId: 'org-1' })
+    })
+
+    expect(apiMock.delete).toHaveBeenCalledWith('/biometrics/users/u1/consent', { data: {}, params: { organizationId: 'org-1' } })
   })
 })
