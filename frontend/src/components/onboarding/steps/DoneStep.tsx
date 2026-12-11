@@ -11,6 +11,7 @@ import { ListSkeleton } from '@/components/onboarding/OnboardingParts'
 import { StepList, StepRow } from '@/components/onboarding/StepRow'
 import { SECONDARY_BUTTON } from '@/components/visits/visitButtonStyles'
 import type { OnboardingStepScreenProps } from '@/components/onboarding/onboardingStepProps'
+import { belongsToHousehold } from '@/helpers/belongsToHousehold'
 import { getApiErrorStatus } from '@/helpers/httpErrors'
 import { RESIDENT_DASHBOARD_PATH } from '@/helpers/homePath'
 import { clearOnboardingStep } from '@/helpers/onboarding'
@@ -61,6 +62,7 @@ export function DoneStep({ user, onBack, goToStep }: OnboardingStepScreenProps) 
     household: household.isError ? undefined : household.data,
     device,
     face: face.data,
+    inviteFace: belongsToHousehold(user),
   })
   const pending = rows.filter((row) => !row.done)
 

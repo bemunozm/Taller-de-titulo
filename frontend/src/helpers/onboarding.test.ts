@@ -241,3 +241,28 @@ describe('reanudación con el paso del rostro', () => {
     expect(indexOfStep(withFace, 'nada' as never)).toBe(-1)
   })
 })
+
+describe('paso del rostro según la familia', () => {
+  const ids = (steps: readonly OnboardingStepDefinition[]) => steps.map((step) => step.id as string)
+  const incomplete = makeBiometricState({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '1.0', current: true } })
+  const outdated = makeBiometricState({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '0.9', current: false } })
+
+  it('sin familia y sin haber empezado son los 8 pasos', () => {
+    expect(buildOnboardingSteps(makeBiometricState(), false)).toBe(ONBOARDING_STEPS)
+  })
+
+  it('con familia son 9 pasos (por defecto también)', () => {
+    expect(buildOnboardingSteps(makeBiometricState(), true)).toHaveLength(9)
+    expect(buildOnboardingSteps(makeBiometricState())).toHaveLength(9)
+  })
+
+  it('sin familia pero con registro a medias o autorización desactualizada, el paso se mantiene', () => {
+    expect(ids(buildOnboardingSteps(incomplete, false))).toContain('face')
+    expect(ids(buildOnboardingSteps(outdated, false))).toContain('face')
+  })
+
+  it('un face guardado sin familia cae en el siguiente paso válido (vehículos)', () => {
+    const steps = buildOnboardingSteps(makeBiometricState(), false)
+    expect(resolveInitialStepIndex({ steps, stored: 'face', privacyAccepted: true })).toBe(indexOf('vehicles'))
+  })
+})

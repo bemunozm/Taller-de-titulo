@@ -1,5 +1,5 @@
 import { DEVICES_ROUTE } from '@/helpers/notificationSettingsRoutes'
-import { FACE_ONBOARDING_STEP, isFaceEnrollmentOffered } from '@/helpers/biometrics'
+import { FACE_ONBOARDING_STEP, isFaceInvitationDue } from '@/helpers/biometrics'
 import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
 import type { BiometricState } from '@/types/biometrics'
 
@@ -41,9 +41,11 @@ export const ONBOARDING_STEPS: readonly OnboardingStepDefinition[] = [
  * Los pasos que de verdad se muestran: los de siempre y, solo si el servidor ofrece el registro del rostro
  * (función encendida y cuenta elegible), "Reconocimiento en el acceso" justo después de "Instalar y avisos".
  * Mientras el estado carga o falla (`undefined`) la lista es la de siempre: el paso no se cuenta.
+ * `invite` es que la cuenta pertenece a una familia (`belongsToHousehold`): sin ella el paso solo se suma si la
+ * persona ya empezó (autorización vigente o desactualizada, o tomas), para no dejarla a medias. Por defecto, sí.
  */
-export function buildOnboardingSteps(biometrics: BiometricState | null | undefined): readonly OnboardingStepDefinition[] {
-  if (!isFaceEnrollmentOffered(biometrics)) return ONBOARDING_STEPS
+export function buildOnboardingSteps(biometrics: BiometricState | null | undefined, invite = true): readonly OnboardingStepDefinition[] {
+  if (!isFaceInvitationDue(biometrics, invite)) return ONBOARDING_STEPS
   const deviceIndex = ONBOARDING_STEPS.findIndex((step) => step.id === 'device')
   const steps = [...ONBOARDING_STEPS]
   steps.splice(deviceIndex + 1, 0, { ...FACE_ONBOARDING_STEP })

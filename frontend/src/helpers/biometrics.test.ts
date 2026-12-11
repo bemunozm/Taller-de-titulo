@@ -15,6 +15,7 @@ import {
   faceEnrollmentStatus,
   faceProgress,
   isFaceEnrollmentOffered,
+  isFaceInvitationDue,
   needsAdultDeclaration,
 } from './biometrics'
 
@@ -288,5 +289,42 @@ describe('computeFaceReminder', () => {
     expect(computeFaceReminder({ state: makeBiometricState(), to: '/my-profile' })).toMatchObject({ actionLabel: 'Configurar', to: '/my-profile' })
     expect(computeFaceReminder({ state: makeBiometricState({ consent: { ...CURRENT_CONSENT, current: false } }) })).toMatchObject({ actionLabel: 'Revisar' })
     expect(computeFaceReminder({ state: consented({ enrollments: [makeEnrollment('front')] }) })).toMatchObject({ actionLabel: 'Continuar', detail: 'Faltan 2 tomas para completarlo.' })
+  })
+})
+
+describe('invitación activa según la familia (invite)', () => {
+  const outdated = makeBiometricState({ consent: { ...CURRENT_CONSENT, current: false } })
+  const incomplete = consented({ enrollments: [makeEnrollment('front')] })
+  const enrolled = consented({ enrolled: true, enrollments: [makeEnrollment('front'), makeEnrollment('left'), makeEnrollment('right')] })
+
+  it('isFaceInvitationDue: sin familia solo para quien ya empezó; siempre exige que se ofrezca', () => {
+    expect(isFaceInvitationDue(makeBiometricState(), true)).toBe(true)
+    expect(isFaceInvitationDue(makeBiometricState(), false)).toBe(false)
+    expect(isFaceInvitationDue(outdated, false)).toBe(true)
+    expect(isFaceInvitationDue(incomplete, false)).toBe(true)
+    expect(isFaceInvitationDue(enrolled, false)).toBe(true)
+    expect(isFaceInvitationDue(undefined, true)).toBe(false)
+    expect(isFaceInvitationDue(makeBiometricState({ enabled: false }), true)).toBe(false)
+    expect(isFaceInvitationDue(consented({ enabled: false }), false)).toBe(false)
+  })
+
+  it('computeFaceReminder sin familia: no invita, pero sí recuerda continuar o revisar', () => {
+    expect(computeFaceReminder({ state: makeBiometricState(), invite: false })).toBeNull()
+    expect(computeFaceReminder({ state: incomplete, invite: false })).toMatchObject({ id: 'face-finish' })
+    expect(computeFaceReminder({ state: outdated, invite: false })).toMatchObject({ id: 'face-review' })
+    expect(computeFaceReminder({ state: makeBiometricState(), invite: true })).toMatchObject({ id: 'face' })
+  })
+
+  it('buildFaceSummaryRow sin familia: sin fila de invitación, con fila si ya empezó', () => {
+    expect(buildFaceSummaryRow(makeBiometricState(), false)).toBeNull()
+    expect(buildFaceSummaryRow(incomplete, false)).toMatchObject({ id: 'face', fixStep: 'face' })
+    expect(buildFaceSummaryRow(outdated, false)).toMatchObject({ id: 'face', fixStep: 'face' })
+    expect(buildFaceSummaryRow(enrolled, false)).toMatchObject({ done: true })
+  })
+
+  it('buildOnboardingSummary con inviteFace=false omite la fila de invitación', () => {
+    const base = { user: makeSessionUser(), vehicleCount: 0, visitCount: 0, household: makeHousehold(), device: { installed: true, notifications: 'active' as const } }
+    expect(buildOnboardingSummary({ ...base, face: makeBiometricState(), inviteFace: false }).map((row) => row.id as string)).not.toContain('face')
+    expect(buildOnboardingSummary({ ...base, face: incomplete, inviteFace: false }).map((row) => row.id as string)).toContain('face')
   })
 })
