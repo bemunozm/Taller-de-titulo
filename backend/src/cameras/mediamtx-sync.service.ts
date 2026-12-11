@@ -9,7 +9,9 @@ import { Repository } from 'typeorm';
 import { errorMessage } from '../common/utils/error-message.util';
 import { MediamtxService } from '../mediamtx/mediamtx.service';
 import { decryptString } from '../utils/crypto.util';
+import { isWorkersReadFromMediamtxEnabled } from '../mediamtx/mediamtx-credentials';
 import { isAllowedCameraSourceUrl } from './camera-source-url';
+import { deriveSubstreamUrl, subMountOf } from './camera-sub-stream';
 import { Camera } from './entities/camera.entity';
 import { isMediamtxRegistrationEnabled } from './mediamtx-registration.util';
 
@@ -172,6 +174,7 @@ export class MediamtxSyncService
         mountPath: true,
         encryptedSourceUrl: true,
         registeredInMediamtx: true,
+        enableLpr: true,
       },
     });
 
@@ -197,7 +200,11 @@ export class MediamtxSyncService
   private async resyncCamera(
     camera: Pick<
       Camera,
-      'id' | 'mountPath' | 'encryptedSourceUrl' | 'registeredInMediamtx'
+      | 'id'
+      | 'mountPath'
+      | 'encryptedSourceUrl'
+      | 'registeredInMediamtx'
+      | 'enableLpr'
     >,
   ): Promise<keyof MediamtxResyncResult> {
     if (!camera.encryptedSourceUrl) {
@@ -238,6 +245,32 @@ export class MediamtxSyncService
         { registeredInMediamtx: registered },
       );
     }
-    return registered ? 'registered' : 'failed';
+    // Path sub del LPR (solo con WORKERS_READ_FROM_MEDIAMTX): si falla cuenta
+    // como fallida y se reintenta en el siguiente chequeo. Tras reiniciar
+    // MediaMTX no queda ningún compañero stale que borrar.
+    const companionOk = await this.resyncCompanion(camera, mount, source);
+    return registered && companionOk ? 'registered' : 'failed';
+  }
+
+  /** Registra el path `<mount>__sub` si corresponde. `false` solo si debía y falló. */
+  private async resyncCompanion(
+    camera: Pick<Camera, 'id' | 'enableLpr'>,
+    mount: string,
+    source: string,
+  ): Promise<boolean> {
+    if (!isWorkersReadFromMediamtxEnabled() || !camera.enableLpr) {
+      return true;
+    }
+    const subSource = deriveSubstreamUrl(source);
+    if (subSource === null) {
+      return true;
+    }
+    try {
+      await this.mediamtxService.registerSource(subMountOf(mount), subSource);
+      return true;
+    } catch {
+      // `registerSource` ya logueó el motivo (redactado).
+      return false;
+    }
   }
 }

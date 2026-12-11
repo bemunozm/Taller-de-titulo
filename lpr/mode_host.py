@@ -91,6 +91,8 @@ class CameraSpec:
     mode: str
     backend_url: Optional[str] = field(default=None, repr=False)
     poll_interval: float = 1.0
+    # Sub-stream explicito del modo reposo del LPR (lleva credenciales: repr=False).
+    sub_rtsp_url: Optional[str] = field(default=None, repr=False)
 
 
 class CameraSession(Protocol):
@@ -142,7 +144,8 @@ class WorkerSession:
         from lpr.settings import build_worker_config
 
         self._cfg = build_worker_config(
-            spec.rtsp_url, spec.camera_id, spec.backend_url, spec.poll_interval, mode=spec.mode)
+            spec.rtsp_url, spec.camera_id, spec.backend_url, spec.poll_interval, mode=spec.mode,
+            sub_rtsp_url=spec.sub_rtsp_url)
         with _BUILD_LOCK:
             self._worker = build_worker(self._cfg)
 
@@ -410,7 +413,11 @@ def _parse_camera_spec(camera_id: str, mode: str, body: Any) -> Tuple[Optional[C
     backend_url = body.get('backendUrl')
     if backend_url is not None and not isinstance(backend_url, str):
         return None, 'backendUrl must be a string'
-    return CameraSpec(camera_id=camera_id, rtsp_url=rtsp_url, mode=mode, backend_url=backend_url or None), None
+    sub_rtsp_url = body.get('subRtspUrl')
+    if sub_rtsp_url is not None and (not isinstance(sub_rtsp_url, str) or len(sub_rtsp_url) > MAX_RTSP_URL_LENGTH):
+        return None, 'subRtspUrl must be a string'
+    return CameraSpec(camera_id=camera_id, rtsp_url=rtsp_url, mode=mode, backend_url=backend_url or None,
+                      sub_rtsp_url=sub_rtsp_url or None), None
 
 
 def make_control_server(host: CameraHost, token: str, port: int,

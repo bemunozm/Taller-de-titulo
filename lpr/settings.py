@@ -474,7 +474,11 @@ import os
 
 class WorkerConfig(BaseModel):
     mode: str = Field('patente', min_length=1)
-    rtsp_url: Optional[str] = Field(None)
+    # lleva credenciales: nunca en el repr (un log del config no las filtra)
+    rtsp_url: Optional[str] = Field(None, repr=False)
+    # Sub-stream explicito del modo reposo (el backend lo manda con WORKERS_READ_FROM_MEDIAMTX);
+    # None = el worker lo deriva de `rtsp_url` (-hd -> sin sufijo), como siempre.
+    sub_rtsp_url: Optional[str] = Field(None, repr=False)
     camera_id: Optional[str] = Field(None, min_length=1)
     backend_url: Optional[str] = Field(None, min_length=1)
     # Segundos entre fotogramas muestreados (= 1 / sample_fps). Lo usa el bucle
@@ -537,7 +541,7 @@ def resolve_sample_fps(poll_interval_arg: Optional[float] = None) -> float:
     return 1.0
 
 
-def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backend_url: Optional[str], poll_interval: Optional[float], mode: str = 'patente') -> WorkerConfig:
+def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backend_url: Optional[str], poll_interval: Optional[float], mode: str = 'patente', sub_rtsp_url: Optional[str] = None) -> WorkerConfig:
     """Construye LprConfig a partir de los valores en `settings` y argumentos.
 
     Esta función mantiene la resolución de rutas relativas respecto al repo
@@ -558,6 +562,7 @@ def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backe
     cfg = WorkerConfig(
         mode=mode,
         rtsp_url=rtsp,
+        sub_rtsp_url=sub_rtsp_url or None,
         camera_id=cam,
         backend_url=backend,
         poll_interval=1.0 / fps,

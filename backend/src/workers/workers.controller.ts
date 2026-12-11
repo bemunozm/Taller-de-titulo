@@ -37,6 +37,17 @@ export interface WorkerCameraView {
   enableGuardian: boolean;
 }
 
+/**
+ * Respuesta de `GET /workers/cameras/:id/source`. `sourceUrl` conserva su
+ * nombre por compatibilidad: con `WORKERS_READ_FROM_MEDIAMTX` apagado es la
+ * URL de origen; encendido, la del MediaMTX central. `subSourceUrl` solo
+ * viene si hay sub-stream (modo reposo del LPR).
+ */
+export interface WorkerCameraSource {
+  sourceUrl: string | null;
+  subSourceUrl?: string;
+}
+
 /** Mensaje de salud para quien no es la plataforma (sin detalles de infraestructura). */
 export const GENERIC_HEALTH_MESSAGE =
   'El servicio de análisis no está disponible en este momento.';
@@ -93,7 +104,11 @@ export class WorkersController {
     description:
       'Para el manager LPR. Una cámara de otro condominio responde 404.',
   })
-  @ApiResponse({ status: 200, description: 'URL de origen desencriptada' })
+  @ApiResponse({
+    status: 200,
+    description:
+      'URL que el worker debe abrir: la de origen o, con WORKERS_READ_FROM_MEDIAMTX, la del MediaMTX central (+ subSourceUrl opcional)',
+  })
   @ApiUnauthorizedResponse({
     description: 'API key ausente, inválida o expirada',
   })
@@ -106,14 +121,12 @@ export class WorkersController {
   async getCameraSource(
     @Req() req: ServiceKeyRequest,
     @Param('id') id: string,
-  ): Promise<{ sourceUrl: string | null }> {
+  ): Promise<WorkerCameraSource> {
     const organizationId = requireServiceKeyOrganizationId(req);
-    const sourceUrl =
-      await this.camerasService.getDecryptedSourceUrlForOrganization(
-        id,
-        organizationId,
-      );
-    return { sourceUrl };
+    return this.camerasService.getWorkerStreamsForOrganization(
+      id,
+      organizationId,
+    );
   }
 
   /**
