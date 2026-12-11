@@ -165,46 +165,55 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
     notifications = { find: jest.fn().mockResolvedValue([notification()]) };
     query = jest.fn((sql: string) =>
       Promise.resolve(
-        sql.includes('"biometric_consents"')
+        sql.includes('"face_identifications"')
           ? [
               {
-                textVersion: '1.0',
-                grantedAt: T0,
-                revokedAt: null,
-                revokeReason: null,
-                ageAtGrant: 34,
-                adultDeclared: true,
-                ip: '203.0.113.7',
-                userAgent: 'Mozilla/5.0 (test)',
-                // Lo que el SELECT NO pide y nunca debe salir.
-                id: 'consent-secret',
+                crossedAt: T0,
+                cameraName: 'Acceso',
+                identified: true,
+                confirmed: false,
               },
             ]
-          : sql.includes('"face_enrollments"')
+          : sql.includes('"biometric_consents"')
             ? [
                 {
-                  pose: 'front',
-                  createdAt: T0,
-                  quality: 0.93,
-                  embedding: Buffer.from('vector-secreto'),
-                  photoKey: 'users/u/face/clave-secreta.jpg',
+                  textVersion: '1.0',
+                  grantedAt: T0,
+                  revokedAt: null,
+                  revokeReason: null,
+                  ageAtGrant: 34,
+                  adultDeclared: true,
+                  ip: '203.0.113.7',
+                  userAgent: 'Mozilla/5.0 (test)',
+                  // Lo que el SELECT NO pide y nunca debe salir.
+                  id: 'consent-secret',
                 },
               ]
-            : sql.includes('"household_invitations"')
+            : sql.includes('"face_enrollments"')
               ? [
                   {
-                    id: 'inv-1',
-                    name: 'Luis Pérez',
-                    status: 'rejected',
+                    pose: 'front',
                     createdAt: T0,
-                    decidedAt: T0,
-                    rejectionReason: 'Ya tiene cuenta',
-                    // Datos del tercero que NO deben salir: el SELECT no los pide.
-                    rut: '11.222.333-4',
-                    email: 'luis@x.cl',
+                    quality: 0.93,
+                    embedding: Buffer.from('vector-secreto'),
+                    photoKey: 'users/u/face/clave-secreta.jpg',
                   },
                 ]
-              : [{ id: ORG_A, name: 'San Lorenzo' }],
+              : sql.includes('"household_invitations"')
+                ? [
+                    {
+                      id: 'inv-1',
+                      name: 'Luis Pérez',
+                      status: 'rejected',
+                      createdAt: T0,
+                      decidedAt: T0,
+                      rejectionReason: 'Ya tiene cuenta',
+                      // Datos del tercero que NO deben salir: el SELECT no los pide.
+                      rut: '11.222.333-4',
+                      email: 'luis@x.cl',
+                    },
+                  ]
+                : [{ id: ORG_A, name: 'San Lorenzo' }],
       ),
     );
     service = new DataExportService(
@@ -330,6 +339,14 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
         enrollments: [
           { pose: 'front', createdAt: T0.toISOString(), quality: 0.93 },
         ],
+        faceIdentifications: [
+          {
+            crossedAt: T0.toISOString(),
+            cameraName: 'Acceso',
+            identifiedBySystem: true,
+            confirmedByAdministrator: false,
+          },
+        ],
       },
     });
   });
@@ -337,7 +354,7 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
   it('biometría: fechas, versión y poses con calidad; NUNCA el vector, el recorte ni su clave', async () => {
     const exported = await service.exportForUser(USER_ID, NOW);
 
-    expect(exported.formatVersion).toBe(5);
+    expect(exported.formatVersion).toBe(6);
     const serialized = JSON.stringify(exported.biometrics);
     for (const secret of [
       'embedding',

@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   Injectable,
   NotFoundException,
   BadRequestException,
@@ -8,7 +9,9 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
+import { isFaceEnrollmentEnabled } from '../biometrics/face-enrollment-flag';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
 import { CreateCameraDto } from './dto/create-camera.dto';
@@ -24,7 +27,11 @@ import type {
   WorkerLprSettingsView,
 } from './lpr-settings';
 import { Camera } from './entities/camera.entity';
-import type { GuardianFaceMode } from './guardian-face-mode';
+import { BIOMETRICS_MANAGE_PERMISSION } from '../common/constants/default-permissions.constant';
+import {
+  guardianFaceModeIdentifies,
+  type GuardianFaceMode,
+} from './guardian-face-mode';
 import {
   normalizeGuardianZones,
   type GuardianZoneConfig,
@@ -71,6 +78,10 @@ export const CAMERA_INACTIVE_REGISTER_REASON =
   'La cámara está desactivada. Actívala para reconectarla.';
 export const CAMERA_REGISTER_FAILED_REASON =
   'MediaMTX no aceptó la cámara. Revisa la dirección de video y que el servidor de video esté disponible.';
+export const CAMERA_FACE_SHADOW_FORBIDDEN_MESSAGE =
+  'Poner el rostro del Guardián en modo sombra compara a quien cruza con los rostros registrados de los residentes: además de "cameras.enable-ia" exige el permiso "biometrics.manage". Pídele a un administrador que lo haga.';
+export const CAMERA_FACE_SHADOW_DISABLED_MESSAGE =
+  'El reconocimiento facial está apagado en este sistema (FACE_ENROLLMENT_ENABLED): no se puede poner el rostro del Guardián en modo sombra hasta que se encienda.';
 export const CAMERA_ANALYSIS_FORBIDDEN_MESSAGE =
   'No tienes permiso para encender, apagar ni cambiar el análisis de la cámara (patentes o Guardián). Pídele a un administrador que lo haga.';
 
@@ -109,6 +120,8 @@ export class CamerasService {
     // Cloudflare R2: la FK `pedestrian_passages.cameraId` es ON DELETE CASCADE,
     // así que las fotos de sus pasos se borran ANTES de la cámara.
     @Optional() private readonly media?: MediaService,
+    // Interruptor global del reconocimiento facial (`shadow` exige que esté encendido).
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   // Ayudante: comprobación rápida tipo UUID v4 para evitar consultar la columna UUID con cadenas no UUID
@@ -1580,14 +1593,38 @@ export class CamerasService {
   }
 
   /**
-   * Fija el nivel del módulo de rostro del Guardián (`off` | `bestshot`) en
-   * una cámara del condominio del actor (otra o inexistente: 404). El nivel
-   * ya llega validado por `UpdateGuardianFaceDto`. NO notifica al worker
-   * manager: el worker Guardián lo recoge por pull en
+   * Fija el nivel del módulo de rostro del Guardián (`off` | `bestshot` |
+   * `shadow`) en una cámara del condominio del actor (otra o inexistente:
+   * 404). El nivel ya llega validado por `UpdateGuardianFaceDto`. NO notifica
+   * al worker manager: el worker Guardián lo recoge por pull en
    * `GET /anomalies/cameras/:id/zones`, y el backend lo vuelve a aplicar al
    * recibir cada paso.
+   *
+   * Subir a `shadow` (identificar a quien cruza contra los rostros
+   * registrados) exige ADEMÁS `biometrics.manage`; sin actor (o sin ese
+   * permiso) responde 403 y no cambia nada (falla cerrado). Y exige el
+   * interruptor global `FACE_ENROLLMENT_ENABLED` encendido: apagado responde
+   * 409 (la ingesta tampoco guardaría nada). Bajar de `shadow` a `bestshot`/`off` solo exige lo de siempre
+   * (`cameras.enable-ia`, que ya comprobó el guard) y NO borra los resultados
+   * ya guardados: siguen su retención.
    */
-  async updateGuardianFace(cameraId: string, faceMode: GuardianFaceMode) {
+  async updateGuardianFace(
+    cameraId: string,
+    faceMode: GuardianFaceMode,
+    actor?: CameraAnalysisActor,
+  ) {
+    if (
+      guardianFaceModeIdentifies(faceMode) &&
+      !actor?.permissionNames.has(BIOMETRICS_MANAGE_PERMISSION)
+    ) {
+      throw new ForbiddenException(CAMERA_FACE_SHADOW_FORBIDDEN_MESSAGE);
+    }
+    if (
+      guardianFaceModeIdentifies(faceMode) &&
+      !(this.config && isFaceEnrollmentEnabled(this.config))
+    ) {
+      throw new ConflictException(CAMERA_FACE_SHADOW_DISABLED_MESSAGE);
+    }
     const camera = await this.loadScopedOrFail(cameraId);
     camera.guardianFaceMode = faceMode;
     try {

@@ -19,6 +19,8 @@ import { VisitsController } from '../../visits/visits.controller';
 import { VehiclesController } from '../../vehicles/vehicles.controller';
 import { HomeController } from '../../home/home.controller';
 import { BiometricsController } from '../../biometrics/biometrics.controller';
+import { FaceGalleryController } from '../../biometrics/face-gallery.controller';
+import { FaceReviewController } from '../../biometrics/face-review.controller';
 import { ServiceApiKeyGuard } from '../../auth/guards/service-api-key.guard';
 import {
   DEFAULT_THROTTLER_NAME,
@@ -293,6 +295,36 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'revokeForUser',
       'biometrics-admin',
     ],
+    [
+      'GET /biometrics/review/passages',
+      FaceReviewController,
+      'listPassages',
+      'biometrics-review',
+    ],
+    [
+      'GET /biometrics/review/metrics',
+      FaceReviewController,
+      'metrics',
+      'biometrics-review',
+    ],
+    [
+      'GET /biometrics/review/duplicates',
+      FaceReviewController,
+      'duplicates',
+      'biometrics-review-duplicates',
+    ],
+    [
+      'PUT /biometrics/review/passages/:passageId',
+      FaceReviewController,
+      'reviewPassage',
+      'biometrics-review',
+    ],
+    [
+      'GET /workers/face-gallery',
+      FaceGalleryController,
+      'getFaceGallery',
+      'face-gallery-read',
+    ],
   ];
 
   /** Controllers con rutas limitadas (y donde se buscan rutas sin declarar). */
@@ -314,9 +346,11 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     VehiclesController,
     HomeController,
     BiometricsController,
+    FaceReviewController,
+    FaceGalleryController,
   ];
 
-  it('exactamente estas 45 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 50 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -335,7 +369,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(45);
+    expect(limited).toHaveLength(50);
   });
 
   it.each(ROUTES)(
@@ -402,6 +436,9 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'biometrics-state': { limit: 60, ttl: minute },
       'biometrics-image-read': { limit: 120, ttl: minute },
       'biometrics-admin': { limit: 60, ttl: minute },
+      'biometrics-review': { limit: 60, ttl: minute },
+      'biometrics-review-duplicates': { limit: 6, ttl: minute },
+      'face-gallery-read': { limit: 30, ttl: minute },
     });
   });
 

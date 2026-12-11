@@ -1,16 +1,29 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
   IsIn,
   IsInt,
   IsNotEmpty,
+  IsObject,
   IsNumber,
   IsOptional,
   IsString,
   Max,
+  IsUUID,
   MaxLength,
   Min,
+  ValidateNested,
   registerDecorator,
 } from 'class-validator';
+import {
+  GALLERY_VERSION_MAX_LENGTH,
+  IDENTIFICATION_MODEL_MAX_LENGTH,
+  IDENTITY_MARGIN_RANGE,
+  IDENTITY_MAX_COUNT,
+  IDENTITY_SCORE_RANGE,
+  WORKER_IDENTIFICATION_REASONS,
+  type WorkerIdentificationReason,
+} from '../../biometrics/face-identification.constants';
 import {
   MAX_CROSSED_AT_FUTURE_SKEW_MS,
   MAX_CROSSED_AT_PAST_AGE_MS,
@@ -99,6 +112,102 @@ function IsPlausibleCrossedAt(): PropertyDecorator {
   };
 }
 
+/**
+ * Resultado de la identificación facial en sombra que el worker manda con el
+ * paso (`contracts/pedestrian-passage.json` -> `ingest.rules.identity`). Las
+ * claves desconocidas se rechazan. Solo se guarda si la cámara está en
+ * `shadow`; en otro nivel se descarta en silencio.
+ */
+export class PassageIdentityDto {
+  @ApiPropertyOptional({
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Persona identificada (aceptada con el umbral del worker). Solo con reason "identified" e igual a candidateUserId',
+  })
+  @IsOptional()
+  @IsUUID('all')
+  userId?: string | null;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    nullable: true,
+    description:
+      'Solo se acepta con reason "identified" (e igual a userId). Con otro motivo se DESCARTA: de quien no se identifica no se guarda a qué residente se parecía',
+  })
+  @IsOptional()
+  @IsUUID('all')
+  candidateUserId?: string | null;
+
+  @ApiPropertyOptional({ minimum: -1, maximum: 1, nullable: true })
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(IDENTITY_SCORE_RANGE.min)
+  @Max(IDENTITY_SCORE_RANGE.max)
+  score?: number | null;
+
+  @ApiPropertyOptional({ minimum: -1, maximum: 2, nullable: true })
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(IDENTITY_MARGIN_RANGE.min)
+  @Max(IDENTITY_MARGIN_RANGE.max)
+  margin?: number | null;
+
+  @ApiProperty({ minimum: 0, maximum: IDENTITY_MAX_COUNT })
+  @IsInt()
+  @Min(0)
+  @Max(IDENTITY_MAX_COUNT)
+  votes: number;
+
+  @ApiProperty({ minimum: 0, maximum: IDENTITY_MAX_COUNT })
+  @IsInt()
+  @Min(0)
+  @Max(IDENTITY_MAX_COUNT)
+  frames: number;
+
+  @ApiProperty({ enum: WORKER_IDENTIFICATION_REASONS })
+  @IsIn(WORKER_IDENTIFICATION_REASONS, {
+    message: `identity.reason debe ser uno de: ${WORKER_IDENTIFICATION_REASONS.join(', ')}`,
+  })
+  reason: WorkerIdentificationReason;
+
+  @ApiProperty({ maxLength: IDENTIFICATION_MODEL_MAX_LENGTH })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(IDENTIFICATION_MODEL_MAX_LENGTH)
+  model: string;
+
+  @ApiProperty({
+    maxLength: GALLERY_VERSION_MAX_LENGTH,
+    description:
+      'Versión de la galería (GET /workers/face-gallery) con la que se comparó',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(GALLERY_VERSION_MAX_LENGTH)
+  galleryVersion: string;
+
+  @ApiProperty({
+    minimum: 0,
+    maximum: 1,
+    description: 'Umbral de similitud con el que decidió el worker',
+  })
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(0)
+  @Max(1)
+  threshold: number;
+
+  @ApiProperty({
+    minimum: 0,
+    maximum: 1,
+    description: 'Margen mínimo con el que decidió el worker',
+  })
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(0)
+  @Max(1)
+  minMargin: number;
+}
+
 export class CreatePedestrianPassageDto {
   @ApiProperty({
     description:
@@ -165,4 +274,15 @@ export class CreatePedestrianPassageDto {
   @Min(0)
   @Max(1)
   face_quality?: number | null;
+
+  @ApiPropertyOptional({
+    type: PassageIdentityDto,
+    description:
+      'Identificación facial en sombra del worker. Solo se guarda con el nivel shadow; en otro nivel se descarta en silencio. NUNCA sale por las lecturas del paso.',
+  })
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => PassageIdentityDto)
+  identity?: PassageIdentityDto | null;
 }

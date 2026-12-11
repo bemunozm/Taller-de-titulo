@@ -116,6 +116,7 @@ function cutoff(param: string): string {
 export type SetBasedCategory =
   | 'anomalyImages'
   | 'pedestrianPassageImages'
+  | 'faceIdentifications'
   | 'visits'
   | 'conciergeSessions'
   | 'visitorVehicles'
@@ -210,6 +211,19 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     set: '"snapshotKey" = NULL, "snapshotJpegB64" = NULL, "faceKey" = NULL, "faceQuality" = NULL',
     mediaKeyColumn: 'snapshotKey',
     extraMediaKeyColumns: ['faceKey'],
+  },
+  {
+    // Identificación facial en sombra: el resultado se BORRA con el mismo plazo
+    // que la foto del paso (sin foto no se puede revisar). `createdAt` es la
+    // hora de ingesta del paso (diferencia de segundos con `crossedAt`).
+    category: 'faceIdentifications',
+    kind: 'personal',
+    action: 'delete',
+    period: 'RETENTION_IMAGES_DAYS',
+    table: 'face_identifications',
+    where: `"createdAt" < ${cutoff('$1')}`,
+    params: DAYS_PARAM,
+    orderBy: '"createdAt"',
   },
   {
     category: 'visits',

@@ -15,6 +15,7 @@
 import {
   BIOMETRICS_MANAGE_OWN_PERMISSION,
   BIOMETRICS_MANAGE_PERMISSION,
+  BIOMETRICS_REVIEW_PERMISSION,
   CONDOMINIUM_VIEW_ALL_PERMISSION,
   MANUAL_OPEN_PERMISSION,
   NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION,
@@ -157,6 +158,9 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Biometría: administra el consentimiento del condominio y, como asigna
       // el rol Residente, también tiene el permiso propio de ese rol.
       BIOMETRICS_MANAGE_PERMISSION,
+      // Revisión de la identificación facial en sombra: solo la administración
+      // (el Conserje no ve el resultado de la identificación).
+      BIOMETRICS_REVIEW_PERMISSION,
       BIOMETRICS_MANAGE_OWN_PERMISSION,
     ],
   },

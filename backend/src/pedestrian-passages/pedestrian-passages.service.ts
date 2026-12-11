@@ -5,6 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
   Between,
@@ -17,7 +18,15 @@ import {
 } from 'typeorm';
 import { Camera } from '../cameras/entities/camera.entity';
 import { loadCameraNames } from '../cameras/camera-names';
-import { guardianFaceModeCapturesFace } from '../cameras/guardian-face-mode';
+import { isFaceEnrollmentEnabled } from '../biometrics/face-enrollment-flag';
+import {
+  assertCoherentIdentity,
+  FaceIdentificationRecorder,
+} from '../biometrics/face-identification.recorder';
+import {
+  guardianFaceModeCapturesFace,
+  guardianFaceModeIdentifies,
+} from '../cameras/guardian-face-mode';
 import {
   canViewWholeCondominium,
   type TenantActor,
@@ -82,6 +91,8 @@ export class PedestrianPassagesService {
     @InjectRepository(Camera)
     private readonly cameraRepository: Repository<Camera>,
     private readonly media: MediaService,
+    private readonly faceIdentifications: FaceIdentificationRecorder,
+    private readonly config: ConfigService,
   ) {}
 
   /**
@@ -94,7 +105,7 @@ export class PedestrianPassagesService {
   private async resolveCamera(
     rawCameraId: string,
     keyOrganizationId: string,
-  ): Promise<{ id: string; capturesFace: boolean }> {
+  ): Promise<{ id: string; capturesFace: boolean; identifies: boolean }> {
     const cleanId = rawCameraId.replace(GUARDIAN_WORKER_SUFFIX, '');
     const where: FindOptionsWhere<Camera>[] = [];
     if (UUID_PATTERN.test(cleanId)) {
@@ -118,6 +129,7 @@ export class PedestrianPassagesService {
     return {
       id: camera.id,
       capturesFace: guardianFaceModeCapturesFace(camera.guardianFaceMode),
+      identifies: guardianFaceModeIdentifies(camera.guardianFaceMode),
     };
   }
 
@@ -131,10 +143,36 @@ export class PedestrianPassagesService {
     dto: CreatePedestrianPassageDto,
     keyOrganizationId: string,
   ): Promise<{ id: string }> {
-    const { id: cameraId, capturesFace } = await this.resolveCamera(
-      dto.cameraId,
-      keyOrganizationId,
-    );
+    const {
+      id: cameraId,
+      capturesFace,
+      identifies,
+    } = await this.resolveCamera(dto.cameraId, keyOrganizationId);
+
+    // Identificación facial en sombra: solo se guarda con el nivel `shadow` Y
+    // el interruptor global `FACE_ENROLLMENT_ENABLED` encendido (el apagado
+    // vale en el servidor); si no, se descarta en silencio y el paso se
+    // registra igual. Las incoherencias responden 400 ANTES de guardar nada.
+    const storesIdentity = identifies && isFaceEnrollmentEnabled(this.config);
+    if (!storesIdentity && dto.identity) {
+      this.logger.debug(
+        `Identidad descartada en un paso de la cámara ${cameraId}: el nivel de rostro no es shadow o la función está apagada`,
+      );
+    }
+    const identity = storesIdentity ? (dto.identity ?? null) : null;
+    if (identity) {
+      assertCoherentIdentity({
+        userId: identity.userId ?? null,
+        candidateUserId: identity.candidateUserId ?? null,
+        reason: identity.reason,
+        score: identity.score ?? null,
+        margin: identity.margin ?? null,
+        votes: identity.votes,
+        frames: identity.frames,
+        threshold: identity.threshold,
+        minMargin: identity.minMargin,
+      });
+    }
 
     // La clave se asigna de antemano; la foto sube a R2 en segundo plano.
     const bytes = decodeOptionalJpegBase64(
@@ -194,6 +232,27 @@ export class PedestrianPassagesService {
           { faceKey: null, faceQuality: null },
         );
       });
+    }
+    // La identidad va DESPUÉS del paso (FK al paso) y nunca lo estorba: el
+    // recorder no lanza; si falla, el paso queda registrado igual.
+    if (identity) {
+      await this.faceIdentifications.record(
+        keyOrganizationId,
+        saved.id,
+        cameraId,
+        {
+          userId: identity.userId ?? null,
+          score: identity.score ?? null,
+          margin: identity.margin ?? null,
+          votes: identity.votes,
+          frames: identity.frames,
+          reason: identity.reason,
+          model: identity.model,
+          galleryVersion: identity.galleryVersion,
+          threshold: identity.threshold,
+          minMargin: identity.minMargin,
+        },
+      );
     }
     this.logger.debug(
       `Paso peatonal ${saved.direction} registrado en la cámara ${cameraId}`,

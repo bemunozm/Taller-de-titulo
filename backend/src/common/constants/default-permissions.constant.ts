@@ -44,6 +44,15 @@ export const BIOMETRICS_MANAGE_OWN_PERMISSION = 'biometrics.manage-own';
 export const BIOMETRICS_MANAGE_PERMISSION = 'biometrics.manage';
 
 /**
+ * Revisión de la identificación facial en sombra (`/biometrics/review/*`): ver
+ * a quién propuso el sistema en cada paso peatonal, confirmar o descartar a
+ * mano, y leer las métricas y los rostros duplicados entre cuentas. Solo
+ * Administrador (y el super-admin, que tiene todos). El Conserje NO lo tiene:
+ * el resultado de la identificación no llega a quien opera el acceso.
+ */
+export const BIOMETRICS_REVIEW_PERMISSION = 'biometrics.review';
+
+/**
  * Apertura manual del portón o la puerta peatonal desde la web
  * (`POST /access/manual-open`). Super Administrador (todos los permisos),
  * Administrador y Conserje; el Residente no.
@@ -783,6 +792,13 @@ export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
       'Ver quién tiene consentimiento biométrico vigente en el condominio y revocarlo y purgarlo a pedido de la persona',
     module: 'biometrics',
     action: 'manage',
+  },
+  {
+    name: BIOMETRICS_REVIEW_PERMISSION,
+    description:
+      'Revisar la identificación facial en sombra: ver a quién propuso el sistema en cada paso peatonal, confirmarlo o descartarlo a mano, y ver las métricas y los rostros duplicados entre cuentas',
+    module: 'biometrics',
+    action: 'review',
   },
 ];
 

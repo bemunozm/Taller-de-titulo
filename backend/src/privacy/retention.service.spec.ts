@@ -159,6 +159,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       'detectionImages',
       'anomalyImages',
       'pedestrianPassageImages',
+      'faceIdentifications',
       'visits',
       'conciergeSessions',
       'visitorVehicles',

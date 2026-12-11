@@ -49,7 +49,7 @@ function exportOf(userId: string): PersonalDataExport {
     visitsHosted: [],
     householdInvitations: [],
     notifications: [],
-    biometrics: { consents: [], enrollments: [] },
+    biometrics: { consents: [], enrollments: [], faceIdentifications: [] },
   };
 }
 

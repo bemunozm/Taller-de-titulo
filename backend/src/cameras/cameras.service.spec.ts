@@ -2,10 +2,12 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import type { ConfigService } from '@nestjs/config';
 import { DataSource, FindOperator, type Repository } from 'typeorm';
 import { CamerasService } from './cameras.service';
 import { Camera } from './entities/camera.entity';
@@ -108,6 +110,7 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
   };
   let roleFindBy: jest.Mock;
   let service: CamerasService;
+  let faceFlag: string | undefined;
 
   beforeAll(() => {
     process.env.CAMERAS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
@@ -143,6 +146,7 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
   }
 
   beforeEach(() => {
+    faceFlag = 'true';
     rows = [
       camera({ id: CAM_A, organizationId: ORG_A, mountPath: 'cam-a' }),
       camera({
@@ -185,6 +189,8 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
       mediamtx as unknown as MediamtxService,
       undefined,
       workerNotifier as unknown as WorkerNotifierService,
+      undefined,
+      { get: () => faceFlag } as unknown as ConfigService,
     );
   });
 
@@ -1143,6 +1149,73 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
   });
 
   describe('guardianFaceMode (módulo de rostro del Guardián)', () => {
+    const WITH_MANAGE = {
+      permissionNames: new Set(['cameras.enable-ia', 'biometrics.manage']),
+    };
+    const WITHOUT_MANAGE = { permissionNames: new Set(['cameras.enable-ia']) };
+
+    it('shadow exige ADEMÁS biometrics.manage: sin él 403 y no cambia nada', async () => {
+      await expect(
+        service.updateGuardianFace(CAM_A, 'shadow', WITHOUT_MANAGE),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('shadow sin actor falla cerrado (403)', async () => {
+      await expect(
+        service.updateGuardianFace(CAM_A, 'shadow'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('shadow con el interruptor FACE_ENROLLMENT_ENABLED apagado (o sin definir): 409 y no cambia nada', async () => {
+      for (const flag of ['false', undefined]) {
+        faceFlag = flag;
+        await expect(
+          service.updateGuardianFace(CAM_A, 'shadow', WITH_MANAGE),
+        ).rejects.toBeInstanceOf(ConflictException);
+      }
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('con el interruptor apagado se puede bajar de shadow a bestshot/off', async () => {
+      faceFlag = 'false';
+      rows[0].guardianFaceMode = 'shadow';
+
+      await expect(
+        service.updateGuardianFace(CAM_A, 'bestshot', WITHOUT_MANAGE),
+      ).resolves.toMatchObject({ guardianFaceMode: 'bestshot' });
+    });
+
+    it('la falta de permiso (403) se responde antes que el interruptor apagado (409)', async () => {
+      faceFlag = 'false';
+
+      await expect(
+        service.updateGuardianFace(CAM_A, 'shadow', WITHOUT_MANAGE),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('shadow con biometrics.manage se guarda', async () => {
+      const result = await service.updateGuardianFace(
+        CAM_A,
+        'shadow',
+        WITH_MANAGE,
+      );
+
+      expect(result.guardianFaceMode).toBe('shadow');
+    });
+
+    it('bajar de shadow a bestshot u off solo exige lo de siempre (sin biometrics.manage) y no toca los resultados guardados', async () => {
+      rows[0].guardianFaceMode = 'shadow';
+
+      await expect(
+        service.updateGuardianFace(CAM_A, 'bestshot', WITHOUT_MANAGE),
+      ).resolves.toMatchObject({ guardianFaceMode: 'bestshot' });
+      await expect(
+        service.updateGuardianFace(CAM_A, 'off', WITHOUT_MANAGE),
+      ).resolves.toMatchObject({ guardianFaceMode: 'off' });
+    });
+
     it('guarda el nivel en SU cámara y devuelve lo guardado', async () => {
       const result = await service.updateGuardianFace(CAM_A, 'bestshot');
 

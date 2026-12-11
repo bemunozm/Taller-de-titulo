@@ -75,6 +75,7 @@ export const EMITTED_AUDIT_ACTIONS: readonly AuditAction[] = [
   AuditAction.FACE_ENROLL,
   AuditAction.FACE_DELETE,
   AuditAction.FACE_ENROLL_REJECTED_BURST,
+  AuditAction.FACE_IDENTIFICATION_REVIEW,
 ];
 
 /** Módulos con al menos un emisor (`MEDIAMTX` no tiene). */
@@ -127,6 +128,7 @@ export const AUDIT_ENTITY_TYPES: readonly string[] = [
   'PushDevice',
   'BiometricConsent',
   'FaceEnrollment',
+  'FaceIdentification',
 ];
 
 export interface AuditCatalog {

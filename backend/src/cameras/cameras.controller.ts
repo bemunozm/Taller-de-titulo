@@ -540,7 +540,7 @@ export class CamerasController {
   @ApiOperation({
     summary: 'Fijar el nivel del módulo de rostro del Guardián',
     description:
-      '"off" apaga el rostro; "bestshot" hace que el worker adjunte al paso peatonal la mejor foto del rostro de cada persona seguida (no identifica a nadie ni calcula vectores). El worker lo recoge por pull, sin reiniciar. Requiere "cameras.enable-ia" (como los demás interruptores de análisis).',
+      '"off" apaga el rostro; "bestshot" hace que el worker adjunte al paso peatonal la mejor foto del rostro de cada persona seguida (no identifica a nadie ni calcula vectores); "shadow" además compara a quien cruza con los rostros registrados y guarda el resultado, que solo ve la revisión de la administración (no abre ni decide nada). El worker lo recoge por pull, sin reiniciar. Requiere "cameras.enable-ia" (como los demás interruptores de análisis); "shadow" exige además "biometrics.manage" (403 si falta) y que el reconocimiento facial esté encendido en el sistema (FACE_ENROLLMENT_ENABLED; 409 si está apagado). Bajar de "shadow" no borra los resultados ya guardados.',
   })
   @ApiParam({ name: 'id', description: 'ID único de la cámara' })
   @ApiBody({ type: UpdateGuardianFaceDto })
@@ -555,13 +555,14 @@ export class CamerasController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateGuardianFaceDto,
     @Req() request: AuditCaptureRequest,
+    @CurrentActor() actor: TenantActor,
   ) {
     await captureOldValue(
       request,
       () => this.camerasService.findOne(id),
       cameraGuardianFaceAuditSnapshot,
     );
-    return this.camerasService.updateGuardianFace(id, dto.faceMode);
+    return this.camerasService.updateGuardianFace(id, dto.faceMode, actor);
   }
 
   @Get(':id/lpr-settings')

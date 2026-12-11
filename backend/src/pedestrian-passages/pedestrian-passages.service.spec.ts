@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-assignment -- matchers asimétricos de Jest (`expect.stringMatching`) son `any` */
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- matchers asimétricos de Jest (`expect.stringMatching`) son `any` */
 import {
   BadRequestException,
   ForbiddenException,
@@ -6,7 +6,9 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { MODULE_METADATA } from '@nestjs/common/constants';
+import type { ConfigService } from '@nestjs/config';
 import type { Repository } from 'typeorm';
+import type { FaceIdentificationRecorder } from '../biometrics/face-identification.recorder';
 import type { Camera } from '../cameras/entities/camera.entity';
 import type { TenantActor } from '../common/tenant/tenant-actor';
 import {
@@ -27,6 +29,7 @@ const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
 const CAM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const CAM_A2 = 'a2a2a2a2-a2a2-4a2a-8a2a-a2a2a2a2a2a2';
+const CAM_SHADOW = 'dddddddd-cccc-4ccc-8ccc-cccccccccccc';
 const CAM_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const PASSAGE_1 = 'dddddddd-0000-4000-8000-000000000001';
 const PASSAGE_2 = 'dddddddd-0000-4000-8000-000000000002';
@@ -102,6 +105,13 @@ const CAMERAS: Partial<Camera>[] = [
     organizationId: ORG_A,
     guardianFaceMode: 'off',
   },
+  {
+    id: CAM_SHADOW,
+    name: 'Acceso sombra',
+    mountPath: 'acceso-sombra',
+    organizationId: ORG_A,
+    guardianFaceMode: 'shadow',
+  },
   { id: CAM_B, name: 'Portón B', mountPath: 'porton-b', organizationId: ORG_B },
   { id: 'legacy', name: 'Legacy', mountPath: 'legacy', organizationId: null },
 ];
@@ -117,6 +127,7 @@ function actor(overrides: Partial<TenantActor> = {}): TenantActor {
   };
 }
 
+const recorder = { record: jest.fn().mockResolvedValue(true) };
 const RESIDENT = actor({ permissionNames: new Set(['detections.read']) });
 const SUPER_ADMIN = actor({ organizationId: null, isSuperAdmin: true });
 
@@ -135,6 +146,10 @@ describe('PedestrianPassagesService', () => {
   let passages: ReturnType<typeof createPassagesRepositoryDouble>;
   let cameras: ReturnType<typeof createCamerasRepositoryDouble>;
   let service: PedestrianPassagesService;
+  let faceFlag: string | undefined;
+  const config = {
+    get: () => faceFlag,
+  } as unknown as ConfigService;
   const storeImage = jest.fn();
   const resolveImage = jest.fn();
   const storeImageInBackground = jest.fn();
@@ -163,6 +178,7 @@ describe('PedestrianPassagesService', () => {
     jest.spyOn(Logger.prototype, 'debug').mockImplementation(() => undefined);
     passages = createPassagesRepositoryDouble(ROWS);
     cameras = createCamerasRepositoryDouble(CAMERAS);
+    faceFlag = 'true';
     service = new PedestrianPassagesService(
       passages as unknown as Repository<PedestrianPassage>,
       cameras as unknown as Repository<Camera>,
@@ -171,6 +187,8 @@ describe('PedestrianPassagesService', () => {
         storeImageInBackground,
         resolveImage,
       } as unknown as MediaService,
+      recorder as unknown as FaceIdentificationRecorder,
+      config,
     );
   });
 
@@ -277,6 +295,8 @@ describe('PedestrianPassagesService', () => {
         passages as unknown as Repository<PedestrianPassage>,
         cameras as unknown as Repository<Camera>,
         real,
+        recorder as unknown as FaceIdentificationRecorder,
+        config,
       );
 
       const { id } = await slow.createPassage(
@@ -445,7 +465,7 @@ describe('PedestrianPassagesService', () => {
   });
 
   describe('NO es el canal de anomalías: sin IA, sin WebSocket, sin notificaciones', () => {
-    it('el servicio solo depende de los dos repositorios y del almacenamiento de imágenes (ni visión/IA ni gateway)', () => {
+    it('el servicio solo depende de los dos repositorios, del almacenamiento de imágenes y del guardado de la identidad en sombra (ni visión/IA ni gateway)', () => {
       const params = Reflect.getMetadata(
         'design:paramtypes',
         PedestrianPassagesService,
@@ -455,6 +475,8 @@ describe('PedestrianPassagesService', () => {
         'Repository',
         'Repository',
         'MediaService',
+        'FaceIdentificationRecorder',
+        'ConfigService',
       ]);
     });
 
@@ -476,6 +498,260 @@ describe('PedestrianPassagesService', () => {
       expect(providers.map((provider) => provider.name)).toEqual([
         'PedestrianPassagesService',
       ]);
+    });
+  });
+
+  describe('identificación facial en sombra (identity)', () => {
+    const U1 = '7c9e6679-7425-40de-944b-e07fc1f90ae7';
+    const U2 = '8d1f7780-8536-41ef-955c-f18ad2a01bf8';
+    const identity = (
+      overrides: Record<string, unknown> = {},
+    ): CreatePedestrianPassageDto['identity'] => ({
+      userId: U1,
+      candidateUserId: U1,
+      score: 0.62,
+      margin: 0.2,
+      votes: 5,
+      frames: 7,
+      reason: 'identified',
+      model: 'face-model',
+      galleryVersion: 'v1',
+      threshold: 0.4,
+      minMargin: 0.05,
+      ...overrides,
+    });
+
+    beforeEach(() => {
+      recorder.record.mockClear();
+      recorder.record.mockResolvedValue(true);
+    });
+
+    it('con la cámara en shadow guarda la identidad DESPUÉS del paso y con su id', async () => {
+      const result = await service.createPassage(
+        dto({ cameraId: CAM_SHADOW, identity: identity() }),
+        ORG_A,
+      );
+
+      expect(result).toEqual({ id: expect.any(String) });
+      expect(recorder.record).toHaveBeenCalledTimes(1);
+      const [org, passageId, cameraId, stored] = recorder.record.mock
+        .calls[0] as [string, string, string, Record<string, unknown>];
+      expect(org).toBe(ORG_A);
+      expect(passageId).toBe(result.id);
+      expect(cameraId).toBe(CAM_SHADOW);
+      expect(stored).toMatchObject({
+        userId: U1,
+        score: 0.62,
+        reason: 'identified',
+      });
+      expect(stored).not.toHaveProperty('candidateUserId');
+    });
+
+    it.each(['off', 'bestshot'])(
+      'con la cámara en %s la identidad se descarta en silencio y el paso se registra igual',
+      async (_mode) => {
+        const cameraId = _mode === 'off' ? CAM_A2 : CAM_A;
+
+        const result = await service.createPassage(
+          dto({ cameraId, identity: identity() }),
+          ORG_A,
+        );
+
+        expect(result.id).toBeDefined();
+        expect(recorder.record).not.toHaveBeenCalled();
+      },
+    );
+
+    it('en una cámara que no es shadow no se valida la coherencia (no rompe un worker desfasado)', async () => {
+      await expect(
+        service.createPassage(
+          dto({
+            cameraId: CAM_A,
+            identity: identity({ reason: 'low_score' }),
+          }),
+          ORG_A,
+        ),
+      ).resolves.toBeDefined();
+    });
+
+    it.each([
+      ['userId con un motivo que no es identified', { reason: 'low_score' }],
+      ['identified con candidato distinto', { candidateUserId: U2 }],
+      ['identified sin userId', { userId: null, candidateUserId: null }],
+    ])(
+      'incoherencia (%s): 400 y NO se guarda ni el paso',
+      async (_n, patch) => {
+        const before = passages.save.mock.calls.length;
+
+        await expect(
+          service.createPassage(
+            dto({ cameraId: CAM_SHADOW, identity: identity(patch) }),
+            ORG_A,
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+
+        expect(passages.save.mock.calls.length).toBe(before);
+        expect(recorder.record).not.toHaveBeenCalled();
+      },
+    );
+
+    it('con FACE_ENROLLMENT_ENABLED apagado la identidad NO se guarda aunque la cámara esté en shadow; el paso sí', async () => {
+      faceFlag = 'false';
+
+      const result = await service.createPassage(
+        dto({ cameraId: CAM_SHADOW, identity: identity() }),
+        ORG_A,
+      );
+
+      expect(result.id).toBeDefined();
+      expect(recorder.record).not.toHaveBeenCalled();
+    });
+
+    it('con el interruptor apagado tampoco se valida la coherencia (se descarta en silencio)', async () => {
+      faceFlag = undefined;
+
+      await expect(
+        service.createPassage(
+          dto({
+            cameraId: CAM_SHADOW,
+            identity: identity({ reason: 'low_score' }),
+          }),
+          ORG_A,
+        ),
+      ).resolves.toBeDefined();
+      expect(recorder.record).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['score bajo el umbral', { score: 0.3 }],
+      ['margin bajo el mínimo', { margin: 0.01 }],
+      ['score nulo', { score: null }],
+      ['margin nulo', { margin: null }],
+      ['votes 0', { votes: 0 }],
+      ['votes mayor que frames', { votes: 8, frames: 7 }],
+      ['sin mayoría estricta (votes*2 = frames)', { votes: 3, frames: 6 }],
+    ])(
+      'identified incoherente (%s): 400 y no se guarda ni el paso',
+      async (_n, patch) => {
+        const before = passages.save.mock.calls.length;
+
+        await expect(
+          service.createPassage(
+            dto({ cameraId: CAM_SHADOW, identity: identity(patch) }),
+            ORG_A,
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+
+        expect(passages.save.mock.calls.length).toBe(before);
+        expect(recorder.record).not.toHaveBeenCalled();
+      },
+    );
+
+    it('el redondeo a 4 decimales del worker se tolera (score 0.39996 con umbral 0.4)', async () => {
+      await expect(
+        service.createPassage(
+          dto({
+            cameraId: CAM_SHADOW,
+            identity: identity({ score: 0.39996, margin: 0.04996 }),
+          }),
+          ORG_A,
+        ),
+      ).resolves.toBeDefined();
+    });
+
+    it('un candidateUserId con otro motivo se DESCARTA (sin 400): no llega al guardado', async () => {
+      await service.createPassage(
+        dto({
+          cameraId: CAM_SHADOW,
+          identity: identity({
+            userId: null,
+            candidateUserId: U2,
+            reason: 'low_score',
+            score: 0.3,
+          }),
+        }),
+        ORG_A,
+      );
+
+      const stored = recorder.record.mock.calls[0][3] as Record<
+        string,
+        unknown
+      >;
+      expect(stored).toMatchObject({
+        userId: null,
+        score: 0.3,
+        reason: 'low_score',
+      });
+      expect(JSON.stringify(stored)).not.toContain(U2);
+    });
+
+    it('si guardar la identidad falla, el paso queda registrado igual', async () => {
+      recorder.record.mockResolvedValue(false);
+
+      await expect(
+        service.createPassage(
+          dto({ cameraId: CAM_SHADOW, identity: identity() }),
+          ORG_A,
+        ),
+      ).resolves.toEqual({ id: expect.any(String) });
+    });
+
+    it('sin identity en una cámara shadow: solo el paso', async () => {
+      await service.createPassage(dto({ cameraId: CAM_SHADOW }), ORG_A);
+
+      expect(recorder.record).not.toHaveBeenCalled();
+    });
+
+    it('shadow también adjunta el recorte del rostro (captura rostro)', async () => {
+      const FACE_JPEG = '/9j/BBBB';
+      await service.createPassage(
+        dto({
+          cameraId: CAM_SHADOW,
+          face_jpeg_b64: FACE_JPEG,
+          face_quality: 0.5,
+        }),
+        ORG_A,
+      );
+
+      const created = passages.create.mock.calls.at(-1)?.[0] as {
+        faceKey: string | null;
+      };
+      expect(created.faceKey).toMatch(/-face[.]jpg$/);
+    });
+  });
+
+  describe('las lecturas del paso NO exponen la identificación en sombra', () => {
+    const ALLOWED_KEYS = [
+      'cameraId',
+      'cameraName',
+      'crossedAt',
+      'direction',
+      'faceQuality',
+      'hasFace',
+      'hasSnapshot',
+      'id',
+    ];
+
+    it('listado y detalle traen exactamente las claves de siempre (ni la persona, ni un puntaje, ni un booleano de identidad)', async () => {
+      const page = await service.findAllForActor(actor());
+      const detail = await service.findOneForActor(PASSAGE_1, actor());
+
+      for (const item of [...page.items, detail]) {
+        expect(Object.keys(item).sort()).toEqual(ALLOWED_KEYS);
+      }
+      const serialized = JSON.stringify([page, detail]);
+      expect(serialized).not.toMatch(
+        /identity|identif|matched|candidate|score|margin|galleryVersion|reviewOutcome/i,
+      );
+    });
+
+    it('las estadísticas son solo { entries, exits }', async () => {
+      const stats = await service.statsForActor(actor(), {
+        from: '2026-12-04T00:00:00.000Z',
+        to: '2026-12-05T00:00:00.000Z',
+      });
+
+      expect(Object.keys(stats).sort()).toEqual(['entries', 'exits']);
     });
   });
 

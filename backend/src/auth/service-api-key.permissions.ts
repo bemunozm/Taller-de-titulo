@@ -15,16 +15,46 @@ export const LPR_SERVICE_ACTION = 'lpr';
 /** Recurso cuyo único valor es el `organizationId` (condominio) de la key. */
 export const SERVICE_KEY_ORG_RESOURCE = 'org';
 
+/**
+ * Permiso OPCIONAL y propio para bajar la galería de vectores de rostro
+ * (`GET /workers/face-gallery`). Una key sin él sirve para todo lo demás pero
+ * recibe 403 en la galería. Solo el super-administrador puede emitir una key
+ * con este permiso.
+ */
+export const FACE_SERVICE_KEY_RESOURCE = 'face';
+export const FACE_GALLERY_ACTION = 'gallery';
+
 export type ServiceKeyPermissions = Record<string, string[]>;
+
+export interface ServiceKeyPermissionOptions {
+  /** Incluye `face:['gallery']` (la key puede bajar la galería de rostros). */
+  faceGallery?: boolean;
+}
 
 /** Permisos con los que el backend emite una key del LPR para `organizationId`. */
 export function buildServiceKeyPermissions(
   organizationId: string,
+  options: ServiceKeyPermissionOptions = {},
 ): ServiceKeyPermissions {
-  return {
+  const permissions: ServiceKeyPermissions = {
     [SERVICE_KEY_RESOURCE]: [LPR_SERVICE_ACTION],
     [SERVICE_KEY_ORG_RESOURCE]: [organizationId],
   };
+  if (options.faceGallery === true) {
+    permissions[FACE_SERVICE_KEY_RESOURCE] = [FACE_GALLERY_ACTION];
+  }
+  return permissions;
+}
+
+/** ¿La key verificada trae el permiso propio de la galería de rostros? */
+export function serviceKeyCanReadFaceGallery(permissions: unknown): boolean {
+  if (typeof permissions !== 'object' || permissions === null) {
+    return false;
+  }
+  const face = (permissions as Record<string, unknown>)[
+    FACE_SERVICE_KEY_RESOURCE
+  ];
+  return Array.isArray(face) && face.includes(FACE_GALLERY_ACTION);
 }
 
 /** Permisos que exige `ServiceApiKeyGuard` al verificar (`verifyApiKey`). */

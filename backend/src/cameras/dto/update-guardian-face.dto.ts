@@ -15,7 +15,7 @@ export class UpdateGuardianFaceDto {
   @ApiProperty({
     enum: GUARDIAN_FACE_MODES,
     description:
-      'Nivel del modulo de rostro: off (sin rostro) o bestshot (mejor foto del rostro adjunta al paso peatonal; no identifica a nadie)',
+      'Nivel del modulo de rostro: off (sin rostro), bestshot (mejor foto del rostro adjunta al paso peatonal; no identifica a nadie) o shadow (ademas compara contra los rostros registrados, en sombra; exige biometrics.manage)',
     example: 'bestshot',
   })
   @IsIn(GUARDIAN_FACE_MODES, {

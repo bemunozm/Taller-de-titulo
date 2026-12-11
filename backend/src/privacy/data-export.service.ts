@@ -8,7 +8,7 @@ import { Visit } from '../visits/entities/visit.entity';
 import { requiredString, rowsOf } from './sql-rows';
 
 /** Versión del formato del archivo (cambia si cambia la forma). */
-export const DATA_EXPORT_FORMAT_VERSION = 5;
+export const DATA_EXPORT_FORMAT_VERSION = 6;
 
 /**
  * Archivo que entrega `GET /auth/me/data-export` (Fase 4 · P7.R, Ley 21.719
@@ -59,6 +59,18 @@ export interface ExportedBiometrics {
     pose: string;
     createdAt: string;
     quality: number;
+  }>;
+  /**
+   * Pasos peatonales en que el sistema identificó a la persona o un
+   * administrador la confirmó (identificación en sombra). Solo sus propios
+   * cruces: fecha, cámara y resultado; sin datos de terceros, puntajes ni
+   * imágenes.
+   */
+  faceIdentifications: Array<{
+    crossedAt: string;
+    cameraName: string | null;
+    identifiedBySystem: boolean;
+    confirmedByAdministrator: boolean;
   }>;
 }
 
@@ -232,21 +244,34 @@ export class DataExportService {
 
   /** Consentimientos y poses activas: lista blanca de columnas (sin `embedding` ni `photoKey`). */
   private async findBiometrics(userId: string): Promise<ExportedBiometrics> {
-    const [consents, enrollments] = await Promise.all<unknown>([
-      this.dataSource.query(
-        `SELECT "textVersion", "grantedAt", "revokedAt", "revokeReason",
+    const [consents, enrollments, identifications] = await Promise.all<unknown>(
+      [
+        this.dataSource.query(
+          `SELECT "textVersion", "grantedAt", "revokedAt", "revokeReason",
                 "ageAtGrant", "adultDeclared", "ip", "userAgent"
            FROM "biometric_consents" WHERE "userId" = $1
           ORDER BY "grantedAt" DESC, "id" DESC`,
-        [userId],
-      ),
-      this.dataSource.query(
-        `SELECT "pose", "createdAt", "quality"
+          [userId],
+        ),
+        this.dataSource.query(
+          `SELECT "pose", "createdAt", "quality"
            FROM "face_enrollments" WHERE "userId" = $1 AND "deletedAt" IS NULL
           ORDER BY "createdAt", "id"`,
-        [userId],
-      ),
-    ]);
+          [userId],
+        ),
+        this.dataSource.query(
+          `SELECT p."crossedAt", cam."name" AS "cameraName",
+                (f."matchedUserId" = $1) AS "identified",
+                (f."confirmedUserId" = $1) AS "confirmed"
+           FROM "face_identifications" f
+           JOIN "pedestrian_passages" p ON p."id" = f."passageId"
+           LEFT JOIN "camera" cam ON cam."id" = f."cameraId"
+          WHERE f."matchedUserId" = $1 OR f."confirmedUserId" = $1
+          ORDER BY p."crossedAt" DESC, f."id" DESC`,
+          [userId],
+        ),
+      ],
+    );
     return {
       consents: rowsOf(consents).map((row) => ({
         textVersion: requiredString(row.textVersion, 'textVersion'),
@@ -263,6 +288,12 @@ export class DataExportService {
         pose: requiredString(row.pose, 'pose'),
         createdAt: isoRequired(row.createdAt as Date),
         quality: Number(row.quality),
+      })),
+      faceIdentifications: rowsOf(identifications).map((row) => ({
+        crossedAt: isoRequired(row.crossedAt as Date),
+        cameraName: typeof row.cameraName === 'string' ? row.cameraName : null,
+        identifiedBySystem: row.identified === true,
+        confirmedByAdministrator: row.confirmed === true,
       })),
     };
   }

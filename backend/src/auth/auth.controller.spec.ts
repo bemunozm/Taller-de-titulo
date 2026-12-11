@@ -34,6 +34,7 @@ describe('AuthController', () => {
   const updateCurrentUserPassword = jest.fn();
   const checkPassword = jest.fn();
   const revokeServiceApiKey = jest.fn();
+  const createServiceApiKey = jest.fn();
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -51,6 +52,7 @@ describe('AuthController', () => {
             updateCurrentUserPassword,
             checkPassword,
             revokeServiceApiKey,
+            createServiceApiKey,
           },
         },
         // Fase 4 · P7.R: `GET /auth/me/data-export` (privacy/data-export.http.spec.ts).
@@ -276,6 +278,30 @@ describe('AuthController', () => {
         }),
       );
     });
+  });
+
+  describe('createServiceApiKey: auditoría de emisión', () => {
+    const admin = { id: 'root-1', roles: [] } as unknown as User;
+
+    it.each([true, false])(
+      'deja en la auditoría de emisión si la llave incluye la galería de rostros (%s) sin tocar la respuesta',
+      async (faceGallery) => {
+        const created = { id: 'key-1', key: 'plain', faceGallery };
+        createServiceApiKey.mockResolvedValue(created);
+        const req: { user: User; auditNewValue?: unknown } = { user: admin };
+
+        const result = await controller.createServiceApiKey(
+          req as unknown as Parameters<
+            AuthController['createServiceApiKey']
+          >[0],
+          { name: 'LPR', faceGallery },
+        );
+
+        expect(result).toBe(created);
+        expect(req.auditNewValue).toEqual({ faceGallery });
+        expect(JSON.stringify(req.auditNewValue)).not.toContain('plain');
+      },
+    );
   });
 
   describe('revokeServiceApiKey', () => {
