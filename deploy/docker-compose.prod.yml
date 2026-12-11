@@ -89,6 +89,17 @@ services:
       MEDIAMTX_CONTROL_URL: http://mediamtx:9997
       MEDIAMTX_AUTH_SECRET: ${MEDIAMTX_AUTH_SECRET:?MEDIAMTX_AUTH_SECRET is required}
       MEDIAMTX_AUTH_ALLOWED_IPS: 172.30.0.10
+      # Vision workers (lpr) read the cameras from this MediaMTX over RTSP (each camera
+      # crosses the internet once) instead of pulling from the relay. Off by default.
+      # On: MEDIAMTX_VISION_SECRET is mandatory (>= 32 chars, different from
+      # MEDIAMTX_AUTH_SECRET) and the backend gives the workers rtsp://vigilia-vision:...
+      # URLs. Procedure and rollback: deploy/README.md.
+      WORKERS_READ_FROM_MEDIAMTX: ${WORKERS_READ_FROM_MEDIAMTX:-false}
+      MEDIAMTX_VISION_SECRET: ${MEDIAMTX_VISION_SECRET:-}
+      MEDIAMTX_RTSP_URL: rtsp://mediamtx:8554
+      # The hook only accepts the vision reader from the lpr container's fixed IP (below);
+      # it must not be MediaMTX's own IP (172.30.0.10) or loopback.
+      MEDIAMTX_VISION_ALLOWED_IPS: 172.30.0.20
       CAMERAS_REGISTER_IN_MEDIAMTX: "true"
       # LPR / Guardian manager
       WORKER_MANAGER_URL: http://lpr:8000
@@ -138,8 +149,8 @@ services:
     mem_limit: 256m
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
-    # WebRTC media (ICE-UDP). Signaling (8889) and the Control API (9997) stay
-    # on the private network; the backend is the only client.
+    # WebRTC media (ICE-UDP). Signaling (8889), the Control API (9997) and RTSP
+    # (8554, vision workers only) stay on the private network: do NOT publish them.
     ports:
       - "8189:8189/udp"
     networks:
@@ -166,6 +177,10 @@ services:
         condition: service_healthy
     environment:
       WORKER_BACKEND_URL: http://backend:3000/api/v1
+      # Informational only (lpr does not read it): it is here so that flipping the switch
+      # changes this service's config, which makes compose recreate the container and the
+      # workers reconcile with the new URLs from the backend at startup.
+      WORKERS_READ_FROM_MEDIAMTX: ${WORKERS_READ_FROM_MEDIAMTX:-false}
       WORKER_MANAGER_SECRET: ${WORKER_MANAGER_SECRET:?WORKER_MANAGER_SECRET is required}
       WORKER_MANAGER_HOST: 0.0.0.0
       WORKER_MANAGER_PORT: "8000"
@@ -243,7 +258,9 @@ services:
       # an image with new weights simply exports what is missing.
       - lpr-model-cache:/opt/vigilia/cache/vigilia-lpr/models
     networks:
-      - vigilia
+      vigilia:
+        # Fixed: the backend's MEDIAMTX_VISION_ALLOWED_IPS trusts RTSP reads only from here.
+        ipv4_address: 172.30.0.20
     logging: *default-logging
 
 networks:

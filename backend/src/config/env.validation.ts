@@ -70,6 +70,22 @@ const strongSecret = realSecret.refine((value) => value.length >= 32, {
     'debe tener al menos 32 caracteres (genera uno con `openssl rand -base64 32`)',
 });
 
+/**
+ * Secreto del usuario `vigilia-vision`: viaja en el userinfo de una URL RTSP que
+ * libavformat (ffmpeg, PyAV, OpenCV) interpreta distinto de `new URL` con
+ * caracteres especiales (medido contra MediaMTX v1.15.2: toda lectura daba 401).
+ * Solo `[A-Za-z0-9_-]`, 32 o más: cubre `openssl rand -hex 32` y base64url.
+ */
+const urlSafeSecret = realSecret
+  .refine((value) => /^[A-Za-z0-9_-]+$/.test(value), {
+    message:
+      'solo puede tener letras, números, "_" y "-" (va dentro de una URL RTSP y otros caracteres no llegan intactos a MediaMTX); genera una con `openssl rand -hex 32`',
+  })
+  .refine((value) => value.length >= 32, {
+    message:
+      'debe tener al menos 32 caracteres (genera una con `openssl rand -hex 32`)',
+  });
+
 /** Variable opcional: un valor vacío o solo espacios cuenta como ausente. */
 function optionalNonBlank<T extends z.ZodType>(schema: T) {
   return z.preprocess(
@@ -512,8 +528,17 @@ export function normalizeIp(raw: string): string | null {
     return value;
   }
   if (family === 6) {
-    // El parser de URL comprime la IPv6 a su forma canónica.
-    return new URL(`http://[${value}]`).hostname.slice(1, -1);
+    // Una IPv6 con zona (`fe80::1%eth0`) no es una IP comparable (y `isIP` la
+    // acepta pero `new URL` lanza): no se reconoce como IP.
+    if (value.includes('%')) {
+      return null;
+    }
+    try {
+      // El parser de URL comprime la IPv6 a su forma canónica.
+      return new URL(`http://[${value}]`).hostname.slice(1, -1);
+    } catch {
+      return null;
+    }
   }
   return null;
 }
@@ -623,6 +648,24 @@ export function parseMediamtxAuthAllowedIps(
 }
 
 /**
+ * Interpreta MEDIAMTX_VISION_ALLOWED_IPS: IPs desde las que MediaMTX informa
+ * una lectura RTSP del lector de visión (la del contenedor lpr). Ausente o
+ * vacía -> loopback (desarrollo). Inválida lanza (fail-closed).
+ */
+export function parseMediamtxVisionAllowedIps(
+  raw: string | undefined,
+): ReadonlySet<string> {
+  const value = raw?.trim() ?? '';
+  const entries =
+    value === '' ? [...DEFAULT_MEDIAMTX_AUTH_ALLOWED_IPS] : listEntries(value);
+  const normalized = entries.map((entry) => normalizeIp(entry));
+  if (normalized.length === 0 || normalized.some((ip) => ip === null)) {
+    throw new Error(`MEDIAMTX_VISION_ALLOWED_IPS: ${IP_LIST_MESSAGE}`);
+  }
+  return new Set(normalized as string[]);
+}
+
+/**
  * OPENAI_API_BASE_URL (Fase 4 · P8): origen de la API de OpenAI para las
  * llamadas HTTP directas del backend (hoy, el token efímero de voz Realtime de
  * `RealtimeVoiceTokenService`). Default: la API oficial. Los e2e la apuntan a
@@ -689,6 +732,41 @@ export function parseOpenAiApiBaseUrl(raw: string | undefined): string {
   const url = new URL(value);
   return `${url.origin}${url.pathname}`.replace(/\/+$/, '');
 }
+
+/**
+ * `rtsp://host[:puerto]` (una barra final se tolera): sin credenciales, ruta,
+ * query ni fragmento. El backend le agrega `vigilia-vision:<secreto>@` y el
+ * mount para armar la URL de los workers (ver `worker-stream-url.ts`).
+ */
+const rtspBaseUrl = (name: string) =>
+  z
+    .string({ error: REQUIRED.message })
+    .trim()
+    .min(1, REQUIRED)
+    .refine(
+      (value) => {
+        if (/[\s?#@]/.test(value)) {
+          return false;
+        }
+        try {
+          const url = new URL(value);
+          return (
+            url.protocol === 'rtsp:' &&
+            url.hostname.length > 0 &&
+            url.username === '' &&
+            url.password === '' &&
+            (url.pathname === '' || url.pathname === '/') &&
+            url.search === '' &&
+            url.hash === ''
+          );
+        } catch {
+          return false;
+        }
+      },
+      {
+        message: `${name} debe ser rtsp://host[:puerto] (sin credenciales ni ruta)`,
+      },
+    );
 
 const httpUrl = (name: string) =>
   z
@@ -944,9 +1022,20 @@ const envFieldsSchema = z.object({
   MEDIAMTX_URL: optionalNonBlank(httpUrl('MEDIAMTX_URL')),
   CAMERAS_REGISTER_IN_MEDIAMTX: optionalNonBlank(z.string().trim()),
   MEDIAMTX_AUTH_SECRET: optionalNonBlank(strongSecret),
+  // Los workers de visión (lpr) leen del MediaMTX central en vez de la
+  // Raspberry: cada cámara cruza internet UNA vez. Apagado por defecto.
+  // MEDIAMTX_VISION_SECRET: contraseña del usuario `vigilia-vision` (solo lee
+  // por RTSP; distinta de MEDIAMTX_AUTH_SECRET). MEDIAMTX_RTSP_URL: dónde
+  // llegan los workers al MediaMTX (red interna; en prod rtsp://mediamtx:8554).
+  WORKERS_READ_FROM_MEDIAMTX: optionalNonBlank(booleanString),
+  MEDIAMTX_VISION_SECRET: optionalNonBlank(urlSafeSecret),
+  MEDIAMTX_RTSP_URL: optionalNonBlank(rtspBaseUrl('MEDIAMTX_RTSP_URL')),
   // IPs desde las que MediaMTX llama al endpoint interno de auth (default
   // loopback). Lista separada por comas.
   MEDIAMTX_AUTH_ALLOWED_IPS: optionalNonBlank(ipList),
+  // IPs de los lectores de visión (contenedor lpr) que el hook acepta para
+  // `vigilia-vision`. Default loopback (desarrollo).
+  MEDIAMTX_VISION_ALLOWED_IPS: optionalNonBlank(ipList),
 
   // Umbral del logger (Fase 4 · P7). El default por entorno lo resuelve
   // common/logging/log-levels.ts (P7.L).
@@ -1090,6 +1179,71 @@ export const envSchema = envFieldsSchema.superRefine((env, ctx) => {
       message:
         'es obligatoria cuando MEDIAMTX_URL está definida o CAMERAS_REGISTER_IN_MEDIAMTX=true (genera una con `openssl rand -base64 32`)',
     });
+  }
+  // Workers leyendo del MediaMTX central: sin su secreto los workers no
+  // podrían autenticarse (el hook niega) y el backend no debe caer a la URL de
+  // origen; y debe ser distinto del secreto del backend (si no, quien tenga la
+  // URL de un worker podría usar la Control API / WHEP).
+  if (env.WORKERS_READ_FROM_MEDIAMTX === 'true') {
+    // Sin el registro automático nadie crea los paths en MediaMTX (ni el
+    // `__sub`): los workers leerían paths inexistentes.
+    if (env.CAMERAS_REGISTER_IN_MEDIAMTX?.toLowerCase() !== 'true') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CAMERAS_REGISTER_IN_MEDIAMTX'],
+        message:
+          'debe ser "true" cuando WORKERS_READ_FROM_MEDIAMTX=true (si no, nadie registra en MediaMTX los paths que leen los workers)',
+      });
+    }
+    // Quién puede presentar las credenciales de visión: la IP del contenedor
+    // lpr, explícita. En producción no puede incluir loopback ni la IP de
+    // MediaMTX (MEDIAMTX_AUTH_ALLOWED_IPS): MediaMTX se leería a sí mismo
+    // (una cámara con origen en su propio RTSP) y reabriría la lectura cruzada.
+    if (env.MEDIAMTX_VISION_ALLOWED_IPS === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['MEDIAMTX_VISION_ALLOWED_IPS'],
+        message:
+          'es obligatoria cuando WORKERS_READ_FROM_MEDIAMTX=true (la IP del contenedor lpr en la red de MediaMTX, p. ej. 172.30.0.20)',
+      });
+    } else if (env.NODE_ENV === 'production') {
+      const visionIps = parseMediamtxVisionAllowedIps(
+        env.MEDIAMTX_VISION_ALLOWED_IPS,
+      );
+      const authIps = parseMediamtxAuthAllowedIps(
+        env.MEDIAMTX_AUTH_ALLOWED_IPS,
+      );
+      if ([...visionIps].some((ip) => isLoopbackHost(ip))) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['MEDIAMTX_VISION_ALLOWED_IPS'],
+          message:
+            'no puede incluir loopback en producción (usa la IP del contenedor lpr)',
+        });
+      }
+      if ([...visionIps].some((ip) => authIps.has(ip))) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['MEDIAMTX_VISION_ALLOWED_IPS'],
+          message:
+            'no puede incluir ninguna IP de MEDIAMTX_AUTH_ALLOWED_IPS (la de MediaMTX): se leería a sí mismo',
+        });
+      }
+    }
+    if (!env.MEDIAMTX_VISION_SECRET) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['MEDIAMTX_VISION_SECRET'],
+        message:
+          'es obligatoria cuando WORKERS_READ_FROM_MEDIAMTX=true (genera una con `openssl rand -hex 32`)',
+      });
+    } else if (env.MEDIAMTX_VISION_SECRET === env.MEDIAMTX_AUTH_SECRET) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['MEDIAMTX_VISION_SECRET'],
+        message: 'debe ser distinta de MEDIAMTX_AUTH_SECRET',
+      });
+    }
   }
   // Remitente de los correos: el default es una dirección de desarrollo que no
   // entrega nada; en producción debe ser la dirección verificada del dominio.

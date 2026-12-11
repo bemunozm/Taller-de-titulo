@@ -368,10 +368,12 @@ class LprWorker:
         None (y se corre el bucle de siempre, sin cambios)."""
         if not bool(getattr(settings, 'LPR_REST_MODE', False)):
             return None
-        url = derive_substream_url(getattr(self.cfg, 'rtsp_url', None))
+        # El sub-stream explicito (lo manda el backend cuando el worker lee del MediaMTX
+        # central, donde la URL ya no termina en "-hd") manda; si no viene, se deriva.
+        url = getattr(self.cfg, 'sub_rtsp_url', None) or derive_substream_url(getattr(self.cfg, 'rtsp_url', None))
         if url is None:
-            logging.warning('LPR_REST_MODE activo pero la URL no termina en "-hd": no hay sub-stream '
-                            'derivable, se usa el bucle de captura normal')
+            logging.warning('LPR_REST_MODE activo pero no hay sub-stream (ni explicito ni derivable de una URL '
+                            'que termine en "-hd"): se usa el bucle de captura normal')
             return None
         from lpr.utils.stream_reader import av_available
         if not av_available():

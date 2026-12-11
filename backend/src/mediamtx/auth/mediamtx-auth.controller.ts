@@ -33,6 +33,11 @@ import { MediamtxCallerGuard } from './mediamtx-caller.guard';
  *  2. rate limit `mediamtx-auth` por IP. Como va DESPUÉS, una petición de
  *     internet no consume el contador que usa MediaMTX.
  * Además, el reverse proxy no debería exponer `/api/v1/internal/`.
+ *
+ * Con `WORKERS_READ_FROM_MEDIAMTX` los workers lpr también leen por RTSP del
+ * MediaMTX: cada conexión genera DOS llamadas acá (el intento sin
+ * credenciales, que se niega sin ruido, y el real). Comparten el contador
+ * `mediamtx-auth` por IP con el forward WHEP.
  */
 @ApiExcludeController()
 @Controller('internal/mediamtx')
@@ -52,6 +57,13 @@ export class MediamtxAuthController {
     const decision = await this.mediamtxAuthService.authorize(body);
     if (decision.allowed) {
       return;
+    }
+    // El intento sin credenciales que MediaMTX hace antes de cada lectura RTSP
+    // (el desafío Basic) es normal: una por conexión. Se responde 401 sin
+    // log de advertencia (con N workers reconectando llenaría los logs y
+    // parecería un ataque).
+    if (decision.reason === 'no-credentials') {
+      throw new UnauthorizedException();
     }
     // Solo el motivo y la IP real de la conexión: nada del cuerpo (podría
     // traer el secreto o texto arbitrario).

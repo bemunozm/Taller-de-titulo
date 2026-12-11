@@ -315,6 +315,9 @@ describe('isAllowedMediamtxCaller', () => {
     ['0:0:0:0:0:0:0:1', true],
     ['10.0.0.5', false],
     ['::ffff:10.0.0.5', false],
+    // IPv6 con zona: no es comparable; se niega sin lanzar.
+    ['fe80::1%eth0', false],
+    ['::1%lo', false],
   ])('socket %s -> %s', (remoteAddress, expected) => {
     expect(
       isAllowedMediamtxCaller(

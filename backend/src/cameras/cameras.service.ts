@@ -32,7 +32,17 @@ import { Role } from 'src/roles/entities/role.entity';
 import { encryptString, decryptString } from 'src/utils/crypto.util';
 import { MediamtxService } from 'src/mediamtx/mediamtx.service';
 import { WorkerNotifierService } from 'src/workers/worker-notifier.service';
+import {
+  resolveWorkerStreamUrls,
+  type WorkerStreamUrls,
+} from 'src/workers/worker-stream-url';
+import { isWorkersReadFromMediamtxEnabled } from 'src/mediamtx/mediamtx-credentials';
 import { v4 as uuidv4 } from 'uuid';
+import { deriveSubstreamUrl, subMountOf } from './camera-sub-stream';
+import {
+  CAMERA_SOURCE_POINTS_AT_MEDIAMTX_MESSAGE,
+  pointsAtOwnMediamtx,
+} from './camera-source-url';
 import { MediaService } from '../storage/media.service';
 import { TenantContextService } from 'src/common/tenant/tenant-context.service';
 import { scopeWhere } from 'src/common/tenant/tenant-context.util';
@@ -153,6 +163,141 @@ export class CamerasService {
     } catch {
       // Sin detalle del error: podría incluir datos del payload cifrado.
       throw new InternalServerErrorException('Error al desencriptar sourceUrl');
+    }
+  }
+
+  /** Mount de la cámara en MediaMTX: `mountPath` o, sin él, su id. */
+  private mountOf(camera: Pick<Camera, 'id' | 'mountPath'>): string {
+    return camera.mountPath && camera.mountPath.length > 0
+      ? camera.mountPath
+      : camera.id;
+  }
+
+  /**
+   * URL(s) que ve un worker de visión de esta cámara (ver
+   * `resolveWorkerStreamUrls`). `withSubStream`: solo el LPR; el Guardián
+   * nunca recibe sub-stream. Lanza si falta `MEDIAMTX_VISION_SECRET` con el
+   * interruptor encendido (los llamadores ya lo capturan: nunca se cae a la
+   * URL de origen).
+   */
+  private workerStreamsOf(
+    camera: Pick<Camera, 'id' | 'mountPath'>,
+    sourceUrl: string | null,
+    withSubStream: boolean,
+  ): WorkerStreamUrls {
+    return resolveWorkerStreamUrls({
+      cameraId: camera.id,
+      sourceUrl,
+      mount: this.mountOf(camera),
+      withSubStream,
+    });
+  }
+
+  /** `registerCamera` del LPR con las URLs correctas (principal + sub opcional). */
+  private async registerLprWorker(
+    camera: Camera,
+    sourceUrl: string | null,
+  ): Promise<void> {
+    if (!this.workerNotifier) return;
+    const { rtspUrl, subRtspUrl } = this.workerStreamsOf(
+      camera,
+      sourceUrl,
+      true,
+    );
+    if (subRtspUrl) {
+      await this.workerNotifier.registerCamera(
+        camera.id,
+        rtspUrl,
+        camera.mountPath,
+        undefined,
+        subRtspUrl,
+      );
+      return;
+    }
+    await this.workerNotifier.registerCamera(
+      camera.id,
+      rtspUrl,
+      camera.mountPath,
+    );
+  }
+
+  /** `registerCamera` del Guardián (`<id>_guardia`, modo `guardia`, sin sub-stream). */
+  private async registerGuardianWorker(
+    camera: Camera,
+    sourceUrl: string | null,
+  ): Promise<void> {
+    if (!this.workerNotifier) return;
+    const { rtspUrl } = this.workerStreamsOf(camera, sourceUrl, false);
+    await this.workerNotifier.registerCamera(
+      `${camera.id}_guardia`,
+      rtspUrl,
+      camera.mountPath,
+      'guardia',
+    );
+  }
+
+  /**
+   * ¿Se manejan paths compañeros (sub-stream) en MediaMTX? Solo con
+   * `WORKERS_READ_FROM_MEDIAMTX` encendido y el registro automático activo.
+   */
+  private companionPathsEnabled(): boolean {
+    return (
+      isWorkersReadFromMediamtxEnabled() &&
+      (process.env.CAMERAS_REGISTER_IN_MEDIAMTX || '').toLowerCase() ===
+        'true' &&
+      this.mediamtxService !== undefined
+    );
+  }
+
+  /**
+   * Deja el path compañero (`<mount>__sub`) como corresponde: registrado si la
+   * cámara está ACTIVA, con LPR y su fuente tiene un sub-stream derivable;
+   * borrado si no. `previousMount`: el mount anterior si la cámara se renombró
+   * (su compañero viejo se borra). Best-effort: nunca lanza (un fallo se loguea
+   * redactado). Devuelve `false` solo si debía registrarlo y falló.
+   */
+  private async syncCompanionPath(
+    camera: Pick<Camera, 'id' | 'mountPath' | 'active' | 'enableLpr'>,
+    sourceUrl: string | null,
+    previousMount?: string,
+  ): Promise<boolean> {
+    if (!this.companionPathsEnabled() || !this.mediamtxService) return true;
+    const mount = this.mountOf(camera);
+    try {
+      if (previousMount !== undefined && previousMount !== mount) {
+        await this.mediamtxService.deregisterSource(subMountOf(previousMount));
+      }
+      const derived =
+        camera.active && camera.enableLpr
+          ? deriveSubstreamUrl(sourceUrl)
+          : null;
+      // Un origen guardado antes de esta regla que apunte al propio MediaMTX
+      // tampoco se registra como sub.
+      const subSource =
+        derived !== null && !pointsAtOwnMediamtx(derived) ? derived : null;
+      if (subSource === null) {
+        await this.mediamtxService.deregisterSource(subMountOf(mount));
+        return true;
+      }
+      await this.mediamtxService.registerSource(subMountOf(mount), subSource);
+      return true;
+    } catch (err) {
+      this.logger.warn(
+        `No se pudo dejar el path sub de la cámara ${camera.id} en MediaMTX: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+  }
+
+  /** Borra el path compañero de un mount (cámara desactivada o eliminada). Nunca lanza. */
+  private async removeCompanionPath(mount: string): Promise<void> {
+    if (!this.companionPathsEnabled() || !this.mediamtxService) return;
+    try {
+      await this.mediamtxService.deregisterSource(subMountOf(mount));
+    } catch (err) {
+      this.logger.warn(
+        `No se pudo borrar el path sub '${subMountOf(mount)}' en MediaMTX: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -281,6 +426,11 @@ export class CamerasService {
       const camera = this.cameraRepository.create(data);
       camera.organizationId = organizationId;
 
+      // Un origen que apunta al propio MediaMTX (con credenciales de visión)
+      // haría que MediaMTX se lea a sí mismo: se rechaza antes de guardar.
+      if (data.sourceUrl && pointsAtOwnMediamtx(data.sourceUrl)) {
+        throw new BadRequestException(CAMERA_SOURCE_POINTS_AT_MEDIAMTX_MESSAGE);
+      }
       // Si se proporcionó sourceUrl, encriptarla antes de guardar
       if (data.sourceUrl) {
         camera.encryptedSourceUrl = encryptString(data.sourceUrl);
@@ -330,6 +480,8 @@ export class CamerasService {
           await queryRunner.manager.save(savedTx);
           try {
             await queryRunner.commitTransaction();
+            // Path sub (solo con WORKERS_READ_FROM_MEDIAMTX): best-effort.
+            await this.syncCompanionPath(savedTx, decrypted);
             return savedTx;
           } catch (commitErr) {
             // El commit falló después de un registro exitoso: intentar limpiar desregistrando
@@ -358,31 +510,8 @@ export class CamerasService {
 
       // Comportamiento por defecto (no strict): guardar e intentar el registro de forma best-effort
       const saved = await this.cameraRepository.save(camera);
-      // notify worker manager if LPR or Guardian enabled
-      try {
-        if (this.workerNotifier) {
-          const decrypted = this.decryptSourceOf(saved);
-          if (saved.enableLpr) {
-            await this.workerNotifier.registerCamera(
-              saved.id,
-              decrypted || '',
-              saved.mountPath,
-            );
-          }
-          if (saved.enableGuardian) {
-            await this.workerNotifier.registerCamera(
-              `${saved.id}_guardia`,
-              decrypted || '',
-              saved.mountPath,
-              'guardia',
-            );
-          }
-        }
-      } catch (err) {
-        this.logger.warn(
-          `No se pudo notificar al worker manager tras crear cámara: ${err?.message || err}`,
-        );
-      }
+      // Primero MediaMTX y después los workers: con WORKERS_READ_FROM_MEDIAMTX
+      // el worker lee del path que se registra acá.
       if (registerEnabled && this.mediamtxService) {
         try {
           const mount =
@@ -395,6 +524,7 @@ export class CamerasService {
             // marcar flag persistente
             saved.registeredInMediamtx = true;
             await this.cameraRepository.save(saved);
+            await this.syncCompanionPath(saved, decrypted);
           }
         } catch (err) {
           this.logger.warn(
@@ -406,6 +536,22 @@ export class CamerasService {
             await this.cameraRepository.save(saved);
           } catch {}
         }
+      }
+      // notify worker manager if LPR or Guardian enabled
+      try {
+        if (this.workerNotifier) {
+          const decrypted = this.decryptSourceOf(saved);
+          if (saved.enableLpr) {
+            await this.registerLprWorker(saved, decrypted);
+          }
+          if (saved.enableGuardian) {
+            await this.registerGuardianWorker(saved, decrypted);
+          }
+        }
+      } catch (err) {
+        this.logger.warn(
+          `No se pudo notificar al worker manager tras crear cámara: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
 
       return saved;
@@ -625,6 +771,11 @@ export class CamerasService {
       Object.assign(camera, entityFields);
 
       if (data.sourceUrl) {
+        if (pointsAtOwnMediamtx(data.sourceUrl)) {
+          throw new BadRequestException(
+            CAMERA_SOURCE_POINTS_AT_MEDIAMTX_MESSAGE,
+          );
+        }
         // validar sourceUrl antes de guardar
         if (!this.isValidSourceUrl(data.sourceUrl)) {
           throw new BadRequestException(
@@ -739,6 +890,9 @@ export class CamerasService {
             }
             throw commitErr;
           }
+          // Path sub (solo con WORKERS_READ_FROM_MEDIAMTX): se deja como
+          // corresponde (renombrado, URL nueva, LPR on/off), best-effort.
+          await this.syncCompanionPath(savedTx, newDecrypted, oldMount);
           // Reactivada: los workers vuelven según los flags (también en modo
           // estricto; antes este camino no avisaba a ningún worker).
           if (reactivated) {
@@ -760,10 +914,6 @@ export class CamerasService {
 
       // Comportamiento por defecto (no strict): guardar e intentar registro/deregistro de forma best-effort
       const saved = await this.cameraRepository.save(camera);
-      await this.syncWorkersAfterUpdate(
-        saved,
-        Boolean(data.sourceUrl) && oldDecrypted !== data.sourceUrl,
-      );
       if (registerEnabled && this.mediamtxService) {
         try {
           const newMount =
@@ -793,12 +943,25 @@ export class CamerasService {
               await this.cameraRepository.save(saved);
             }
           }
+          // Path sub (solo con WORKERS_READ_FROM_MEDIAMTX): también cuando
+          // la cámara se queda sin fuente (se borra el compañero).
+          await this.syncCompanionPath(
+            saved,
+            decrypted,
+            willChangeMount ? oldMount : undefined,
+          );
         } catch (err) {
           this.logger.warn(
             `Fallo al registrar cámara actualizada en MediaMTX: ${err?.message || err}`,
           );
         }
       }
+      // Después de MediaMTX: con WORKERS_READ_FROM_MEDIAMTX el worker lee del
+      // path que se acaba de registrar.
+      await this.syncWorkersAfterUpdate(
+        saved,
+        Boolean(data.sourceUrl) && oldDecrypted !== data.sourceUrl,
+      );
 
       return saved;
     } catch (error) {
@@ -830,11 +993,7 @@ export class CamerasService {
         if (sourceChanged) {
           await this.workerNotifier.unregisterCamera(saved.id);
         }
-        await this.workerNotifier.registerCamera(
-          saved.id,
-          decrypted || '',
-          saved.mountPath,
-        );
+        await this.registerLprWorker(saved, decrypted);
       } else {
         await this.workerNotifier.unregisterCamera(saved.id);
       }
@@ -844,12 +1003,7 @@ export class CamerasService {
         if (sourceChanged) {
           await this.workerNotifier.unregisterCamera(`${saved.id}_guardia`);
         }
-        await this.workerNotifier.registerCamera(
-          `${saved.id}_guardia`,
-          decrypted || '',
-          saved.mountPath,
-          'guardia',
-        );
+        await this.registerGuardianWorker(saved, decrypted);
       } else {
         await this.workerNotifier.unregisterCamera(`${saved.id}_guardia`);
       }
@@ -887,6 +1041,7 @@ export class CamerasService {
           `Fallo al deregistrar el path '${oldMount}' en MediaMTX tras desactivar la cámara: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+      await this.removeCompanionPath(oldMount);
     }
     return saved;
   }
@@ -982,6 +1137,7 @@ export class CamerasService {
           await this.mediamtxService.deregisterSource(mount);
           await queryRunner.manager.delete(Camera, id);
           await queryRunner.commitTransaction();
+          await this.removeCompanionPath(mount);
           // notify worker manager to unregister LPR + Guardián (best-effort)
           await this.unregisterWorkersOf(id, 'tras delete (strict)');
           return { message: 'Cámara eliminada' };
@@ -1006,6 +1162,7 @@ export class CamerasService {
           );
           await this.mediamtxService.deregisterSource(mount);
           this.logger.log(`Path '${mount}' deregistrado en MediaMTX`);
+          await this.removeCompanionPath(mount);
         } catch (err) {
           this.logger.warn(
             `Fallo al deregistrar path '${mount}' en MediaMTX: ${err?.message || err}`,
@@ -1083,10 +1240,12 @@ export class CamerasService {
       await this.mediamtxService.registerSource(mount, decrypted);
       camera.registeredInMediamtx = true;
       await this.cameraRepository.save(camera);
+      // Path sub (solo con WORKERS_READ_FROM_MEDIAMTX) antes de avisar al LPR.
+      await this.syncCompanionPath(camera, decrypted);
       // if camera has LPR enabled, notify worker manager to (re)start analysis
       try {
         if (camera.enableLpr && this.workerNotifier) {
-          await this.workerNotifier.registerCamera(camera.id, decrypted, mount);
+          await this.registerLprWorker(camera, decrypted);
         }
       } catch (err) {
         this.logger.warn(
@@ -1216,6 +1375,34 @@ export class CamerasService {
     }
   }
 
+  /**
+   * Lo que el worker de visión (manager LPR, reconciliación de arranque) debe
+   * abrir para una cámara DEL CONDOMINIO de la service key: la URL de origen
+   * (interruptor apagado) o la del MediaMTX central (+ sub-stream del LPR si lo
+   * hay). Es la MISMA decisión que toma `registerCamera` hacia el manager
+   * (`resolveWorkerStreamUrls`): con `WORKERS_READ_FROM_MEDIAMTX` nunca
+   * devuelve la URL de origen. Otro condominio o inexistente: 404.
+   */
+  async getWorkerStreamsForOrganization(
+    cameraId: string,
+    organizationId: string,
+  ): Promise<{ sourceUrl: string | null; subSourceUrl?: string }> {
+    const camera = await this.resolveCameraByIdOrMount(cameraId);
+    if (!camera || camera.organizationId !== organizationId) {
+      throw new NotFoundException(`Cámara '${cameraId}' no encontrada`);
+    }
+    const source = this.decryptSourceOf(camera);
+    if (!source) return { sourceUrl: null };
+    const { rtspUrl, subRtspUrl } = this.workerStreamsOf(
+      camera,
+      source,
+      camera.enableLpr,
+    );
+    return subRtspUrl
+      ? { sourceUrl: rtspUrl, subSourceUrl: subRtspUrl }
+      : { sourceUrl: rtspUrl };
+  }
+
   /** Indica si la cámara (del condominio del actor) tiene un sourceUrl guardado (sin desencriptar) */
   async hasSource(cameraId: string): Promise<boolean> {
     const camera = await this.loadScopedOrFail(cameraId);
@@ -1240,11 +1427,9 @@ export class CamerasService {
           if (enableLpr && updated.active) {
             // Si se habilita LPR, registrar la cámara en el worker manager
             const decrypted = this.decryptSourceOf(updated);
-            await this.workerNotifier.registerCamera(
-              updated.id,
-              decrypted || '',
-              updated.mountPath,
-            );
+            // Path sub antes de registrar el worker (lee de ahí).
+            await this.syncCompanionPath(updated, decrypted);
+            await this.registerLprWorker(updated, decrypted);
             this.logger.log(
               `Cámara ${updated.id} registrada en worker manager (LPR habilitado)`,
             );
@@ -1257,6 +1442,8 @@ export class CamerasService {
           } else {
             // Si se deshabilita LPR, desregistrar la cámara del worker manager
             await this.workerNotifier.unregisterCamera(updated.id);
+            // LPR apagado: el sub-stream ya no se necesita.
+            await this.syncCompanionPath(updated, null);
             this.logger.log(
               `Cámara ${updated.id} desregistrada del worker manager (LPR deshabilitado)`,
             );
@@ -1309,12 +1496,7 @@ export class CamerasService {
           } else if (enableGuardian) {
             const decrypted = this.decryptSourceOf(updated);
             // El worker manager debe recibir el modo 'guardia' y un ID diferenciado para no colisionar
-            await this.workerNotifier.registerCamera(
-              `${updated.id}_guardia`,
-              decrypted || '',
-              updated.mountPath,
-              'guardia',
-            );
+            await this.registerGuardianWorker(updated, decrypted);
             this.logger.log(
               `Cámara ${updated.id} registrada en worker manager (Guardián Visual)`,
             );

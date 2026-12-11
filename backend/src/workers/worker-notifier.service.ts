@@ -12,7 +12,19 @@ export class WorkerNotifierService {
 
   constructor(private readonly logsService: LogsService) {}
 
-  async registerCamera(cameraId: string, rtspUrl: string, mountPath?: string, mode?: string) {
+  /**
+   * `rtspUrl` / `subRtspUrl` son lo que el worker debe abrir (ver
+   * `resolveWorkerStreamUrls`): con `WORKERS_READ_FROM_MEDIAMTX` son URLs del
+   * MediaMTX central con credenciales; JAMÁS se loguean. `subRtspUrl` solo lo
+   * manda el LPR (el Guardián nunca lo recibe).
+   */
+  async registerCamera(
+    cameraId: string,
+    rtspUrl: string,
+    mountPath?: string,
+    mode?: string,
+    subRtspUrl?: string,
+  ) {
     if (!this.baseUrl) return;
     
     const correlationId = uuidv4();
@@ -22,13 +34,22 @@ export class WorkerNotifierService {
       const headers: Record<string,string> = { 'Content-Type': 'application/json' };
       if (this.secret) headers['Authorization'] = `Bearer ${this.secret}`;
       
-      const payload: any = {
+      const payload: {
+        cameraId: string;
+        rtspUrl: string;
+        mountPath?: string;
+        mode?: string;
+        subRtspUrl?: string;
+      } = {
         cameraId,
         rtspUrl,
         mountPath,
       };
       if (mode) {
         payload.mode = mode;
+      }
+      if (subRtspUrl) {
+        payload.subRtspUrl = subRtspUrl;
       }
 
       await axios.post(`${this.baseUrl.replace(/\/$/, '')}/register-camera`, payload, { timeout: this.timeout, headers });

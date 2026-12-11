@@ -97,6 +97,21 @@ def test_spec_repr_does_not_leak_rtsp_credentials():
     assert 'secret' not in repr(_spec()) and 'rtsp://' not in repr(_spec())
 
 
+def test_spec_repr_does_not_leak_the_sub_stream_url():
+    spec = mh.CameraSpec(camera_id='cam1', rtsp_url='rtsp://u:secret@m/p', mode='patente',
+                         sub_rtsp_url='rtsp://u:secret@m/p__sub')
+    assert 'secret' not in repr(spec) and '__sub' not in repr(spec)
+
+
+def test_a_changed_sub_stream_replaces_the_camera(host_factory):
+    factory = Factory()
+    host = host_factory(factory)
+    assert host.add(mh.CameraSpec('cam1', 'rtsp://m/p', 'patente', sub_rtsp_url='rtsp://m/p__sub')) == 'started'
+    assert _wait_for(lambda: host.snapshot()['cam1']['status'] == 'running')
+    assert host.add(mh.CameraSpec('cam1', 'rtsp://m/p', 'patente', sub_rtsp_url='rtsp://m/p__sub')) == 'already_running'
+    assert host.add(mh.CameraSpec('cam1', 'rtsp://m/p', 'patente')) == 'replaced'
+
+
 def test_four_cameras_run_as_threads_of_one_process(host_factory):
     factory = Factory()
     host = host_factory(factory)
@@ -297,7 +312,24 @@ def test_control_registers_reports_and_removes_cameras(control):
     assert control.call('GET', '/status').json()['cameras'] == {}
 
 
+def test_control_passes_the_sub_stream_to_the_camera_spec(control):
+    r = control.call('PUT', '/cameras/cam1', json={'rtspUrl': 'rtsp://u:p@m/porton', 'backendUrl': 'http://b/api',
+                                                   'subRtspUrl': 'rtsp://u:p@m/porton__sub'})
+    assert r.status_code == 200 and r.json() == {'status': 'started'}
+    assert _wait_for(lambda: 'cam1' in control.factory.sessions)
+    assert control.factory.live('cam1').spec.sub_rtsp_url == 'rtsp://u:p@m/porton__sub'
+    assert 'porton__sub' not in json.dumps(control.call('GET', '/status').json())
+
+
+def test_control_without_sub_stream_keeps_it_none_for_an_old_manager(control):
+    assert control.call('PUT', '/cameras/cam1', json={'rtspUrl': 'rtsp://u:p@m/porton-hd'}).status_code == 200
+    assert _wait_for(lambda: 'cam1' in control.factory.sessions)
+    assert control.factory.live('cam1').spec.sub_rtsp_url is None
+
+
 @pytest.mark.parametrize('path, payload', [
+    ('/cameras/cam1', {'rtspUrl': 'rtsp://x', 'subRtspUrl': 5}),
+    ('/cameras/cam1', {'rtspUrl': 'rtsp://x', 'subRtspUrl': 'rtsp://' + 'a' * mh.MAX_RTSP_URL_LENGTH}),
     ('/cameras/..%2Fetc', {'rtspUrl': 'rtsp://x'}),
     ('/cameras/bad id', {'rtspUrl': 'rtsp://x'}),
     ('/cameras/cam1', {}),

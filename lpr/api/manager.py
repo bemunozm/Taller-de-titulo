@@ -14,9 +14,9 @@ from typing import Dict, Iterable, Optional
 import requests
 
 from fastapi import FastAPI, HTTPException, Request, status, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from lpr.mode_host import (
-    CONTROL_TOKEN_ENV, CONTROL_TOKEN_HEADER, OMP_ENV_DEFAULTS, THREAD_ENV_VARS, MODES as HOST_MODES,
+    CONTROL_TOKEN_ENV, CONTROL_TOKEN_HEADER, MAX_RTSP_URL_LENGTH, OMP_ENV_DEFAULTS, THREAD_ENV_VARS, MODES as HOST_MODES,
     inference_threads_for,
 )
 from lpr.settings import settings
@@ -36,6 +36,17 @@ class RegisterPayload(BaseModel):
     rtspUrl: str
     mountPath: Optional[str] = None
     mode: str = 'patente'
+    # Sub-stream explicito (modo reposo del LPR). Con WORKERS_READ_FROM_MEDIAMTX el
+    # backend lo manda porque el worker ya no puede derivarlo de la URL de origen. Un
+    # backend viejo no lo manda: el worker cae a derivarlo (comportamiento anterior).
+    # Lleva credenciales: nunca se loguea.
+    subRtspUrl: Optional[str] = Field(default=None, repr=False)
+
+
+def _is_rtsp_url(value: Optional[str]) -> bool:
+    """El manager solo abre RTSP(S): ffmpeg acepta file://, http://, concat:, etc., y una URL
+    de otro esquema seria lectura de archivos locales o SSRF desde el contenedor."""
+    return isinstance(value, str) and value.lower().startswith(('rtsp://', 'rtsps://'))
 
 
 class UnregisterPayload(BaseModel):
@@ -49,7 +60,7 @@ _LOCK = threading.Lock()
 #           restarts, restart_window_start, status, pending_restart_at,
 #           synced, snapshot, host_info, snapshot_at }
 _HOSTS: Dict[str, Dict] = {}
-# Estado DESEADO: cameraId -> { cameraId, rtspUrl, mode, mountPath, registered_at }.
+# Estado DESEADO: cameraId -> { cameraId, rtspUrl, subRtspUrl, mode, mountPath, registered_at }.
 # Sobrevive a la caída de un proceso: al relanzarlo se le vuelven a registrar.
 _CAMERAS: Dict[str, Dict] = {}
 # Serializa la reconciliación (registro/baja/supervisor) de cada modo.
@@ -283,6 +294,8 @@ def _sync_host(mode: str, force: Iterable[str] = ()) -> bool:
                 if cid in remote and cid not in forced:
                     continue
                 payload = {'rtspUrl': cam['rtspUrl'], 'backendUrl': BACKEND_URL or None}
+                if cam.get('subRtspUrl'):
+                    payload['subRtspUrl'] = cam['subRtspUrl']
                 resp = _host_request(info, 'PUT', f'/cameras/{cid}', body=payload, timeout=10.0)
                 if resp.status_code != 200:
                     logger.error('Host %s rechazó registrar %s: HTTP %s', mode, cid, resp.status_code)
@@ -343,6 +356,10 @@ def _stop_host(mode: str) -> None:
 def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret)):
     if not payload.rtspUrl:
         raise HTTPException(status_code=400, detail='rtspUrl required')
+    if not _is_rtsp_url(payload.rtspUrl):
+        raise HTTPException(status_code=400, detail='rtspUrl must be rtsp:// or rtsps://')
+    if payload.subRtspUrl and not _is_rtsp_url(payload.subRtspUrl):
+        raise HTTPException(status_code=400, detail='subRtspUrl must be rtsp:// or rtsps://')
     camera_id = payload.cameraId
     # Validar el cameraId antes de usarlo para construir nombres de archivo
     # (defensa contra path traversal).
@@ -351,6 +368,10 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
     mode = payload.mode
     if mode not in HOST_MODES:
         raise HTTPException(status_code=400, detail=f'invalid mode (expected one of {", ".join(HOST_MODES)})')
+    # El sub-stream es del LPR: el Guardian lee un solo stream y nunca lo usa.
+    sub_rtsp_url = (payload.subRtspUrl or None) if mode == 'patente' else None
+    if sub_rtsp_url is not None and len(sub_rtsp_url) > MAX_RTSP_URL_LENGTH:
+        raise HTTPException(status_code=400, detail='subRtspUrl too long')
 
     # Sin I/O de red ni esperas: el backend da 5 s (WORKER_MANAGER_TIMEOUT) y hace un
     # solo POST. Aquí solo se actualiza el estado deseado y se despierta al supervisor,
@@ -359,7 +380,8 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
         existing = _CAMERAS.get(camera_id)
         host = _HOSTS.get(mode)
 
-        if existing is not None and existing['mode'] == mode and existing['rtspUrl'] == payload.rtspUrl:
+        if (existing is not None and existing['mode'] == mode and existing['rtspUrl'] == payload.rtspUrl
+                and existing.get('subRtspUrl') == sub_rtsp_url):
             camera_state = (host or {}).get('snapshot', {}).get(camera_id, {}).get('status')
             if (host is not None and host['status'] not in ('failed', 'stopping')
                     and camera_state not in ('failed', 'stopped')):
@@ -397,6 +419,7 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
         _CAMERAS[camera_id] = {
             'cameraId': camera_id,
             'rtspUrl': payload.rtspUrl,
+            'subRtspUrl': sub_rtsp_url,
             'mode': mode,
             'mountPath': payload.mountPath,
             'registered_at': time.time(),
@@ -804,14 +827,28 @@ def reconcile_with_backend():
                 if sresp.status_code != 200:
                     logger.warning('Sin source para la cámara %s: GET /workers/cameras/:id/source -> %s', cam_id, sresp.status_code)
                     continue
-                src = sresp.json().get('sourceUrl')
+                sbody = sresp.json()
+                src = sbody.get('sourceUrl')
                 if not src:
+                    continue
+                if not _is_rtsp_url(src):
+                    # sin citar la URL: lleva credenciales
+                    logger.error('Camara %s omitida en la reconciliacion: sourceUrl no es rtsp:// ni rtsps://', cam_id)
+                    continue
+                # Con WORKERS_READ_FROM_MEDIAMTX el backend manda tambien el sub-stream
+                # (solo para el LPR). Un backend viejo no lo manda.
+                sub_src = sbody.get('subSourceUrl')
+                if not isinstance(sub_src, str) or not sub_src:
+                    sub_src = None
+                elif not _is_rtsp_url(sub_src):
+                    logger.error('Camara %s omitida en la reconciliacion: subSourceUrl no es rtsp:// ni rtsps://', cam_id)
                     continue
 
                 # Arrancar LPR si aplica
                 if enable_lpr:
                     try:
-                        payload = RegisterPayload(cameraId=cam_id, rtspUrl=src, mountPath=cam.get('mountPath'))
+                        payload = RegisterPayload(cameraId=cam_id, rtspUrl=src, mountPath=cam.get('mountPath'),
+                                                  subRtspUrl=sub_src)
                         register_camera(payload, True)
                     except Exception as e:
                         logger.error(f"Error arrancando LPR para {cam_id} en startup: {e}")
