@@ -44,7 +44,6 @@ import {
   FACE_POSES,
   FACE_SAME_PERSON_MIN_SIMILARITY,
   FACE_UNAVAILABLE_CODE,
-  NOT_IN_PILOT_CODE,
   FRONT_REQUIRED_CODE,
   MAX_ENROLLMENTS,
   MIN_ENROLLMENT_AGE,
@@ -57,10 +56,7 @@ import {
   type FaceRejectionReason,
 } from './biometrics.constants';
 import { FaceAnalysisLimiter, faceBusy } from './face-analysis-limiter';
-import {
-  isFaceEnrollmentEnabled,
-  isInFaceEnrollmentPilot,
-} from './face-enrollment-flag';
+import { isFaceEnrollmentEnabled } from './face-enrollment-flag';
 import {
   BiometricsRepository,
   ConsentGoneError,
@@ -77,7 +73,7 @@ import type { GrantBiometricConsentDto } from './dto/biometrics.dto';
 export interface BiometricsState {
   enabled: boolean;
   eligible: boolean;
-  ineligibleReason: 'underage' | 'not_in_pilot' | null;
+  ineligibleReason: 'underage' | null;
   /**
    * El consentimiento exige SIEMPRE `adultDeclared: true` (también si la
    * cuenta registra una edad >= 18): `true` mientras la persona sea elegible.
@@ -214,18 +210,13 @@ export class BiometricsService {
     return isFaceEnrollmentEnabled(this.config);
   }
 
-  /** ¿Puede ESTA cuenta registrar su rostro? (regla del piloto, sin el interruptor global). */
-  private isInPilot(actor: TenantActor): boolean {
-    return isInFaceEnrollmentPilot(this.config, actor.permissionNames);
-  }
-
   // ---------------------------------------------------------------------
   // Residente (rutas `me`)
   // ---------------------------------------------------------------------
 
   async getState(actor: TenantActor): Promise<BiometricsState> {
     const organizationId = this.requireOrganization(actor);
-    return this.buildState(actor.userId, organizationId, this.isInPilot(actor));
+    return this.buildState(actor.userId, organizationId);
   }
 
   async grantConsent(
@@ -235,7 +226,6 @@ export class BiometricsService {
   ): Promise<ConsentChange> {
     const organizationId = this.requireOrganization(actor);
     this.assertEnabled();
-    this.assertInPilot(actor);
     if (dto.textVersion !== BIOMETRIC_CONSENT_TEXT_VERSION) {
       throw new BadRequestException(
         'El texto de consentimiento que aceptaste no es el vigente. Recarga la pantalla e inténtalo de nuevo.',
@@ -265,11 +255,7 @@ export class BiometricsService {
       userAgent: evidence.userAgent,
     });
     return {
-      state: await this.buildState(
-        actor.userId,
-        organizationId,
-        this.isInPilot(actor),
-      ),
+      state: await this.buildState(actor.userId, organizationId),
       consent,
       changed,
       purgedEnrollments: 0,
@@ -291,11 +277,7 @@ export class BiometricsService {
         ? await this.repository.findLatestConsent(actor.userId, organizationId)
         : null;
     return {
-      state: await this.buildState(
-        actor.userId,
-        organizationId,
-        this.isInPilot(actor),
-      ),
+      state: await this.buildState(actor.userId, organizationId),
       consent,
       changed: outcome.consentIds.length > 0 || outcome.enrollmentsPurged > 0,
       purgedEnrollments: outcome.enrollmentsPurged,
@@ -309,7 +291,6 @@ export class BiometricsService {
   ): Promise<EnrollOutcome> {
     const organizationId = this.requireOrganization(actor);
     this.assertEnabled();
-    this.assertInPilot(actor);
     if (!FACE_POSES.includes(pose)) {
       throw new BadRequestException(
         `La pose debe ser una de: ${FACE_POSES.join(', ')}`,
@@ -447,8 +428,7 @@ export class BiometricsService {
     return {
       kind: 'enrolled',
       enrollment: stored.enrollment,
-      // `enroll` ya exigió estar en el piloto antes de llegar aquí.
-      state: await this.buildState(userId, organizationId, true),
+      state: await this.buildState(userId, organizationId),
     };
   }
 
@@ -472,11 +452,7 @@ export class BiometricsService {
     });
     return {
       enrollment: deleted.enrollment,
-      state: await this.buildState(
-        actor.userId,
-        organizationId,
-        this.isInPilot(actor),
-      ),
+      state: await this.buildState(actor.userId, organizationId),
     };
   }
 
@@ -597,17 +573,6 @@ export class BiometricsService {
       return null;
     }
     return this.requireOrganization(actor);
-  }
-
-  /** 403 `NOT_IN_PILOT`: solo escrituras del titular (dar consentimiento, subir pose). */
-  private assertInPilot(actor: TenantActor): void {
-    if (!this.isInPilot(actor)) {
-      throw new ForbiddenException({
-        code: NOT_IN_PILOT_CODE,
-        message:
-          'El registro del rostro está disponible solo para las cuentas del piloto',
-      });
-    }
   }
 
   private assertEnabled(): void {
@@ -757,7 +722,6 @@ export class BiometricsService {
   private async buildState(
     userId: string,
     organizationId: string,
-    inPilot: boolean,
   ): Promise<BiometricsState> {
     const age = await this.requireAge(userId);
     const [consent, enrollments] = await Promise.all([
@@ -775,10 +739,9 @@ export class BiometricsService {
       enrollments.length >= MIN_POSES;
     return {
       enabled: this.isEnabled(),
-      eligible: !underage && inPilot,
-      // La edad gana al piloto: es la razón que no se arregla con un permiso.
-      ineligibleReason: underage ? 'underage' : inPilot ? null : 'not_in_pilot',
-      adultDeclarationRequired: !underage && inPilot,
+      eligible: !underage,
+      ineligibleReason: underage ? 'underage' : null,
+      adultDeclarationRequired: !underage,
       consentTextVersion: BIOMETRIC_CONSENT_TEXT_VERSION,
       consentText: BIOMETRIC_CONSENT_TEXT,
       consent: consent

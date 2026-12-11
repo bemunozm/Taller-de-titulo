@@ -87,7 +87,7 @@ export class BiometricsController {
   @ApiOperation({
     summary: 'Estado del enrolamiento facial propio',
     description:
-      'Devuelve { enabled, eligible, ineligibleReason, adultDeclarationRequired, consentTextVersion, consentText, consent: { grantedAt, textVersion, current } | null, enrollments: [{ id, pose, quality, createdAt }], poses, requiredPoses, minPoses, maxEnrollments, enrolled }. Sin vectores, imágenes ni claves. enabled es SOLO el interruptor global (FACE_ENROLLMENT_ENABLED). Con FACE_ENROLLMENT_PILOT_ONLY encendido, una cuenta sin el permiso "biometrics.pilot" recibe eligible:false e ineligibleReason:"not_in_pilot" (la edad menor de 18, "underage", gana). Requiere permiso "biometrics.manage-own".',
+      'Devuelve { enabled, eligible, ineligibleReason, adultDeclarationRequired, consentTextVersion, consentText, consent: { grantedAt, textVersion, current } | null, enrollments: [{ id, pose, quality, createdAt }], poses, requiredPoses, minPoses, maxEnrollments, enrolled }. Sin vectores, imágenes ni claves. Con el interruptor global apagado responde enabled:false. Requiere permiso "biometrics.manage-own".',
   })
   getState(@CurrentActor() actor: TenantActor) {
     return this.biometrics.getState(actor);
@@ -106,7 +106,7 @@ export class BiometricsController {
   @ApiOperation({
     summary: 'Dar el consentimiento biométrico',
     description:
-      'Body { textVersion, adultDeclared }. 400 si textVersion no es la vigente o si adultDeclared no es true (SIEMPRE se exige); 403 si la cuenta es menor de 18; 403 { code: "NOT_IN_PILOT" } si el piloto está restringido (FACE_ENROLLMENT_PILOT_ONLY) y la cuenta no tiene "biometrics.pilot"; 503 { code: "FACE_UNAVAILABLE" } con el interruptor apagado. Idempotente: con uno vigente de esa versión responde el estado sin cambios. Requiere permiso "biometrics.manage-own".',
+      'Body { textVersion, adultDeclared }. 400 si textVersion no es la vigente o si adultDeclared no es true (SIEMPRE se exige); 403 si la cuenta es menor de 18; 503 { code: "FACE_UNAVAILABLE" } con el interruptor apagado. Idempotente: con uno vigente de esa versión responde el estado sin cambios. Requiere permiso "biometrics.manage-own".',
   })
   @ApiBody({ type: GrantBiometricConsentDto })
   async grantConsent(
@@ -193,7 +193,7 @@ export class BiometricsController {
   @ApiOperation({
     summary: 'Registrar una pose del rostro',
     description:
-      '201 { accepted: true, enrollment: { id, pose, quality, createdAt }, state } (subir de nuevo una pose reemplaza la anterior). 422 { accepted: false, reason, detectedPose } si el análisis rechaza la foto o el rostro no es el de la pose frontal ya registrada (reason "different_person"); no es un error del servidor y no se audita uno a uno. 403 { code: "NOT_IN_PILOT" } si la cuenta no está en el piloto; 409 { code: "CONSENT_REQUIRED" } sin consentimiento vigente de la versión actual; 409 { code: "FRONT_REQUIRED" } si falta la pose frontal; 400 archivo inválido (firma JPEG, tope 2 MiB, campos de más) o pose inválida; 429 { code: "FACE_IN_PROGRESS" } si ya hay una foto tuya en análisis, 429 { code: "FACE_BUSY", retryAfterSeconds } si el servicio de rostro está saturado (reintentable); 503 { code: "FACE_UNAVAILABLE" } con el interruptor apagado o el servicio de rostro caído. La foto original NUNCA se guarda: solo el vector y el recorte alineado. Requiere permiso "biometrics.manage-own".',
+      '201 { accepted: true, enrollment: { id, pose, quality, createdAt }, state } (subir de nuevo una pose reemplaza la anterior). 422 { accepted: false, reason, detectedPose } si el análisis rechaza la foto o el rostro no es el de la pose frontal ya registrada (reason "different_person"); no es un error del servidor y no se audita uno a uno. 409 { code: "CONSENT_REQUIRED" } sin consentimiento vigente de la versión actual; 409 { code: "FRONT_REQUIRED" } si falta la pose frontal; 400 archivo inválido (firma JPEG, tope 2 MiB, campos de más) o pose inválida; 429 { code: "FACE_IN_PROGRESS" } si ya hay una foto tuya en análisis, 429 { code: "FACE_BUSY", retryAfterSeconds } si el servicio de rostro está saturado (reintentable); 503 { code: "FACE_UNAVAILABLE" } con el interruptor apagado o el servicio de rostro caído. La foto original NUNCA se guarda: solo el vector y el recorte alineado. Requiere permiso "biometrics.manage-own".',
   })
   @ApiResponse({ status: 201, description: 'Pose registrada' })
   @ApiResponse({

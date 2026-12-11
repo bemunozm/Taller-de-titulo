@@ -83,7 +83,6 @@ Variables (ninguna es obligatoria, ni en producción; todas pasan por `deploy/do
 
 | Variable | Default | Efecto |
 |---|---|---|
-| `FACE_ENROLLMENT_PILOT_ONLY` | `false` | Piloto (ver §5.1). Con `true`, solo las cuentas con el permiso `biometrics.pilot` pueden dar consentimiento y subir poses. Opcional. |
 | `FACE_ENROLLMENT_ENABLED` | `false` | Interruptor global. Apagado: `GET /biometrics/me` responde `enabled:false` y las escrituras 503 `FACE_UNAVAILABLE`; **revocar y purgar siempre funcionan**. |
 | `WORKER_FACE_TIMEOUT_MS` | `30000` | Timeout de `POST /face/analyze` (1000 a 120000); debe superar el presupuesto de la petición del manager. |
 | `FACE_ANALYSIS_MAX_CONCURRENT` | `2` | Análisis simultáneos hacia el manager por proceso (1 a 32); el resto 429 `FACE_BUSY`. |
@@ -101,27 +100,6 @@ Orden recomendado:
 **Tope de la foto.** El backend acepta hasta 2 MiB (`ENROLLMENT_MAX_UPLOAD_BYTES`); el manager, `LPR_FACE_ENROLL_MAX_IMAGE_BYTES` (default de `lpr/settings.py`, hoy 2.200.000), y un test de contrato cruzado falla si el del manager es menor. Además el manager rechaza (413, 400 al cliente) fotos con un lado > 4096 px o más de 8.000.000 de píxeles **antes** de decodificarlas (`lpr/face/enroll_request.py`, copiado en `contracts/biometrics.json`): **el cliente debe reducir la foto** (por ejemplo a ~1280 px de lado mayor, JPEG calidad ~0,85) antes de subirla.
 
 Para apagarlo de urgencia basta `FACE_ENROLLMENT_ENABLED=false`: nadie puede dar consentimiento ni subir poses, y quien quiera revocar sigue pudiendo.
-
-### 5.1 Grupo piloto (`FACE_ENROLLMENT_PILOT_ONLY`)
-
-Mientras `FACE_ENROLLMENT_ENABLED=true`, toda cuenta con `biometrics.manage-own` (roles de sistema Residente, Administrador y Desarrollador) puede registrar su rostro. Para limitarlo a un grupo de prueba se agrega el permiso **`biometrics.pilot`** y la variable opcional `FACE_ENROLLMENT_PILOT_ONLY` (default `false`; nada obligatorio).
-
-**Regla por cuenta** (una sola función, `isInFaceEnrollmentPilot` en `face-enrollment-flag.ts`): la cuenta puede dar consentimiento y subir poses si `FACE_ENROLLMENT_ENABLED` está encendido **y** (`FACE_ENROLLMENT_PILOT_ONLY` apagado **o** la cuenta tiene `biometrics.pilot`).
-
-| Ruta | Cuenta fuera del piloto (variable encendida, sin `biometrics.pilot`) |
-|---|---|
-| `GET /biometrics/me` | `enabled` sigue siendo **solo** el interruptor global (el selector de nivel de las cámaras lo lee como «función encendida en la instalación»); `eligible: false` e `ineligibleReason: 'not_in_pilot'` (si además es menor de edad gana `'underage'`; `adultDeclarationRequired` es `false`). |
-| `POST /biometrics/me/consent`, `POST /biometrics/me/enrollments` | 403 `{ code: 'NOT_IN_PILOT', message: 'El registro del rostro está disponible solo para las cuentas del piloto' }`. Con el interruptor global apagado sigue ganando el 503 `FACE_UNAVAILABLE`. |
-| `DELETE /biometrics/me/consent`, `DELETE /biometrics/me/enrollments/:id`, `GET /biometrics/me/enrollments/:id/image` | **Siempre funcionan**, también fuera del piloto. |
-| Galería del worker, ingesta de identidad, revisión, nivel de cámara (`shadow`) | **Sin cambios**: dependen solo del interruptor global. Quien ya está registrado y pierde `biometrics.pilot` (o se enciende la restricción con gente ya registrada) **sigue en la galería** hasta que revoque su consentimiento o la administración lo purgue (`DELETE /biometrics/users/:userId/consent`). |
-
-**Cómo se siembra.** `biometrics.pilot` está en el catálogo (`DEFAULT_PERMISSIONS`) y el arranque del backend lo crea si falta (igual que `biometrics.review`): no hay migración. **Ningún rol de sistema lo trae** (los roles de sistema son inmutables por la API). El Super Administrador lo recibe como todos los permisos que existen.
-
-**Procedimiento (piloto).**
-1. Con el backend ya desplegado (permiso sembrado), crear un rol personalizado (p. ej. «Piloto rostro») con `POST /roles` y darle `biometrics.manage-own` y `biometrics.pilot` con `PUT /roles/:id/permissions` (ambos hacen falta: `biometrics.pilot` solo no abre las rutas `me`).
-2. Asignar ese rol a las personas del piloto (un usuario puede tener varios roles; los permisos son la unión). Quien asigna debe poder hacerlo según `RoleAssignmentPolicy` (tener todos los permisos del rol).
-3. Poner `FACE_ENROLLMENT_PILOT_ONLY=true` y reiniciar el backend.
-4. Para abrirlo a todos: `FACE_ENROLLMENT_PILOT_ONLY=false` (o quitar la variable) y reiniciar: vuelve a estar disponible para toda cuenta con `biometrics.manage-own`; el rol y el permiso pueden quedarse.
 
 ## 6. Para la política de privacidad
 
