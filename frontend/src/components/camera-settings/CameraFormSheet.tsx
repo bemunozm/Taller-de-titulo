@@ -515,6 +515,7 @@ function VideoCheckStep({ camera, onDone, onFix }: VideoCheckStepProps) {
             cameraId={getCameraMount(camera)}
             name={camera.name}
             variant="minimal"
+            quality="main"
             objectFit="contain"
             onStatusChange={handleStatus}
             className="size-full"

@@ -20,6 +20,7 @@ const ADMIN_ROLE = 'rrrrrrrr-0000-4000-8000-000000000003';
 
 const SUMMARY_KEYS = [
   'active',
+  'hasSubStream',
   'id',
   'location',
   'mountPath',
@@ -65,9 +66,7 @@ function camera(id: string, roles: Role[], name = id): Camera {
 
 function actorWith(roleId: string, permissions: string[] = []): CameraActor {
   return {
-    roles: [
-      { id: roleId, permissions: permissions.map((name) => ({ name })) },
-    ],
+    roles: [{ id: roleId, permissions: permissions.map((name) => ({ name })) }],
   };
 }
 
@@ -116,7 +115,7 @@ describe('CamerasService: vista de GET /cameras según quién llama (H2)', () =>
       expect(list.map((c) => c.id)).toEqual([CAM_ASSIGNED]);
     });
 
-    it('cada cámara es una vista reducida con solo los 6 campos permitidos', async () => {
+    it('cada cámara es una vista reducida con solo los 7 campos permitidos', async () => {
       const [only] = await service.findAllForActor(resident());
 
       expect(Object.keys(only).sort()).toEqual(SUMMARY_KEYS);
@@ -127,6 +126,7 @@ describe('CamerasService: vista de GET /cameras según quién llama (H2)', () =>
         mountPath: 'mount-Acceso',
         active: true,
         registeredInMediamtx: true,
+        hasSubStream: false,
       });
       const wire = JSON.stringify(only);
       for (const leaked of [
@@ -203,9 +203,9 @@ describe('CamerasService: vista de GET /cameras según quién llama (H2)', () =>
       const actor = actorWith('super-rol', []);
 
       await expect(service.findAllForActor(actor)).resolves.toBe(stored);
-      await expect(
-        service.findOneForActor(CAM_NO_ROLES, actor),
-      ).resolves.toBe(stored[2]);
+      await expect(service.findOneForActor(CAM_NO_ROLES, actor)).resolves.toBe(
+        stored[2],
+      );
     });
   });
 

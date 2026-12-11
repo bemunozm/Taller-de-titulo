@@ -19,6 +19,7 @@ import { useAutoHide } from '@/hooks/useAutoHide'
 import { useFullscreen } from '@/hooks/useFullscreen'
 import { useViewportGate } from '@/hooks/useViewportGate'
 import { useWhepStream, WHEP_MAX_RETRIES } from '@/hooks/useWhepStream'
+import type { StreamQuality } from '@/types/index'
 
 /**
  * - `tile`: cuadro de un mosaico (nombre abajo; al pasar el cursor, foto y ampliar).
@@ -51,6 +52,8 @@ export interface CameraPlayerProps {
   autoPause?: boolean
   /** Retardo (ms) antes de la primera conexión, para escalonar los cuadros de un mosaico. */
   startDelayMs?: number
+  /** Calidad del video; la decide quien monta el visor (mosaico `sub`, el resto `main`). Por defecto `main`. */
+  quality?: StreamQuality
   /** En `tile`: clic en el cuadro y botón "Ampliar". */
   onExpand?: () => void
   className?: string
@@ -118,6 +121,7 @@ export function CameraPlayer({
   unavailableReason = null,
   autoPause,
   startDelayMs,
+  quality,
   onExpand,
   className,
   videoRef: videoRefProp,
@@ -146,6 +150,7 @@ export function CameraPlayer({
     enabled: streamEnabled,
     videoRef,
     startDelayMs: isMinimal ? 0 : startDelayMs,
+    quality,
   })
   const { isFullscreen, canFullscreen, toggle: toggleFullscreen } = useFullscreen(containerRef, videoRef)
   const controls = useAutoHide(CONTROLS_HIDE_DELAY_MS)
@@ -221,7 +226,8 @@ export function CameraPlayer({
   const dimmed = view === 'reconnecting' || (view === 'paused' && hasBeenActive)
   const opaqueBackdrop = view === 'failed' || view === 'unavailable'
 
-  const showCapture = !isMinimal && view === 'live'
+  // Una foto del sub-stream saldría en calidad baja: solo se ofrece con la calidad principal servida.
+  const showCapture = !isMinimal && view === 'live' && stream.servedQuality === 'main'
   const showExpand = isTile && onExpand !== undefined
   const showFullscreen = !isMinimal && !showExpand && canFullscreen && (view !== 'unavailable' || isFullscreen)
   const hasControls = showCapture || showExpand || showFullscreen

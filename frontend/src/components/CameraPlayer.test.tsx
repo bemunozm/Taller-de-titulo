@@ -50,6 +50,66 @@ afterEach(() => {
   FakeIntersectionObserver.reset()
 })
 
+describe('CameraPlayer: calidad', () => {
+  it('la prop quality llega al hook: "sub" viaja en el POST', async () => {
+    renderPlayer({ quality: 'sub' })
+    await flush()
+
+    expect(postMock.mock.calls[0][1]).toEqual({ offer: 'offer-sdp', cameraMount: 'mount-1', quality: 'sub' })
+  })
+
+  it('sin la prop pide la principal, sin la clave quality, también en tile', async () => {
+    renderPlayer({ variant: 'tile' })
+    await flush()
+
+    expect(Object.keys(postMock.mock.calls[0][1])).not.toContain('quality')
+  })
+})
+
+describe('CameraPlayer: captura según la calidad servida', () => {
+  it('en un cuadro en vivo con calidad servida "sub" no hay botón de captura', async () => {
+    postMock.mockResolvedValue({ data: { answer: 'answer-sdp', quality: 'sub' } })
+    await renderLivePlayer({ variant: 'tile', quality: 'sub', onExpand: () => undefined })
+
+    expect(getStatus()).toBe('live')
+    expect(screen.queryByRole('button', { name: 'Capturar foto' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Ampliar cámara' })).toBeInTheDocument()
+  })
+
+  it('si pidió "sub" pero el backend sirvió "main", el botón se ve como siempre', async () => {
+    postMock.mockResolvedValue({ data: { answer: 'answer-sdp', quality: 'main' } })
+    await renderLivePlayer({ variant: 'tile', quality: 'sub', onExpand: () => undefined })
+
+    expect(screen.getByRole('button', { name: 'Capturar foto' })).toBeInTheDocument()
+  })
+
+  it('un backend viejo (sin quality en la respuesta) deja el botón', async () => {
+    await renderLivePlayer({ variant: 'tile', quality: 'sub', onExpand: () => undefined })
+
+    expect(screen.getByRole('button', { name: 'Capturar foto' })).toBeInTheDocument()
+  })
+
+  it('la vista de una cámara (stage, principal) conserva el botón', async () => {
+    await renderLivePlayer({ variant: 'stage', quality: 'main' })
+
+    expect(screen.getByRole('button', { name: 'Capturar foto' })).toBeInTheDocument()
+  })
+
+  it('no aparece en ningún instante al renegociar de principal a sub', async () => {
+    const { rerender } = await renderLivePlayer({ variant: 'tile', quality: 'main', onExpand: () => undefined })
+    expect(screen.getByRole('button', { name: 'Capturar foto' })).toBeInTheDocument()
+
+    postMock.mockResolvedValue({ data: { answer: 'answer-sdp', quality: 'sub' } })
+    rerender(<CameraPlayer cameraId="mount-1" name="Acceso principal" variant="tile" quality="sub" onExpand={() => undefined} />)
+    expect(screen.queryByRole('button', { name: 'Capturar foto' })).not.toBeInTheDocument()
+    await flush()
+    act(() => FakePeerConnection.last.setConnectionState('connected'))
+
+    expect(getStatus()).toBe('live')
+    expect(screen.queryByRole('button', { name: 'Capturar foto' })).not.toBeInTheDocument()
+  })
+})
+
 describe('CameraPlayer: conexión', () => {
   it('muestra "Conectando…" con el nombre visible y pasa a en vivo al conectar', async () => {
     renderPlayer()

@@ -29,6 +29,13 @@ import {
   redactUrlCredentials,
 } from '../mediamtx/mediamtx-redaction.util';
 import { MediamtxService } from '../mediamtx/mediamtx.service';
+import type { StreamQuality } from './dto/whep-offer.dto';
+
+/** Resultado de la negociación: la respuesta SDP y la calidad REALMENTE servida. */
+export interface WhepNegotiation {
+  answer: string;
+  quality: StreamQuality;
+}
 
 @Injectable()
 export class StreamsService {
@@ -71,11 +78,15 @@ export class StreamsService {
    * @param offerSdp la oferta SDP (string)
    * @param cameraIdOrMount id o mountPath de la cámara (el controller pasa la
    *   cámara que ya autorizó `CameraViewGuard`)
+   * @param requestedQuality `sub`: se negocia con el path compañero
+   *   (`<mount>__sub`) si la cámara lo tiene; si no, o si el sub falla, se cae
+   *   a `main` sin error. `quality` en la respuesta es la servida.
    */
   async forwardOfferToMediaMtx(
     offerSdp: string,
     cameraIdOrMount: string,
-  ): Promise<string> {
+    requestedQuality: StreamQuality = 'main',
+  ): Promise<WhepNegotiation> {
     if (!cameraIdOrMount || typeof cameraIdOrMount !== 'string') {
       this.logger.warn('Se indicó un cameraMount inválido');
       throw new BadRequestException('cameraMount debe ser una cadena no vacía');
@@ -84,14 +95,12 @@ export class StreamsService {
     const correlationId = uuidv4();
     const startTime = Date.now();
 
-    const mountPath = (
-      await this.camerasService.getMountPath(cameraIdOrMount)
-    ).replace(/^\/+/, '');
-    const safePath = mountPath
-      .split('/')
-      .map((seg) => encodeURIComponent(seg))
-      .join('/');
-    const url = `${this.mediamtxUrl.replace(/\/$/, '')}/${safePath}/whep`;
+    const paths = await this.camerasService.getWhepPaths(cameraIdOrMount);
+    const mainPath = paths.mountPath.replace(/^\/+/, '');
+    const subPath =
+      requestedQuality === 'sub' && paths.subMountPath !== null
+        ? paths.subMountPath.replace(/^\/+/, '')
+        : null;
 
     if (!this.mediamtxAuthSecret) {
       // Fail-closed y sin contactar a MediaMTX: respondería 401 de todos modos.
@@ -103,28 +112,46 @@ export class StreamsService {
       );
     }
 
-    this.logger.log(
-      `Reenviando oferta a MediaMTX: ${url} (camera=${cameraIdOrMount}) [${correlationId}]`,
-    );
     const secret = this.mediamtxAuthSecret;
+    let mountPath = mainPath;
+    let servedQuality: StreamQuality = 'main';
     try {
-      let resp: AxiosResponse<string>;
-      try {
-        resp = await this.postOffer(url, offerSdp, secret);
-      } catch (err: unknown) {
-        // Fase 4 · P6.M (corrección QA): tras reiniciar MediaMTX el path ya
-        // no existe. Se re-registra la cámara y se reintenta UNA vez.
-        const recovered =
-          isPathNotConfiguredError(err) &&
-          (await this.recoverMissingPath(
+      let resp: AxiosResponse<string> | null = null;
+      if (subPath !== null) {
+        // La vista previa pide el sub-stream. Si falla (sin stream, path no
+        // configurado...) se cae UNA vez al principal antes de devolver error:
+        // el mosaico nunca queda en negro por culpa de un sub caído. El sub NO
+        // se recupera en línea (peor caso acotado: sub -> principal ->
+        // recuperación -> principal = 3 POST y 1 recuperación); lo repone el
+        // resync periódico o la recuperación del principal.
+        try {
+          resp = await this.negotiatePath(
+            subPath,
+            offerSdp,
+            secret,
             cameraIdOrMount,
-            mountPath,
             correlationId,
-          ));
-        if (!recovered) {
-          throw err;
+            false,
+          );
+          mountPath = subPath;
+          servedQuality = 'sub';
+        } catch (subErr: unknown) {
+          const reason = redactUrlCredentials(errorMessage(subErr));
+          this.logger.warn(
+            isPathNotConfiguredError(subErr)
+              ? `El path sub ${subPath} no está configurado en MediaMTX (¿compañero sin registrar?): se usa el principal (camera=${paths.cameraId}) [${correlationId}]`
+              : `El sub-stream ${subPath} no respondió (${reason}): se usa el principal (camera=${paths.cameraId}) [${correlationId}]`,
+          );
         }
-        resp = await this.postOffer(url, offerSdp, secret);
+      }
+      if (resp === null) {
+        resp = await this.negotiatePath(
+          mainPath,
+          offerSdp,
+          secret,
+          cameraIdOrMount,
+          correlationId,
+        );
       }
 
       const responseTime = Date.now() - startTime;
@@ -139,7 +166,12 @@ export class StreamsService {
           message: 'MediaMTX returned invalid SDP response',
           type: LogType.MEDIAMTX_API,
           service: ServiceName.MEDIAMTX,
-          metadata: { cameraMount: cameraIdOrMount, mountPath, responseTime },
+          metadata: {
+            cameraMount: cameraIdOrMount,
+            mountPath,
+            quality: servedQuality,
+            responseTime,
+          },
           correlationId,
         });
 
@@ -158,13 +190,15 @@ export class StreamsService {
         metadata: {
           cameraMount: cameraIdOrMount,
           mountPath,
+          requestedQuality,
+          quality: servedQuality,
           status: resp.status,
           responseTime,
         },
         correlationId,
       });
 
-      return resp.data;
+      return { answer: resp.data, quality: servedQuality };
     } catch (err: unknown) {
       const responseTime = Date.now() - startTime;
       // Fase 4 · P6.M (corrección QA): el motivo de MediaMTX (campo `error`,
@@ -189,6 +223,7 @@ export class StreamsService {
         metadata: {
           cameraMount: cameraIdOrMount,
           mountPath,
+          requestedQuality,
           responseTime,
           status,
           error: reason,
@@ -206,6 +241,42 @@ export class StreamsService {
       throw new InternalServerErrorException(
         'Error negociando con el gateway de medios',
       );
+    }
+  }
+
+  /**
+   * Negocia con UN path de MediaMTX. Si el path no existe (MediaMTX se
+   * reinició), recupera (re-registra y espera) y reintenta UNA vez.
+   */
+  private async negotiatePath(
+    path: string,
+    offerSdp: string,
+    secret: string,
+    cameraIdOrMount: string,
+    correlationId: string,
+    recoverMissing = true,
+  ): Promise<AxiosResponse<string>> {
+    const safePath = path
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    const url = `${this.mediamtxUrl.replace(/\/$/, '')}/${safePath}/whep`;
+    this.logger.log(
+      `Reenviando oferta a MediaMTX: ${url} (camera=${cameraIdOrMount}) [${correlationId}]`,
+    );
+    try {
+      return await this.postOffer(url, offerSdp, secret);
+    } catch (err: unknown) {
+      // Fase 4 · P6.M (corrección QA): tras reiniciar MediaMTX el path ya
+      // no existe. Se re-registra la cámara (y su compañero) y se reintenta UNA vez.
+      const recovered =
+        recoverMissing &&
+        isPathNotConfiguredError(err) &&
+        (await this.recoverMissingPath(cameraIdOrMount, path, correlationId));
+      if (!recovered) {
+        throw err;
+      }
+      return this.postOffer(url, offerSdp, secret);
     }
   }
 

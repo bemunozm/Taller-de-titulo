@@ -14,8 +14,14 @@ const authState = vi.hoisted(() => ({ user: undefined as unknown }))
 vi.mock('@/api/CameraAPI', () => ({ listCameras: listCamerasMock }))
 vi.mock('@/hooks/useAuth', () => ({ useAuth: () => ({ data: authState.user }) }))
 vi.mock('@/components/CameraPlayer', () => ({
-  CameraPlayer: ({ name, cameraId, variant, onExpand, unavailableReason }: CameraPlayerProps) => (
-    <div data-testid="player" data-variant={variant} data-camera={cameraId} data-unavailable={unavailableReason ?? ''}>
+  CameraPlayer: ({ name, cameraId, variant, quality, onExpand, unavailableReason }: CameraPlayerProps) => (
+    <div
+      data-testid="player"
+      data-variant={variant}
+      data-camera={cameraId}
+      data-quality={quality ?? ''}
+      data-unavailable={unavailableReason ?? ''}
+    >
       <span>{name}</span>
       {onExpand ? (
         <button type="button" onClick={onExpand}>
@@ -297,6 +303,36 @@ describe('CamerasView: mosaico', () => {
     await userEvent.type(screen.getByRole('searchbox', { name: 'Buscar cámara' }), 'Cámara 1')
 
     await waitFor(() => expect(screen.getAllByTestId('player')).toHaveLength(7))
+  })
+
+  it('pide el sub-stream solo para las cámaras que lo tienen y la principal para el resto', async () => {
+    listCamerasMock.mockResolvedValue([
+      makeCamera(1, { hasSubStream: true }),
+      makeCamera(2, { hasSubStream: false }),
+      makeCamera(3),
+    ])
+    renderWithProviders(<CamerasView />)
+
+    const players = await screen.findAllByTestId('player')
+    const qualityOf = (mount: string) => players.find((player) => player.dataset.camera === mount)?.dataset.quality
+
+    expect(players.every((player) => player.dataset.variant === 'tile')).toBe(true)
+    expect(qualityOf('mount-1')).toBe('sub')
+    expect(qualityOf('mount-2')).toBe('main')
+    expect(qualityOf('mount-3')).toBe('main')
+  })
+
+  it('al abrir una cámara con sub-stream desde el mosaico, la vista de una cámara pide la principal', async () => {
+    listCamerasMock.mockResolvedValue([makeCamera(1, { hasSubStream: true }), makeCamera(2, { hasSubStream: true })])
+    renderWithProviders(<CamerasView />)
+    await screen.findAllByTestId('player')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Ampliar Cámara 2' }))
+
+    const stage = screen.getByTestId('player')
+    expect(stage).toHaveAttribute('data-variant', 'stage')
+    expect(stage).toHaveAttribute('data-camera', 'mount-2')
+    expect(stage).toHaveAttribute('data-quality', 'main')
   })
 
   it('un clic en un cuadro abre esa cámara en modo una cámara', async () => {

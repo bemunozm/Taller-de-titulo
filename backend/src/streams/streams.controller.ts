@@ -85,6 +85,7 @@ export class StreamsController {
           offer:
             'v=0\r\no=- 123456789 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n...',
           cameraMount: 'live/cam1',
+          quality: 'sub',
         },
       },
     },
@@ -97,6 +98,7 @@ export class StreamsController {
       example: {
         answer:
           'v=0\r\no=- 987654321 2 IN IP4 192.168.1.100\r\ns=-\r\nt=0 0\r\n...',
+        quality: 'sub',
       },
     },
   })
@@ -126,12 +128,16 @@ export class StreamsController {
     }
     this.logger.log(`📹 Negociando WHEP para cámara: ${camera.id}`);
 
-    const answer = await this.streamsService.forwardOfferToMediaMtx(
-      body.offer,
-      camera.id,
-    );
+    const { answer, quality } =
+      await this.streamsService.forwardOfferToMediaMtx(
+        body.offer,
+        camera.id,
+        body.quality ?? 'main',
+      );
 
-    this.logger.log(`✅ Negociación WHEP exitosa para cámara: ${camera.id}`);
-    return { answer };
+    this.logger.log(
+      `✅ Negociación WHEP exitosa para cámara: ${camera.id} (calidad ${quality})`,
+    );
+    return { answer, quality };
   }
 }

@@ -123,7 +123,7 @@ describe('StreamsService — usa el CamerasService real (P5.B)', () => {
   it('cámara pedida por id: negocia con el mountPath de ESA cámara', async () => {
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A),
-    ).resolves.toBe('v=0 answer');
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
 
     expect(post).toHaveBeenCalledWith(
       expect.stringMatching(/\/porton-a\/whep$/),
@@ -207,7 +207,7 @@ describe('StreamsService — recuperación tras reiniciar MediaMTX', () => {
   const previousEnv = { ...process.env };
   let post: jest.Mock;
   let camerasService: {
-    getMountPath: jest.Mock;
+    getWhepPaths: jest.Mock;
     reregisterInMediamtx: jest.Mock;
   };
   let mediamtxService: { waitForPathReady: jest.Mock };
@@ -224,7 +224,9 @@ describe('StreamsService — recuperación tras reiniciar MediaMTX', () => {
     process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
     post = jest.fn();
     camerasService = {
-      getMountPath: jest.fn().mockResolvedValue('porton-a'),
+      getWhepPaths: jest
+        .fn()
+        .mockResolvedValue({ mountPath: 'porton-a', subMountPath: null }),
       reregisterInMediamtx: jest.fn().mockResolvedValue(true),
     };
     mediamtxService = { waitForPathReady: jest.fn().mockResolvedValue(true) };
@@ -256,7 +258,7 @@ describe('StreamsService — recuperación tras reiniciar MediaMTX', () => {
 
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A),
-    ).resolves.toBe('v=0 answer');
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
 
     expect(camerasService.reregisterInMediamtx).toHaveBeenCalledWith(CAM_A);
     expect(mediamtxService.waitForPathReady).toHaveBeenCalledWith('porton-a');
@@ -336,7 +338,9 @@ describe('StreamsService — recuperación tras reiniciar MediaMTX', () => {
 
 describe('StreamsController.whep — usa la cámara autorizada por CameraViewGuard', () => {
   it('negocia con la cámara del guard, no con el string crudo del body', async () => {
-    const forwardOfferToMediaMtx = jest.fn().mockResolvedValue('v=0 answer');
+    const forwardOfferToMediaMtx = jest
+      .fn()
+      .mockResolvedValue({ answer: 'v=0 answer', quality: 'main' });
     const controller = new StreamsController({
       forwardOfferToMediaMtx,
     } as unknown as StreamsService);
@@ -346,8 +350,33 @@ describe('StreamsController.whep — usa la cámara autorizada por CameraViewGua
         { offer: 'v=0 offer', cameraMount: 'string-del-cliente' },
         { authorizedCamera: { id: CAM_A, mountPath: 'porton-a' } },
       ),
-    ).resolves.toEqual({ answer: 'v=0 answer' });
-    expect(forwardOfferToMediaMtx).toHaveBeenCalledWith('v=0 offer', CAM_A);
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    expect(forwardOfferToMediaMtx).toHaveBeenCalledWith(
+      'v=0 offer',
+      CAM_A,
+      'main',
+    );
+  });
+
+  it('pasa la calidad pedida y responde la calidad servida (puede ser main aunque se pida sub)', async () => {
+    const forwardOfferToMediaMtx = jest
+      .fn()
+      .mockResolvedValue({ answer: 'v=0 answer', quality: 'main' });
+    const controller = new StreamsController({
+      forwardOfferToMediaMtx,
+    } as unknown as StreamsService);
+
+    await expect(
+      controller.whep(
+        { offer: 'v=0 offer', cameraMount: 'x', quality: 'sub' },
+        { authorizedCamera: { id: CAM_A, mountPath: 'porton-a' } },
+      ),
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    expect(forwardOfferToMediaMtx).toHaveBeenCalledWith(
+      'v=0 offer',
+      CAM_A,
+      'sub',
+    );
   });
 
   it('sin cámara autorizada (sin guard) -> 403, fail-closed', async () => {
@@ -360,5 +389,167 @@ describe('StreamsController.whep — usa la cámara autorizada por CameraViewGua
       controller.whep({ offer: 'v=0', cameraMount: CAM_A }, {}),
     ).rejects.toThrow(ForbiddenException);
     expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Vista previa en sub-stream: `quality: 'sub'` negocia con `<mount>__sub` si la
+ * cámara lo tiene; si no, o si el sub falla, se sirve el principal sin error.
+ */
+describe('StreamsService — calidad sub (vista previa)', () => {
+  const previousEnv = { ...process.env };
+  let post: jest.Mock;
+  let camerasService: {
+    getWhepPaths: jest.Mock;
+    reregisterInMediamtx: jest.Mock;
+  };
+  let mediamtxService: { waitForPathReady: jest.Mock };
+  let service: StreamsService;
+
+  const urlOf = (call: unknown[]): string => String(call[0]);
+  const NOT_CONFIGURED = axiosError(
+    400,
+    JSON.stringify({ error: "path 'porton-a__sub' is not configured" }),
+  );
+  const NO_STREAM = axiosError(
+    404,
+    JSON.stringify({ error: "no stream is available on path 'porton-a__sub'" }),
+  );
+
+  beforeEach(() => {
+    process.env.MEDIAMTX_AUTH_SECRET = MEDIAMTX_SECRET;
+    process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
+    post = jest.fn(() => of({ status: 201, data: 'v=0 answer' }));
+    camerasService = {
+      getWhepPaths: jest.fn().mockResolvedValue({
+        cameraId: CAM_A,
+        mountPath: 'porton-a',
+        subMountPath: 'porton-a__sub',
+      }),
+      reregisterInMediamtx: jest.fn().mockResolvedValue(true),
+    };
+    mediamtxService = { waitForPathReady: jest.fn().mockResolvedValue(true) };
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    service = new StreamsService(
+      { post } as unknown as HttpService,
+      { log: jest.fn().mockResolvedValue(undefined) } as unknown as LogsService,
+      camerasService as unknown as CamerasService,
+      mediamtxService as unknown as MediamtxService,
+    );
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    process.env = { ...previousEnv };
+  });
+
+  it('quality ausente -> main', async () => {
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A),
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a\/whep$/);
+  });
+
+  it("'main' explícito -> main aunque la cámara tenga compañero", async () => {
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'main'),
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a\/whep$/);
+  });
+
+  it("'sub' con compañero -> negocia con <mount>__sub y responde quality sub", async () => {
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'sub' });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a__sub\/whep$/);
+  });
+
+  it("'sub' sin compañero -> principal y quality main, sin error", async () => {
+    camerasService.getWhepPaths.mockResolvedValue({
+      mountPath: 'porton-a',
+      subMountPath: null,
+    });
+
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a\/whep$/);
+  });
+
+  it('path compañero no configurado -> cae a main SIN recuperar el sub (warn con el id de la cámara)', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn');
+    post
+      .mockReturnValueOnce(throwError(() => NOT_CONFIGURED))
+      .mockReturnValueOnce(of({ status: 201, data: 'v=0 answer' }));
+
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    expect(camerasService.reregisterInMediamtx).not.toHaveBeenCalled();
+    expect(mediamtxService.waitForPathReady).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(urlOf(post.mock.calls[1])).toMatch(/\/porton-a\/whep$/);
+    const warned = warn.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(warned).toMatch(/porton-a__sub no está configurado/);
+    expect(warned).toContain(CAM_A);
+    expect(warned).not.toMatch(/admin:|Sup3r/);
+  });
+
+  it('peor caso: sub falla -> principal no configurado -> recupera el principal -> principal = 3 POST y 1 recuperación', async () => {
+    post
+      .mockReturnValueOnce(throwError(() => NOT_CONFIGURED))
+      .mockReturnValueOnce(
+        throwError(() =>
+          axiosError(
+            400,
+            JSON.stringify({ error: "path 'porton-a' is not configured" }),
+          ),
+        ),
+      )
+      .mockReturnValueOnce(of({ status: 201, data: 'v=0 answer' }));
+
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    expect(post).toHaveBeenCalledTimes(3);
+    expect(camerasService.reregisterInMediamtx).toHaveBeenCalledTimes(1);
+    expect(mediamtxService.waitForPathReady).toHaveBeenCalledTimes(1);
+    expect(mediamtxService.waitForPathReady).toHaveBeenCalledWith('porton-a');
+  });
+
+  it('el sub no tiene stream -> UN reintento con el principal y quality main', async () => {
+    post
+      .mockReturnValueOnce(throwError(() => NO_STREAM))
+      .mockReturnValueOnce(of({ status: 201, data: 'v=0 answer' }));
+
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a__sub\/whep$/);
+    expect(urlOf(post.mock.calls[1])).toMatch(/\/porton-a\/whep$/);
+    expect(camerasService.reregisterInMediamtx).not.toHaveBeenCalled();
+  });
+
+  it('el sub y el principal fallan -> error del principal (503 sin stream), sin más intentos', async () => {
+    post.mockReturnValue(
+      throwError(() =>
+        axiosError(
+          404,
+          JSON.stringify({
+            error: "no stream is available on path 'porton-a'",
+          }),
+        ),
+      ),
+    );
+
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).rejects.toThrow(ServiceUnavailableException);
+    expect(post).toHaveBeenCalledTimes(2);
   });
 });

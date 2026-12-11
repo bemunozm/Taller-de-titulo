@@ -35,6 +35,8 @@ export interface CameraSummary {
   mountPath: string;
   active: boolean;
   registeredInMediamtx: boolean;
+  /** La app puede pedir el sub-stream (calidad normal) de esta cámara; nunca expone la URL de origen. */
+  hasSubStream: boolean;
 }
 
 /** Ids de los roles del actor (acepta ids sueltos o roles poblados). */
@@ -58,7 +60,10 @@ export function isCameraAssignedToRoles(
   return roleIds.some((roleId) => cameraRoleIds.includes(roleId));
 }
 
-export function toCameraSummary(camera: Camera): CameraSummary {
+export function toCameraSummary(
+  camera: Camera,
+  hasSubStream: boolean,
+): CameraSummary {
   return {
     id: camera.id,
     name: camera.name,
@@ -66,5 +71,6 @@ export function toCameraSummary(camera: Camera): CameraSummary {
     mountPath: camera.mountPath,
     active: camera.active,
     registeredInMediamtx: camera.registeredInMediamtx,
+    hasSubStream,
   };
 }

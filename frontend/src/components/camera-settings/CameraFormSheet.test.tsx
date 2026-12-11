@@ -265,6 +265,7 @@ describe('CameraFormSheet: comprobando el video', () => {
     expect(await screen.findByText('Llega video')).toBeInTheDocument()
     expect(screen.getByText('La cámara ya quedó agregada.')).toBeInTheDocument()
     expect(screen.getByTestId('video')).toBeInTheDocument()
+    expect(screen.getByTestId('video')).toHaveAttribute('data-quality', 'main')
 
     await user.click(screen.getByRole('button', { name: 'Listo' }))
     expect(handlers.onFinishCreate).toHaveBeenCalledWith(CREATED)
