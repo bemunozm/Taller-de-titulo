@@ -4,8 +4,9 @@ import userEvent from '@testing-library/user-event'
 import { toast } from 'react-toastify'
 import { playerMock } from '@/test/playerMock'
 import { dragTo, tapAt, installEditorGeometry } from '@/test/editorGeometry'
+import { ApiError } from '@/helpers/httpErrors'
 import { renderWithProviders } from '@/test/renderWithProviders'
-import type { DirectionLine, GuardianZone } from '@/types/index'
+import type { DirectionLine, GuardianFaceMode, GuardianZone } from '@/types/index'
 import { GuardianSheet, type GuardianSheetCamera, type GuardianSheetTool } from './GuardianSheet'
 
 const cameraApi = vi.hoisted(() => ({
@@ -40,15 +41,28 @@ const SAVED_LINE: DirectionLine = { from: { x: 0.3, y: 0.6 }, to: { x: 0.7, y: 0
 interface Options {
   camera?: Partial<GuardianSheetCamera>
   canEdit?: boolean
+  /** Con `cameras.enable-ia`; por defecto permite apagado y recorte (no comparar). */
   canEditFace?: boolean
+  /** Niveles que la persona puede poner; pisa a `canEditFace`. */
+  faceModes?: ReadonlyArray<GuardianFaceMode>
+  faceFunctionEnabled?: boolean
   initialTool?: GuardianSheetTool
 }
 
-async function renderSheet({ camera, canEdit = true, canEditFace = canEdit, initialTool = 'zones' }: Options = {}) {
+async function renderSheet({ camera, canEdit = true, canEditFace = canEdit, faceModes, faceFunctionEnabled, initialTool = 'zones' }: Options = {}) {
   const onClose = vi.fn()
   const onSaved = vi.fn()
   const view = renderWithProviders(
-    <GuardianSheet camera={{ ...BASE, ...camera }} canEdit={canEdit} canEditFace={canEditFace} initialTool={initialTool} open onClose={onClose} onSaved={onSaved} />,
+    <GuardianSheet
+      camera={{ ...BASE, ...camera }}
+      canEdit={canEdit}
+      faceModes={faceModes ?? (canEditFace ? ['off', 'bestshot'] : [])}
+      faceFunctionEnabled={faceFunctionEnabled}
+      initialTool={initialTool}
+      open
+      onClose={onClose}
+      onSaved={onSaved}
+    />,
   )
   await screen.findByRole('dialog', { name: 'Guardián' })
   return { ...view, onClose, onSaved, user: userEvent.setup() }
@@ -312,7 +326,7 @@ describe('GuardianSheet: línea de paso', () => {
     expect(screen.getByText('Salió')).toBeInTheDocument()
     expect(screen.getByText('Cruza en sentido contrario (hacia adentro)')).toBeInTheDocument()
     expect(screen.getByText('Entró')).toBeInTheDocument()
-    expect(screen.getByText(/No se identifica a nadie/)).toBeInTheDocument()
+    expect(screen.getByText(/La línea solo cuenta quién entra y quién sale/)).toBeInTheDocument()
   })
 
   it('dos toques dibujan la línea y se guarda solo la línea, sin tocar las zonas', async () => {
@@ -641,7 +655,7 @@ describe('GuardianSheet: borrador de merodeo, guardado y datos nuevos', () => {
 
   it('datos nuevos de la cámara mientras hay un dibujo a medio hacer no lo pisan', async () => {
     const onClose = vi.fn()
-    const view = renderWithProviders(<GuardianSheet camera={{ ...BASE }} canEdit canEditFace initialTool="zones" open onClose={onClose} />)
+    const view = renderWithProviders(<GuardianSheet camera={{ ...BASE }} canEdit faceModes={['off', 'bestshot']} initialTool="zones" open onClose={onClose} />)
     const surface = await screen.findByTestId('editor-surface')
     tapAt(surface, 0.1, 0.1)
     tapAt(surface, 0.9, 0.1)
@@ -651,7 +665,7 @@ describe('GuardianSheet: borrador de merodeo, guardado y datos nuevos', () => {
       <GuardianSheet
         camera={{ ...BASE, guardianZones: [{ points: TRIANGLE, type: 'loitering', loiterSeconds: 90 }], guardianPassageLine: SAVED_LINE }}
         canEdit
-        canEditFace
+        faceModes={['off', 'bestshot']}
         initialTool="zones"
         open
         onClose={onClose}
@@ -665,29 +679,47 @@ describe('GuardianSheet: borrador de merodeo, guardado y datos nuevos', () => {
   })
 })
 
-describe('GuardianSheet: mejor foto del rostro', () => {
-  const FACE_SWITCH = { name: 'Mejor foto del rostro' }
+describe('GuardianSheet: rostro de quien cruza', () => {
+  const GROUP = { name: 'Rostro de quien cruza' }
+  const OFF = { name: /^Apagado/ }
+  const BESTSHOT = { name: /^Guardar el mejor recorte/ }
+  const COMPARE = { name: /^Comparar con rostros registrados \(en prueba\)/ }
+  const NEEDS_PERMISSION = 'Necesitas permiso para administrar el registro de rostros.'
+  const FUNCTION_OFF = 'El registro de rostros está apagado en esta instalación.'
+  const COMPARE_NOTICE = /Se procesará el rostro de todas las personas que crucen por esta cámara, también de quienes no se registraron\. Asegúrate de tener un aviso visible en el acceso\./
+  const ALL_MODES = ['off', 'bestshot', 'shadow'] as const
 
-  it('explica qué hace en lenguaje simple y arranca apagada', async () => {
-    await renderSheet()
+  it('es un grupo de opciones con las tres explicaciones y arranca en apagado', async () => {
+    await renderSheet({ faceModes: ALL_MODES, faceFunctionEnabled: true })
 
-    const toggle = screen.getByRole('switch', FACE_SWITCH)
-    expect(toggle).toHaveAttribute('aria-checked', 'false')
-    expect(toggle).toBeEnabled()
-    expect(screen.getByText(/Guarda un recorte del rostro mejor captado de cada persona que pasa\. No identifica a las personas/)).toBeInTheDocument()
-    expect(screen.getByText(/Se conserva el mismo tiempo que las fotos de los pasos/)).toBeInTheDocument()
+    expect(screen.getByRole('radiogroup', GROUP)).toBeInTheDocument()
+    expect(screen.getAllByRole('radio')).toHaveLength(3)
+    expect(screen.getByRole('radio', OFF)).toBeChecked()
+    expect(screen.getByRole('radio', OFF)).toHaveAccessibleDescription('No se guarda nada del rostro.')
+    expect(screen.getByRole('radio', BESTSHOT)).toHaveAccessibleDescription(
+      'Junto a la foto del paso se guarda un recorte del rostro, para revisar quién cruzó. No se compara con nadie.',
+    )
+    expect(screen.getByRole('radio', COMPARE)).toHaveAccessibleDescription(
+      'Además compara el rostro de quien cruza con los residentes que registraron el suyo. El resultado solo lo ve la administración, no abre nada ni avisa a nadie.',
+    )
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument()
   })
 
-  it('arranca encendida cuando la cámara ya está en bestshot', async () => {
-    await renderSheet({ camera: { guardianFaceMode: 'bestshot' } })
+  it.each([
+    ['off', OFF],
+    ['bestshot', BESTSHOT],
+    ['shadow', COMPARE],
+  ] as const)('parte del nivel real de la cámara: %s', async (mode, name) => {
+    await renderSheet({ camera: { guardianFaceMode: mode }, faceModes: ALL_MODES, faceFunctionEnabled: true })
 
-    expect(screen.getByRole('switch', FACE_SWITCH)).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('radio', name)).toBeChecked()
+    expect(screen.getAllByRole('radio', { checked: true })).toHaveLength(1)
   })
 
-  it('activarla y guardar envía solo bestshot, sin tocar zonas ni línea', async () => {
+  it('elegir el recorte y guardar envía solo bestshot, sin tocar zonas ni línea', async () => {
     const { user, onClose, onSaved } = await renderSheet({ camera: { guardianPassageLine: SAVED_LINE } })
 
-    await user.click(screen.getByRole('switch', FACE_SWITCH))
+    await user.click(screen.getByRole('radio', BESTSHOT))
     await user.click(screen.getByRole('button', SAVE))
 
     await waitFor(() => expect(cameraApi.updateCameraGuardianFace).toHaveBeenCalledWith(BASE.id, 'bestshot'))
@@ -697,24 +729,51 @@ describe('GuardianSheet: mejor foto del rostro', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
-  it('desactivarla guarda off', async () => {
+  it('apagar guarda off', async () => {
     const { user } = await renderSheet({ camera: { guardianFaceMode: 'bestshot', guardianPassageLine: SAVED_LINE } })
 
-    await user.click(screen.getByRole('switch', FACE_SWITCH))
+    await user.click(screen.getByRole('radio', OFF))
     await user.click(screen.getByRole('button', SAVE))
 
     await waitFor(() => expect(cameraApi.updateCameraGuardianFace).toHaveBeenCalledWith(BASE.id, 'off'))
   })
 
+  it('las flechas pasan de una opción a otra y la eligen; Inicio y Fin van a los extremos', async () => {
+    const { user } = await renderSheet({ faceModes: ALL_MODES, faceFunctionEnabled: true })
+
+    screen.getByRole('radio', OFF).focus()
+    await user.keyboard('{ArrowDown}')
+    expect(screen.getByRole('radio', BESTSHOT)).toBeChecked()
+    expect(screen.getByRole('radio', BESTSHOT)).toHaveFocus()
+    await user.keyboard('{ArrowRight}')
+    expect(screen.getByRole('radio', COMPARE)).toBeChecked()
+    await user.keyboard('{ArrowDown}')
+    expect(screen.getByRole('radio', OFF)).toBeChecked()
+    await user.keyboard('{ArrowUp}')
+    expect(screen.getByRole('radio', COMPARE)).toBeChecked()
+    await user.keyboard('{Home}')
+    expect(screen.getByRole('radio', OFF)).toBeChecked()
+    await user.keyboard('{End}')
+    expect(screen.getByRole('radio', COMPARE)).toBeChecked()
+  })
+
+  it('solo la opción elegida entra en el orden de Tab', async () => {
+    await renderSheet({ camera: { guardianFaceMode: 'bestshot' }, faceModes: ALL_MODES, faceFunctionEnabled: true })
+
+    expect(screen.getByRole('radio', BESTSHOT)).toHaveAttribute('tabindex', '0')
+    expect(screen.getByRole('radio', OFF)).toHaveAttribute('tabindex', '-1')
+    expect(screen.getByRole('radio', COMPARE)).toHaveAttribute('tabindex', '-1')
+  })
+
   it('cambiarla cuenta como cambio sin guardar y volver atrás lo quita', async () => {
     const { user } = await renderSheet()
 
-    await user.click(screen.getByRole('switch', FACE_SWITCH))
+    await user.click(screen.getByRole('radio', BESTSHOT))
     await user.click(screen.getByRole('button', { name: 'Cancelar' }))
     expect(await screen.findByText('¿Salir sin guardar?')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Seguir editando' }))
 
-    await user.click(screen.getByRole('switch', FACE_SWITCH))
+    await user.click(screen.getByRole('radio', OFF))
     await user.click(screen.getByRole('button', SAVE))
     expect(toast.info).toHaveBeenCalledWith('No hay cambios para guardar')
     expect(cameraApi.updateCameraGuardianFace).not.toHaveBeenCalled()
@@ -724,10 +783,10 @@ describe('GuardianSheet: mejor foto del rostro', () => {
     cameraApi.updateCameraGuardianFace.mockRejectedValueOnce(new Error('Sin conexión'))
     const { user, onClose } = await renderSheet({ camera: { guardianPassageLine: SAVED_LINE } })
 
-    await user.click(screen.getByRole('switch', FACE_SWITCH))
+    await user.click(screen.getByRole('radio', BESTSHOT))
     await user.click(screen.getByRole('button', SAVE))
 
-    expect(await screen.findByText('No se guardó la foto del rostro')).toBeInTheDocument()
+    expect(await screen.findByText('No se guardó el rostro de quien cruza')).toBeInTheDocument()
     expect(onClose).not.toHaveBeenCalled()
 
     await user.click(screen.getByRole('button', SAVE))
@@ -735,35 +794,35 @@ describe('GuardianSheet: mejor foto del rostro', () => {
     expect(cameraApi.updateCameraGuardianFace).toHaveBeenCalledTimes(2)
   })
 
-  it('zonas guardadas y rostro rechazado: dice qué quedó y reintenta solo la foto del rostro', async () => {
+  it('zonas guardadas y rostro rechazado: dice qué quedó y reintenta solo el rostro', async () => {
     cameraApi.updateCameraGuardianFace.mockRejectedValueOnce(new Error('Sin conexión'))
     const { user } = await renderSheet({ camera: { guardianPassageLine: SAVED_LINE } })
 
     await drawZone(user)
-    await user.click(screen.getByRole('switch', FACE_SWITCH))
+    await user.click(screen.getByRole('radio', BESTSHOT))
     await user.click(screen.getByRole('button', SAVE))
 
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('Se guardó las zonas, pero no la foto del rostro')
-    expect(alert).toHaveTextContent('Pulsa "Guardar" para reintentar solo la foto del rostro.')
+    expect(alert).toHaveTextContent('Se guardó las zonas, pero no el rostro de quien cruza')
+    expect(alert).toHaveTextContent('Pulsa "Guardar" para reintentar solo el rostro.')
   })
 
-  it('sin permiso de edición queda deshabilitada y explica que es solo lectura', async () => {
-    await renderSheet({ canEdit: false, camera: { guardianFaceMode: 'bestshot' } })
+  it('sin permiso de edición el grupo es de solo lectura y conserva el nivel', async () => {
+    const { user } = await renderSheet({ canEdit: false, canEditFace: false, camera: { guardianFaceMode: 'bestshot' } })
 
-    const toggle = screen.getByRole('switch', FACE_SWITCH)
-    expect(toggle).toBeDisabled()
-    expect(toggle).toHaveAttribute('aria-checked', 'true')
-    expect(screen.getByText(/ni la foto del rostro de esta cámara/)).toBeInTheDocument()
+    expect(screen.getByRole('radio', BESTSHOT)).toBeChecked()
+    expect(screen.getByRole('radio', OFF)).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getByText(/ni el rostro de quien cruza por esta cámara/)).toBeInTheDocument()
+    await user.click(screen.getByRole('radio', OFF))
+    expect(screen.getByRole('radio', BESTSHOT)).toBeChecked()
   })
 
-  it('sin cameras.enable-ia queda deshabilitada, lo explica y no llama a updateCameraGuardianFace', async () => {
+  it('sin cameras.enable-ia queda de solo lectura, lo explica y no llama a updateCameraGuardianFace', async () => {
     const { user } = await renderSheet({ canEdit: true, canEditFace: false, camera: { guardianPassageLine: SAVED_LINE } })
 
-    const toggle = screen.getByRole('switch', FACE_SWITCH)
-    expect(toggle).toBeDisabled()
     expect(screen.getByText(/requiere el permiso para activar o desactivar la IA/)).toBeInTheDocument()
-    await user.click(toggle)
+    await user.click(screen.getByRole('radio', BESTSHOT))
+    expect(screen.getByRole('radio', OFF)).toBeChecked()
     await drawZone(user)
     await user.click(screen.getByRole('button', SAVE))
 
@@ -774,8 +833,8 @@ describe('GuardianSheet: mejor foto del rostro', () => {
   it('con cameras.enable-ia se llama a updateCameraGuardianFace aunque falte cameras.update', async () => {
     const { user, onClose } = await renderSheet({ canEdit: false, canEditFace: true, camera: { guardianPassageLine: SAVED_LINE } })
 
-    expect(screen.getByText(/Sí puedes cambiar la foto del rostro/)).toBeInTheDocument()
-    await user.click(screen.getByRole('switch', FACE_SWITCH))
+    expect(screen.getByText(/Sí puedes cambiar el rostro de quien cruza/)).toBeInTheDocument()
+    await user.click(screen.getByRole('radio', BESTSHOT))
     await user.click(screen.getByRole('button', SAVE))
 
     await waitFor(() => expect(cameraApi.updateCameraGuardianFace).toHaveBeenCalledWith(BASE.id, 'bestshot'))
@@ -783,25 +842,153 @@ describe('GuardianSheet: mejor foto del rostro', () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
   })
 
-  it('con el Guardián apagado queda deshabilitada y lo explica', async () => {
+  it('con el Guardián apagado queda de solo lectura y lo explica', async () => {
     await renderSheet({ camera: { enableGuardian: false } })
 
-    expect(screen.getByRole('switch', FACE_SWITCH)).toBeDisabled()
-    expect(screen.getByText('Enciende el Guardián en esta cámara para usar la mejor foto del rostro.')).toBeInTheDocument()
+    expect(screen.getByRole('radio', BESTSHOT)).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getByText('Enciende el Guardián en esta cámara para cambiar el rostro de quien cruza.')).toBeInTheDocument()
   })
 
   it('con el Guardián encendido no muestra ese aviso', async () => {
     await renderSheet()
 
-    expect(screen.queryByText(/Enciende el Guardián en esta cámara para usar/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Enciende el Guardián en esta cámara para cambiar/)).not.toBeInTheDocument()
   })
 
-  it('encendida sin línea de paso avisa que no habrá fotos del rostro', async () => {
+  it('con el recorte y sin línea de paso avisa que no habrá fotos del rostro', async () => {
     const { user } = await renderSheet()
 
     expect(screen.queryByText(/no habrá fotos del rostro/)).not.toBeInTheDocument()
-    await user.click(screen.getByRole('switch', FACE_SWITCH))
+    await user.click(screen.getByRole('radio', BESTSHOT))
 
-    expect(screen.getByText(/Sin una línea de paso no se registran pasos, así que no habrá fotos del rostro/)).toBeInTheDocument()
+    expect(screen.getByText('Sin una línea de paso no se registran pasos, así que no habrá fotos del rostro.')).toBeInTheDocument()
+  })
+
+  describe('comparar con rostros registrados', () => {
+    it('sin biometrics.manage se ve deshabilitada con el motivo y no se puede elegir', async () => {
+      const { user } = await renderSheet({ faceModes: ['off', 'bestshot'], faceFunctionEnabled: true })
+
+      const compare = screen.getByRole('radio', COMPARE)
+      expect(compare).toHaveAttribute('aria-disabled', 'true')
+      expect(compare).toHaveAccessibleDescription(expect.stringContaining(NEEDS_PERMISSION))
+      await user.click(compare)
+      expect(screen.getByRole('radio', OFF)).toBeChecked()
+      expect(screen.queryByText(COMPARE_NOTICE)).not.toBeInTheDocument()
+    })
+
+    it('con la función de rostro apagada se ve deshabilitada con el motivo', async () => {
+      const { user } = await renderSheet({ faceModes: ALL_MODES, faceFunctionEnabled: false })
+
+      const compare = screen.getByRole('radio', COMPARE)
+      expect(compare).toHaveAttribute('aria-disabled', 'true')
+      expect(compare).toHaveAccessibleDescription(expect.stringContaining(FUNCTION_OFF))
+      await user.click(compare)
+      expect(screen.getByRole('radio', OFF)).toBeChecked()
+    })
+
+    it('las flechas saltan la opción deshabilitada', async () => {
+      const { user } = await renderSheet({ faceModes: ['off', 'bestshot'], faceFunctionEnabled: true })
+
+      screen.getByRole('radio', OFF).focus()
+      await user.keyboard('{ArrowDown}{ArrowDown}')
+      expect(screen.getByRole('radio', OFF)).toBeChecked()
+    })
+
+    it('con todo en orden se elige, avisa antes de guardar y envía shadow', async () => {
+      const { user, onClose } = await renderSheet({ camera: { guardianPassageLine: SAVED_LINE }, faceModes: ALL_MODES, faceFunctionEnabled: true })
+
+      expect(screen.queryByText(COMPARE_NOTICE)).not.toBeInTheDocument()
+      await user.click(screen.getByRole('radio', COMPARE))
+      expect(screen.getByRole('radio', COMPARE)).toBeChecked()
+      expect(screen.getByText(COMPARE_NOTICE)).toBeInTheDocument()
+      expect(cameraApi.updateCameraGuardianFace).not.toHaveBeenCalled()
+
+      await user.click(screen.getByRole('button', SAVE))
+      await waitFor(() => expect(cameraApi.updateCameraGuardianFace).toHaveBeenCalledWith(BASE.id, 'shadow'))
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+    })
+
+    it('el aviso se va al volver a otro nivel', async () => {
+      const { user } = await renderSheet({ faceModes: ALL_MODES, faceFunctionEnabled: true })
+
+      await user.click(screen.getByRole('radio', COMPARE))
+      expect(screen.getByText(COMPARE_NOTICE)).toBeInTheDocument()
+      await user.click(screen.getByRole('radio', BESTSHOT))
+      expect(screen.queryByText(COMPARE_NOTICE)).not.toBeInTheDocument()
+    })
+
+    it('con comparar y sin línea de paso avisa que no habrá fotos ni comparación', async () => {
+      const { user } = await renderSheet({ faceModes: ALL_MODES, faceFunctionEnabled: true })
+
+      await user.click(screen.getByRole('radio', COMPARE))
+      expect(screen.getByText('Sin una línea de paso no se registran pasos, así que no habrá fotos del rostro ni comparación.')).toBeInTheDocument()
+    })
+
+    it('una cámara ya en shadow que la persona no puede elegir se ve elegida, con el motivo, sin aviso de "primera vez"', async () => {
+      await renderSheet({ camera: { guardianFaceMode: 'shadow' }, faceModes: ['off', 'bestshot'], faceFunctionEnabled: true })
+
+      expect(screen.getByRole('radio', COMPARE)).toBeChecked()
+      expect(screen.getByRole('radio', COMPARE)).toHaveAccessibleDescription(expect.stringContaining(NEEDS_PERMISSION))
+      expect(screen.queryByText(COMPARE_NOTICE)).not.toBeInTheDocument()
+    })
+
+    it('guardar otros campos NO cambia el nivel shadow de la cámara', async () => {
+      const { user, onClose } = await renderSheet({ camera: { guardianFaceMode: 'shadow' }, faceModes: ['off', 'bestshot'], faceFunctionEnabled: false })
+
+      await drawZone(user)
+      await user.click(screen.getByRole('button', SAVE))
+
+      await waitFor(() => expect(cameraApi.updateCameraGuardianZones).toHaveBeenCalledTimes(1))
+      expect(cameraApi.updateCameraGuardianFace).not.toHaveBeenCalled()
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+    })
+
+    it('una cámara en shadow, sin cambiar el nivel, no pide guardar el rostro', async () => {
+      const { user } = await renderSheet({ camera: { guardianFaceMode: 'shadow' }, faceModes: ALL_MODES, faceFunctionEnabled: true })
+
+      await user.click(screen.getByRole('button', SAVE))
+      expect(toast.info).toHaveBeenCalledWith('No hay cambios para guardar')
+      expect(cameraApi.updateCameraGuardianFace).not.toHaveBeenCalled()
+    })
+
+    it('bajar de shadow a un nivel menor sí se guarda', async () => {
+      const { user } = await renderSheet({ camera: { guardianFaceMode: 'shadow', guardianPassageLine: SAVED_LINE }, faceModes: ['off', 'bestshot'], faceFunctionEnabled: true })
+
+      await user.click(screen.getByRole('radio', BESTSHOT))
+      await user.click(screen.getByRole('button', SAVE))
+
+      await waitFor(() => expect(cameraApi.updateCameraGuardianFace).toHaveBeenCalledWith(BASE.id, 'bestshot'))
+    })
+
+    it('un 403 del servidor lo explica en español, deshabilita la opción y no cierra la hoja', async () => {
+      cameraApi.updateCameraGuardianFace.mockRejectedValueOnce(new ApiError('Forbidden resource', 403))
+      const { user, onClose } = await renderSheet({ camera: { guardianPassageLine: SAVED_LINE }, faceModes: ALL_MODES, faceFunctionEnabled: true })
+
+      await user.click(screen.getByRole('radio', COMPARE))
+      await user.click(screen.getByRole('button', SAVE))
+
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent('No se guardó el rostro de quien cruza')
+      expect(alert).toHaveTextContent(NEEDS_PERMISSION)
+      expect(alert).not.toHaveTextContent('Forbidden')
+      expect(onClose).not.toHaveBeenCalled()
+      expect(screen.getByRole('radio', COMPARE)).toHaveAccessibleDescription(expect.stringContaining(NEEDS_PERMISSION))
+    })
+
+    it('un 409 del servidor dice que el registro de rostros está apagado, sin el nombre de la variable', async () => {
+      cameraApi.updateCameraGuardianFace.mockRejectedValueOnce(
+        new ApiError('El reconocimiento facial está apagado en este sistema (FACE_ENROLLMENT_ENABLED): no se puede poner el rostro del Guardián en modo sombra.', 409),
+      )
+      const { user, onClose } = await renderSheet({ camera: { guardianPassageLine: SAVED_LINE }, faceModes: ALL_MODES })
+
+      await user.click(screen.getByRole('radio', COMPARE))
+      await user.click(screen.getByRole('button', SAVE))
+
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent(FUNCTION_OFF)
+      expect(alert).not.toHaveTextContent('FACE_ENROLLMENT_ENABLED')
+      expect(onClose).not.toHaveBeenCalled()
+      expect(screen.getByRole('radio', COMPARE)).toHaveAccessibleDescription(expect.stringContaining(FUNCTION_OFF))
+    })
   })
 })

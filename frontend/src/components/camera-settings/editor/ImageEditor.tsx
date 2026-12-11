@@ -977,11 +977,11 @@ function describeHint(input: HintInput): string {
     if (input.hasLineStart) return 'Marca el segundo punto de la línea.'
     if (input.hasLine) {
       return input.lineKind === 'passage'
-        ? 'Arrastra los extremos para moverla. Dibújala sobre la puerta, de lado a lado. No se identifica a nadie.'
+        ? 'Arrastra los extremos para moverla. Dibújala sobre la puerta, de lado a lado. La línea solo cuenta quién entra y quién sale.'
         : 'Arrastra los extremos para moverla. La flecha muestra hacia dónde se mueve el vehículo.'
     }
     return input.lineKind === 'passage'
-      ? 'Marca los dos extremos de la línea sobre la puerta, de lado a lado. No se identifica a nadie.'
+      ? 'Marca los dos extremos de la línea sobre la puerta, de lado a lado. La línea solo cuenta quién entra y quién sale.'
       : 'Marca los dos extremos de la línea, de lado a lado del portón.'
   }
   if (input.traceLength > 0) {

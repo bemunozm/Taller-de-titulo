@@ -40,8 +40,32 @@ vi.mock('react-toastify', () => ({ toast: { success: vi.fn(), error: vi.fn(), in
 vi.mock('@/components/camera-settings/sheets', () => ({
   PlatesSheet: ({ camera, canEdit, open }: { camera: { name: string }; canEdit: boolean; open: boolean }) =>
     open ? <div data-testid="plates-sheet">{`Patentes de ${camera.name} (${canEdit ? 'edita' : 'lee'})`}</div> : null,
-  GuardianSheet: ({ camera, initialTool, open }: { camera: { name: string }; initialTool: string; open: boolean }) =>
-    open ? <div data-testid="guardian-sheet">{`Guardián de ${camera.name} (${initialTool})`}</div> : null,
+  GuardianSheet: ({
+    camera,
+    initialTool,
+    open,
+    faceModes,
+    faceFunctionEnabled,
+  }: {
+    camera: { name: string }
+    initialTool: string
+    open: boolean
+    faceModes: string[]
+    faceFunctionEnabled?: boolean
+  }) =>
+    open ? (
+      <div data-testid="guardian-sheet" data-face-modes={faceModes.join(',')} data-face-enabled={String(faceFunctionEnabled)}>
+        {`Guardián de ${camera.name} (${initialTool})`}
+      </div>
+    ) : null,
+}))
+
+const biometricState = vi.hoisted(() => ({ data: undefined as { enabled: boolean } | undefined, enabledArg: false }))
+vi.mock('@/hooks/useBiometrics', () => ({
+  useBiometricState: (enabled: boolean) => {
+    biometricState.enabledArg = enabled
+    return { data: enabled ? biometricState.data : undefined }
+  },
 }))
 
 const permissionsState = vi.hoisted<PermissionsState>(() => ({ permissions: [], isSuperAdmin: false }))
@@ -275,6 +299,39 @@ describe('CamerasSettingsView: estado en la URL', () => {
     view.unmount()
     renderView(`/settings/cameras?camera=${CAMERA_ID}&sheet=passage`)
     expect(await screen.findByTestId('guardian-sheet')).toHaveTextContent('(passage-line)')
+  })
+
+  it('al Guardián le pasa los niveles de rostro que la persona puede poner', async () => {
+    permissionsState.permissions = ['cameras.read', 'cameras.update']
+    const first = renderView(`/settings/cameras?camera=${CAMERA_ID}&sheet=guardian`)
+    expect(await screen.findByTestId('guardian-sheet')).toHaveAttribute('data-face-modes', '')
+    first.unmount()
+
+    permissionsState.permissions = ['cameras.read', 'cameras.update', 'cameras.enable-ia']
+    const second = renderView(`/settings/cameras?camera=${CAMERA_ID}&sheet=guardian`)
+    expect(await screen.findByTestId('guardian-sheet')).toHaveAttribute('data-face-modes', 'off,bestshot')
+    expect(biometricState.enabledArg).toBe(false)
+    second.unmount()
+
+    permissionsState.permissions = ['cameras.read', 'cameras.update', 'cameras.enable-ia', 'biometrics.manage']
+    renderView(`/settings/cameras?camera=${CAMERA_ID}&sheet=guardian`)
+    expect(await screen.findByTestId('guardian-sheet')).toHaveAttribute('data-face-modes', 'off,bestshot,shadow')
+  })
+
+  it('no lee el estado de la función de rostro sin la hoja del Guardián abierta', async () => {
+    permissionsState.permissions = ['cameras.read', 'cameras.update', 'cameras.enable-ia', 'biometrics.manage']
+    biometricState.data = { enabled: false }
+    renderView(`/settings/cameras?camera=${CAMERA_ID}`)
+    await screen.findByRole('complementary', { name: 'Detalle de la cámara' })
+    expect(biometricState.enabledArg).toBe(false)
+  })
+
+  it('con la función de rostro apagada se lo dice a la hoja del Guardián', async () => {
+    permissionsState.permissions = ['cameras.read', 'cameras.update', 'cameras.enable-ia', 'biometrics.manage']
+    biometricState.data = { enabled: false }
+    renderView(`/settings/cameras?camera=${CAMERA_ID}&sheet=guardian`)
+    expect(await screen.findByTestId('guardian-sheet')).toHaveAttribute('data-face-enabled', 'false')
+    expect(biometricState.enabledArg).toBe(true)
   })
 
   it('"Configurar" del panel pone ?sheet= en la URL', async () => {
