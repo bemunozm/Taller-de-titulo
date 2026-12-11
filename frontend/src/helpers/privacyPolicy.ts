@@ -13,6 +13,15 @@ export const PROFILE_PRIVACY_HASH = '#privacidad'
 export const PROFILE_PRIVACY_PATH = `/my-profile${PROFILE_PRIVACY_HASH}`
 
 /**
+ * Versión 5.0 (2026-12-10): se declara el registro opcional del rostro del
+ * residente (solo con su autorización, para mayores de 18 años): qué se guarda,
+ * por cuánto tiempo y cómo se revoca, y la comparación "en sombra" del rostro de
+ * quien cruza una puerta con los rostros registrados, donde el condominio la
+ * activa: el resultado solo lo ve la administración, no abre ni avisa nada, y de
+ * quien no se registró no se guarda el código del rostro. La sección 12 deja de
+ * decir "sin reconocimiento facial". Un tratamiento nuevo es un cambio de
+ * versión mayor, y quien ya aceptó una versión anterior la acepta de nuevo.
+ *
  * Versión 4.0 (2026-12-09): se declara el recorte del rostro de quien cruza una
  * puerta con registro de personas (opcional, apagado por defecto; no identifica
  * a nadie ni genera plantilla biométrica; mismo plazo que la foto del paso).
@@ -23,10 +32,10 @@ export const PROFILE_PRIVACY_PATH = `/my-profile${PROFILE_PRIVACY_HASH}`
  * almacena las imágenes. Un tratamiento nuevo o un encargado nuevo es un
  * cambio de versión mayor.
  */
-export const PRIVACY_POLICY_VERSION = '4.0'
+export const PRIVACY_POLICY_VERSION = '5.0'
 /** Fecha de vigencia de esta versión, para `<time dateTime>`. */
-export const PRIVACY_POLICY_EFFECTIVE_DATE = '2026-12-09'
-export const PRIVACY_POLICY_EFFECTIVE_DATE_LABEL = '9 de diciembre de 2026'
+export const PRIVACY_POLICY_EFFECTIVE_DATE = '2026-12-10'
+export const PRIVACY_POLICY_EFFECTIVE_DATE_LABEL = '10 de diciembre de 2026'
 
 /**
  * Plazos de conservación por defecto del backend (`RetentionService`, P7 ·
@@ -59,6 +68,12 @@ export const RETENTION_DAYS = {
   systemLogs: 30,
   /** Usuario deshabilitado → anonimizado (`RETENTION_DISABLED_USERS_DAYS`). */
   disabledUsers: 30,
+  /** Registro del rostro (códigos y recortes) sin actividad registrada en el sistema (`RETENTION_BIOMETRICS_INACTIVE_DAYS`). */
+  faceInactive: 365,
+  /** Dirección IP y navegador de una autorización de rostro revocada, desde la revocación (`RETENTION_BIOMETRIC_EVIDENCE_DAYS`). */
+  faceConsentEvidence: 365,
+  /** Resultado de la comparación de rostros de un paso: cae con la foto del paso (`RETENTION_IMAGES_DAYS`). */
+  faceComparison: 30,
 } as const
 
 export type RetentionKey = keyof typeof RETENTION_DAYS
@@ -79,6 +94,8 @@ export interface RetentionRule {
   days: number | null
   /** Desde cuándo corre el plazo. */
   from: string
+  /** Texto de la columna "Plazo" cuando no hay un número de días (ninguna fila lo usa hoy). */
+  periodLabel?: string
 }
 
 export const RETENTION_RULES: readonly RetentionRule[] = [
@@ -133,7 +150,8 @@ export const RETENTION_RULES: readonly RetentionRule[] = [
   {
     key: 'pedestrianLog',
     data: 'Registro de personas que cruzan la puerta',
-    detail: 'Hora, dirección (entró o salió) y cámara de cada paso. No incluye nombres ni identifica a la persona',
+    detail:
+      'Hora, dirección (entró o salió) y cámara de cada paso. No incluye nombres: el registro del paso no identifica a la persona (el resultado de la comparación de rostros, si está activa en esa cámara, se guarda aparte)',
     action: 'Se borra',
     days: RETENTION_DAYS.pedestrianLog,
     from: 'desde el paso',
@@ -180,6 +198,33 @@ export const RETENTION_RULES: readonly RetentionRule[] = [
     from: 'desde la baja',
   },
   {
+    key: 'faceInactive',
+    data: 'Registro de tu rostro (solo si lo autorizas)',
+    detail:
+      'Un código numérico y un recorte pequeño por cada toma. Si revocas la autorización, el código se borra en el momento y el recorte también (si el almacenamiento falla, en el siguiente barrido diario)',
+    action: 'Se borra',
+    days: RETENTION_DAYS.faceInactive,
+    from: 'sin actividad registrada en el sistema',
+  },
+  {
+    key: 'faceConsentEvidence',
+    data: 'Constancia de tu autorización de rostro',
+    detail:
+      'Si la revocas, queda marcada como revocada, con su fecha, la versión del texto aceptado, tu edad registrada y el motivo. La dirección IP y el navegador desde los que la diste se conservan mientras la autorización siga vigente y hasta el plazo indicado después de revocarla',
+    action: 'Se borran la dirección IP y el navegador; si pides borrar tus datos, se borran de inmediato',
+    days: RETENTION_DAYS.faceConsentEvidence,
+    from: 'desde que la revocas (dirección IP y navegador)',
+  },
+  {
+    key: 'faceComparison',
+    data: 'Resultado de la comparación de rostros',
+    detail:
+      'Solo en las cámaras donde el condominio activa la comparación. Si el sistema identificó a una persona registrada: a quién (y, si un administrador lo revisó, a quién confirmó), números de parecido, la cámara y la hora. De quien no está registrado: solo que no hubo identificación, el motivo y un número de parecido, sin nombre ni vínculo con ninguna persona',
+    action: 'Se borra, junto con la foto del paso. Si revocas tu autorización, se borran de inmediato los resultados asociados a ti',
+    days: RETENTION_DAYS.faceComparison,
+    from: 'desde el paso',
+  },
+  {
     key: 'audio',
     data: 'Audio de las llamadas',
     detail: 'Tu voz en el citófono o el kiosko',
@@ -199,6 +244,9 @@ export const DATA_EXPORT_CONTENTS: readonly string[] = [
   'Tus vehículos',
   'Las visitas que creaste',
   'Tus notificaciones',
+  'Cada autorización de rostro que diste: versión del texto, fechas en que la diste y la revocaste, motivo, edad registrada, declaración de mayoría de edad, y la dirección IP y el navegador mientras se conservan',
+  'Tus tomas de rostro activas (posición, calidad y fecha), sin imágenes ni códigos',
+  'Los pasos por una cámara con comparación de rostros en que el sistema te propuso o un administrador te confirmó: fecha, cámara y resultado',
 ]
 
 /** Lo que "Descargar mis datos" no incluye y se pide al correo de contacto. */
@@ -224,6 +272,11 @@ export const THIRD_PARTY_FONT_PROVIDERS: readonly { name: string; hosts: readonl
   },
 ]
 
+/** Columna "Plazo" de la tabla: los días, o el texto propio de la fila cuando no hay un número. */
+export function describeRetentionPeriod(rule: Pick<RetentionRule, 'days' | 'periodLabel'>): string {
+  return rule.periodLabel ?? formatRetention(rule.days)
+}
+
 /** "30 días" / "No se guarda". */
 export function formatRetention(days: number | null): string {
   if (days === null) {
@@ -245,7 +298,7 @@ export const PRIVACY_POLICY_SECTIONS = [
   { id: 'reclamo', title: 'Reclamo ante la Agencia' },
   { id: 'fuentes', title: 'De dónde obtenemos los datos' },
   { id: 'decisiones', title: 'Decisiones automatizadas' },
-  { id: 'biometria', title: 'Sin reconocimiento facial ni de voz' },
+  { id: 'biometria', title: 'Reconocimiento facial solo con tu autorización' },
   { id: 'version', title: 'Versión y cambios' },
 ] as const
 

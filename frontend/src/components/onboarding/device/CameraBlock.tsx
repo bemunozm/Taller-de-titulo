@@ -27,7 +27,7 @@ export function CameraBlock() {
       icon={CameraIcon}
       title="Cámara"
       status={STATUS[state]}
-      description="La usamos para tu foto de perfil. Solo se enciende cuando tú lo pides."
+      description="La usamos para tu foto de perfil y, si lo autorizas, para registrar tu rostro. Solo se enciende cuando tú lo pides."
     >
       {state === 'granted' ? (
         <p role="status" className="text-sm text-fg">

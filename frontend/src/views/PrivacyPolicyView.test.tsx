@@ -11,7 +11,7 @@ import {
   PRIVACY_POLICY_VERSION,
   PROFILE_PRIVACY_PATH,
   RETENTION_RULES,
-  formatRetention,
+  describeRetentionPeriod,
 } from '@/helpers/privacyPolicy'
 import { PrivacyPolicyView } from './PrivacyPolicyView'
 
@@ -102,7 +102,7 @@ describe('PrivacyPolicyView: contenido alineado con el sistema', () => {
     const table = screen.getByRole('table', { name: 'Plazos de conservación de los datos' })
     for (const rule of RETENTION_RULES) {
       const row = within(table).getByRole('row', { name: startsWith(rule.data) })
-      expect(row).toHaveTextContent(formatRetention(rule.days))
+      expect(row).toHaveTextContent(describeRetentionPeriod(rule))
     }
     // Valores por defecto del backend (P7.R).
     expect(within(table).getByRole('row', { name: startsWith('Imágenes') })).toHaveTextContent('30 días')
@@ -139,13 +139,15 @@ describe('PrivacyPolicyView: contenido alineado con el sistema', () => {
     expect(document.getElementById('reclamo')).toHaveTextContent('Agencia de Protección de Datos Personales')
   })
 
-  it('declara las decisiones automatizadas y la ausencia de reconocimiento facial y de voz', () => {
+  it('declara las decisiones automatizadas y que el reconocimiento facial es opcional y no abre accesos por sí solo', () => {
     renderPolicy()
 
-    expect(document.getElementById('decisiones')).toHaveTextContent('Una negativa nunca es definitiva sin una persona')
-    expect(document.getElementById('biometria')).toHaveTextContent(
-      'no identifica a las personas por su rostro ni por su voz',
-    )
+    const decisions = document.getElementById('decisiones')
+    expect(decisions).toHaveTextContent('Una negativa nunca es definitiva sin una persona')
+    expect(decisions).toHaveTextContent('La comparación de rostros, en las cámaras donde el condominio la activa, no produce efectos sobre ti')
+    expect(decisions).toHaveTextContent('no abre puertas ni portones, no avisa a nadie y no decide nada')
+    expect(decisions).toHaveTextContent('se publicará una versión nueva de esta política')
+    expect(decisions).not.toHaveTextContent('se usa para identificar a nadie')
   })
 })
 
@@ -190,6 +192,9 @@ describe('PrivacyPolicyView: correcciones de la revisión de P7 (ciberseguridad 
       expect(within(rights).getByText(item)).toBeInTheDocument()
     }
     expect(rights).toHaveTextContent('Las visitas que creaste')
+    expect(rights).toHaveTextContent('versión del texto, fechas en que la diste y la revocaste, motivo, edad registrada')
+    expect(rights).toHaveTextContent('la dirección IP y el navegador mientras se conservan')
+    expect(rights).toHaveTextContent('Tus tomas de rostro activas (posición, calidad y fecha), sin imágenes ni códigos')
     expect(rights).toHaveTextContent(`No incluye ${DATA_EXPORT_EXCLUDED}: esos datos se piden por correo`)
   })
 
@@ -268,7 +273,8 @@ describe('PrivacyPolicyView: registro de personas en la puerta (bitácora peaton
     expect(section).not.toBeNull()
     expect(section).toHaveTextContent('Registro de personas en la puerta')
     expect(section).toHaveTextContent('una foto, la dirección (entró o salió) y la hora de quien cruza la puerta')
-    expect(section).toHaveTextContent('No se identifica a las personas ni se usa reconocimiento facial')
+    expect(section).toHaveTextContent('solo cuenta quién entra y quién sale: no identifica a nadie ni usa reconocimiento facial')
+    expect(section).toHaveTextContent('Solo si además la administración activa la comparación de rostros en esa cámara')
     expect(section).toHaveTextContent('se guardan en Cloudflare')
     expect(section).toHaveTextContent('no se envían a la inteligencia artificial ni se usan para otros fines')
     expect(section).not.toHaveTextContent('no se envía a terceros')
@@ -282,14 +288,15 @@ describe('PrivacyPolicyView: registro de personas en la puerta (bitácora peaton
     expect(section).toHaveTextContent('Recorte del rostro')
     expect(section).toHaveTextContent('apagada por defecto')
     expect(section).toHaveTextContent('además de la foto del paso se guarda un recorte del rostro de quien cruza')
-    expect(section).toHaveTextContent('no se usa para identificar a nadie ni se convierte en una plantilla biométrica')
+    expect(section).toHaveTextContent('Con esa opción sola, el recorte no se usa para identificar a nadie ni se convierte en una plantilla biométrica')
+    expect(section).toHaveTextContent('solo si la comparación está activada en esa cámara, el rostro se compara')
     expect(section).toHaveTextContent('se elimina a los 30 días, el mismo plazo que la foto')
     expect(document.getElementById('datos')).toHaveTextContent('recorte de su rostro')
   })
 
-  it('declara la versión 4.0 vigente desde el 9 de diciembre de 2026', () => {
-    expect(PRIVACY_POLICY_VERSION).toBe('4.0')
-    expect(PRIVACY_POLICY_EFFECTIVE_DATE_LABEL).toBe('9 de diciembre de 2026')
+  it('declara la versión 5.0 vigente desde el 10 de diciembre de 2026', () => {
+    expect(PRIVACY_POLICY_VERSION).toBe('5.0')
+    expect(PRIVACY_POLICY_EFFECTIVE_DATE_LABEL).toBe('10 de diciembre de 2026')
   })
 
   it('la tabla de conservación incluye el registro (90 días) y la foto cae con las imágenes (30 días)', () => {
@@ -306,5 +313,164 @@ describe('PrivacyPolicyView: registro de personas en la puerta (bitácora peaton
     expect(document.getElementById('finalidades')).toHaveTextContent(
       'registro de personas, solo si la administración lo activa',
     )
+  })
+})
+
+describe('PrivacyPolicyView: reconocimiento facial solo con autorización (sección 12, versión 5.0)', () => {
+  it('titula la sección con la frase nueva y ya no dice que no hay reconocimiento', () => {
+    renderPolicy()
+
+    expect(screen.getByRole('heading', { level: 2, name: /Reconocimiento facial solo con tu autorización/ })).toBeInTheDocument()
+    const section = document.getElementById('biometria')
+    expect(section).not.toHaveTextContent('no identifica a las personas por su rostro ni por su voz')
+    expect(screen.queryByText(/Sin reconocimiento facial ni de voz/)).not.toBeInTheDocument()
+  })
+
+  it('declara que es opcional, para mayores de 18, en un paso aparte y revocable desde Mi perfil', () => {
+    renderPolicy()
+
+    const section = document.getElementById('biometria')
+    expect(section).toHaveTextContent('Registrar tu rostro es opcional y solo se hace con tu autorización')
+    expect(section).toHaveTextContent('mayores de 18 años')
+    expect(section).toHaveTextContent('en un paso aparte')
+    expect(section).toHaveTextContent('revocarlo cuando quieras desde Mi perfil')
+    expect(section).toHaveTextContent('se borran tus códigos y tus recortes')
+    expect(section).not.toHaveTextContent(/códigos[^.]*de inmediato/)
+  })
+
+  it('declara qué se guarda, por cuánto tiempo y que las copias de respaldo pueden conservar los códigos', () => {
+    renderPolicy()
+
+    const section = document.getElementById('biometria')
+    expect(section).toHaveTextContent('un código numérico de tu rostro, que no permite reconstruir la foto, y un recorte pequeño')
+    expect(section).toHaveTextContent('La foto original no se guarda')
+    expect(section).toHaveTextContent('la fecha en que la diste y la versión del texto que aceptaste')
+    expect(section).toHaveTextContent('Mientras dure tu autorización, y como máximo 365 días sin actividad registrada en el sistema')
+    expect(section).toHaveTextContent('el código numérico se borra en el momento y el recorte también')
+    expect(section).toHaveTextContent('en el siguiente barrido diario')
+    expect(section).toHaveTextContent('Las copias de respaldo de la base de datos pueden conservar esos códigos')
+  })
+
+  it('declara la constancia tras revocar: lo que se conserva, 365 días para la IP y el navegador y borrado inmediato si se pide la supresión', () => {
+    renderPolicy()
+
+    const section = document.getElementById('biometria')
+    expect(section).toHaveTextContent('marcado como revocado')
+    expect(section).toHaveTextContent('tu edad registrada y el motivo de la revocación')
+    expect(section).toHaveTextContent('La dirección IP y el navegador desde donde la diste se conservan hasta 365 días después de la revocación y luego se borran')
+    expect(section).toHaveTextContent('si pides la supresión de tus datos, se borran de inmediato')
+    expect(section).not.toHaveTextContent('sin un plazo definido')
+    expect(section).not.toHaveTextContent('solo la constancia')
+    expect(section).toHaveTextContent('desde Mi perfil, en Reconocimiento en el acceso')
+    const table = screen.getByRole('table', { name: 'Plazos de conservación de los datos' })
+    const row = within(table).getByRole('row', { name: startsWith('Constancia de tu autorización de rostro') })
+    expect(row).toHaveTextContent('365 días')
+    expect(row).toHaveTextContent('desde que la revocas (dirección IP y navegador)')
+    expect(row).toHaveTextContent('Se borran la dirección IP y el navegador; si pides borrar tus datos, se borran de inmediato')
+    expect(row).not.toHaveTextContent('plazo por definir')
+  })
+
+  it('declara la comparación en sombra: modo de prueba, solo la administración la ve, sin efectos, y las tomas no se usan para entrenar', () => {
+    renderPolicy()
+
+    const section = document.getElementById('biometria')
+    expect(section).not.toHaveTextContent('aún no está habilitado')
+    expect(section).not.toHaveTextContent('el registro no abre puertas ni portones ni se usa para identificar a nadie')
+    expect(section).toHaveTextContent('Cuando el condominio lo activa en una cámara de acceso peatonal, el sistema compara el rostro de quien cruza con los rostros registrados')
+    expect(section).toHaveTextContent('Hoy funciona en modo de prueba')
+    expect(section).toHaveTextContent('el resultado solo lo ve la administración (y el soporte de la plataforma), para medir si el sistema acierta')
+    expect(section).toHaveTextContent('un administrador confirma a mano quién era')
+    expect(section).toHaveTextContent('no abre puertas ni portones, no avisa a nadie, y ni los conserjes ni los residentes ven el resultado')
+    expect(section).toHaveTextContent('Si el reconocimiento llegara a abrir accesos o a tener otro efecto, se publicará una versión nueva de esta política')
+    expect(section).toHaveTextContent('no se usan para entrenar ni ajustar sistemas sin tu autorización')
+    expect(section).toHaveTextContent('el operador de la plataforma (soporte)')
+  })
+
+  it('tiene un apartado para quien cruza sin haber registrado su rostro: transitorio, sin código guardado y sin vínculo', () => {
+    renderPolicy()
+
+    const section = document.getElementById('biometria')
+    expect(section).toHaveTextContent('Si cruzas por una cámara con comparación y no registraste tu rostro')
+    expect(section).toHaveTextContent('el sistema procesa el rostro de todas las personas que cruzan, también el de quienes no se registraron')
+    expect(section).toHaveTextContent('Tu rostro se procesa de forma transitoria: el código numérico se calcula en memoria y se descarta, sin guardarse')
+    expect(section).toHaveTextContent('que no hubo identificación, el motivo y un número de parecido, sin tu nombre ni vínculo con ninguna persona')
+    expect(section).toHaveTextContent('Eso se borra con la foto del paso, a los 30 días')
+  })
+
+  it('declara qué se guarda si te identifica, su plazo, que al revocar se borra, el control de duplicados y dónde se guardan', () => {
+    renderPolicy()
+
+    const section = document.getElementById('biometria')
+    expect(section).toHaveTextContent('Si el sistema te identifica.')
+    expect(section).toHaveTextContent('se guarda que fuiste tú (y, si un administrador lo revisa, a quién confirmó que era)')
+    expect(section).toHaveTextContent('Se conserva el mismo plazo que la foto del paso: 30 días')
+    expect(section).toHaveTextContent('Si revocas tu autorización, si caduca o si tu cuenta se da de baja o se anonimiza, se borran de inmediato los resultados asociados a ti')
+    expect(section).toHaveTextContent('al revocar, se borran tus códigos y tus recortes, y también los resultados de la comparación asociados a ti')
+    expect(section).toHaveTextContent('Control de duplicados.')
+    expect(section).toHaveTextContent('Solo ve los nombres de las dos cuentas y un número de parecido, nunca imágenes ni códigos')
+    expect(section).toHaveTextContent('Los resultados de la comparación los ve solo la administración con permiso para revisarlos, y el soporte')
+    expect(section).toHaveTextContent('está en servidores ubicados en Alemania, fuera de Chile')
+    expect(section).toHaveTextContent('Las imágenes y los recortes se guardan en Cloudflare')
+    expect(section).not.toHaveTextContent('Unión Europea')
+    expect(document.getElementById('transferencias')).toHaveTextContent('en servidores ubicados en Alemania, fuera de Chile')
+  })
+
+  it('la tabla de plazos tiene la fila del resultado de la comparación (30 días, con la foto del paso) y la exportación lo incluye', () => {
+    renderPolicy()
+
+    const table = screen.getByRole('table', { name: 'Plazos de conservación de los datos' })
+    const row = within(table).getByRole('row', { name: startsWith('Resultado de la comparación de rostros') })
+    expect(row).toHaveTextContent('30 días')
+    expect(row).toHaveTextContent('desde el paso')
+    expect(row).toHaveTextContent('junto con la foto del paso')
+    expect(row).toHaveTextContent('sin nombre ni vínculo con ninguna persona')
+    expect(document.getElementById('derechos')).toHaveTextContent(
+      'Los pasos por una cámara con comparación de rostros en que el sistema te propuso o un administrador te confirmó: fecha, cámara y resultado',
+    )
+  })
+
+  it('no cita un artículo concreto como base legal del rostro', () => {
+    renderPolicy()
+
+    const purposes = document.getElementById('finalidades')
+    expect(purposes).toHaveTextContent('consentimiento expreso, que la ley exige para datos sensibles como los biométricos')
+    expect(purposes).not.toHaveTextContent('art. 12')
+  })
+
+  it('las cifras clave no afirman que no hay reconocimiento ni que el rostro es solo si lo autorizas', () => {
+    renderPolicy()
+
+    expect(screen.getByText('Rostro: registro opcional')).toBeInTheDocument()
+    expect(screen.getByText('donde se compara, solo lo ve la administración; tu voz nunca se usa para identificarte')).toBeInTheDocument()
+    expect(screen.queryByText('Rostro: solo si lo autorizas')).not.toBeInTheDocument()
+    expect(screen.queryByText('Sin reconocimiento')).not.toBeInTheDocument()
+    expect(screen.getByText('Sin audio')).toBeInTheDocument()
+    expect(screen.getAllByText('30 días').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('90 días').length).toBeGreaterThan(0)
+  })
+
+  it('declara que hoy no abre puertas, qué ve la administración y que la voz no identifica a nadie', () => {
+    renderPolicy()
+
+    const section = document.getElementById('biometria')
+    expect(section).toHaveTextContent('no abre puertas ni portones')
+    expect(section).toHaveTextContent('nunca las imágenes')
+    expect(section).toHaveTextContent('puede revocar su registro')
+    expect(section).toHaveTextContent('No usamos la voz para identificar a nadie')
+  })
+
+  it('el resto de la política no contradice la sección: datos, finalidades, exportación y tabla de plazos', () => {
+    renderPolicy()
+
+    expect(document.getElementById('datos')).toHaveTextContent('Si lo autorizas: por cada toma que registras')
+    expect(document.getElementById('datos')).toHaveTextContent('de quien no registró su rostro no se guarda el código')
+    expect(document.getElementById('datos')).not.toHaveTextContent('No se tratan datos sensibles')
+    expect(document.getElementById('finalidades')).toHaveTextContent('Registrar tu rostro para que el sistema pueda reconocerte como residente en el acceso')
+    expect(document.getElementById('finalidades')).toHaveTextContent('Comparar el rostro de quien cruza una puerta con los rostros registrados, en modo de prueba')
+    expect(document.getElementById('finalidades')).not.toHaveTextContent('cuando se habilite')
+    expect(document.getElementById('derechos')).toHaveTextContent('Tus tomas de rostro activas')
+    expect(document.getElementById('derechos')).not.toHaveTextContent('navegador guardados')
+    const table = screen.getByRole('table', { name: 'Plazos de conservación de los datos' })
+    expect(within(table).getByRole('row', { name: startsWith('Registro de tu rostro') })).toHaveTextContent('365 días')
   })
 })

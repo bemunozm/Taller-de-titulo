@@ -144,7 +144,7 @@
       "endpoint": "POST /auth/onboarding/accept-privacy",
       "body": { "version": "string ^\\d+\\.\\d+$, max 10" },
       "response200": { "version": "string", "acceptedAt": "ISO date" },
-      "rules": "SOLO acepta la version vigente (CURRENT_PRIVACY_POLICY_VERSION en backend/src/privacy/privacy-policy-version.ts, hoy '4.0'): cualquier otra da 400. Idempotente: la misma version conserva la fecha original. La aceptacion SOLO se exige en el cliente (OnboardingGate del frontend): el backend no condiciona ninguna otra ruta a ella. Quien ya termino el onboarding NO es obligado todavia a re-aceptar una version nueva de la politica (queda para la entrega siguiente).",
+      "rules": "SOLO acepta la version vigente (CURRENT_PRIVACY_POLICY_VERSION en backend/src/privacy/privacy-policy-version.ts, hoy '5.0'): cualquier otra da 400. Idempotente: la misma version conserva la fecha original. La aceptacion SOLO se exige en el cliente: durante el onboarding, el paso Privacidad; despues, la pantalla \"La politica cambio\" (/policy-update, compuerta en el layout de las rutas con sesion), que manda ahi SOLO a los residentes (cuenta cuyo destino natural es /resident) con una version aceptada distinta de la vigente (o ninguna) y sin el asistente pendiente, y acepta con este mismo endpoint. El residente bloqueado solo puede abrir /my-profile (secciones \"Privacidad y mis datos\" y \"Reconocimiento en el acceso\") para ver o borrar sus datos sin aceptar. El personal (administrador, conserje, seguridad, etc.) NUNCA es redirigido: ve una franja de aviso no bloqueante con enlace a /policy-update, donde puede aceptar o dejarlo para despues (\"Ahora no\"). El backend no condiciona ninguna otra ruta a la aceptacion: exigirla tambien en el servidor queda para la entrega siguiente.",
       "audit": "module PRIVACY, action UPDATE, entityType User, entityId = el propio usuario; newValue.version y acceptedAt; metadata.ip y metadata.userAgent"
     },
     "complete": {
@@ -154,7 +154,7 @@
       "audit": "module AUTH, action UPDATE, entityType User; metadata.ip y metadata.userAgent"
     },
     "gating": "El backend no bloquea otras rutas por onboarding pendiente ni por politica sin aceptar: lo hace el frontend.",
-    "privacyPolicyVersion": "4.0"
+    "privacyPolicyVersion": "5.0"
   },
   "deployment": {
     "order": "variables de entorno -> backend -> migracion (npm run migration:run) -> frontend. La migracion ResidentOnboarding1791770000000 aun no se aplico en ningun ambiente; el backend nuevo necesita sus columnas y tabla, y el frontend nuevo necesita el backend nuevo.",

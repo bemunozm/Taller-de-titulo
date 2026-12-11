@@ -8,26 +8,34 @@ import { renderWithProviders } from '@/test/renderWithProviders'
 vi.mock('@/lib/axios', () => ({ default: { get: vi.fn(), post: vi.fn() } }))
 
 /**
- * Los textos del asistente no pueden prometer lo que la política dice que no se hace: Vigilia no identifica
- * a nadie por su rostro ni su voz. Solo se admite la frase que lo niega.
+ * Los textos del asistente no pueden prometer más de lo que dice la política: el reconocimiento del rostro es
+ * opcional y solo con autorización. Solo se admiten las frases exactas que lo dicen; cualquier otra mención de
+ * reconocimiento, rostro o biometría rompe la prueba.
  */
 const FACE_RECOGNITION = /reconocimiento|facial|rostro|biom[eé]tric/i
-const NEGATION = 'No usamos reconocimiento facial ni de voz para identificarte.'
+const PRIVACY_FACE_TITLE = 'Reconocimiento de tu rostro'
+const PRIVACY_FACE_BODY =
+  'El registro de tu rostro es opcional y se autoriza aparte. Donde el condominio activa la comparación en el acceso, solo la administración ve el resultado y no abre nada. No usamos tu voz para identificarte.'
+const CAMERA_DESCRIPTION =
+  'La usamos para tu foto de perfil y, si lo autorizas, para registrar tu rostro. Solo se enciende cuando tú lo pides.'
 
 describe('Textos del asistente frente a la política de privacidad', () => {
-  it('el bloque de cámara solo habla de la foto de perfil y no menciona reconocimiento', () => {
+  it('el bloque de cámara dice la frase exacta y no menciona el reconocimiento en ningún otro lugar', () => {
     const { container } = render(<CameraBlock />)
+    const text = container.textContent ?? ''
 
-    expect(container.textContent).toContain('La usamos para tu foto de perfil. Solo se enciende cuando tú lo pides.')
-    expect(container.textContent).not.toMatch(FACE_RECOGNITION)
+    expect(text).toContain(CAMERA_DESCRIPTION)
+    expect(text.replace(CAMERA_DESCRIPTION, '')).not.toMatch(FACE_RECOGNITION)
   })
 
-  it('el resumen de privacidad solo menciona el reconocimiento para negarlo', () => {
+  it('el resumen de privacidad dice la frase exacta del rostro y no menciona el reconocimiento en ningún otro lugar', () => {
     const { container } = renderWithProviders(<PrivacyStep user={makeSessionUser()} onNext={() => undefined} onBack={() => undefined} onSkip={() => undefined} goToStep={() => undefined} />)
     const text = container.textContent ?? ''
 
-    expect(text).toContain(NEGATION)
-    expect(text.replace(NEGATION, '')).not.toMatch(FACE_RECOGNITION)
+    expect(text).toContain(PRIVACY_FACE_TITLE)
+    expect(text).toContain(PRIVACY_FACE_BODY)
+    expect(text.replace(PRIVACY_FACE_TITLE, '').replace(PRIVACY_FACE_BODY, '')).not.toMatch(FACE_RECOGNITION)
+    expect(text).not.toContain('No usamos reconocimiento facial')
   })
 
   it('el resumen no afirma más de lo que la política matiza: nombra a los proveedores y remite a ella', () => {

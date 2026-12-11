@@ -52,12 +52,15 @@ describe('plazos de conservación (fuente única)', () => {
       audit: 365,
       systemLogs: 30,
       disabledUsers: 30,
+      faceInactive: 365,
+      faceConsentEvidence: 365,
     })
   })
 
   it('cada fila de la tabla toma su plazo de RETENTION_DAYS', () => {
     for (const rule of RETENTION_RULES) {
       if (rule.key === 'audio') {
+        // Sin plazo en días: el audio no se almacena.
         expect(rule.days).toBeNull()
       } else {
         expect(rule.days).toBe(RETENTION_DAYS[rule.key])

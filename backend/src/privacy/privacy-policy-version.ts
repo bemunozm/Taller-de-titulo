@@ -14,4 +14,4 @@
  * y nada en el backend depende de la aceptación): queda para la entrega
  * siguiente. La aceptación solo se exige en el cliente.
  */
-export const CURRENT_PRIVACY_POLICY_VERSION = '4.0';
+export const CURRENT_PRIVACY_POLICY_VERSION = '5.0';
