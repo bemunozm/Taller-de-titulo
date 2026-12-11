@@ -6,6 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
+import { isInFaceEnrollmentPilot } from './face-enrollment-flag';
 import type { TenantActor } from '../common/tenant/tenant-actor';
 import { createMediaServiceKit } from '../test-utils/media-service.fake';
 import {
@@ -1650,6 +1651,154 @@ describe('BiometricsService', () => {
       await expect(
         service.listConsentedUsers(admin({ organizationId: null }), {}),
       ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+});
+
+describe('grupo piloto (FACE_ENROLLMENT_PILOT_ONLY)', () => {
+  const PILOT_ENV = {
+    FACE_ENROLLMENT_ENABLED: 'true',
+    FACE_ENROLLMENT_PILOT_ONLY: 'true',
+  };
+  const pilotActor = () =>
+    actor({
+      permissionNames: new Set(['biometrics.manage-own', 'biometrics.pilot']),
+    });
+
+  describe('regla isInFaceEnrollmentPilot', () => {
+    const config = (value: string | undefined) =>
+      ({
+        get: (name: string) =>
+          name === 'FACE_ENROLLMENT_PILOT_ONLY' ? value : undefined,
+      }) as unknown as ConfigService;
+    it.each([
+      ['apagada', 'false', false, true],
+      ['apagada', undefined, false, true],
+      ['apagada', 'false', true, true],
+      ['encendida', 'true', false, false],
+      ['encendida', 'true', true, true],
+    ])(
+      'variable %s (%s), permiso=%s => en el piloto: %s',
+      (_label, value, hasPermission, expected) => {
+        const permissions = new Set(hasPermission ? ['biometrics.pilot'] : []);
+        expect(isInFaceEnrollmentPilot(config(value), permissions)).toBe(
+          expected,
+        );
+      },
+    );
+  });
+
+  describe('GET /biometrics/me', () => {
+    it('fuera del piloto: enabled sigue true, eligible false y motivo not_in_pilot', async () => {
+      const { service } = build(PILOT_ENV);
+      const state = await service.getState(actor());
+      expect(state).toMatchObject({
+        enabled: true,
+        eligible: false,
+        ineligibleReason: 'not_in_pilot',
+        adultDeclarationRequired: false,
+      });
+    });
+
+    it('en el piloto: elegible', async () => {
+      const { service } = build(PILOT_ENV);
+      await expect(service.getState(pilotActor())).resolves.toMatchObject({
+        enabled: true,
+        eligible: true,
+        ineligibleReason: null,
+        adultDeclarationRequired: true,
+      });
+    });
+
+    it('menor de edad y fuera del piloto: gana underage', async () => {
+      const { service, repository } = build(PILOT_ENV);
+      repository.ages.set(USER, 15);
+      await expect(service.getState(actor())).resolves.toMatchObject({
+        eligible: false,
+        ineligibleReason: 'underage',
+      });
+    });
+
+    it('con la variable apagada todas las cuentas son elegibles; con el interruptor global apagado enabled es false', async () => {
+      const open = build({ FACE_ENROLLMENT_ENABLED: 'true' });
+      await expect(open.service.getState(actor())).resolves.toMatchObject({
+        enabled: true,
+        eligible: true,
+      });
+      const off = build({
+        FACE_ENROLLMENT_ENABLED: 'false',
+        FACE_ENROLLMENT_PILOT_ONLY: 'true',
+      });
+      await expect(off.service.getState(pilotActor())).resolves.toMatchObject({
+        enabled: false,
+      });
+    });
+  });
+
+  describe('escrituras del titular', () => {
+    const expectNotInPilot = async (promise: Promise<unknown>) => {
+      const error = await promise.catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ForbiddenException);
+      expect((error as ForbiddenException).getResponse()).toMatchObject({
+        code: 'NOT_IN_PILOT',
+        message:
+          'El registro del rostro está disponible solo para las cuentas del piloto',
+      });
+    };
+
+    it('dar consentimiento fuera del piloto: 403 NOT_IN_PILOT y no se guarda nada', async () => {
+      const { service, repository } = build(PILOT_ENV);
+      await expectNotInPilot(consent(service));
+      expect(repository.consents).toHaveLength(0);
+    });
+
+    it('subir una pose fuera del piloto: 403 NOT_IN_PILOT sin llamar al manager', async () => {
+      const { service, analyzeFace } = build(PILOT_ENV);
+      await expectNotInPilot(service.enroll(actor(), file(), 'front'));
+      expect(analyzeFace).not.toHaveBeenCalled();
+    });
+
+    it('con el interruptor global apagado gana el 503 FACE_UNAVAILABLE', async () => {
+      const { service } = build({
+        FACE_ENROLLMENT_ENABLED: 'false',
+        FACE_ENROLLMENT_PILOT_ONLY: 'true',
+      });
+      await expect(consent(service)).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
+    });
+
+    it('en el piloto: consiente y registra normalmente', async () => {
+      const { service, analyzeFace } = build(PILOT_ENV);
+      analyzeFace.mockResolvedValue(accepted());
+      await consent(service, pilotActor());
+      const result = await service.enroll(pilotActor(), file(), 'front');
+      expect(result.kind).toBe('enrolled');
+    });
+  });
+
+  describe('lo que siempre funciona fuera del piloto', () => {
+    it('revocar, borrar una pose y leer el propio recorte', async () => {
+      const { service, analyzeFace } = build(PILOT_ENV);
+      analyzeFace.mockResolvedValue(accepted());
+      await consent(service, pilotActor());
+      const first = await service.enroll(pilotActor(), file(), 'front');
+      await service.enroll(pilotActor(), file(), 'left');
+      if (first.kind !== 'enrolled') throw new Error('debía registrar');
+
+      // Pierde el permiso (o se enciende la restricción): sigue pudiendo salirse.
+      await expect(
+        service.readOwnImage(actor(), first.enrollment.id),
+      ).resolves.toMatchObject({ contentType: 'image/jpeg' });
+      const afterDelete = await service.deleteEnrollment(
+        actor(),
+        first.enrollment.id,
+      );
+      expect(afterDelete.state.enrollments).toHaveLength(1);
+      expect(afterDelete.state.ineligibleReason).toBe('not_in_pilot');
+      const revoked = await service.revokeOwnConsent(actor());
+      expect(revoked.purgedEnrollments).toBe(1);
+      expect(revoked.state.enrollments).toHaveLength(0);
     });
   });
 });

@@ -229,6 +229,7 @@ describe('contracts/biometrics.json', () => {
     expect(Object.keys(contract.permissions)).toEqual([
       BIOMETRICS_MANAGE_OWN_PERMISSION,
       BIOMETRICS_MANAGE_PERMISSION,
+      'biometrics.pilot',
       BIOMETRICS_REVIEW_PERMISSION,
     ]);
     for (const [, endpoint] of endpoints) {
@@ -294,6 +295,7 @@ describe('contracts/biometrics.json', () => {
     );
     for (const name of [
       'FACE_ENROLLMENT_ENABLED',
+      'FACE_ENROLLMENT_PILOT_ONLY',
       'WORKER_FACE_TIMEOUT_MS',
       'FACE_ANALYSIS_MAX_CONCURRENT',
     ]) {
@@ -454,6 +456,26 @@ describe('contracts/biometrics.json: shadow (identificación en sombra)', () => 
         role.permissions.includes(BIOMETRICS_REVIEW_PERMISSION),
       ).map((role) => role.name),
     ).toEqual(['Administrador']);
+  });
+
+  it('el permiso biometrics.pilot existe, se siembra, está en el contrato y NINGÚN rol de sistema lo trae', () => {
+    const seeded = DEFAULT_PERMISSIONS.find(
+      (p) => p.name === 'biometrics.pilot',
+    );
+    expect(seeded).toMatchObject({
+      module: 'biometrics',
+      action: 'pilot',
+      description:
+        'Participar en el piloto de reconocimiento facial (registrar el propio rostro mientras el piloto está restringido)',
+    });
+    expect(Object.keys(shadowContract.permissions)).toContain(
+      'biometrics.pilot',
+    );
+    expect(
+      DEFAULT_ROLES.filter((role) =>
+        role.permissions.includes('biometrics.pilot'),
+      ),
+    ).toEqual([]);
   });
 
   it.each(['passages', 'reviewPassage', 'metrics', 'duplicates'])(

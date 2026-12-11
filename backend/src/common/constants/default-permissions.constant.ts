@@ -53,6 +53,16 @@ export const BIOMETRICS_MANAGE_PERMISSION = 'biometrics.manage';
 export const BIOMETRICS_REVIEW_PERMISSION = 'biometrics.review';
 
 /**
+ * Participar en el piloto del registro del rostro. Solo pesa cuando
+ * `FACE_ENROLLMENT_PILOT_ONLY` está encendido: entonces únicamente las cuentas
+ * con este permiso pueden dar consentimiento y subir poses. NO lo trae ningún
+ * rol de sistema (los roles de sistema son inmutables por la API): se entrega
+ * con un rol personalizado. El Super Administrador lo recibe como todos los
+ * permisos que existen.
+ */
+export const BIOMETRICS_PILOT_PERMISSION = 'biometrics.pilot';
+
+/**
  * Apertura manual del portón o la puerta peatonal desde la web
  * (`POST /access/manual-open`). Super Administrador (todos los permisos),
  * Administrador y Conserje; el Residente no.
@@ -799,6 +809,13 @@ export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
       'Revisar la identificación facial en sombra: ver a quién propuso el sistema en cada paso peatonal, confirmarlo o descartarlo a mano, y ver las métricas y los rostros duplicados entre cuentas',
     module: 'biometrics',
     action: 'review',
+  },
+  {
+    name: BIOMETRICS_PILOT_PERMISSION,
+    description:
+      'Participar en el piloto de reconocimiento facial (registrar el propio rostro mientras el piloto está restringido)',
+    module: 'biometrics',
+    action: 'pilot',
   },
 ];
 
