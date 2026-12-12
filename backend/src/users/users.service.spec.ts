@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { UsersService } from './users.service';
 import { MediaService } from '../storage/media.service';
+import { MailService } from '../mail/mail.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { User } from './entities/user.entity';
 import { UpdateUserDto } from './dto/update-user.dto';
@@ -73,6 +74,7 @@ describe('UsersService', () => {
         { provide: OrganizationMembershipService, useValue: {} },
         { provide: MediaService, useValue: media },
         { provide: NotificationsService, useValue: { notify: jest.fn() } },
+        { provide: MailService, useValue: {} },
       ],
     }).compile();
 

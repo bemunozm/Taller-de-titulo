@@ -10,6 +10,7 @@ import { TokensModule } from '../tokens/tokens.module';
 import { AuthModule } from '../auth/auth.module';
 import { OrganizationMembershipModule } from '../organization-membership/organization-membership.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { MailModule } from '../mail/mail.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
     forwardRef(() => AuthModule),
     OrganizationMembershipModule,
     NotificationsModule,
+    MailModule, // avisos de cuenta (deshabilitada/habilitada, cambio de correo)
   ],
   controllers: [UsersController],
   providers: [UsersService, UsersQueryService],

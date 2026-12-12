@@ -87,8 +87,9 @@ type FakeRepository = ReturnType<typeof fakeRepository>;
 
 function fakeAnonymizer() {
   return {
-    anonymize: jest.fn((id: string) => {
+    anonymize: jest.fn((id: string, options?: { awaitNotice?: boolean }) => {
       void id;
+      void options;
       return Promise.resolve({
         alreadyAnonymized: false,
         picturesDeleted: 0,
@@ -819,6 +820,14 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
         'u1',
         'u2',
         'u3',
+      ]);
+      // Los avisos "datos eliminados" se esperan uno por uno (en secuencia).
+      expect(
+        anonymizer.anonymize.mock.calls.map(([, options]) => options),
+      ).toEqual([
+        { awaitNotice: true },
+        { awaitNotice: true },
+        { awaitNotice: true },
       ]);
       expect(summary.categories.disabledUsers).toMatchObject({
         rows: 2,

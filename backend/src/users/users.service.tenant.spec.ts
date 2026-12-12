@@ -15,6 +15,8 @@ import type {
   NotifyInput,
 } from '../notifications/notifications.service';
 import { UsersService } from './users.service';
+import { currentVerificationPurpose } from '../auth/verification-email-context';
+import type { MailService } from '../mail/mail.service';
 import { MediaService } from '../storage/media.service';
 import {
   addSessionEndedListener,
@@ -119,6 +121,14 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
     isActiveMember: jest.Mock<Promise<boolean>, [string, string]>;
   };
   let requestPasswordReset: jest.Mock;
+  let sendVerificationEmail: jest.Mock;
+  /** Avisos por correo (MailService): nunca lanzan; se llaman DESPUÉS de confirmar la operación. */
+  let mail: {
+    accountDisabled: jest.Mock;
+    accountEnabled: jest.Mock;
+    emailChangedPrevious: jest.Mock;
+    emailChangeConfirmation: jest.Mock;
+  };
   /** Cierre de sesiones server-side de better-auth (corrección P5, cyber B2). */
   let deleteUserSessions: jest.Mock<Promise<void>, [string]>;
   let authContext: Promise<unknown>;
@@ -195,6 +205,13 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
         .mockResolvedValue(true),
     };
     requestPasswordReset = jest.fn().mockResolvedValue({ status: true });
+    sendVerificationEmail = jest.fn().mockResolvedValue({ status: true });
+    mail = {
+      accountDisabled: jest.fn().mockResolvedValue(undefined),
+      accountEnabled: jest.fn().mockResolvedValue(undefined),
+      emailChangedPrevious: jest.fn().mockResolvedValue(undefined),
+      emailChangeConfirmation: jest.fn().mockResolvedValue(undefined),
+    };
     deleteUserSessions = jest
       .fn<Promise<void>, [string]>()
       .mockResolvedValue(undefined);
@@ -206,7 +223,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       familyRepository as unknown as Repository<Family>,
       { get: jest.fn() } as unknown as ConfigService,
       {
-        api: { requestPasswordReset },
+        api: { requestPasswordReset, sendVerificationEmail },
         get instance() {
           return { $context: authContext };
         },
@@ -216,6 +233,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
         deleteImage: jest.fn().mockResolvedValue(true),
       } as unknown as MediaService,
       { notify } as unknown as NotificationsService,
+      mail as unknown as MailService,
     );
   });
 
@@ -915,6 +933,113 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       );
     });
 
+    describe('avisos por correo (deshabilitar / habilitar)', () => {
+      /** La cuenta alguna vez se activó (activatedAt, correo confirmado o contraseña). */
+      const accountIsActivated = (activated: boolean): void => {
+        managerQuery.mockImplementation((sql: string) =>
+          Promise.resolve(sql.includes('"activated"') ? [{ activated }] : []),
+        );
+      };
+
+      it('deshabilitar avisa a la dirección de la cuenta DESPUÉS de la baja, sin motivo', async () => {
+        existingUser('user-a', ORG_A);
+        accountIsActivated(true);
+
+        await service.disableForActor('user-a', ADMIN_A);
+
+        expect(mail.accountDisabled).toHaveBeenCalledTimes(1);
+        expect(mail.accountDisabled).toHaveBeenCalledWith({
+          email: 'user-a@x.cl',
+          name: 'user-a',
+        });
+        expect(
+          userRepository.softDelete.mock.invocationCallOrder[0],
+        ).toBeLessThan(mail.accountDisabled.mock.invocationCallOrder[0]);
+      });
+
+      it('una cuenta que nunca se activó (invitación pendiente) NO recibe "tu cuenta fue deshabilitada"', async () => {
+        existingUser('user-a', ORG_A);
+        accountIsActivated(false);
+
+        await service.disableForActor('user-a', ADMIN_A);
+
+        expect(userRepository.softDelete).toHaveBeenCalledWith('user-a');
+        expect(mail.accountDisabled).not.toHaveBeenCalled();
+      });
+
+      it('si no se puede saber si la cuenta se activó, la baja igual se completa y no se avisa', async () => {
+        existingUser('user-a', ORG_A);
+        managerQuery.mockImplementation((sql: string) =>
+          sql.includes('"activated"')
+            ? Promise.reject(new Error('db down'))
+            : Promise.resolve([]),
+        );
+
+        await expect(
+          service.disableForActor('user-a', ADMIN_A),
+        ).resolves.toEqual(expect.objectContaining({ affected: 1 }));
+
+        expect(mail.accountDisabled).not.toHaveBeenCalled();
+      });
+
+      it('si la baja falla (usuario fuera del alcance o transacción caída) no se envía nada', async () => {
+        accountIsActivated(true);
+        existingUser('user-b', ORG_B);
+        await expect(
+          service.disableForActor('user-b', ADMIN_A),
+        ).rejects.toThrow(NotFoundException);
+
+        existingUser('user-a', ORG_A);
+        userRepository.softDelete.mockRejectedValueOnce(new Error('db down'));
+        await expect(
+          service.disableForActor('user-a', ADMIN_A),
+        ).rejects.toThrow(InternalServerErrorException);
+
+        expect(mail.accountDisabled).not.toHaveBeenCalled();
+      });
+
+      it('habilitar avisa a la dirección de la cuenta DESPUÉS de restaurarla', async () => {
+        const disabled = existingUser('user-a', ORG_A);
+        disabled.deletedAt = new Date();
+        accountIsActivated(true);
+
+        await service.enableForActor('user-a', ADMIN_A);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(mail.accountEnabled).toHaveBeenCalledWith({
+          email: 'user-a@x.cl',
+          name: 'user-a',
+        });
+        expect(userRepository.restore.mock.invocationCallOrder[0]).toBeLessThan(
+          mail.accountEnabled.mock.invocationCallOrder[0],
+        );
+      });
+
+      it('habilitar una cuenta que nunca se activó NO manda "habilitada de nuevo"', async () => {
+        const disabled = existingUser('user-a', ORG_A);
+        disabled.deletedAt = new Date();
+        accountIsActivated(false);
+
+        await service.enableForActor('user-a', ADMIN_A);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(userRepository.restore).toHaveBeenCalledWith('user-a');
+        expect(mail.accountEnabled).not.toHaveBeenCalled();
+      });
+
+      it('si habilitar falla (ya estaba habilitada), no se envía nada', async () => {
+        existingUser('user-a', ORG_A);
+        accountIsActivated(true);
+
+        await expect(
+          service.enableForActor('user-a', ADMIN_A),
+        ).rejects.toThrow();
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(mail.accountEnabled).not.toHaveBeenCalled();
+      });
+    });
+
     it('enable: usuario de B -> 404; usuario de A deshabilitado -> se habilita', async () => {
       existingUser('user-b', ORG_B);
       await expect(service.enableForActor('user-b', ADMIN_A)).rejects.toThrow(
@@ -1010,9 +1135,12 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       expect(call[0]).toContain(`"identifier" LIKE 'reset-password:%'`);
       expect(call[1]).toEqual(['user-a']);
       // Después del soft-delete.
+      const deleteIndex = managerQuery.mock.calls.findIndex(([sql]: [string]) =>
+        sql.includes('DELETE FROM "verification"'),
+      );
       expect(
         userRepository.softDelete.mock.invocationCallOrder[0],
-      ).toBeLessThan(managerQuery.mock.invocationCallOrder[0]);
+      ).toBeLessThan(managerQuery.mock.invocationCallOrder[deleteIndex]);
     });
 
     it('los enlaces se borran aunque no se puedan cerrar las sesiones; y un fallo del borrado no tumba la baja', async () => {
@@ -1075,6 +1203,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       const before = login('user-a');
       // El cierre al deshabilitar falla por completo: la sesión queda en la BD.
       deleteUserSessions.mockRejectedValueOnce(new Error('adapter down'));
+      managerQuery.mockImplementationOnce(() => Promise.resolve([]));
       managerQuery.mockRejectedValueOnce(new Error('db down'));
       await expect(service.disableForActor('user-a', ADMIN_A)).rejects.toThrow(
         InternalServerErrorException,
@@ -1330,6 +1459,143 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       for (const [saved] of userRepository.save.mock.calls as Array<[User]>) {
         expect(saved.emailVerified).toBe(true);
       }
+    });
+
+    describe('avisos por correo del cambio de correo', () => {
+      const flush = (): Promise<void> =>
+        new Promise((resolve) => setImmediate(resolve));
+      const accountIsActivated = (activated: boolean): void => {
+        managerQuery.mockImplementation((sql: string) =>
+          Promise.resolve(sql.includes('"activated"') ? [{ activated }] : []),
+        );
+      };
+
+      it('el super-admin cambia el correo de una cuenta en uso: aviso al anterior (confirmado) y confirmación a la nueva con el texto de la administración', async () => {
+        userWithEmail('user-a', 'antes@x.cl');
+        accountIsActivated(true);
+        let purpose: string | undefined;
+        sendVerificationEmail.mockImplementation(() => {
+          purpose = currentVerificationPurpose();
+          return Promise.resolve({ status: true });
+        });
+
+        await service.updateForActor(
+          'user-a',
+          { email: 'despues@x.cl' },
+          SUPER_ADMIN,
+        );
+        await flush();
+
+        expect(mail.emailChangedPrevious).toHaveBeenCalledWith({
+          userId: 'user-a',
+          previousEmail: 'antes@x.cl',
+          newEmail: 'despues@x.cl',
+          name: 'user-a',
+          previousWasConfirmed: true,
+        });
+        expect(sendVerificationEmail).toHaveBeenCalledWith({
+          body: {
+            email: 'despues@x.cl',
+            callbackURL: 'http://localhost:5173/auth/confirm-account',
+          },
+        });
+        expect(purpose).toBe('administration');
+        expect(requestPasswordReset).not.toHaveBeenCalled();
+        expect(mail.emailChangeConfirmation).not.toHaveBeenCalled();
+        expect(userRepository.save.mock.invocationCallOrder[0]).toBeLessThan(
+          mail.emailChangedPrevious.mock.invocationCallOrder[0],
+        );
+      });
+
+      it('cuenta PENDIENTE de activar: el cambio borró su enlace, así que se reenvía la ACTIVACIÓN a la dirección nueva (no la confirmación)', async () => {
+        const user = userWithEmail('user-a', 'antes@x.cl');
+        user.emailVerified = false;
+        accountIsActivated(false);
+
+        await service.updateForActor(
+          'user-a',
+          { email: 'despues@x.cl' },
+          SUPER_ADMIN,
+        );
+        await flush();
+
+        expect(requestPasswordReset).toHaveBeenCalledWith({
+          body: expect.objectContaining({ email: 'despues@x.cl' }) as unknown,
+        });
+        expect(sendVerificationEmail).not.toHaveBeenCalled();
+        // La dirección anterior nunca se confirmó ni la cuenta se activó.
+        expect(mail.emailChangedPrevious).toHaveBeenCalledWith(
+          expect.objectContaining({ previousWasConfirmed: false }),
+        );
+      });
+
+      it('un fallo al pedir el enlace de confirmación no hace fallar el cambio', async () => {
+        userWithEmail('user-a', 'antes@x.cl');
+        accountIsActivated(true);
+        sendVerificationEmail.mockRejectedValue(new Error('smtp caído'));
+
+        await expect(
+          service.updateForActor(
+            'user-a',
+            { email: 'despues@x.cl' },
+            SUPER_ADMIN,
+          ),
+        ).resolves.toBeDefined();
+        await flush();
+
+        expect(mail.emailChangedPrevious).toHaveBeenCalledTimes(1);
+      });
+
+      it('la propia persona (por PATCH /users/:id): confirmación NEUTRA con enlace de verificación; NO se desmarca emailVerified ni se pide el correo de better-auth', async () => {
+        const user = userWithEmail('admin-a', 'admin@x.cl');
+        authContext = Promise.resolve({
+          internalAdapter: { deleteUserSessions },
+          secret: 's3',
+          baseURL: 'https://api.test/api/auth',
+        });
+        accountIsActivated(true);
+
+        await service.updateForActor(
+          'admin-a',
+          { email: 'nuevo-admin@x.cl' },
+          ADMIN_A,
+        );
+        await flush();
+
+        expect(mail.emailChangedPrevious).toHaveBeenCalledWith(
+          expect.objectContaining({
+            previousEmail: 'admin@x.cl',
+            newEmail: 'nuevo-admin@x.cl',
+            previousWasConfirmed: true,
+          }),
+        );
+        expect(mail.emailChangeConfirmation).toHaveBeenCalledWith({
+          userId: 'admin-a',
+          newEmail: 'nuevo-admin@x.cl',
+          url: 'https://api.test/api/auth/verify-email?token=mock-token(s3|nuevo-admin@x.cl||3600)&callbackURL=http%3A%2F%2Flocalhost%3A5173%2Fauth%2Fconfirm-account',
+        });
+        expect(sendVerificationEmail).not.toHaveBeenCalled();
+        expect(deleteUserSessions).not.toHaveBeenCalled();
+        expect(user.emailVerified).toBe(true);
+      });
+
+      it('mismo correo (otra capitalización), otro campo o un 403: no se envía nada', async () => {
+        userWithEmail('user-a', 'antes@x.cl');
+        await service.updateForActor(
+          'user-a',
+          { email: 'ANTES@x.cl' },
+          ADMIN_A,
+        );
+        await service.updateForActor('user-a', { name: 'Otro' }, ADMIN_A);
+        await expect(
+          service.updateForActor('user-a', { email: 'otro@x.cl' }, ADMIN_A),
+        ).rejects.toThrow(ForbiddenException);
+        await flush();
+
+        expect(mail.emailChangedPrevious).not.toHaveBeenCalled();
+        expect(mail.emailChangeConfirmation).not.toHaveBeenCalled();
+        expect(sendVerificationEmail).not.toHaveBeenCalled();
+      });
     });
 
     it('UpdateUserDto ya no acepta emailVerified (400 con forbidNonWhitelisted)', async () => {

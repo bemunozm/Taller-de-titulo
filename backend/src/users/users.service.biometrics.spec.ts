@@ -8,6 +8,7 @@ import type { Role } from '../roles/entities/role.entity';
 import type { MediaService } from '../storage/media.service';
 import type { User } from './entities/user.entity';
 import { UsersService } from './users.service';
+import type { MailService } from '../mail/mail.service';
 
 const USER_ID = '2d7f8f57-4b8c-4b75-9f38-7dab5a5e2c03';
 const ACTOR_ID = '3c1f7a0e-8f0e-4f3b-9a6e-1d2c3b4a5f60';
@@ -105,6 +106,11 @@ describe('UsersService — biometría al deshabilitar y anonimizar', () => {
       {} as OrganizationMembershipService,
       { deleteImages, deleteImage: jest.fn() } as unknown as MediaService,
       { notify: jest.fn() } as unknown as NotificationsService,
+      {
+        accountDisabled: jest.fn(),
+        accountEnabled: jest.fn(),
+        accountEmailChanged: jest.fn(),
+      } as unknown as MailService,
     );
   });
 
@@ -141,7 +147,11 @@ describe('UsersService — biometría al deshabilitar y anonimizar', () => {
     await expect(service.disable(USER_ID, ACTOR_ID)).rejects.toBeDefined();
 
     expect(deleteImages).not.toHaveBeenCalled();
-    expect(rootQuery).not.toHaveBeenCalled();
+    // Solo la lectura del estado de activación (aviso por correo): nada se escribe.
+    expect(rootQuery).not.toHaveBeenCalledWith(
+      expect.stringMatching(/^\s*(UPDATE|DELETE|INSERT)/i),
+      expect.anything(),
+    );
   });
 
   it('deshabilitar: si R2 falla, la cuenta queda deshabilitada y la fila conserva la clave para el barrido', async () => {
@@ -217,6 +227,11 @@ describe('UsersService — biometría al deshabilitar y anonimizar', () => {
         {} as OrganizationMembershipService,
         { deleteImages, deleteImage: jest.fn() } as unknown as MediaService,
         { notify: jest.fn() } as unknown as NotificationsService,
+        {
+          accountDisabled: jest.fn(),
+          accountEnabled: jest.fn(),
+          accountEmailChanged: jest.fn(),
+        } as unknown as MailService,
       );
       return { svc, plainSave };
     }
