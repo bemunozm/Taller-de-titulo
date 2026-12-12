@@ -20,6 +20,7 @@ import {
   STAFF_ACCOUNT_ANONYMIZATION_FORBIDDEN,
   UsersService,
 } from './users.service';
+import type { MailService } from '../mail/mail.service';
 import { MediaService } from '../storage/media.service';
 
 const USER_ID = '2d7f8f57-4b8c-4b75-9f38-7dab5a5e2c03';
@@ -115,6 +116,11 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       {
         notify: jest.fn().mockResolvedValue([]),
       } as unknown as NotificationsService,
+      {
+        accountDisabled: jest.fn(),
+        accountEnabled: jest.fn(),
+        accountEmailChanged: jest.fn(),
+      } as unknown as MailService,
     );
   });
 
@@ -219,6 +225,22 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
         sql.includes('"verification"'),
       );
       expect(verification?.[1]).toEqual([USER_ID, 'ana@example.com']);
+    });
+
+    it('devuelve "anonymized" solo a quien hace la transición; si bajo el lock ya estaba anonimizada, "already-anonymized" (no se avisa dos veces)', async () => {
+      await expect(
+        service.anonymizeDisabledUser(USER_ID, { keepPictures: false }),
+      ).resolves.toBe('anonymized');
+
+      lockedRow = {
+        deletedAt: DISABLED_AT,
+        anonymizedAt: new Date('2026-11-01T00:00:00Z'),
+        email: 'deleted+x@vigilia.invalid',
+        profilePictureKey: null,
+      };
+      await expect(
+        service.anonymizeDisabledUser(USER_ID, { keepPictures: false }),
+      ).resolves.toBe('already-anonymized');
     });
 
     it('cierra las sesiones con better-auth ANTES de escribir (corta sus sockets)', async () => {

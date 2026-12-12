@@ -32,13 +32,13 @@
     "migration:show": "npm run typeorm -- migration:show -d src/database/data-source.ts",
     "migration:check": "npm run typeorm -- migration:generate src/migrations/DriftCheck --check -d src/database/data-source.ts",
     "create-ingress": "node scripts/create_ingress.mjs",
-    "vapid:generate": "node scripts/generate-vapid-keys.js"
+    "vapid:generate": "node scripts/generate-vapid-keys.js",
+    "mail:preview": "ts-node -r tsconfig-paths/register src/mail/mail-preview.ts"
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.11",
     "@aws-sdk/client-s3": "^3.1185.0",
     "@better-auth/api-key": "^1.6.23",
-    "@nestjs-modules/mailer": "^2.0.2",
     "@nestjs/axios": "^4.0.1",
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^4.0.2",

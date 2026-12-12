@@ -13,7 +13,6 @@ import { organization } from 'better-auth/plugins/organization';
 import { customSession } from 'better-auth/plugins/custom-session';
 import { apiKey } from '@better-auth/api-key';
 import { Pool } from 'pg';
-import * as nodemailer from 'nodemailer';
 import { hashPassword, checkPassword } from './utils/auth.util';
 import { CLIENT_IP_HEADER } from './middleware/client-ip.middleware';
 import { PASSWORD_RESET_SESSION_POLICY } from './password-reset.policy';
@@ -33,20 +32,24 @@ import {
   USER_DISABLED_LOOKUP_SQL,
   userDisabledFromRows,
 } from './disabled-user-session.policy';
+import { VERIFICATION_LINK_TTL_HOURS } from '../mail/templates/account-emails';
 import {
-  buildAccountVerificationEmailHtml,
-  buildOrganizationInvitationEmailHtml,
-  buildWelcomeAfterVerificationEmailHtml,
-} from './templates/better-auth-email.templates';
+  getDefaultMailSender,
+  sendMailOrThrow,
+  sendMailQuietly,
+} from '../mail/mail-sender';
+import type { MailKind, RenderedEmail } from '../mail/mail.types';
 import { publicSessionUser } from './session-user';
 import {
   createSendResetPassword,
   PASSWORD_RESET_LINK_TTL_HOURS,
 } from './reset-password-hook';
 import {
-  parseMailFrom,
-  parseActivationLinkTtlHours,
-} from '../config/env.validation';
+  createAfterEmailVerification,
+  createSendVerificationEmail,
+  type VerificationHookDeps,
+} from './verification-email-hook';
+import { parseActivationLinkTtlHours } from '../config/env.validation';
 
 /**
  * Auth — Fase 0 "Auth robusta + Multi-tenant" (docs/modulos/auth-multitenant.md).
@@ -128,10 +131,9 @@ const backendBaseUrl =
   process.env.BETTER_AUTH_URL || `http://localhost:${process.env.PORT || 3000}`;
 const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
 const isProduction = process.env.NODE_ENV === 'production';
-// Remitente y vigencia del enlace de activación (validadas al arrancar por
-// `validateEnv`; acá se interpretan con los mismos parsers porque este archivo
-// se construye antes del contenedor de Nest).
-const mailFrom = parseMailFrom(process.env.MAIL_FROM);
+// Vigencia del enlace de activación (validada al arrancar por `validateEnv`;
+// acá se interpreta con el mismo parser porque este archivo se construye antes
+// del contenedor de Nest).
 const activationLinkTtlHours = parseActivationLinkTtlHours(
   process.env.ACTIVATION_LINK_TTL_HOURS,
 );
@@ -169,45 +171,24 @@ interface RolePermissionRow {
 }
 
 /**
- * Transporter de nodemailer construido "a mano" (mismo motivo que el
- * `pg.Pool` de arriba: este archivo no tiene DI de Nest, así que no puede
- * inyectar `MailerService`). Mismos env vars que `MailerModule.forRootAsync`
- * en src/auth/auth.module.ts — se reusa la config SMTP existente, solo que
- * sin pasar por Nest.
+ * Envío de los correos de los hooks de better-auth. Este archivo no tiene DI
+ * de Nest (mismo motivo que el `pg.Pool` de arriba), así que usa el remitente
+ * del proceso (`getDefaultMailSender`, src/mail/mail-sender.ts): el MISMO
+ * transporte que usa `MailService`. Las plantillas son las de src/mail/.
  */
-let mailTransporter: nodemailer.Transporter | null = null;
-function getMailTransporter(): nodemailer.Transporter {
-  if (!mailTransporter) {
-    mailTransporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST,
-      port: process.env.SMTP_PORT
-        ? parseInt(process.env.SMTP_PORT, 10)
-        : undefined,
-      secure: false,
-      auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS,
-      },
-    });
-  }
-  return mailTransporter;
-}
+const mailContext = { frontendUrl: frontendUrl.replace(/\/+$/, '') };
 
 /**
- * Envía un email de los hooks de better-auth. No relanza el error: si SMTP no
- * está configurado (dev) el flujo de auth (verificación/reset) no debe
- * romperse por eso — se loguea y sigue ("best effort").
+ * Envía un correo de los hooks de better-auth sin relanzar el error: si SMTP
+ * no está configurado (dev) el flujo de auth (verificación/bienvenida) no debe
+ * romperse por eso. Se registra el tipo de correo y el resultado.
  */
 async function sendAuthEmail(
+  kind: MailKind,
   to: string,
-  subject: string,
-  html: string,
+  email: RenderedEmail,
 ): Promise<void> {
-  try {
-    await sendAuthEmailOrThrow(to, subject, html);
-  } catch {
-    // Ya registrado en `sendAuthEmailOrThrow`; este envío es "best effort".
-  }
+  await sendMailQuietly(getDefaultMailSender(), kind, { to, ...email });
 }
 
 /**
@@ -218,26 +199,20 @@ async function sendAuthEmail(
  * "olvidé mi contraseña" responde igual y no revela nada.
  */
 async function sendAuthEmailOrThrow(
+  kind: MailKind,
   to: string,
-  subject: string,
-  html: string,
+  email: RenderedEmail,
 ): Promise<void> {
-  try {
-    await getMailTransporter().sendMail({
-      from: mailFrom,
-      to,
-      subject,
-      html,
-    });
-    logger.log(`Email "${subject}" enviado`);
-  } catch (error) {
-    logger.error(
-      `Error enviando email "${subject}"`,
-      error instanceof Error ? error.stack : String(error),
-    );
-    throw error;
-  }
+  await sendMailOrThrow(getDefaultMailSender(), kind, { to, ...email });
 }
+
+/** Dependencias de los hooks de confirmación de correo (ver verification-email-hook.ts). */
+const verificationHookDeps: VerificationHookDeps = {
+  query: (sql, params) => pool.query(sql, [...params]),
+  sendEmail: sendAuthEmail,
+  mailContext,
+  logError: (message, detail) => logger.error(message, detail),
+};
 
 export const auth = betterAuth({
   basePath: BETTER_AUTH_BASE_PATH,
@@ -384,6 +359,7 @@ export const auth = betterAuth({
       query: (sql, params) => pool.query(sql, [...params]),
       sendEmail: sendAuthEmailOrThrow,
       activationTtlHours: activationLinkTtlHours,
+      mailContext,
       logError: (message, stack) => logger.error(message, stack),
     }),
   },
@@ -392,22 +368,22 @@ export const auth = betterAuth({
   // de better-auth. `user.emailVerified` es la MISMA columna que ya leía el
   // login legacy (doc §12), así que ambos caminos quedan consistentes.
   emailVerification: {
-    sendVerificationEmail: async ({ user, url }) => {
-      const html = buildAccountVerificationEmailHtml(user.name, url);
-      await sendAuthEmail(user.email, '✨ Confirma tu cuenta - Vigilia', html);
-    },
+    // Vigencia (segundos) del enlace de confirmar cuenta. Es el default de
+    // better-auth (3600 s, verificado en 1.6.23); se fija acá para que el
+    // texto del correo ("válido por 1 hora") no dependa de una versión.
+    expiresIn: VERIFICATION_LINK_TTL_HOURS * 60 * 60,
+    // No espera al SMTP (ver verification-email-hook.ts): lo usa el endpoint
+    // público `request-code`. Elige el texto según la cuenta (nueva, en uso,
+    // cambio de correo hecho por la administración).
+    sendVerificationEmail: createSendVerificationEmail(verificationHookDeps),
     // Reemplaza el "email de bienvenida" que antes disparaba
     // AuthService.confirmAccount tras marcar el Token como usado. A
     // diferencia de la respuesta de `verifyEmail` (que en el caso normal NO
     // trae el usuario, solo `{status: true, user: null}`), este hook SÍ
     // recibe la fila actualizada.
-    afterEmailVerification: async (user) => {
-      const html = buildWelcomeAfterVerificationEmailHtml(
-        user.name,
-        frontendUrl,
-      );
-      await sendAuthEmail(user.email, '🎉 ¡Cuenta confirmada! - Vigilia', html);
-    },
+    // Solo en la PRIMERA confirmación de una cuenta nueva: confirmar la dirección
+    // nueva de una cuenta en uso (cambio de correo) no es una bienvenida.
+    afterEmailVerification: createAfterEmailVerification(verificationHookDeps),
   },
   plugins: [
     // Fase 4 · P4.B (ALTO-1, cyber N2): LISTA BLANCA de la superficie HTTP.
@@ -450,18 +426,16 @@ export const auth = betterAuth({
       // todas formas (plugin completo, por si un flujo futuro sí usa
       // `inviteMember` para reinvitar a alguien que ya tiene cuenta).
       invitationExpiresIn: 60 * 60 * 24 * 7, // 7 días
-      sendInvitationEmail: async (data) => {
-        const html = buildOrganizationInvitationEmailHtml(
-          data.email,
-          data.organization.name,
-          data.inviter?.user?.name || 'Un administrador',
-          `${frontendUrl}/auth/accept-invitation/${data.invitation.id}`,
+      // Sin correo: el enlace de aceptación (`/auth/accept-invitation/:id`)
+      // nunca existió en el frontend, y `inviteMember` es inalcanzable (la
+      // lista blanca HTTP no deja pasar `/organization/*` y ningún servicio
+      // llama a `auth.api.createInvitation`). Si algún día se llama, no se
+      // manda un enlace roto: solo queda constancia en el log.
+      sendInvitationEmail: () => {
+        logger.warn(
+          'Invitación de organización creada: no se envía correo (no hay pantalla de aceptación)',
         );
-        await sendAuthEmail(
-          data.email,
-          `Invitación a ${data.organization.name} - Vigilia`,
-          html,
-        );
+        return Promise.resolve();
       },
     }),
     // service-token para el worker LPR (decisión cerrada, doc sección 10.3).

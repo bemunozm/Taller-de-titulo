@@ -13,6 +13,7 @@ import { AuthService } from './auth.service';
 import { UsersService } from '../users/users.service';
 import { StorageService } from '../storage/storage.service';
 import { MediaService } from '../storage/media.service';
+import { MailService } from '../mail/mail.service';
 import {
   createMockRepository,
   type MockRepository,
@@ -89,6 +90,14 @@ describe('AuthService', () => {
           },
         },
         { provide: StorageService, useValue: {} },
+        // Los avisos por correo se prueban en auth.service.mail.spec.ts.
+        {
+          provide: MailService,
+          useValue: {
+            passwordChanged: jest.fn(),
+            accountEmailChanged: jest.fn(),
+          },
+        },
         { provide: MediaService, useValue: {} },
         { provide: ConfigService, useValue: { get: jest.fn() } },
         { provide: BetterAuthService, useValue: betterAuth },
@@ -147,6 +156,8 @@ describe('AuthService', () => {
 
   describe('requestConfirmationCode', () => {
     const dto: RequestConfirmationCodeDto = { email: 'test@example.com' };
+    const UNIFORM_MESSAGE =
+      'Si existe una cuenta pendiente de confirmar con ese correo, te enviamos un enlace de confirmación. Revisa tu correo.';
 
     it('should trigger the better-auth verification email', async () => {
       findByEmail.mockResolvedValue({ ...mockUser, emailVerified: false });
@@ -161,25 +172,29 @@ describe('AuthService', () => {
           callbackURL: `${FRONTEND_URL}/auth/confirm-account`,
         },
       });
-      expect(result).toBe(
-        'Nuevo código de verificación enviado. Revisa tu email y completa la confirmación de tu cuenta.',
-      );
+      expect(result).toBe(UNIFORM_MESSAGE);
     });
 
-    it('should throw NotFoundException when user does not exist', async () => {
-      findByEmail.mockResolvedValue(null);
+    it('responde IGUAL para cuenta inexistente, ya confirmada y pendiente (no revela si existe ni si está confirmada)', async () => {
+      betterAuth.api.sendVerificationEmail.mockResolvedValue({ status: true });
+      findByEmail.mockResolvedValueOnce(null);
+      const unknown = await service.requestConfirmationCode(dto);
+      findByEmail.mockResolvedValueOnce({ ...mockUser, emailVerified: true });
+      const verified = await service.requestConfirmationCode(dto);
+      findByEmail.mockResolvedValueOnce({ ...mockUser, emailVerified: false });
+      const pending = await service.requestConfirmationCode(dto);
 
-      await expect(service.requestConfirmationCode(dto)).rejects.toThrow(
-        new NotFoundException('El Usuario no existe'),
-      );
+      expect(unknown).toBe(UNIFORM_MESSAGE);
+      expect(verified).toBe(unknown);
+      expect(pending).toBe(unknown);
     });
 
-    it('should throw BadRequestException when user is already emailVerified', async () => {
-      findByEmail.mockResolvedValue({ ...mockUser, emailVerified: true });
+    it('solo la cuenta pendiente recibe el enlace: inexistente y confirmada no disparan ningún envío', async () => {
+      findByEmail.mockResolvedValueOnce(null);
+      await service.requestConfirmationCode(dto);
+      findByEmail.mockResolvedValueOnce({ ...mockUser, emailVerified: true });
+      await service.requestConfirmationCode(dto);
 
-      await expect(service.requestConfirmationCode(dto)).rejects.toThrow(
-        new BadRequestException('El Usuario ya está confirmado'),
-      );
       expect(betterAuth.api.sendVerificationEmail).not.toHaveBeenCalled();
     });
 
@@ -379,7 +394,11 @@ describe('AuthService', () => {
         response: { token: 'nuevo', user: { id: '1' } },
       });
 
-      const result = await service.updateCurrentUserPassword(dto, headers);
+      const result = await service.updateCurrentUserPassword(
+        dto,
+        headers,
+        'u-1',
+      );
 
       expect(betterAuth.api.changePassword).toHaveBeenCalledWith({
         body: {
@@ -402,7 +421,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(
         new BadRequestException('El Password Actual es incorrecto'),
       );
@@ -414,7 +433,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(BadRequestException);
     });
 
@@ -424,7 +443,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(/Olvidé mi contraseña/);
     });
 
@@ -434,7 +453,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(UnauthorizedException);
     });
 
@@ -442,7 +461,7 @@ describe('AuthService', () => {
       betterAuth.api.changePassword.mockRejectedValue(new Error('db down'));
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(
         new InternalServerErrorException('Error al cambiar la contraseña'),
       );
@@ -455,6 +474,7 @@ describe('AuthService', () => {
         service.updateCurrentUserPassword(
           { current_password: 'misma-12345', password: 'misma-12345' },
           headers,
+          'u-1',
         ),
       ).rejects.toThrow(
         new BadRequestException(
@@ -477,6 +497,7 @@ describe('AuthService', () => {
         service.updateCurrentUserPassword(
           { current_password: 'misma-12345', password: 'misma-12345' },
           headers,
+          'u-1',
         ),
       ).rejects.toThrow(
         new BadRequestException('El Password Actual es incorrecto'),

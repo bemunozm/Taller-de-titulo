@@ -71,3 +71,12 @@ export function markActivationEmailFailed(): void {
 export function currentActivationInviter(): ActivationInviter | null {
   return storage.getStore()?.inviter ?? null;
 }
+
+/**
+ * ¿Hay un envío de activación en curso (`runWithActivationEmail`)? Ese camino
+ * ESPERA el resultado del correo (para responder `activationEmailSent`); los
+ * demás (p. ej. "olvidé mi contraseña", público) no esperan al SMTP.
+ */
+export function isActivationEmailRun(): boolean {
+  return storage.getStore() !== undefined;
+}

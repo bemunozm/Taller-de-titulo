@@ -14,6 +14,7 @@ import { AuthGuard } from './auth.guard';
 import { AuthService } from './auth.service';
 import { AuthorizationGuard } from './guards/authorization.guard';
 import { DataExportService } from '../privacy/data-export.service';
+import { MailService } from '../mail/mail.service';
 
 /**
  * Fase 4 · P4.B (D9): rate limit de las rutas de cuenta con el
@@ -59,6 +60,7 @@ describe('AuthController — rate limit (Fase 4 · P4.B)', () => {
             requestConfirmationCode: jest.fn().mockResolvedValue('ok'),
             forgotPassword: jest.fn().mockResolvedValue('ok'),
             validateToken: jest.fn().mockResolvedValue('ok'),
+            updateProfile: jest.fn().mockResolvedValue('ok'),
             updatePasswordWithToken: jest.fn().mockResolvedValue('ok'),
             checkPassword: jest.fn().mockResolvedValue('ok'),
             updateCurrentUserPassword: jest
@@ -68,6 +70,7 @@ describe('AuthController — rate limit (Fase 4 · P4.B)', () => {
         },
         // Fase 4 · P7.R: `GET /auth/me/data-export` (privacy/data-export.http.spec.ts).
         { provide: DataExportService, useValue: { exportForUser: jest.fn() } },
+        { provide: MailService, useValue: { dataExported: jest.fn() } },
       ],
     })
       .overrideGuard(AuthGuard)
@@ -180,6 +183,31 @@ describe('AuthController — rate limit (Fase 4 · P4.B)', () => {
         expect(otherIp.status).toBeLessThan(300);
       },
     );
+  });
+
+  describe('auth-profile-update (por usuario)', () => {
+    it('profile: 20 por hora por usuario (cambiar el correo manda correos a dos direcciones); el 21 responde 429 y otro usuario sigue pudiendo', async () => {
+      const results = await statuses(21, () =>
+        post('profile').set('x-test-user', 'user-1').send({}),
+      );
+
+      expect(results.slice(0, 20).every((code) => code < 300)).toBe(true);
+      expect(results[20]).toBe(429);
+
+      const other = await post('profile').set('x-test-user', 'user-2').send({});
+      expect(other.status).toBeLessThan(300);
+    });
+
+    it('profile tiene su contador propio: no consume el de la contraseña', async () => {
+      await statuses(21, () =>
+        post('profile').set('x-test-user', 'user-1').send({}),
+      );
+
+      const password = await post('update-password')
+        .set('x-test-user', 'user-1')
+        .send({});
+      expect(password.status).toBeLessThan(300);
+    });
   });
 
   describe('auth-token-validate (por IP, QA B5)', () => {

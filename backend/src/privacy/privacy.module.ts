@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuditModule } from '../audit/audit.module';
+import { MailModule } from '../mail/mail.module';
 import { User } from '../users/entities/user.entity';
 import { UsersModule } from '../users/users.module';
 import { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
@@ -23,6 +24,7 @@ import { RetentionService } from './retention.service';
     TypeOrmModule.forFeature([User]),
     UsersModule,
     AuditModule,
+    MailModule, // aviso de datos eliminados
   ],
   controllers: [PrivacyController],
   providers: [
