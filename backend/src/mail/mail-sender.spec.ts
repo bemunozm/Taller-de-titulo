@@ -96,6 +96,20 @@ describe('createSmtpMailSender (único lugar que arma el transporte)', () => {
       expect(options).not.toHaveProperty('requireTLS');
     });
 
+    it('puerto 2465: TLS implícito, igual que el 465', async () => {
+      const options = await optionsFor({ SMTP_PORT: '2465' });
+
+      expect(options.secure).toBe(true);
+      expect(options).not.toHaveProperty('requireTLS');
+    });
+
+    it('puerto 2587: STARTTLS obligatorio, sin TLS implícito', async () => {
+      const options = await optionsFor({ SMTP_PORT: '2587' });
+
+      expect(options.secure).toBe(false);
+      expect(options.requireTLS).toBe(true);
+    });
+
     it('SMTP_REQUIRE_TLS=false es la única salida: sin STARTTLS obligatorio', async () => {
       const options = await optionsFor({
         SMTP_PORT: '2525',

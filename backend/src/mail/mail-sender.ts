@@ -34,8 +34,11 @@ const SMTP_SOCKET_TIMEOUT_MS = 20_000;
 const SMTP_MAX_CONNECTIONS = 3;
 const SMTP_MAX_MESSAGES_PER_CONNECTION = 100;
 
-/** Puerto del SMTP con TLS implícito (SMTPS): la conexión nace cifrada. */
-const SMTPS_PORT = 465;
+/**
+ * Puertos del SMTP con TLS implícito (SMTPS): la conexión nace cifrada. 2465 es
+ * la alternativa de proveedores cuando la red bloquea el 465.
+ */
+const SMTPS_PORTS: ReadonlySet<number> = new Set([465, 2465]);
 
 /** Encabezados de todo correo automático: evitan respuestas automáticas en bucle. */
 const AUTOMATED_MAIL_HEADERS = {
@@ -134,12 +137,12 @@ export function requiresTls(env: Env): boolean {
   return (env.SMTP_REQUIRE_TLS ?? '').trim().toLowerCase() !== 'false';
 }
 
-/** Opciones de TLS: puerto 465 -> TLS implícito; otro puerto -> STARTTLS obligatorio. */
+/** Opciones de TLS: puerto 465 o 2465 -> TLS implícito; otro puerto -> STARTTLS obligatorio. */
 function tlsOptions(
   port: number | undefined,
   requireTls: boolean,
 ): Pick<SMTPPool.Options, 'secure' | 'requireTLS'> {
-  if (port === SMTPS_PORT) {
+  if (port !== undefined && SMTPS_PORTS.has(port)) {
     return { secure: true };
   }
   return { secure: false, requireTLS: requireTls };
