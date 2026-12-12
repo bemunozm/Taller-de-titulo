@@ -15,6 +15,7 @@ import { DetectionsController } from '../../detections/detections.controller';
 import { PrivacyController } from '../../privacy/privacy.controller';
 import { PedestrianPassagesController } from '../../pedestrian-passages/pedestrian-passages.controller';
 import { GateSafetyController } from '../../gate-safety/gate-safety.controller';
+import { UsersController } from '../../users/users.controller';
 import { VisitsController } from '../../visits/visits.controller';
 import { VehiclesController } from '../../vehicles/vehicles.controller';
 import { HomeController } from '../../home/home.controller';
@@ -155,6 +156,19 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       AuthController,
       'confirmAccount',
       'auth-public',
+    ],
+    [
+      'POST /auth/profile',
+      AuthController,
+      'updateProfile',
+      'auth-profile-update',
+    ],
+    ['PATCH /users/:id', UsersController, 'update', 'users-update'],
+    [
+      'POST /users/:id/resend-activation',
+      UsersController,
+      'resendActivation',
+      'users-resend-activation',
     ],
     [
       'POST /auth/validate-token',
@@ -334,6 +348,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     ConciergeDeviceController,
     AgentController,
     AuthController,
+    UsersController,
     PendingActionsController,
     MediamtxAuthController,
     PrivacyController,
@@ -350,7 +365,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     FaceGalleryController,
   ];
 
-  it('exactamente estas 50 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 53 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -369,7 +384,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(50);
+    expect(limited).toHaveLength(53);
   });
 
   it.each(ROUTES)(
@@ -412,6 +427,8 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'auth-password': { limit: 5, ttl: 15 * minute },
       'auth-public': { limit: 5, ttl: 15 * minute },
       'auth-token-validate': { limit: 20, ttl: 15 * minute },
+      'auth-profile-update': { limit: 20, ttl: 60 * minute },
+      'users-update': { limit: 60, ttl: 60 * minute },
       'mediamtx-auth': { limit: 3000, ttl: minute },
       'streams-whep': { limit: 120, ttl: minute },
       'privacy-data-export': { limit: 5, ttl: 60 * minute },

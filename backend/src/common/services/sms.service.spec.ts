@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
-import type { MailerService } from '@nestjs-modules/mailer';
+import { MailService } from '../../mail/mail.service';
 import {
   isSandboxSmsDomain,
   SMS_GATEWAY_DOMAIN,
@@ -32,7 +32,13 @@ describe('SmsService (Fase 4 · P7)', () => {
     const config = {
       get: (key: string): string | undefined => env[key],
     } as unknown as ConfigService;
-    return new SmsService({ sendMail } as unknown as MailerService, config);
+    // `MailService` REAL con un remitente falso: prueba también la plantilla común.
+    const mailService = new MailService(
+      { send: sendMail },
+      config,
+      {} as never,
+    );
+    return new SmsService(mailService, config);
   }
 
   beforeEach(() => {
@@ -73,7 +79,6 @@ describe('SmsService (Fase 4 · P7)', () => {
 
       expect(service.isEnabled()).toBe(false);
       await expect(service.sendQRCodeSMS(QR_PARAMS)).resolves.toBe(false);
-      await expect(service.sendSimpleSMS(PHONE, 'Hola')).resolves.toBe(false);
 
       expect(sendMail).not.toHaveBeenCalled();
       expect(lines.join('\n')).not.toMatch(/\*\*\*\d{4}|5678/);
@@ -132,7 +137,7 @@ describe('SmsService (Fase 4 · P7)', () => {
       expect(lines.join('\n')).not.toContain('K7M2');
     });
 
-    it('escapa el nombre del visitante en el HTML del mensaje', async () => {
+    it('el nombre del visitante se sanea (sin etiquetas) y el HTML no lleva nada sin escapar', async () => {
       const service = serviceWith(ENABLED);
 
       await service.sendQRCodeSMS({
@@ -142,7 +147,8 @@ describe('SmsService (Fase 4 · P7)', () => {
 
       const [[mail]] = sendMail.mock.calls as Array<[{ html: string }]>;
       expect(mail.html).not.toContain('<img src=x');
-      expect(mail.html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+      expect(mail.html).not.toContain('onerror=');
+      expect(mail.html).toContain('Hola img src x onerror alert,');
     });
 
     it('error del transporte: tampoco repite el destinatario', async () => {
@@ -151,23 +157,60 @@ describe('SmsService (Fase 4 · P7)', () => {
         new Error('Destinatario inválido: sms+56912345678@sandbox.mailtrap.io'),
       );
 
+      // El error que sube es genérico (tipo de correo + código): sin la
+      // dirección del destinatario que repite el transporte.
       await expect(service.sendQRCodeSMS(QR_PARAMS)).rejects.toThrow(
-        'Destinatario inválido',
+        'Correo "visitor-qr" no enviado (UNKNOWN)',
       );
 
       expect(lines.join('\n')).toContain('s***@sandbox.mailtrap.io');
       expectNoPii();
     });
 
-    it('SMS simple: teléfono enmascarado, también en el error', async () => {
+    it('usa el nombre REAL del condominio de la visita (no uno fijo) y no dice "San Lorenzo" si no se conoce', async () => {
       const service = serviceWith(ENABLED);
 
-      await expect(service.sendSimpleSMS(PHONE, 'Hola')).resolves.toBe(true);
-      sendMail.mockRejectedValue(new Error('fallo sms+56912345678@x.io'));
-      await expect(service.sendSimpleSMS(PHONE, 'Hola')).rejects.toThrow();
+      await service.sendQRCodeSMS({
+        ...QR_PARAMS,
+        condominiumName: 'Condominio Los Aromos',
+      });
+      await service.sendQRCodeSMS(QR_PARAMS);
 
-      expect(lines.join('\n')).toContain('***5678');
-      expectNoPii();
+      const [[named], [unnamed]] = sendMail.mock.calls as Array<
+        [{ subject: string; html: string; text: string }]
+      >;
+      expect(named.subject).toBe(
+        'Tu visita a Condominio Los Aromos fue autorizada',
+      );
+      expect(named.html).toContain('Condominio Los Aromos');
+      expect(unnamed.subject).toBe('Tu visita fue autorizada');
+      expect(unnamed.html).not.toContain('San Lorenzo');
+      expect(unnamed.text).not.toContain('San Lorenzo');
+    });
+
+    it('sale con HTML y texto plano, el QR adjunto en línea y sin emojis en el asunto', async () => {
+      const service = serviceWith(ENABLED);
+
+      await service.sendQRCodeSMS({ ...QR_PARAMS, shortCode: 'K7M2X9PQ' });
+
+      const [[mail]] = sendMail.mock.calls as Array<
+        [
+          {
+            to: string;
+            subject: string;
+            html: string;
+            text: string;
+            attachments: Array<{ cid: string; content: string }>;
+          },
+        ]
+      >;
+      expect(mail.to).toBe('sms++56912345678@sandbox.mailtrap.io');
+      expect(mail.text).toContain('K7M2-X9PQ');
+      expect(mail.attachments).toEqual([
+        expect.objectContaining({ cid: 'visit-qr', content: 'AAAA' }),
+      ]);
+      expect(mail.html).toContain('cid:visit-qr');
+      expect(mail.subject).not.toMatch(/\p{Extended_Pictographic}/u);
     });
   });
 

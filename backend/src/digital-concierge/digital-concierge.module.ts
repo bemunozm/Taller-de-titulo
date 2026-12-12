@@ -15,7 +15,7 @@ import { VisitsModule } from '../visits/visits.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { SmsService } from '../common/services/sms.service';
 import { QRCodeService } from '../common/services/qrcode.service';
-import { MailerModule } from '@nestjs-modules/mailer';
+import { MailModule } from '../mail/mail.module';
 import { HubModule } from '../hub/hub.module';
 import { AuthModule } from '../auth/auth.module';
 import { AgentModule } from '../agent/agent.module';
@@ -41,7 +41,7 @@ import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
     FamiliesModule,
     VisitsModule,
     NotificationsModule,
-    MailerModule, // Necesario para SmsService
+    MailModule, // Necesario para SmsService (correo del QR de visita)
     HubModule, // Añadido HubModule — también provee HubAuthGuard
     AuditModule, // Canje de QR del kiosko: auditoría con actor de máquina
     AuthModule, // Fase 1, Bloque A1 — provee AuthGuard para ConciergeAuthGuard
