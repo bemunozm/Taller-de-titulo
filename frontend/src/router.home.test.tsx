@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
+import userEvent from '@testing-library/user-event'
 import { createTestQueryClient } from '@/test/renderWithProviders'
 import { ThemeProvider } from '@/components/ThemeProvider'
 import Router from './router'
@@ -22,7 +23,6 @@ vi.mock('@/lib/axios', () => ({
 }))
 
 // Paneles y piezas globales con efectos propios (sockets, polling): aquí solo importa a dónde se llega.
-vi.mock('./views/LandingPage', () => ({ default: () => <h1>Landing pública</h1> }))
 vi.mock('./views/DashboardView', () => ({ DashboardView: () => <h1>Panel admin</h1> }))
 vi.mock('./views/ResidentDashboardView', () => ({ ResidentDashboardView: () => <h1>Panel residente</h1> }))
 vi.mock('./views/CamerasView', () => ({ default: () => <h1>Cámaras</h1> }))
@@ -95,15 +95,13 @@ afterEach(() => {
 })
 
 describe('Router: Inicio / logo / raíz llevan al panel del usuario', () => {
-  it('con sesión de Administrador, "/" redirige a /dashboard sin pintar la landing', async () => {
+  it('con sesión de Administrador, "/" redirige a /dashboard sin pintar el login ni otra pantalla', async () => {
     signIn('admin.dashboard')
     renderAt('/')
 
-    // Mientras se resuelve la sesión no hay landing (ni parpadeo).
-    expect(screen.queryByRole('heading', { name: 'Landing pública' })).not.toBeInTheDocument()
+    // Nunca pasa por el login mientras se resuelve la sesión.
     expect(await screen.findByRole('heading', { name: 'Panel admin' })).toBeInTheDocument()
     expect(window.location.pathname).toBe('/dashboard')
-    expect(screen.queryByRole('heading', { name: 'Landing pública' })).not.toBeInTheDocument()
   })
 
   it('con sesión de Residente (sin ningún permiso de panel), "/" redirige a /resident y se queda ahí (sin bucle)', async () => {
@@ -134,11 +132,65 @@ describe('Router: Inicio / logo / raíz llevan al panel del usuario', () => {
     expect(window.location.pathname).toBe('/cameras')
   })
 
-  it('sin sesión, "/" sigue mostrando la landing', async () => {
+  it('sin sesión (401), "/" redirige al login y se ve el formulario', async () => {
     renderAt('/')
 
-    expect(await screen.findByRole('heading', { name: 'Landing pública' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Iniciar sesión' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/auth/login')
+  })
+
+  it('sin red, "/" no manda al login: ofrece reintentar y, al volver la conexión, entra al Inicio', async () => {
+    const user = userEvent.setup()
+    let online = false
+    axiosMock.api.mockImplementation(async (url: string) => {
+      if (url !== '/auth/user') throw httpError(404)
+      if (!online) throw new Error('Network Error')
+      return { data: sessionUser(['admin.dashboard']) }
+    })
+    renderAt('/')
+
+    expect(await screen.findByText('No pudimos conectar con Vigilia.', undefined, { timeout: 4_000 })).toBeInTheDocument()
     expect(window.location.pathname).toBe('/')
+    expect(screen.queryByRole('heading', { name: 'Iniciar sesión' })).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Ir a iniciar sesión' })).toHaveAttribute('href', '/auth/login')
+
+    online = true
+    await user.click(screen.getByRole('button', { name: 'Reintentar' }))
+
+    expect(await screen.findByRole('heading', { name: 'Panel admin' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/dashboard')
+  })
+
+  it('con un error 500, "/" tampoco manda al login', async () => {
+    axiosMock.api.mockRejectedValue(httpError(500))
+    renderAt('/')
+
+    expect(await screen.findByText('No pudimos conectar con Vigilia.', undefined, { timeout: 4_000 })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/')
+  })
+
+  it('"/login" (enlaces y marcadores antiguos) redirige a /auth/login', async () => {
+    renderAt('/login')
+
+    expect(await screen.findByRole('heading', { name: 'Iniciar sesión' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/auth/login')
+  })
+
+  it('"/auth/login" con sesión va al Inicio y se queda ahí (sin bucle)', async () => {
+    signIn('admin.dashboard')
+    renderAt('/auth/login')
+
+    expect(await screen.findByRole('heading', { name: 'Panel admin' })).toBeInTheDocument()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+    expect(window.location.pathname).toBe('/dashboard')
+  })
+
+  it('la página 404 ofrece "Ir al inicio", que apunta a "/"', async () => {
+    renderAt('/ruta-que-no-existe')
+
+    expect(await screen.findByRole('link', { name: 'Ir al inicio' })).toHaveAttribute('href', '/')
   })
 
   it('"Inicio" y el logo del layout apuntan al panel del usuario, no a "/"', async () => {

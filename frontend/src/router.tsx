@@ -42,19 +42,22 @@ import CamerasView from "./views/CamerasView";
 import { PrivacyPolicyView } from "./views/PrivacyPolicyView";
 import ShareFeedbackView from "./views/ShareFeedbackView";
 import { MoreView } from "./views/MoreView";
-import LandingPage from "./views/LandingPage";
 import { PRIVACY_POLICY_ROUTE } from "@/helpers/privacyPolicy";
 import { HomeRedirect } from "@/components/auth/HomeRedirect";
+import { RedirectIfSignedIn } from "@/components/auth/RedirectIfSignedIn";
 import { OnboardingGate } from "@/components/auth/OnboardingGate";
 import { WelcomeView } from "./views/WelcomeView";
 import { PolicyUpdateView } from "./views/PolicyUpdateView";
-import { ONBOARDING_PATH, POLICY_UPDATE_PATH } from "@/helpers/homePath";
+import { LOGIN_PATH, ONBOARDING_PATH, POLICY_UPDATE_PATH } from "@/helpers/homePath";
 
 export default function Router() {
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/" element={<HomeRedirect><LandingPage /></HomeRedirect>} />
+        {/* Raíz (start_url de la app instalada): con sesión al Inicio, sin sesión al login. No hay landing. */}
+        <Route path="/" element={<HomeRedirect />} />
+        {/* Enlaces y marcadores antiguos al login. */}
+        <Route path="/login" element={<Navigate to={LOGIN_PATH} replace />} />
 
         {/*
           Política de privacidad: PÚBLICA (art. 14 ter, Ley 21.719). Va fuera
@@ -358,7 +361,14 @@ export default function Router() {
         <Route element={<AuthLayout />}>
           {" "}
           {/* Se envuelven todas las rutas anidadas en un layout*/}
-          <Route path="/auth/login" element={<LoginView />} />
+          <Route
+            path="/auth/login"
+            element={
+              <RedirectIfSignedIn>
+                <LoginView />
+              </RedirectIfSignedIn>
+            }
+          />
           <Route
             path="/auth/forgot-password"
             element={<ForgotPasswordView />}

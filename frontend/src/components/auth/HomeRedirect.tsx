@@ -1,28 +1,24 @@
-import type { ReactElement } from 'react'
 import { Navigate } from 'react-router-dom'
-import { useAuth } from '@/hooks/useAuth'
-import { homePathFor } from '@/helpers/homePath'
-
-interface HomeRedirectProps {
-  /** Lo que ve quien no tiene sesión (la landing pública). */
-  children: ReactElement
-}
+import { SessionUnavailable } from '@/components/auth/SessionUnavailable'
+import { homePathFor, LOGIN_PATH } from '@/helpers/homePath'
+import { isAuthRejection, useAuth } from '@/hooks/useAuth'
 
 /**
- * Ruta `/`: con sesión manda al usuario a su panel; sin sesión muestra la
- * landing. Mientras `useAuth` resuelve no pinta la landing (evita el parpadeo
- * a quien sí tiene sesión) sino un cargando neutro.
+ * Ruta `/` (es la `start_url` de la app instalada): con sesión manda al usuario a su panel; sin sesión
+ * (el servidor la rechazó) al login. Si la consulta falla por otra causa (sin red, 5xx, timeout) no se
+ * sabe si hay sesión: no se manda al login, se ofrece reintentar. Mientras `useAuth` resuelve se muestra
+ * un cargando neutro, para no parpadear otra pantalla.
  *
- * No hay bucle posible: `homePathFor` con usuario nunca devuelve `/`, y sus
- * destinos solo se eligen si el usuario pasa la protección de esa ruta.
+ * No hay bucle posible: `homePathFor` con usuario nunca devuelve `/`, y el login con sesión vuelve al panel
+ * solo cuando la sesión está confirmada (ver `LoginView`).
  */
-export function HomeRedirect({ children }: HomeRedirectProps) {
-  const { data: user, isLoading } = useAuth()
+export function HomeRedirect() {
+  const { data: user, error, isError, isFetching, isLoading, refetch } = useAuth()
 
   if (isLoading) {
     return (
-      <div role="status" className="flex min-h-screen items-center justify-center">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-solid border-current border-r-transparent motion-reduce:animate-[spin_1.5s_linear_infinite]" />
+      <div role="status" className="flex min-h-dvh items-center justify-center bg-bg">
+        <div className="h-8 w-8 animate-spin rounded-full border-4 border-solid border-fg-muted border-r-transparent motion-reduce:animate-[spin_1.5s_linear_infinite]" />
         <span className="sr-only">Cargando...</span>
       </div>
     )
@@ -32,5 +28,9 @@ export function HomeRedirect({ children }: HomeRedirectProps) {
     return <Navigate to={homePathFor(user)} replace />
   }
 
-  return children
+  if (isError && !isAuthRejection(error)) {
+    return <SessionUnavailable retrying={isFetching} onRetry={() => void refetch()} />
+  }
+
+  return <Navigate to={LOGIN_PATH} replace />
 }

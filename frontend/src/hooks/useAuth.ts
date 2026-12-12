@@ -4,17 +4,18 @@ import { useCallback } from 'react'
 import { ApiError } from "@/helpers/httpErrors";
 import { webSocketService } from '@/services/WebSocketService'
 
-function isAuthRejection(error: unknown): boolean {
+/** `true` si el servidor rechazó la sesión (401/403); falso ante red caída, 5xx o timeout. */
+export function isAuthRejection(error: unknown): boolean {
     return error instanceof ApiError && (error.status === 401 || error.status === 403)
 }
 
 export const useAuth = () => {
     const queryClient = useQueryClient()
-    const { data, error, isError, isLoading } = useQuery({
+    const { data, error, isError, isFetching, isLoading, refetch } = useQuery({
         queryKey: ['user'],
         queryFn: getUser,
         // Un reintento ante fallos transitorios, pero no ante un 401/403: sin sesión
-        // reintentar solo retrasa ~1 s la landing y el redirect al login.
+        // reintentar solo retrasa ~1 s el redirect al login.
         retry: (failureCount, error) => failureCount < 1 && !isAuthRejection(error),
         refetchOnWindowFocus: false
     });
@@ -48,5 +49,5 @@ export const useAuth = () => {
         }
     }, [queryClient])
 
-    return { data, error, isError, isLoading, logout }
+    return { data, error, isError, isFetching, isLoading, logout, refetch }
 }

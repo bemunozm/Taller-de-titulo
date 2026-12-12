@@ -1,5 +1,5 @@
-/** Landing pública: es el destino de quien no tiene sesión. */
-export const LANDING_PATH = '/'
+/** Inicio de sesión: es el destino de quien no tiene sesión (no hay landing pública). */
+export const LOGIN_PATH = '/auth/login'
 /** Panel administrativo (ruta protegida con `ADMIN_DASHBOARD_PERMISSION`). */
 export const ADMIN_DASHBOARD_PATH = '/dashboard'
 /** Vista de cámaras (ruta protegida con `CAMERA_PERMISSIONS`): el panel del Conserje y de Seguridad. */
@@ -102,10 +102,10 @@ export function isPolicyBlocking(user: HomePathUser | null | undefined): boolean
  * - cualquier otro con sesión → `/resident`, que no exige permiso:
  *   así un usuario sin permisos nunca rebota en una ruta que lo rechace.
  * - un destino `/resident` con la configuración inicial pendiente (`onboardingCompletedAt` en `null`) → `/welcome`.
- * - sin sesión → la landing pública.
+ * - sin sesión → el inicio de sesión.
  */
 export function homePathFor(user: HomePathUser | null | undefined): string {
-  if (!user) return LANDING_PATH
+  if (!user) return LOGIN_PATH
   if (needsOnboarding(user)) return ONBOARDING_PATH
   return naturalPathFor(user)
 }
