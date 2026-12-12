@@ -89,10 +89,6 @@ export default defineConfig([
     // no escriben en consola.
     files: [
       'src/views/PrivacyPolicyView.tsx',
-      'src/views/LandingPage.tsx',
-      'src/components/landing/Hero.tsx',
-      'src/components/landing/TechSection.tsx',
-      'src/components/landing/FeatureGrid.tsx',
       'src/views/ProfileView.tsx',
       'src/layouts/AuthLayout.tsx',
       'src/components/privacy/**/*.{ts,tsx}',
@@ -124,9 +120,6 @@ export default defineConfig([
       'src/components/resident-dashboard/MyFamilyCard.tsx',
       'src/components/profile/PersonalInfoSection.tsx',
       'src/views/TraceabilityDetailView.tsx',
-      'src/components/landing/Pricing.tsx',
-      'src/components/landing/DashboardMockup.tsx',
-      'src/components/landing/AIIntelligenceComposition.tsx',
     ],
     rules: {
       'no-console': 'error',

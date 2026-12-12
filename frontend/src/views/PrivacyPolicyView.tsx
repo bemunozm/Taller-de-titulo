@@ -34,7 +34,8 @@ function useScrollToHash(hash: string): void {
 
 /**
  * Política de privacidad pública (art. 14 ter, Ley 21.719): sin sesión ni
- * layout autenticado. Enlazada desde la landing, el login y el kiosko.
+ * layout autenticado. Enlazada desde el login y el kiosko. Sus enlaces al inicio van a `/`,
+ * que lleva al panel con sesión y al login sin ella.
  */
 export function PrivacyPolicyView() {
   const { hash } = useLocation()

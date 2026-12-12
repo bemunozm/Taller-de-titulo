@@ -92,7 +92,7 @@ Antes de `getUserMedia`, el kiosko muestra:
 
 ### 5.3 Política de privacidad pública (art. 14 ter)
 
-Es una ruta **pública**, enlazada desde la landing, el login y el kiosko. Secciones:
+Es una ruta **pública**, enlazada desde el login y el kiosko (ya no hay landing: `/` lleva al Inicio con sesión y al login sin ella). Secciones:
 1. Responsable (la administración del condominio) y contacto, configurables. Vigilia actúa como encargado.
 2. Categorías de datos: identificación, contacto, imagen, patente, voz y transcripción, registros de acceso.
 3. Finalidades y base de licitud de cada una (§2).

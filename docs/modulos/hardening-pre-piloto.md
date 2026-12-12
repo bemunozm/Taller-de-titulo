@@ -178,7 +178,7 @@ Vigilia abre puertas físicas y guarda datos personales. La auditoría lo declar
   - `sourceUrl` sin `"'<>`;
   - el hub no persiste audio.
 - **P7.F (frontend):**
-  - política pública según el art. 14 ter, enlazada desde la landing, el login y el kiosko;
+  - política pública según el art. 14 ter, enlazada desde el login y el kiosko;
   - pantalla de aviso del kiosko antes de `getUserMedia`;
   - "Descargar mis datos" en el perfil.
 

@@ -22,7 +22,6 @@ vi.mock('@/lib/axios', () => ({
   authApi: axiosMock.authApi,
 }))
 
-vi.mock('./views/LandingPage', () => ({ default: () => <h1>Landing pública</h1> }))
 vi.mock('./components/RealtimeConnection', () => ({ RealtimeConnection: () => null }))
 vi.mock('./components/GlobalApprovalDialogs', () => ({ GlobalApprovalDialogs: () => null }))
 vi.mock('./components/NotificationBell', () => ({ NotificationBell: () => null }))

@@ -21,7 +21,6 @@ vi.mock('@/lib/axios', () => ({
   authApi: axiosMock.authApi,
 }))
 
-vi.mock('./views/LandingPage', () => ({ default: () => <h1>Landing pública</h1> }))
 vi.mock('./views/DashboardView', () => ({ DashboardView: () => <h1>Panel admin</h1> }))
 vi.mock('./views/ResidentDashboardView', () => ({ ResidentDashboardView: () => <h1>Panel residente</h1> }))
 vi.mock('./views/VehiclesView', () => ({ VehiclesView: () => <h1>Vehículos</h1> }))

@@ -3,7 +3,7 @@ import {
   ADMIN_DASHBOARD_PATH,
   CAMERAS_PATH,
   CAMERA_PERMISSIONS,
-  LANDING_PATH,
+  LOGIN_PATH,
   RESIDENT_DASHBOARD_PATH,
   ONBOARDING_PATH,
   VIEW_ALL_PERMISSION,
@@ -32,9 +32,9 @@ const SEED = {
 }
 
 describe('homePathFor', () => {
-  it('sin sesión (null/undefined) devuelve la landing', () => {
-    expect(homePathFor(null)).toBe(LANDING_PATH)
-    expect(homePathFor(undefined)).toBe(LANDING_PATH)
+  it('sin sesión (null/undefined) devuelve el inicio de sesión', () => {
+    expect(homePathFor(null)).toBe('/auth/login')
+    expect(homePathFor(undefined)).toBe(LOGIN_PATH)
   })
 
   it('quien tiene admin.dashboard va a /dashboard, con o sin cámaras', () => {
@@ -107,7 +107,7 @@ describe('homePathFor', () => {
     expect(homePathFor(userWith({ name: 'Residente', permissions: SEED.residente }))).toBe(RESIDENT_DASHBOARD_PATH)
   })
 
-  it('un usuario sin permisos, sin roles o con roles sin lista de permisos cae en /resident (nunca en la landing)', () => {
+  it('un usuario sin permisos, sin roles o con roles sin lista de permisos cae en /resident (nunca en el login)', () => {
     expect(homePathFor(userWith({ name: 'Sin permisos', permissions: [] }))).toBe(RESIDENT_DASHBOARD_PATH)
     expect(homePathFor(userWith({ name: 'Sin lista' }))).toBe(RESIDENT_DASHBOARD_PATH)
     expect(homePathFor({ roles: [] })).toBe(RESIDENT_DASHBOARD_PATH)
