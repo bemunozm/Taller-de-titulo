@@ -28,6 +28,7 @@ import {
 import { formatFullDate } from '@/helpers/faceProfile'
 import { friendlyErrorMessage } from '@/helpers/friendlyError'
 import { getInitials } from '@/helpers/visitsView'
+import { useBiometricUserLookup } from '@/hooks/useBiometricUserLookup'
 import { useBiometricUsers, useRevokeBiometricForUser } from '@/hooks/useBiometrics'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
 import { usePermissions } from '@/hooks/usePermissions'
@@ -82,13 +83,20 @@ export function BiometricUsersList() {
   const total = data?.total ?? 0
   const pageCount = Math.max(1, Math.ceil(total / limit))
   const settled = data !== undefined && !query.isPlaceholderData
-  const selected = items.find((row) => rowKey(row) === selectedId) ?? null
+  // `?person=` acepta la clave completa (persona y condominio) o solo el id de la persona (enlaces desde otras vistas).
+  const matchesSelection = (row: BiometricUserRow) => rowKey(row) === selectedId || row.userId === selectedId
+  const onPage = items.find((row) => rowKey(row) === selectedId) ?? items.find((row) => row.userId === selectedId) ?? null
+  // Una persona que no está en esta página (p. ej. el enlace desde Duplicados) se consulta por su id, esté en la página que esté.
+  const lookupUserId = selectedId === null ? null : (selectedId.split('.')[0] ?? null)
+  const lookup = useBiometricUserLookup(lookupUserId, settled && onPage === null)
+  const found = lookup.data?.items.find((row) => rowKey(row) === selectedId) ?? lookup.data?.items.find(matchesSelection) ?? null
+  const selected = onPage ?? found
+  const selectedKey = selected ? rowKey(selected) : null
   const withOrganization = showsOrganization(items, isSuperAdmin)
 
-  // Una persona que ya no está en esta página (revocada, o un enlace viejo) no deja un panel vacío.
-  useEffect(() => {
-    if (settled && selectedId !== null && selected === null) update({ [FACE_PERSON_PARAM]: null })
-  }, [settled, selectedId, selected, update])
+  // Si tampoco la trae la consulta por id (persona ya revocada o un enlace viejo), no queda un panel vacío: se avisa y el
+  // parámetro se conserva hasta que se cierre el aviso.
+  const missingPerson = settled && selectedId !== null && selected === null && !lookup.isPending
 
   // Si al revocar se vació la última página, se vuelve a la que sí tiene filas.
   useEffect(() => {
@@ -105,6 +113,7 @@ export function BiometricUsersList() {
     setConfirmingId(null)
     update({ [FACE_PERSON_PARAM]: rowKey(row) })
   }
+  const dismissMissing = () => update({ [FACE_PERSON_PARAM]: null })
   const closeDetail = () => {
     revoke.reset()
     setConfirmingId(null)
@@ -153,7 +162,7 @@ export function BiometricUsersList() {
         </div>
         <ul aria-label="Personas con registro de rostro" aria-busy={query.isPlaceholderData || undefined} className={clsx('transition-opacity duration-150 motion-reduce:transition-none', query.isPlaceholderData && 'opacity-55')} inert={query.isPlaceholderData || undefined}>
           {items.map((row) => (
-            <PersonRow key={rowKey(row)} row={row} selected={rowKey(row) === selectedId} withOrganization={withOrganization} onSelect={() => select(row)} />
+            <PersonRow key={rowKey(row)} row={row} selected={rowKey(row) === selectedKey} withOrganization={withOrganization} onSelect={() => select(row)} />
           ))}
         </ul>
         <div className="flex min-h-11 flex-wrap items-center justify-between gap-3 px-3.5 pt-3 pb-2">
@@ -206,6 +215,15 @@ export function BiometricUsersList() {
       <p ref={noticeRef} role="status" tabIndex={-1} className="rounded-xl bg-success/12 px-4 py-3 text-sm font-semibold text-success outline-none empty:hidden">
         {notice}
       </p>
+
+      {missingPerson ? (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl bg-warning/12 py-1 pr-1.5 pl-4 text-sm text-fg">
+          <span className="py-1.5">No encontramos a esa persona en esta página de la lista.</span>
+          <button type="button" className={SECONDARY_BUTTON} onClick={dismissMissing}>
+            Cerrar aviso
+          </button>
+        </div>
+      ) : null}
 
       <ListDetailLayout list={content} detail={isDesktop && selected !== null ? renderDetail(selected, false) : null} placeholder="Elige una persona para ver su detalle." isDesktop={isDesktop} />
 

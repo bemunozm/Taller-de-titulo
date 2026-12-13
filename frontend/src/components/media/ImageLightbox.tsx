@@ -11,10 +11,12 @@ interface ImageLightboxProps {
   blob: Blob
   alt: string
   downloadName: string
+  /** Por defecto se puede descargar; las vistas con imágenes sensibles lo apagan. */
+  allowDownload?: boolean
 }
 
 /** Imagen a tamaño grande con descarga. Reutiliza el object URL y los bytes ya cargados: no pide nada. */
-export function ImageLightbox({ open, onClose, src, blob, alt, downloadName }: ImageLightboxProps) {
+export function ImageLightbox({ open, onClose, src, blob, alt, downloadName, allowDownload = true }: ImageLightboxProps) {
   return (
     <Dialog open={open} onClose={onClose} size="5xl">
       <DialogTitle>{alt}</DialogTitle>
@@ -26,10 +28,12 @@ export function ImageLightbox({ open, onClose, src, blob, alt, downloadName }: I
         />
       </DialogBody>
       <DialogActions>
-        <Button outline onClick={() => saveBlobAsFile(blob, imageFilename(downloadName, blob))}>
-          <ArrowDownTrayIcon className="h-4 w-4" aria-hidden="true" />
-          Descargar
-        </Button>
+        {allowDownload ? (
+          <Button outline onClick={() => saveBlobAsFile(blob, imageFilename(downloadName, blob))}>
+            <ArrowDownTrayIcon className="h-4 w-4" aria-hidden="true" />
+            Descargar
+          </Button>
+        ) : null}
         <Button onClick={onClose}>Cerrar</Button>
       </DialogActions>
     </Dialog>
