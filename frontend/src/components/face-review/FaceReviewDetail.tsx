@@ -356,7 +356,7 @@ export function FaceReviewDetail({ item, organizationId, canSeeImages, now, inSh
           <CropFrame image={crop} hasFace={item.hasFace} />
         </div>
       ) : (
-        <div role="status" className="flex items-start gap-3 rounded-2xl bg-surface-2 p-4">
+        <div role="status" className="flex scroll-mb-5 items-start gap-3 rounded-2xl bg-surface-2 p-4">
           <LockClosedIcon aria-hidden="true" className="size-6 shrink-0 text-fg-muted" />
           <div className="flex flex-col gap-0.5">
             <h4 className="text-[15px] font-semibold text-fg">{DETAIL.noImagesTitle}</h4>
@@ -405,7 +405,7 @@ export function FaceReviewDetail({ item, organizationId, canSeeImages, now, inSh
 
           {canConfirm ? (
             <>
-              <p className="text-sm text-fg-muted">{DETAIL.questionHelp}</p>
+              <p className="text-sm text-fg-muted">{item.review === null ? DETAIL.questionHelp : DETAIL.questionHelpEdit}</p>
               <PersonSearch organizationId={organizationId} selected={person} onSelect={choosePerson} onClear={clearPerson} inputRef={searchRef} disabled={review.isPending} />
               <div className="grid gap-2.5 sm:grid-cols-2">
                 <DecisionCard label={DETAIL.noneRegisteredLabel} description={DETAIL.noneRegisteredDescription} shortcut="2" pressed={draft.outcome === 'unknown'} disabled={review.isPending} onClick={() => choose('unknown')} />
@@ -423,12 +423,12 @@ export function FaceReviewDetail({ item, organizationId, canSeeImages, now, inSh
           ) : null}
 
           {reveal.isError ? (
-            <p role="alert" className="text-sm font-medium text-danger">
+            <p role="alert" className="scroll-mb-5 text-sm font-medium text-danger">
               {friendlyErrorMessage(reveal.error, DETAIL.revealError)}
             </p>
           ) : null}
           {review.isError ? (
-            <p role="alert" className="text-sm font-medium text-danger">
+            <p role="alert" className="scroll-mb-5 text-sm font-medium text-danger">
               {friendlyErrorMessage(review.error, DETAIL.saveError)}
             </p>
           ) : null}

@@ -224,6 +224,8 @@ describe('FaceReviewView: revisión a ciegas', () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(calls(/\/proposal$/)).toHaveLength(0)
     expect(screen.queryByText(/Propuesta del sistema/)).not.toBeInTheDocument()
+    expect(screen.getByText('Decide mirando la foto y el recorte. Después verás lo que propuso el sistema.')).toBeInTheDocument()
+    expect(screen.queryByText(/Corrige tu decisión/)).not.toBeInTheDocument()
   })
 
   it('"Ver lo que propuso el sistema" la pide una sola vez y deja la marca visible', async () => {
@@ -422,6 +424,9 @@ describe('FaceReviewView: decidir', () => {
     expect(screen.queryByRole('combobox', { name: /Buscar persona registrada/ })).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Cambiar de todos modos' }))
+    expect(screen.getByText('Corrige tu decisión mirando la foto y el recorte. Esta revisión ya no cuenta como hecha a ciegas.')).toBeInTheDocument()
+    expect(screen.queryByText(/Después verás lo que propuso el sistema/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Ver lo que propuso el sistema' })).not.toBeInTheDocument()
     expect(screen.getByTestId('chosen-person')).toHaveTextContent('Pedro Soto')
     expect(screen.getByTestId('chosen-person')).toHaveTextContent('Casa 5 · Familia Soto')
     expect(screen.getByRole('button', { name: 'Guardar' })).toBeEnabled()
@@ -432,6 +437,7 @@ describe('FaceReviewView: decidir', () => {
     const { user } = await renderView('/settings/face-recognition?status=reviewed')
     await user.click(screen.getByRole('button', { name: 'Cambiar decisión' }))
     expect(screen.queryByText(/dejará de contar como a ciegas/)).not.toBeInTheDocument()
+    expect(screen.getByText(/^Corrige tu decisión mirando la foto y el recorte/)).toBeInTheDocument()
     expect(screen.getByTestId('chosen-person')).toBeInTheDocument()
   })
 })

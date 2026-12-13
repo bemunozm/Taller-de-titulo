@@ -96,6 +96,7 @@ export const DETAIL = {
   crossing: 'Cruce',
   question: '¿Quién es?',
   questionHelp: 'Decide mirando la foto y el recorte. Después verás lo que propuso el sistema.',
+  questionHelpEdit: 'Corrige tu decisión mirando la foto y el recorte. Esta revisión ya no cuenta como hecha a ciegas.',
   searchLabel: 'Buscar persona registrada por nombre o casa',
   restrictedTitle: 'Sin el recorte no se puede confirmar a una persona',
   restrictedBody: 'Puedes mirar la foto del paso. Si no alcanza para decidir, marca este paso como No se distingue.',
