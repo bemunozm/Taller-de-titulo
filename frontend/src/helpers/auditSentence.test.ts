@@ -412,3 +412,28 @@ describe('rowAreaLabel', () => {
     expect(rowAreaLabel({ module: 'AUTH', action: 'LOGIN', entityType: 'User' })).toBe('Sesiones')
   })
 })
+
+describe('cambio de correo propio', () => {
+  const base = { module: 'AUTH', entityType: 'User', entityLabel: null } as const
+
+  it('cada acción tiene su frase', () => {
+    expect(buildAuditSentence(makeAuditRow({ ...base, action: 'EMAIL_CHANGE_REQUEST' })).plain).toBe('Carla Rojas pidió cambiar su correo')
+    expect(buildAuditSentence(makeAuditRow({ ...base, action: 'EMAIL_CHANGE_CONFIRM' })).plain).toBe('Carla Rojas confirmó el cambio de su correo')
+    expect(buildAuditSentence(makeAuditRow({ ...base, action: 'EMAIL_CHANGE_CANCEL' })).plain).toBe('Carla Rojas canceló el cambio de su correo')
+  })
+
+  it('un pedido con la contraseña incorrecta se lee como intento', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({ ...base, action: 'EMAIL_CHANGE_REQUEST', description: 'Cambio de correo - FAILED: La contraseña no es correcta.' }),
+    )
+    expect(sentence.plain).toBe('Carla Rojas intentó cambiar su correo')
+    expect(sentence.failed).toBe(true)
+  })
+
+  it('el enlace que no sirvió no se atribuye a nadie', () => {
+    const sentence = buildAuditSentence(
+      makeAuditRow({ ...base, action: 'EMAIL_CHANGE_CONFIRM', ...NO_ACTOR, description: 'Confirmación - FAILED: enlace inválido' }),
+    )
+    expect(sentence.plain).toBe('Alguien intentó confirmar un cambio de correo con un enlace que no sirvió')
+  })
+})

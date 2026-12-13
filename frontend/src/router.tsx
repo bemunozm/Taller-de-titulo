@@ -3,6 +3,7 @@ import LoginView from "@/views/auth/LoginView";
 import ForgotPasswordView from "@/views/auth/ForgotPasswordView";
 import ConfirmAccountView from "@/views/auth/ConfirmAccountView";
 import NewPasswordView from "@/views/auth/NewPasswordView";
+import ConfirmEmailChangeView from "@/views/auth/ConfirmEmailChangeView";
 import { AuthLayout } from "@/layouts/AuthLayout";
 import RequestCodeView from "./views/auth/RequestCodeView";
 import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
@@ -382,6 +383,9 @@ export default function Router() {
 
         {/* Crear o restablecer contraseña: su vista trae su propia página, sin el marco de iniciar sesión */}
         <Route path="/auth/new-password" element={<NewPasswordView />} />
+
+        {/* Confirmar el correo nuevo: pública (el enlace puede abrirse en otro equipo, sin sesión) y con su propia página */}
+        <Route path="/auth/confirm-email-change" element={<ConfirmEmailChangeView />} />
 
         {/* Conserje Digital */}
           <Route 

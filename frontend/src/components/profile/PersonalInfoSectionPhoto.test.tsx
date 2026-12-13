@@ -16,6 +16,7 @@ vi.mock('@/api/AuthAPI', () => authApi)
 
 const mediaApi = vi.hoisted(() => ({ fetchImageBlob: vi.fn<(path: string) => Promise<Blob>>() }))
 vi.mock('@/api/MediaAPI', () => mediaApi)
+vi.mock('@/api/EmailChangeAPI', () => ({ requestEmailChange: vi.fn(), cancelEmailChange: vi.fn(), confirmEmailChange: vi.fn() }))
 
 vi.mock('react-toastify', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 

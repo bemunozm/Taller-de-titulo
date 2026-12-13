@@ -96,6 +96,11 @@ export const AuditAction = {
   FACE_DELETE: 'FACE_DELETE',
   FACE_ENROLL_REJECTED_BURST: 'FACE_ENROLL_REJECTED_BURST',
   FACE_IDENTIFICATION_REVIEW: 'FACE_IDENTIFICATION_REVIEW',
+
+  // Cambio del correo propio con contraseña y confirmación de la dirección nueva (módulo AUTH)
+  EMAIL_CHANGE_REQUEST: 'EMAIL_CHANGE_REQUEST',
+  EMAIL_CHANGE_CONFIRM: 'EMAIL_CHANGE_CONFIRM',
+  EMAIL_CHANGE_CANCEL: 'EMAIL_CHANGE_CANCEL',
 } as const
 
 export type AuditAction = (typeof AuditAction)[keyof typeof AuditAction]
@@ -166,6 +171,9 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   FACE_DELETE: 'Borrado de toma de rostro',
   FACE_ENROLL_REJECTED_BURST: 'Muchos intentos rechazados al registrar el rostro',
   FACE_IDENTIFICATION_REVIEW: 'Revisión de identificación facial',
+  EMAIL_CHANGE_REQUEST: 'Pedido de cambio de correo',
+  EMAIL_CHANGE_CONFIRM: 'Confirmación de cambio de correo',
+  EMAIL_CHANGE_CANCEL: 'Cancelación de cambio de correo',
 }
 
 function isAuditModule(value: string): value is AuditModule {
@@ -241,6 +249,9 @@ export const EMITTED_AUDIT_ACTIONS: ReadonlyArray<AuditAction> = [
   AuditAction.FACE_DELETE,
   AuditAction.FACE_ENROLL_REJECTED_BURST,
   AuditAction.FACE_IDENTIFICATION_REVIEW,
+  AuditAction.EMAIL_CHANGE_REQUEST,
+  AuditAction.EMAIL_CHANGE_CONFIRM,
+  AuditAction.EMAIL_CHANGE_CANCEL,
 ]
 
 /** Agrupaciones del listado (`GET /audit?kind=`). */

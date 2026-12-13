@@ -58,6 +58,7 @@ const DUPLICATE_MESSAGE: Record<DuplicateUserField, string> = {
 }
 
 const EMAIL_LOCKED_HINT = 'Solo el super administrador puede cambiar el correo de otra persona.'
+const OWN_EMAIL_HINT = 'Tu propio correo se cambia desde Mi perfil.'
 const OWN_ROLES_HINT = 'No puedes cambiar tus propios roles. Pídeselo a otro administrador.'
 const ROLES_HINT = 'Solo aparecen los roles que tú puedes asignar.'
 const NO_HOUSEHOLD_HINT = 'Sin un hogar asignado, esta persona no verá su casa, sus vehículos ni las invitaciones del asistente.'
@@ -198,7 +199,9 @@ function UserFormBody({ target, exit, savingRef, onSavingChange, onSaved, onView
 
   // Nadie, fuera del super administrador, edita sus propios roles (403). El correo de otra persona, tampoco.
   const editingOwnRoles = isEditing && !isSuperAdmin && viewerId !== null && viewerId === editedUser?.id
-  const emailLocked = isEditing && !isSuperAdmin
+  // Ni el super administrador cambia su PROPIO correo desde aquí (el servidor responde 400): va por "Mi perfil".
+  const editingOwnAccount = isEditing && viewerId !== null && viewerId === editedUser?.id
+  const emailLocked = isEditing && (!isSuperAdmin || editingOwnAccount)
 
   const [created, setCreated] = useState<{ user: UserListItem } | null>(null)
   const [accounts, setAccounts] = useState<Partial<Record<DuplicateUserField, string>>>({})
@@ -274,7 +277,7 @@ function UserFormBody({ target, exit, savingRef, onSavingChange, onSaved, onView
         )
         return { mode: 'create', user: result.user, activationEmailSent: result.activationEmailSent }
       }
-      const payload = toUpdatePayload(input.values, input.user, { canChangeEmail: isSuperAdmin, canChangeRoles: !editingOwnRoles })
+      const payload = toUpdatePayload(input.values, input.user, { canChangeEmail: isSuperAdmin && !editingOwnAccount, canChangeRoles: !editingOwnRoles })
       if (Object.keys(payload).length === 0) return { mode: 'edit', userId: input.user.id, changed: false }
       await updateUser({ id: input.user.id, formData: payload })
       return { mode: 'edit', userId: input.user.id, changed: true }
@@ -460,7 +463,7 @@ function UserFormBody({ target, exit, savingRef, onSavingChange, onSaved, onView
           <Field
             id={fieldId('email')}
             label="Correo"
-            hint={emailLocked ? EMAIL_LOCKED_HINT : isEditing ? undefined : 'Aquí le llega el enlace para crear su contraseña.'}
+            hint={editingOwnAccount ? OWN_EMAIL_HINT : emailLocked ? EMAIL_LOCKED_HINT : isEditing ? undefined : 'Aquí le llega el enlace para crear su contraseña.'}
             error={errors.email?.message}
             action={viewAccount('email')}
           >

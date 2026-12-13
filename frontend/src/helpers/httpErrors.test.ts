@@ -81,6 +81,23 @@ describe('toApiError', () => {
     expect(toApiError(httpError(429, {}), 'f', {}, options).message).toBe(RATE_LIMIT_MESSAGE)
   })
 
+  it('429 lleva la espera de la cabecera Retry-After, o la de retryAfterSeconds del cuerpo', () => {
+    const withHeader = httpError(429, { message: 'x' })
+    withHeader.response!.headers = { 'retry-after': '90' }
+    expect(toApiError(withHeader, 'f').retryAfterSeconds).toBe(90)
+
+    expect(toApiError(httpError(429, { retryAfterSeconds: 12.2 }), 'f').retryAfterSeconds).toBe(13)
+    expect(toApiError(httpError(429, {}), 'f').retryAfterSeconds).toBeNull()
+  })
+
+  it('una espera que no son segundos (fecha, cero, texto) se ignora', () => {
+    const withDate = httpError(429, {})
+    withDate.response!.headers = { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }
+    expect(toApiError(withDate, 'f').retryAfterSeconds).toBeNull()
+    expect(toApiError(httpError(429, { retryAfterSeconds: 0 }), 'f').retryAfterSeconds).toBeNull()
+    expect(toApiError(httpError(400, { retryAfterSeconds: 30 }), 'f').retryAfterSeconds).toBeNull()
+  })
+
   it('red caída o error no HTTP: sin código', () => {
     expect(toApiError(new AxiosError('Network Error', 'ERR_NETWORK'), 'fallback')).toMatchObject({
       message: 'fallback',

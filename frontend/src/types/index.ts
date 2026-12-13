@@ -135,6 +135,12 @@ export const userSchema = z.object({
     /** Titular del hogar: la persona que puede invitar a los demás miembros de su familia. */
     isHouseholdHead: z.boolean().optional().catch(undefined),
     familyId: z.string().nullable().optional().catch(undefined),
+    /**
+     * Cambio de correo propio pendiente (`GET /auth/user`): la dirección nueva ENMASCARADA y cuándo vence el enlace.
+     * Las claves solo existen si hay un pendiente vigente; `email` sigue siendo la dirección actual.
+     */
+    pendingEmail: z.string().optional().catch(undefined),
+    pendingEmailExpiresAt: z.string().optional().catch(undefined),
 })
 
 // Define el tipo User que es el tipo inferido del esquema userSchema
