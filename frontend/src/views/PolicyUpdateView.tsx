@@ -2,6 +2,7 @@ import { ArrowTopRightOnSquareIcon, CheckIcon, ShieldCheckIcon, ViewfinderCircle
 import clsx from 'clsx'
 import { useEffect, useId, useRef, useState, type ComponentType, type SVGProps } from 'react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { SessionUnavailable } from '@/components/auth/SessionUnavailable'
 import { PrivacySummaryList } from '@/components/privacy/PrivacySummaryList'
 import { Button } from '@/components/ui/Button'
 import { BRAND_BUTTON_FIT } from '@/components/visits/visitButtonStyles'
@@ -12,7 +13,7 @@ import { PRIVACY_POLICY_EFFECTIVE_DATE_LABEL, PRIVACY_POLICY_ROUTE, PRIVACY_POLI
 import { safeReturnPath } from '@/helpers/safeReturnPath'
 import { getApiErrorStatus } from '@/helpers/httpErrors'
 import { POLICY_CHANGED_MESSAGE, useAcceptPrivacyPolicy } from '@/hooks/useAcceptPrivacyPolicy'
-import { useAuth } from '@/hooks/useAuth'
+import { useSessionGate } from '@/hooks/useSessionGate'
 import { useLogout } from '@/hooks/useLogout'
 import type { User } from '@/types/index'
 
@@ -60,12 +61,14 @@ function readFrom(state: unknown): unknown {
  * revisitar por la URL.
  */
 export function PolicyUpdateView() {
-  const { data: user, isError, isLoading } = useAuth()
+  const session = useSessionGate()
   const location = useLocation()
 
-  if (isLoading) return <Spinner />
-  if (!user || isError) return <Navigate to="/auth/login" replace />
+  if (session.status === 'loading') return <Spinner />
+  if (session.status === 'rejected') return <Navigate to="/auth/login" replace />
+  if (session.status === 'unavailable') return <SessionUnavailable retrying={session.retrying} onRetry={session.retry} />
 
+  const { user } = session
   const destination = safeReturnPath(readFrom(location.state)) ?? homePathFor(user)
   if (!needsPolicyAcceptance(user)) return <Navigate to={destination} replace />
 
