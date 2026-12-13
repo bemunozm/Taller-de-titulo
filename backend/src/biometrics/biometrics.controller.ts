@@ -308,7 +308,7 @@ export class BiometricsController {
   @ApiOperation({
     summary: 'Personas con consentimiento biométrico vigente',
     description:
-      'Paginado { items: [{ userId, name, organization: { id, name }, unit: { id, identifier } | null, family: { id, name } | null, consentGrantedAt, activePoses, enrolled }], total, page, limit }, acotado al condominio del actor (el super-administrador ve todos los condominios y cada fila dice cuál). Sin imágenes ni vectores. Requiere permiso "biometrics.manage".',
+      'Paginado { items: [{ userId, name, organization: { id, name }, unit: { id, identifier } | null, family: { id, name } | null, consentGrantedAt, activePoses, enrolled }], total, page, limit }, acotado al condominio del actor (el super-administrador ve todos los condominios y cada fila dice cuál). Filtro opcional userId (UUID): solo esa persona, o lista vacía si no tiene consentimiento vigente en el alcance. Sin imágenes ni vectores. Requiere permiso "biometrics.manage".',
   })
   listUsers(
     @Query() query: ListBiometricUsersQueryDto,

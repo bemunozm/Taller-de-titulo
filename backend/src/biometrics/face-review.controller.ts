@@ -69,7 +69,7 @@ export class FaceReviewController {
   @ApiOperation({
     summary: 'Pasos con identificación en sombra, para revisar',
     description:
-      'Paginado { items: [{ passageId, cameraId, cameraName, direction, crossedAt, hasFace, hasSnapshot, identification: { matched, score, margin, votes, frames, reason, proposalHidden, model, threshold, minMargin, createdAt }, review: { outcome, confirmed, reviewedBy, reviewedAt, proposalSeen } | null }], total, page, limit, pendingCount }, del más nuevo al más antiguo. Revisión a ciegas: en un paso PENDIENTE cuya propuesta no se ha visto, matched/score/margin/votes/frames/reason van en null y proposalHidden es true (se revela con GET .../passages/:passageId/proposal). Filtros: reviewed, reason (solo con reviewed=true; si no, 400), cameraId, from, to. Requiere "biometrics.review".',
+      'Paginado { items: [{ passageId, cameraId, cameraName, direction, crossedAt, hasFace, hasSnapshot, identification: { matched, score, margin, votes, frames, reason, proposalHidden, model, threshold, minMargin, createdAt }, review: { outcome, confirmed: { id, name, unit, family } | null, reviewedBy, reviewedAt, proposalSeen } | null }], total, page, limit, pendingCount }, del más nuevo al más antiguo. Revisión a ciegas: en un paso PENDIENTE cuya propuesta no se ha visto, matched/score/margin/votes/frames/reason van en null y proposalHidden es true (se revela con GET .../passages/:passageId/proposal). Filtros: reviewed, reason (solo con reviewed=true; si no, 400), cameraId, from, to. Requiere "biometrics.review".',
   })
   listPassages(
     @Query() query: ListReviewPassagesQueryDto,
@@ -142,11 +142,18 @@ export class FaceReviewController {
     description:
       'Query: search (2..80 caracteres, nombre o identificador de unidad, sin distinguir mayúsculas ni tildes; con menos de 2 responde items: []), limit (1..20, default 10). Devuelve { items: [{ userId, name, unit: { id, identifier } | null, family: { id, name } | null }] } solo de personas REGISTRADAS (con algún modelo; la validación final es la del PUT, que exige el modelo de la identificación), orden por nombre. Requiere "biometrics.review".',
   })
-  people(
+  async people(
     @Query() query: ReviewPeopleQueryDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
-    return this.review.people(actor, query);
+    const result = await this.review.people(actor, query);
+    // Solo la longitud del término y cuántos resultados hubo: NUNCA el término.
+    request.auditNewValue = {
+      termLength: (query.search ?? '').trim().length,
+      resultCount: result.items.length,
+    };
+    return result;
   }
 
   // Las rutas con parámetro van después de las fijas.

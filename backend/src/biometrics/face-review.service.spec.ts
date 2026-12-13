@@ -8,6 +8,7 @@ import type { TenantActor } from '../common/tenant/tenant-actor';
 import {
   FaceReviewService,
   NOT_REGISTERED_MESSAGE,
+  REVIEW_NEEDS_IMAGES_MESSAGE,
   REASON_NEEDS_REVIEWED_MESSAGE,
 } from './face-review.service';
 import type { FaceReviewRepository, ReviewRow } from './face-review.repository';
@@ -21,7 +22,11 @@ const admin = (overrides: Partial<TenantActor> = {}): TenantActor => ({
   userId: 'admin-1',
   organizationId: ORG_A,
   isSuperAdmin: false,
-  permissionNames: new Set(['biometrics.review']),
+  permissionNames: new Set([
+    'biometrics.review',
+    'detections.read',
+    'condominium.view-all',
+  ]),
   familyId: null,
   ...overrides,
 });
@@ -72,6 +77,12 @@ describe('FaceReviewService', () => {
         totals: { identifications: 10, reviewed: 4, blindReviewed: 3 },
         truncated: false,
       }),
+      findLatestConfig: jest.fn().mockResolvedValue({
+        threshold: 0.45,
+        minMargin: 0.06,
+        model: 'm',
+        usedAt: new Date('2026-12-12T10:00:00Z'),
+      }),
       loadFrontVectors: jest.fn().mockResolvedValue([]),
       countPending: jest.fn().mockResolvedValue(7),
       readProposal: jest.fn().mockResolvedValue({
@@ -111,6 +122,67 @@ describe('FaceReviewService', () => {
       await expect(
         service.duplicates(admin({ organizationId: null }), {}),
       ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  describe('revisar exige poder ver las fotos de los pasos', () => {
+    const withoutImages = [
+      ['sin detections.read', ['biometrics.review', 'condominium.view-all']],
+      ['sin condominium.view-all', ['biometrics.review', 'detections.read']],
+      ['sin ninguno de los dos', ['biometrics.review']],
+    ] as const;
+
+    it.each(withoutImages)(
+      'PUT %s: 403 con el mensaje claro y no toca nada',
+      async (_label, names) => {
+        const actor = admin({ permissionNames: new Set(names) });
+
+        const error = await service
+          .reviewPassage(actor, PASSAGE, { outcome: 'unknown' })
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(ForbiddenException);
+        expect((error as ForbiddenException).message).toBe(
+          REVIEW_NEEDS_IMAGES_MESSAGE,
+        );
+        expect(repo.isRegisteredForPassage).not.toHaveBeenCalled();
+        expect(repo.saveReview).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(withoutImages)(
+      'GET proposal %s: 403 y NO marca la propuesta como vista',
+      async (_label, names) => {
+        const actor = admin({ permissionNames: new Set(names) });
+
+        await expect(service.proposal(actor, PASSAGE)).rejects.toThrow(
+          REVIEW_NEEDS_IMAGES_MESSAGE,
+        );
+
+        expect(repo.readProposal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('el administrador con ambos permisos revisa y ve la propuesta; el super-administrador también', async () => {
+      await expect(
+        service.reviewPassage(admin(), PASSAGE, { outcome: 'unknown' }),
+      ).resolves.toBeDefined();
+      await expect(service.proposal(admin(), PASSAGE)).resolves.toBeDefined();
+      const superAdmin = admin({
+        organizationId: null,
+        isSuperAdmin: true,
+        permissionNames: new Set(),
+      });
+      await expect(
+        service.proposal(superAdmin, PASSAGE, ORG_B),
+      ).resolves.toBeDefined();
+    });
+
+    it('las lecturas (listado, métricas, personas, duplicados) NO lo exigen', async () => {
+      const actor = admin({ permissionNames: new Set(['biometrics.review']) });
+      await expect(service.listPassages(actor, {})).resolves.toBeDefined();
+      await expect(service.metrics(actor, {})).resolves.toBeDefined();
+      await expect(service.duplicates(actor, {})).resolves.toBeDefined();
     });
   });
 
@@ -196,6 +268,60 @@ describe('FaceReviewService', () => {
           matched: { id: PERSON, name: 'Ana' },
           score: 0.6,
           proposalHidden: false,
+        });
+      });
+
+      it('review.confirmed trae la casa y la familia de la persona confirmada (listado)', async () => {
+        repo.listReviewRows.mockResolvedValue({
+          rows: [
+            {
+              ...row,
+              reviewOutcome: 'confirmed',
+              confirmed: {
+                id: PERSON,
+                name: 'Ana',
+                unit: { id: 'u1', identifier: 'A-101' },
+                family: { id: 'f1', name: 'Familia Pérez' },
+              },
+              reviewedBy: { id: 'admin-1', name: 'Admin' },
+              reviewedAt: new Date('2026-12-10T13:00:00Z'),
+              proposalSeen: true,
+            },
+          ],
+          total: 1,
+        });
+
+        const page = await service.listPassages(admin(), {});
+
+        expect(page.items[0].review?.confirmed).toEqual({
+          id: PERSON,
+          name: 'Ana',
+          unit: { id: 'u1', identifier: 'A-101' },
+          family: { id: 'f1', name: 'Familia Pérez' },
+        });
+      });
+
+      it('review.confirmed sin casa ni familia las trae en null (no las omite)', async () => {
+        repo.listReviewRows.mockResolvedValue({
+          rows: [
+            {
+              ...row,
+              reviewOutcome: 'confirmed',
+              confirmed: { id: PERSON, name: 'Ana', unit: null, family: null },
+              reviewedAt: new Date('2026-12-10T13:00:00Z'),
+              proposalSeen: true,
+            },
+          ],
+          total: 1,
+        });
+
+        const page = await service.listPassages(admin(), {});
+
+        expect(page.items[0].review?.confirmed).toEqual({
+          id: PERSON,
+          name: 'Ana',
+          unit: null,
+          family: null,
         });
       });
 
@@ -401,6 +527,38 @@ describe('FaceReviewService', () => {
       expect(item.review?.proposalSeen).toBe(false);
     });
 
+    it('la respuesta del PUT también trae la casa y familia de la persona confirmada', async () => {
+      repo.listReviewRows.mockResolvedValue({
+        rows: [
+          {
+            ...row,
+            reviewOutcome: 'confirmed',
+            confirmed: {
+              id: PERSON,
+              name: 'Ana',
+              unit: { id: 'u1', identifier: 'A-101' },
+              family: null,
+            },
+            reviewedAt: new Date('2026-12-10T13:00:00Z'),
+            proposalSeen: false,
+          },
+        ],
+        total: 1,
+      });
+
+      const { item } = await service.reviewPassage(admin(), PASSAGE, {
+        outcome: 'confirmed',
+        userId: PERSON,
+      });
+
+      expect(item.review?.confirmed).toEqual({
+        id: PERSON,
+        name: 'Ana',
+        unit: { id: 'u1', identifier: 'A-101' },
+        family: null,
+      });
+    });
+
     it('corregir: pasa de confirmed a unknown y suelta a la persona', async () => {
       await service.reviewPassage(admin(), PASSAGE, { outcome: 'unknown' });
 
@@ -552,6 +710,48 @@ describe('FaceReviewService', () => {
         pending: 6,
         blindReviewed: 3,
       });
+    });
+
+    it('metrics trae latestConfig con la fecha ISO, del condominio de la sesión', async () => {
+      const result = await service.metrics(admin(), {});
+
+      expect(result.latestConfig).toEqual({
+        threshold: 0.45,
+        minMargin: 0.06,
+        model: 'm',
+        usedAt: '2026-12-12T10:00:00.000Z',
+      });
+      expect(repo.findLatestConfig).toHaveBeenCalledTimes(1);
+      expect(repo.findLatestConfig).toHaveBeenCalledWith(ORG_A);
+    });
+
+    it('latestConfig no depende de from/to ni de blind (la consulta solo recibe el condominio)', async () => {
+      await service.metrics(admin(), {
+        from: '2026-12-01T00:00:00Z',
+        to: '2026-12-02T00:00:00Z',
+        blind: true,
+      });
+
+      expect(repo.findLatestConfig.mock.calls).toEqual([[ORG_A]]);
+    });
+
+    it('latestConfig es null si el condominio no tiene identificaciones', async () => {
+      repo.findLatestConfig.mockResolvedValue(null);
+
+      const result = await service.metrics(admin(), {});
+
+      expect(result.latestConfig).toBeNull();
+    });
+
+    it('el super-administrador consulta latestConfig del condominio indicado', async () => {
+      await service.metrics(
+        admin({ organizationId: null, isSuperAdmin: true }),
+        {
+          organizationId: ORG_B,
+        },
+      );
+
+      expect(repo.findLatestConfig).toHaveBeenCalledWith(ORG_B);
     });
 
     it('duplicates usa 0,55 por defecto', async () => {

@@ -16,6 +16,8 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { AnomaliesService } from '../anomalies/anomalies.service';
 import { VisionAnalysisService } from '../anomalies/services/vision-analysis.service';
+import { AUDITABLE_KEY } from '../audit/decorators/auditable.decorator';
+import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import {
@@ -811,6 +813,27 @@ describe('GET /pedestrian-passages/:id/face (guards reales)', () => {
     ctx.passages.rows[1].faceKey = FACE_KEY_A;
     await face(PASSAGE_B, 'super-admin').expect(200);
   });
+});
+
+describe('Lecturas de imagen del paso: auditoría de lectura (sin la respuesta)', () => {
+  it.each(['getPassageSnapshot', 'getPassageFace'] as const)(
+    '%s se audita como READ de DETECTIONS sin capturar la respuesta',
+    (handler) => {
+      const options = Reflect.getMetadata(
+        AUDITABLE_KEY,
+        Object.getOwnPropertyDescriptor(
+          PedestrianPassagesController.prototype,
+          handler,
+        )?.value as object,
+      ) as { module: string; action: string; captureResponse?: boolean };
+
+      expect(options).toMatchObject({
+        module: AuditModule.DETECTIONS,
+        action: AuditAction.READ,
+        captureResponse: false,
+      });
+    },
+  );
 });
 
 describe('Rate limit de POST /pedestrian-passages (VigiliaThrottlerGuard real)', () => {

@@ -64,6 +64,7 @@
     "listItem": { "id": "uuid", "cameraId": "cam-uuid", "cameraName": "Acceso HD", "direction": "entry", "crossedAt": "2026-12-04T23:40:00.000Z" },
     "detail": "GET /pedestrian-passages/:id — listItem + hasSnapshot (boolean)",
     "face": "listItem y detail traen además hasFace (boolean) y faceQuality (número 0..1 o null). La imagen del rostro NO viaja en el JSON: se pide a GET /pedestrian-passages/:id/face (mismos permisos y alcance que :id/snapshot; 404 si no hay rostro). Ver contracts/media-storage.json.",
+    "imageReads": "GET /pedestrian-passages/:id/snapshot (cuadro completo, puede incluir el rostro) y GET /pedestrian-passages/:id/face (recorte) se auditan como READ (DETECTIONS) sin capturar la respuesta y llevan limite de tasa por usuario: snapshot 300 por minuto (politica pedestrian-passage-snapshot-read; mas holgada porque Trazabilidad y la revision piden una miniatura por fila), face 120 por minuto (pedestrian-passage-face-read). Superarlo responde 429.",
     "identityNotExposed": "Estas lecturas (GET /pedestrian-passages, /:id, /:id/snapshot, /:id/face y /stats) NO exponen nada de la identificación en sombra: ni la persona, ni un puntaje, ni un booleano. El resultado solo se lee por GET /biometrics/review/* (permiso biometrics.review, solo Administrador); ver contracts/biometrics.json (shadow).",
     "stats": "GET /pedestrian-passages/stats?from=ISO&to=ISO[&cameraId=] -> { entries: number, exits: number }"
   },

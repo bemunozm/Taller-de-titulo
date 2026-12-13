@@ -212,10 +212,22 @@ export class PedestrianPassagesController {
 
   // Los bytes de la foto, con la MISMA autorización y alcance que el detalle.
   // `:id/snapshot` es una ruta distinta de `stats` y de `:id`.
+  // El cuadro completo puede incluir el rostro: cada lectura queda en la bitácora
+  // (sin la respuesta) y el ritmo se acota por usuario, con un cupo más holgado
+  // que el del recorte porque la Trazabilidad y la revisión cargan una miniatura
+  // por fila.
   @Get(':id/snapshot')
+  @RateLimit('pedestrian-passage-snapshot-read')
   @UseGuards(AuthGuard, AuthorizationGuard)
   @RequirePermissions('detections.read')
+  @Auditable({
+    module: AuditModule.DETECTIONS,
+    action: AuditAction.READ,
+    description: 'Consulta de la foto de un paso peatonal',
+    captureResponse: false,
+  })
   @ApiBearerAuth('JWT-auth')
+  @ApiTooManyRequestsResponse({ description: 'Demasiadas lecturas de fotos' })
   @ApiOperation({
     summary: 'Foto de un paso peatonal',
     description:

@@ -108,6 +108,12 @@ export interface RateLimitPolicy {
  *    peatonal (`GET /pedestrian-passages/:id/face`, por usuario). Es un dato
  *    biométrico: 120 por minuto cubre abrir detalles uno tras otro (la lista
  *    solo carga la foto del cuadro, no el rostro) y frena el raspado masivo.
+ *  - `pedestrian-passage-snapshot-read`: lectura del cuadro completo de un paso
+ *    peatonal (`GET /pedestrian-passages/:id/snapshot`, por usuario). Puede
+ *    incluir el rostro, así que se acota y se audita. Más holgado que el recorte
+ *    porque cada pantalla pide una miniatura por fila (Trazabilidad: 20 por
+ *    página; revisión: 25 más el detalle): 300 por minuto cubre pasar páginas
+ *    con rapidez y frena el raspado masivo.
  *  - `users-resend-activation`: reenvío del correo de activación de una cuenta
  *    pendiente (`POST /users/:id/resend-activation`, por usuario). Cada envío
  *    sale por correo y la ruta ya impone 60 s entre envíos a una misma cuenta:
@@ -200,6 +206,7 @@ export const RATE_LIMIT_POLICIES = {
   'visits-lookup': { limit: 60, ttl: MINUTE_MS },
   'vehicles-read': { limit: 120, ttl: MINUTE_MS },
   'pedestrian-passage-face-read': { limit: 120, ttl: MINUTE_MS },
+  'pedestrian-passage-snapshot-read': { limit: 300, ttl: MINUTE_MS },
   'users-resend-activation': { limit: 10, ttl: 15 * MINUTE_MS },
   'notifications-test': { limit: 10, ttl: MINUTE_MS },
   'notifications-push-register': { limit: 30, ttl: MINUTE_MS },

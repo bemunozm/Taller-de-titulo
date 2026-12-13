@@ -585,6 +585,54 @@ suite('Biometría (Postgres real)', () => {
       expect(all.total).toBeGreaterThanOrEqual(2);
     });
 
+    it('filtra por userId: solo esa persona; otro condominio o sin registro, vacío; el super-administrador la ve en cada condominio', async () => {
+      const orgB = await createOrganization();
+      const other = await createUser();
+      const noConsent = await createUser();
+      await grant();
+      await grant('1.0', other, organizationId);
+      await grant('1.0', userId, orgB);
+
+      const one = await repository.listConsentedUsers(
+        organizationId,
+        '1.0',
+        25,
+        0,
+        userId,
+      );
+      const none = await repository.listConsentedUsers(
+        organizationId,
+        '1.0',
+        25,
+        0,
+        noConsent,
+      );
+      const everywhere = await repository.listConsentedUsers(
+        null,
+        '1.0',
+        25,
+        0,
+        userId,
+      );
+      const paged = await repository.listConsentedUsers(
+        null,
+        '1.0',
+        1,
+        1,
+        userId,
+      );
+
+      expect(one.total).toBe(1);
+      expect(one.items.map((i) => i.userId)).toEqual([userId]);
+      expect(none).toEqual({ items: [], total: 0 });
+      expect(everywhere.total).toBe(2);
+      expect(everywhere.items.map((i) => i.organization.id).sort()).toEqual(
+        [organizationId, orgB].sort(),
+      );
+      expect(paged.total).toBe(2);
+      expect(paged.items).toHaveLength(1);
+    });
+
     it('la fila del listado trae condominio, unidad y familia DE ESE condominio (una sola consulta); sin hogar, null', async () => {
       const orgB = await createOrganization();
       const unitId = randomUUID();

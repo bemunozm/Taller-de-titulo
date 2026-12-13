@@ -837,6 +837,29 @@ describe('Rutas de /biometrics (enrolamiento facial)', () => {
       expect(service.listConsentedUsers).not.toHaveBeenCalled();
     });
 
+    it('GET /users?userId=: llega al servicio en minúsculas', async () => {
+      const response = await call(
+        'get',
+        `/users?userId=${TARGET_USER.toUpperCase()}`,
+        'admin',
+      );
+
+      expect(response.status).toBe(200);
+      expect(service.listConsentedUsers).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'admin-1' }),
+        { userId: TARGET_USER.toLowerCase() },
+      );
+    });
+
+    it.each(['userId=x', 'userId=', 'userId=1234'])(
+      'GET /users?%s: 400 y no llega al servicio',
+      async (query) => {
+        const response = await call('get', `/users?${query}`, 'admin');
+        expect(response.status).toBe(400);
+        expect(service.listConsentedUsers).not.toHaveBeenCalled();
+      },
+    );
+
     it('DELETE /users/:userId/consent: revoca a pedido, 200 y auditoría con el actor administrador y la nota', async () => {
       const response = await call(
         'delete',

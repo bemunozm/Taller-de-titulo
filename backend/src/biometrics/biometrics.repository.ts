@@ -552,12 +552,18 @@ export class BiometricsRepository {
     currentTextVersion: string,
     limit: number,
     offset: number,
+    userId?: string,
   ): Promise<{ items: ConsentedUserRow[]; total: number }> {
-    const where =
-      organizationId === null
-        ? `c."revokedAt" IS NULL`
-        : `c."revokedAt" IS NULL AND c."organizationId" = $1`;
-    const scope = organizationId === null ? [] : [organizationId];
+    const scope: string[] = organizationId === null ? [] : [organizationId];
+    const clauses = [`c."revokedAt" IS NULL`];
+    if (organizationId !== null) {
+      clauses.push(`c."organizationId" = $1`);
+    }
+    if (userId !== undefined) {
+      scope.push(userId);
+      clauses.push(`c."userId" = $${scope.length}::uuid`);
+    }
+    const where = clauses.join(' AND ');
     const [count] = rowsOf(
       await this.dataSource.query(
         `SELECT count(*)::int AS "total" FROM "biometric_consents" c WHERE ${where}`,

@@ -456,6 +456,14 @@ describe('contracts/biometrics.json: shadow (identificación en sombra)', () => 
     ).toEqual(['Administrador']);
   });
 
+  it('el Administrador por defecto tiene los permisos de imagen que exige revisar (detections.read y condominium.view-all)', () => {
+    const admin = DEFAULT_ROLES.find((role) => role.name === 'Administrador');
+    expect(admin?.permissions).toEqual(
+      expect.arrayContaining(['detections.read', 'condominium.view-all']),
+    );
+    expect(admin?.permissions).toContain(BIOMETRICS_REVIEW_PERMISSION);
+  });
+
   it.each([
     'passages',
     'proposal',

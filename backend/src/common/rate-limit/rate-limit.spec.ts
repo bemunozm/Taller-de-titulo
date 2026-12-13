@@ -274,6 +274,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'pedestrian-passage-face-read',
     ],
     [
+      'GET /pedestrian-passages/:id/snapshot',
+      PedestrianPassagesController,
+      'getPassageSnapshot',
+      'pedestrian-passage-snapshot-read',
+    ],
+    [
       'POST /gate-safety/presence',
       GateSafetyController,
       'reportPresence',
@@ -401,7 +407,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     FaceGalleryController,
   ];
 
-  it('exactamente estas 59 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 60 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -420,7 +426,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(59);
+    expect(limited).toHaveLength(60);
   });
 
   it.each(ROUTES)(
@@ -487,6 +493,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'visits-lookup': { limit: 60, ttl: minute },
       'vehicles-read': { limit: 120, ttl: minute },
       'pedestrian-passage-face-read': { limit: 120, ttl: minute },
+      'pedestrian-passage-snapshot-read': { limit: 300, ttl: minute },
       'users-resend-activation': { limit: 10, ttl: 15 * minute },
       'notifications-test': { limit: 10, ttl: minute },
       'notifications-push-register': { limit: 30, ttl: minute },
