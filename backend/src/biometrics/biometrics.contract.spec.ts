@@ -66,6 +66,8 @@ interface BiometricsContract {
     sameFace: { minSimilarity: number };
     rejectionBurst: { threshold: number; windowHours: number };
     managerImageLimits: { maxSidePx: number; maxPixels: number };
+    poseThresholds: Record<string, number>;
+    poseFormula: string;
   };
   endpoints: Record<string, Endpoint | string>;
   permissions: Record<string, string>;
@@ -129,6 +131,31 @@ describe('contracts/biometrics.json', () => {
       auditAction: 'FACE_ENROLL_REJECTED_BURST',
       note: expect.any(String) as string,
     });
+  });
+
+  it('el contrato lleva los umbrales de pose y el 422 documenta yaw y pitch', () => {
+    expect(Object.keys(contract.constants.poseThresholds).sort()).toEqual(
+      [
+        'frontMaxYaw',
+        'frontMaxPitch',
+        'sideMinYaw',
+        'sideMaxYaw',
+        'sideMaxPitch',
+        'verticalMinPitch',
+        'verticalMaxPitch',
+        'verticalMaxYaw',
+        'pitchReferenceRatio',
+      ].sort(),
+    );
+    for (const value of Object.values(contract.constants.poseThresholds)) {
+      expect(Number.isFinite(value)).toBe(true);
+    }
+    expect(contract.constants.poseFormula).toEqual(expect.any(String));
+    const enroll = contract.endpoints.enroll as unknown as {
+      rejection: string;
+    };
+    expect(enroll.rejection).toContain('yaw: number | null');
+    expect(enroll.rejection).toContain('pitch: number | null');
   });
 
   it('el contrato documenta los códigos nuevos y los campos del estado', () => {

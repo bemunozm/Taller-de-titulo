@@ -193,7 +193,7 @@ export class BiometricsController {
   @ApiOperation({
     summary: 'Registrar una pose del rostro',
     description:
-      '201 { accepted: true, enrollment: { id, pose, quality, createdAt }, state } (subir de nuevo una pose reemplaza la anterior). 422 { accepted: false, reason, detectedPose } si el análisis rechaza la foto o el rostro no es el de la pose frontal ya registrada (reason "different_person"); no es un error del servidor y no se audita uno a uno. 409 { code: "CONSENT_REQUIRED" } sin consentimiento vigente de la versión actual; 409 { code: "FRONT_REQUIRED" } si falta la pose frontal; 400 archivo inválido (firma JPEG, tope 2 MiB, campos de más) o pose inválida; 429 { code: "FACE_IN_PROGRESS" } si ya hay una foto tuya en análisis, 429 { code: "FACE_BUSY", retryAfterSeconds } si el servicio de rostro está saturado (reintentable); 503 { code: "FACE_UNAVAILABLE" } con el interruptor apagado o el servicio de rostro caído. La foto original NUNCA se guarda: solo el vector y el recorte alineado. Requiere permiso "biometrics.manage-own".',
+      '201 { accepted: true, enrollment: { id, pose, quality, createdAt }, state } (subir de nuevo una pose reemplaza la anterior). 422 { accepted: false, reason, detectedPose, yaw, pitch } (yaw/pitch: número o null, 4 decimales, no se guardan) si el análisis rechaza la foto o el rostro no es el de la pose frontal ya registrada (reason "different_person"); no es un error del servidor y no se audita uno a uno. 409 { code: "CONSENT_REQUIRED" } sin consentimiento vigente de la versión actual; 409 { code: "FRONT_REQUIRED" } si falta la pose frontal; 400 archivo inválido (firma JPEG, tope 2 MiB, campos de más) o pose inválida; 429 { code: "FACE_IN_PROGRESS" } si ya hay una foto tuya en análisis, 429 { code: "FACE_BUSY", retryAfterSeconds } si el servicio de rostro está saturado (reintentable); 503 { code: "FACE_UNAVAILABLE" } con el interruptor apagado o el servicio de rostro caído. La foto original NUNCA se guarda: solo el vector y el recorte alineado. Requiere permiso "biometrics.manage-own".',
   })
   @ApiResponse({ status: 201, description: 'Pose registrada' })
   @ApiResponse({
@@ -215,6 +215,8 @@ export class BiometricsController {
         accepted: false,
         reason: outcome.reason,
         detectedPose: outcome.detectedPose,
+        yaw: outcome.yaw,
+        pitch: outcome.pitch,
       });
     }
     const { enrollment, state } = outcome;

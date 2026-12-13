@@ -765,9 +765,39 @@ describe('BiometricsService', () => {
         kind: 'rejected',
         reason: 'wrong_pose',
         detectedPose: 'left',
+        yaw: 40,
+        pitch: 0,
       });
       expect(kit.driver.objects.size).toBe(0);
       expect(repository.enrollments).toHaveLength(0);
+    });
+
+    it('el rechazo redondea yaw/pitch a 4 decimales y conserva null', async () => {
+      const { service, analyzeFace } = await ready();
+      analyzeFace.mockResolvedValue(
+        parseFaceAnalysis(
+          rejectedAnalysisBody('wrong_pose', {
+            yaw: 0.123456,
+            pitch: -0.98767,
+          }),
+        ),
+      );
+      await expect(service.enroll(actor(), file(), 'front')).resolves.toEqual(
+        expect.objectContaining({ yaw: 0.1235, pitch: -0.9877 }),
+      );
+
+      analyzeFace.mockResolvedValue(
+        parseFaceAnalysis(
+          rejectedAnalysisBody('no_face', {
+            yaw: null,
+            pitch: null,
+            detected_pose: null,
+          }),
+        ),
+      );
+      await expect(service.enroll(actor(), file(), 'front')).resolves.toEqual(
+        expect.objectContaining({ yaw: null, pitch: null }),
+      );
     });
 
     it('sin consentimiento vigente: 409 CONSENT_REQUIRED, sin llamar al análisis', async () => {
@@ -989,6 +1019,8 @@ describe('BiometricsService', () => {
         kind: 'rejected',
         reason: 'different_person',
         detectedPose: 'front',
+        yaw: 1.5,
+        pitch: -2,
       });
       expect(repository.enrollments.filter((e) => e.active)).toHaveLength(1);
       expect(kit.driver.objects.size).toBe(1);
