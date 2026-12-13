@@ -8,6 +8,7 @@ import {
   IsUUID,
   MaxLength,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 import { PagedQueryDto } from '../../common/validation/paged-query.dto';
 import {
   CONSENT_TEXT_VERSION_MAX_LENGTH,
@@ -52,10 +53,22 @@ export class EnrollFaceDto {
   pose: FacePose;
 }
 
-/** Query de `GET /biometrics/users`: solo paginación (sin búsqueda de texto). */
+/** Query de `GET /biometrics/users`: paginación y filtro opcional por persona (sin búsqueda de texto). */
 export class ListBiometricUsersQueryDto extends OmitType(PagedQueryDto, [
   'search',
-] as const) {}
+] as const) {
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description:
+      'Solo esta persona (misma forma y paginación; vacío si no está en el condominio o no tiene registro)',
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.toLowerCase() : value,
+  )
+  @IsUUID('all', { message: 'userId debe ser un UUID' })
+  userId?: string;
+}
 
 /**
  * Query de `DELETE /biometrics/users/:userId/consent`. `organizationId` es

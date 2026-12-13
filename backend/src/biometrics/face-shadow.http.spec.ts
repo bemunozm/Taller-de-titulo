@@ -532,6 +532,25 @@ describe('Identificación facial en sombra por HTTP', () => {
       expect(JSON.stringify(entry)).not.toMatch(/Maria|Gonzalez|search/i);
     });
 
+    it('GET people: la auditoría guarda la longitud del término y cuántos resultados hubo, nunca el término', async () => {
+      review.people.mockResolvedValueOnce({
+        items: [
+          { userId: PERSON, name: 'Ana' },
+          { userId: 'x', name: 'Bea' },
+        ],
+      });
+      await as(
+        'get',
+        '/biometrics/review/people?search=%20Maria%20Gonzalez%20',
+        'admin',
+      ).expect(200);
+      await wait();
+
+      const entry = auditLog.mock.calls[0][0] as { newValue?: unknown };
+      expect(entry.newValue).toEqual({ termLength: 14, resultCount: 2 });
+      expect(JSON.stringify(entry)).not.toMatch(/Maria|Gonzalez/i);
+    });
+
     it('GET proposal: devuelve la propuesta, audita READ con solo { passageId } y sin la identidad', async () => {
       const res = await as(
         'get',

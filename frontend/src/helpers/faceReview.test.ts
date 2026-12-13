@@ -36,7 +36,7 @@ import { BLIND_REVIEW, CLASSIFICATION_LABELS, FORM_ERRORS, NO_VALUE, PEOPLE_SEAR
 
 const decision = (overrides: Partial<FaceReviewDecision> = {}): FaceReviewDecision => ({
   outcome: 'confirmed',
-  confirmed: { id: 'u1', name: 'Ana Pérez' },
+  confirmed: { id: 'u1', name: 'Ana Pérez', unit: null, family: null },
   reviewedBy: { id: 'admin-1', name: 'Admin' },
   reviewedAt: '2026-12-10T12:00:00.000Z',
   proposalSeen: true,
@@ -126,7 +126,7 @@ describe('estado de la revisión y coincidencia', () => {
 
   it('confirmar a la misma persona propuesta coincide; a otra, no', () => {
     expect(reviewAgreesWithProposal(makeFaceReviewItem({ review: decision() }))).toBe(true)
-    expect(reviewAgreesWithProposal(makeFaceReviewItem({ review: decision({ confirmed: { id: 'u2', name: 'Beto' } }) }))).toBe(false)
+    expect(reviewAgreesWithProposal(makeFaceReviewItem({ review: decision({ confirmed: { id: 'u2', name: 'Beto', unit: null, family: null } }) }))).toBe(false)
   })
 
   it('descartar una propuesta no coincide; descartar un paso sin propuesta sí', () => {
@@ -156,7 +156,7 @@ describe('estado de la revisión y coincidencia', () => {
 
   it('traduce la coincidencia a una etiqueta', () => {
     expect(reviewAgreement(makeFaceReviewItem({ review: decision() }))).toBe('agrees')
-    expect(reviewAgreement(makeFaceReviewItem({ review: decision({ confirmed: { id: 'u2', name: 'B' } }) }))).toBe('disagrees')
+    expect(reviewAgreement(makeFaceReviewItem({ review: decision({ confirmed: { id: 'u2', name: 'B', unit: null, family: null } }) }))).toBe('disagrees')
     expect(reviewAgreement(makeFaceReviewItem())).toBe('undetermined')
     expect(agreementLabel('agrees')).not.toBe(agreementLabel('disagrees'))
   })
@@ -195,7 +195,7 @@ describe('validateFaceReviewDraft', () => {
 
   it('revisado: parte de la decisión anterior, no de la propuesta', () => {
     const proposed = { matched: { id: 'u7', name: 'Beto' }, reason: 'identified' as const }
-    expect(defaultFaceReviewDraft(makeFaceReviewItem({ review: decision({ confirmed: { id: 'u2', name: 'Cata' } }) }, proposed))).toEqual({ outcome: 'confirmed', userId: 'u2' })
+    expect(defaultFaceReviewDraft(makeFaceReviewItem({ review: decision({ confirmed: { id: 'u2', name: 'Cata', unit: null, family: null } }) }, proposed))).toEqual({ outcome: 'confirmed', userId: 'u2' })
     expect(defaultFaceReviewDraft(makeFaceReviewItem({ review: decision({ outcome: 'unknown', confirmed: null }) }, proposed))).toEqual({ outcome: 'unknown', userId: null })
     expect(defaultFaceReviewDraft(makeFaceReviewItem({ review: decision({ outcome: 'unusable', confirmed: null }) }, proposed))).toEqual({ outcome: 'unusable', userId: null })
   })

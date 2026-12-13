@@ -27,6 +27,34 @@ export const FACE_REVIEW_METRICS_KEY = [...FACE_REVIEW_KEY, 'metrics'] as const
 export const FACE_REVIEW_DUPLICATES_KEY = [...FACE_REVIEW_KEY, 'duplicates'] as const
 export const FACE_REVIEW_PEOPLE_KEY = [...FACE_REVIEW_KEY, 'people'] as const
 
+/**
+ * Cada lectura de la revisión deja un `READ` en la auditoría y los duplicados tienen tope de 6 por minuto: ni el foco de la
+ * ventana ni un remonte inmediato deben repetir la consulta. Listado y métricas se consideran frescas 30 s; los duplicados
+ * (coste cuadrático) 5 min.
+ */
+export const FACE_REVIEW_STALE_MS = 30_000
+export const FACE_DUPLICATES_STALE_MS = 5 * 60_000
+
+/** Lo que la vista puede ajustar de una consulta de la revisión. */
+export interface FaceReviewQueryOptions {
+  /** Default `true`. */
+  enabled?: boolean
+  /** Sobrescribe la frescura por defecto de esa consulta. */
+  staleTime?: number
+  /** Default `false`. */
+  refetchOnWindowFocus?: boolean
+}
+
+/** Compatibilidad: el segundo argumento histórico era solo `enabled` (boolean). */
+function resolveQueryOptions(options: boolean | FaceReviewQueryOptions, defaultStaleTime: number) {
+  const resolved: FaceReviewQueryOptions = typeof options === 'boolean' ? { enabled: options } : options
+  return {
+    enabled: resolved.enabled ?? true,
+    staleTime: resolved.staleTime ?? defaultStaleTime,
+    refetchOnWindowFocus: resolved.refetchOnWindowFocus ?? false,
+  }
+}
+
 /** Sin `undefined`: dos llamadas con los mismos filtros comparten caché aunque pasen claves vacías. */
 function definedOnly<T extends object>(value: T): Partial<T> {
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined && entry !== '')) as Partial<T>
@@ -52,32 +80,35 @@ export const faceDuplicatesKey = (minSimilarity?: number, organizationId?: strin
   [...FACE_REVIEW_DUPLICATES_KEY, definedOnly({ minSimilarity, organizationId })] as const
 
 /** Listado paginado en el servidor (`biometrics.review`). Conserva la página anterior mientras llega la nueva. */
-export function useFaceReviewPassages(params: FaceReviewListParams = {}, enabled = true) {
+export function useFaceReviewPassages(params: FaceReviewListParams = {}, options: boolean | FaceReviewQueryOptions = true) {
   return useQuery({
     queryKey: faceReviewPassagesKey(params),
     queryFn: ({ signal }) => listFaceReviewPassages(params, signal),
-    enabled,
+    ...resolveQueryOptions(options, FACE_REVIEW_STALE_MS),
     retry: false,
     placeholderData: keepPreviousData,
   })
 }
 
 /** Resultados de lo ya revisado y barrido de umbral (`blind: true`: solo revisiones a ciegas). */
-export function useFaceReviewMetrics(range: FaceReviewRange = {}, enabled = true) {
+export function useFaceReviewMetrics(range: FaceReviewRange = {}, options: boolean | FaceReviewQueryOptions = true) {
   return useQuery({
     queryKey: faceReviewMetricsKey(range),
     queryFn: ({ signal }) => getFaceReviewMetrics(range, signal),
-    enabled,
+    ...resolveQueryOptions(options, FACE_REVIEW_STALE_MS),
     retry: false,
   })
 }
 
 /** Cuentas distintas con un rostro frontal muy parecido. */
-export function useFaceDuplicates(options: { minSimilarity?: number; organizationId?: string } = {}, enabled = true) {
+export function useFaceDuplicates(
+  options: { minSimilarity?: number; organizationId?: string } = {},
+  queryOptions: boolean | FaceReviewQueryOptions = true,
+) {
   return useQuery({
     queryKey: faceDuplicatesKey(options.minSimilarity, options.organizationId),
     queryFn: ({ signal }) => getFaceDuplicates(options, signal),
-    enabled,
+    ...resolveQueryOptions(queryOptions, FACE_DUPLICATES_STALE_MS),
     retry: false,
   })
 }

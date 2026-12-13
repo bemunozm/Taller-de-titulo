@@ -5,7 +5,11 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { resolvePaging } from '../common/validation/paged-query.dto';
-import type { TenantActor } from '../common/tenant/tenant-actor';
+import { CONDOMINIUM_VIEW_ALL_PERMISSION } from '../common/constants/default-permissions.constant';
+import {
+  hasActorPermission,
+  type TenantActor,
+} from '../common/tenant/tenant-actor';
 import {
   ListReviewPassagesQueryDto,
   ReviewDuplicatesQueryDto,
@@ -27,6 +31,7 @@ import {
 } from './face-review-metrics';
 import {
   FaceReviewRepository,
+  type ConfirmedPersonRef,
   type PersonRef,
   type ReviewPerson,
   type ReviewRow,
@@ -60,7 +65,7 @@ export interface ReviewItem {
   };
   review: {
     outcome: ReviewOutcome;
-    confirmed: PersonRef | null;
+    confirmed: ConfirmedPersonRef | null;
     reviewedBy: PersonRef | null;
     reviewedAt: string | null;
     /** false = revisado a ciegas (sin haber visto la propuesta); las revisadas antes de la migración cuentan como true. */
@@ -117,6 +122,17 @@ export interface ReviewMetricsResponse {
    * de `score`.
    */
   sweepNote: string;
+  /**
+   * Umbral/margen/modelo de la identificación MÁS RECIENTE del condominio
+   * (independiente de `from`/`to` y de `blind`). Es el último valor USADO,
+   * no el configurado en el worker. `null` si no hay identificaciones.
+   */
+  latestConfig: {
+    threshold: number;
+    minMargin: number;
+    model: string;
+    usedAt: string;
+  } | null;
   /** Hubo más revisados que `MAX_METRICS_ROWS`: las cifras cubren solo los más recientes. */
   truncated: boolean;
   results: Omit<ReviewMetrics, 'thresholdSweep'>;
@@ -138,6 +154,12 @@ export interface ReviewSaveResult {
 /** Confirmar exige una persona registrada: los demás casos son `unknown` ("no es nadie registrado"). */
 export const NOT_REGISTERED_MESSAGE =
   'Esa persona no tiene su rostro registrado; marca el paso como "no es nadie registrado".';
+
+const DETECTIONS_READ_PERMISSION = 'detections.read';
+
+/** Revisar sin ver las fotos del paso gastaría la muestra a ciegas sin poder decidir. */
+export const REVIEW_NEEDS_IMAGES_MESSAGE =
+  'Para revisar necesitas poder ver las fotos de los pasos';
 
 /** El filtro `reason` revelaría la propuesta de los pasos pendientes. */
 export const REASON_NEEDS_REVIEWED_MESSAGE =
@@ -232,6 +254,7 @@ export class FaceReviewService {
     passageId: string,
     organizationId?: string,
   ): Promise<ReviewProposalResult> {
+    this.requireImageAccess(actor);
     const scope = this.scopeOf(actor, organizationId);
     const row = await this.repository.readProposal(scope, passageId);
     if (!row) {
@@ -278,6 +301,7 @@ export class FaceReviewService {
     dto: ReviewPassageDto,
     organizationId?: string,
   ): Promise<ReviewSaveResult> {
+    this.requireImageAccess(actor);
     const scope = this.scopeOf(actor, organizationId);
     let confirmedUserId: string | null = null;
     if (dto.outcome === 'confirmed') {
@@ -342,12 +366,10 @@ export class FaceReviewService {
     const scope = this.scopeOf(actor, query.organizationId);
     const range = this.rangeOf(query.from, query.to);
     const blind = query.blind === true;
-    const input = await this.repository.loadMetricsInput(
-      scope,
-      range.from,
-      range.to,
-      blind,
-    );
+    const [input, latest] = await Promise.all([
+      this.repository.loadMetricsInput(scope, range.from, range.to, blind),
+      this.repository.findLatestConfig(scope),
+    ]);
     const { thresholdSweep, ...results } = computeReviewMetrics(input.rows);
     return {
       from: range.from ? range.from.toISOString() : null,
@@ -360,6 +382,14 @@ export class FaceReviewService {
         blindReviewed: input.totals.blindReviewed,
       },
       sweepNote: SWEEP_NOTE,
+      latestConfig: latest
+        ? {
+            threshold: latest.threshold,
+            minMargin: latest.minMargin,
+            model: latest.model,
+            usedAt: latest.usedAt.toISOString(),
+          }
+        : null,
       truncated: input.truncated,
       results,
       thresholdSweep,
@@ -378,6 +408,22 @@ export class FaceReviewService {
       ...(await findDuplicatePairs(vectors, minSimilarity)),
       minSimilarity,
     };
+  }
+
+  /**
+   * Revelar la propuesta y decidir exigen poder ver las fotos del paso: los
+   * MISMOS permisos que `GET /pedestrian-passages/:id/face` y `/snapshot`
+   * (`detections.read` y `condominium.view-all`). `RequirePermissions` es un
+   * "alguno de", por eso el "y" se comprueba aquí. El super-administrador los
+   * tiene todos.
+   */
+  private requireImageAccess(actor: TenantActor): void {
+    if (
+      !hasActorPermission(actor, DETECTIONS_READ_PERMISSION) ||
+      !hasActorPermission(actor, CONDOMINIUM_VIEW_ALL_PERMISSION)
+    ) {
+      throw new ForbiddenException(REVIEW_NEEDS_IMAGES_MESSAGE);
+    }
   }
 
   /**

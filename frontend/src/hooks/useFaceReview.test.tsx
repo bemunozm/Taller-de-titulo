@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -13,7 +13,9 @@ import {
 import { parseFaceReviewPage } from '@/types/faceReview'
 import type { FaceReviewPage } from '@/types/faceReview'
 import {
+  FACE_DUPLICATES_STALE_MS,
   FACE_REVIEW_KEY,
+  FACE_REVIEW_STALE_MS,
   faceDuplicatesKey,
   faceReviewMetricsKey,
   faceReviewPassagesKey,
@@ -103,6 +105,66 @@ describe('lecturas', () => {
 
     await waitFor(() => expect(metrics.result.current.data?.totals.reviewed).toBe(10))
     await waitFor(() => expect(duplicates.result.current.data?.peopleCompared).toBe(3))
+  })
+})
+
+describe('frescura y foco (cada lectura deja un READ en la auditoría)', () => {
+  const observerOptions = (client: QueryClient, key: readonly unknown[]) => client.getQueryCache().find({ queryKey: key })?.observers[0]?.options
+
+  it('listado y métricas: staleTime 30 s y sin refetch al volver el foco ni al remontar', async () => {
+    apiMock.get.mockResolvedValueOnce({ data: pageWire(['p1'], 1) })
+    apiMock.get.mockResolvedValueOnce({ data: makeFaceReviewMetricsWire() })
+    const { client, wrapper } = setup()
+
+    const list = renderHook(() => useFaceReviewPassages({ reviewed: false }), { wrapper })
+    const metrics = renderHook(() => useFaceReviewMetrics(), { wrapper })
+    await waitFor(() => expect(list.result.current.data).toBeDefined())
+    await waitFor(() => expect(metrics.result.current.data).toBeDefined())
+
+    expect(FACE_REVIEW_STALE_MS).toBe(30_000)
+    expect(observerOptions(client, faceReviewPassagesKey({ reviewed: false }))).toMatchObject({ staleTime: 30_000, refetchOnWindowFocus: false })
+    expect(observerOptions(client, faceReviewMetricsKey())).toMatchObject({ staleTime: 30_000, refetchOnWindowFocus: false })
+
+    act(() => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    list.unmount()
+    renderHook(() => useFaceReviewPassages({ reviewed: false }), { wrapper })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(apiMock.get).toHaveBeenCalledTimes(2)
+    focusManager.setFocused(undefined)
+  })
+
+  it('duplicados: staleTime de 5 min y sin refetch al volver el foco', async () => {
+    apiMock.get.mockResolvedValueOnce({ data: { items: [], minSimilarity: 0.55, peopleCompared: 3 } })
+    const { client, wrapper } = setup()
+
+    const duplicates = renderHook(() => useFaceDuplicates({ minSimilarity: 0.55 }), { wrapper })
+    await waitFor(() => expect(duplicates.result.current.data).toBeDefined())
+
+    expect(FACE_DUPLICATES_STALE_MS).toBe(300_000)
+    expect(observerOptions(client, faceDuplicatesKey(0.55))).toMatchObject({ staleTime: 300_000, refetchOnWindowFocus: false })
+    act(() => {
+      focusManager.setFocused(false)
+      focusManager.setFocused(true)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(apiMock.get).toHaveBeenCalledTimes(1)
+    focusManager.setFocused(undefined)
+  })
+
+  it('la vista puede pasar opciones (enabled, staleTime, refetchOnWindowFocus); un boolean sigue valiendo como enabled', async () => {
+    const { client, wrapper } = setup()
+    renderHook(() => useFaceReviewPassages({}, { enabled: false }), { wrapper })
+    renderHook(() => useFaceReviewMetrics({}, { enabled: false }), { wrapper })
+    renderHook(() => useFaceDuplicates({}, { enabled: false }), { wrapper })
+    expect(apiMock.get).not.toHaveBeenCalled()
+
+    apiMock.get.mockResolvedValueOnce({ data: makeFaceReviewMetricsWire() })
+    const { result } = renderHook(() => useFaceReviewMetrics({ from: '2026-12-01T00:00:00Z' }, { staleTime: 1_000, refetchOnWindowFocus: true }), { wrapper })
+    await waitFor(() => expect(result.current.data).toBeDefined())
+    expect(observerOptions(client, faceReviewMetricsKey({ from: '2026-12-01T00:00:00Z' }))).toMatchObject({ staleTime: 1_000, refetchOnWindowFocus: true, enabled: true })
   })
 })
 

@@ -215,6 +215,27 @@ describe('administración', () => {
     expect(page).toMatchObject({ total: 2, page: 2, limit: 10 })
   })
 
+  it('userId filtra a una persona: va por query junto a la paginación; sin él no se manda', async () => {
+    apiMock.get.mockResolvedValue({ data: { items: [makeBiometricUserRowWire()], total: 1, page: 1, limit: 25 } })
+
+    const page = await listBiometricUsers({ userId: 'u1' })
+    await listBiometricUsers({ userId: '' })
+    await listBiometricUsers()
+
+    expect(apiMock.get.mock.calls.map((call) => (call[1] as { params: unknown }).params)).toEqual([
+      { page: 1, limit: 25, userId: 'u1' },
+      { page: 1, limit: 25 },
+      { page: 1, limit: 25 },
+    ])
+    expect(page.items).toEqual([makeBiometricUserRow()])
+  })
+
+  it('con userId, una respuesta vacía llega como página vacía', async () => {
+    apiMock.get.mockResolvedValueOnce({ data: { items: [], total: 0, page: 1, limit: 25 } })
+    const page = await listBiometricUsers({ userId: 'u9' })
+    expect(page).toMatchObject({ items: [], total: 0, page: 1, limit: 25 })
+  })
+
   it('una fila sin hogar deja unit y family en null y conserva el condominio', async () => {
     apiMock.get.mockResolvedValueOnce({ data: { items: [makeBiometricUserRowWire({ unit: null, family: null })], total: 1, page: 1, limit: 25 } })
     const page = await listBiometricUsers()

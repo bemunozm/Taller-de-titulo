@@ -1254,4 +1254,139 @@ suite('Identificación facial en sombra (Postgres real)', () => {
       expect(two.map((p) => p.name)).toEqual(['Ana Pruebas', 'Mia Pruebas']);
     });
   });
+
+  describe('último umbral usado y casa de la persona confirmada', () => {
+    async function household(user: string, identifier: string, family: string) {
+      const unitId = randomUUID();
+      const familyId = randomUUID();
+      await dataSource.query(
+        `INSERT INTO "units" ("id", "organizationId", "number", "identifier") VALUES ($1, $2, $3, $3)`,
+        [unitId, organizationId, identifier],
+      );
+      await dataSource.query(
+        `INSERT INTO "families" ("id", "organizationId", "name", "unit_id") VALUES ($1, $2, $3, $4)`,
+        [familyId, organizationId, family, unitId],
+      );
+      await dataSource.query(
+        `UPDATE "user" SET "familyId" = $1 WHERE "id" = $2`,
+        [familyId, user],
+      );
+      return { unitId, familyId };
+    }
+
+    it('findLatestConfig: sin identificaciones, null', async () => {
+      expect(await review.findLatestConfig(organizationId)).toBeNull();
+    });
+
+    it('findLatestConfig: toma la identificación MÁS RECIENTE por createdAt (no por cruce), sin cruzar condominios, en una sola consulta', async () => {
+      const otherOrg = await createOrganization();
+      const old = await createPassage(new Date('2026-12-12T12:00:00Z'));
+      const recent = await createPassage(new Date('2026-12-01T12:00:00Z'));
+      const foreign = await createPassage(new Date(), otherOrg);
+      await record(old, incoming(null, { threshold: 0.4, minMargin: 0.05 }));
+      await record(
+        recent,
+        incoming(null, { threshold: 0.55, minMargin: 0.08, model: 'm2' }),
+      );
+      await record(
+        foreign,
+        incoming(null, { threshold: 0.9, minMargin: 0.5 }),
+        otherOrg,
+      );
+      await dataSource.query(
+        `UPDATE "face_identifications" SET "createdAt" = '2026-12-05T00:00:00Z' WHERE "passageId" = $1`,
+        [old],
+      );
+      await dataSource.query(
+        `UPDATE "face_identifications" SET "createdAt" = '2026-12-10T00:00:00Z' WHERE "passageId" = $1`,
+        [recent],
+      );
+
+      const spy = jest.spyOn(dataSource, 'query');
+      const latest = await review.findLatestConfig(organizationId);
+      const calls = spy.mock.calls.length;
+      spy.mockRestore();
+
+      expect(calls).toBe(1);
+      expect(latest).toEqual({
+        threshold: 0.55,
+        minMargin: 0.08,
+        model: 'm2',
+        usedAt: new Date('2026-12-10T00:00:00Z'),
+      });
+      expect(await review.findLatestConfig(otherOrg)).toMatchObject({
+        threshold: 0.9,
+      });
+    });
+
+    it('la lista trae la casa y familia de la persona confirmada, en la misma consulta; sin hogar, null; otro condominio no se mezcla', async () => {
+      const withHome = await enrolledPerson(1, organizationId, MODEL, 'Ana');
+      const homeless = await enrolledPerson(2, organizationId, MODEL, 'Beto');
+      const { unitId, familyId } = await household(
+        withHome,
+        'Casa 7',
+        'Familia Soto',
+      );
+      const reviewer = await createUser();
+      const a = await createPassage(new Date(Date.now() - 2000));
+      const b = await createPassage(new Date(Date.now() - 1000));
+      const c = await createPassage();
+      await record(a, incoming(withHome));
+      await record(b, incoming(homeless));
+      await record(c, incoming(null));
+      await review.saveReview(
+        organizationId,
+        a,
+        'confirmed',
+        withHome,
+        reviewer,
+      );
+      await review.saveReview(
+        organizationId,
+        b,
+        'confirmed',
+        homeless,
+        reviewer,
+      );
+      await review.saveReview(organizationId, c, 'unknown', null, reviewer);
+
+      const spy = jest.spyOn(dataSource, 'query');
+      const page = await review.listReviewRows(organizationId, {}, 25, 0);
+      const calls = spy.mock.calls.length;
+      spy.mockRestore();
+
+      expect(calls).toBe(2);
+      const byPassage = (id: string) =>
+        page.rows.find((r) => r.passageId === id);
+      expect(byPassage(a)?.confirmed).toEqual({
+        id: withHome,
+        name: 'Ana',
+        unit: { id: unitId, identifier: 'Casa 7' },
+        family: { id: familyId, name: 'Familia Soto' },
+      });
+      expect(byPassage(b)?.confirmed).toEqual({
+        id: homeless,
+        name: 'Beto',
+        unit: null,
+        family: null,
+      });
+      expect(byPassage(c)?.confirmed).toBeNull();
+
+      // La familia de otro condominio no se muestra como casa de este.
+      await dataSource.query(
+        `UPDATE "families" SET "organizationId" = $1 WHERE "id" = $2`,
+        [await createOrganization(), familyId],
+      );
+      const moved = await review.listReviewRows(
+        organizationId,
+        { passageId: a },
+        1,
+        0,
+      );
+      expect(moved.rows[0].confirmed).toMatchObject({
+        unit: null,
+        family: null,
+      });
+    });
+  });
 });

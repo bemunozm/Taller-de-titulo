@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
+  makeFaceReviewConfirmedPersonWire,
   makeFaceReviewDecisionWire,
   makeFaceReviewItemWire,
+  makeFaceReviewLatestConfigWire,
   makeFaceReviewMetricsWire,
   makeFaceReviewPersonWire,
   makeFaceReviewProposalWire,
@@ -71,14 +73,34 @@ describe('parseFaceReviewItem', () => {
     expect(item?.review?.proposalSeen).toBe(false)
   })
 
-  it('proposalHidden ausente (backend anterior) se lee como false', () => {
-    const wire = makeFaceReviewItemWire()
-    const identification = { ...(wire.identification as Record<string, unknown>) }
-    delete identification.proposalHidden
-    const item = parseFaceReviewItem({ ...wire, identification })
-    expect(item?.identification.proposalHidden).toBe(false)
-    expect(item?.identification.reason).toBe('identified')
-    expect(parseFaceReviewItem(makeFaceReviewItemWire({ identification: { ...identification, proposalHidden: 'si' } }))?.identification.proposalHidden).toBe(false)
+  describe('proposalHidden ausente o ilegible (backend desfasado): default seguro', () => {
+    const withoutFlag = (value?: unknown) => {
+      const identification = { ...(makeFaceReviewItemWire().identification as Record<string, unknown>) }
+      if (value === undefined) delete identification.proposalHidden
+      else identification.proposalHidden = value
+      return identification
+    }
+
+    it('en un paso PENDIENTE se lee como oculta y no deja pasar nada de la propuesta', () => {
+      for (const value of [undefined, 'si', 1, null]) {
+        const item = parseFaceReviewItem(makeFaceReviewItemWire({ identification: withoutFlag(value) }))
+        expect(item?.identification).toMatchObject({ proposalHidden: true, matched: null, score: null, margin: null, votes: null, frames: null, reason: null })
+      }
+    })
+
+    it('en un paso ya REVISADO se lee como no oculta y conserva la propuesta', () => {
+      for (const value of [undefined, 'si']) {
+        const item = parseFaceReviewItem(makeFaceReviewItemWire({ identification: withoutFlag(value), review: makeFaceReviewDecisionWire() }))
+        expect(item?.identification).toMatchObject({ proposalHidden: false, reason: 'identified', votes: 5, frames: 7, matched: { id: 'u1', name: 'Ana Pérez' } })
+      }
+    })
+
+    it('un proposalHidden explícito manda sobre el default', () => {
+      const shown = parseFaceReviewItem(makeFaceReviewItemWire({ identification: withoutFlag(false) }))
+      expect(shown?.identification).toMatchObject({ proposalHidden: false, reason: 'identified' })
+      const hiddenReviewed = parseFaceReviewItem(makeFaceReviewItemWire({ identification: withoutFlag(true), review: makeFaceReviewDecisionWire() }))
+      expect(hiddenReviewed?.identification).toMatchObject({ proposalHidden: true, matched: null, reason: null })
+    })
   })
 
   it('proposalSeen ausente o ilegible se lee como true (no cuenta como a ciegas)', () => {
@@ -98,11 +120,32 @@ describe('parseFaceReviewItem', () => {
     const item = parseFaceReviewItem(makeFaceReviewItemWire({ review: makeFaceReviewDecisionWire() }))
     expect(item?.review).toEqual({
       outcome: 'confirmed',
-      confirmed: { id: 'u1', name: 'Ana Pérez' },
+      confirmed: { id: 'u1', name: 'Ana Pérez', unit: { id: 'unit-12', identifier: '12' }, family: { id: 'fam-1', name: 'Familia Pérez' } },
       reviewedBy: { id: 'admin-1', name: 'Admin' },
       reviewedAt: '2026-12-10T12:00:00.000Z',
       proposalSeen: true,
     })
+  })
+
+  it('review.confirmed sin unit ni family (backend anterior) o con ellos ilegibles los lee como null sin descartar al paso', () => {
+    const legacy = makeFaceReviewConfirmedPersonWire()
+    delete legacy.unit
+    delete legacy.family
+    const bad = makeFaceReviewConfirmedPersonWire({ unit: { id: 7 }, family: 'x' })
+    const solo = makeFaceReviewConfirmedPersonWire({ unit: null, family: { id: 'fam-1', name: 'Familia Pérez' } })
+    for (const confirmed of [legacy, bad]) {
+      const item = parseFaceReviewItem(makeFaceReviewItemWire({ review: makeFaceReviewDecisionWire({ confirmed }) }))
+      expect(item?.review?.confirmed).toEqual({ id: 'u1', name: 'Ana Pérez', unit: null, family: null })
+    }
+    const item = parseFaceReviewItem(makeFaceReviewItemWire({ review: makeFaceReviewDecisionWire({ confirmed: solo }) }))
+    expect(item?.review?.confirmed).toEqual({ id: 'u1', name: 'Ana Pérez', unit: null, family: { id: 'fam-1', name: 'Familia Pérez' } })
+  })
+
+  it('review.confirmed sin id legible es null; sin confirmar sigue null', () => {
+    const noId = parseFaceReviewItem(makeFaceReviewItemWire({ review: makeFaceReviewDecisionWire({ confirmed: { name: 'Sin id' } }) }))
+    expect(noId?.review?.confirmed).toBeNull()
+    const none = parseFaceReviewItem(makeFaceReviewItemWire({ review: makeFaceReviewDecisionWire({ outcome: 'unknown', confirmed: null }) }))
+    expect(none?.review?.confirmed).toBeNull()
   })
 
   it('un motivo desconocido cae en unknown', () => {
@@ -119,7 +162,7 @@ describe('parseFaceReviewItem', () => {
     const item = parseFaceReviewItem(
       makeFaceReviewItemWire({
         cameraName: null,
-        identification: { matched: null, reason: 'no_frames', model: 'm', createdAt: '2026-12-10T10:00:01Z' },
+        identification: { matched: null, reason: 'no_frames', model: 'm', createdAt: '2026-12-10T10:00:01Z', proposalHidden: false },
       }),
     )
     expect(item?.cameraName).toBeNull()
@@ -208,11 +251,37 @@ describe('parseFaceReviewMetrics', () => {
       blind: false,
       totals: { identifications: 0, reviewed: 0, pending: 0, blindReviewed: 0 },
       sweepNote: '',
+      latestConfig: null,
       truncated: false,
       results: { evaluated: 0, missed: 0, unidentifiedScores: { unknown: { total: 0, withoutScore: 0, buckets: [] } } },
     })
     expect(metrics?.results.unidentifiedScores.registered.buckets).toEqual([{ from: 0.1, to: 0.2, count: 0 }])
     expect(metrics?.thresholdSweep).toEqual([{ threshold: 0.4, stillAccepted: 2, stillAcceptedCorrect: 0, stillAcceptedIncorrect: 0, noLongerAccepted: 0, noLongerAcceptedWereCorrect: 0 }])
+  })
+
+  it('lee latestConfig', () => {
+    const metrics = parseFaceReviewMetrics(makeFaceReviewMetricsWire())
+    expect(metrics?.latestConfig).toEqual({ threshold: 0.45, minMargin: 0.06, model: 'face-model', usedAt: '2026-12-12T10:00:00.000Z' })
+  })
+
+  it('latestConfig null, ausente (backend anterior) o ilegible se lee como null', () => {
+    expect(parseFaceReviewMetrics(makeFaceReviewMetricsWire({ latestConfig: null }))?.latestConfig).toBeNull()
+    const legacy = makeFaceReviewMetricsWire()
+    delete legacy.latestConfig
+    expect(parseFaceReviewMetrics(legacy)?.latestConfig).toBeNull()
+    for (const latestConfig of [
+      'x',
+      [],
+      makeFaceReviewLatestConfigWire({ threshold: 'alto' }),
+      makeFaceReviewLatestConfigWire({ minMargin: null }),
+      makeFaceReviewLatestConfigWire({ model: 3 }),
+      makeFaceReviewLatestConfigWire({ usedAt: undefined }),
+      makeFaceReviewLatestConfigWire({ threshold: Number.POSITIVE_INFINITY }),
+    ]) {
+      const metrics = parseFaceReviewMetrics(makeFaceReviewMetricsWire({ latestConfig }))
+      expect(metrics?.latestConfig).toBeNull()
+      expect(metrics?.totals.identifications).toBe(12)
+    }
   })
 
   it('repite blind y blindReviewed', () => {

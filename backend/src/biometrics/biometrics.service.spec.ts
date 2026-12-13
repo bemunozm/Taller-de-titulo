@@ -360,12 +360,14 @@ class FakeRepository {
       _version: string,
       limit: number,
       offset: number,
+      userId?: string,
     ) => {
       const rows = this.consents
         .filter(
           (c) =>
             c.revokedAt === null &&
-            (organizationId === null || c.organizationId === organizationId),
+            (organizationId === null || c.organizationId === organizationId) &&
+            (userId === undefined || c.userId === userId),
         )
         .map((c) => ({
           userId: c.userId,
@@ -1456,6 +1458,7 @@ describe('BiometricsService', () => {
         CURRENT,
         25,
         0,
+        undefined,
       );
       expect(page.total).toBe(1);
       expect(page.items[0]).toEqual({
@@ -1479,6 +1482,7 @@ describe('BiometricsService', () => {
         CURRENT,
         10,
         20,
+        undefined,
       );
       await service.listConsentedUsers(admin(), {});
       expect(repository.listConsentedUsers).toHaveBeenLastCalledWith(
@@ -1486,7 +1490,43 @@ describe('BiometricsService', () => {
         CURRENT,
         25,
         0,
+        undefined,
       );
+    });
+
+    it('userId filtra a esa persona con la misma forma y paginación', async () => {
+      const { service, repository } = build();
+      repository.consents.push(
+        baseConsent('c1', USER, ORG),
+        baseConsent('c2', OTHER_USER, ORG),
+      );
+
+      const page = await service.listConsentedUsers(admin(), {
+        userId: USER,
+        page: 1,
+        limit: 25,
+      });
+
+      expect(repository.listConsentedUsers).toHaveBeenCalledWith(
+        ORG,
+        CURRENT,
+        25,
+        0,
+        USER,
+      );
+      expect(page).toMatchObject({ total: 1, page: 1, limit: 25 });
+      expect(page.items.map((item) => item.userId)).toEqual([USER]);
+    });
+
+    it('userId de una persona de otro condominio o sin registro: lista vacía (sin 404)', async () => {
+      const { service, repository } = build();
+      repository.consents.push(baseConsent('c2', OTHER_USER, OTHER_ORG));
+
+      const page = await service.listConsentedUsers(admin(), {
+        userId: OTHER_USER,
+      });
+
+      expect(page).toEqual({ items: [], total: 0, page: 1, limit: 25 });
     });
 
     it('el super-admin ve todos los condominios y cada fila dice cuál', async () => {
@@ -1504,6 +1544,7 @@ describe('BiometricsService', () => {
         CURRENT,
         25,
         0,
+        undefined,
       );
       expect(page.items.map((item) => item.organization.id).sort()).toEqual(
         [ORG, OTHER_ORG].sort(),

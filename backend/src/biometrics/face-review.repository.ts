@@ -63,15 +63,25 @@ function householdJoins(orgParam: string): string {
            LEFT JOIN "units" hu ON hu."id" = hf."unit_id" AND hu."deletedAt" IS NULL`;
 }
 
-function householdOf(row: SqlRow): HouseholdRef {
+/** Persona confirmada por el revisor, con su casa y hogar en el condominio. */
+export interface ConfirmedPersonRef extends PersonRef, HouseholdRef {}
+
+function householdOf(row: SqlRow, prefix?: string): HouseholdRef {
+  // Con prefijo las columnas van en camelCase: `confirmedUnitId`, `confirmedFamilyName`...
+  const column = (name: string) =>
+    prefix ? `${prefix}${name[0].toUpperCase()}${name.slice(1)}` : name;
+  const unitId = row[column('unitId')];
+  const unitIdentifier = row[column('unitIdentifier')];
+  const familyId = row[column('familyId')];
+  const familyName = row[column('familyName')];
   return {
     unit:
-      typeof row.unitId === 'string' && typeof row.unitIdentifier === 'string'
-        ? { id: row.unitId, identifier: row.unitIdentifier }
+      typeof unitId === 'string' && typeof unitIdentifier === 'string'
+        ? { id: unitId, identifier: unitIdentifier }
         : null,
     family:
-      typeof row.familyId === 'string' && typeof row.familyName === 'string'
-        ? { id: row.familyId, name: row.familyName }
+      typeof familyId === 'string' && typeof familyName === 'string'
+        ? { id: familyId, name: familyName }
         : null,
   };
 }
@@ -112,12 +122,20 @@ export interface ReviewRow {
   minMargin: number;
   createdAt: Date;
   reviewOutcome: ReviewOutcome | null;
-  confirmed: PersonRef | null;
+  confirmed: ConfirmedPersonRef | null;
   reviewedBy: PersonRef | null;
   reviewedAt: Date | null;
   proposalSeenAt: Date | null;
   /** Fijado al revisar; NULL = pendiente o revisada antes de la migración (se trata como vista). */
   proposalSeen: boolean | null;
+}
+
+/** Configuración usada por la identificación más reciente del condominio. */
+export interface LatestConfigRow {
+  threshold: number;
+  minMargin: number;
+  model: string;
+  usedAt: Date;
 }
 
 export interface ReviewState {
@@ -179,6 +197,11 @@ function person(row: SqlRow, idColumn: string, nameColumn: string) {
   return { id, name: typeof name === 'string' ? name : '' };
 }
 
+function confirmedOf(row: SqlRow): ConfirmedPersonRef | null {
+  const base = person(row, 'confirmedUserId', 'confirmedName');
+  return base ? { ...base, ...householdOf(row, 'confirmed') } : null;
+}
+
 function reviewRowOf(row: SqlRow): ReviewRow {
   const outcome = row.reviewOutcome;
   return {
@@ -201,7 +224,7 @@ function reviewRowOf(row: SqlRow): ReviewRow {
     createdAt: date(row, 'createdAt'),
     reviewOutcome:
       typeof outcome === 'string' ? (outcome as ReviewOutcome) : null,
-    confirmed: person(row, 'confirmedUserId', 'confirmedName'),
+    confirmed: confirmedOf(row),
     reviewedBy: person(row, 'reviewedById', 'reviewedByName'),
     reviewedAt: row.reviewedAt instanceof Date ? row.reviewedAt : null,
     proposalSeenAt:
@@ -279,6 +302,8 @@ export class FaceReviewRepository {
                 f."score", f."margin", f."votes", f."frames", f."reason", f."model",
                 f."threshold", f."minMargin", f."createdAt",
                 f."reviewOutcome", f."confirmedUserId", xu."name" AS "confirmedName",
+                cf."id" AS "confirmedFamilyId", cf."name" AS "confirmedFamilyName",
+                cu."id" AS "confirmedUnitId", cu."identifier" AS "confirmedUnitIdentifier",
                 f."reviewedById", ru."name" AS "reviewedByName", f."reviewedAt",
                 f."proposalSeenAt", f."proposalSeen"
            FROM "face_identifications" f
@@ -287,6 +312,9 @@ export class FaceReviewRepository {
            LEFT JOIN "user" mu ON mu."id" = f."matchedUserId"
            LEFT JOIN "user" xu ON xu."id" = f."confirmedUserId"
            LEFT JOIN "user" ru ON ru."id" = f."reviewedById"
+           LEFT JOIN "families" cf ON cf."id" = xu."familyId"
+                AND cf."organizationId" = $1 AND cf."deletedAt" IS NULL
+           LEFT JOIN "units" cu ON cu."id" = cf."unit_id" AND cu."deletedAt" IS NULL
           WHERE ${sql}
           ORDER BY p."crossedAt" DESC, f."id" DESC
           LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
@@ -504,6 +532,35 @@ export class FaceReviewRepository {
       name: typeof row.name === 'string' ? row.name : '',
       ...householdOf(row),
     }));
+  }
+
+  /**
+   * Umbral y modelo de la identificación MÁS RECIENTE del condominio (por
+   * `createdAt`; sin filtros de rango ni de ciegas). Es el último valor USADO
+   * por el worker, no el configurado. Una consulta acotada por el índice
+   * (organizationId, createdAt). `null` si no hay ninguna.
+   */
+  async findLatestConfig(
+    organizationId: string,
+  ): Promise<LatestConfigRow | null> {
+    const [row] = rowsOf(
+      await this.dataSource.query(
+        `SELECT "threshold", "minMargin", "model", "createdAt"
+           FROM "face_identifications"
+          WHERE "organizationId" = $1
+          ORDER BY "createdAt" DESC, "id" DESC
+          LIMIT 1`,
+        [organizationId],
+      ),
+    );
+    return row
+      ? {
+          threshold: requiredNum(row, 'threshold'),
+          minMargin: requiredNum(row, 'minMargin'),
+          model: str(row, 'model'),
+          usedAt: date(row, 'createdAt'),
+        }
+      : null;
   }
 
   /** Filas revisadas (lo mínimo para las métricas) y los totales del rango. */

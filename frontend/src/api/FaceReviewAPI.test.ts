@@ -87,6 +87,18 @@ describe('GET /biometrics/review/passages', () => {
     await expect(listFaceReviewPassages({ reviewed: true })).rejects.toMatchObject({ status: 400, message: expect.stringContaining('reviewed=true') })
   })
 
+  it('un 400 con mensaje del servidor lo prioriza en listado, métricas y buscador; el texto del condominio solo es respaldo', async () => {
+    const server = { message: 'Indica el condominio (organizationId) que se revisa' }
+    apiMock.get.mockRejectedValue(http(400, { message: 'organizationId debe ser un UUID' }))
+    await expect(listFaceReviewPassages()).rejects.toMatchObject({ status: 400, message: 'organizationId debe ser un UUID' })
+    await expect(getFaceReviewMetrics()).rejects.toMatchObject({ status: 400, message: 'organizationId debe ser un UUID' })
+    await expect(searchFaceReviewPeople({ search: 'ana' })).rejects.toMatchObject({ status: 400, message: 'organizationId debe ser un UUID' })
+    apiMock.get.mockRejectedValue(http(400, server))
+    await expect(listFaceReviewPassages()).rejects.toMatchObject({ message: server.message })
+    apiMock.get.mockRejectedValue(http(400, {}))
+    await expect(listFaceReviewPassages()).rejects.toMatchObject({ message: expect.stringMatching(/condominio/) })
+  })
+
   it.each([
     [403, {}, /No tienes permiso/],
     [400, {}, /condominio/],
@@ -205,6 +217,17 @@ describe('PUT /biometrics/review/passages/:passageId', () => {
 
     expect(apiMock.put).toHaveBeenCalledWith('/biometrics/review/passages/p%201', { outcome: 'confirmed', userId: 'u1' }, {})
     expect(item.review?.outcome).toBe('confirmed')
+    expect(item.review?.confirmed).toEqual({ id: 'u1', name: 'Ana Pérez', unit: { id: 'unit-12', identifier: '12' }, family: { id: 'fam-1', name: 'Familia Pérez' } })
+  })
+
+  it('un confirmado sin casa (unit y family null) llega con ambos en null', async () => {
+    apiMock.put.mockResolvedValueOnce({
+      data: makeFaceReviewItemWire({ review: makeFaceReviewDecisionWire({ confirmed: { id: 'u1', name: 'Ana Pérez', unit: null, family: null } }) }),
+    })
+
+    const item = await reviewFacePassage({ passageId: 'p1', outcome: 'confirmed', userId: 'u1' })
+
+    expect(item.review?.confirmed).toEqual({ id: 'u1', name: 'Ana Pérez', unit: null, family: null })
   })
 
   it.each(['unknown', 'unusable'] as const)('%s NO manda userId aunque venga', async (outcome) => {
@@ -264,6 +287,14 @@ describe('GET /biometrics/review/metrics', () => {
 
     expect(apiMock.get).toHaveBeenCalledWith('/biometrics/review/metrics', { params: {}, signal: undefined })
     expect(metrics.totals.reviewed).toBe(10)
+  })
+
+  it('expone latestConfig (y null cuando el servidor lo manda null)', async () => {
+    apiMock.get.mockResolvedValueOnce({ data: makeFaceReviewMetricsWire() })
+    expect((await getFaceReviewMetrics()).latestConfig).toEqual({ threshold: 0.45, minMargin: 0.06, model: 'face-model', usedAt: '2026-12-12T10:00:00.000Z' })
+
+    apiMock.get.mockResolvedValueOnce({ data: makeFaceReviewMetricsWire({ latestConfig: null }) })
+    expect((await getFaceReviewMetrics()).latestConfig).toBeNull()
   })
 
   it('blind=true se manda; false o ausente no se manda', async () => {

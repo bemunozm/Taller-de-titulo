@@ -296,6 +296,8 @@ export interface RevokeBiometricForUserInput {
 export interface ListBiometricUsersParams {
   page?: number
   limit?: number
+  /** UUID: deja solo a esa persona (misma forma y paginación; lista vacía si no tiene consentimiento vigente en el alcance). */
+  userId?: string
 }
 
 export interface GrantConsentPayload {

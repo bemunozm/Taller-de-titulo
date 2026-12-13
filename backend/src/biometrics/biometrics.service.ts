@@ -10,10 +10,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
-import {
-  resolvePaging,
-  type PagedQueryDto,
-} from '../common/validation/paged-query.dto';
+import { resolvePaging } from '../common/validation/paged-query.dto';
 import type { TenantActor } from '../common/tenant/tenant-actor';
 import { MailService } from '../mail/mail.service';
 import { hasJpegSignature } from '../storage/jpeg-image';
@@ -68,7 +65,10 @@ import {
   type ConsentRecord,
   type EnrollmentRecord,
 } from './biometrics.repository';
-import type { GrantBiometricConsentDto } from './dto/biometrics.dto';
+import type {
+  GrantBiometricConsentDto,
+  ListBiometricUsersQueryDto,
+} from './dto/biometrics.dto';
 
 /** Estado del enrolamiento facial de la persona de la sesión (`GET /biometrics/me`). */
 export interface BiometricsState {
@@ -487,7 +487,7 @@ export class BiometricsService {
 
   async listConsentedUsers(
     actor: TenantActor,
-    query: PagedQueryDto,
+    query: ListBiometricUsersQueryDto,
   ): Promise<BiometricUsersPage> {
     const scope = this.adminScope(actor);
     const { page, limit, offset } = resolvePaging(query);
@@ -496,6 +496,7 @@ export class BiometricsService {
       BIOMETRIC_CONSENT_TEXT_VERSION,
       limit,
       offset,
+      query.userId,
     );
     return {
       items: items.map((item) => ({
