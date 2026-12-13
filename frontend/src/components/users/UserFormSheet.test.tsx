@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/helpers/httpErrors'
 import { renderWithProviders } from '@/test/renderWithProviders'
-import { CAMILA, FAMILY_ID, makePage, makeUser, ROLE_ADMIN_ID, ROLE_RESIDENT_ID, ROLES, SELF, SELF_ID } from '@/test/userFixtures'
+import { CAMILA, FAMILY_ID, makePage, makeUser, ROLE_ADMIN_ID, ROLE_CONCIERGE_ID, ROLE_RESIDENT_ID, ROLES, SELF, SELF_ID } from '@/test/userFixtures'
 import type { CondominiumOption, CreateUserByAdminPayload, UserUpdateData } from '@/types/index'
 import type { CreateUserResult, FamilyOption, ListUsersParams, ResendActivationResult, UserListItem, UserPage } from '@/types/userAdmin'
 import { UserFormSheet, type UserFormTarget } from './UserFormSheet'
@@ -65,6 +65,12 @@ async function fillCreateForm() {
   await userEvent.type(screen.getByLabelText('RUT'), '123456785')
   await userEvent.type(screen.getByLabelText('Correo'), 'nicolas.castro@correo.cl')
   await userEvent.click(await screen.findByRole('button', { name: 'Residente' }))
+}
+
+/** Residente sin familia: el formulario pregunta antes de crear y aquí se confirma "Crear sin hogar". */
+async function submitCreateWithoutHousehold() {
+  await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+  await userEvent.click(await screen.findByRole('button', { name: 'Crear sin hogar' }))
 }
 
 beforeEach(() => {
@@ -151,7 +157,7 @@ describe('UserFormSheet: crear', () => {
     const { onSaved } = renderSheet(CREATE)
     await fillCreateForm()
 
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     expect(await screen.findByText('La cuenta se creó, pero no pudimos enviar el correo')).toBeInTheDocument()
     expect(onSaved).not.toHaveBeenCalled()
@@ -170,7 +176,7 @@ describe('UserFormSheet: crear', () => {
     userApi.resendActivation.mockRejectedValue(new ApiError('No pudimos enviar el correo. Inténtalo de nuevo en unos minutos.', 503))
     renderSheet(CREATE)
     await fillCreateForm()
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     await userEvent.click(await screen.findByRole('button', { name: 'Reenviar el correo' }))
 
@@ -183,7 +189,7 @@ describe('UserFormSheet: crear', () => {
     const { onViewExisting } = renderSheet(CREATE)
     await fillCreateForm()
 
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     const message = await screen.findByText('Ya existe una cuenta con ese correo.')
     expect(screen.getByLabelText('Correo')).toHaveAttribute('aria-invalid', 'true')
@@ -197,7 +203,7 @@ describe('UserFormSheet: crear', () => {
     userApi.createUser.mockRejectedValue(new ApiError('El RUT ya está registrado', 409, 'rut'))
     renderSheet(CREATE)
     await fillCreateForm()
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     expect(await screen.findByText('Ya existe una cuenta con ese RUT.')).toBeInTheDocument()
     expect(screen.getByLabelText('RUT')).toHaveAttribute('aria-invalid', 'true')
@@ -208,7 +214,7 @@ describe('UserFormSheet: crear', () => {
     const { onSaved } = renderSheet(CREATE)
     await fillCreateForm()
 
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('No puedes crear este usuario con esos roles o en ese condominio'))
     expect(onSaved).not.toHaveBeenCalled()
@@ -236,7 +242,7 @@ describe('UserFormSheet: crear', () => {
     await userEvent.selectOptions(await screen.findByLabelText('Condominio'), 'Condominio Los Aromos')
     expect(screen.queryByRole('option', { name: /Familia Ajena/ })).not.toBeInTheDocument()
     expect(screen.getByRole('option', { name: 'Familia Castro · A-304' })).toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     await waitFor(() => expect(userApi.createUser).toHaveBeenCalledWith(expect.objectContaining({ organizationId: ORG_ID })))
   })
@@ -244,7 +250,7 @@ describe('UserFormSheet: crear', () => {
   it('un actor que no es super administrador nunca envía el condominio', async () => {
     renderSheet(CREATE)
     await fillCreateForm()
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     await waitFor(() => expect(userApi.createUser).toHaveBeenCalled())
     expect(userApi.createUser.mock.calls[0][0]).not.toHaveProperty('organizationId')
@@ -348,7 +354,7 @@ describe('UserFormSheet: editar', () => {
     await fillCreateForm()
     await userEvent.type(screen.getByLabelText('Teléfono'), typed)
 
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     expect(await screen.findByText('Ya existe una cuenta con ese teléfono.')).toBeInTheDocument()
     await userEvent.click(await screen.findByRole('button', { name: 'Ver esa cuenta' }))
@@ -361,7 +367,7 @@ describe('UserFormSheet: editar', () => {
     await fillCreateForm()
     await userEvent.type(screen.getByLabelText('Teléfono'), '22 345 6789')
 
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     await waitFor(() => expect(userApi.createUser).toHaveBeenCalled())
     expect(userApi.createUser.mock.calls[0][0].phone).toBe('+56223456789')
@@ -471,7 +477,7 @@ describe('UserFormSheet: titular del hogar', () => {
     await userEvent.click(screen.getByRole('checkbox', { name: new RegExp(HEAD_LABEL) }))
     await userEvent.selectOptions(screen.getByLabelText('Familia'), '')
 
-    await userEvent.click(screen.getByRole('button', { name: 'Crear y enviar el correo' }))
+    await submitCreateWithoutHousehold()
 
     await waitFor(() => expect(userApi.createUser).toHaveBeenCalledTimes(1))
     expect(userApi.createUser.mock.calls[0]?.[0]).not.toHaveProperty('isHouseholdHead')
@@ -483,5 +489,140 @@ describe('UserFormSheet: titular del hogar', () => {
     await screen.findByRole('option', { name: /Familia Rojas Pérez/ })
 
     expect(screen.queryByRole('checkbox', { name: new RegExp(HEAD_LABEL) })).not.toBeInTheDocument()
+  })
+})
+
+describe('UserFormSheet: residente sin hogar', () => {
+  const NO_HOUSEHOLD_HINT = 'Sin un hogar asignado, esta persona no verá su casa, sus vehículos ni las invitaciones del asistente.'
+  const CREATE_BUTTON = { name: 'Crear y enviar el correo' }
+
+  async function fillAccount() {
+    await userEvent.type(screen.getByLabelText('Nombre completo'), 'Nicolás Castro')
+    await userEvent.type(screen.getByLabelText('RUT'), '123456785')
+    await userEvent.type(screen.getByLabelText('Correo'), 'nicolas.castro@correo.cl')
+  }
+
+  it('un rol de residente sin familia muestra "Recomendado" y la ayuda bajo el campo; con familia vuelve la ayuda normal', async () => {
+    renderSheet(CREATE)
+    await screen.findByRole('option', { name: /Familia Rojas Pérez/ })
+    expect(screen.queryByText(NO_HOUSEHOLD_HINT)).not.toBeInTheDocument()
+    expect(screen.getByText('Opcional. Define en qué casa vive.')).toBeInTheDocument()
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Residente' }))
+
+    expect(screen.getByText(NO_HOUSEHOLD_HINT)).toBeInTheDocument()
+    expect(screen.getByText('Recomendado')).toBeInTheDocument()
+    expect(screen.getByLabelText('Familia')).toHaveAccessibleDescription(NO_HOUSEHOLD_HINT)
+
+    await userEvent.selectOptions(screen.getByLabelText('Familia'), FAMILY_ID)
+    expect(screen.queryByText(NO_HOUSEHOLD_HINT)).not.toBeInTheDocument()
+    expect(screen.queryByText('Recomendado')).not.toBeInTheDocument()
+  })
+
+  it('al guardar sin familia pregunta en el lugar y no envía todavía', async () => {
+    renderSheet(CREATE)
+    await fillAccount()
+    await userEvent.click(await screen.findByRole('button', { name: 'Residente' }))
+
+    await userEvent.click(screen.getByRole('button', CREATE_BUTTON))
+
+    const prompt = await screen.findByRole('group', { name: '¿Crear la cuenta sin hogar?' })
+    expect(prompt).toHaveFocus()
+    expect(within(prompt).getByRole('button', { name: 'Elegir hogar' })).toBeInTheDocument()
+    expect(userApi.createUser).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog', { name: '¿Crear la cuenta sin hogar?' })).not.toBeInTheDocument()
+  })
+
+  it('"Elegir hogar" cierra la pregunta y enfoca el campo de familia', async () => {
+    renderSheet(CREATE)
+    await fillAccount()
+    await userEvent.click(await screen.findByRole('button', { name: 'Residente' }))
+    await userEvent.click(screen.getByRole('button', CREATE_BUTTON))
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Elegir hogar' }))
+
+    expect(screen.queryByRole('group', { name: '¿Crear la cuenta sin hogar?' })).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Familia')).toHaveFocus()
+    expect(userApi.createUser).not.toHaveBeenCalled()
+  })
+
+  it('"Crear sin hogar" envía la cuenta sin familiaId', async () => {
+    const { onSaved } = renderSheet(CREATE)
+    await fillAccount()
+    await userEvent.click(await screen.findByRole('button', { name: 'Residente' }))
+    await userEvent.click(screen.getByRole('button', CREATE_BUTTON))
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Crear sin hogar' }))
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith('nuevo', 'create'))
+    expect(userApi.createUser).toHaveBeenCalledTimes(1)
+    expect(userApi.createUser.mock.calls[0]?.[0]).toMatchObject({ roleIds: [ROLE_RESIDENT_ID] })
+    expect(userApi.createUser.mock.calls[0]?.[0]).not.toHaveProperty('familyId')
+  })
+
+  it('si elige una familia después de la pregunta, la pregunta desaparece y se envía directo', async () => {
+    renderSheet(CREATE)
+    await fillAccount()
+    await userEvent.click(await screen.findByRole('button', { name: 'Residente' }))
+    await userEvent.click(screen.getByRole('button', CREATE_BUTTON))
+    await screen.findByRole('group', { name: '¿Crear la cuenta sin hogar?' })
+
+    await userEvent.selectOptions(screen.getByLabelText('Familia'), FAMILY_ID)
+    expect(screen.queryByRole('group', { name: '¿Crear la cuenta sin hogar?' })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', CREATE_BUTTON))
+
+    await waitFor(() => expect(userApi.createUser).toHaveBeenCalledTimes(1))
+    expect(userApi.createUser.mock.calls[0]?.[0]).toMatchObject({ familyId: FAMILY_ID })
+  })
+
+  it('un residente con familia se envía directo, sin pregunta', async () => {
+    renderSheet(CREATE)
+    await fillAccount()
+    await userEvent.click(await screen.findByRole('button', { name: 'Residente' }))
+    await userEvent.selectOptions(screen.getByLabelText('Familia'), FAMILY_ID)
+
+    await userEvent.click(screen.getByRole('button', CREATE_BUTTON))
+
+    await waitFor(() => expect(userApi.createUser).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('group', { name: '¿Crear la cuenta sin hogar?' })).not.toBeInTheDocument()
+  })
+
+  it('un rol de personal sin familia se envía directo, sin ayuda ni pregunta', async () => {
+    session.permissions = [...ADMIN_PERMISSIONS, 'condominium.view-all']
+    renderSheet(CREATE)
+    await fillAccount()
+    await userEvent.click(await screen.findByRole('button', { name: 'Conserje' }))
+    expect(screen.queryByText(NO_HOUSEHOLD_HINT)).not.toBeInTheDocument()
+    expect(screen.queryByText('Recomendado')).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', CREATE_BUTTON))
+
+    await waitFor(() => expect(userApi.createUser).toHaveBeenCalledTimes(1))
+    expect(userApi.createUser.mock.calls[0]?.[0]).toMatchObject({ roleIds: [ROLE_CONCIERGE_ID] })
+    expect(screen.queryByRole('group', { name: '¿Crear la cuenta sin hogar?' })).not.toBeInTheDocument()
+  })
+
+  it('con un rol de residente y otro de personal a la vez se trata como personal', async () => {
+    session.permissions = [...ADMIN_PERMISSIONS, 'condominium.view-all']
+    renderSheet(CREATE)
+    await fillAccount()
+    await userEvent.click(await screen.findByRole('button', { name: 'Residente' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Conserje' }))
+
+    expect(screen.queryByText(NO_HOUSEHOLD_HINT)).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', CREATE_BUTTON))
+    await waitFor(() => expect(userApi.createUser).toHaveBeenCalledTimes(1))
+  })
+
+  it('al editar, un residente sin familia ve la ayuda pero guardar no pregunta nada', async () => {
+    renderSheet(editing(makeUser({ family: null })))
+    expect(await screen.findByText(NO_HOUSEHOLD_HINT)).toBeInTheDocument()
+
+    await userEvent.clear(screen.getByLabelText('Edad'))
+    await userEvent.type(screen.getByLabelText('Edad'), '40')
+    await userEvent.click(screen.getByRole('button', { name: 'Guardar cambios' }))
+
+    await waitFor(() => expect(userApi.updateUser).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('group', { name: '¿Crear la cuenta sin hogar?' })).not.toBeInTheDocument()
   })
 })
