@@ -188,6 +188,22 @@ describe('SettingsView: filas según permisos', () => {
     expect(screen.queryByRole('link', { name: /Métricas/ })).not.toBeInTheDocument()
   })
 
+  it('Reconocimiento en el acceso solo aparece con biometrics.review, en Seguridad y con su etiqueta "En prueba"', () => {
+    sessionAs(ADMIN_PERMISSIONS, ADMIN_ROLES)
+    const { unmount } = renderWithProviders(<SettingsView />)
+    expect(screen.queryByRole('link', { name: /Reconocimiento en el acceso/ })).not.toBeInTheDocument()
+    unmount()
+
+    sessionAs([...ADMIN_PERMISSIONS, 'biometrics.review'], ADMIN_ROLES)
+    renderWithProviders(<SettingsView />)
+    const entry = row(/Reconocimiento en el acceso/)
+    expect(entry).toHaveAttribute('href', '/settings/face-recognition')
+    expect(entry).toHaveTextContent('En prueba')
+    expect(entry).toHaveTextContent('Revisa lo que identificó el sistema en el acceso, mide si acierta y detecta rostros duplicados.')
+    const security = screen.getByRole('region', { name: 'Seguridad' })
+    expect(within(security).getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(['/settings/cameras', '/settings/roles', '/settings/face-recognition'])
+  })
+
   it('sin ningún módulo muestra el estado vacío', () => {
     renderWithProviders(<SettingsView />)
 

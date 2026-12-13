@@ -35,23 +35,23 @@ export const CLASSIFICATION_LABELS = {
 } as const
 
 export const REVIEW_STATUS_LABELS = {
-  pending: 'Pendiente de revisión',
-  confirmed: 'Confirmado',
-  unknown: 'Era otra persona o alguien no registrado',
-  unusable: 'Imagen inutilizable',
+  pending: 'Pendiente',
+  confirmed: 'Confirmada',
+  unknown: 'No es nadie registrado',
+  unusable: 'No se distingue',
 } as const
 
 /** Nombre de cada decisión del revisor, para botones y filtros. */
 export const OUTCOME_LABELS: Readonly<Record<FaceReviewOutcome, string>> = {
   confirmed: 'Es esta persona',
-  unknown: 'No es ninguna persona registrada',
-  unusable: 'No se puede juzgar',
+  unknown: 'No es nadie registrado',
+  unusable: 'No se distingue',
 }
 
 export const OUTCOME_HELP: Readonly<Record<FaceReviewOutcome, string>> = {
   confirmed: 'Indica quién es. Sirve para comprobar si la propuesta del sistema fue correcta.',
   unknown: 'La persona del cruce no es nadie de las registradas.',
-  unusable: 'La imagen no permite saberlo (borrosa, tapada, de espaldas).',
+  unusable: 'La foto no permite saberlo (borrosa, tapada, de espaldas).',
 }
 
 /** Revisión a ciegas: la propuesta del sistema se muestra solo después de decidir (o al pedirla). */
@@ -59,18 +59,18 @@ export const BLIND_REVIEW = {
   /** Lugar de la propuesta mientras está oculta. */
   hidden: 'El sistema ya comparó este rostro; su propuesta se muestra después de que decidas.',
   /** Enlace o botón para verla antes de decidir. */
-  revealAction: 'Ver la propuesta antes de decidir',
+  revealAction: 'Ver lo que propuso el sistema',
   /** Consecuencia de verla antes, para decirla junto al enlace. */
   revealConsequence: 'Si la ves antes de decidir, esta revisión no contará como hecha a ciegas.',
   revealing: 'Buscando la propuesta…',
   revealError: 'No pudimos mostrar la propuesta. Inténtalo de nuevo.',
   /** Al corregir una decisión ya tomada. */
-  correctionNotice: 'Al cambiar una decisión, esta revisión deja de contar como hecha a ciegas.',
+  correctionNotice: 'Si cambias la decisión, esta revisión dejará de contar como a ciegas.',
   /** Cómo se hizo una revisión ya guardada. */
   blindBadge: 'A ciegas',
-  seenBadge: 'Con la propuesta a la vista',
+  seenBadge: 'Revisado viendo la propuesta',
   /** Filtro de motivo deshabilitado mientras se miran pendientes (o todos). */
-  reasonFilterDisabled: 'El motivo solo se puede filtrar entre los pasos ya revisados: con pendientes mostraría la propuesta del sistema.',
+  reasonFilterDisabled: 'El motivo se puede filtrar solo en pasos revisados, para no revelar lo que propuso el sistema.',
   /** Comparación con la propuesta cuando aún está oculta. */
   agreementHidden: 'La propuesta del sistema está oculta',
 } as const
@@ -111,11 +111,11 @@ export const METRIC_DETAILS = {
 } as const
 
 /** Con pocas revisiones los porcentajes se mueven mucho con un solo caso: se dice y se muestra el conteo. */
-export const SMALL_SAMPLE_NOTICE = 'Con menos de 30 revisiones estas cifras son solo orientativas.'
+export const SMALL_SAMPLE_NOTICE = 'Muestra pequeña: con menos de 30 pasos evaluados estas cifras son orientativas. Es una convención prudente, no un criterio estadístico.'
 
 export const BLIND_METRICS = {
   label: 'Solo revisiones a ciegas',
-  help: 'Cuenta únicamente los pasos que revisaste antes de ver la propuesta del sistema, para que lo que viste no influya en la medición.',
+  help: 'Cuenta únicamente los pasos que la administración revisó antes de ver la propuesta del sistema, para que lo visto no influya en la medición.',
   blindCount: (blindReviewed: number, reviewed: number) => `${blindReviewed} de ${reviewed} revisiones se hicieron a ciegas`,
   noBlindData: 'Aún no hay revisiones a ciegas en este rango.',
 } as const

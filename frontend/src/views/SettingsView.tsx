@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom'
 import { ChevronRightIcon, Cog6ToothIcon } from '@heroicons/react/24/outline'
 import { SETTINGS_GROUPS, type SettingsModule } from '@/components/settings/settingsModules'
+import { StatusChip } from '@/components/onboarding/StatusChip'
 import { StateBox } from '@/components/visits/VisitsPageStates'
 import { useSettingsModules } from '@/hooks/useSettingsModules'
 import { useSettingsSummary, type SettingsRowData } from '@/hooks/useSettingsSummary'
@@ -42,8 +43,11 @@ function SettingsRow({ module, data }: { module: SettingsModule; data: SettingsR
           <Icon aria-hidden="true" className="size-5 text-fg-muted" />
         </span>
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate text-[15px] font-semibold text-fg">{module.title}</span>
-          <span className="truncate text-[13px] text-fg-muted">{module.description}</span>
+          <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className={module.tag ? "text-[15px] font-semibold text-fg" : "truncate text-[15px] font-semibold text-fg"}>{module.title}</span>
+            {module.tag ? <StatusChip tone="accent">{module.tag}</StatusChip> : null}
+          </span>
+          <span className={module.tag ? "text-[13px] leading-snug text-fg-muted" : "truncate text-[13px] text-fg-muted"}>{module.description}</span>
         </span>
         <RowDatum data={data} />
         <ChevronRightIcon aria-hidden="true" className="size-4 shrink-0 text-fg-muted" />

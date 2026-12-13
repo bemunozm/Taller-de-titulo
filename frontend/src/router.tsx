@@ -31,6 +31,8 @@ import { UsersRedirect } from "./views/UsersRedirect";
 import { RolesView } from "./views/RolesView";
 import { RoleCreateRedirect, RoleEditRedirect, RolesRedirect } from "./views/RolesRedirects";
 import { MetricsView } from "./views/MetricsView";
+import { FaceReviewView } from "./views/FaceReviewView";
+import { FACE_REVIEW_PATH, FACE_REVIEW_PERMISSION } from "@/helpers/faceReviewView";
 import { CamerasSettingsView } from "./views/CamerasSettingsView";
 import { AuditLogsView } from './views/AuditLogsView'
 import { SystemLogsView } from './views/SystemLogsView'
@@ -146,6 +148,15 @@ export default function Router() {
             element={
               <ProtectedRoute allPermissions={['users.read', 'users.update']}>
                 <UsersView />
+              </ProtectedRoute>
+            }
+          />
+          {/* Reconocimiento en el acceso (en prueba): revisión a ciegas, resultados y duplicados */}
+          <Route
+            path={FACE_REVIEW_PATH}
+            element={
+              <ProtectedRoute permission={FACE_REVIEW_PERMISSION}>
+                <FaceReviewView />
               </ProtectedRoute>
             }
           />
