@@ -31,6 +31,7 @@ export const CLASSIFICATION_LABELS = {
   identified: 'Propuesta del sistema',
   unidentified: 'Sin propuesta',
   not_comparable: 'No se pudo comparar',
+  hidden: 'Propuesta oculta',
 } as const
 
 export const REVIEW_STATUS_LABELS = {
@@ -52,6 +53,27 @@ export const OUTCOME_HELP: Readonly<Record<FaceReviewOutcome, string>> = {
   unknown: 'La persona del cruce no es nadie de las registradas.',
   unusable: 'La imagen no permite saberlo (borrosa, tapada, de espaldas).',
 }
+
+/** Revisión a ciegas: la propuesta del sistema se muestra solo después de decidir (o al pedirla). */
+export const BLIND_REVIEW = {
+  /** Lugar de la propuesta mientras está oculta. */
+  hidden: 'El sistema ya comparó este rostro; su propuesta se muestra después de que decidas.',
+  /** Enlace o botón para verla antes de decidir. */
+  revealAction: 'Ver la propuesta antes de decidir',
+  /** Consecuencia de verla antes, para decirla junto al enlace. */
+  revealConsequence: 'Si la ves antes de decidir, esta revisión no contará como hecha a ciegas.',
+  revealing: 'Buscando la propuesta…',
+  revealError: 'No pudimos mostrar la propuesta. Inténtalo de nuevo.',
+  /** Al corregir una decisión ya tomada. */
+  correctionNotice: 'Al cambiar una decisión, esta revisión deja de contar como hecha a ciegas.',
+  /** Cómo se hizo una revisión ya guardada. */
+  blindBadge: 'A ciegas',
+  seenBadge: 'Con la propuesta a la vista',
+  /** Filtro de motivo deshabilitado mientras se miran pendientes (o todos). */
+  reasonFilterDisabled: 'El motivo solo se puede filtrar entre los pasos ya revisados: con pendientes mostraría la propuesta del sistema.',
+  /** Comparación con la propuesta cuando aún está oculta. */
+  agreementHidden: 'La propuesta del sistema está oculta',
+} as const
 
 export const AGREEMENT_LABELS = {
   agrees: 'Tu revisión coincide con la propuesta del sistema',
@@ -86,6 +108,26 @@ export const METRIC_DETAILS = {
   recall: (numerator: number, denominator: number) => `${numerator} de ${denominator} personas registradas fueron reconocidas`,
   falseAcceptance: (numerator: number, denominator: number) => `${numerator} de ${denominator} desconocidos recibieron una propuesta`,
   reviewedShare: (numerator: number, denominator: number) => `${numerator} de ${denominator} pasos revisados`,
+} as const
+
+/** Con pocas revisiones los porcentajes se mueven mucho con un solo caso: se dice y se muestra el conteo. */
+export const SMALL_SAMPLE_NOTICE = 'Con menos de 30 revisiones estas cifras son solo orientativas.'
+
+export const BLIND_METRICS = {
+  label: 'Solo revisiones a ciegas',
+  help: 'Cuenta únicamente los pasos que revisaste antes de ver la propuesta del sistema, para que lo que viste no influya en la medición.',
+  blindCount: (blindReviewed: number, reviewed: number) => `${blindReviewed} de ${reviewed} revisiones se hicieron a ciegas`,
+  noBlindData: 'Aún no hay revisiones a ciegas en este rango.',
+} as const
+
+export const PEOPLE_SEARCH = {
+  label: 'Buscar persona',
+  placeholder: 'Nombre o casa',
+  minChars: 'Escribe al menos 2 letras para buscar.',
+  searching: 'Buscando…',
+  noResults: 'No encontramos a nadie con ese nombre o casa. Solo aparecen personas con su rostro registrado.',
+  onlyRegistered: 'Solo aparecen personas con su rostro registrado.',
+  error: 'No pudimos buscar personas. Inténtalo de nuevo.',
 } as const
 
 export const METRICS_TRUNCATED_NOTICE = 'Hay más pasos revisados de los que se alcanzaron a contar: estos resultados son parciales.'

@@ -1,4 +1,5 @@
 import { pedestrianPassageFacePath, pedestrianPassageSnapshotPath } from '@/helpers/mediaPaths'
+import { householdUnitLabel } from '@/types/household'
 import {
   AGREEMENT_LABELS,
   BUCKET_TEXT,
@@ -8,16 +9,19 @@ import {
   NO_VALUE,
   OUTCOME_HELP,
   OUTCOME_LABELS,
+  PEOPLE_SEARCH,
   REASON_EXPLANATIONS,
   REASON_LABELS,
   REVIEW_STATUS_LABELS,
 } from '@/helpers/faceReviewMessages'
-import { isFaceReviewOutcome } from '@/types/faceReview'
+import { FACE_REVIEW_PEOPLE_MAX_SEARCH, FACE_REVIEW_PEOPLE_MIN_SEARCH, isFaceReviewOutcome } from '@/types/faceReview'
 import type {
+  FaceDuplicatePair,
   FaceDuplicates,
   FaceReviewItem,
   FaceReviewMetrics,
   FaceReviewOutcome,
+  FaceReviewPerson,
   FaceReviewReason,
   ScoreBucket,
   ScoreDistribution,
@@ -33,22 +37,33 @@ import type {
 // Motivos y clasificación
 // ---------------------------------------------------------------------------------------------
 
-export function faceReviewReasonLabel(reason: FaceReviewReason): string {
-  return REASON_LABELS[reason] ?? REASON_LABELS.unknown
+/** Motivo en palabras; `null` (propuesta oculta) no tiene texto: quien lo pide debe haber revisado `isProposalHidden`, y aquí cae en "no reconocido". */
+export function faceReviewReasonLabel(reason: FaceReviewReason | null): string {
+  return (reason !== null && REASON_LABELS[reason]) || REASON_LABELS.unknown
 }
 
-export function faceReviewReasonExplanation(reason: FaceReviewReason): string {
-  return REASON_EXPLANATIONS[reason] ?? REASON_EXPLANATIONS.unknown
+export function faceReviewReasonExplanation(reason: FaceReviewReason | null): string {
+  return (reason !== null && REASON_EXPLANATIONS[reason]) || REASON_EXPLANATIONS.unknown
 }
 
 /**
+ * Revisión a ciegas: ¿la propuesta del sistema está oculta? Entonces `matched: null` NO significa "nadie" y no hay motivo,
+ * parecido ni votos que mostrar. Toda lectura de la identificación debe preguntar esto primero.
+ */
+export function isProposalHidden(item: Pick<FaceReviewItem, 'identification'>): boolean {
+  return item.identification.proposalHidden
+}
+
+/**
+ * - `hidden`: la propuesta aún no se ha visto (revisión a ciegas); no se sabe si el sistema propuso a alguien.
  * - `identified`: el sistema propuso a alguien (`reason: identified` o hay `matched`; la persona puede ya no estar disponible).
  * - `not_comparable`: no hubo con qué o qué comparar (`empty_gallery`, `no_frames`).
  * - `unidentified`: comparó y no propuso a nadie (`no_majority`, `low_score`, `low_margin`, desconocido).
  */
-export type FaceIdentificationClass = 'identified' | 'unidentified' | 'not_comparable'
+export type FaceIdentificationClass = 'hidden' | 'identified' | 'unidentified' | 'not_comparable'
 
 export function classifyIdentification(item: Pick<FaceReviewItem, 'identification'>): FaceIdentificationClass {
+  if (isProposalHidden(item)) return 'hidden'
   const { reason, matched } = item.identification
   if (reason === 'identified' || matched !== null) return 'identified'
   if (reason === 'empty_gallery' || reason === 'no_frames') return 'not_comparable'
@@ -60,6 +75,11 @@ export function classificationLabel(classification: FaceIdentificationClass): st
 }
 
 export type FaceReviewStatus = 'pending' | FaceReviewOutcome
+
+/** Una revisión hecha a ciegas: decidió antes de ver la propuesta (`proposalSeen: false`). Pendiente = no. */
+export function isBlindReview(item: Pick<FaceReviewItem, 'review'>): boolean {
+  return item.review !== null && item.review.proposalSeen === false
+}
 
 export function faceReviewStatus(item: Pick<FaceReviewItem, 'review'>): FaceReviewStatus {
   return item.review ? item.review.outcome : 'pending'
@@ -73,11 +93,12 @@ export function faceReviewStatusLabel(status: FaceReviewStatus): string {
  * ¿La revisión coincide con la propuesta del sistema?
  *  - `true`: confirmó a la misma persona propuesta, o descartó un paso sin propuesta.
  *  - `false`: confirmó a otra persona, descartó una propuesta, o confirmó a alguien cuando no hubo propuesta.
- *  - `null`: sin revisar, inutilizable, o no se puede saber (una de las dos personas ya no existe).
+ *  - `null`: sin revisar, inutilizable, propuesta oculta, o no se puede saber (una de las dos personas ya no existe).
  */
 export function reviewAgreesWithProposal(item: FaceReviewItem): boolean | null {
   const { review } = item
   if (!review || review.outcome === 'unusable') return null
+  if (isProposalHidden(item)) return null
   const proposed = item.identification.matched
   const kind = classifyIdentification(item)
 
@@ -126,10 +147,57 @@ export function validateFaceReviewDraft(draft: FaceReviewDraft): FaceReviewFormR
   return { ok: true, value: { outcome, userId } }
 }
 
-/** Borrador inicial: sin decisión (el revisor debe elegir) y, si el sistema propuso a alguien, esa persona preseleccionada para confirmarla rápido. */
+/**
+ * Borrador inicial. Un paso pendiente parte VACÍO (sin decisión y sin persona), nunca con la persona propuesta por el
+ * sistema, tampoco con la propuesta revelada: preseleccionarla anclaría la decisión. Solo si el paso ya tiene revisión
+ * (se cambia una decisión) parte de la decisión anterior del revisor, no de la propuesta.
+ */
 export function defaultFaceReviewDraft(item: FaceReviewItem): FaceReviewDraft {
   if (item.review) return { outcome: item.review.outcome, userId: item.review.confirmed?.id ?? null }
-  return { outcome: null, userId: item.identification.matched?.id ?? null }
+  return { outcome: null, userId: null }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filtros del listado
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * El filtro por motivo solo existe entre los pasos ya revisados: con pendientes (o sin distinguir) revelaría la propuesta
+ * y el servidor responde 400. `reviewedFilter`: `true` revisados, `false` pendientes, `null`/`undefined` todos.
+ */
+export function canFilterByReason(reviewedFilter: boolean | null | undefined): boolean {
+  return reviewedFilter === true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Buscador de personas
+// ---------------------------------------------------------------------------------------------
+
+/** El término tal como se manda: sin espacios en los bordes y de a lo más 80 caracteres. */
+export function normalizePeopleSearch(raw: string): string {
+  return raw.trim().slice(0, FACE_REVIEW_PEOPLE_MAX_SEARCH).trim()
+}
+
+/** ¿El término alcanza para buscar (2 o más caracteres tras recortar)? Con menos el servidor responde vacío. */
+export function canSearchPeople(raw: string): boolean {
+  return normalizePeopleSearch(raw).length >= FACE_REVIEW_PEOPLE_MIN_SEARCH
+}
+
+/** Aviso mientras se escribe: solo cuando hay algo escrito pero no alcanza (campo vacío no regaña). */
+export function peopleSearchHint(raw: string): string | null {
+  const term = normalizePeopleSearch(raw)
+  return term.length > 0 && term.length < FACE_REVIEW_PEOPLE_MIN_SEARCH ? PEOPLE_SEARCH.minChars : null
+}
+
+/**
+ * Texto secundario de una persona del buscador: "Casa 12 · Familia Pérez". Si falta una de las dos, la otra; si faltan
+ * ambas, `null` (no se muestra nada). El nombre de la familia va tal como está guardado.
+ */
+export function describeReviewPerson(person: Pick<FaceReviewPerson, 'unit' | 'family'>): string | null {
+  const unit = householdUnitLabel(person.unit?.identifier ?? null)
+  const family = person.family?.name.trim() ?? ''
+  const parts = [unit, family].filter((part): part is string => part !== null && part !== '')
+  return parts.length > 0 ? parts.join(' · ') : null
 }
 
 export function outcomeLabel(outcome: FaceReviewOutcome): string {
@@ -205,6 +273,9 @@ export function makeRate(numerator: number, denominator: number): FaceReviewRate
   return { numerator, denominator: Number.isFinite(denominator) ? denominator : 0, rate, percent: formatSimilarity(rate) }
 }
 
+/** Con menos revisiones evaluadas que esto, las tasas se mueven mucho con un solo caso. */
+export const MIN_RELIABLE_SAMPLE = 30
+
 export interface FaceReviewSummary {
   /** Aciertos entre lo que el sistema propuso: correctas / (correctas + equivocadas + falsas). */
   precision: FaceReviewRate
@@ -218,6 +289,14 @@ export interface FaceReviewSummary {
   hasData: boolean
   /** El cálculo no cubrió todo lo revisado (tope del servidor). */
   partial: boolean
+  /** Pasos evaluados que sostienen las tasas (con `blind`, solo los revisados a ciegas). */
+  evaluated: number
+  /** Hay datos pero menos de `MIN_RELIABLE_SAMPLE` evaluados: las cifras son orientativas. Sin datos es `false` (ahí va el aviso de "sin datos"). */
+  isSmallSample: boolean
+  /** Revisiones a ciegas del rango (siempre presente en la respuesta). */
+  blindReviewed: number
+  /** Las tasas cuentan solo revisiones a ciegas. */
+  blind: boolean
 }
 
 export function summarizeFaceReviewMetrics(metrics: FaceReviewMetrics): FaceReviewSummary {
@@ -229,6 +308,10 @@ export function summarizeFaceReviewMetrics(metrics: FaceReviewMetrics): FaceRevi
     reviewedShare: makeRate(metrics.totals.reviewed, metrics.totals.identifications),
     hasData: evaluated > 0,
     partial: metrics.truncated,
+    evaluated,
+    isSmallSample: evaluated > 0 && evaluated < MIN_RELIABLE_SAMPLE,
+    blindReviewed: metrics.totals.blindReviewed,
+    blind: metrics.blind,
   }
 }
 
@@ -265,6 +348,13 @@ export function readThresholdSweep(rows: readonly ThresholdSweepRow[]): Threshol
 // ---------------------------------------------------------------------------------------------
 // Duplicados
 // ---------------------------------------------------------------------------------------------
+
+/** ¿Las dos cuentas del par son del mismo hogar (misma familia, o misma unidad si no hay familia en ambas)? Sin dato, `false`. */
+export function duplicatePairHouseholds(pair: Pick<FaceDuplicatePair, 'a' | 'b'>): { sameHousehold: boolean; sameFamily: boolean; sameUnit: boolean } {
+  const sameFamily = pair.a.family !== null && pair.b.family !== null && pair.a.family.id === pair.b.family.id
+  const sameUnit = pair.a.unit !== null && pair.b.unit !== null && pair.a.unit.id === pair.b.unit.id
+  return { sameHousehold: sameFamily || sameUnit, sameFamily, sameUnit }
+}
 
 /** Avisos de recorte de la búsqueda de duplicados (vacío si no hubo recorte). */
 export function duplicatesNotices(duplicates: Pick<FaceDuplicates, 'peopleTruncated' | 'pairsTruncated'>): string[] {

@@ -504,6 +504,9 @@ function faceReviewDetail(newValue: Record<string, unknown> | null): string | nu
 function faceIdentificationReadPhrase(description: string): string {
   if (description.includes('metricas')) return 'consultó los resultados de la identificación facial en revisión'
   if (description.includes('duplicados')) return 'buscó rostros parecidos entre cuentas'
+  // Revisión a ciegas: ver la propuesta del sistema antes de decidir, y buscar a quién confirmar (sin el término buscado).
+  if (description.includes('propuesta')) return 'vio la propuesta del sistema en una identificación facial'
+  if (description.includes('busqueda de personas')) return 'buscó personas para confirmar una identificación facial'
   return 'consultó los pasos con identificación facial para revisar'
 }
 
