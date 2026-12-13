@@ -57,6 +57,15 @@ export interface FaceReviewFamilyRef {
   name: string
 }
 
+/**
+ * Persona que el revisor confirmó (`review.confirmed`), con su casa y hogar EN el condominio. `unit` y `family` ausentes (backend
+ * anterior) o ilegibles se leen como `null`. Distinto de `FaceReviewPersonRef`, que usan `matched` y `reviewedBy`.
+ */
+export interface FaceReviewConfirmedPerson extends FaceReviewPersonRef {
+  unit: FaceReviewUnitRef | null
+  family: FaceReviewFamilyRef | null
+}
+
 /** Resultado del buscador de personas: quien se puede confirmar, con su casa y hogar para distinguir homónimos. */
 export interface FaceReviewPerson {
   userId: string
@@ -98,7 +107,7 @@ export interface FaceIdentification {
 export interface FaceReviewDecision {
   outcome: FaceReviewOutcome
   /** Persona que el revisor indicó (solo con `confirmed`; `null` si fue suprimida). */
-  confirmed: FaceReviewPersonRef | null
+  confirmed: FaceReviewConfirmedPerson | null
   reviewedBy: FaceReviewPersonRef | null
   reviewedAt: string | null
   /**
@@ -186,31 +195,39 @@ const familySchema = z.object({ id: z.string().min(1), name: z.string().catch(''
 const nullableUnit = unitSchema.nullable().catch(null)
 const nullableFamily = familySchema.nullable().catch(null)
 
-const identificationSchema = z
-  .object({
+const confirmedPersonSchema = personSchema.extend({ unit: nullableUnit, family: nullableFamily })
+const nullableConfirmedPerson = confirmedPersonSchema.nullable().catch(null)
+
+const identificationSchema = z.object({
     matched: nullablePerson,
     score: finiteOrNull,
     margin: finiteOrNull,
     votes: z.number().int().nonnegative().nullable().catch(null),
     frames: z.number().int().nonnegative().nullable().catch(null),
     reason: z.unknown(),
-    // Ausente (backend anterior a la revisión a ciegas) = no oculta.
-    proposalHidden: z.boolean().catch(false),
+    // Ausente o ilegible: el default depende de si el paso está revisado (ver `buildIdentification`).
+    proposalHidden: z.boolean().optional().catch(undefined),
     model: z.string().catch(''),
     threshold: finiteOrNull,
     minMargin: finiteOrNull,
     createdAt: z.string().catch(''),
-  })
-  .transform((raw): FaceIdentification => {
-    const { reason, votes, frames, ...rest } = raw
-    // Oculta: todo lo que revelaría la propuesta queda en null, venga lo que venga.
-    if (raw.proposalHidden) return { ...rest, matched: null, score: null, margin: null, votes: null, frames: null, reason: null }
-    return { ...rest, votes: votes ?? 0, frames: frames ?? 0, reason: toFaceReviewReason(reason) }
-  })
+})
+
+/**
+ * `proposalHidden` ausente (backend desfasado): default SEGURO = oculta mientras el paso sigue pendiente (`review === null`), porque
+ * leer un pendiente sin ese campo como "el sistema no identificó a nadie" sesgaría la revisión a ciegas. Un paso revisado no se
+ * oculta nunca por default. Con `proposalHidden: true` todo lo que revelaría la propuesta queda en null, venga lo que venga.
+ */
+function buildIdentification(raw: z.infer<typeof identificationSchema>, reviewed: boolean): FaceIdentification {
+  const { reason, votes, frames, proposalHidden: sent, ...rest } = raw
+  const proposalHidden = sent ?? !reviewed
+  if (proposalHidden) return { ...rest, proposalHidden, matched: null, score: null, margin: null, votes: null, frames: null, reason: null }
+  return { ...rest, proposalHidden, votes: votes ?? 0, frames: frames ?? 0, reason: toFaceReviewReason(reason) }
+}
 
 const decisionSchema = z.object({
   outcome: z.string().refine(isFaceReviewOutcome),
-  confirmed: nullablePerson,
+  confirmed: nullableConfirmedPerson,
   reviewedBy: nullablePerson,
   reviewedAt: z.string().nullable().catch(null),
   // Ausente = true: sin evidencia de que fue a ciegas, no cuenta como tal.
@@ -234,9 +251,10 @@ const itemSchema = z.object({
 export function parseFaceReviewItem(data: unknown): FaceReviewItem | null {
   const parsed = itemSchema.safeParse(data)
   if (!parsed.success) return null
-  const { cameraName, review, ...rest } = parsed.data
+  const { cameraName, review, identification, ...rest } = parsed.data
   return {
     ...rest,
+    identification: buildIdentification(identification, review !== null),
     cameraName: cameraName ?? null,
     review: review ? { ...review, outcome: review.outcome as FaceReviewOutcome } : null,
   }
@@ -358,6 +376,14 @@ export interface FaceReviewResults {
   unidentifiedScores: { registered: ScoreDistribution; unknown: ScoreDistribution }
 }
 
+export interface FaceReviewLatestConfig {
+  threshold: number
+  minMargin: number
+  model: string
+  /** ISO 8601: cuándo se guardó esa identificación. */
+  usedAt: string
+}
+
 export interface FaceReviewMetrics {
   from: string | null
   to: string | null
@@ -372,6 +398,12 @@ export interface FaceReviewMetrics {
   }
   /** Nota del servidor sobre los límites del barrido de umbral; se muestra tal cual. */
   sweepNote: string
+  /**
+   * Último valor USADO por el worker (de la identificación más reciente del condominio, sin importar `from`/`to` ni `blind`),
+   * NO el configurado: un cambio en el worker se ve con la primera comparación posterior. `null`: sin identificaciones, ausente
+   * (backend anterior) o ilegible.
+   */
+  latestConfig: FaceReviewLatestConfig | null
   /** `true`: hay más revisados de los que cubre el cálculo (tope del servidor). */
   truncated: boolean
   results: FaceReviewResults
@@ -396,6 +428,13 @@ function parseDistribution(data: unknown): ScoreDistribution {
   }
 }
 
+const latestConfigSchema = z.object({
+  threshold: z.number().finite(),
+  minMargin: z.number().finite(),
+  model: z.string(),
+  usedAt: z.string().min(1),
+})
+
 const sweepRowSchema = z.object({
   threshold: z.number().finite(),
   stillAccepted: countSchema,
@@ -404,6 +443,11 @@ const sweepRowSchema = z.object({
   noLongerAccepted: countSchema,
   noLongerAcceptedWereCorrect: countSchema,
 })
+
+function parseLatestConfig(data: unknown): FaceReviewLatestConfig | null {
+  const parsed = latestConfigSchema.safeParse(data)
+  return parsed.success ? parsed.data : null
+}
 
 /** Métricas de `GET /biometrics/review/metrics`; `null` si la respuesta no es un objeto. Los conteos ausentes quedan en 0. */
 export function parseFaceReviewMetrics(data: unknown): FaceReviewMetrics | null {
@@ -423,6 +467,7 @@ export function parseFaceReviewMetrics(data: unknown): FaceReviewMetrics | null 
       blindReviewed: countSchema.parse(totals.blindReviewed),
     },
     sweepNote: typeof record.sweepNote === 'string' ? record.sweepNote : '',
+    latestConfig: parseLatestConfig(record.latestConfig),
     truncated: record.truncated === true,
     results: {
       evaluated: countSchema.parse(results.evaluated),

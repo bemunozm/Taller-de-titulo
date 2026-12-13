@@ -142,9 +142,9 @@ export async function uploadFaceEnrollment(
 
 /** Personas con consentimiento vigente en el condominio (sin imágenes ni vectores). */
 export async function listBiometricUsers(params: ListBiometricUsersParams = {}): Promise<BiometricUserPage> {
-  const { page = 1, limit = BIOMETRIC_USERS_PAGE_SIZE } = params
+  const { page = 1, limit = BIOMETRIC_USERS_PAGE_SIZE, userId } = params
   try {
-    const { data } = await api.get<unknown>('/biometrics/users', { params: { page, limit } })
+    const { data } = await api.get<unknown>('/biometrics/users', { params: userId ? { page, limit, userId } : { page, limit } })
     return parseBiometricUserPage(data, { page, limit })
   } catch (error) {
     throw toApiError(error, 'No pudimos cargar la lista.', {

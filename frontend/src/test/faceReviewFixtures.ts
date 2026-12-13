@@ -1,4 +1,4 @@
-import type { FaceReviewItem, FaceReviewPerson } from '@/types/faceReview'
+import type { FaceReviewConfirmedPerson, FaceReviewItem, FaceReviewPerson } from '@/types/faceReview'
 
 /** Elemento de `GET /biometrics/review/passages` tal como llega por la red (JSON), pendiente de revisión e identificado (propuesta ya vista). */
 export function makeFaceReviewItemWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -76,11 +76,26 @@ export function makeFaceReviewPerson(overrides: Partial<FaceReviewPerson> = {}):
   return { userId: 'u1', name: 'Ana Pérez', unit: { id: 'unit-12', identifier: '12' }, family: { id: 'fam-1', name: 'Familia Pérez' }, ...overrides }
 }
 
+/** `review.confirmed` tal como llega por la red (con casa y hogar). */
+export function makeFaceReviewConfirmedPersonWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { id: 'u1', name: 'Ana Pérez', unit: { id: 'unit-12', identifier: '12' }, family: { id: 'fam-1', name: 'Familia Pérez' }, ...overrides }
+}
+
+/** `review.confirmed` ya parseado. */
+export function makeFaceReviewConfirmedPerson(overrides: Partial<FaceReviewConfirmedPerson> = {}): FaceReviewConfirmedPerson {
+  return { id: 'u1', name: 'Ana Pérez', unit: { id: 'unit-12', identifier: '12' }, family: { id: 'fam-1', name: 'Familia Pérez' }, ...overrides }
+}
+
+/** `latestConfig` de las métricas tal como llega por la red. */
+export function makeFaceReviewLatestConfigWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { threshold: 0.45, minMargin: 0.06, model: 'face-model', usedAt: '2026-12-12T10:00:00.000Z', ...overrides }
+}
+
 /** Revisión tal como llega por la red. */
 export function makeFaceReviewDecisionWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     outcome: 'confirmed',
-    confirmed: { id: 'u1', name: 'Ana Pérez' },
+    confirmed: makeFaceReviewConfirmedPersonWire(),
     reviewedBy: { id: 'admin-1', name: 'Admin' },
     reviewedAt: '2026-12-10T12:00:00.000Z',
     proposalSeen: true,
@@ -136,6 +151,7 @@ export function makeFaceReviewMetricsWire(overrides: Record<string, unknown> = {
     blind: false,
     totals: { identifications: 12, reviewed: 10, pending: 2, blindReviewed: 6 },
     sweepNote: 'El barrido solo puede subir el umbral.',
+    latestConfig: makeFaceReviewLatestConfigWire(),
     truncated: false,
     results: {
       evaluated: 8,
