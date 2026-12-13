@@ -1,13 +1,19 @@
 import { describe, expect, it } from 'vitest'
-import { makeFaceReviewItem, makeFaceReviewMetricsWire } from '@/test/faceReviewFixtures'
+import { HIDDEN_IDENTIFICATION, makeFaceReviewItem, makeFaceReviewMetricsWire, makeFaceReviewPerson } from '@/test/faceReviewFixtures'
 import { FACE_REVIEW_REASONS, parseFaceReviewMetrics } from '@/types/faceReview'
 import type { FaceReviewDecision, FaceReviewReason } from '@/types/faceReview'
 import {
+  MIN_RELIABLE_SAMPLE,
   agreementLabel,
+  canFilterByReason,
+  canSearchPeople,
+  classificationLabel,
   classifyIdentification,
   defaultFaceReviewDraft,
+  describeReviewPerson,
   describeScoreBucket,
   distributionShares,
+  duplicatePairHouseholds,
   duplicatesNotices,
   faceReviewImagePaths,
   faceReviewReasonExplanation,
@@ -15,20 +21,25 @@ import {
   faceReviewStatus,
   formatSimilarity,
   formatThreshold,
+  isBlindReview,
+  isProposalHidden,
   makeRate,
+  normalizePeopleSearch,
+  peopleSearchHint,
   readThresholdSweep,
   reviewAgreement,
   reviewAgreesWithProposal,
   summarizeFaceReviewMetrics,
   validateFaceReviewDraft,
 } from './faceReview'
-import { FORM_ERRORS, NO_VALUE, REASON_EXPLANATIONS, REASON_LABELS } from './faceReviewMessages'
+import { BLIND_REVIEW, CLASSIFICATION_LABELS, FORM_ERRORS, NO_VALUE, PEOPLE_SEARCH, REASON_EXPLANATIONS, REASON_LABELS, SMALL_SAMPLE_NOTICE } from './faceReviewMessages'
 
 const decision = (overrides: Partial<FaceReviewDecision> = {}): FaceReviewDecision => ({
   outcome: 'confirmed',
   confirmed: { id: 'u1', name: 'Ana Pérez' },
   reviewedBy: { id: 'admin-1', name: 'Admin' },
   reviewedAt: '2026-12-10T12:00:00.000Z',
+  proposalSeen: true,
   ...overrides,
 })
 
@@ -43,6 +54,11 @@ describe('motivos', () => {
   it('las etiquetas y explicaciones no se repiten', () => {
     expect(new Set(Object.values(REASON_LABELS)).size).toBe(Object.keys(REASON_LABELS).length)
     expect(new Set(Object.values(REASON_EXPLANATIONS)).size).toBe(Object.keys(REASON_EXPLANATIONS).length)
+  })
+
+  it('un motivo null (propuesta oculta) cae en el texto de motivo no reconocido, no revienta', () => {
+    expect(faceReviewReasonLabel(null)).toBe(REASON_LABELS.unknown)
+    expect(faceReviewReasonExplanation(null)).toBe(REASON_EXPLANATIONS.unknown)
   })
 
   it('un valor fuera del tipo cae en el motivo desconocido', () => {
@@ -72,6 +88,33 @@ describe('classifyIdentification', () => {
 
   it('identified sin persona (ya revocó) sigue siendo una propuesta', () => {
     expect(classifyIdentification(makeFaceReviewItem({}, { reason: 'identified', matched: null }))).toBe('identified')
+  })
+
+  it('con la propuesta oculta es "hidden": nunca "sin propuesta" ni "no identificado"', () => {
+    const hidden = makeFaceReviewItem({}, HIDDEN_IDENTIFICATION)
+    expect(classifyIdentification(hidden)).toBe('hidden')
+    expect(classificationLabel('hidden')).toBe(CLASSIFICATION_LABELS.hidden)
+    expect(classificationLabel('hidden')).not.toBe(classificationLabel('unidentified'))
+  })
+})
+
+describe('isProposalHidden', () => {
+  it('lee proposalHidden', () => {
+    expect(isProposalHidden(makeFaceReviewItem({}, HIDDEN_IDENTIFICATION))).toBe(true)
+    expect(isProposalHidden(makeFaceReviewItem())).toBe(false)
+  })
+
+  it('matched null con la propuesta oculta no es "nadie"; sin ocultar sí puede serlo', () => {
+    expect(isProposalHidden(makeFaceReviewItem({}, { matched: null, proposalHidden: false, reason: 'low_score' }))).toBe(false)
+    expect(isProposalHidden(makeFaceReviewItem({}, { matched: null, proposalHidden: true, reason: null }))).toBe(true)
+  })
+})
+
+describe('isBlindReview', () => {
+  it('es a ciegas solo con una revisión guardada con proposalSeen false', () => {
+    expect(isBlindReview(makeFaceReviewItem({ review: decision({ proposalSeen: false }) }))).toBe(true)
+    expect(isBlindReview(makeFaceReviewItem({ review: decision({ proposalSeen: true }) }))).toBe(false)
+    expect(isBlindReview(makeFaceReviewItem())).toBe(false)
   })
 })
 
@@ -104,6 +147,13 @@ describe('estado de la revisión y coincidencia', () => {
     expect(reviewAgreesWithProposal(makeFaceReviewItem({ review: decision() }, { reason: 'identified', matched: null }))).toBeNull()
   })
 
+  it('con la propuesta oculta no se puede comparar: undetermined, nunca "distinta"', () => {
+    const hiddenReviewed = makeFaceReviewItem({ review: decision({ outcome: 'unknown', confirmed: null }) }, HIDDEN_IDENTIFICATION)
+    expect(reviewAgreesWithProposal(hiddenReviewed)).toBeNull()
+    expect(reviewAgreement(hiddenReviewed)).toBe('undetermined')
+    expect(reviewAgreement(makeFaceReviewItem({ review: decision() }, HIDDEN_IDENTIFICATION))).toBe('undetermined')
+  })
+
   it('traduce la coincidencia a una etiqueta', () => {
     expect(reviewAgreement(makeFaceReviewItem({ review: decision() }))).toBe('agrees')
     expect(reviewAgreement(makeFaceReviewItem({ review: decision({ confirmed: { id: 'u2', name: 'B' } }) }))).toBe('disagrees')
@@ -132,10 +182,63 @@ describe('validateFaceReviewDraft', () => {
     expect(validateFaceReviewDraft({ outcome: 'unusable', userId: null })).toEqual({ ok: true, value: { outcome: 'unusable' } })
   })
 
-  it('el borrador inicial propone a la persona del sistema, o parte de la revisión existente', () => {
-    expect(defaultFaceReviewDraft(makeFaceReviewItem())).toEqual({ outcome: null, userId: 'u1' })
+  it('el borrador inicial de un pendiente es vacío (nunca la persona propuesta), o parte de la revisión existente', () => {
+    expect(defaultFaceReviewDraft(makeFaceReviewItem())).toEqual({ outcome: null, userId: null })
     expect(defaultFaceReviewDraft(makeFaceReviewItem({}, { reason: 'low_score', matched: null }))).toEqual({ outcome: null, userId: null })
     expect(defaultFaceReviewDraft(makeFaceReviewItem({ review: decision({ outcome: 'unknown', confirmed: null }) }))).toEqual({ outcome: 'unknown', userId: null })
+  })
+
+  it('pendiente con la propuesta oculta o revelada: vacío', () => {
+    expect(defaultFaceReviewDraft(makeFaceReviewItem({}, HIDDEN_IDENTIFICATION))).toEqual({ outcome: null, userId: null })
+    expect(defaultFaceReviewDraft(makeFaceReviewItem({}, { matched: { id: 'u7', name: 'Beto' }, reason: 'identified' }))).toEqual({ outcome: null, userId: null })
+  })
+
+  it('revisado: parte de la decisión anterior, no de la propuesta', () => {
+    const proposed = { matched: { id: 'u7', name: 'Beto' }, reason: 'identified' as const }
+    expect(defaultFaceReviewDraft(makeFaceReviewItem({ review: decision({ confirmed: { id: 'u2', name: 'Cata' } }) }, proposed))).toEqual({ outcome: 'confirmed', userId: 'u2' })
+    expect(defaultFaceReviewDraft(makeFaceReviewItem({ review: decision({ outcome: 'unknown', confirmed: null }) }, proposed))).toEqual({ outcome: 'unknown', userId: null })
+    expect(defaultFaceReviewDraft(makeFaceReviewItem({ review: decision({ outcome: 'unusable', confirmed: null }) }, proposed))).toEqual({ outcome: 'unusable', userId: null })
+  })
+})
+
+describe('canFilterByReason', () => {
+  it('solo con revisados', () => {
+    expect(canFilterByReason(true)).toBe(true)
+    expect(canFilterByReason(false)).toBe(false)
+    expect(canFilterByReason(null)).toBe(false)
+    expect(canFilterByReason(undefined)).toBe(false)
+  })
+})
+
+describe('buscador de personas', () => {
+  it('normaliza: recorta y limita a 80 caracteres', () => {
+    expect(normalizePeopleSearch('  Ana Pérez  ')).toBe('Ana Pérez')
+    expect(normalizePeopleSearch('a'.repeat(100))).toHaveLength(80)
+    expect(normalizePeopleSearch(`${'a'.repeat(79)} bbb`)).toBe('a'.repeat(79))
+    expect(normalizePeopleSearch('   ')).toBe('')
+  })
+
+  it('busca con 2 o más caracteres tras recortar', () => {
+    expect(canSearchPeople('')).toBe(false)
+    expect(canSearchPeople(' a ')).toBe(false)
+    expect(canSearchPeople('an')).toBe(true)
+    expect(canSearchPeople(' an ')).toBe(true)
+    expect(canSearchPeople('a b')).toBe(true)
+  })
+
+  it('avisa del mínimo solo cuando hay algo escrito que no alcanza', () => {
+    expect(peopleSearchHint('')).toBeNull()
+    expect(peopleSearchHint('   ')).toBeNull()
+    expect(peopleSearchHint('a')).toBe(PEOPLE_SEARCH.minChars)
+    expect(peopleSearchHint('an')).toBeNull()
+  })
+
+  it('describe a la persona con su casa y su familia, tolerando nulos', () => {
+    expect(describeReviewPerson(makeFaceReviewPerson())).toBe('Casa 12 · Familia Pérez')
+    expect(describeReviewPerson(makeFaceReviewPerson({ family: null }))).toBe('Casa 12')
+    expect(describeReviewPerson(makeFaceReviewPerson({ unit: null }))).toBe('Familia Pérez')
+    expect(describeReviewPerson(makeFaceReviewPerson({ unit: null, family: null }))).toBeNull()
+    expect(describeReviewPerson(makeFaceReviewPerson({ unit: { id: 'u', identifier: 'A-101' }, family: { id: 'f', name: '  ' } }))).toBe('A-101')
   })
 })
 
@@ -213,9 +316,39 @@ describe('métricas', () => {
     expect(summary.hasData).toBe(false)
   })
 
+  it('lleva el conteo de revisiones a ciegas y si las tasas cuentan solo esas', () => {
+    const all = summarizeFaceReviewMetrics(parseFaceReviewMetrics(makeFaceReviewMetricsWire())!)
+    expect(all).toMatchObject({ blindReviewed: 6, blind: false, evaluated: 8 })
+    const blind = summarizeFaceReviewMetrics(parseFaceReviewMetrics(makeFaceReviewMetricsWire({ blind: true }))!)
+    expect(blind.blind).toBe(true)
+  })
+
   it('avisa si el cálculo es parcial', () => {
     const metrics = parseFaceReviewMetrics(makeFaceReviewMetricsWire({ truncated: true }))!
     expect(summarizeFaceReviewMetrics(metrics).partial).toBe(true)
+  })
+})
+
+describe('muestra pequeña', () => {
+  const withEvaluated = (evaluated: number) =>
+    summarizeFaceReviewMetrics(parseFaceReviewMetrics(makeFaceReviewMetricsWire({ results: { ...(makeFaceReviewMetricsWire().results as object), evaluated } }))!)
+
+  it('el mínimo es 30 y el texto lo dice', () => {
+    expect(MIN_RELIABLE_SAMPLE).toBe(30)
+    expect(SMALL_SAMPLE_NOTICE).toContain('30')
+  })
+
+  it('29 es muestra pequeña y 30 no', () => {
+    expect(withEvaluated(29).isSmallSample).toBe(true)
+    expect(withEvaluated(30).isSmallSample).toBe(false)
+    expect(withEvaluated(31).isSmallSample).toBe(false)
+    expect(withEvaluated(1).isSmallSample).toBe(true)
+  })
+
+  it('sin datos no es "muestra pequeña": ahí va el aviso de que no hay datos', () => {
+    const empty = withEvaluated(0)
+    expect(empty.hasData).toBe(false)
+    expect(empty.isSmallSample).toBe(false)
   })
 })
 
@@ -248,6 +381,35 @@ describe('readThresholdSweep', () => {
     ]
     readThresholdSweep(rows)
     expect(rows[0].threshold).toBe(0.6)
+  })
+})
+
+describe('duplicatePairHouseholds', () => {
+  const account = (id: string, unit: string | null, family: string | null) => ({
+    id,
+    name: id,
+    unit: unit ? { id: unit, identifier: unit } : null,
+    family: family ? { id: family, name: family } : null,
+  })
+
+  it('misma familia o misma unidad es el mismo hogar', () => {
+    expect(duplicatePairHouseholds({ a: account('a', 'u1', 'f1'), b: account('b', 'u2', 'f1') })).toEqual({ sameHousehold: true, sameFamily: true, sameUnit: false })
+    expect(duplicatePairHouseholds({ a: account('a', 'u1', 'f1'), b: account('b', 'u1', 'f2') })).toEqual({ sameHousehold: true, sameFamily: false, sameUnit: true })
+  })
+
+  it('casas y familias distintas, o sin dato, no son el mismo hogar', () => {
+    expect(duplicatePairHouseholds({ a: account('a', 'u1', 'f1'), b: account('b', 'u2', 'f2') }).sameHousehold).toBe(false)
+    expect(duplicatePairHouseholds({ a: account('a', null, null), b: account('b', null, null) }).sameHousehold).toBe(false)
+    expect(duplicatePairHouseholds({ a: account('a', 'u1', null), b: account('b', null, 'f1') }).sameHousehold).toBe(false)
+  })
+})
+
+describe('textos de la revisión a ciegas', () => {
+  it('dicen lo acordado, sin prometer efectos', () => {
+    expect(BLIND_REVIEW.hidden).toBe('El sistema ya comparó este rostro; su propuesta se muestra después de que decidas.')
+    expect(BLIND_REVIEW.revealConsequence).toBe('Si la ves antes de decidir, esta revisión no contará como hecha a ciegas.')
+    expect(BLIND_REVIEW.correctionNotice).toBe('Al cambiar una decisión, esta revisión deja de contar como hecha a ciegas.')
+    expect(PEOPLE_SEARCH.noResults).toContain('Solo aparecen personas con su rostro registrado')
   })
 })
 

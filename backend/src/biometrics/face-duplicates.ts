@@ -4,7 +4,7 @@ import {
   MAX_DUPLICATE_PAIRS,
   MAX_DUPLICATE_PEOPLE,
 } from './face-identification.constants';
-import type { FrontVectorRow } from './face-review.repository';
+import type { FrontVectorRow, HouseholdRef } from './face-review.repository';
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -37,9 +37,19 @@ function dot(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
+/** Una cuenta de un par de duplicados, con su casa y hogar en el condominio. */
+export interface DuplicatePerson extends HouseholdRef {
+  id: string;
+  name: string;
+}
+
+function personOf(row: FrontVectorRow): DuplicatePerson {
+  return { id: row.userId, name: row.name, unit: row.unit, family: row.family };
+}
+
 export interface DuplicatePair {
-  a: { id: string; name: string };
-  b: { id: string; name: string };
+  a: DuplicatePerson;
+  b: DuplicatePerson;
   similarity: number;
 }
 
@@ -103,8 +113,8 @@ export async function findDuplicatePairs(
               ? [people[i], people[j]]
               : [people[j], people[i]];
           pairs.push({
-            a: { id: first.userId, name: first.name },
-            b: { id: second.userId, name: second.name },
+            a: personOf(first),
+            b: personOf(second),
             similarity,
           });
         }

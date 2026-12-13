@@ -456,7 +456,14 @@ describe('contracts/biometrics.json: shadow (identificación en sombra)', () => 
     ).toEqual(['Administrador']);
   });
 
-  it.each(['passages', 'reviewPassage', 'metrics', 'duplicates'])(
+  it.each([
+    'passages',
+    'proposal',
+    'people',
+    'reviewPassage',
+    'metrics',
+    'duplicates',
+  ])(
     'la ruta de revisión %s: ruta, permiso y rate limit del contrato son los del código',
     (key) => {
       const endpoint = shadowContract.shadow.review[key];
@@ -479,8 +486,22 @@ describe('contracts/biometrics.json: shadow (identificación en sombra)', () => 
       controller.match(
         /@RequirePermissions\(BIOMETRICS_REVIEW_PERMISSION\)/g,
       ) ?? [];
-    expect(handlers).toHaveLength(4);
-    expect(guarded).toHaveLength(4);
+    expect(handlers).toHaveLength(6);
+    expect(guarded).toHaveLength(6);
+  });
+
+  it('revisión a ciegas: las columnas del contrato existen en la entidad y la migración', () => {
+    const entity = read('entities/face-identification.entity.ts');
+    const migration = readFileSync(
+      join(__dirname, '../migrations/1791840000000-FaceReviewBlind.ts'),
+      'utf8',
+    );
+    const model = shadowContract.shadow.dataModel.face_identifications;
+    for (const column of ['proposalSeenAt', 'proposalSeen']) {
+      expect(model).toContain(column);
+      expect(entity).toContain(`${column}:`);
+      expect(migration).toContain(`"${column}"`);
+    }
   });
 
   it('las rutas fijas de revisión van antes de la que lleva parámetro', () => {

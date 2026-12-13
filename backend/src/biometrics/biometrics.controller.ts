@@ -6,7 +6,6 @@ import {
   Get,
   HttpStatus,
   Param,
-  ParseUUIDPipe,
   Post,
   Query,
   Req,
@@ -17,6 +16,7 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiBearerAuth,
   ApiBody,
@@ -249,7 +249,7 @@ export class BiometricsController {
   @ApiParam({ name: 'id', description: 'ID de la pose', type: String })
   @ApiNotFoundResponse({ description: 'La pose no existe o no es del usuario' })
   async deleteEnrollment(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -282,7 +282,7 @@ export class BiometricsController {
     description: 'La pose no existe, no es propia o está purgada',
   })
   async getImage(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
@@ -340,7 +340,7 @@ export class BiometricsController {
     description: '{ userId, revoked, purgedEnrollments }',
   })
   async revokeForUser(
-    @Param('userId', ParseUUIDPipe) userId: string,
+    @Param('userId', ParseUuidLowercasePipe) userId: string,
     @Query() query: AdminRevokeBiometricConsentQueryDto,
     @Body() dto: AdminRevokeBiometricConsentDto,
     @CurrentActor() actor: TenantActor,

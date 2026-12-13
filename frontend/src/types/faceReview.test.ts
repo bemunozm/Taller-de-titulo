@@ -1,10 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { makeFaceReviewDecisionWire, makeFaceReviewItemWire, makeFaceReviewMetricsWire } from '@/test/faceReviewFixtures'
 import {
+  makeFaceReviewDecisionWire,
+  makeFaceReviewItemWire,
+  makeFaceReviewMetricsWire,
+  makeFaceReviewPersonWire,
+  makeFaceReviewProposalWire,
+  makeHiddenFaceReviewItemWire,
+  makeHiddenIdentificationWire,
+} from '@/test/faceReviewFixtures'
+import {
+  FACE_REVIEW_PEOPLE_DEFAULT_LIMIT,
+  FACE_REVIEW_PEOPLE_MAX_LIMIT,
+  FACE_REVIEW_PEOPLE_MAX_SEARCH,
+  FACE_REVIEW_PEOPLE_MIN_SEARCH,
   parseFaceDuplicates,
   parseFaceReviewItem,
   parseFaceReviewMetrics,
   parseFaceReviewPage,
+  parseFaceReviewPeople,
+  parseFaceReviewProposal,
   toFaceReviewReason,
 } from './faceReview'
 
@@ -20,8 +34,64 @@ describe('parseFaceReviewItem', () => {
       hasFace: true,
       hasSnapshot: true,
       review: null,
-      identification: { matched: { id: 'u1', name: 'Ana Pérez' }, score: 0.62, margin: 0.21, votes: 5, frames: 7, reason: 'identified', threshold: 0.4, minMargin: 0.05 },
+      identification: { matched: { id: 'u1', name: 'Ana Pérez' }, score: 0.62, margin: 0.21, votes: 5, frames: 7, reason: 'identified', proposalHidden: false, threshold: 0.4, minMargin: 0.05 },
     })
+  })
+
+  it('un paso pendiente con la propuesta oculta deja en null todo lo que la revelaría', () => {
+    const item = parseFaceReviewItem(makeHiddenFaceReviewItemWire())
+    expect(item?.identification).toEqual({
+      matched: null,
+      score: null,
+      margin: null,
+      votes: null,
+      frames: null,
+      reason: null,
+      proposalHidden: true,
+      model: 'face-model',
+      threshold: 0.4,
+      minMargin: 0.05,
+      createdAt: '2026-12-10T10:00:01.000Z',
+    })
+    expect(item?.review).toBeNull()
+  })
+
+  it('con proposalHidden true ignora cualquier dato de propuesta que llegue de más', () => {
+    const item = parseFaceReviewItem(
+      makeHiddenFaceReviewItemWire({
+        identification: makeHiddenIdentificationWire({ matched: { id: 'u9', name: 'Filtrada' }, score: 0.9, votes: 4, frames: 5, reason: 'identified' }),
+      }),
+    )
+    expect(item?.identification).toMatchObject({ matched: null, score: null, votes: null, frames: null, reason: null, proposalHidden: true })
+  })
+
+  it('una propuesta revelada trae todo y proposalHidden false', () => {
+    const item = parseFaceReviewItem(makeFaceReviewItemWire({ review: makeFaceReviewDecisionWire({ proposalSeen: false }) }))
+    expect(item?.identification).toMatchObject({ matched: { id: 'u1', name: 'Ana Pérez' }, votes: 5, frames: 7, reason: 'identified', proposalHidden: false })
+    expect(item?.review?.proposalSeen).toBe(false)
+  })
+
+  it('proposalHidden ausente (backend anterior) se lee como false', () => {
+    const wire = makeFaceReviewItemWire()
+    const identification = { ...(wire.identification as Record<string, unknown>) }
+    delete identification.proposalHidden
+    const item = parseFaceReviewItem({ ...wire, identification })
+    expect(item?.identification.proposalHidden).toBe(false)
+    expect(item?.identification.reason).toBe('identified')
+    expect(parseFaceReviewItem(makeFaceReviewItemWire({ identification: { ...identification, proposalHidden: 'si' } }))?.identification.proposalHidden).toBe(false)
+  })
+
+  it('proposalSeen ausente o ilegible se lee como true (no cuenta como a ciegas)', () => {
+    const missing = makeFaceReviewDecisionWire()
+    delete missing.proposalSeen
+    expect(parseFaceReviewItem(makeFaceReviewItemWire({ review: missing }))?.review?.proposalSeen).toBe(true)
+    expect(parseFaceReviewItem(makeFaceReviewItemWire({ review: makeFaceReviewDecisionWire({ proposalSeen: 'no' }) }))?.review?.proposalSeen).toBe(true)
+    expect(parseFaceReviewItem(makeFaceReviewItemWire({ review: makeFaceReviewDecisionWire({ proposalSeen: false }) }))?.review?.proposalSeen).toBe(false)
+  })
+
+  it('sin votos ni cuadros (y no oculta) quedan en 0 y un motivo ausente en unknown', () => {
+    const item = parseFaceReviewItem(makeFaceReviewItemWire({ identification: { matched: null, model: 'm', proposalHidden: false } }))
+    expect(item?.identification).toMatchObject({ votes: 0, frames: 0, reason: 'unknown', proposalHidden: false })
   })
 
   it('lee una revisión confirmada', () => {
@@ -31,6 +101,7 @@ describe('parseFaceReviewItem', () => {
       confirmed: { id: 'u1', name: 'Ana Pérez' },
       reviewedBy: { id: 'admin-1', name: 'Admin' },
       reviewedAt: '2026-12-10T12:00:00.000Z',
+      proposalSeen: true,
     })
   })
 
@@ -52,7 +123,7 @@ describe('parseFaceReviewItem', () => {
       }),
     )
     expect(item?.cameraName).toBeNull()
-    expect(item?.identification).toMatchObject({ matched: null, score: null, margin: null, votes: 0, frames: 0, threshold: null, minMargin: null })
+    expect(item?.identification).toMatchObject({ matched: null, score: null, margin: null, votes: 0, frames: 0, threshold: null, minMargin: null, proposalHidden: false })
   })
 
   it('una persona ilegible queda en null, no descarta la fila', () => {
@@ -86,19 +157,33 @@ describe('parseFaceReviewPage', () => {
       FALLBACK,
     )
     expect(page.items.map((item) => item.passageId)).toEqual(['p1', 'p2'])
-    expect(page).toMatchObject({ total: 40, page: 2, limit: 10 })
+    expect(page).toMatchObject({ total: 40, page: 2, limit: 10, pendingCount: null })
+  })
+
+  it('lee pendingCount (también 0) y lo deja en null si falta o es inválido', () => {
+    expect(parseFaceReviewPage({ items: [], pendingCount: 7 }, FALLBACK).pendingCount).toBe(7)
+    expect(parseFaceReviewPage({ items: [], pendingCount: 0 }, FALLBACK).pendingCount).toBe(0)
+    expect(parseFaceReviewPage({ items: [] }, FALLBACK).pendingCount).toBeNull()
+    expect(parseFaceReviewPage({ items: [], pendingCount: -2 }, FALLBACK).pendingCount).toBeNull()
+    expect(parseFaceReviewPage({ items: [], pendingCount: 'x' }, FALLBACK).pendingCount).toBeNull()
+  })
+
+  it('conserva los pasos ocultos del listado', () => {
+    const page = parseFaceReviewPage({ items: [makeHiddenFaceReviewItemWire(), makeFaceReviewItemWire({ passageId: 'p2' })], total: 2, pendingCount: 2 }, FALLBACK)
+    expect(page.items.map((item) => item.identification.proposalHidden)).toEqual([true, false])
   })
 
   it('una respuesta vacía o rara cae en una página vacía con los valores pedidos', () => {
-    expect(parseFaceReviewPage(null, { page: 3, limit: 50 })).toEqual({ items: [], total: 0, page: 3, limit: 50 })
-    expect(parseFaceReviewPage({ items: 'x', total: 'y', page: 0, limit: -1 }, FALLBACK)).toEqual({ items: [], total: 0, page: 1, limit: 25 })
+    expect(parseFaceReviewPage(null, { page: 3, limit: 50 })).toEqual({ items: [], total: 0, page: 3, limit: 50, pendingCount: null })
+    expect(parseFaceReviewPage({ items: 'x', total: 'y', page: 0, limit: -1 }, FALLBACK)).toEqual({ items: [], total: 0, page: 1, limit: 25, pendingCount: null })
   })
 })
 
 describe('parseFaceReviewMetrics', () => {
   it('lee la respuesta completa', () => {
     const metrics = parseFaceReviewMetrics(makeFaceReviewMetricsWire())
-    expect(metrics?.totals).toEqual({ identifications: 12, reviewed: 10, pending: 2 })
+    expect(metrics?.totals).toEqual({ identifications: 12, reviewed: 10, pending: 2, blindReviewed: 6 })
+    expect(metrics?.blind).toBe(false)
     expect(metrics?.results.correctIdentifications).toBe(4)
     expect(metrics?.results.unidentifiedScores.registered.buckets).toEqual([
       { from: null, to: 0.15, count: 1 },
@@ -120,13 +205,21 @@ describe('parseFaceReviewMetrics', () => {
     expect(metrics).toMatchObject({
       from: '2026-12-01T00:00:00Z',
       to: null,
-      totals: { identifications: 0, reviewed: 0, pending: 0 },
+      blind: false,
+      totals: { identifications: 0, reviewed: 0, pending: 0, blindReviewed: 0 },
       sweepNote: '',
       truncated: false,
       results: { evaluated: 0, missed: 0, unidentifiedScores: { unknown: { total: 0, withoutScore: 0, buckets: [] } } },
     })
     expect(metrics?.results.unidentifiedScores.registered.buckets).toEqual([{ from: 0.1, to: 0.2, count: 0 }])
     expect(metrics?.thresholdSweep).toEqual([{ threshold: 0.4, stillAccepted: 2, stillAcceptedCorrect: 0, stillAcceptedIncorrect: 0, noLongerAccepted: 0, noLongerAcceptedWereCorrect: 0 }])
+  })
+
+  it('repite blind y blindReviewed', () => {
+    const metrics = parseFaceReviewMetrics(makeFaceReviewMetricsWire({ blind: true, totals: { identifications: 12, reviewed: 10, pending: 2, blindReviewed: 4 } }))
+    expect(metrics?.blind).toBe(true)
+    expect(metrics?.totals.blindReviewed).toBe(4)
+    expect(parseFaceReviewMetrics(makeFaceReviewMetricsWire({ blind: 'true' }))?.blind).toBe(false)
   })
 
   it('una respuesta que no es un objeto no es un resultado', () => {
@@ -145,7 +238,10 @@ describe('parseFaceDuplicates', () => {
       pairsTruncated: false,
     })
     expect(duplicates).toEqual({
-      items: [{ a: { id: 'a', name: 'Ana' }, b: { id: 'b', name: 'Beto' }, similarity: 0.7 }, { a: { id: 'c', name: '' }, b: { id: 'd', name: 'D' }, similarity: 0.9 }],
+      items: [
+        { a: { id: 'a', name: 'Ana', unit: null, family: null }, b: { id: 'b', name: 'Beto', unit: null, family: null }, similarity: 0.7 },
+        { a: { id: 'c', name: '', unit: null, family: null }, b: { id: 'd', name: 'D', unit: null, family: null }, similarity: 0.9 },
+      ],
       minSimilarity: 0.55,
       peopleCompared: 12,
       peopleTruncated: true,
@@ -162,5 +258,93 @@ describe('parseFaceDuplicates', () => {
       pairsTruncated: false,
     })
     expect(parseFaceDuplicates('x')).toBeNull()
+  })
+})
+
+describe('parseFaceDuplicates: casa y hogar', () => {
+  it('lee la unidad y la familia de cada cuenta', () => {
+    const duplicates = parseFaceDuplicates({
+      items: [
+        {
+          a: { id: 'a', name: 'Ana', unit: { id: 'u-12', identifier: '12' }, family: { id: 'f-1', name: 'Familia Pérez' } },
+          b: { id: 'b', name: 'Ana P.', unit: { id: 'u-12', identifier: '12' }, family: null },
+          similarity: 0.8,
+        },
+      ],
+    })
+    expect(duplicates?.items[0].a).toEqual({ id: 'a', name: 'Ana', unit: { id: 'u-12', identifier: '12' }, family: { id: 'f-1', name: 'Familia Pérez' } })
+    expect(duplicates?.items[0].b.family).toBeNull()
+  })
+
+  it('una unidad o familia ilegible queda en null sin descartar el par', () => {
+    const duplicates = parseFaceDuplicates({ items: [{ a: { id: 'a', name: 'A', unit: 'x', family: { name: 'sin id' } }, b: { id: 'b', name: 'B' }, similarity: 0.7 }] })
+    expect(duplicates?.items).toHaveLength(1)
+    expect(duplicates?.items[0].a).toMatchObject({ unit: null, family: null })
+  })
+})
+
+describe('parseFaceReviewProposal', () => {
+  it('lee la propuesta completa', () => {
+    expect(parseFaceReviewProposal(makeFaceReviewProposalWire())).toEqual({
+      passageId: 'p1',
+      matched: { id: 'u1', name: 'Ana Pérez' },
+      score: 0.62,
+      margin: 0.21,
+      votes: 5,
+      frames: 7,
+      reason: 'identified',
+      proposalSeenAt: '2026-12-10T11:00:00.000Z',
+    })
+  })
+
+  it('una propuesta sin nadie (matched null) es una propuesta real: no hubo identificación', () => {
+    const proposal = parseFaceReviewProposal(makeFaceReviewProposalWire({ matched: null, score: null, margin: null, reason: 'no_majority', votes: 2, frames: 7 }))
+    expect(proposal).toMatchObject({ matched: null, score: null, reason: 'no_majority', votes: 2, frames: 7 })
+  })
+
+  it('proposalSeenAt null (revisado a ciegas) se respeta; lo ausente queda en null, 0 o unknown', () => {
+    expect(parseFaceReviewProposal(makeFaceReviewProposalWire({ proposalSeenAt: null }))?.proposalSeenAt).toBeNull()
+    expect(parseFaceReviewProposal({ passageId: 'p9' })).toEqual({
+      passageId: 'p9',
+      matched: null,
+      score: null,
+      margin: null,
+      votes: 0,
+      frames: 0,
+      reason: 'unknown',
+      proposalSeenAt: null,
+    })
+  })
+
+  it('sin passageId o sin objeto no es una propuesta', () => {
+    expect(parseFaceReviewProposal(null)).toBeNull()
+    expect(parseFaceReviewProposal('x')).toBeNull()
+    expect(parseFaceReviewProposal({ matched: null })).toBeNull()
+    expect(parseFaceReviewProposal(makeFaceReviewProposalWire({ passageId: '' }))).toBeNull()
+  })
+})
+
+describe('parseFaceReviewPeople', () => {
+  it('lee personas con unidad y familia, y tolera nulos', () => {
+    const people = parseFaceReviewPeople({
+      items: [makeFaceReviewPersonWire(), makeFaceReviewPersonWire({ userId: 'u2', name: 'Beto', unit: null, family: null }), makeFaceReviewPersonWire({ userId: 'u3', unit: undefined })],
+    })
+    expect(people?.items).toEqual([
+      { userId: 'u1', name: 'Ana Pérez', unit: { id: 'unit-12', identifier: '12' }, family: { id: 'fam-1', name: 'Familia Pérez' } },
+      { userId: 'u2', name: 'Beto', unit: null, family: null },
+      { userId: 'u3', name: 'Ana Pérez', unit: null, family: { id: 'fam-1', name: 'Familia Pérez' } },
+    ])
+  })
+
+  it('descarta filas sin userId y una respuesta que no es un objeto no es un resultado', () => {
+    expect(parseFaceReviewPeople({ items: [{ name: 'sin id' }, makeFaceReviewPersonWire()] })?.items).toHaveLength(1)
+    expect(parseFaceReviewPeople({})).toEqual({ items: [] })
+    expect(parseFaceReviewPeople({ items: 'x' })).toEqual({ items: [] })
+    expect(parseFaceReviewPeople(null)).toBeNull()
+    expect(parseFaceReviewPeople([])).toBeNull()
+  })
+
+  it('las constantes del buscador son las del contrato', () => {
+    expect([FACE_REVIEW_PEOPLE_MIN_SEARCH, FACE_REVIEW_PEOPLE_MAX_SEARCH, FACE_REVIEW_PEOPLE_DEFAULT_LIMIT, FACE_REVIEW_PEOPLE_MAX_LIMIT]).toEqual([2, 80, 10, 20])
   })
 })

@@ -13,6 +13,8 @@ const vec = (n: number, seed: number, model = 'm1'): FrontVectorRow => ({
   name: `Persona ${n}`,
   model,
   embedding: unitEmbedding(seed),
+  unit: n === 1 ? { id: 'unit-1', identifier: 'Casa 12' } : null,
+  family: n === 1 ? { id: 'fam-1', name: 'Pérez' } : null,
 });
 
 describe('findDuplicatePairs', () => {
@@ -24,8 +26,13 @@ describe('findDuplicatePairs', () => {
 
     expect(result.items).toHaveLength(1);
     expect(result.items[0]).toMatchObject({
-      a: { id: id(1), name: 'Persona 1' },
-      b: { id: id(2), name: 'Persona 2' },
+      a: {
+        id: id(1),
+        name: 'Persona 1',
+        unit: { id: 'unit-1', identifier: 'Casa 12' },
+        family: { id: 'fam-1', name: 'Pérez' },
+      },
+      b: { id: id(2), name: 'Persona 2', unit: null, family: null },
     });
     expect(result.items[0].similarity).toBeCloseTo(1, 5);
     expect(result.peopleCompared).toBe(3);

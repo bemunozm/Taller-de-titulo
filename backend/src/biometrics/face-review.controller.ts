@@ -3,12 +3,12 @@ import {
   Controller,
   Get,
   Param,
-  ParseUUIDPipe,
   Put,
   Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiBearerAuth,
   ApiBody,
@@ -33,6 +33,7 @@ import {
   ReviewDuplicatesQueryDto,
   ReviewMetricsQueryDto,
   ReviewPassageDto,
+  ReviewPeopleQueryDto,
   ReviewScopeDto,
 } from './dto/face-review.dto';
 import { FaceReviewService } from './face-review.service';
@@ -68,7 +69,7 @@ export class FaceReviewController {
   @ApiOperation({
     summary: 'Pasos con identificación en sombra, para revisar',
     description:
-      'Paginado { items: [{ passageId, cameraId, cameraName, direction, crossedAt, hasFace, hasSnapshot, identification: { matched, score, margin, votes, frames, reason, model, threshold, minMargin, createdAt }, review: { outcome, confirmed, reviewedBy, reviewedAt } | null }], total, page, limit }, del más nuevo al más antiguo. Filtros: reviewed, reason, from, to. Una sola consulta. Requiere "biometrics.review".',
+      'Paginado { items: [{ passageId, cameraId, cameraName, direction, crossedAt, hasFace, hasSnapshot, identification: { matched, score, margin, votes, frames, reason, proposalHidden, model, threshold, minMargin, createdAt }, review: { outcome, confirmed, reviewedBy, reviewedAt, proposalSeen } | null }], total, page, limit, pendingCount }, del más nuevo al más antiguo. Revisión a ciegas: en un paso PENDIENTE cuya propuesta no se ha visto, matched/score/margin/votes/frames/reason van en null y proposalHidden es true (se revela con GET .../passages/:passageId/proposal). Filtros: reviewed, reason (solo con reviewed=true; si no, 400), cameraId, from, to. Requiere "biometrics.review".',
   })
   listPassages(
     @Query() query: ListReviewPassagesQueryDto,
@@ -92,7 +93,7 @@ export class FaceReviewController {
     summary:
       'Métricas de la identificación en sombra sobre los pasos revisados',
     description:
-      'Conteos de identificaciones correctas, incorrectas, falsas, omitidas, desconocidos bien dejados, inutilizables y excluidos, más un barrido de umbral (0,15 a 0,60). Definiciones exactas en docs/modulos/biometria.md. Requiere "biometrics.review".',
+      'Query opcional blind=true: solo cuenta las revisiones hechas a ciegas (proposalSeen = false); responde blind y totals.blindReviewed. Conteos de identificaciones correctas, incorrectas, falsas, omitidas, desconocidos bien dejados, inutilizables y excluidos, más un barrido de umbral (0,15 a 0,60). Definiciones exactas en docs/modulos/biometria.md. Requiere "biometrics.review".',
   })
   metrics(
     @Query() query: ReviewMetricsQueryDto,
@@ -123,7 +124,66 @@ export class FaceReviewController {
     return this.review.duplicates(actor, query);
   }
 
+  @Get('people')
+  @RateLimit('biometrics-review-people')
+  @RequirePermissions(BIOMETRICS_REVIEW_PERMISSION)
+  @Auditable({
+    module: AuditModule.BIOMETRICS,
+    action: AuditAction.READ,
+    entityType: 'FaceIdentification',
+    description:
+      'Búsqueda de personas para confirmar una identificación facial',
+    captureResponse: false,
+    // El término buscado es un nombre: no debe quedar en la bitácora.
+    omitQueryString: true,
+  })
+  @ApiOperation({
+    summary: 'Buscar personas que se pueden confirmar en la revisión',
+    description:
+      'Query: search (2..80 caracteres, nombre o identificador de unidad, sin distinguir mayúsculas ni tildes; con menos de 2 responde items: []), limit (1..20, default 10). Devuelve { items: [{ userId, name, unit: { id, identifier } | null, family: { id, name } | null }] } solo de personas REGISTRADAS (con algún modelo; la validación final es la del PUT, que exige el modelo de la identificación), orden por nombre. Requiere "biometrics.review".',
+  })
+  people(
+    @Query() query: ReviewPeopleQueryDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.review.people(actor, query);
+  }
+
   // Las rutas con parámetro van después de las fijas.
+  @Get('passages/:passageId/proposal')
+  @RateLimit('biometrics-review-proposal')
+  @RequirePermissions(BIOMETRICS_REVIEW_PERMISSION)
+  @Auditable({
+    module: AuditModule.BIOMETRICS,
+    action: AuditAction.READ,
+    entityType: 'FaceIdentification',
+    description: 'Revelación de la propuesta de una identificación facial',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Ver la propuesta del sistema para un paso (revisión a ciegas)',
+    description:
+      'Devuelve { passageId, matched: { id, name } | null, score, margin, votes, frames, reason, proposalSeenAt }. La primera lectura de un paso PENDIENTE fija proposalSeenAt (el paso deja de contar como revisado a ciegas); repetirla devuelve lo mismo sin cambiar nada, y en un paso ya revisado no marca nada. 404 si el paso no tiene identificación en el condominio. La auditoría guarda solo { passageId }, no la identidad propuesta. Requiere "biometrics.review".',
+  })
+  @ApiParam({ name: 'passageId', description: 'ID del paso peatonal' })
+  @ApiNotFoundResponse({ description: 'El paso no tiene identificación' })
+  async proposal(
+    @Param('passageId', ParseUuidLowercasePipe) passageId: string,
+    @Query() scope: ReviewScopeDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const result = await this.review.proposal(
+      actor,
+      passageId,
+      scope?.organizationId,
+    );
+    request.auditEntityId = passageId;
+    request.auditOrganizationId = result.organizationId;
+    request.auditNewValue = { passageId };
+    return result.proposal;
+  }
+
   @Put('passages/:passageId')
   @RateLimit('biometrics-review')
   @RequirePermissions(BIOMETRICS_REVIEW_PERMISSION)
@@ -143,7 +203,7 @@ export class FaceReviewController {
   @ApiBody({ type: ReviewPassageDto })
   @ApiNotFoundResponse({ description: 'El paso no tiene identificación' })
   async reviewPassage(
-    @Param('passageId', ParseUUIDPipe) passageId: string,
+    @Param('passageId', ParseUuidLowercasePipe) passageId: string,
     @Body() dto: ReviewPassageDto,
     @Query() scope: ReviewScopeDto,
     @CurrentActor() actor: TenantActor,

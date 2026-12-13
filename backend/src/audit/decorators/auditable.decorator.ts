@@ -28,6 +28,12 @@ export interface AuditableOptions {
    * propia auditoría por accidente.
    */
   allowSkip?: boolean;
+  /**
+   * Guarda `metadata.endpoint` SIN la query string (solo la ruta). Para lecturas
+   * cuyo término de búsqueda es un dato personal (p. ej. el nombre de una
+   * persona) que no debe quedar en la bitácora.
+   */
+  omitQueryString?: boolean;
 }
 
 export const AUDITABLE_KEY = 'auditable';

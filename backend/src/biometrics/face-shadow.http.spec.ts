@@ -2,6 +2,7 @@
 import {
   type ExecutionContext,
   type INestApplication,
+  NotFoundException,
   UnauthorizedException,
   ValidationPipe,
 } from '@nestjs/common';
@@ -100,6 +101,7 @@ const REVIEW_ITEM = {
     votes: 5,
     frames: 7,
     reason: 'identified',
+    proposalHidden: false,
     model: 'm',
     threshold: 0.4,
     minMargin: 0.05,
@@ -117,7 +119,12 @@ describe('Identificación facial en sombra por HTTP', () => {
   let app: INestApplication<App>;
   let auditLog: jest.Mock;
   let review: Record<
-    'listPassages' | 'reviewPassage' | 'metrics' | 'duplicates',
+    | 'listPassages'
+    | 'reviewPassage'
+    | 'metrics'
+    | 'duplicates'
+    | 'people'
+    | 'proposal',
     jest.Mock
   >;
   let gallery: { getGallery: jest.Mock };
@@ -184,6 +191,21 @@ describe('Identificación facial en sombra por HTTP', () => {
         total: 1,
         page: 1,
         limit: 25,
+        pendingCount: 4,
+      }),
+      people: jest.fn().mockResolvedValue({ items: [] }),
+      proposal: jest.fn().mockResolvedValue({
+        organizationId: ORG_A,
+        proposal: {
+          passageId: PASSAGE,
+          matched: { id: PERSON, name: 'Ana' },
+          score: 0.6,
+          margin: 0.2,
+          votes: 5,
+          frames: 7,
+          reason: 'identified',
+          proposalSeenAt: '2026-12-10T12:05:00.000Z',
+        },
       }),
       reviewPassage: jest.fn().mockResolvedValue({
         item: REVIEW_ITEM,
@@ -296,6 +318,8 @@ describe('Identificación facial en sombra por HTTP', () => {
       ['get', '/biometrics/review/passages', undefined],
       ['get', '/biometrics/review/metrics', undefined],
       ['get', '/biometrics/review/duplicates', undefined],
+      ['get', '/biometrics/review/people?search=ana', undefined],
+      ['get', `/biometrics/review/passages/${PASSAGE}/proposal`, undefined],
       ['put', `/biometrics/review/passages/${PASSAGE}`, { outcome: 'unknown' }],
     ];
 
@@ -345,6 +369,7 @@ describe('Identificación facial en sombra por HTTP', () => {
         total: 1,
         page: 1,
         limit: 25,
+        pendingCount: 4,
       });
       expect(review.listPassages.mock.calls[0][1]).toMatchObject({
         reviewed: false,
@@ -392,6 +417,7 @@ describe('Identificación facial en sombra por HTTP', () => {
         '/biometrics/review/duplicates?minSimilarity=2',
       ],
       ['clave desconocida', '/biometrics/review/passages?foo=1'],
+      ['cameraId no UUID', '/biometrics/review/passages?cameraId=x'],
     ])('400 con %s', async (_n, path) => {
       await as('get', path, 'admin').expect(400);
 
@@ -411,6 +437,158 @@ describe('Identificación facial en sombra por HTTP', () => {
         }),
       );
       expect(JSON.stringify(auditLog.mock.calls)).not.toContain('Ana');
+    });
+  });
+
+  describe('revisión a ciegas y búsqueda de personas', () => {
+    it('cameraId se pasa al servicio', async () => {
+      await as(
+        'get',
+        `/biometrics/review/passages?cameraId=${CAMERA}`,
+        'admin',
+      ).expect(200);
+
+      expect(review.listPassages.mock.calls[0][1]).toMatchObject({
+        cameraId: CAMERA,
+      });
+    });
+
+    it('metrics?blind=true llega como booleano; un valor que no es true/false: 400', async () => {
+      await as('get', '/biometrics/review/metrics?blind=true', 'admin').expect(
+        200,
+      );
+      await as('get', '/biometrics/review/metrics?blind=false', 'admin').expect(
+        200,
+      );
+      await as('get', '/biometrics/review/metrics?blind=si', 'admin').expect(
+        400,
+      );
+
+      expect(
+        review.metrics.mock.calls.map(
+          (c) => (c[1] as { blind: boolean }).blind,
+        ),
+      ).toEqual([true, false]);
+    });
+
+    it('GET people: pasa search (recortado) y limit numérico, con el actor de la sesión', async () => {
+      await as(
+        'get',
+        '/biometrics/review/people?search=%20Ana%20&limit=5',
+        'admin',
+      ).expect(200);
+
+      expect(review.people.mock.calls[0][1]).toMatchObject({
+        search: 'Ana',
+        limit: 5,
+      });
+      expect(
+        (review.people.mock.calls[0][0] as { organizationId: string })
+          .organizationId,
+      ).toBe(ORG_A);
+    });
+
+    it('GET people: el super-administrador pasa organizationId', async () => {
+      await as(
+        'get',
+        `/biometrics/review/people?search=ana&organizationId=${ORG_B}`,
+        'superAdmin',
+      ).expect(200);
+
+      expect(review.people.mock.calls[0][1]).toMatchObject({
+        organizationId: ORG_B,
+      });
+    });
+
+    it.each([
+      ['limit 0', '?search=ana&limit=0'],
+      ['limit 21', '?search=ana&limit=21'],
+      ['limit decimal', '?search=ana&limit=1.5'],
+      ['search de 81 caracteres', `?search=${'a'.repeat(81)}`],
+      ['search repetido', '?search=a&search=b'],
+      ['clave desconocida', '?search=ana&foo=1'],
+      ['organizationId no UUID', '?search=ana&organizationId=x'],
+    ])('GET people: 400 con %s', async (_n, query) => {
+      await as('get', `/biometrics/review/people${query}`, 'admin').expect(400);
+
+      expect(review.people).not.toHaveBeenCalled();
+    });
+
+    it('GET people: la auditoría es READ y NO guarda el término buscado (ni en la ruta)', async () => {
+      await as(
+        'get',
+        '/biometrics/review/people?search=Maria%20Gonzalez',
+        'admin',
+      ).expect(200);
+      await wait();
+
+      expect(auditLog).toHaveBeenCalledTimes(1);
+      const entry = auditLog.mock.calls[0][0] as {
+        action: AuditAction;
+        metadata: { endpoint: string };
+      };
+      expect(entry.action).toBe(AuditAction.READ);
+      expect(entry.metadata.endpoint).toBe('/api/v1/biometrics/review/people');
+      expect(JSON.stringify(entry)).not.toMatch(/Maria|Gonzalez|search/i);
+    });
+
+    it('GET proposal: devuelve la propuesta, audita READ con solo { passageId } y sin la identidad', async () => {
+      const res = await as(
+        'get',
+        `/biometrics/review/passages/${PASSAGE}/proposal`,
+        'admin',
+      ).expect(200);
+      await wait();
+
+      expect(res.body).toEqual({
+        passageId: PASSAGE,
+        matched: { id: PERSON, name: 'Ana' },
+        score: 0.6,
+        margin: 0.2,
+        votes: 5,
+        frames: 7,
+        reason: 'identified',
+        proposalSeenAt: '2026-12-10T12:05:00.000Z',
+      });
+      expect(review.proposal).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'admin-1' }),
+        PASSAGE,
+        undefined,
+      );
+      const entry = auditLog.mock.calls[0][0] as Record<string, unknown>;
+      expect(entry).toMatchObject({
+        module: AuditModule.BIOMETRICS,
+        action: AuditAction.READ,
+        entityType: 'FaceIdentification',
+        entityId: PASSAGE,
+        organizationId: ORG_A,
+        newValue: { passageId: PASSAGE },
+      });
+      expect(JSON.stringify(entry)).not.toContain(PERSON);
+      expect(JSON.stringify(entry)).not.toContain('Ana');
+    });
+
+    it('GET proposal: passageId que no es UUID: 400; paso ajeno (servicio 404): 404', async () => {
+      await as(
+        'get',
+        '/biometrics/review/passages/xyz/proposal',
+        'admin',
+      ).expect(400);
+      review.proposal.mockRejectedValue(new NotFoundException());
+      await as(
+        'get',
+        `/biometrics/review/passages/${PASSAGE}/proposal`,
+        'admin',
+      ).expect(404);
+    });
+
+    it('PUT: el cliente NO puede mandar proposalSeen (400 por propiedad desconocida)', async () => {
+      await as('put', `/biometrics/review/passages/${PASSAGE}`, 'admin', {
+        outcome: 'unknown',
+        proposalSeen: false,
+      }).expect(400);
+
+      expect(review.reviewPassage).not.toHaveBeenCalled();
     });
   });
 

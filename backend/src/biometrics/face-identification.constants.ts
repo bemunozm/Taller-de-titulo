@@ -70,6 +70,12 @@ export const IDENTITY_ROUNDING_TOLERANCE = 1e-4;
  * la respuesta lo dice (`truncated: true`).
  */
 export const MAX_DUPLICATE_PEOPLE = 400;
+/** Búsqueda de personas para confirmar (`GET /biometrics/review/people`). */
+export const REVIEW_PEOPLE_SEARCH_MIN = 2;
+export const REVIEW_PEOPLE_SEARCH_MAX = 80;
+export const REVIEW_PEOPLE_DEFAULT_LIMIT = 10;
+export const REVIEW_PEOPLE_MAX_LIMIT = 20;
+
 /** Pares que devuelve el listado de duplicados (los más parecidos primero). */
 export const MAX_DUPLICATE_PAIRS = 100;
 
