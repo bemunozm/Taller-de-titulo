@@ -2,7 +2,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { CheckIcon, EnvelopeIcon, LockClosedIcon } from '@heroicons/react/24/outline'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
-import { useId, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
 import { useForm } from 'react-hook-form'
 import { toast } from 'react-toastify'
 import { createUser, getFamilyOptions, getUsers, resendActivation, updateUser } from '@/api/UserAPI'
@@ -15,7 +15,7 @@ import { BRAND_BUTTON_FIT, SECONDARY_BUTTON } from '@/components/visits/visitBut
 import { fieldA11y, fieldClasses, fieldErrorId } from '@/components/visits/visitFieldUtils'
 import { formatRUT } from '@/helpers/index'
 import { getApiErrorStatus } from '@/helpers/httpErrors'
-import { getAssignableRoles, includesSuperAdminRole } from '@/helpers/roles'
+import { getAssignableRoles, includesSuperAdminRole, isResidentRoleSelection } from '@/helpers/roles'
 import { type DuplicateUserField, getDuplicateUserFieldsFromError, visibleUserEmail } from '@/helpers/userDisplay'
 import {
   EMPTY_USER_FORM,
@@ -60,6 +60,7 @@ const DUPLICATE_MESSAGE: Record<DuplicateUserField, string> = {
 const EMAIL_LOCKED_HINT = 'Solo el super administrador puede cambiar el correo de otra persona.'
 const OWN_ROLES_HINT = 'No puedes cambiar tus propios roles. Pídeselo a otro administrador.'
 const ROLES_HINT = 'Solo aparecen los roles que tú puedes asignar.'
+const NO_HOUSEHOLD_HINT = 'Sin un hogar asignado, esta persona no verá su casa, sus vehículos ni las invitaciones del asistente.'
 const NEW_ACCOUNT_NOTE = 'La cuenta se crea sin contraseña. La persona la elige desde el correo que le enviamos.'
 
 /**
@@ -117,16 +118,21 @@ interface FieldProps {
   error?: string
   /** Junto al error: "Ver esa cuenta". */
   action?: ReactNode
+  /** Etiqueta corta junto al nombre del campo ("Recomendado"). Fuera del `<label>`: no cambia su nombre accesible. */
+  badge?: string
   className?: string
   children: ReactNode
 }
 
-function Field({ id, label, hint, error, action, className, children }: FieldProps) {
+function Field({ id, label, hint, error, action, badge, className, children }: FieldProps) {
   return (
     <div className={clsx('flex min-w-0 flex-col gap-1.5', className)}>
-      <label htmlFor={id} className="text-[13px] font-semibold text-fg">
-        {label}
-      </label>
+      <div className="flex items-center gap-2">
+        <label htmlFor={id} className="text-[13px] font-semibold text-fg">
+          {label}
+        </label>
+        {badge ? <span className="rounded-full bg-selected px-2 py-0.5 text-[11px] font-semibold text-accent">{badge}</span> : null}
+      </div>
       {children}
       {error ? (
         <div className="flex flex-col items-start gap-1">
@@ -237,6 +243,17 @@ function UserFormBody({ target, exit, savingRef, onSavingChange, onSaved, onView
 
   const condominiums = useCondominiums(chooseCondominium)
 
+  // Residente = sin `condominium.view-all` (mismo criterio que `homePath`). Sin familia no ve su casa ni las invitaciones.
+  const needsHousehold = !familyId && isResidentRoleSelection(roles, roleIds ?? [])
+  const [askNoHousehold, setAskNoHousehold] = useState(false)
+  const promptRef = useRef<HTMLDivElement>(null)
+  const promptVisible = askNoHousehold && !isEditing && needsHousehold
+  useEffect(() => {
+    if (!promptVisible) return
+    promptRef.current?.scrollIntoView?.({ block: 'nearest' })
+    promptRef.current?.focus()
+  }, [promptVisible])
+
   const rememberExisting = async (field: DuplicateUserField, value: string) => {
     try {
       // El servidor guarda el teléfono normalizado (`+569…`): se busca con ese formato, no con el escrito en el campo.
@@ -299,16 +316,38 @@ function UserFormBody({ target, exit, savingRef, onSavingChange, onSaved, onView
     },
   })
 
-  const onValid = (values: UserFormValues) => {
-    // La ref responde al instante; `isPending` llega con el siguiente render, tarde para un doble toque.
-    if (savingRef.current || mutation.isPending) return
+  /** `false` si falta el condominio (el error ya queda en su campo). */
+  const hasRequiredCondominium = (values: UserFormValues) => {
     if (condominiumRequired && !values.organizationId) {
       setError('organizationId', { type: 'required', message: 'Elige el condominio de la cuenta.' })
-      return
+      return false
     }
+    return true
+  }
+
+  const save = (values: UserFormValues) => {
+    // La ref responde al instante; `isPending` llega con el siguiente render, tarde para un doble toque.
+    if (savingRef.current || mutation.isPending) return
+    if (!hasRequiredCondominium(values)) return
     savingRef.current = true
     onSavingChange(true)
     mutation.mutate(editedUser ? { mode: 'edit', values, user: editedUser } : { mode: 'create', values })
+  }
+
+  const onValid = (values: UserFormValues) => {
+    if (savingRef.current || mutation.isPending) return
+    // Solo al crear: un residente sin hogar no ve su casa ni las invitaciones. No se bloquea (hay casos
+    // legítimos), pero se pregunta antes de crear, en el lugar y después de los errores que sí impiden guardar.
+    if (!isEditing && needsHousehold) {
+      if (hasRequiredCondominium(values)) setAskNoHousehold(true)
+      return
+    }
+    save(values)
+  }
+
+  const chooseHousehold = () => {
+    setAskNoHousehold(false)
+    document.getElementById(fieldId('family'))?.focus()
   }
 
   const toggleRole = (id: string) => {
@@ -503,7 +542,13 @@ function UserFormBody({ target, exit, savingRef, onSavingChange, onSaved, onView
             )}
           </fieldset>
 
-          <Field id={fieldId('family')} label="Familia" hint="Opcional. Define en qué casa vive." error={errors.familyId?.message}>
+          <Field
+            id={fieldId('family')}
+            label="Familia"
+            badge={needsHousehold ? 'Recomendado' : undefined}
+            hint={needsHousehold ? NO_HOUSEHOLD_HINT : 'Opcional. Define en qué casa vive.'}
+            error={errors.familyId?.message}
+          >
             <select
               id={fieldId('family')}
               className={fieldClasses(!!errors.familyId)}
@@ -520,6 +565,36 @@ function UserFormBody({ target, exit, savingRef, onSavingChange, onSaved, onView
               ))}
             </select>
           </Field>
+
+          {promptVisible ? (
+            <div
+              ref={promptRef}
+              role="group"
+              tabIndex={-1}
+              aria-labelledby={fieldId('no-household-title')}
+              className="flex flex-col gap-3 rounded-2xl bg-warning/10 p-3.5 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            >
+              <div className="flex flex-col gap-0.5">
+                <p id={fieldId('no-household-title')} className="text-[15px] font-semibold text-fg">
+                  ¿Crear la cuenta sin hogar?
+                </p>
+                <p className="text-sm text-fg-muted">Podrás asignarle uno después desde su ficha.</p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <Button type="button" color="brand" className={clsx(BRAND_BUTTON_FIT, 'sm:flex-1')} disabled={mutation.isPending} onClick={chooseHousehold}>
+                  Elegir hogar
+                </Button>
+                <button
+                  type="button"
+                  className={clsx(SECONDARY_BUTTON, 'sm:flex-1')}
+                  disabled={mutation.isPending}
+                  onClick={() => void handleSubmit(save)()}
+                >
+                  Crear sin hogar
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           {/* Solo al crear: el servidor fija el titular con `isHouseholdHead` y exige que haya familia. */}
           {!isEditing && familyId ? (
