@@ -15,6 +15,7 @@ import {
   buildAccountEnabledEmail,
   buildDataExportedEmail,
   buildEmailChangedPreviousEmail,
+  buildEmailChangeRequestedEmail,
   buildFaceConsentGrantedEmail,
   buildFaceConsentRevokedEmail,
   buildHouseholdRequestNotApprovedEmail,
@@ -93,7 +94,7 @@ export function buildPreviewEmails(
       name: '03b-email-change-confirmation',
       email: buildEmailChangeConfirmationEmail(
         {
-          url: 'https://api.vigilia.example/api/auth/verify-email?token=eyJhbGciOi.payload.firma&callbackURL=https%3A%2F%2Fvigilia.example%2Fauth%2Fconfirm-account',
+          url: 'https://vigilia.example/auth/confirm-email-change?token=Zk3pQ9vX1mT7aB2cD4eF6gH8iJ0kL5nO-qRsTuVwXyZ',
         },
         ctx,
       ),
@@ -116,6 +117,13 @@ export function buildPreviewEmails(
     {
       name: '06a-email-changed-previous',
       email: buildEmailChangedPreviousEmail(
+        { ...when, maskedNewEmail: maskEmailForNotice('mario@gmail.com') },
+        ctx,
+      ),
+    },
+    {
+      name: '06b-email-change-requested',
+      email: buildEmailChangeRequestedEmail(
         { ...when, maskedNewEmail: maskEmailForNotice('mario@gmail.com') },
         ctx,
       ),

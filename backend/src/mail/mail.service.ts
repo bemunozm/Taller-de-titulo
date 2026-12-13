@@ -24,6 +24,7 @@ import {
   buildAccountEnabledEmail,
   buildDataExportedEmail,
   buildEmailChangedPreviousEmail,
+  buildEmailChangeRequestedEmail,
   buildFaceConsentGrantedEmail,
   buildFaceConsentRevokedEmail,
   buildHouseholdRequestNotApprovedEmail,
@@ -150,6 +151,37 @@ export class MailService {
       { email: input.previousEmail, name: input.name },
       (recipient, now) =>
         buildEmailChangedPreviousEmail(
+          {
+            name: recipient.name,
+            occurredAt: now,
+            maskedNewEmail: maskEmailForNotice(input.newEmail),
+          },
+          this.context,
+        ),
+    );
+  }
+
+  /**
+   * Correo 6b: aviso a la dirección ACTUAL de que se PIDIÓ cambiar el correo de
+   * la cuenta (todavía no cambió), con la dirección nueva enmascarada. Solo si
+   * esa dirección estaba confirmada o la cuenta ya estaba activada. Mismo tope
+   * por cuenta que los demás avisos de cambio de correo.
+   */
+  async emailChangeRequested(input: PreviousEmailNotice): Promise<void> {
+    if (!input.previousWasConfirmed || !input.previousEmail) {
+      return;
+    }
+    if (!this.emailChangeLimiter.tryAcquire(`requested:${input.userId}`)) {
+      this.logger.warn(
+        'Correo "account-email-change-requested" no enviado: tope por cuenta',
+      );
+      return;
+    }
+    await this.notice(
+      'account-email-change-requested',
+      { email: input.previousEmail, name: input.name },
+      (recipient, now) =>
+        buildEmailChangeRequestedEmail(
           {
             name: recipient.name,
             occurredAt: now,

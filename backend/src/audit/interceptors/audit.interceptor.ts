@@ -52,6 +52,13 @@ interface AuditedRequest {
    */
   auditEntityId?: string;
   /**
+   * Autor de la operación cuando la ruta es PÚBLICA (sin sesión) pero un token
+   * de un solo uso ya identificó a la cuenta (p. ej. confirmar el cambio de
+   * correo). Lo fija el handler DESPUÉS de validar el token; sin sesión, la
+   * bitácora no sabría de quién es la acción.
+   */
+  auditActorId?: string;
+  /**
    * El handler pide NO registrar esta operación (ni como éxito ni como error):
    * una acción idempotente que no cambió nada o un rechazo esperado y frecuente
    * (p. ej. una foto que el análisis de rostro descarta) que solo sería ruido.
@@ -172,7 +179,7 @@ export class AuditInterceptor implements NestInterceptor {
       await this.auditService.log({
         module: config.module,
         action: config.action,
-        userId: audit.userId,
+        userId: this.actorIdOf(audit),
         organizationId: await this.organizationIdOf(audit),
         entityId:
           request.auditEntityId ?? entityIdOf(response) ?? request.params?.id,
@@ -219,7 +226,7 @@ export class AuditInterceptor implements NestInterceptor {
       await this.auditService.log({
         module: config.module,
         action: config.action,
-        userId: audit.userId,
+        userId: this.actorIdOf(audit),
         organizationId: await this.organizationIdOf(audit),
         entityId: request.auditEntityId ?? request.params?.id,
         entityType: config.entityType,
@@ -265,10 +272,16 @@ export class AuditInterceptor implements NestInterceptor {
     if (context) {
       return context.organizationId;
     }
-    if (!audit.userId) {
+    const actorId = this.actorIdOf(audit);
+    if (!actorId) {
       return null;
     }
-    return this.membershipService.getOrganizationIdForUser(audit.userId);
+    return this.membershipService.getOrganizationIdForUser(actorId);
+  }
+
+  /** Quien hizo la operación: la sesión o, en una ruta pública, el que fijó el handler. */
+  private actorIdOf(audit: AuditRequestContext): string | undefined {
+    return audit.request.auditActorId ?? audit.userId;
   }
 
   /**

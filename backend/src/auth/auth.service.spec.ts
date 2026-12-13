@@ -14,6 +14,8 @@ import { UsersService } from '../users/users.service';
 import { StorageService } from '../storage/storage.service';
 import { MediaService } from '../storage/media.service';
 import { MailService } from '../mail/mail.service';
+import { AccountAttemptsService } from './account-attempts.service';
+import { InMemoryAccountAttempts } from '../test-utils/in-memory-account-attempts';
 import {
   createMockRepository,
   type MockRepository,
@@ -61,6 +63,9 @@ describe('AuthService', () => {
   const findByEmail = jest.fn();
   const findOne = jest.fn();
   const invalidateResetLinks = jest.fn();
+  const clearPendingEmailChange = jest.fn();
+  const findPendingEmailChange = jest.fn();
+  let attempts: InMemoryAccountAttempts;
   let service: AuthService;
   let userRepository: MockRepository<User>;
   const managerQuery = jest.fn();
@@ -77,6 +82,7 @@ describe('AuthService', () => {
   };
 
   beforeEach(async () => {
+    attempts = new InMemoryAccountAttempts();
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AuthService,
@@ -87,8 +93,11 @@ describe('AuthService', () => {
             findOne,
             save: jest.fn(),
             invalidateResetLinks,
+            clearPendingEmailChange,
+            findPendingEmailChange,
           },
         },
+        { provide: AccountAttemptsService, useValue: attempts },
         { provide: StorageService, useValue: {} },
         // Los avisos por correo se prueban en auth.service.mail.spec.ts.
         {
@@ -206,6 +215,39 @@ describe('AuthService', () => {
           'Error al solicitar código de confirmación',
         ),
       );
+    });
+  });
+
+  describe('getUser: cambio de correo pendiente', () => {
+    it('sin cambio pendiente no agrega claves (ni null)', async () => {
+      findOne.mockResolvedValue({ ...mockUser });
+      findPendingEmailChange.mockResolvedValue(null);
+
+      const user = await service.getUser('1');
+
+      expect(user).not.toHaveProperty('pendingEmail');
+      expect(user).not.toHaveProperty('pendingEmailExpiresAt');
+      expect(user.email).toBe('test@example.com');
+    });
+
+    it('con cambio pendiente: la dirección nueva ENMASCARADA y el vencimiento ISO; nunca la dirección completa ni el token', async () => {
+      findOne.mockResolvedValue({ ...mockUser });
+      findPendingEmailChange.mockResolvedValue({
+        newEmail: 'nuevo.correo@example.com',
+        expiresAt: new Date('2026-12-13T13:00:00.000Z'),
+      });
+
+      const user = await service.getUser('1');
+
+      expect(user).toEqual(
+        expect.objectContaining({
+          pendingEmail: 'n•••@e•••.com',
+          pendingEmailExpiresAt: '2026-12-13T13:00:00.000Z',
+          // La cuenta sigue usando la dirección anterior.
+          email: 'test@example.com',
+        }),
+      );
+      expect(JSON.stringify(user)).not.toContain('nuevo.correo');
     });
   });
 
@@ -513,7 +555,7 @@ describe('AuthService', () => {
       betterAuth.api.verifyPassword.mockResolvedValue({ status: true });
 
       await expect(
-        service.checkPassword({ password: 'secreta-123' }, headers),
+        service.checkPassword({ password: 'secreta-123' }, headers, 'u-1'),
       ).resolves.toBe('Password Correcto');
       expect(betterAuth.api.verifyPassword).toHaveBeenCalledWith({
         body: { password: 'secreta-123' },
@@ -527,7 +569,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.checkPassword({ password: 'otra-123' }, headers),
+        service.checkPassword({ password: 'otra-123' }, headers, 'u-1'),
       ).rejects.toThrow(new BadRequestException('Password Incorrecto'));
     });
 
@@ -537,7 +579,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.checkPassword({ password: 'secreta-123' }, headers),
+        service.checkPassword({ password: 'secreta-123' }, headers, 'u-1'),
       ).rejects.toThrow(UnauthorizedException);
     });
 
@@ -545,8 +587,104 @@ describe('AuthService', () => {
       betterAuth.api.verifyPassword.mockRejectedValue(new Error('boom'));
 
       await expect(
-        service.checkPassword({ password: 'secreta-123' }, headers),
+        service.checkPassword({ password: 'secreta-123' }, headers, 'u-1'),
       ).rejects.toThrow(InternalServerErrorException);
+    });
+  });
+
+  describe('contador compartido de contraseñas incorrectas (update-password y check-password)', () => {
+    const headers = new Headers({ cookie: 'better-auth.session_token=abc' });
+    const WRONG = { current_password: 'mal-123', password: 'nueva-12345' };
+    const WINDOW_MS = 15 * 60 * 1000;
+
+    function wrongEverywhere(): void {
+      betterAuth.api.verifyPassword.mockRejectedValue(
+        betterAuthError('BAD_REQUEST', 'INVALID_PASSWORD'),
+      );
+      betterAuth.api.changePassword.mockRejectedValue(
+        betterAuthError('BAD_REQUEST', 'INVALID_PASSWORD'),
+      );
+    }
+
+    it('5 fallos repartidos entre las DOS rutas bloquean ambas con 429 sin llegar a better-auth', async () => {
+      wrongEverywhere();
+      for (let i = 0; i < 3; i += 1) {
+        await expect(
+          service.updateCurrentUserPassword(WRONG, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      for (let i = 0; i < 2; i += 1) {
+        await expect(
+          service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      betterAuth.api.verifyPassword.mockClear();
+      betterAuth.api.changePassword.mockClear();
+
+      await expect(
+        service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+      ).rejects.toMatchObject({ status: 429 });
+      await expect(
+        service.updateCurrentUserPassword(WRONG, headers, 'u-1'),
+      ).rejects.toMatchObject({ status: 429 });
+      expect(betterAuth.api.verifyPassword).not.toHaveBeenCalled();
+      expect(betterAuth.api.changePassword).not.toHaveBeenCalled();
+    });
+
+    it('un acierto NO borra los fallos previos ni gasta cupo; con 5 fallos hasta la contraseña correcta recibe 429', async () => {
+      wrongEverywhere();
+      for (let i = 0; i < 4; i += 1) {
+        await expect(
+          service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      betterAuth.api.verifyPassword.mockResolvedValue({ status: true });
+      await expect(
+        service.checkPassword({ password: 'bien-123' }, headers, 'u-1'),
+      ).resolves.toBe('Password Correcto');
+      expect(attempts.count('u-1', 'wrong-password', WINDOW_MS)).toBe(4);
+
+      betterAuth.api.verifyPassword.mockRejectedValue(
+        betterAuthError('BAD_REQUEST', 'INVALID_PASSWORD'),
+      );
+      await expect(
+        service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      betterAuth.api.verifyPassword.mockResolvedValue({ status: true });
+      await expect(
+        service.checkPassword({ password: 'bien-123' }, headers, 'u-1'),
+      ).rejects.toMatchObject({ status: 429 });
+    });
+
+    it('un error nuestro (500) o un 401 no cuentan como fallo de la persona', async () => {
+      betterAuth.api.verifyPassword.mockRejectedValue(new Error('boom'));
+      for (let i = 0; i < 6; i += 1) {
+        await expect(
+          service.checkPassword({ password: 'x-12345' }, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(InternalServerErrorException);
+      }
+      expect(attempts.count('u-1', 'wrong-password', WINDOW_MS)).toBe(0);
+    });
+
+    it('cambiar la contraseña con éxito no deja cupo gastado', async () => {
+      betterAuth.api.changePassword.mockResolvedValue({
+        headers: new Headers(),
+        response: {},
+      });
+      await service.updateCurrentUserPassword(WRONG, headers, 'u-1');
+      expect(attempts.count('u-1', 'wrong-password', WINDOW_MS)).toBe(0);
+    });
+
+    it('el contador es por cuenta: otra cuenta no queda bloqueada', async () => {
+      wrongEverywhere();
+      for (let i = 0; i < 5; i += 1) {
+        await expect(
+          service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      await expect(
+        service.checkPassword({ password: 'mal-123' }, headers, 'u-2'),
+      ).rejects.toBeInstanceOf(BadRequestException);
     });
   });
 

@@ -7,7 +7,8 @@ import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { PERMISSIONS_KEY } from '../auth/decorators/permissions.decorator';
 import { GUARDS_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
-import { ParseUUIDPipe } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
+
 import { classMetadata, handlerMetadata } from '../test-utils/handler-metadata';
 import { UpdateGuardianZonesDto } from './dto/update-guardian-zones.dto';
 import { UpdateLprSettingsDto } from './dto/lpr-settings.dto';
@@ -78,7 +79,7 @@ describe('CamerasController', () => {
         method,
       ) as Record<string, { data?: string; pipes?: unknown[] }>;
       const idArg = Object.values(args).find((arg) => arg.data === 'id');
-      expect(idArg?.pipes).toEqual([ParseUUIDPipe]);
+      expect(idArg?.pipes).toEqual([ParseUuidLowercasePipe]);
     },
   );
 
@@ -102,7 +103,7 @@ describe('CamerasController', () => {
 
     it('valida el id con ParseUUIDPipe', () => {
       const idArg = routeArgs().find((arg) => arg.data === 'id');
-      expect(idArg?.pipes).toEqual([ParseUUIDPipe]);
+      expect(idArg?.pipes).toEqual([ParseUuidLowercasePipe]);
     });
 
     it('recibe el body completo tipado con UpdateGuardianZonesDto (lo valida la ValidationPipe global)', () => {
@@ -169,7 +170,7 @@ describe('CamerasController', () => {
         'updateGuardianFace',
       ) as Record<string, { index: number; data?: string; pipes?: unknown[] }>;
       const idArg = Object.values(args).find((arg) => arg.data === 'id');
-      expect(idArg?.pipes).toEqual([ParseUUIDPipe]);
+      expect(idArg?.pipes).toEqual([ParseUuidLowercasePipe]);
       const paramTypes = Reflect.getMetadata(
         'design:paramtypes',
         CamerasController.prototype,
@@ -233,7 +234,7 @@ describe('CamerasController', () => {
         'updateGuardianPassageLine',
       ) as Record<string, { index: number; data?: string; pipes?: unknown[] }>;
       const idArg = Object.values(args).find((arg) => arg.data === 'id');
-      expect(idArg?.pipes).toEqual([ParseUUIDPipe]);
+      expect(idArg?.pipes).toEqual([ParseUuidLowercasePipe]);
       const paramTypes = Reflect.getMetadata(
         'design:paramtypes',
         CamerasController.prototype,
@@ -326,7 +327,7 @@ describe('CamerasController', () => {
         'updateLprSettings',
       ) as Record<string, { index: number; data?: string; pipes?: unknown[] }>;
       const idArg = Object.values(args).find((arg) => arg.data === 'id');
-      expect(idArg?.pipes).toEqual([ParseUUIDPipe]);
+      expect(idArg?.pipes).toEqual([ParseUuidLowercasePipe]);
       const paramTypes = Reflect.getMetadata(
         'design:paramtypes',
         CamerasController.prototype,

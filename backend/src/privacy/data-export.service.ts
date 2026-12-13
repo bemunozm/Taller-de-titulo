@@ -8,7 +8,7 @@ import { Visit } from '../visits/entities/visit.entity';
 import { requiredString, rowsOf } from './sql-rows';
 
 /** Versión del formato del archivo (cambia si cambia la forma). */
-export const DATA_EXPORT_FORMAT_VERSION = 6;
+export const DATA_EXPORT_FORMAT_VERSION = 7;
 
 /**
  * Archivo que entrega `GET /auth/me/data-export` (Fase 4 · P7.R, Ley 21.719
@@ -28,6 +28,19 @@ export interface PersonalDataExport {
   notifications: ExportedNotification[];
   /** Consentimiento biométrico y poses del rostro registradas (sin vectores ni imágenes). */
   biometrics: ExportedBiometrics;
+  /** Cambio de correo propio que espera confirmación (formatVersion 7); null si no hay uno vigente. */
+  pendingEmailChange: ExportedPendingEmailChange | null;
+}
+
+/**
+ * Cambio de correo pendiente y vigente del titular. La dirección nueva va
+ * COMPLETA (es dato de la propia persona, que la escribió); nunca el token ni
+ * su hash.
+ */
+export interface ExportedPendingEmailChange {
+  newEmail: string;
+  requestedAt: string;
+  expiresAt: string;
 }
 
 /**
@@ -221,6 +234,7 @@ export class DataExportService {
       invitations,
       notifications,
       biometrics,
+      pendingEmailChange,
     ] = await Promise.all([
       this.findCondominium(userId),
       this.findVehicles(userId),
@@ -228,6 +242,7 @@ export class DataExportService {
       this.findHouseholdInvitations(userId),
       this.findNotifications(userId),
       this.findBiometrics(userId),
+      this.findPendingEmailChange(userId),
     ]);
     return {
       formatVersion: DATA_EXPORT_FORMAT_VERSION,
@@ -239,6 +254,29 @@ export class DataExportService {
       householdInvitations: invitations,
       notifications,
       biometrics,
+      pendingEmailChange,
+    };
+  }
+
+  /** Cambio de correo pendiente y NO vencido; lista blanca de columnas (sin tokenHash). */
+  private async findPendingEmailChange(
+    userId: string,
+  ): Promise<ExportedPendingEmailChange | null> {
+    const [row] = rowsOf(
+      await this.dataSource.query(
+        `SELECT "newEmail", "createdAt", "expiresAt"
+           FROM "pending_email_changes"
+          WHERE "userId" = $1 AND "expiresAt" > now()`,
+        [userId],
+      ),
+    );
+    if (!row) {
+      return null;
+    }
+    return {
+      newEmail: requiredString(row.newEmail, 'newEmail'),
+      requestedAt: isoRequired(row.createdAt as Date),
+      expiresAt: isoRequired(row.expiresAt as Date),
     };
   }
 

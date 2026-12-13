@@ -193,6 +193,7 @@ export function buildEmailChangeConfirmationEmail(
       heading: 'Confirma este correo',
       paragraphs: [
         'Alguien indicó esta dirección como el correo de una cuenta de Vigilia. Si fuiste tú, confírmala con el botón.',
+        'Confirmar asocia esta dirección a una cuenta de Vigilia. Si no pediste este cambio, no confirmes: no pasará nada.',
       ],
       action: { label: 'Confirmar este correo', url: params.url },
       afterAction: [

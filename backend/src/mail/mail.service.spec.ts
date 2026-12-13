@@ -239,6 +239,78 @@ describe('MailService', () => {
     });
   });
 
+  describe('cambio de correo propio: aviso a la dirección ACTUAL de que se PIDIÓ el cambio', () => {
+    const asked = {
+      userId: 'u-1',
+      previousEmail: 'actual@example.com',
+      newEmail: 'nuevo@gmail.com',
+      name: 'Ana Rojas',
+    };
+
+    it('va a la dirección actual con la nueva enmascarada (usuario y dominio) y el enlace para restablecer la contraseña, que SÍ sirve', async () => {
+      await service.emailChangeRequested({
+        ...asked,
+        previousWasConfirmed: true,
+      });
+
+      expect(sent()).toHaveLength(1);
+      const mail = sent()[0];
+      expect(mail.to).toBe('actual@example.com');
+      expect(mail.subject).toBe('Se pidió cambiar el correo de tu cuenta');
+      expect(mail.html).toContain('n•••@g•••.com');
+      expect(mail.html).not.toContain('nuevo');
+      expect(mail.html).not.toContain('gmail');
+      expect(mail.text).toContain(
+        'Si no fuiste tú, cambia tu contraseña ahora',
+      );
+      expect(mail.text).toContain(
+        'Tu correo no cambia hasta que se abra el enlace',
+      );
+      expect(mail.text).toContain('vence en 1 hora');
+      expect(mail.html).toContain(
+        'href="https://vigilia.example/auth/forgot-password"',
+      );
+      // Habla con la persona dueña de la cuenta: lleva su nombre.
+      expect(mail.text).toContain('Ana Rojas');
+    });
+
+    it('no se envía si la dirección actual nunca estuvo confirmada ni la cuenta activada', async () => {
+      await service.emailChangeRequested({
+        ...asked,
+        previousWasConfirmed: false,
+      });
+
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('tiene su propio contador por cuenta: no se come el del aviso "El correo de tu cuenta cambió"', async () => {
+      for (let i = 0; i < 6; i++) {
+        await service.emailChangeRequested({
+          ...asked,
+          previousWasConfirmed: true,
+        });
+      }
+      await service.emailChangedPrevious({
+        ...asked,
+        previousWasConfirmed: true,
+      });
+
+      // 5 de "se pidió" (el 6.º cae en el tope) + 1 de "cambió".
+      expect(send).toHaveBeenCalledTimes(6);
+      expect(logs.join('\n')).toContain(
+        'Correo "account-email-change-requested" no enviado: tope por cuenta',
+      );
+    });
+
+    it('un SMTP caído no llega al flujo', async () => {
+      send.mockRejectedValue(new Error('SMTP down'));
+
+      await expect(
+        service.emailChangeRequested({ ...asked, previousWasConfirmed: true }),
+      ).resolves.toBeUndefined();
+    });
+  });
+
   describe('cambio de correo propio: confirmación NEUTRA a la dirección nueva', () => {
     it('sin el nombre ni ningún texto del usuario, con el enlace de verificación', async () => {
       await service.emailChangeConfirmation({

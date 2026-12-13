@@ -270,6 +270,7 @@ export class RetentionService {
       setBased('systemLogs'),
       setBased('authSessions'),
       setBased('authVerifications'),
+      setBased('pendingEmailChanges'),
       setBased('authRateLimits'),
     ];
   }

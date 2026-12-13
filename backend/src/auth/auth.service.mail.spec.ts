@@ -2,19 +2,27 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { getDataSourceToken, getRepositoryToken } from '@nestjs/typeorm';
 import { AuthService as BetterAuthService } from '@thallesp/nestjs-better-auth';
-import { Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  InternalServerErrorException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { APIError as BetterAuthAPIError } from 'better-auth/api';
 import { AuthService } from './auth.service';
 import { UsersService } from '../users/users.service';
 import { StorageService } from '../storage/storage.service';
 import { MediaService } from '../storage/media.service';
 import { MailService } from '../mail/mail.service';
+import { AccountAttemptsService } from './account-attempts.service';
+import { InMemoryAccountAttempts } from '../test-utils/in-memory-account-attempts';
 import type { MailSender, OutgoingMail } from '../mail/mail.types';
 import {
   createMockRepository,
   type MockRepository,
 } from '../test-utils/mock-repository';
 import { User } from '../users/entities/user.entity';
+import { OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE } from './email-change.constants';
 
 /**
  * Avisos por correo de AuthService: se envían DESPUÉS de la operación, no se
@@ -34,7 +42,7 @@ describe('AuthService · avisos por correo', () => {
   const findOne = jest.fn();
   const save = jest.fn();
   const purgePendingResetTokens = jest.fn();
-  const notifyEmailChanged = jest.fn().mockResolvedValue(undefined);
+  const clearPendingEmailChange = jest.fn().mockResolvedValue(undefined);
   const findByEmail = jest.fn();
   const managerQuery = jest.fn();
   const send = jest.fn<Promise<void>, [OutgoingMail]>();
@@ -62,13 +70,17 @@ describe('AuthService · avisos por correo', () => {
             findOne,
             save,
             purgePendingResetTokens,
-            notifyEmailChanged,
+            clearPendingEmailChange,
             findByEmail,
           },
         },
         { provide: StorageService, useValue: {} },
         { provide: MediaService, useValue: {} },
         { provide: ConfigService, useValue: config },
+        {
+          provide: AccountAttemptsService,
+          useValue: new InMemoryAccountAttempts(),
+        },
         { provide: BetterAuthService, useValue: betterAuth },
         {
           provide: getRepositoryToken(User),
@@ -127,6 +139,25 @@ describe('AuthService · avisos por correo', () => {
       expect(
         betterAuth.api.resetPassword.mock.invocationCallOrder[0],
       ).toBeLessThan(send.mock.invocationCallOrder[0]);
+    });
+
+    it('restablecer la contraseña CANCELA el cambio de correo pendiente de la cuenta', async () => {
+      arrange(true);
+
+      await service.updatePasswordWithToken(dto);
+
+      expect(clearPendingEmailChange).toHaveBeenCalledWith('u-1');
+    });
+
+    it('si restablecer falla, el cambio de correo pendiente se conserva', async () => {
+      arrange(true);
+      betterAuth.api.resetPassword.mockRejectedValue(
+        new BetterAuthAPIError('BAD_REQUEST'),
+      );
+
+      await expect(service.updatePasswordWithToken(dto)).rejects.toThrow();
+
+      expect(clearPendingEmailChange).not.toHaveBeenCalled();
     });
 
     it('activar una cuenta nueva (primera contraseña) no manda el aviso de cambio', async () => {
@@ -192,7 +223,18 @@ describe('AuthService · avisos por correo', () => {
       ]);
     });
 
-    it('si el cambio falla (contraseña actual incorrecta) no se envía nada', async () => {
+    it('cambiar la contraseña CANCELA el cambio de correo pendiente de la cuenta', async () => {
+      betterAuth.api.changePassword.mockResolvedValue({
+        headers: new Headers(),
+        response: {},
+      });
+
+      await service.updateCurrentUserPassword(dto, headers, 'u-1');
+
+      expect(clearPendingEmailChange).toHaveBeenCalledWith('u-1');
+    });
+
+    it('si el cambio falla (contraseña actual incorrecta) no se envía nada ni se cancela el cambio de correo', async () => {
       betterAuth.api.changePassword.mockRejectedValue(
         new BetterAuthAPIError('BAD_REQUEST', {
           code: 'INVALID_PASSWORD',
@@ -206,6 +248,7 @@ describe('AuthService · avisos por correo', () => {
       await flush();
 
       expect(send).not.toHaveBeenCalled();
+      expect(clearPendingEmailChange).not.toHaveBeenCalled();
     });
 
     it('un SMTP caído no hace fallar el cambio de contraseña', async () => {
@@ -226,7 +269,7 @@ describe('AuthService · avisos por correo', () => {
     });
   });
 
-  describe('updateProfile (cambio del correo propio)', () => {
+  describe('updateProfile: el correo propio ya NO se cambia por acá', () => {
     function arrangeUser(extra: Partial<User> = {}): User {
       const user = {
         id: 'u-1',
@@ -237,84 +280,83 @@ describe('AuthService · avisos por correo', () => {
         ...extra,
       } as User;
       findOne.mockResolvedValue(user);
-      findByEmail.mockResolvedValue(null);
       return user;
     }
 
-    it('delega los correos (aviso al anterior y confirmación neutra al nuevo) DESPUÉS de guardar, como cambio propio', async () => {
+    it('un correo distinto del actual responde 400 con el mensaje claro y no guarda NADA ni envía correos', async () => {
       arrangeUser();
 
-      await service.updateProfile('u-1', { email: 'Nuevo@Example.com' });
-      await flush();
-
-      expect(notifyEmailChanged).toHaveBeenCalledTimes(1);
-      expect(notifyEmailChanged).toHaveBeenCalledWith({
-        userId: 'u-1',
-        previousEmail: 'viejo@example.com',
-        newEmail: 'nuevo@example.com',
-        name: 'Ana Rojas',
-        previousWasConfirmed: true,
-        by: 'self',
+      const attempt = service.updateProfile('u-1', {
+        name: 'Otro nombre',
+        email: 'Nuevo@Example.com',
       });
-      expect(save.mock.invocationCallOrder[0]).toBeLessThan(
-        notifyEmailChanged.mock.invocationCallOrder[0],
+
+      await expect(attempt).rejects.toBeInstanceOf(BadRequestException);
+      await expect(attempt).rejects.toThrow(
+        OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE,
       );
-      // El perfil NO desmarca la verificación (ver docs/modulos/correos.md).
-      expect(save).toHaveBeenCalledWith(
-        expect.objectContaining({ emailVerified: true }),
-      );
-    });
-
-    it('la dirección anterior cuenta como confirmada si la cuenta tiene activatedAt aunque emailVerified sea false', async () => {
-      arrangeUser({ emailVerified: false, activatedAt: new Date() });
-
-      await service.updateProfile('u-1', { email: 'nuevo@example.com' });
-
-      expect(notifyEmailChanged).toHaveBeenCalledWith(
-        expect.objectContaining({ previousWasConfirmed: true }),
-      );
-    });
-
-    it('una cuenta sin confirmar ni activar: previousWasConfirmed es false', async () => {
-      arrangeUser({ emailVerified: false, activatedAt: null });
-
-      await service.updateProfile('u-1', { email: 'nuevo@example.com' });
-
-      expect(notifyEmailChanged).toHaveBeenCalledWith(
-        expect.objectContaining({ previousWasConfirmed: false }),
-      );
-    });
-
-    it('si no cambia el correo (solo el nombre, o el mismo en otra capitalización) no se envía nada', async () => {
-      arrangeUser();
-
-      await service.updateProfile('u-1', { name: 'Ana María' });
-      await service.updateProfile('u-1', { email: 'VIEJO@example.com' });
       await flush();
-
-      expect(notifyEmailChanged).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(clearPendingEmailChange).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
     });
 
-    it('si guardar falla, no se envía nada', async () => {
+    it('ya no revela si la dirección tiene cuenta: no consulta findByEmail ni responde 409', async () => {
+      arrangeUser();
+      findByEmail.mockResolvedValue({ id: 'otra-cuenta' });
+
+      await expect(
+        service.updateProfile('u-1', { email: 'ocupado@example.com' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(findByEmail).not.toHaveBeenCalled();
+    });
+
+    it('el mismo correo (otra capitalización o espacios) y los demás campos se guardan como siempre', async () => {
+      const user = arrangeUser();
+
+      await expect(
+        service.updateProfile('u-1', {
+          name: 'Ana María',
+          email: ' VIEJO@example.com ',
+          phone: '+56911112222',
+          age: 31,
+        }),
+      ).resolves.toBe('Perfil actualizado correctamente');
+      await flush();
+
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(user).toEqual(
+        expect.objectContaining({
+          name: 'Ana María',
+          phone: '+56911112222',
+          age: 31,
+          email: 'viejo@example.com',
+          emailVerified: true,
+        }),
+      );
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('solo el nombre: se guarda y no se toca el correo', async () => {
+      const user = arrangeUser();
+
+      await service.updateProfile('u-1', { name: 'Ana María' });
+
+      expect(save).toHaveBeenCalledWith(user);
+      expect(user.email).toBe('viejo@example.com');
+    });
+
+    it('si guardar falla, 500 y sin correos', async () => {
       arrangeUser();
       save.mockRejectedValueOnce(new Error('db down'));
 
       await expect(
-        service.updateProfile('u-1', { email: 'nuevo@example.com' }),
-      ).rejects.toThrow();
+        service.updateProfile('u-1', { name: 'Nuevo' }),
+      ).rejects.toBeInstanceOf(InternalServerErrorException);
       await flush();
 
-      expect(notifyEmailChanged).not.toHaveBeenCalled();
-    });
-
-    it('el cambio no espera a los correos', async () => {
-      arrangeUser();
-      notifyEmailChanged.mockReturnValue(new Promise(() => undefined));
-
-      await expect(
-        service.updateProfile('u-1', { email: 'nuevo@example.com' }),
-      ).resolves.toBe('Perfil actualizado correctamente');
+      expect(send).not.toHaveBeenCalled();
     });
   });
 

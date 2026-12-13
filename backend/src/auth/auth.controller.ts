@@ -6,7 +6,6 @@ import {
   HttpCode,
   HttpStatus,
   Param,
-  ParseUUIDPipe,
   Post,
   Req,
   Request,
@@ -15,6 +14,7 @@ import {
   UseInterceptors,
   UploadedFile,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import type {
   Request as ExpressRequest,
   Response as ExpressResponse,
@@ -46,6 +46,14 @@ import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { ValidateTokenDto } from './dto/validate-token.dto';
 import { UpdatePasswordWithTokenDto } from './dto/update-password-with-token.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
+import { RequestEmailChangeDto } from './dto/request-email-change.dto';
+import { ConfirmEmailChangeDto } from './dto/confirm-email-change.dto';
+import {
+  EmailChangeService,
+  type CancelledEmailChange,
+  type ConfirmedEmailChange,
+  type RequestedEmailChange,
+} from './email-change.service';
 import { UpdateCurrentUserPasswordDto } from './dto/update-current-user-password.dto';
 import { CheckPasswordDto } from './dto/check-password.dto';
 import { CreateServiceApiKeyDto } from './dto/create-service-api-key.dto';
@@ -72,6 +80,7 @@ export class AuthController {
     private readonly authService: AuthService,
     private readonly dataExportService: DataExportService,
     private readonly mailService: MailService,
+    private readonly emailChangeService: EmailChangeService,
   ) {}
 
   @Post('confirm-account')
@@ -390,7 +399,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Actualizar perfil del usuario',
     description:
-      'Permite al usuario actualizar su información de perfil (nombre, correo, teléfono, edad). Límite: 20 por hora por usuario (cambiar el correo dispara correos a dos direcciones).',
+      'Permite al usuario actualizar su nombre, teléfono y edad. El correo NO se cambia por acá: un `email` distinto del actual responde 400 (el mismo que el actual se acepta y no hace nada); el cambio del correo propio es POST /auth/email-change. Límite: 20 por hora por usuario.',
   })
   @ApiResponse({
     status: 200,
@@ -403,6 +412,10 @@ export class AuthController {
   @ApiUnauthorizedResponse({
     description: 'Token inválido o expirado',
   })
+  @ApiBadRequestResponse({
+    description:
+      'El correo enviado es distinto del actual (usa POST /auth/email-change) o algún campo no es válido',
+  })
   @ApiResponse({ status: 429, description: 'Demasiadas solicitudes' })
   @ApiBody({ type: UpdateProfileDto })
   updateProfile(
@@ -410,6 +423,191 @@ export class AuthController {
     @Body() updateProfileDto: UpdateProfileDto,
   ) {
     return this.authService.updateProfile(req.user.id, updateProfileDto);
+  }
+
+  /**
+   * Cambio del correo PROPIO (contrato: contracts/account-email-change.json).
+   * Pedir exige la contraseña actual; el correo de la cuenta NO cambia hasta que
+   * se abra el enlace enviado a la dirección nueva. Mismo límite de intentos que
+   * cambiar la contraseña (`auth-password`).
+   */
+  @Post('email-change')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit('auth-password')
+  @UseGuards(AuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @Auditable({
+    module: AuditModule.AUTH,
+    action: AuditAction.EMAIL_CHANGE_REQUEST,
+    entityType: 'User',
+    description: 'Usuario pidió cambiar su correo',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Pedir el cambio del correo propio',
+    description:
+      'Exige la contraseña actual. NO cambia el correo: guarda un cambio pendiente (reemplaza al anterior) y envía un enlace de confirmación (válido 1 hora, de un solo uso) a la dirección nueva y un aviso a la actual. Responde lo mismo exista o no otra cuenta con esa dirección. Máximo 3 pedidos por hora por cuenta (contados en la base: sobreviven a reinicios y valen para todas las instancias). Las contraseñas incorrectas de la cuenta se cuentan en un único contador compartido con POST /auth/update-password y POST /auth/check-password: a la 5.a en 15 minutos las tres rutas responden 429 hasta que pase la ventana (un acierto no borra los fallos previos). Además cada ruta conserva su límite propio por usuario (5 por 15 minutos).',
+  })
+  @ApiBody({ type: RequestEmailChangeDto })
+  @ApiResponse({
+    status: 200,
+    description: 'Cambio pendiente de confirmar',
+    schema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string' },
+        pendingEmail: { type: 'string', example: 'n•••@e•••.com' },
+        pendingEmailExpiresAt: { type: 'string', format: 'date-time' },
+      },
+    },
+  })
+  @ApiBadRequestResponse({
+    description:
+      'Contraseña incorrecta, cuenta sin contraseña, dirección igual a la actual o formato inválido',
+  })
+  @ApiUnauthorizedResponse({ description: 'Sin sesión' })
+  @ApiResponse({ status: 429, description: 'Demasiadas solicitudes' })
+  async requestEmailChange(
+    @Req() req: AuthenticatedRequest & AuditCaptureRequest,
+    @Body() dto: RequestEmailChangeDto,
+  ): Promise<RequestedEmailChange> {
+    req.auditEntityId = req.user.id;
+    const result = await this.emailChangeService.requestChange(
+      req.user.id,
+      dto,
+      buildBetterAuthHeaders(req),
+    );
+    // Solo la dirección enmascarada y el vencimiento: nunca la dirección completa.
+    req.auditNewValue = {
+      pendingEmail: result.pendingEmail,
+      pendingEmailExpiresAt: result.pendingEmailExpiresAt,
+    };
+    return result;
+  }
+
+  @Get('email-change')
+  @RateLimit('auth-email-change-pending')
+  @UseGuards(AuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Ver el cambio de correo pendiente',
+    description:
+      'Devuelve la dirección nueva enmascarada y el vencimiento del cambio pendiente de la cuenta, o ambos en null. Nunca devuelve el token. Un cambio vencido cuenta como inexistente.',
+  })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      type: 'object',
+      properties: {
+        pendingEmail: { type: 'string', nullable: true },
+        pendingEmailExpiresAt: {
+          type: 'string',
+          format: 'date-time',
+          nullable: true,
+        },
+      },
+    },
+  })
+  @ApiUnauthorizedResponse({ description: 'Sin sesión' })
+  async getPendingEmailChange(@Req() req: AuthenticatedRequest): Promise<{
+    pendingEmail: string | null;
+    pendingEmailExpiresAt: string | null;
+  }> {
+    const pending = await this.emailChangeService.findPending(req.user.id);
+    return {
+      pendingEmail: pending?.pendingEmail ?? null,
+      pendingEmailExpiresAt: pending?.pendingEmailExpiresAt ?? null,
+    };
+  }
+
+  @Delete('email-change')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit('auth-email-change-pending')
+  @UseGuards(AuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @Auditable({
+    module: AuditModule.AUTH,
+    action: AuditAction.EMAIL_CHANGE_CANCEL,
+    entityType: 'User',
+    description: 'Usuario canceló el cambio de su correo',
+    captureResponse: false,
+    allowSkip: true,
+  })
+  @ApiOperation({
+    summary: 'Cancelar el cambio de correo pendiente',
+    description:
+      'Borra el cambio pendiente: el enlace enviado deja de servir. Idempotente: sin cambio pendiente responde 200 con cancelled=false y el mensaje "No había un cambio de correo pendiente." (no se audita).',
+  })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string' },
+        cancelled: { type: 'boolean' },
+      },
+    },
+  })
+  @ApiUnauthorizedResponse({ description: 'Sin sesión' })
+  async cancelEmailChange(
+    @Req() req: AuthenticatedRequest & AuditCaptureRequest,
+  ): Promise<CancelledEmailChange> {
+    req.auditEntityId = req.user.id;
+    const result = await this.emailChangeService.cancel(req.user.id);
+    if (!result.cancelled) {
+      req.auditSkip = true;
+    }
+    return result;
+  }
+
+  /**
+   * Público (el enlace llega por correo): lo identifica el token de un solo uso,
+   * no la sesión. Si la request trae la sesión de la misma cuenta, esa sesión se
+   * conserva; las demás se cierran.
+   */
+  @Post('email-change/confirm')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit('auth-email-change-confirm')
+  @Auditable({
+    module: AuditModule.AUTH,
+    action: AuditAction.EMAIL_CHANGE_CONFIRM,
+    entityType: 'User',
+    description: 'Usuario confirmó el cambio de su correo',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Confirmar el cambio de correo con el token del enlace',
+    description:
+      'Público. Cambia el correo de la cuenta a la dirección confirmada, invalida los enlaces de restablecimiento pendientes, cierra las demás sesiones (la de esta request se conserva solo si es de la misma cuenta) y avisa a la dirección anterior. El token es de un solo uso y vence a la hora. Token inexistente, usado, vencido o con la dirección ya tomada por otra cuenta: el mismo 400.',
+  })
+  @ApiBody({ type: ConfirmEmailChangeDto })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string' },
+        email: { type: 'string', example: 'n•••@e•••.com' },
+        sessionKept: { type: 'boolean' },
+        otherSessionsRevoked: { type: 'boolean' },
+      },
+    },
+  })
+  @ApiBadRequestResponse({ description: 'El enlace no es válido o ya venció' })
+  @ApiResponse({ status: 429, description: 'Demasiadas solicitudes' })
+  async confirmEmailChange(
+    @Req() req: ExpressRequest & AuditCaptureRequest,
+    @Body() dto: ConfirmEmailChangeDto,
+  ): Promise<Omit<ConfirmedEmailChange, 'userId'>> {
+    const { userId, ...response } = await this.emailChangeService.confirm(
+      dto.token,
+      buildBetterAuthHeaders(req),
+    );
+    // La ruta es pública: el autor sale del token ya validado, no de una sesión.
+    req.auditActorId = userId;
+    req.auditEntityId = userId;
+    req.auditNewValue = { pendingEmail: response.email };
+    return response;
   }
 
   @Post('update-password')
@@ -427,7 +625,8 @@ export class AuthController {
     summary: 'Cambiar contraseña del usuario actual',
     description:
       'Cambia la contraseña de login (credencial de better-auth) proporcionando la actual y la nueva. ' +
-      'Cierra todas las demás sesiones; la sesión actual se renueva (nueva cookie en la respuesta).',
+      'Cierra todas las demás sesiones; la sesión actual se renueva (nueva cookie en la respuesta). ' +
+      'Las contraseñas actuales incorrectas cuentan en el contador por cuenta compartido con POST /auth/email-change y POST /auth/check-password (5 en 15 minutos; la 6.a responde 429).',
   })
   @ApiResponse({
     status: 200,
@@ -468,7 +667,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Verificar contraseña actual',
     description:
-      'Verifica si la contraseña proporcionada coincide con la contraseña actual del usuario.',
+      'Verifica si la contraseña proporcionada coincide con la contraseña actual del usuario. Una contraseña incorrecta cuenta en el contador por cuenta compartido con POST /auth/email-change y POST /auth/update-password (5 en 15 minutos; después responde 429).',
   })
   @ApiResponse({
     status: 200,
@@ -483,12 +682,13 @@ export class AuthController {
   })
   @ApiBody({ type: CheckPasswordDto })
   checkPassword(
-    @Req() req: ExpressRequest,
+    @Req() req: AuthenticatedRequest,
     @Body() checkPasswordDto: CheckPasswordDto,
   ): Promise<string> {
     return this.authService.checkPassword(
       checkPasswordDto,
       buildBetterAuthHeaders(req),
+      req.user.id,
     );
   }
 
@@ -712,7 +912,7 @@ export class AuthController {
   @ApiBadRequestResponse({ description: 'El id no es un UUID' })
   revokeServiceApiKey(
     @Request() req: AuthenticatedRequest,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
   ): Promise<RevokedServiceApiKey> {
     return this.authService.revokeServiceApiKey(req.user, id);
   }

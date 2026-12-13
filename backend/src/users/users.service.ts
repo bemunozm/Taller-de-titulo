@@ -23,8 +23,8 @@ import { OrganizationMembershipService } from '../organization-membership/organi
 import { MediaService } from '../storage/media.service';
 import { MailService } from '../mail/mail.service';
 import { scrubPiiInText } from '../common/privacy/pii-mask';
-import { buildEmailVerificationUrl } from '../auth/email-verification-link';
 import { runWithVerificationPurpose } from '../auth/verification-email-context';
+import { OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE } from '../auth/email-change.constants';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   canViewWholeCondominium,
@@ -56,6 +56,7 @@ import {
 } from '../common/constants/default-permissions.constant';
 import { activationRedirectUrl } from '../auth/activation-link';
 import { getUserPermissionNames } from '../auth/utils/permissions.util';
+import { isSameId } from '../common/utils/same-id.util';
 import {
   USER_SESSION_LOAD,
   USER_WITH_ROLE_PERMISSIONS,
@@ -841,8 +842,10 @@ export class UsersService {
         updateUserDto.email.toLowerCase() !==
           (emailBeforeUpdate ?? '').toLowerCase()
       ) {
-        // Los enlaces emitidos al correo anterior dejan de servir.
+        // Los enlaces emitidos al correo anterior dejan de servir, y un cambio
+        // de correo propio pendiente (con otra dirección) ya no aplica.
         await this.purgePendingResetTokens(id);
+        await this.clearPendingEmailChange(id);
       }
       return updatedUser;
     } catch (error) {
@@ -906,6 +909,104 @@ export class UsersService {
         error instanceof Error ? error.stack : String(error),
       );
       throw new InternalServerErrorException(failureMessage);
+    }
+  }
+
+  /**
+   * Cierra las sesiones de la cuenta SALVO la de `keepSessionToken` (la que
+   * confirma el cambio de correo, si la hay). Sin token a conservar cierra todas.
+   * Mismo camino que `revokeUserSessions`: la API server-side de better-auth
+   * (corre los hooks de sesión: corta los sockets al instante) y, si falla, el
+   * borrado directo de `session`. Si las dos fallan, 500 con `failureMessage`.
+   */
+  async revokeSessionsExcept(
+    userId: string,
+    keepSessionToken: string | null,
+    failureMessage: string,
+  ): Promise<void> {
+    if (keepSessionToken === null) {
+      await this.revokeUserSessions(userId, failureMessage);
+      return;
+    }
+    try {
+      const context = await this.betterAuthService.instance.$context;
+      const sessions = await context.internalAdapter.listSessions(userId);
+      const tokens = sessions
+        .map((session) => session.token)
+        .filter((token) => token !== keepSessionToken);
+      if (tokens.length > 0) {
+        await context.internalAdapter.deleteSessions(tokens);
+      }
+      return;
+    } catch (error) {
+      this.logger.warn(
+        `No se pudieron cerrar las demás sesiones de ${userId} con better-auth; se borran de la tabla session: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    try {
+      await this.userRepository.manager.query(
+        'DELETE FROM "session" WHERE "userId" = $1 AND "token" <> $2',
+        [userId, keepSessionToken],
+      );
+    } catch (error) {
+      this.logger.error(
+        `No se pudieron cerrar las demás sesiones del usuario ${userId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      throw new InternalServerErrorException(failureMessage);
+    }
+  }
+
+  /**
+   * Cambio de correo PROPIO pendiente y vigente de la cuenta (dirección nueva SIN
+   * enmascarar: quien la muestra la enmascara). `null` si no hay o venció. No
+   * lanza: lo lee `GET /auth/user`, que no debe caerse por esto.
+   */
+  async findPendingEmailChange(
+    userId: string,
+  ): Promise<{ newEmail: string; expiresAt: Date } | null> {
+    try {
+      const [row] = rowsOf(
+        await this.userRepository.manager.query(
+          'SELECT "newEmail", "expiresAt" FROM "pending_email_changes" WHERE "userId" = $1 AND "expiresAt" > now()',
+          [userId],
+        ),
+      );
+      if (
+        !row ||
+        typeof row.newEmail !== 'string' ||
+        !(row.expiresAt instanceof Date)
+      ) {
+        return null;
+      }
+      return { newEmail: row.newEmail, expiresAt: row.expiresAt };
+    } catch (error) {
+      this.logger.error(
+        `No se pudo leer el cambio de correo pendiente de ${userId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Borra el cambio de correo PROPIO pendiente de la cuenta (`pending_email_changes`).
+   * No lanza: lo llaman flujos que ya confirmaron su operación (cambio de correo
+   * por la plataforma, baja de la cuenta). Si falla, el cambio pendiente igual
+   * queda inofensivo (confirmar revalida la cuenta y el barrido de retención lo
+   * borra al vencer), así que solo se registra.
+   */
+  async clearPendingEmailChange(userId: string): Promise<void> {
+    try {
+      await this.userRepository.manager.query(
+        'DELETE FROM "pending_email_changes" WHERE "userId" = $1',
+        [userId],
+      );
+    } catch (error) {
+      this.logger.error(
+        `No se pudo borrar el cambio de correo pendiente de ${userId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
     }
   }
 
@@ -1127,8 +1228,10 @@ export class UsersService {
         'El usuario quedó deshabilitado, pero no se pudieron cerrar sus sesiones abiertas. No puede usarlas mientras esté deshabilitado y se cerrarán al volver a habilitarlo.',
       );
     } finally {
-      // Aunque falle el cierre de sesiones, los enlaces pendientes se invalidan.
+      // Aunque falle el cierre de sesiones, los enlaces pendientes se invalidan
+      // (y un cambio de correo propio a medio confirmar deja de existir).
       await this.purgePendingResetTokens(id);
+      await this.clearPendingEmailChange(id);
     }
     return {
       message: 'Usuario deshabilitado exitosamente',
@@ -1416,6 +1519,12 @@ export class UsersService {
         await manager.query('DELETE FROM "account" WHERE "userId" = $1', [id]);
         await manager.query('DELETE FROM "session" WHERE "userId" = $1', [id]);
         await manager.query('DELETE FROM "token" WHERE "userId" = $1', [id]);
+        // Un cambio de correo propio a medio confirmar guarda una dirección
+        // personal: se borra junto con la identidad.
+        await manager.query(
+          'DELETE FROM "pending_email_changes" WHERE "userId" = $1',
+          [id],
+        );
         await manager.query(
           'DELETE FROM "verification" WHERE "value" = $1 OR "identifier" = $2',
           [id, previousEmail ?? deletedUserEmail(id)],
@@ -1487,7 +1596,7 @@ export class UsersService {
    * no, `UserDirectoryEntry`.
    */
   private viewForActor(user: User, actor: TenantActor): UserView {
-    return canSeeUserDetail(actor) || user.id === actor.userId
+    return canSeeUserDetail(actor) || isSameId(user.id, actor.userId)
       ? user
       : toUserDirectoryEntry(user);
   }
@@ -1557,7 +1666,7 @@ export class UsersService {
     // con `condominium.view-all` pero sin `users.read` no la ve. 404, no 403:
     // no revela si existe.
     if (
-      id !== actor.userId &&
+      !isSameId(id, actor.userId) &&
       !actor.isSuperAdmin &&
       !actor.permissionNames.has('users.read')
     ) {
@@ -1623,8 +1732,10 @@ export class UsersService {
       throw userNotFound(id);
     }
 
+    // Desde acá la identidad del destino es la de la FILA leída (siempre en
+    // minúsculas), no el parámetro crudo de la URL.
     const targetRef: PolicyTarget = {
-      userId: id,
+      userId: target.id,
       organizationId: await this.membershipService.getOrganizationIdForUser(id),
       isSuperAdmin: hasPlatformSuperAdminRole(target),
     };
@@ -1634,11 +1745,17 @@ export class UsersService {
     // Corrección P5 (residual de B2): el email de OTRO usuario solo lo cambia
     // la plataforma (el propio, desde el perfil). Cierra la toma de cuenta
     // entre pares (p. ej. dos Administradores: cambio de email + reset).
-    const changesOthersEmail =
-      id !== actor.userId &&
+    const changesEmail =
       updateUserDto.email !== undefined &&
       updateUserDto.email.toLowerCase() !== (target.email ?? '').toLowerCase();
-    if (changesOthersEmail && !actor.isSuperAdmin) {
+    // El correo PROPIO no se cambia por acá: saltaría la contraseña y la
+    // confirmación de la dirección nueva (cambio con sesión robada + "olvidé mi
+    // contraseña"). Se usa `POST /auth/email-change` (Mi perfil). Si el correo
+    // enviado es el mismo que el actual, no es un cambio y pasa.
+    if (changesEmail && isSameId(target.id, actor.userId)) {
+      throw new BadRequestException(OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE);
+    }
+    if (changesEmail && !actor.isSuperAdmin) {
       throw new ForbiddenException(
         'Solo la plataforma (super-admin) puede cambiar el email de otro usuario',
       );
@@ -1683,25 +1800,24 @@ export class UsersService {
     const previousWasConfirmed =
       target.emailVerified === true || target.activatedAt != null;
     const updated = await this.update(id, updateUserDto, {
-      resetEmailVerification: changesOthersEmail,
+      resetEmailVerification: changesEmail,
     });
-    // Cambio de correo (propio o de la plataforma, ya guardado): avisos y
-    // confirmación de la dirección nueva (ver `notifyEmailChanged`).
+    // Cambio de correo de la plataforma (ya guardado): avisos y confirmación de
+    // la dirección nueva (ver `notifyEmailChanged`).
     const newEmail = updated.email;
     if (
       updateUserDto.email !== undefined &&
       newEmail.toLowerCase() !== (previousEmail ?? '').toLowerCase()
     ) {
       void this.notifyEmailChanged({
-        userId: id,
+        userId: target.id,
         previousEmail,
         newEmail,
         name: updated.name,
         previousWasConfirmed: previousWasConfirmed,
-        by: changesOthersEmail ? 'administration' : 'self',
       });
     }
-    if (changesOthersEmail) {
+    if (changesEmail) {
       await this.revokeUserSessions(id);
     }
 
@@ -1727,7 +1843,7 @@ export class UsersService {
     }
     if (changes.length > 0) {
       await this.notifyAccountChange({
-        userId: id,
+        userId: target.id,
         organizationId: targetRef.organizationId,
         actorId: actor.userId,
         message: changes.join(' '),
@@ -1785,15 +1901,13 @@ export class UsersService {
    *  - Al correo ANTERIOR: aviso, solo si estaba confirmado o la cuenta ya
    *    estaba activada (`previousWasConfirmed`), con la dirección nueva
    *    enmascarada.
-   *  - A la dirección NUEVA:
-   *      · `self` (la persona cambió su propio correo): confirmación NEUTRA, sin
-   *        nombre ni texto del usuario, con el enlace de verificación de
-   *        better-auth. Una dirección que alguien pudo escribir a propósito
-   *        para molestar a un tercero nunca recibe el nombre de la cuenta.
-   *      · `administration` (la plataforma lo cambió): si la cuenta estaba
-   *        PENDIENTE de activar (el cambio borró su enlace de activación) se
-   *        reenvía la ACTIVACIÓN a la dirección nueva; si ya estaba en uso, la
-   *        confirmación "La administración actualizó el correo de tu cuenta".
+   *  - A la dirección NUEVA: si la cuenta estaba PENDIENTE de activar (el cambio
+   *    borró su enlace de activación) se reenvía la ACTIVACIÓN a la dirección
+   *    nueva; si ya estaba en uso, la confirmación "La administración actualizó
+   *    el correo de tu cuenta".
+   *
+   * Solo lo usa el cambio de la PLATAFORMA sobre otra cuenta: el cambio del
+   * correo propio tiene su flujo (`EmailChangeService`).
    */
   async notifyEmailChanged(input: {
     userId: string;
@@ -1801,7 +1915,6 @@ export class UsersService {
     newEmail: string;
     name: string;
     previousWasConfirmed: boolean;
-    by: 'self' | 'administration';
   }): Promise<void> {
     try {
       void this.mailService.emailChangedPrevious({
@@ -1815,20 +1928,6 @@ export class UsersService {
         this.configService.get<string>('FRONTEND_URL') ||
         'http://localhost:5173';
       const callbackURL = `${frontendUrl}/auth/confirm-account`;
-      if (input.by === 'self') {
-        const context = await this.betterAuthService.instance.$context;
-        const url = await buildEmailVerificationUrl(
-          context,
-          input.newEmail,
-          callbackURL,
-        );
-        await this.mailService.emailChangeConfirmation({
-          userId: input.userId,
-          newEmail: input.newEmail,
-          url,
-        });
-        return;
-      }
       if (!(await this.isAccountActivated(input.userId))) {
         await this.sendActivationEmail({
           id: input.userId,
@@ -1861,7 +1960,7 @@ export class UsersService {
     message: string;
     data?: Record<string, string>;
   }): Promise<void> {
-    if (input.userId === input.actorId) {
+    if (isSameId(input.userId, input.actorId)) {
       return;
     }
     try {
@@ -2149,7 +2248,7 @@ export class UsersService {
       return;
     }
     if (!canViewWholeCondominium(actor)) {
-      if (id === actor.userId) {
+      if (isSameId(id, actor.userId)) {
         return;
       }
       throw userNotFound(id);
@@ -2176,7 +2275,7 @@ export class UsersService {
     actor: TenantActor,
     verb: string,
   ): Promise<void> {
-    if (id === actor.userId) {
+    if (isSameId(id, actor.userId)) {
       throw new ForbiddenException(`No puedes ${verb} tu propia cuenta`);
     }
     await this.assertNotPlatformAccount(id, actor, verb);
