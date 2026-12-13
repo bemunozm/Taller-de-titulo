@@ -4,6 +4,7 @@ import { Cron } from '@nestjs/schedule';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { errorMessage } from '../common/utils/error-message.util';
+import { MailService } from '../mail/mail.service';
 import { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
 import { MediaService } from '../storage/media.service';
 import { releasePurgedPhotos } from '../biometrics/biometric-purge';
@@ -133,6 +134,7 @@ export class RetentionService {
     private readonly media: MediaService,
     private readonly userAnonymizer: DisabledUserAnonymizer,
     private readonly auditService: AuditService,
+    private readonly mail: MailService,
     configService: ConfigService,
   ) {
     this.config = loadRetentionConfig({
@@ -560,6 +562,12 @@ export class RetentionService {
             consent.organizationId,
           );
           rows += outcome.consentIds.length;
+          // La transacción ya se confirmó: se avisa a quien realmente perdió
+          // su consentimiento, antes de tocar R2 (un fallo del almacenamiento
+          // no debe callar el aviso). En secuencia y sin detener el barrido.
+          if (outcome.consentIds.length > 0) {
+            await this.notifyFaceExpired(consent.userId);
+          }
           imagesPending += await releasePurgedPhotos(
             this.media,
             this.repository.execute,
@@ -579,6 +587,21 @@ export class RetentionService {
       }
     }
     return result(true);
+  }
+
+  /**
+   * Avisa que el registro de rostro caducó por inactividad. `MailService` no
+   * rechaza; el `catch` es un cinturón para que nada detenga el barrido ni lo
+   * cuente como fallo (el log no lleva datos personales).
+   */
+  private async notifyFaceExpired(userId: string): Promise<void> {
+    try {
+      await this.mail.faceConsentRevoked(userId, 'expired');
+    } catch {
+      this.logger.warn(
+        'Retención: no se pudo avisar por correo la caducidad del registro de rostro',
+      );
+    }
   }
 
   /** Cuentas deshabilitadas hace más del plazo (y reintento de sus fotos). */

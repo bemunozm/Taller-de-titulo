@@ -15,6 +15,7 @@ import {
   type PagedQueryDto,
 } from '../common/validation/paged-query.dto';
 import type { TenantActor } from '../common/tenant/tenant-actor';
+import { MailService } from '../mail/mail.service';
 import { hasJpegSignature } from '../storage/jpeg-image';
 import type { MediaImage } from '../storage/media.service';
 import { MediaService } from '../storage/media.service';
@@ -203,6 +204,7 @@ export class BiometricsService {
     private readonly media: MediaService,
     private readonly limiter: FaceAnalysisLimiter,
     private readonly audit: AuditService,
+    private readonly mail: MailService,
   ) {}
 
   /** Interruptor global `FACE_ENROLLMENT_ENABLED` (default apagado). */
@@ -254,6 +256,11 @@ export class BiometricsService {
       ip: evidence.ip,
       userAgent: evidence.userAgent,
     });
+    // Tras el commit de `grantConsent`; solo con un consentimiento NUEVO (la
+    // repetición idempotente devuelve `changed: false` y no avisa).
+    if (changed) {
+      this.notifyFace(this.mail.faceConsentGranted(actor.userId));
+    }
     return {
       state: await this.buildState(actor.userId, organizationId),
       consent,
@@ -271,6 +278,10 @@ export class BiometricsService {
       null,
       organizationId,
     );
+    // Tras el commit de `revokeAndPurge`; solo si se revocó un consentimiento.
+    if (outcome.consentIds.length > 0) {
+      this.notifyFace(this.mail.faceConsentRevoked(actor.userId, 'self'));
+    }
     await this.releasePhotos(outcome);
     const consent =
       outcome.consentIds.length > 0
@@ -521,8 +532,12 @@ export class BiometricsService {
       actor.userId,
       scope,
     );
-    await this.releasePhotos(outcome);
     const revokedNow = outcome.consentIds.length > 0;
+    // Tras el commit de `revokeAndPurge`; solo si se revocó un consentimiento.
+    if (revokedNow) {
+      this.notifyFace(this.mail.faceConsentRevoked(userId, 'administration'));
+    }
+    await this.releasePhotos(outcome);
     const note = reason?.trim().slice(0, REVOKE_NOTE_MAX_LENGTH) || null;
     return {
       userId,
@@ -538,6 +553,17 @@ export class BiometricsService {
   // ---------------------------------------------------------------------
   // Internos
   // ---------------------------------------------------------------------
+
+  /**
+   * Aviso por correo sin esperar (`void`). `MailService` no rechaza, pero un
+   * rechazo inesperado no debe romper la respuesta ni quedar sin manejar. El
+   * log no lleva datos personales.
+   */
+  private notifyFace(sending: Promise<void>): void {
+    sending.catch(() => {
+      this.logger.warn('No se pudo despachar un aviso de rostro por correo');
+    });
+  }
 
   private requireOrganization(actor: TenantActor): string {
     if (!actor.organizationId) {

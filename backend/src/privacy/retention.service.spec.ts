@@ -5,6 +5,7 @@ import type { AuditService } from '../audit/audit.service';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import type { BiometricPurgeOutcome } from '../biometrics/biometric-purge';
 import type { DisabledUserAnonymizer } from './disabled-user-anonymizer.service';
+import type { MailService } from '../mail/mail.service';
 import { createMediaServiceKit } from '../test-utils/media-service.fake';
 import type {
   ClearedDetectionKeys,
@@ -99,6 +100,14 @@ function fakeAnonymizer() {
   };
 }
 
+/** Doble de `MailService`: solo los avisos de rostro que usa la retención. */
+function fakeMail() {
+  return {
+    faceConsentRevoked: jest.fn().mockResolvedValue(undefined),
+    faceConsentGranted: jest.fn().mockResolvedValue(undefined),
+  };
+}
+
 function rowsOf(count: number, prefix: string): DetectionMediaRow[] {
   return Array.from({ length: count }, (_, i) => ({
     id: `${prefix}-${i}`,
@@ -128,6 +137,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       kit.media,
       anonymizer as unknown as DisabledUserAnonymizer,
       { log: auditLog } as unknown as AuditService,
+      fakeMail() as unknown as MailService,
       config as unknown as ConfigService,
     );
   }
@@ -989,6 +999,7 @@ describe('RetentionService — biometría inactiva', () => {
       {
         log: jest.fn().mockResolvedValue(undefined),
       } as unknown as AuditService,
+      fakeMail() as unknown as MailService,
       {
         get: (name: string) =>
           name === 'RETENTION_BIOMETRICS_INACTIVE_DAYS' ? '200' : undefined,
@@ -1017,6 +1028,177 @@ describe('RetentionService — biometría inactiva', () => {
     });
   });
 
+  describe('aviso por correo de la caducidad', () => {
+    const candidates = [
+      { id: 'c-1', userId: 'u-1', organizationId: 'o-1' },
+      { id: 'c-2', userId: 'u-2', organizationId: 'o-1' },
+      { id: 'c-3', userId: 'u-3', organizationId: 'o-1' },
+    ];
+
+    function setup() {
+      for (const level of ['log', 'warn', 'error'] as const) {
+        jest.spyOn(Logger.prototype, level).mockImplementation(() => undefined);
+      }
+      const kit = createMediaServiceKit();
+      const repository = fakeRepository();
+      const mail = fakeMail();
+      repository.findInactiveBiometricConsents
+        .mockResolvedValueOnce(candidates)
+        .mockResolvedValue([]);
+      const service = new RetentionService(
+        repository as unknown as RetentionRepository,
+        kit.media,
+        fakeAnonymizer() as unknown as DisabledUserAnonymizer,
+        {
+          log: jest.fn().mockResolvedValue(undefined),
+        } as unknown as AuditService,
+        mail as unknown as MailService,
+        {
+          get: (name: string) =>
+            name === 'RETENTION_BIOMETRICS_INACTIVE_DAYS' ? '200' : undefined,
+        } as unknown as ConfigService,
+      );
+      return { repository, mail, service };
+    }
+
+    const revoked = (userId: string): BiometricPurgeOutcome => ({
+      consentIds: ['x'],
+      enrollmentsPurged: 1,
+      photos: [],
+      userIds: [userId],
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('avisa una vez por persona realmente revocada con by expired, DESPUÉS de su transacción y en secuencia', async () => {
+      const { repository, mail, service } = setup();
+      const order: string[] = [];
+      repository.revokeInactiveBiometrics.mockImplementation((userId) => {
+        order.push(`revoke:${userId}`);
+        return Promise.resolve(revoked(userId));
+      });
+      mail.faceConsentRevoked.mockImplementation(async (userId: string) => {
+        order.push(`mail:start:${userId}`);
+        await new Promise((resolve) => setImmediate(resolve));
+        order.push(`mail:end:${userId}`);
+      });
+
+      await service.run();
+
+      expect(mail.faceConsentRevoked).toHaveBeenCalledTimes(3);
+      expect(mail.faceConsentRevoked.mock.calls).toEqual([
+        ['u-1', 'expired'],
+        ['u-2', 'expired'],
+        ['u-3', 'expired'],
+      ]);
+      expect(order).toEqual([
+        'revoke:u-1',
+        'mail:start:u-1',
+        'mail:end:u-1',
+        'revoke:u-2',
+        'mail:start:u-2',
+        'mail:end:u-2',
+        'revoke:u-3',
+        'mail:start:u-3',
+        'mail:end:u-3',
+      ]);
+      expect(mail.faceConsentGranted).not.toHaveBeenCalled();
+    });
+
+    it('NO avisa si la transacción falla (y el barrido sigue con los demás)', async () => {
+      const { repository, mail, service } = setup();
+      repository.revokeInactiveBiometrics.mockImplementation((userId) =>
+        userId === 'u-2'
+          ? Promise.reject(new Error('db caída'))
+          : Promise.resolve(revoked(userId)),
+      );
+
+      const summary = await service.run();
+
+      expect(mail.faceConsentRevoked.mock.calls).toEqual([
+        ['u-1', 'expired'],
+        ['u-3', 'expired'],
+      ]);
+      expect(summary.categories.biometricsInactive).toMatchObject({
+        rows: 2,
+        failed: 1,
+      });
+    });
+
+    it('NO avisa a quien no se revocó nada (consentimiento ya revocado por otra vía)', async () => {
+      const { repository, mail, service } = setup();
+      repository.revokeInactiveBiometrics.mockImplementation((userId) =>
+        Promise.resolve(
+          userId === 'u-2'
+            ? { ...revoked(userId), consentIds: [] }
+            : revoked(userId),
+        ),
+      );
+
+      await service.run();
+
+      expect(mail.faceConsentRevoked.mock.calls).toEqual([
+        ['u-1', 'expired'],
+        ['u-3', 'expired'],
+      ]);
+    });
+
+    it('un aviso que rechaza no detiene el barrido, no cuenta como fallo y los demás salen', async () => {
+      const { repository, mail, service } = setup();
+      repository.revokeInactiveBiometrics.mockImplementation((userId) =>
+        Promise.resolve(revoked(userId)),
+      );
+      mail.faceConsentRevoked.mockRejectedValueOnce(new Error('smtp'));
+
+      const summary = await service.run();
+
+      expect(mail.faceConsentRevoked).toHaveBeenCalledTimes(3);
+      expect(summary.status).toBe('completed');
+      expect(summary.categories.biometricsInactive).toMatchObject({
+        rows: 3,
+        failed: 0,
+      });
+    });
+
+    it('avisa también cuando hay recortes por borrar en R2', async () => {
+      const { repository, mail, service } = setup();
+      repository.revokeInactiveBiometrics.mockImplementation((userId) =>
+        Promise.resolve({
+          ...revoked(userId),
+          photos: [{ id: 'e-1', photoKey: 'k-1' }],
+        }),
+      );
+
+      await service.run();
+
+      expect(mail.faceConsentRevoked).toHaveBeenCalledTimes(3);
+    });
+
+    it('anonimizar cuentas deshabilitadas (otro barrido de la misma corrida) NO manda aviso de rostro', async () => {
+      const { repository, mail, service } = setup();
+      repository.findInactiveBiometricConsents.mockReset();
+      repository.findInactiveBiometricConsents.mockResolvedValue([]);
+      repository.findDisabledUsersToAnonymize
+        .mockResolvedValueOnce([{ id: 'd-1' }, { id: 'd-2' }])
+        .mockResolvedValue([]);
+
+      await service.run();
+
+      expect(mail.faceConsentRevoked).not.toHaveBeenCalled();
+      expect(mail.faceConsentGranted).not.toHaveBeenCalled();
+    });
+
+    it('en dry-run no revoca y no avisa', async () => {
+      const { repository, mail, service } = setup();
+      repository.countInactiveBiometricConsents.mockResolvedValue(3);
+
+      await service.run({ dryRun: true });
+
+      expect(repository.revokeInactiveBiometrics).not.toHaveBeenCalled();
+      expect(mail.faceConsentRevoked).not.toHaveBeenCalled();
+    });
+  });
+
   it('con RETENTION_ENABLED=false NO corre (es un dato personal)', async () => {
     const repository = fakeRepository();
     const service = new RetentionService(
@@ -1026,6 +1208,7 @@ describe('RetentionService — biometría inactiva', () => {
       {
         log: jest.fn().mockResolvedValue(undefined),
       } as unknown as AuditService,
+      fakeMail() as unknown as MailService,
       {
         get: (name: string) =>
           name === 'RETENTION_ENABLED' ? 'false' : undefined,
