@@ -408,7 +408,7 @@ describe('textos de la revisión a ciegas', () => {
   it('dicen lo acordado, sin prometer efectos', () => {
     expect(BLIND_REVIEW.hidden).toBe('El sistema ya comparó este rostro; su propuesta se muestra después de que decidas.')
     expect(BLIND_REVIEW.revealConsequence).toBe('Si la ves antes de decidir, esta revisión no contará como hecha a ciegas.')
-    expect(BLIND_REVIEW.correctionNotice).toBe('Al cambiar una decisión, esta revisión deja de contar como hecha a ciegas.')
+    expect(BLIND_REVIEW.correctionNotice).toBe('Si cambias la decisión, esta revisión dejará de contar como a ciegas.')
     expect(PEOPLE_SEARCH.noResults).toContain('Solo aparecen personas con su rostro registrado')
   })
 })

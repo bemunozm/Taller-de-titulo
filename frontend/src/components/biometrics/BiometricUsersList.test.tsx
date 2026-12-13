@@ -236,12 +236,88 @@ describe('BiometricUsersList: detalle y revocar', () => {
     expect(screen.queryByText('Internal server error')).not.toBeInTheDocument()
   })
 
-  it('un ?person= que no está en la lista se descarta sin dejar un panel vacío', async () => {
+  it('un ?person= con solo el id de la persona (enlace desde Reconocimiento en el acceso) abre su detalle', async () => {
+    renderList('&person=u-pedro')
+
+    expect(await screen.findByRole('complementary', { name: 'Detalle de Pedro Soto' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^Pedro Soto/ })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  describe('persona fuera de la página cargada (enlace desde Duplicados)', () => {
+    const LEJANA = makeBiometricUserRow({ userId: 'u-lejana', name: 'Elena Lejana', organization: ORG, unit: { id: 'un-90', identifier: '90' }, family: { id: 'f-9', name: 'Familia Lejana' }, activePoses: 4, enrolled: true })
+    const PEOPLE = [MARCELA, PEDRO, CAROLINA, LEJANA]
+    // La página 1 solo trae a las tres primeras; con `userId` el servidor deja solo a esa persona (o ninguna si ya no tiene consentimiento).
+    const serverWith = (people: BiometricUserRow[]) =>
+      api.listBiometricUsers.mockImplementation(async (params) => {
+        if (params?.userId) {
+          const rows = people.filter((row) => row.userId === params.userId)
+          return page(rows, rows.length)
+        }
+        return page([MARCELA, PEDRO, CAROLINA], 26)
+      })
+
+    it('la consulta por userId abre su detalle sin el aviso', async () => {
+      serverWith(PEOPLE)
+      renderList('&person=u-lejana')
+
+      expect(await screen.findByRole('complementary', { name: 'Detalle de Elena Lejana' })).toBeInTheDocument()
+      expect(screen.queryByText('No encontramos a esa persona en esta página de la lista.')).not.toBeInTheDocument()
+      expect(api.listBiometricUsers).toHaveBeenCalledWith(expect.objectContaining({ userId: 'u-lejana' }))
+      expect(screen.getByTestId('url').textContent).toContain('person=u-lejana')
+    })
+
+    it('con la clave completa persona.condominio también la encuentra', async () => {
+      serverWith(PEOPLE)
+      renderList('&person=u-lejana.org-1')
+
+      expect(await screen.findByRole('complementary', { name: 'Detalle de Elena Lejana' })).toBeInTheDocument()
+      expect(api.listBiometricUsers).toHaveBeenCalledWith(expect.objectContaining({ userId: 'u-lejana' }))
+    })
+
+    it('si la persona está en la página no hace la consulta por userId', async () => {
+      serverWith(PEOPLE)
+      renderList('&person=u-pedro')
+
+      expect(await screen.findByRole('complementary', { name: 'Detalle de Pedro Soto' })).toBeInTheDocument()
+      expect(api.listBiometricUsers).not.toHaveBeenCalledWith(expect.objectContaining({ userId: expect.anything() }))
+    })
+
+    it('si la consulta por userId tampoco la trae (persona revocada) avisa, y no antes de que termine', async () => {
+      serverWith([])
+      renderList('&person=u-lejana')
+
+      expect(await screen.findByText('No encontramos a esa persona en esta página de la lista.')).toBeInTheDocument()
+      expect(screen.queryByRole('complementary')).not.toBeInTheDocument()
+    })
+
+    it('mientras la consulta por userId está en curso no muestra el aviso', async () => {
+      let release: (value: BiometricUserPage) => void = () => undefined
+      api.listBiometricUsers.mockImplementation((params) => {
+        if (params?.userId) return new Promise<BiometricUserPage>((resolve) => { release = resolve })
+        return Promise.resolve(page([MARCELA, PEDRO, CAROLINA], 26))
+      })
+      renderList('&person=u-lejana')
+
+      await screen.findByRole('list', { name: 'Personas con registro de rostro' })
+      await waitFor(() => expect(api.listBiometricUsers).toHaveBeenCalledWith(expect.objectContaining({ userId: 'u-lejana' })))
+      expect(screen.queryByText('No encontramos a esa persona en esta página de la lista.')).not.toBeInTheDocument()
+      release(page([LEJANA], 1))
+      expect(await screen.findByRole('complementary', { name: 'Detalle de Elena Lejana' })).toBeInTheDocument()
+    })
+  })
+
+  it('un ?person= que no está en la lista avisa, conserva el parámetro y no deja un panel vacío hasta cerrar el aviso', async () => {
+    const user = userEvent.setup()
     renderList('&person=desconocido')
 
     await screen.findByRole('list', { name: 'Personas con registro de rostro' })
-    await waitFor(() => expect(screen.getByTestId('url').textContent).not.toContain('person='))
+    expect(await screen.findByText('No encontramos a esa persona en esta página de la lista.')).toBeInTheDocument()
+    expect(screen.getByTestId('url').textContent).toContain('person=desconocido')
     expect(screen.queryByRole('complementary')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Cerrar aviso' }))
+    await waitFor(() => expect(screen.getByTestId('url').textContent).not.toContain('person='))
+    expect(screen.queryByText('No encontramos a esa persona en esta página de la lista.')).not.toBeInTheDocument()
   })
 
   it('en celular el detalle y la confirmación van en una hoja', async () => {

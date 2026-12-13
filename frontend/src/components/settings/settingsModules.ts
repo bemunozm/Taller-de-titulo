@@ -9,8 +9,11 @@ import {
   QueueListIcon,
   UserIcon,
   VideoCameraIcon,
+  ViewfinderCircleIcon,
 } from '@heroicons/react/24/outline'
 import type { AccessRequirement } from '@/helpers/accessRequirement'
+import { FACE_REVIEW_PATH, FACE_REVIEW_PERMISSION } from '@/helpers/faceReviewView'
+import { FACE_REVIEW_DESCRIPTION, FACE_REVIEW_TAG, FACE_REVIEW_TITLE } from '@/helpers/faceReviewViewText'
 import { ADMIN_DASHBOARD_PERMISSION } from '@/helpers/homePath'
 import { ADMIN_ROLES, TRACEABILITY_ACCESS } from '@/navigation/navItems'
 
@@ -20,6 +23,7 @@ export type SettingsModuleId =
   | 'users'
   | 'cameras'
   | 'roles'
+  | 'face-recognition'
   | 'traceability'
   | 'audit'
   | 'metrics'
@@ -34,6 +38,8 @@ export interface SettingsModule {
   description: string
   icon: ComponentType<SVGProps<SVGSVGElement>>
   href: string
+  /** Etiqueta junto al nombre (p. ej. "En prueba"). */
+  tag?: string
   /** Mismo requisito que la ruta a la que apunta: la fila solo aparece si la ruta deja entrar. */
   requires: AccessRequirement
 }
@@ -90,6 +96,16 @@ export const SETTINGS_MODULES: ReadonlyArray<SettingsModule> = [
     icon: LockClosedIcon,
     href: '/settings/roles',
     requires: { permission: 'roles.read' },
+  },
+  {
+    id: 'face-recognition',
+    group: 'security',
+    title: FACE_REVIEW_TITLE,
+    description: FACE_REVIEW_DESCRIPTION,
+    tag: FACE_REVIEW_TAG,
+    icon: ViewfinderCircleIcon,
+    href: FACE_REVIEW_PATH,
+    requires: { permission: FACE_REVIEW_PERMISSION },
   },
   {
     id: 'traceability',
