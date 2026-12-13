@@ -19,6 +19,7 @@ import { UpdateUserDto } from './dto/update-user.dto';
 import { User, userStatusOf } from './entities/user.entity';
 import type { NotificationsService } from '../notifications/notifications.service';
 import { UsersService } from './users.service';
+import type { MailService } from '../mail/mail.service';
 
 const SUPER_ADMIN: TenantActor = {
   userId: 'root',
@@ -61,6 +62,11 @@ describe('Ciclo de vida de las cuentas', () => {
       {
         notify: jest.fn().mockResolvedValue([]),
       } as unknown as NotificationsService,
+      {
+        accountDisabled: jest.fn(),
+        accountEnabled: jest.fn(),
+        accountEmailChanged: jest.fn(),
+      } as unknown as MailService,
     );
   });
 

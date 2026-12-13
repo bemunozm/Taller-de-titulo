@@ -30,6 +30,7 @@ import {
   HOUSEHOLD_RESEND_WINDOW_LIMIT,
   UsersService,
 } from './users.service';
+import type { MailService } from '../mail/mail.service';
 
 const ORG_A = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
 const FAMILY_ID = '3c1f7a0e-8f0e-4f3b-9a6e-1d2c3b4a5f60';
@@ -153,6 +154,11 @@ describe('UsersService — hogar y onboarding', () => {
       membership as unknown as OrganizationMembershipService,
       { deleteImage: jest.fn() } as unknown as MediaService,
       { notify: jest.fn() } as unknown as NotificationsService,
+      {
+        accountDisabled: jest.fn(),
+        accountEnabled: jest.fn(),
+        accountEmailChanged: jest.fn(),
+      } as unknown as MailService,
     );
   });
 

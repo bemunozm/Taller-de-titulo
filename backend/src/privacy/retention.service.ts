@@ -616,7 +616,11 @@ export class RetentionService {
       );
       for (const { id } of candidates) {
         try {
-          const outcome = await this.userAnonymizer.anonymize(id);
+          // Los avisos "datos eliminados" salen en secuencia (uno por cuenta,
+          // esperando cada uno), no N a la vez.
+          const outcome = await this.userAnonymizer.anonymize(id, {
+            awaitNotice: true,
+          });
           if (!outcome.alreadyAnonymized) {
             rows += 1;
           }

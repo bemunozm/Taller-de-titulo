@@ -17,6 +17,7 @@ import { APIError as BetterAuthAPIError } from 'better-auth/api';
 import type { auth } from './better-auth';
 import { UsersService } from 'src/users/users.service';
 import { userFieldConflict } from 'src/users/user-unique-conflict';
+import { MailService } from '../mail/mail.service';
 import { StorageService } from '../storage/storage.service';
 import { MediaService } from '../storage/media.service';
 import { profilePictureKey } from '../storage/object-keys';
@@ -138,6 +139,25 @@ function isPlatformSuperAdmin(user: Pick<User, 'roles'>): boolean {
 // puntualmente en `betterAuthApi` de abajo.
 type BetterAuthApi = BetterAuthServiceBase<typeof auth>['api'];
 
+/**
+ * Piso de tiempo (ms) de `POST /auth/request-code`: el mismo que better-auth
+ * aplica cuando la cuenta pendiente existe (`MINIMUM_MS` de su endpoint
+ * `send-verification-email`). Una respuesta más rápida para "no existe" o
+ * "ya confirmada" delataría qué correos tienen cuenta.
+ */
+const REQUEST_CODE_MIN_MS = 500;
+
+/** Espera lo que falte para que hayan pasado `minMs` desde `startedAt`. */
+async function waitUntilElapsed(
+  startedAt: number,
+  minMs: number,
+): Promise<void> {
+  const remaining = minMs - (Date.now() - startedAt);
+  if (remaining > 0) {
+    await new Promise<void>((resolve) => setTimeout(resolve, remaining));
+  }
+}
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -160,6 +180,9 @@ export class AuthService {
     // que ya usa el interceptor de tenant (tenant-context.util.ts).
     @InjectDataSource()
     private readonly dataSource: DataSource,
+    // Avisos de seguridad por correo (contraseña cambiada, correo cambiado),
+    // siempre DESPUÉS de confirmar la operación y sin lanzar.
+    private readonly mailService: MailService,
   ) {}
 
   /** `.api` tipado con los plugins de nuestro `auth` (ver `BetterAuthApi` arriba) — solo para llamadas plugin-specific (createApiKey, updateApiKey). */
@@ -199,23 +222,31 @@ export class AuthService {
     }
   }
 
-  /** Tarea #18: dispara `emailVerification.sendVerificationEmail` de better-auth en vez del código propio de 6 dígitos. */
+  /**
+   * Tarea #18: dispara `emailVerification.sendVerificationEmail` de better-auth
+   * en vez del código propio de 6 dígitos.
+   *
+   * Responde SIEMPRE lo mismo (como `forgotPassword`): una cuenta inexistente,
+   * ya confirmada o con baja lógica no se distingue de una pendiente de
+   * confirmar, así que el endpoint público no sirve para averiguar si un
+   * correo tiene cuenta ni si la confirmó. Solo la cuenta pendiente recibe el
+   * enlace.
+   */
   async requestConfirmationCode(
     requestConfirmationCodeDto: RequestConfirmationCodeDto,
   ) {
+    const message =
+      'Si existe una cuenta pendiente de confirmar con ese correo, te enviamos un enlace de confirmación. Revisa tu correo.';
+    const startedAt = Date.now();
     try {
       const { email } = requestConfirmationCodeDto;
 
-      // Usuario existe (se mantiene el pre-check propio: a diferencia de
-      // forgot-password, esta operación no cambia credenciales, así que
-      // el mensaje específico sigue siendo la UX deseada acá).
       const user = await this.usersService.findByEmail(email);
-      if (!user) {
-        throw new NotFoundException('El Usuario no existe');
-      }
-
-      if (user.emailVerified) {
-        throw new BadRequestException('El Usuario ya está confirmado');
+      if (!user || user.emailVerified) {
+        // better-auth espera como mínimo REQUEST_CODE_MIN_MS cuando existe la
+        // cuenta pendiente; acá se iguala para que no se distinga por el tiempo.
+        await waitUntilElapsed(startedAt, REQUEST_CODE_MIN_MS);
+        return message;
       }
 
       await this.betterAuthService.api.sendVerificationEmail({
@@ -225,14 +256,12 @@ export class AuthService {
         },
       });
 
-      return 'Nuevo código de verificación enviado. Revisa tu email y completa la confirmación de tu cuenta.';
+      return message;
     } catch (error) {
-      if (
-        error instanceof NotFoundException ||
-        error instanceof BadRequestException
-      ) {
-        throw error;
-      }
+      this.logger.error(
+        'Error al solicitar el enlace de confirmación',
+        error instanceof Error ? error.stack : String(error),
+      );
       throw new InternalServerErrorException(
         'Error al solicitar código de confirmación',
       );
@@ -382,11 +411,14 @@ export class AuthService {
         where: { id: userId },
         withDeleted: true,
         loadEagerRelations: false,
-        select: { id: true, deletedAt: true },
+        select: { id: true, deletedAt: true, email: true, name: true },
       });
       if (!owner || owner.deletedAt) {
         throw new NotFoundException('Token no válido');
       }
+      // Activar una cuenta nueva (primera contraseña) no es "cambiar" la
+      // contraseña: solo un restablecimiento avisa por correo.
+      const hadPassword = await this.hasCredentialAccount(userId);
 
       try {
         await this.betterAuthService.api.resetPassword({
@@ -408,6 +440,15 @@ export class AuthService {
         { emailVerified: true, activatedAt: new Date() },
       );
 
+      // Ya confirmado en la BD: aviso de seguridad sin demorar la respuesta
+      // (no lanza; un fallo del correo solo se registra).
+      if (hadPassword) {
+        void this.mailService.passwordChanged({
+          email: owner.email,
+          name: owner.name,
+        });
+      }
+
       return '¡Contraseña actualizada exitosamente! Ya puedes iniciar sesión con tu nueva contraseña.';
     } catch (error) {
       if (
@@ -424,6 +465,16 @@ export class AuthService {
         'Error al actualizar password con token',
       );
     }
+  }
+
+  /** ¿La cuenta ya tiene contraseña (cuenta `credential` de better-auth)? */
+  private async hasCredentialAccount(userId: string): Promise<boolean> {
+    const rows: Array<{ exists: boolean }> =
+      await this.userRepository.manager.query(
+        `SELECT EXISTS(SELECT 1 FROM "account" WHERE "userId" = $1 AND "providerId" = 'credential') AS exists`,
+        [userId],
+      );
+    return rows[0]?.exists === true;
   }
 
   async getUser(userId: string) {
@@ -466,9 +517,13 @@ export class AuthService {
 
       const user = await this.usersService.findOne(userId);
 
+      const previousEmail = user.email ?? '';
+      // Antes de tocar nada: ¿esa dirección estaba confirmada o la cuenta activada?
+      const previousWasConfirmed =
+        user.emailVerified === true || user.activatedAt != null;
       const emailChanged =
         email !== undefined &&
-        email.toLowerCase() !== (user.email ?? '').toLowerCase();
+        email.toLowerCase() !== previousEmail.toLowerCase();
 
       // Actualizar solo los campos que estén presentes
       if (name !== undefined) user.name = name;
@@ -481,6 +536,17 @@ export class AuthService {
         // Los enlaces de activación/restablecimiento emitidos al correo
         // anterior dejan de servir.
         await this.usersService.purgePendingResetTokens(userId);
+        // Ya guardado: aviso al correo anterior (si estaba confirmado) y
+        // confirmación NEUTRA a la dirección nueva, sin el nombre (no lanza ni
+        // demora). `emailVerified` no cambia: ver docs/modulos/correos.md.
+        void this.usersService.notifyEmailChanged({
+          userId,
+          previousEmail,
+          newEmail: user.email,
+          name: user.name,
+          previousWasConfirmed,
+          by: 'self',
+        });
       }
       return 'Perfil actualizado correctamente';
     } catch (error) {
@@ -506,6 +572,7 @@ export class AuthService {
   async updateCurrentUserPassword(
     updateCurrentUserPasswordDto: UpdateCurrentUserPasswordDto,
     headers: Headers,
+    userId: string,
   ): Promise<PasswordChangeResult> {
     const { current_password, password } = updateCurrentUserPasswordDto;
 
@@ -534,6 +601,9 @@ export class AuthService {
           headers,
           returnHeaders: true,
         });
+
+      // Ya cambiada: aviso de seguridad sin demorar la respuesta (no lanza).
+      void this.mailService.passwordChanged({ userId });
 
       return {
         message: 'El password se modificó correctamente',

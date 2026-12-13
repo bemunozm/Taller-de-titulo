@@ -1,6 +1,6 @@
-import { Logger, Module, forwardRef } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ConfigModule } from '@nestjs/config';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
@@ -8,15 +8,12 @@ import { UsersModule } from 'src/users/users.module';
 import { User } from 'src/users/entities/user.entity';
 import { AuthorizationGuard } from './guards/authorization.guard';
 import { AuthGuard } from './auth.guard';
-import { MailerModule } from '@nestjs-modules/mailer';
+import { MailModule } from '../mail/mail.module';
 import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
 import { DataExportService } from '../privacy/data-export.service';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { Visit } from '../visits/entities/visit.entity';
 import { Notification } from '../notifications/entities/notification.entity';
-import { parseMailFrom } from '../config/env.validation';
-
-const logger = new Logger('AuthModule');
 
 @Module({
   imports: [
@@ -35,33 +32,8 @@ const logger = new Logger('AuthModule');
     // autenticación. better-auth limita su `/sign-in/email` aparte
     // (`rateLimit.customRules`, better-auth.ts).
     ThrottlerModule.forRoot(THROTTLER_MODULE_OPTIONS),
-    MailerModule.forRootAsync({
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: (configService: ConfigService) => {
-        const config = {
-          transport: {
-            host: configService.get<string>('SMTP_HOST'),
-            port: configService.get<number>('SMTP_PORT'),
-            secure: false,
-            auth: {
-              user: configService.get<string>('SMTP_USER'),
-              pass: configService.get<string>('SMTP_PASS'),
-            },
-          },
-          defaults: {
-            from: parseMailFrom(configService.get<string>('MAIL_FROM')),
-          },
-        };
-        // Tarea #21 (hardening): ya no se loguea `SMTP_USER` (identifica una
-        // cuenta de correo real) — solo host/puerto, suficiente para
-        // diagnosticar un SMTP mal configurado sin filtrar PII a los logs.
-        logger.debug(
-          `Configuración de MailerModule: host=${config.transport.host} port=${config.transport.port} from=${config.defaults.from}`,
-        );
-        return config;
-      },
-    }),
+    // Correo: avisos de seguridad (contraseña cambiada, descarga de datos).
+    MailModule,
   ],
   controllers: [AuthController],
   providers: [AuthService, AuthorizationGuard, AuthGuard, DataExportService],

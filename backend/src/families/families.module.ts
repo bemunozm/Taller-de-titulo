@@ -11,6 +11,7 @@ import { HouseholdService } from './household.service';
 import { HouseholdInvitationsService } from './household-invitations.service';
 import { HouseholdInvitationExpirationService } from './household-invitation-expiration.service';
 import { AuditModule } from '../audit/audit.module';
+import { MailModule } from '../mail/mail.module';
 
 @Module({
   imports: [
@@ -19,6 +20,7 @@ import { AuditModule } from '../audit/audit.module';
     UnitsModule,
     UsersModule,
     AuditModule,
+    MailModule, // aviso a quien no fue aprobado
   ],
   controllers: [FamiliesController],
   providers: [

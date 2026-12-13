@@ -348,6 +348,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
   };
   let usersService: {
     findOne: jest.Mock;
+    findOrganizationName: jest.Mock;
     isActiveMemberOfOrganization: jest.Mock<Promise<boolean>, [string, string]>;
   };
   let familiesService: { findByDepartment: jest.Mock };
@@ -405,6 +406,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       type: VisitType.PEDESTRIAN,
       status: VisitStatus.AWAITING_APPROVAL,
       visitorName: 'Juan Pérez',
+      organizationId: ORG,
       validFrom: new Date(Date.now() - 60_000),
       validUntil: new Date(Date.now() + 3_600_000),
       ...overrides,
@@ -484,6 +486,10 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       isActiveMemberOfOrganization: jest
         .fn<Promise<boolean>, [string, string]>()
         .mockResolvedValue(true),
+      // Nombre real del condominio de la visita (correo del QR).
+      findOrganizationName: jest
+        .fn()
+        .mockResolvedValue('Condominio Los Aromos'),
     };
     familiesService = { findByDepartment: jest.fn() };
     visitsService = {
@@ -1563,6 +1569,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         visitorName: 'Juan Pérez',
         qrDataUrl: 'data:image/png;base64,QUJD',
         visitId: VISIT_ID,
+        condominiumName: 'Condominio Los Aromos',
       });
     });
 

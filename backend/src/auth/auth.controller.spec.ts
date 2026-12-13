@@ -7,6 +7,7 @@ import { PERMISSIONS_KEY } from './decorators/permissions.decorator';
 import { User } from '../users/entities/user.entity';
 import { AuthService } from './auth.service';
 import { DataExportService } from '../privacy/data-export.service';
+import { MailService } from '../mail/mail.service';
 import { AuthGuard } from './auth.guard';
 import { AuthorizationGuard } from './guards/authorization.guard';
 import { VigiliaThrottlerGuard } from '../common/rate-limit/vigilia-throttler.guard';
@@ -57,6 +58,11 @@ describe('AuthController', () => {
         },
         // Fase 4 · P7.R: `GET /auth/me/data-export` (privacy/data-export.http.spec.ts).
         { provide: DataExportService, useValue: { exportForUser: jest.fn() } },
+        // Avisos de seguridad por correo (mail/mail.service.spec.ts los prueba).
+        {
+          provide: MailService,
+          useValue: { dataExported: jest.fn(), passwordChanged: jest.fn() },
+        },
       ],
     })
       .overrideGuard(AuthGuard)
@@ -74,7 +80,7 @@ describe('AuthController', () => {
   });
 
   /** Request de una sesión de better-auth (cookie) con un header de IP falso. */
-  function sessionRequest(): Request {
+  function sessionRequest(): Request & { user: User } {
     return {
       headers: {
         cookie: 'better-auth.session_token=abc',
@@ -82,7 +88,7 @@ describe('AuthController', () => {
       },
       ip: '10.0.0.7',
       user: { id: '1' },
-    } as unknown as Request;
+    } as unknown as Request & { user: User };
   }
 
   it('should be defined', () => {
@@ -228,11 +234,10 @@ describe('AuthController', () => {
         controller.updateCurrentUserPassword(sessionRequest(), res, dto),
       ).resolves.toBe('El password se modificó correctamente');
 
-      const [calledDto, headers] = updateCurrentUserPassword.mock.calls[0] as [
-        UpdateCurrentUserPasswordDto,
-        Headers,
-      ];
+      const [calledDto, headers, calledUserId] = updateCurrentUserPassword.mock
+        .calls[0] as [UpdateCurrentUserPasswordDto, Headers, string];
       expect(calledDto).toBe(dto);
+      expect(calledUserId).toBe('1');
       expect(headers.get('cookie')).toBe('better-auth.session_token=abc');
       expect(append).toHaveBeenCalledWith('Set-Cookie', [
         'better-auth.session_token=nuevo; Path=/; HttpOnly',

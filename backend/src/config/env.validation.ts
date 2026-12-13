@@ -1102,6 +1102,12 @@ const envFieldsSchema = z.object({
   // de acceso). Apagado por defecto; ver common/services/sms.service.ts.
   VISITOR_QR_SMS_ENABLED: optionalNonBlank(booleanString),
 
+  // Cifrado del SMTP (mail/mail-sender.ts). Por defecto `true`: la conexión debe
+  // cifrarse (STARTTLS, o TLS implícito en el puerto 465) y si el servidor no
+  // lo ofrece el correo NO sale. `false` la desactiva (sumidero SMTP local de
+  // desarrollo y pruebas, o un proveedor que no ofrece STARTTLS).
+  SMTP_REQUIRE_TLS: optionalNonBlank(booleanString),
+
   // Avisos con la app cerrada (Web Push con VAPID, sin Firebase). Las tres van
   // juntas; sin ellas el canal queda DESACTIVADO (los avisos siguen llegando
   // dentro de Vigilia). Ver notifications/README.md.

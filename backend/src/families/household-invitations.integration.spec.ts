@@ -8,6 +8,7 @@ import {
 } from '../database/typeorm-options';
 import type { TenantActor } from '../common/tenant/tenant-actor';
 import type { AuditService } from '../audit/audit.service';
+import type { MailService } from '../mail/mail.service';
 import type { NotificationsService } from '../notifications/notifications.service';
 import type { CreateAccountByAdminDto } from '../users/dto/create-account-by-admin.dto';
 import type { UsersService } from '../users/users.service';
@@ -106,6 +107,7 @@ suite('HouseholdInvitationsService (Postgres real)', () => {
       users.service,
       { notify: jest.fn() } as unknown as NotificationsService,
       { log: jest.fn() } as unknown as AuditService,
+      { householdRequestNotApproved: jest.fn() } as unknown as MailService,
     );
     organizationId = randomUUID();
     await dataSource.query(

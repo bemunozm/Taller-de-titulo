@@ -308,6 +308,7 @@ export class UsersController {
   }
 
   @Patch(':id')
+  @RateLimit('users-update')
   @RequirePermissions('users.update')
   @Auditable({
     module: AuditModule.USERS,

@@ -15,6 +15,7 @@ import type { TenantActor } from '../common/tenant/tenant-actor';
 import { formatRut, isValidRut } from '../common/utils/chilean-format.util';
 import { uniqueViolationConstraint } from '../common/utils/unique-violation.util';
 import { resolvePaging } from '../common/validation/paged-query.dto';
+import { MailService } from '../mail/mail.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { rowsOf, type SqlRow } from '../privacy/sql-rows';
 import { FAMILY_FULL_MESSAGE, UsersService } from '../users/users.service';
@@ -188,6 +189,8 @@ export class HouseholdInvitationsService {
     private readonly usersService: UsersService,
     private readonly notificationsService: NotificationsService,
     private readonly auditService: AuditService,
+    // Aviso por correo a quien no fue aprobado (después de confirmar el rechazo).
+    private readonly mailService: MailService,
   ) {}
 
   // ---------------------------------------------------------------------
@@ -653,7 +656,22 @@ export class HouseholdInvitationsService {
       `Administrador ${actor.userId} rechazó la invitación ${id}`,
     );
     await this.notifyHead(rejected, 'rejected');
+    this.notifyInviteeNotApproved(rejected);
     return rejected;
+  }
+
+  /**
+   * Correo a la persona invitada cuando la administración rechaza la solicitud
+   * (ya confirmado en la BD). Texto FIJO: no lleva el nombre de la persona ni
+   * el de quien la invitó ni datos del hogar (la dirección la escribió otra
+   * persona y puede no ser de quien se cree), ni el motivo. De mejor esfuerzo:
+   * no lanza ni demora el rechazo (el envío va en segundo plano).
+   */
+  private notifyInviteeNotApproved(record: InvitationRecord): void {
+    if (!record.email) {
+      return;
+    }
+    void this.mailService.householdRequestNotApproved({ email: record.email });
   }
 
   // ---------------------------------------------------------------------

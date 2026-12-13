@@ -10,6 +10,7 @@ import { AuthService } from './auth.service';
 import { UsersService } from '../users/users.service';
 import { User } from '../users/entities/user.entity';
 import { StorageService } from '../storage/storage.service';
+import { MailService } from '../mail/mail.service';
 import { MediaService } from '../storage/media.service';
 import { MemoryStorageDriver } from '../storage/memory-storage.driver';
 import { createMockRepository } from '../test-utils/mock-repository';
@@ -77,6 +78,7 @@ describe('AuthService — foto de perfil en R2', () => {
           useValue: { findOne, replaceProfilePictureKey: update },
         },
         { provide: StorageService, useValue: storage },
+        { provide: MailService, useValue: {} },
         { provide: MediaService, useValue: media },
         { provide: ConfigService, useValue: { get: jest.fn() } },
         { provide: BetterAuthService, useValue: { api: {} } },

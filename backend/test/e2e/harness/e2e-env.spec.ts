@@ -57,6 +57,7 @@ describe('buildE2eEnv (harness e2e)', () => {
       OPENAI_BASE_URL: 'http://127.0.0.1:45001/v1',
       SMTP_HOST: '127.0.0.1',
       SMTP_PORT: '45002',
+      SMTP_REQUIRE_TLS: 'false',
       RETENTION_ENABLED: 'false',
       VISITOR_QR_SMS_ENABLED: 'false',
     });

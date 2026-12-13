@@ -21,6 +21,10 @@ import { Family } from '../families/entities/family.entity';
 import { EntityManager, In, IsNull, Raw, Repository } from 'typeorm';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
 import { MediaService } from '../storage/media.service';
+import { MailService } from '../mail/mail.service';
+import { scrubPiiInText } from '../common/privacy/pii-mask';
+import { buildEmailVerificationUrl } from '../auth/email-verification-link';
+import { runWithVerificationPurpose } from '../auth/verification-email-context';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   canViewWholeCondominium,
@@ -229,6 +233,8 @@ export class UsersService {
     private readonly media: MediaService,
     // Avisos de cambios de cuenta (`account.changed`): rol, familia y habilitación.
     private readonly notificationsService: NotificationsService,
+    // Avisos por correo de cambios de cuenta (siempre después de confirmar y sin lanzar).
+    private readonly mailService: MailService,
   ) {}
 
   //METODOS
@@ -1059,11 +1065,19 @@ export class UsersService {
   async disable(id: string, actorId: string | null = null) {
     let affected: number | undefined;
     let biometricOutcome: BiometricPurgeOutcome | null = null;
+    // Dirección y nombre de la cuenta, leídos ANTES de la baja lógica (después
+    // ya no se resuelve por id): destinatario del aviso de deshabilitación. Solo
+    // si la cuenta alguna vez se activó: una invitación que nunca se aceptó no
+    // recibe "tu cuenta fue deshabilitada".
+    let noticeRecipient: { email: string; name: string } | null = null;
     try {
       const user = await this.userRepository.findOne({ where: { id } });
       if (!user) {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
       }
+      noticeRecipient = (await this.isAccountActivated(id).catch(() => false))
+        ? { email: user.email, name: user.name }
+        : null;
 
       // La baja, quién la hizo ("Deshabilitada el … por …"; se limpia al
       // habilitar), la titularidad del hogar y la biometría (consentimiento
@@ -1100,6 +1114,12 @@ export class UsersService {
 
     // Recortes del rostro en R2 (nunca lanza; si falla, la retención reintenta).
     await this.releaseBiometrics(biometricOutcome);
+
+    // Baja ya confirmada en la BD: aviso a la persona (neutro, sin motivo).
+    // No lanza ni demora la respuesta.
+    if (noticeRecipient) {
+      void this.mailService.accountDisabled(noticeRecipient);
+    }
 
     try {
       await this.revokeUserSessions(
@@ -1258,6 +1278,27 @@ export class UsersService {
   }
 
   /**
+   * Dirección y nombre de una cuenta (también deshabilitada) que todavía no
+   * está anonimizada, para avisarle que sus datos se eliminan. `null` si no
+   * existe o ya se anonimizó. El llamador la usa en memoria y NO la guarda: es
+   * la dirección que la anonimización borra.
+   */
+  async findErasureNoticeRecipient(
+    id: string,
+  ): Promise<{ email: string; name: string } | null> {
+    const user = await this.userRepository.findOne({
+      where: { id },
+      withDeleted: true,
+      loadEagerRelations: false,
+      select: { id: true, email: true, name: true, anonymizedAt: true },
+    });
+    if (!user || user.anonymizedAt) {
+      return null;
+    }
+    return { email: user.email, name: user.name };
+  }
+
+  /**
    * Anonimiza una cuenta DESHABILITADA (409 si está activa): nombre "Usuario
    * eliminado", email no entregable y único, RUT, teléfono y edad a null; las
    * fotos (clave de R2 y legacy) a null salvo `keepPictures` (su objeto en R2
@@ -1284,7 +1325,7 @@ export class UsersService {
        */
       expectedKey?: string | null;
     },
-  ): Promise<'anonymized' | 'key-changed'> {
+  ): Promise<'anonymized' | 'already-anonymized' | 'key-changed'> {
     const target = await this.findAnonymizationTarget(id);
     if (!target.disabled) {
       throw new ConflictException(ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED);
@@ -1307,7 +1348,7 @@ export class UsersService {
         );
         const [locked] = rowsOf(
           await manager.query(
-            'SELECT "deletedAt", "email", "profilePictureKey" FROM "user" WHERE "id" = $1 FOR UPDATE',
+            'SELECT "deletedAt", "anonymizedAt", "email", "profilePictureKey" FROM "user" WHERE "id" = $1 FOR UPDATE',
             [id],
           ),
         );
@@ -1318,6 +1359,11 @@ export class UsersService {
         if (locked.deletedAt === null || locked.deletedAt === undefined) {
           throw new ConflictException(ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED);
         }
+        // Bajo el lock: solo QUIEN HACE la transición de "no anonimizada" a
+        // "anonimizada" avisa a la persona (dos llamadas simultáneas, p. ej. la
+        // retención y una supresión manual, no mandan dos correos).
+        const alreadyAnonymized =
+          locked.anonymizedAt !== null && locked.anonymizedAt !== undefined;
         const previousEmail =
           typeof locked.email === 'string' ? locked.email : null;
         if (options.expectedKey !== undefined) {
@@ -1385,7 +1431,9 @@ export class UsersService {
         await manager.query('DELETE FROM "vehicles" WHERE "ownerId" = $1', [
           id,
         ]);
-        return 'anonymized' as const;
+        return alreadyAnonymized
+          ? ('already-anonymized' as const)
+          : ('anonymized' as const);
       },
     );
     // Recortes del rostro en R2 (nunca lanza; si falla, la retención reintenta).
@@ -1631,9 +1679,28 @@ export class UsersService {
     // Corrección P5 (cyber B2, toma de cuentas): si el super-admin cambia el
     // email de OTRO usuario, el email nuevo queda sin verificar y se cierran
     // todas las sesiones del usuario (el email es la identidad de login).
+    const previousEmail = target.email;
+    const previousWasConfirmed =
+      target.emailVerified === true || target.activatedAt != null;
     const updated = await this.update(id, updateUserDto, {
       resetEmailVerification: changesOthersEmail,
     });
+    // Cambio de correo (propio o de la plataforma, ya guardado): avisos y
+    // confirmación de la dirección nueva (ver `notifyEmailChanged`).
+    const newEmail = updated.email;
+    if (
+      updateUserDto.email !== undefined &&
+      newEmail.toLowerCase() !== (previousEmail ?? '').toLowerCase()
+    ) {
+      void this.notifyEmailChanged({
+        userId: id,
+        previousEmail,
+        newEmail,
+        name: updated.name,
+        previousWasConfirmed: previousWasConfirmed,
+        by: changesOthersEmail ? 'administration' : 'self',
+      });
+    }
     if (changesOthersEmail) {
       await this.revokeUserSessions(id);
     }
@@ -1670,6 +1737,115 @@ export class UsersService {
       });
     }
     return updated;
+  }
+
+  /**
+   * ¿La cuenta alguna vez se activó? Tiene `activatedAt`, el correo confirmado o
+   * ya definió su contraseña (una cuenta activada antes de existir
+   * `activatedAt` lo tiene en `NULL`). Una invitación que nunca se aceptó no.
+   */
+  private async isAccountActivated(userId: string): Promise<boolean> {
+    const rows = rowsOf(
+      await this.userRepository.manager.query(
+        `SELECT ("emailVerified" OR "activatedAt" IS NOT NULL OR EXISTS (
+            SELECT 1 FROM "account" a WHERE a."userId" = u."id" AND a."providerId" = 'credential'
+          )) AS "activated"
+          FROM "user" u WHERE u."id" = $1`,
+        [userId],
+      ),
+    );
+    return rows[0]?.activated === true;
+  }
+
+  /** Aviso de cuenta habilitada de nuevo (nunca lanza; solo cuentas que alguna vez se activaron). */
+  private async noticeAccountEnabled(id: string): Promise<void> {
+    try {
+      const user = await this.userRepository.findOne({
+        where: { id },
+        loadEagerRelations: false,
+        select: { id: true, email: true, name: true },
+      });
+      if (user && (await this.isAccountActivated(id))) {
+        await this.mailService.accountEnabled({
+          email: user.email,
+          name: user.name,
+        });
+      }
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo preparar el aviso de cuenta habilitada: ${scrubPiiInText(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
+  }
+
+  /**
+   * Correos de un cambio de correo YA GUARDADO. Nunca lanza (el cambio ya
+   * está hecho; un fallo solo se registra) y se llama con `void`.
+   *
+   *  - Al correo ANTERIOR: aviso, solo si estaba confirmado o la cuenta ya
+   *    estaba activada (`previousWasConfirmed`), con la dirección nueva
+   *    enmascarada.
+   *  - A la dirección NUEVA:
+   *      · `self` (la persona cambió su propio correo): confirmación NEUTRA, sin
+   *        nombre ni texto del usuario, con el enlace de verificación de
+   *        better-auth. Una dirección que alguien pudo escribir a propósito
+   *        para molestar a un tercero nunca recibe el nombre de la cuenta.
+   *      · `administration` (la plataforma lo cambió): si la cuenta estaba
+   *        PENDIENTE de activar (el cambio borró su enlace de activación) se
+   *        reenvía la ACTIVACIÓN a la dirección nueva; si ya estaba en uso, la
+   *        confirmación "La administración actualizó el correo de tu cuenta".
+   */
+  async notifyEmailChanged(input: {
+    userId: string;
+    previousEmail: string;
+    newEmail: string;
+    name: string;
+    previousWasConfirmed: boolean;
+    by: 'self' | 'administration';
+  }): Promise<void> {
+    try {
+      void this.mailService.emailChangedPrevious({
+        userId: input.userId,
+        previousEmail: input.previousEmail,
+        newEmail: input.newEmail,
+        name: input.name,
+        previousWasConfirmed: input.previousWasConfirmed,
+      });
+      const frontendUrl =
+        this.configService.get<string>('FRONTEND_URL') ||
+        'http://localhost:5173';
+      const callbackURL = `${frontendUrl}/auth/confirm-account`;
+      if (input.by === 'self') {
+        const context = await this.betterAuthService.instance.$context;
+        const url = await buildEmailVerificationUrl(
+          context,
+          input.newEmail,
+          callbackURL,
+        );
+        await this.mailService.emailChangeConfirmation({
+          userId: input.userId,
+          newEmail: input.newEmail,
+          url,
+        });
+        return;
+      }
+      if (!(await this.isAccountActivated(input.userId))) {
+        await this.sendActivationEmail({
+          id: input.userId,
+          email: input.newEmail,
+        });
+        return;
+      }
+      await runWithVerificationPurpose('administration', () =>
+        this.betterAuthService.api.sendVerificationEmail({
+          body: { email: input.newEmail, callbackURL },
+        }),
+      );
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo enviar la confirmación tras el cambio de correo: ${scrubPiiInText(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
   }
 
   /**
@@ -1923,6 +2099,9 @@ export class UsersService {
     await this.assertVisibleToActor(id, actor);
     await this.assertNotPlatformAccount(id, actor, 'habilitar');
     const result = await this.enable(id);
+    // Habilitada de nuevo: aviso por correo (no lanza ni demora la respuesta),
+    // solo si la cuenta alguna vez se activó.
+    void this.noticeAccountEnabled(id);
     // Una cuenta deshabilitada no puede recibir avisos, así que solo se avisa
     // la habilitación (la verá al volver a entrar).
     await this.notifyAccountChange({

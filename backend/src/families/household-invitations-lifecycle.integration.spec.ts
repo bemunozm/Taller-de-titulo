@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { ConflictException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import type { AuditService } from '../audit/audit.service';
+import type { MailService } from '../mail/mail.service';
 import {
   buildTypeOrmOptions,
   readerFromEnv,
@@ -93,6 +94,7 @@ suite('Solicitudes de invitación: ciclo de vida (Postgres real)', () => {
       fakeUsers as unknown as UsersService,
       { notify: jest.fn() } as unknown as NotificationsService,
       { log: jest.fn() } as unknown as AuditService,
+      { householdRequestNotApproved: jest.fn() } as unknown as MailService,
     );
     organizationId = randomUUID();
     await dataSource.query(

@@ -55,6 +55,7 @@ import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 import type { AuditCaptureRequest } from '../audit/audit-capture';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
+import { MailService } from '../mail/mail.service';
 import {
   DataExportService,
   dataExportFileName,
@@ -70,6 +71,7 @@ export class AuthController {
   constructor(
     private readonly authService: AuthService,
     private readonly dataExportService: DataExportService,
+    private readonly mailService: MailService,
   ) {}
 
   @Post('confirm-account')
@@ -107,39 +109,17 @@ export class AuthController {
   @Post('request-code')
   @RateLimit('auth-public')
   @ApiOperation({
-    summary: 'Solicitar código de confirmación',
+    summary: 'Solicitar enlace de confirmación',
     description:
-      'Reenvía un nuevo código de confirmación al email del usuario. Solo funciona para cuentas no confirmadas.',
+      'Envía un enlace de confirmación al correo de una cuenta pendiente de confirmar. Responde lo mismo exista o no la cuenta y esté o no confirmada (no revela si un correo tiene cuenta).',
   })
   @ApiResponse({
     status: 200,
-    description: 'Código enviado exitosamente',
+    description: 'Solicitud recibida (siempre la misma respuesta)',
     schema: {
       type: 'string',
       example:
-        'Nuevo código de verificación enviado. Revisa tu email y completa la confirmación de tu cuenta.',
-    },
-  })
-  @ApiNotFoundResponse({
-    description: 'Usuario no encontrado',
-    schema: {
-      type: 'object',
-      properties: {
-        message: { type: 'string', example: 'El Usuario no existe' },
-        error: { type: 'string', example: 'Not Found' },
-        statusCode: { type: 'number', example: 404 },
-      },
-    },
-  })
-  @ApiBadRequestResponse({
-    description: 'Usuario ya confirmado',
-    schema: {
-      type: 'object',
-      properties: {
-        message: { type: 'string', example: 'El Usuario ya está confirmado' },
-        error: { type: 'string', example: 'Bad Request' },
-        statusCode: { type: 'number', example: 400 },
-      },
+        'Si existe una cuenta pendiente de confirmar con ese correo, te enviamos un enlace de confirmación. Revisa tu correo.',
     },
   })
   @ApiBody({ type: RequestConfirmationCodeDto })
@@ -386,6 +366,8 @@ export class AuthController {
     @Res({ passthrough: true }) res: ExpressResponse,
   ): Promise<PersonalDataExport> {
     const data = await this.dataExportService.exportForUser(req.user.id);
+    // Aviso de seguridad por correo: no lanza ni demora la descarga.
+    void this.mailService.dataExported({ userId: req.user.id });
     res.setHeader(
       'Content-Disposition',
       `attachment; filename="${dataExportFileName(data.generatedAt)}"`,
@@ -395,6 +377,7 @@ export class AuthController {
   }
 
   @Post('profile')
+  @RateLimit('auth-profile-update')
   @UseGuards(AuthGuard)
   @ApiBearerAuth('JWT-auth')
   @Auditable({
@@ -407,7 +390,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Actualizar perfil del usuario',
     description:
-      'Permite al usuario actualizar su información de perfil (nombre, teléfono, edad).',
+      'Permite al usuario actualizar su información de perfil (nombre, correo, teléfono, edad). Límite: 20 por hora por usuario (cambiar el correo dispara correos a dos direcciones).',
   })
   @ApiResponse({
     status: 200,
@@ -420,6 +403,7 @@ export class AuthController {
   @ApiUnauthorizedResponse({
     description: 'Token inválido o expirado',
   })
+  @ApiResponse({ status: 429, description: 'Demasiadas solicitudes' })
   @ApiBody({ type: UpdateProfileDto })
   updateProfile(
     @Request() req: AuthenticatedRequest,
@@ -459,7 +443,7 @@ export class AuthController {
   })
   @ApiBody({ type: UpdateCurrentUserPasswordDto })
   async updateCurrentUserPassword(
-    @Req() req: ExpressRequest,
+    @Req() req: AuthenticatedRequest,
     @Res({ passthrough: true }) res: ExpressResponse,
     @Body() updateCurrentUserPasswordDto: UpdateCurrentUserPasswordDto,
   ): Promise<string> {
@@ -467,6 +451,7 @@ export class AuthController {
       await this.authService.updateCurrentUserPassword(
         updateCurrentUserPasswordDto,
         buildBetterAuthHeaders(req),
+        req.user.id,
       );
     // better-auth revocó todas las sesiones y abrió una nueva: sin reenviar su
     // cookie, el usuario quedaría deslogueado en su próximo request.

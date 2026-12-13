@@ -71,6 +71,9 @@ services:
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASS: ${SMTP_PASS:-}
+      # TLS is mandatory by default (STARTTLS, or implicit TLS on port 465). Set to
+      # "false" only if the provider does not offer STARTTLS.
+      SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-true}
       # Sender of every email ("Name <address@domain>"). Required: the backend
       # refuses to start in production without it.
       MAIL_FROM: ${MAIL_FROM:?MAIL_FROM is required}

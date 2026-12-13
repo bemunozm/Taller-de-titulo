@@ -88,6 +88,9 @@ export function buildE2eEnv(
 
     SMTP_HOST: options.smtpHost,
     SMTP_PORT: String(options.smtpPort),
+    // El sumidero local no habla TLS: sin esto el SMTP (TLS obligatorio por
+    // defecto) rechazaría todo correo de los e2e.
+    SMTP_REQUIRE_TLS: 'false',
 
     RETENTION_ENABLED: 'false',
     VISITOR_QR_SMS_ENABLED: 'false',

@@ -21,6 +21,7 @@ import {
   REQUESTER_NOT_HEAD_MESSAGE,
 } from './household-invitations.service';
 import type { HouseholdService } from './household.service';
+import type { MailService } from '../mail/mail.service';
 
 const ORG_A = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
 const ORG_B = '9c8b7a65-4d3e-4c2b-8a1f-0e9d8c7b6a50';
@@ -100,6 +101,7 @@ describe('HouseholdInvitationsService', () => {
     discardProvisionedAccount: jest.Mock;
   };
   let notify: jest.Mock;
+  let householdRequestNotApproved: jest.Mock;
   let auditLog: jest.Mock;
   let service: HouseholdInvitationsService;
 
@@ -172,6 +174,7 @@ describe('HouseholdInvitationsService', () => {
       discardProvisionedAccount: jest.fn().mockResolvedValue(undefined),
     };
     notify = jest.fn().mockResolvedValue([]);
+    householdRequestNotApproved = jest.fn().mockResolvedValue(undefined);
     auditLog = jest.fn().mockResolvedValue(undefined);
     const dataSource = {
       query: jest.fn(run),
@@ -185,6 +188,7 @@ describe('HouseholdInvitationsService', () => {
       usersService as unknown as UsersService,
       { notify } as unknown as NotificationsService,
       { log: auditLog } as unknown as AuditService,
+      { householdRequestNotApproved } as unknown as MailService,
     );
   });
 
@@ -1125,6 +1129,7 @@ describe('HouseholdInvitationsService', () => {
         usersService as unknown as UsersService,
         { notify } as unknown as NotificationsService,
         { log: auditLog } as unknown as AuditService,
+        { householdRequestNotApproved } as unknown as MailService,
       );
 
       const results = await Promise.allSettled([
@@ -1194,6 +1199,67 @@ describe('HouseholdInvitationsService', () => {
       expect(input.message).not.toContain('Pedro');
       expect(input.message).toContain('El motivo está en la solicitud');
       expect(input.data).toMatchObject({ status: 'rejected' });
+    });
+
+    it('avisa por correo a la persona invitada DESPUÉS de rechazar: solo la dirección, sin el nombre de nadie ni el motivo', async () => {
+      rejectSetup();
+
+      await service.reject(adminActor(), INVITATION_ID, 'No corresponde');
+
+      expect(householdRequestNotApproved).toHaveBeenCalledTimes(1);
+      expect(householdRequestNotApproved).toHaveBeenCalledWith({
+        email: 'pedro@correo.cl',
+      });
+      const passed = JSON.stringify(householdRequestNotApproved.mock.calls);
+      expect(passed).not.toContain('No corresponde');
+      expect(passed).not.toContain('Pedro Pérez');
+      expect(passed).not.toContain(HEAD.name);
+    });
+
+    it('no envía correo si el rechazo falla (404 o ya decidida)', async () => {
+      await expect(
+        service.reject(adminActor(), INVITATION_ID, undefined),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      onQuery = (sql) =>
+        sql.startsWith('SELECT 1 AS "ok" FROM "household_invitations"')
+          ? [{ ok: 1 }]
+          : undefined;
+      await expect(
+        service.reject(adminActor(), INVITATION_ID, undefined),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      expect(householdRequestNotApproved).not.toHaveBeenCalled();
+    });
+
+    it('una solicitud depurada (sin correo) no envía nada', async () => {
+      onQuery = (sql) =>
+        sql.includes('SET "status" = \'rejected\'')
+          ? [row({ status: 'rejected', email: null, name: null })]
+          : undefined;
+
+      await service.reject(adminActor(), INVITATION_ID, undefined);
+
+      expect(householdRequestNotApproved).not.toHaveBeenCalled();
+    });
+
+    it('no depende de poder leer al titular: el rechazo se completa y el correo sale igual (no lleva su nombre)', async () => {
+      onQuery = (sql) => {
+        if (sql.includes('SET "status" = \'rejected\'')) {
+          return [row({ status: 'rejected' })];
+        }
+        if (sql.includes('SELECT "name" FROM "user"')) {
+          return [];
+        }
+        return undefined;
+      };
+
+      await expect(
+        service.reject(adminActor(), INVITATION_ID, undefined),
+      ).resolves.toMatchObject({ status: 'rejected' });
+
+      expect(householdRequestNotApproved).toHaveBeenCalledWith({
+        email: 'pedro@correo.cl',
+      });
     });
 
     it('sin motivo guarda null', async () => {

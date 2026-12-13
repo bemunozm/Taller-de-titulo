@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { MailService } from '../mail/mail.service';
 import { MediaService } from '../storage/media.service';
 import { UsersService } from '../users/users.service';
 
@@ -36,13 +37,29 @@ export class DisabledUserAnonymizer {
   constructor(
     private readonly usersService: UsersService,
     private readonly media: MediaService,
+    private readonly mailService: MailService,
   ) {}
 
-  /** 404 si no existe; 409 si la cuenta no está deshabilitada. */
-  async anonymize(userId: string): Promise<DisabledUserAnonymization> {
+  /**
+   * 404 si no existe; 409 si la cuenta no está deshabilitada.
+   *
+   * El aviso "tus datos fueron eliminados" sale solo si ESTA llamada hizo la
+   * transición a anonimizada. Por defecto va en segundo plano (no demora la
+   * respuesta de una supresión interactiva); `awaitNotice` lo espera, para el
+   * barrido de retención: así los avisos salen uno tras otro y no N a la vez.
+   */
+  async anonymize(
+    userId: string,
+    options: { awaitNotice?: boolean } = {},
+  ): Promise<DisabledUserAnonymization> {
     let alreadyAnonymized: boolean | undefined;
     let picturesDeleted = 0;
     let picturePending = false;
+    let transitioned = false;
+    // Dirección de la cuenta ANTES de anonimizarla (después ya no existe): solo
+    // en memoria, para el aviso de datos eliminados. No se guarda en ninguna parte.
+    const noticeRecipient =
+      await this.usersService.findErasureNoticeRecipient(userId);
     // Si el traspaso (o una subida) cambió la clave entre la lectura y la
     // anonimización, esa fila NO se anonimiza (sería dejar huérfano el objeto
     // nuevo) y se vuelve a leer: ahora se borra el objeto con su clave actual.
@@ -65,16 +82,40 @@ export class DisabledUserAnonymizer {
       });
       if (outcome !== 'key-changed') {
         picturePending = pending;
+        transitioned = outcome === 'anonymized';
         break;
       }
       // Última ronda sin éxito: la retención diaria la reintenta (la cuenta
       // sigue sin anonimizar, con su foto).
       picturePending = true;
     }
+    // Anonimización ya confirmada: último correo a la dirección anterior. Solo
+    // si esta llamada hizo la transición (no si la cuenta ya estaba anonimizada
+    // o la hizo otra llamada al mismo tiempo).
+    if (transitioned && noticeRecipient) {
+      const notice = this.notifyErased(noticeRecipient, picturePending);
+      if (options.awaitNotice) {
+        await notice;
+      } else {
+        void notice;
+      }
+    }
     return {
       alreadyAnonymized: alreadyAnonymized ?? false,
       picturesDeleted,
       picturePending,
     };
+  }
+
+  /** Nunca lanza: un correo que falla no revierte ni interrumpe la anonimización. */
+  private async notifyErased(
+    recipient: { email: string; name: string },
+    photosPending: boolean,
+  ): Promise<void> {
+    try {
+      await this.mailService.accountDataErased(recipient, { photosPending });
+    } catch {
+      // `MailService` ya registra el tipo de correo y el código de fallo.
+    }
   }
 }

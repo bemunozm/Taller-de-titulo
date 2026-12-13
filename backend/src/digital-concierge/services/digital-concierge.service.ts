@@ -1113,6 +1113,7 @@ export class DigitalConciergeService {
       visit.visitorName,
       visit.visitorPhone,
       visit.shortCode,
+      visit.organizationId,
     ).catch((error: unknown) => {
       this.logger.warn(
         `No se pudo enviar por SMS el QR de la visita ${visit.id}: ${errorMessage(error)}`,
@@ -1829,13 +1830,19 @@ export class DigitalConciergeService {
     visitorName: string,
     visitorPhone: string,
     shortCode: string | null = null,
+    organizationId: string | null = null,
   ): Promise<void> {
     const qrDataUrl = await this.qrcodeService.generateAccessQR(qrCode);
+    // Nombre real del condominio de la visita (el correo ya no lo trae fijo).
+    const condominiumName = organizationId
+      ? await this.usersService.findOrganizationName(organizationId)
+      : null;
     const sent = await this.smsService.sendQRCodeSMS({
       phone: visitorPhone,
       visitorName,
       qrDataUrl,
       visitId,
+      condominiumName,
       ...(shortCode ? { shortCode } : {}),
     });
     if (sent) {
