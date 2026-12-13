@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -15,6 +16,7 @@ import {
   unitEmbedding,
 } from '../test-utils/face-fixtures';
 import type { AuditService } from '../audit/audit.service';
+import type { MailService } from '../mail/mail.service';
 import { StorageService } from '../storage/storage.service';
 import {
   FaceAnalysisBusyError,
@@ -400,6 +402,10 @@ function build(
   } as unknown as ConfigService;
   const auditLog = jest.fn().mockResolvedValue(undefined);
   const limiter = new FaceAnalysisLimiter(config);
+  const mail = {
+    faceConsentGranted: jest.fn().mockResolvedValue(undefined),
+    faceConsentRevoked: jest.fn().mockResolvedValue(undefined),
+  };
   const service = new BiometricsService(
     repository as unknown as BiometricsRepository,
     config,
@@ -408,8 +414,9 @@ function build(
     kit.media,
     limiter,
     { log: auditLog } as unknown as AuditService,
+    mail as unknown as MailService,
   );
-  return { service, repository, kit, analyzeFace, auditLog, limiter };
+  return { service, repository, kit, analyzeFace, auditLog, limiter, mail };
 }
 
 async function consent(service: BiometricsService, who = actor()) {
@@ -1650,6 +1657,218 @@ describe('BiometricsService', () => {
       await expect(
         service.listConsentedUsers(admin({ organizationId: null }), {}),
       ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  describe('avisos por correo', () => {
+    const admin = () =>
+      actor({
+        userId: ADMIN,
+        permissionNames: new Set(['biometrics.manage']),
+      });
+
+    beforeEach(() => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    it('otorgar un consentimiento NUEVO avisa exactamente una vez, tras confirmarlo', async () => {
+      const { service, repository, mail } = build();
+      const grant = jest.spyOn(repository, 'grantConsent');
+
+      await consent(service);
+
+      expect(mail.faceConsentGranted).toHaveBeenCalledTimes(1);
+      expect(mail.faceConsentGranted).toHaveBeenCalledWith(USER);
+      expect(mail.faceConsentRevoked).not.toHaveBeenCalled();
+      // Después de que el repositorio (la transacción) terminó.
+      expect(grant.mock.invocationCallOrder[0]).toBeLessThan(
+        mail.faceConsentGranted.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('aceptar una versión nueva del texto (consentimiento nuevo) también avisa', async () => {
+      const { service, repository, mail } = build();
+      await consent(service);
+      repository.consents[0].textVersion = '0.9';
+
+      await consent(service);
+
+      expect(mail.faceConsentGranted).toHaveBeenCalledTimes(2);
+    });
+
+    it('la repetición idempotente del consentimiento NO avisa', async () => {
+      const { service, mail } = build();
+      await consent(service);
+      mail.faceConsentGranted.mockClear();
+
+      const again = await consent(service);
+
+      expect(again.changed).toBe(false);
+      expect(mail.faceConsentGranted).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'texto no vigente',
+        (service: BiometricsService) =>
+          service.grantConsent(actor(), { textVersion: '0.1' }),
+      ],
+      [
+        'sin declarar mayoría de edad',
+        (service: BiometricsService) =>
+          service.grantConsent(actor(), { textVersion: CURRENT }),
+      ],
+    ])('si otorgar falla (%s) NO avisa', async (_name, run) => {
+      const { service, mail } = build();
+      await expect(run(service)).rejects.toBeInstanceOf(BadRequestException);
+      expect(mail.faceConsentGranted).not.toHaveBeenCalled();
+    });
+
+    it('si otorgar falla por menor de edad o interruptor apagado NO avisa', async () => {
+      const young = build();
+      young.repository.ages.set(USER, 15);
+      await expect(consent(young.service)).rejects.toBeInstanceOf(
+        ForbiddenException,
+      );
+      expect(young.mail.faceConsentGranted).not.toHaveBeenCalled();
+
+      const off = build({ FACE_ENROLLMENT_ENABLED: 'false' });
+      await expect(consent(off.service)).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
+      expect(off.mail.faceConsentGranted).not.toHaveBeenCalled();
+    });
+
+    it('si el repositorio rechaza al otorgar, NO avisa', async () => {
+      const { service, repository, mail } = build();
+      jest
+        .spyOn(repository, 'grantConsent')
+        .mockRejectedValue(new Error('base caída'));
+      await expect(consent(service)).rejects.toThrow('base caída');
+      expect(mail.faceConsentGranted).not.toHaveBeenCalled();
+    });
+
+    it('revocar el propio consentimiento avisa una vez con by self, tras confirmar', async () => {
+      const { service, repository, mail } = build();
+      repository.consents.push(baseConsent('c1', USER, ORG));
+      const revoke = jest.spyOn(repository, 'revokeAndPurge');
+
+      await service.revokeOwnConsent(actor());
+
+      expect(mail.faceConsentRevoked).toHaveBeenCalledTimes(1);
+      expect(mail.faceConsentRevoked).toHaveBeenCalledWith(USER, 'self');
+      expect(mail.faceConsentGranted).not.toHaveBeenCalled();
+      expect(revoke.mock.invocationCallOrder[0]).toBeLessThan(
+        mail.faceConsentRevoked.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('revocar lo propio avisa aunque R2 falle al borrar el recorte', async () => {
+      const { service, kit, analyzeFace, mail } = build();
+      analyzeFace.mockResolvedValue(accepted());
+      await consent(service);
+      await service.enroll(actor(), file(), 'front');
+      const [key] = [...kit.driver.objects.keys()];
+      kit.driver.failDeleteOf.add(key);
+
+      await service.revokeOwnConsent(actor());
+
+      expect(mail.faceConsentRevoked).toHaveBeenCalledTimes(1);
+    });
+
+    it('revocar lo propio sin nada que revocar (idempotente) NO avisa', async () => {
+      const { service, mail } = build();
+      await service.revokeOwnConsent(actor());
+      expect(mail.faceConsentRevoked).not.toHaveBeenCalled();
+
+      const { service: again, repository, mail: mail2 } = build();
+      repository.consents.push(baseConsent('c1', USER, ORG));
+      await again.revokeOwnConsent(actor());
+      mail2.faceConsentRevoked.mockClear();
+      await again.revokeOwnConsent(actor());
+      expect(mail2.faceConsentRevoked).not.toHaveBeenCalled();
+    });
+
+    it('si la revocación propia falla, NO avisa', async () => {
+      const { service, repository, mail } = build();
+      jest
+        .spyOn(repository, 'revokeAndPurge')
+        .mockRejectedValue(new Error('base caída'));
+      await expect(service.revokeOwnConsent(actor())).rejects.toThrow(
+        'base caída',
+      );
+      expect(mail.faceConsentRevoked).not.toHaveBeenCalled();
+    });
+
+    it('la administración revoca: avisa una vez a la PERSONA con by administration, tras confirmar', async () => {
+      const { service, repository, mail } = build();
+      repository.consents.push(baseConsent('c1', USER, ORG));
+      const revoke = jest.spyOn(repository, 'revokeAndPurge');
+
+      await service.revokeForAdmin(admin(), USER, 'a pedido');
+
+      expect(mail.faceConsentRevoked).toHaveBeenCalledTimes(1);
+      expect(mail.faceConsentRevoked).toHaveBeenCalledWith(
+        USER,
+        'administration',
+      );
+      expect(revoke.mock.invocationCallOrder[0]).toBeLessThan(
+        mail.faceConsentRevoked.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('revocación de administración: la repetición idempotente NO avisa', async () => {
+      const { service, repository, mail } = build();
+      repository.consents.push({
+        ...baseConsent('c1', USER, ORG),
+        revokedAt: new Date(),
+      });
+      await service.revokeForAdmin(admin(), USER);
+      expect(mail.faceConsentRevoked).not.toHaveBeenCalled();
+    });
+
+    it('revocación de administración: 404 o fallo NO avisan', async () => {
+      const { service, repository, mail } = build();
+      await expect(
+        service.revokeForAdmin(admin(), USER),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      repository.consents.push(baseConsent('c1', USER, ORG));
+      jest
+        .spyOn(repository, 'revokeAndPurge')
+        .mockRejectedValue(new Error('base caída'));
+      await expect(service.revokeForAdmin(admin(), USER)).rejects.toThrow(
+        'base caída',
+      );
+      expect(mail.faceConsentRevoked).not.toHaveBeenCalled();
+    });
+
+    it('borrar una pose suelta NO avisa', async () => {
+      const { service, repository, analyzeFace, mail } = build();
+      analyzeFace.mockResolvedValue(accepted());
+      await consent(service);
+      await service.enroll(actor(), file(), 'front');
+      await service.deleteEnrollment(actor(), repository.enrollments[0].id);
+      expect(mail.faceConsentRevoked).not.toHaveBeenCalled();
+    });
+
+    it('un correo que rechaza no rompe la respuesta (otorgar, revocar y revocar por administración)', async () => {
+      const { service, repository, mail } = build();
+      mail.faceConsentGranted.mockRejectedValue(new Error('smtp'));
+      mail.faceConsentRevoked.mockRejectedValue(new Error('smtp'));
+
+      await expect(consent(service)).resolves.toMatchObject({ changed: true });
+      await expect(service.revokeOwnConsent(actor())).resolves.toMatchObject({
+        changed: true,
+      });
+      repository.consents.push(baseConsent('c9', USER, ORG));
+      await expect(
+        service.revokeForAdmin(admin(), USER),
+      ).resolves.toMatchObject({ revoked: true });
+      // Deja pasar los `catch` pendientes: ninguno debe quedar sin manejar.
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mail.faceConsentGranted).toHaveBeenCalledTimes(1);
+      expect(mail.faceConsentRevoked).toHaveBeenCalledTimes(2);
     });
   });
 });

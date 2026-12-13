@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuditModule } from '../audit/audit.module';
+import { MailModule } from '../mail/mail.module';
 import { UsersModule } from '../users/users.module';
 import { WorkersModule } from '../workers/workers.module';
 import { BiometricsController } from './biometrics.controller';
@@ -33,6 +34,8 @@ import { FaceReviewService } from './face-review.service';
     // User: repositorio de AuthGuard/AuthorizationGuard.
     UsersModule,
     AuditModule,
+    // Avisos de autorización y eliminación del registro de rostro.
+    MailModule,
     // Análisis de rostro (`WorkerNotifierService.analyzeFace`).
     WorkersModule,
     // Guardado de la identidad que manda el worker con cada paso.
