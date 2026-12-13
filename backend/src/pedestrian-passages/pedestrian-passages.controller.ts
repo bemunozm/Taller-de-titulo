@@ -5,7 +5,6 @@ import {
   HttpCode,
   HttpStatus,
   Param,
-  ParseUUIDPipe,
   Post,
   Query,
   Req,
@@ -13,6 +12,7 @@ import {
   StreamableFile,
   UseGuards,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import type { Response } from 'express';
 import { imageResponse } from '../storage/send-image';
 import {
@@ -165,7 +165,7 @@ export class PedestrianPassagesController {
       'El paso no existe, es de otro condominio o el usuario no ve el condominio completo',
   })
   async getPassage(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return await this.passagesService.findOneForActor(id, actor);
@@ -202,7 +202,7 @@ export class PedestrianPassagesController {
       'El paso no existe, es de otro condominio, el usuario no ve el condominio completo o no tiene rostro',
   })
   async getPassageFace(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
@@ -232,7 +232,7 @@ export class PedestrianPassagesController {
       'El paso no existe, es de otro condominio, el usuario no ve el condominio completo o no tiene imagen',
   })
   async getPassageSnapshot(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {

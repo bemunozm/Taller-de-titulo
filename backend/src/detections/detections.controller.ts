@@ -7,11 +7,11 @@ import {
   Req,
   Param,
   Patch,
-  ParseUUIDPipe,
   Query,
   Res,
   type StreamableFile,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import type { Response } from 'express';
 import { imageResponse } from '../storage/send-image';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
@@ -243,7 +243,7 @@ export class DetectionsController {
   @ApiForbiddenResponse({ description: 'Requiere detections.read' })
   @ApiNotFoundResponse({ description: 'Detección no visible o sin imagen' })
   async getPlateCrop(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
@@ -279,7 +279,7 @@ export class DetectionsController {
   @ApiForbiddenResponse({ description: 'Requiere detections.read' })
   @ApiNotFoundResponse({ description: 'Detección no visible o sin imagen' })
   async getPlateFrame(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
@@ -397,7 +397,7 @@ export class DetectionsController {
     description: 'El intento no existe o está fuera del alcance del usuario',
   })
   async getAttempt(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     const attempt = await this.plates.findAttemptById(
@@ -452,7 +452,9 @@ export class DetectionsController {
       },
     },
   })
-  async checkPendingDetectionStatus(@Param('id', ParseUUIDPipe) id: string) {
+  async checkPendingDetectionStatus(
+    @Param('id', ParseUuidLowercasePipe) id: string,
+  ) {
     return this.plates.checkPendingDetectionStatus(
       id,
       await this.tenantContext.getContext(),
@@ -492,7 +494,7 @@ export class DetectionsController {
     description: 'Detección ya respondida (otra respuesta ganó el claim)',
   })
   async respondToPendingDetection(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Req() req: DetectionsHttpRequest,
     @Body() dto: RespondPendingDetectionDto,
   ) {

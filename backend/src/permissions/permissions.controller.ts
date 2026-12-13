@@ -7,9 +7,9 @@ import {
   Param,
   Delete,
   UseGuards,
-  ParseUUIDPipe,
   Req,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiTags,
   ApiOperation,
@@ -272,7 +272,7 @@ export class PermissionsController {
       },
     },
   })
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
+  findOne(@Param('id', ParseUuidLowercasePipe) id: string) {
     return this.permissionsService.findOne(id);
   }
 
@@ -319,7 +319,7 @@ export class PermissionsController {
   @ApiBadRequestResponse({ description: 'Datos inválidos' })
   @ApiBody({ type: UpdatePermissionDto })
   async update(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updatePermissionDto: UpdatePermissionDto,
     @CurrentTenant() tenant: TenantContext,
     @Req() request: AuditCaptureRequest,
@@ -380,7 +380,7 @@ export class PermissionsController {
     },
   })
   remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.permissionsService.remove(id, tenant);

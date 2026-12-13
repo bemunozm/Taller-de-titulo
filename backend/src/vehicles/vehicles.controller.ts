@@ -8,10 +8,10 @@ import {
   Delete,
   UseGuards,
   Logger,
-  ParseUUIDPipe,
   Query,
   Req,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiTags,
   ApiOperation,
@@ -351,7 +351,7 @@ export class VehiclesController {
       '❌ No tiene permiso para ver vehículos (requiere vehicles.read)',
   })
   async findOne(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ): Promise<VehicleDetailView> {
     return this.toDetail(
@@ -400,7 +400,7 @@ export class VehiclesController {
       '❌ No tiene permiso para ver vehículos (requiere vehicles.read)',
   })
   async passages(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Query() query: ListVehiclePassagesQueryDto,
     @CurrentActor() actor: TenantActor,
   ): Promise<VehiclePassagesPage> {
@@ -468,7 +468,7 @@ export class VehiclesController {
       '❌ No tiene permiso para actualizar vehículos (requiere vehicles.update)',
   })
   async update(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: UpdateVehicleDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -523,7 +523,7 @@ export class VehiclesController {
       '❌ No tiene permiso para eliminar vehículos (requiere vehicles.delete)',
   })
   async remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {

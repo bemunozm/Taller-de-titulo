@@ -6,7 +6,6 @@ import {
   Patch,
   Param,
   Delete,
-  ParseUUIDPipe,
   Query,
   UseGuards,
   HttpCode,
@@ -15,6 +14,7 @@ import {
   BadRequestException,
   Req,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import { isShortCode, normalizeShortCode } from './visit-short-code';
 import {
   ApiTags,
@@ -504,7 +504,7 @@ export class VisitsController {
     description: '❌ No tiene permiso para ver visitas (requiere visits.read)',
   })
   findOne(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return this.visitsService.findOneForActor(id, actor);
@@ -571,7 +571,7 @@ export class VisitsController {
       '❌ No tiene permiso para actualizar visitas (requiere visits.update)',
   })
   async update(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updateVisitDto: UpdateVisitDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -633,7 +633,7 @@ export class VisitsController {
       '❌ No tiene permiso para registrar entradas (requiere visits.check-in)',
   })
   async checkIn(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -692,7 +692,7 @@ export class VisitsController {
       '❌ No tiene permiso para registrar salidas (requiere visits.check-out)',
   })
   async checkOut(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -750,7 +750,7 @@ export class VisitsController {
       '❌ No tiene permiso para cancelar visitas (requiere visits.update)',
   })
   async cancel(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -804,7 +804,7 @@ export class VisitsController {
       '❌ No tiene permiso para eliminar visitas (requiere visits.delete)',
   })
   async remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {

@@ -8,12 +8,12 @@ import {
   Param,
   Patch,
   Query,
-  ParseUUIDPipe,
   Req,
   Res,
   StreamableFile,
   UseGuards,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import type { Response } from 'express';
 import { imageResponse } from '../storage/send-image';
 import {
@@ -102,7 +102,7 @@ export class AnomaliesController {
       'La anomalía no existe, es de otro condominio o el usuario no ve el condominio completo',
   })
   async getAnomaly(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return await this.anomaliesService.findOneForActor(id, actor);
@@ -130,7 +130,7 @@ export class AnomaliesController {
       'La anomalía no existe, es de otro condominio, el usuario no ve el condominio completo o no tiene imagen',
   })
   async getAnomalySnapshot(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
@@ -167,7 +167,7 @@ export class AnomaliesController {
       'La anomalía no existe, es de otro condominio o el usuario no ve el condominio completo',
   })
   async updateAnomalyStatus(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: UpdateAnomalyStatusDto,
     @CurrentActor() actor: TenantActor,
     // El interceptor de auditoría lee `auditNewValue` de la request.

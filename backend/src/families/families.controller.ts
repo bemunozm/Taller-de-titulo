@@ -7,12 +7,12 @@ import {
   Param,
   Delete,
   UseGuards,
-  ParseUUIDPipe,
   Query,
   Req,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import { FamiliesService } from './families.service';
 import {
   HouseholdService,
@@ -300,7 +300,7 @@ export class FamiliesController {
   })
   @ApiParam({ name: 'id', description: 'ID de la solicitud', type: String })
   async cancelInvitation(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -331,7 +331,7 @@ export class FamiliesController {
   })
   @ApiParam({ name: 'id', description: 'ID del familiar', type: String })
   resendMemberActivation(
-    @Param('id', ParseUUIDPipe) userId: string,
+    @Param('id', ParseUuidLowercasePipe) userId: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return this.householdService.resendActivation(actor, userId);
@@ -367,7 +367,7 @@ export class FamiliesController {
   })
   @ApiParam({ name: 'id', description: 'ID de la solicitud', type: String })
   async approveInvitation(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -408,7 +408,7 @@ export class FamiliesController {
   @ApiParam({ name: 'id', description: 'ID de la solicitud', type: String })
   @ApiBody({ type: RejectHouseholdInvitationDto })
   async rejectInvitation(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: RejectHouseholdInvitationDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -449,7 +449,7 @@ export class FamiliesController {
   })
   @ApiNotFoundResponse({ description: 'Familia no encontrada' })
   async findOne(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return presentFamily(
@@ -493,7 +493,7 @@ export class FamiliesController {
   @ApiNotFoundResponse({ description: 'Familia no encontrada' })
   @ApiBadRequestResponse({ description: 'Datos inválidos' })
   async update(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updateFamilyDto: UpdateFamilyDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -537,7 +537,7 @@ export class FamiliesController {
     description: 'El usuario no es un miembro activo de la familia',
   })
   async updateHead(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: UpdateFamilyHeadDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -582,7 +582,7 @@ export class FamiliesController {
   })
   @ApiNotFoundResponse({ description: 'Familia no encontrada' })
   async remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -614,7 +614,7 @@ export class FamiliesController {
   @ApiNotFoundResponse({ description: 'Familia no encontrada' })
   @ApiBadRequestResponse({ description: 'La familia no está eliminada' })
   async restore(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return presentFamily(
@@ -658,7 +658,7 @@ export class FamiliesController {
     description: 'El usuario ya pertenece a otra familia',
   })
   async addMember(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() addMemberDto: AddMemberDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -718,8 +718,8 @@ export class FamiliesController {
     description: 'El usuario no pertenece a esta familia',
   })
   async removeMember(
-    @Param('id', ParseUUIDPipe) id: string,
-    @Param('userId', ParseUUIDPipe) userId: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
+    @Param('userId', ParseUuidLowercasePipe) userId: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -774,7 +774,7 @@ export class FamiliesController {
     description: 'Algunos usuarios ya pertenecen a otra familia',
   })
   async addMembers(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() addMembersDto: AddMembersDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,

@@ -1,11 +1,5 @@
-import {
-  Controller,
-  Get,
-  Param,
-  ParseUUIDPipe,
-  Query,
-  UseGuards,
-} from '@nestjs/common';
+import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiTags,
   ApiOperation,
@@ -147,7 +141,7 @@ export class LogsController {
       'Retorna el registro completo (cuerpos de request/response, metadatos, traza), redactado al leer. Solo super-admin (403 para el resto); 404 si no existe.',
   })
   getLog(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.logsService.getLog(id, tenant);

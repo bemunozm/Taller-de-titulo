@@ -9,8 +9,8 @@ import {
   Query,
   Req,
   UseGuards,
-  ParseUUIDPipe,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiTags,
   ApiOperation,
@@ -293,7 +293,7 @@ export class UnitsController {
   @ApiResponse({ status: 200, description: 'Unidad encontrada' })
   @ApiResponse({ status: 404, description: 'Unidad no encontrada' })
   async findOne(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     const wholeCondominium = canViewWholeCondominium(actor);
@@ -330,7 +330,7 @@ export class UnitsController {
       'Identificador duplicado, o desactivar una unidad donde vive una familia',
   })
   async update(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updateUnitDto: UpdateUnitDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditedRequest,
@@ -358,7 +358,7 @@ export class UnitsController {
     description: 'No se puede eliminar una unidad donde vive una familia',
   })
   async remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditedRequest,
   ) {
@@ -385,7 +385,7 @@ export class UnitsController {
     status: 409,
     description: 'El identificador ya lo tomó otra unidad',
   })
-  restore(@Param('id', ParseUUIDPipe) id: string) {
+  restore(@Param('id', ParseUuidLowercasePipe) id: string) {
     return this.unitsService.restore(id);
   }
 }
