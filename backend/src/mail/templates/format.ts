@@ -140,8 +140,10 @@ export function formatMailDateTime(
   date: Date,
   timeZone: string = DEFAULT_MAIL_TIME_ZONE,
 ): string {
-  const format = (zone: string): string =>
-    new Intl.DateTimeFormat('es-CL', {
+  // Built from parts: the separator between date and time that `format()`
+  // emits changes with the ICU version of the runtime (", " vs " a las ").
+  const format = (zone: string): string => {
+    const parts = new Intl.DateTimeFormat('es-CL', {
       day: 'numeric',
       month: 'long',
       year: 'numeric',
@@ -149,7 +151,11 @@ export function formatMailDateTime(
       minute: '2-digit',
       hourCycle: 'h23',
       timeZone: zone,
-    }).format(date);
+    }).formatToParts(date);
+    const part = (type: Intl.DateTimeFormatPartTypes): string =>
+      parts.find((item) => item.type === type)?.value ?? '';
+    return `${part('day')} de ${part('month')} de ${part('year')}, ${part('hour')}:${part('minute')}`;
+  };
   let zone = timeZone;
   let formatted: string;
   try {
