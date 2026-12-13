@@ -22,6 +22,12 @@ import {
 import { redactPersonalData } from '../../common/privacy/pii-redaction';
 import { deriveEntityLabel, type EntityLabelHints } from '../entity-label';
 
+/** Ruta que se guarda en la auditoría: sin query string si la ruta lo pide (`omitQueryString`). */
+function endpointOf(url: string, config: AuditableOptions): string {
+  const path = config.omitQueryString === true ? url.split('?')[0] : url;
+  return scrubPiiInText(path);
+}
+
 /** Request tal como la usa la auditoría. */
 interface AuditedRequest {
   user?: { id?: string };
@@ -197,7 +203,7 @@ export class AuditInterceptor implements NestInterceptor {
           ip: audit.ip,
           userAgent: audit.userAgent,
           // Fase 4 · P7.L: la URL puede traer una patente o un email.
-          endpoint: scrubPiiInText(request.url),
+          endpoint: endpointOf(request.url, config),
           method: request.method,
           statusCode,
           duration: Date.now() - audit.startTime,
@@ -237,7 +243,7 @@ export class AuditInterceptor implements NestInterceptor {
           ip: audit.ip,
           userAgent: audit.userAgent,
           // Fase 4 · P7.L: la URL puede traer una patente o un email.
-          endpoint: scrubPiiInText(request.url),
+          endpoint: endpointOf(request.url, config),
           method: request.method,
           statusCode: errorStatusOf(error),
           duration: Date.now() - audit.startTime,

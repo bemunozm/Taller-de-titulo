@@ -147,4 +147,20 @@ export class FaceIdentification {
 
   @Column({ type: 'timestamptz', nullable: true })
   reviewedAt: Date | null;
+
+  /**
+   * Revisión a ciegas: cuándo se le mostró al revisor la propuesta del sistema
+   * (`GET /biometrics/review/passages/:id/proposal`, solo la primera vez y solo
+   * mientras el paso está pendiente). NULL = aún no vista.
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  proposalSeenAt: Date | null;
+
+  /**
+   * Fijado al guardar la revisión: `proposalSeenAt IS NOT NULL` en la primera
+   * revisión; `true` al corregir una decisión ya tomada. NULL = pendiente o
+   * revisada antes de la migración (se trata como "vista").
+   */
+  @Column({ type: 'boolean', nullable: true })
+  proposalSeen: boolean | null;
 }

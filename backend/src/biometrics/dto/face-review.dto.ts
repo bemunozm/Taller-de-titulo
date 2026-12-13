@@ -2,10 +2,13 @@ import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
   IsIn,
+  IsInt,
   IsNumber,
   IsOptional,
+  IsString,
   IsUUID,
   Max,
+  MaxLength,
   Min,
   ValidateIf,
 } from 'class-validator';
@@ -14,6 +17,9 @@ import { IsIsoInstant } from '../../pedestrian-passages/dto/iso-instant';
 import {
   REVIEW_OUTCOMES,
   MIN_DUPLICATE_SIMILARITY_FLOOR,
+  REVIEW_PEOPLE_DEFAULT_LIMIT,
+  REVIEW_PEOPLE_MAX_LIMIT,
+  REVIEW_PEOPLE_SEARCH_MAX,
   STORED_IDENTIFICATION_REASONS,
   type ReviewOutcome,
   type StoredIdentificationReason,
@@ -81,6 +87,45 @@ export class ListReviewPassagesQueryDto extends OmitType(PagedQueryDto, [
   @IsOptional()
   @IsUUID('all', { message: 'organizationId debe ser un UUID' })
   organizationId?: string;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description: 'Solo los pasos de esta cámara',
+  })
+  @IsOptional()
+  @IsUUID('all', { message: 'cameraId debe ser un UUID' })
+  cameraId?: string;
+}
+
+/** Query de `GET /biometrics/review/people`. */
+export class ReviewPeopleQueryDto extends ReviewScopeQueryDto {
+  @ApiPropertyOptional({
+    description:
+      'Nombre de la persona o identificador de su unidad (sin distinguir mayúsculas ni tildes). Se recorta; con menos de 2 caracteres responde items: [] (no se lista a todos); máximo 80',
+    minLength: 2,
+    maxLength: 80,
+  })
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
+  @IsString({ message: 'search debe ser texto' })
+  @MaxLength(REVIEW_PEOPLE_SEARCH_MAX, {
+    message: `search admite como máximo ${REVIEW_PEOPLE_SEARCH_MAX} caracteres`,
+  })
+  search?: string;
+
+  @ApiPropertyOptional({
+    minimum: 1,
+    maximum: REVIEW_PEOPLE_MAX_LIMIT,
+    default: REVIEW_PEOPLE_DEFAULT_LIMIT,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt({ message: 'limit debe ser un entero' })
+  @Min(1)
+  @Max(REVIEW_PEOPLE_MAX_LIMIT)
+  limit?: number;
 }
 
 /** Query de `PUT /biometrics/review/passages/:passageId` (solo el alcance del super-administrador). */
@@ -119,6 +164,15 @@ export class ReviewMetricsQueryDto extends ReviewScopeQueryDto {
   @IsOptional()
   @IsIsoInstant()
   to?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'true = solo cuenta las revisiones hechas a ciegas (proposalSeen = false); sin valor o false = todas',
+  })
+  @IsOptional()
+  @Transform(toBooleanString)
+  @IsIn([true, false], { message: 'blind debe ser true o false' })
+  blind?: boolean;
 }
 
 /** Query de `GET /biometrics/review/duplicates`. */

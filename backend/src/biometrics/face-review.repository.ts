@@ -20,11 +20,76 @@ export interface ReviewListFilters {
   to?: Date;
   /** Un solo paso (lo usa la respuesta del PUT). */
   passageId?: string;
+  /** Solo los pasos de esta cámara. */
+  cameraId?: string;
 }
 
 export interface PersonRef {
   id: string;
   name: string;
+}
+
+/** Casa y hogar de una persona EN el condominio (null si no tiene familia o su familia no tiene unidad). */
+export interface HouseholdRef {
+  unit: { id: string; identifier: string } | null;
+  family: { id: string; name: string } | null;
+}
+
+/** Persona que se puede confirmar en la revisión. */
+export interface ReviewPerson extends HouseholdRef {
+  userId: string;
+  name: string;
+}
+
+/**
+ * Propuesta del sistema para un paso (lo que la revisión a ciegas oculta
+ * hasta que el revisor la pide).
+ */
+export interface ProposalRow {
+  passageId: string;
+  matched: PersonRef | null;
+  score: number | null;
+  margin: number | null;
+  votes: number;
+  frames: number;
+  reason: StoredIdentificationReason;
+  proposalSeenAt: Date | null;
+}
+
+/** Unión de la casa y el hogar de `u` (alias del usuario) dentro del condominio `$orgParam`. */
+function householdJoins(orgParam: string): string {
+  return `LEFT JOIN "families" hf ON hf."id" = u."familyId"
+                AND hf."organizationId" = ${orgParam} AND hf."deletedAt" IS NULL
+           LEFT JOIN "units" hu ON hu."id" = hf."unit_id" AND hu."deletedAt" IS NULL`;
+}
+
+function householdOf(row: SqlRow): HouseholdRef {
+  return {
+    unit:
+      typeof row.unitId === 'string' && typeof row.unitIdentifier === 'string'
+        ? { id: row.unitId, identifier: row.unitIdentifier }
+        : null,
+    family:
+      typeof row.familyId === 'string' && typeof row.familyName === 'string'
+        ? { id: row.familyId, name: row.familyName }
+        : null,
+  };
+}
+
+/**
+ * Término de búsqueda comparable: minúsculas y sin tildes (misma
+ * normalización que `SEARCH_NORMALIZE_SQL`), con `\`, `%` y `_` escapados para
+ * que sean literales en un `LIKE ... ESCAPE '\'`.
+ */
+export function likePattern(term: string): string {
+  const normalized = term.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  return `%${normalized.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+}
+
+/** Misma normalización que `likePattern`, en SQL (sin la extensión `unaccent`). */
+function searchNormalizeSql(column: string): string {
+  // Las mayúsculas con tilde se pasan antes de `lower` (con un `LC_CTYPE` "C" `lower` no las toca).
+  return `lower(translate(${column}, 'áàäâãéèëêíìïîóòöôõúùüûñçÁÀÄÂÃÉÈËÊÍÌÏÎÓÒÖÔÕÚÙÜÛÑÇ', 'aaaaaeeeeiiiiooooouuuuncAAAAAEEEEIIIIOOOOOUUUUNC'))`;
 }
 
 /** Una fila de revisión: el paso (sin imágenes) y su identificación en sombra. */
@@ -50,6 +115,9 @@ export interface ReviewRow {
   confirmed: PersonRef | null;
   reviewedBy: PersonRef | null;
   reviewedAt: Date | null;
+  proposalSeenAt: Date | null;
+  /** Fijado al revisar; NULL = pendiente o revisada antes de la migración (se trata como vista). */
+  proposalSeen: boolean | null;
 }
 
 export interface ReviewState {
@@ -63,6 +131,8 @@ export interface FrontVectorRow {
   name: string;
   model: string;
   embedding: Buffer;
+  unit: HouseholdRef['unit'];
+  family: HouseholdRef['family'];
 }
 
 function str(row: SqlRow, column: string): string {
@@ -134,6 +204,10 @@ function reviewRowOf(row: SqlRow): ReviewRow {
     confirmed: person(row, 'confirmedUserId', 'confirmedName'),
     reviewedBy: person(row, 'reviewedById', 'reviewedByName'),
     reviewedAt: row.reviewedAt instanceof Date ? row.reviewedAt : null,
+    proposalSeenAt:
+      row.proposalSeenAt instanceof Date ? row.proposalSeenAt : null,
+    proposalSeen:
+      typeof row.proposalSeen === 'boolean' ? row.proposalSeen : null,
   };
 }
 
@@ -174,6 +248,9 @@ export class FaceReviewRepository {
     if (filters.passageId) {
       add((p) => `f."passageId" = ${p}::uuid`, filters.passageId);
     }
+    if (filters.cameraId) {
+      add((p) => `f."cameraId" = ${p}::uuid`, filters.cameraId);
+    }
     return { sql: clauses.join(' AND '), params };
   }
 
@@ -202,7 +279,8 @@ export class FaceReviewRepository {
                 f."score", f."margin", f."votes", f."frames", f."reason", f."model",
                 f."threshold", f."minMargin", f."createdAt",
                 f."reviewOutcome", f."confirmedUserId", xu."name" AS "confirmedName",
-                f."reviewedById", ru."name" AS "reviewedByName", f."reviewedAt"
+                f."reviewedById", ru."name" AS "reviewedByName", f."reviewedAt",
+                f."proposalSeenAt", f."proposalSeen"
            FROM "face_identifications" f
            JOIN "pedestrian_passages" p ON p."id" = f."passageId"
            LEFT JOIN "camera" cam ON cam."id" = f."cameraId"
@@ -300,7 +378,10 @@ export class FaceReviewRepository {
         await manager.query(
           `UPDATE "face_identifications"
               SET "reviewOutcome" = $3, "confirmedUserId" = $4,
-                  "reviewedById" = $5, "reviewedAt" = now()
+                  "reviewedById" = $5, "reviewedAt" = now(),
+                  "proposalSeen" = CASE WHEN "reviewOutcome" IS NULL
+                                        THEN ("proposalSeenAt" IS NOT NULL)
+                                        ELSE true END
             WHERE "passageId" = $1 AND "organizationId" = $2`,
           [passageId, organizationId, outcome, confirmedUserId, reviewerId],
         );
@@ -309,21 +390,143 @@ export class FaceReviewRepository {
     });
   }
 
+  /** Pasos con identificación y sin revisar del condominio (sin filtros ni página). */
+  async countPending(organizationId: string): Promise<number> {
+    return firstNumber(
+      await this.dataSource.query(
+        `SELECT count(*)::int AS "total" FROM "face_identifications"
+          WHERE "organizationId" = $1 AND "reviewOutcome" IS NULL`,
+        [organizationId],
+      ),
+      'total',
+    );
+  }
+
+  /**
+   * Propuesta del sistema para un paso. Si el paso sigue PENDIENTE, fija
+   * `proposalSeenAt = now()` solo si aún es NULL (la primera lectura); las
+   * siguientes y las de un paso ya revisado no tocan nada. El `UPDATE` va
+   * primero y con las condiciones en su `WHERE`: una revisión concurrente
+   * (`saveReview` toma `FOR UPDATE` y lee `proposalSeenAt` bajo el cerrojo)
+   * ve la marca o el `UPDATE` no la escribe, nunca una mezcla. `null` si el
+   * paso no tiene identificación en ese condominio.
+   */
+  async readProposal(
+    organizationId: string,
+    passageId: string,
+  ): Promise<ProposalRow | null> {
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        `UPDATE "face_identifications" SET "proposalSeenAt" = now()
+          WHERE "passageId" = $1 AND "organizationId" = $2
+            AND "reviewOutcome" IS NULL AND "proposalSeenAt" IS NULL`,
+        [passageId, organizationId],
+      );
+      const [row] = rowsOf(
+        await manager.query(
+          `SELECT f."passageId", f."matchedUserId", mu."name" AS "matchedName",
+                  f."score", f."margin", f."votes", f."frames", f."reason",
+                  f."proposalSeenAt"
+             FROM "face_identifications" f
+             LEFT JOIN "user" mu ON mu."id" = f."matchedUserId"
+            WHERE f."passageId" = $1 AND f."organizationId" = $2`,
+          [passageId, organizationId],
+        ),
+      );
+      if (!row) {
+        return null;
+      }
+      return {
+        passageId: str(row, 'passageId'),
+        matched: person(row, 'matchedUserId', 'matchedName'),
+        score: num(row, 'score'),
+        margin: num(row, 'margin'),
+        votes: requiredNum(row, 'votes'),
+        frames: requiredNum(row, 'frames'),
+        reason: str(row, 'reason') as StoredIdentificationReason,
+        proposalSeenAt:
+          row.proposalSeenAt instanceof Date ? row.proposalSeenAt : null,
+      };
+    });
+  }
+
+  /**
+   * Personas que se pueden CONFIRMAR en la revisión, filtradas por nombre o
+   * identificador de unidad (sin tildes ni mayúsculas; `%`, `_` y `\` del
+   * término son literales). "Registrada" = misma regla de
+   * `findEligibleEnrollments` pero con CUALQUIER modelo (basta uno con
+   * consentimiento vigente de la versión actual del texto, cuenta activa, pose
+   * `front` y al menos `MIN_POSES` poses de ese modelo). La validación final es
+   * la del `PUT`, que exige el modelo de cada identificación. Orden estable
+   * por nombre e id.
+   */
+  async searchConfirmablePeople(
+    organizationId: string,
+    term: string,
+    limit: number,
+  ): Promise<ReviewPerson[]> {
+    const rows = rowsOf(
+      await this.dataSource.query(
+        `WITH registered AS (
+           SELECT DISTINCT x."userId" FROM (
+             SELECT e."userId"
+               FROM "face_enrollments" e
+               JOIN "biometric_consents" c ON c."id" = e."consentId"
+                    AND c."userId" = e."userId" AND c."organizationId" = e."organizationId"
+                    AND c."revokedAt" IS NULL AND c."textVersion" = $2
+               JOIN "user" eu ON eu."id" = e."userId" AND eu."deletedAt" IS NULL AND eu."anonymizedAt" IS NULL
+              WHERE e."organizationId" = $1 AND e."deletedAt" IS NULL AND e."embedding" IS NOT NULL
+              GROUP BY e."userId", e."model"
+             HAVING bool_or(e."pose" = 'front') AND count(*) >= $3
+           ) x
+         )
+         SELECT u."id" AS "userId", u."name",
+                hf."id" AS "familyId", hf."name" AS "familyName",
+                hu."id" AS "unitId", hu."identifier" AS "unitIdentifier"
+           FROM registered r
+           JOIN "user" u ON u."id" = r."userId"
+           ${householdJoins('$1')}
+          WHERE (${searchNormalizeSql('u."name"')} LIKE $4 ESCAPE '\\'
+                 OR ${searchNormalizeSql('hu."identifier"')} LIKE $4 ESCAPE '\\')
+          ORDER BY u."name", u."id"
+          LIMIT $5`,
+        [
+          organizationId,
+          BIOMETRIC_CONSENT_TEXT_VERSION,
+          MIN_POSES,
+          likePattern(term),
+          limit,
+        ],
+      ),
+    );
+    return rows.map((row) => ({
+      userId: str(row, 'userId'),
+      name: typeof row.name === 'string' ? row.name : '',
+      ...householdOf(row),
+    }));
+  }
+
   /** Filas revisadas (lo mínimo para las métricas) y los totales del rango. */
   async loadMetricsInput(
     organizationId: string,
     from: Date | undefined,
     to: Date | undefined,
+    blind = false,
   ): Promise<{
     rows: ReviewedIdentification[];
-    totals: { identifications: number; reviewed: number };
+    totals: {
+      identifications: number;
+      reviewed: number;
+      blindReviewed: number;
+    };
     truncated: boolean;
   }> {
     const { sql, params } = this.where(organizationId, { from, to });
     const [totals] = rowsOf(
       await this.dataSource.query(
         `SELECT count(*)::int AS "identifications",
-                count(*) FILTER (WHERE f."reviewOutcome" IS NOT NULL)::int AS "reviewed"
+                count(*) FILTER (WHERE f."reviewOutcome" IS NOT NULL)::int AS "reviewed",
+                count(*) FILTER (WHERE f."reviewOutcome" IS NOT NULL AND f."proposalSeen" = false)::int AS "blindReviewed"
            FROM "face_identifications" f
            JOIN "pedestrian_passages" p ON p."id" = f."passageId"
           WHERE ${sql}`,
@@ -336,13 +539,14 @@ export class FaceReviewRepository {
                 f."score", f."margin", f."minMargin", f."reason"
            FROM "face_identifications" f
            JOIN "pedestrian_passages" p ON p."id" = f."passageId"
-          WHERE ${sql} AND f."reviewOutcome" IS NOT NULL
+          WHERE ${sql} AND f."reviewOutcome" IS NOT NULL${blind ? ' AND f."proposalSeen" = false' : ''}
           ORDER BY p."crossedAt" DESC, f."id" DESC
           LIMIT $${params.length + 1}`,
         [...params, MAX_METRICS_ROWS],
       ),
     );
     const reviewed = Number(totals?.reviewed ?? 0);
+    const blindReviewed = Number(totals?.blindReviewed ?? 0);
     return {
       rows: rows.map((row) => ({
         reviewOutcome: str(row, 'reviewOutcome') as ReviewOutcome,
@@ -358,8 +562,9 @@ export class FaceReviewRepository {
       totals: {
         identifications: Number(totals?.identifications ?? 0),
         reviewed,
+        blindReviewed,
       },
-      truncated: reviewed > MAX_METRICS_ROWS,
+      truncated: (blind ? blindReviewed : reviewed) > MAX_METRICS_ROWS,
     };
   }
 
@@ -390,12 +595,15 @@ export class FaceReviewRepository {
                   row_number() OVER (PARTITION BY "model" ORDER BY "userId") AS rn
              FROM registered
          )
-         SELECT e."userId", u."name", e."model", e."embedding"
+         SELECT e."userId", u."name", e."model", e."embedding",
+                hf."id" AS "familyId", hf."name" AS "familyName",
+                hu."id" AS "unitId", hu."identifier" AS "unitIdentifier"
            FROM ranked r
            JOIN "face_enrollments" e ON e."userId" = r."userId" AND e."model" = r."model"
                 AND e."organizationId" = $1 AND e."deletedAt" IS NULL
                 AND e."pose" = 'front' AND e."embedding" IS NOT NULL
            JOIN "user" u ON u."id" = e."userId"
+           ${householdJoins('$1')}
           WHERE r.rn <= $4
           ORDER BY e."model", e."userId"`,
         [
@@ -413,6 +621,7 @@ export class FaceReviewRepository {
               name: typeof row.name === 'string' ? row.name : '',
               model: str(row, 'model'),
               embedding: row.embedding,
+              ...householdOf(row),
             },
           ]
         : [],

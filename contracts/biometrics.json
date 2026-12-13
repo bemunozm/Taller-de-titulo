@@ -135,6 +135,8 @@
     "biometrics-admin": { "limit": 60, "windowMinutes": 1, "per": "usuario" },
     "biometrics-review": { "limit": 60, "windowMinutes": 1, "per": "usuario" },
     "biometrics-review-duplicates": { "limit": 6, "windowMinutes": 1, "per": "usuario" },
+    "biometrics-review-people": { "limit": 60, "windowMinutes": 1, "per": "usuario" },
+    "biometrics-review-proposal": { "limit": 120, "windowMinutes": 1, "per": "usuario" },
     "face-gallery-read": { "limit": 30, "windowMinutes": 1, "per": "API key de servicio" }
   },
   "audit": {
@@ -217,22 +219,40 @@
       "description": "Todo bajo /api/v1/biometrics/review, AuthGuard + AuthorizationGuard, permiso biometrics.review (solo Administrador). Acotado al condominio de la sesion; el super-administrador debe indicar organizationId (query; 400 si falta). Las lecturas se auditan como READ (BIOMETRICS, entityType FaceIdentification, sin la respuesta). Ninguna respuesta trae vectores ni imagenes: las fotos del paso se piden a GET /pedestrian-passages/:id/snapshot y /:id/face.",
       "passages": {
         "method": "GET", "path": "/biometrics/review/passages", "rateLimit": "biometrics-review",
-        "query": { "page": "int >= 1", "limit": "int 1..100 (default 25)", "reviewed": "true | false", "reason": "identified | empty_gallery | no_frames | no_majority | low_score | low_margin", "from": "ISO 8601 con zona (hora del cruce, inclusive)", "to": "ISO 8601 con zona", "organizationId": "uuid (super-administrador)" },
-        "response": "{ items: [{ passageId, cameraId, cameraName: string | null, direction, crossedAt: ISO, hasFace: boolean, hasSnapshot: boolean, identification: { matched: { id, name } | null, score: number | null, margin: number | null, votes, frames, reason, model, threshold, minMargin, createdAt: ISO }, review: { outcome: 'confirmed' | 'unknown' | 'unusable', confirmed: { id, name } | null, reviewedBy: { id, name } | null, reviewedAt: ISO | null } | null }], total, page, limit }",
-        "notes": "Del cruce mas nuevo al mas antiguo. Una sola consulta (mas el total), sin N+1. No existe `identification.candidate`: de quien no se identifico no se guarda a quien se parecia. `matched` es null si nadie fue identificado o si la cuenta de esa persona se borro. Revocar el registro del rostro BORRA la fila entera (ya no aparece en la lista)."
+        "query": { "page": "int >= 1", "limit": "int 1..100 (default 25)", "reviewed": "true | false", "reason": "identified | empty_gallery | no_frames | no_majority | low_score | low_margin. SOLO se acepta junto con reviewed=true: con reviewed=false o sin reviewed responde 400 (revelaria la propuesta de los pendientes)", "cameraId": "uuid (solo los pasos de esa camara; 400 si no es UUID)", "from": "ISO 8601 con zona (hora del cruce, inclusive)", "to": "ISO 8601 con zona", "organizationId": "uuid (super-administrador)" },
+        "response": "{ items: [{ passageId, cameraId, cameraName: string | null, direction, crossedAt: ISO, hasFace: boolean, hasSnapshot: boolean, identification: { matched: { id, name } | null, score: number | null, margin: number | null, votes: number | null, frames: number | null, reason: string | null, proposalHidden: boolean, model, threshold, minMargin, createdAt: ISO }, review: { outcome: 'confirmed' | 'unknown' | 'unusable', confirmed: { id, name } | null, reviewedBy: { id, name } | null, reviewedAt: ISO | null, proposalSeen: boolean } | null }], total, page, limit, pendingCount: number }",
+        "blind": "Ver `blindReview`. En un paso PENDIENTE (review null) cuya propuesta no se ha visto: identification.matched, score, margin, votes, frames y reason van en null e identification.proposalHidden es true. Si ya se vio, o el paso ya esta revisado, viaja todo y proposalHidden es false. model, threshold, minMargin y createdAt viajan siempre. Fuera de la revision, `matched: null` NO significa 'nadie' cuando proposalHidden es true.",
+        "pendingCount": "Total de pasos CON identificacion y SIN revision del condominio. Independiente de los filtros y de la pagina (`total` si depende de ellos).",
+        "notes": "Del cruce mas nuevo al mas antiguo. Una sola consulta (mas el total y pendingCount), sin N+1. No existe `identification.candidate`: de quien no se identifico no se guarda a quien se parecia. `matched` es null si nadie fue identificado o si la cuenta de esa persona se borro (o si proposalHidden). Revocar el registro del rostro BORRA la fila entera (ya no aparece en la lista)."
+      },
+      "proposal": {
+        "method": "GET", "path": "/biometrics/review/passages/:passageId/proposal", "rateLimit": "biometrics-review-proposal",
+        "query": { "organizationId": "uuid (super-administrador)" },
+        "response": "{ passageId: uuid, matched: { id, name } | null, score: number | null, margin: number | null, votes: number, frames: number, reason: string, proposalSeenAt: ISO | null }",
+        "behaviour": "Revela la propuesta del sistema para un paso. La PRIMERA lectura de un paso PENDIENTE fija proposalSeenAt = now() (el paso deja de poder contar como revisado a ciegas). Idempotente: leerla de nuevo devuelve lo mismo y NO cambia proposalSeenAt. En un paso ya revisado devuelve los datos sin tocar nada (proposalSeenAt puede ser null si se reviso a ciegas o antes de la migracion).",
+        "errors": { "400": "passageId no es UUID; super-administrador sin organizationId", "404": "el paso no tiene identificacion en este condominio (o es de otro)" },
+        "audit": "module BIOMETRICS, action READ, entityType FaceIdentification, entityId = passageId, newValue { passageId } (NO guarda la identidad propuesta ni puntajes)."
+      },
+      "people": {
+        "method": "GET", "path": "/biometrics/review/people", "rateLimit": "biometrics-review-people",
+        "query": { "search": "string, se recorta; 2..80 caracteres (nombre de la persona o identificador de su unidad, sin distinguir mayusculas ni tildes; % _ \\ son literales). Con menos de 2 tras recortar responde items: [] sin consultar (no se lista a todos); mas de 80 o repetido: 400", "limit": "int 1..20 (default 10)", "organizationId": "uuid (super-administrador)" },
+        "response": "{ items: [{ userId: uuid, name: string, unit: { id, identifier } | null, family: { id, name } | null }] }",
+        "notes": "SOLO personas elegibles para confirmar: 'registrada' segun registeredRule pero con CUALQUIER modelo (consentimiento vigente de la version actual del texto, cuenta activa, pose front y al menos minPoses poses de un mismo modelo). Diferencia: el PUT exige el modelo de CADA identificacion, asi que una persona listada aqui puede dar 400 al confirmarla en un paso de otro modelo; la validacion final es la del PUT. Orden estable por nombre e id. unit y family igual que GET /biometrics/users.",
+        "audit": "module BIOMETRICS, action READ, entityType FaceIdentification; SIN el termino buscado: la auditoria guarda la ruta sin query string y ninguna respuesta."
       },
       "reviewPassage": {
         "method": "PUT", "path": "/biometrics/review/passages/:passageId", "rateLimit": "biometrics-review",
         "body": { "outcome": "confirmed | unknown | unusable", "userId": "uuid; OBLIGATORIO con confirmed y debe ser una persona REGISTRADA (registeredRule, con el model de la identificacion); PROHIBIDO con unknown y unusable. unknown = no es nadie registrado (incluye residentes sin registro)" },
-        "success": "200 + el item de la lista (mismo formato)",
+        "success": "200 + el item de la lista (mismo formato) con la propuesta YA REVELADA: identification.matched, score, margin, votes, frames y reason completos, proposalHidden false y review.proposalSeen, para pintar 'coincide / no coincide' sin otra lectura.",
+        "blind": "No se envia proposalSeen (400 por propiedad desconocida). Primera revision: proposalSeen = (proposalSeenAt no era NULL) = si el revisor pidio la propuesta antes. Corregir una decision ya tomada (cualquier cambio sobre una fila ya revisada): proposalSeen pasa a true (quien corrige ya vio todo). Repetir la misma decision del mismo revisor no cambia nada.",
         "errors": { "400": "outcome invalido, userId faltante/sobrante/no UUID, o con confirmed una persona sin su rostro registrado (mensaje: Esa persona no tiene su rostro registrado; marca el paso como \"no es nadie registrado\".)", "404": "el paso no tiene identificacion en este condominio" },
         "behaviour": "Idempotente y corregible (repetir la misma decision no cambia la fecha de revision).",
         "audit": "module BIOMETRICS, action FACE_IDENTIFICATION_REVIEW, entityType FaceIdentification, entityId = passageId, newValue { passageId, previousOutcome, outcome, changed } (NO guarda a la persona confirmada); sin datos de imagen ni puntajes."
       },
       "metrics": {
         "method": "GET", "path": "/biometrics/review/metrics", "rateLimit": "biometrics-review",
-        "query": { "from": "ISO 8601", "to": "ISO 8601", "organizationId": "uuid (super-administrador)" },
-        "response": "{ from: ISO | null, to: ISO | null, totals: { identifications, reviewed, pending }, sweepNote: string, truncated: boolean, results: { evaluated, correctIdentifications, incorrectIdentifications, falseIdentifications, missed, correctlyUnidentified, unusable, excludedErased, unidentifiedScores: { registered: ScoreDistribution, unknown: ScoreDistribution } }, thresholdSweep: [{ threshold, stillAccepted, stillAcceptedCorrect, stillAcceptedIncorrect, noLongerAccepted, noLongerAcceptedWereCorrect }] }  con ScoreDistribution = { total, withoutScore, buckets: [{ from: number | null, to: number | null, count }] } (tramos [from, to) de 0,05 entre 0,15 y 0,60, mas '< 0,15' y '>= 0,60')",
+        "query": { "from": "ISO 8601", "to": "ISO 8601", "blind": "true | false (opcional; otro valor: 400). true = results y thresholdSweep cuentan SOLO las revisiones a ciegas (proposalSeen = false); sin el = todas, como siempre", "organizationId": "uuid (super-administrador)" },
+        "response": "{ from: ISO | null, to: ISO | null, blind: boolean (eco del query), totals: { identifications, reviewed, pending, blindReviewed }, sweepNote: string, truncated: boolean, results: { evaluated, correctIdentifications, incorrectIdentifications, falseIdentifications, missed, correctlyUnidentified, unusable, excludedErased, unidentifiedScores: { registered: ScoreDistribution, unknown: ScoreDistribution } }, thresholdSweep: [{ threshold, stillAccepted, stillAcceptedCorrect, stillAcceptedIncorrect, noLongerAccepted, noLongerAcceptedWereCorrect }] }  con ScoreDistribution = { total, withoutScore, buckets: [{ from: number | null, to: number | null, count }] } (tramos [from, to) de 0,05 entre 0,15 y 0,60, mas '< 0,15' y '>= 0,60')",
         "definitions": {
           "truth": "La verdad es la decision del revisor. M = persona que el worker acepto con su umbral; C = persona confirmada.",
           "unusable": "El revisor marco 'unusable'. No entra en nada mas.",
@@ -248,15 +268,23 @@
         },
         "limits": "El barrido solo puede SUBIR el umbral. De un paso no identificado no se guarda a que residente se parecia (minimizacion de datos), asi que NO se puede afirmar si un umbral mas bajo habria acertado: de esos pasos solo se informa la distribucion de score. Tampoco corrige el voto por cuadros (votes/frames vienen decididos). Cubre a lo mas 20.000 revisados (truncated: true si hay mas)."
       },
+      "blindReview": {
+        "description": "Revision a ciegas en el servidor: el revisor decide antes de ver lo que propuso el sistema, y asi se puede medir al sistema sin sesgo de anclaje.",
+        "hidden": "En GET /biometrics/review/passages, los pasos PENDIENTES (sin revision) cuya propuesta no se ha visto (proposalSeenAt null) llevan identification.matched, score, margin, votes, frames y reason en null e identification.proposalHidden true. model, threshold, minMargin y createdAt viajan siempre. El filtro reason solo se acepta con reviewed=true.",
+        "seen": "GET .../passages/:passageId/proposal fija proposalSeenAt = now() SOLO la primera vez y SOLO si el paso sigue pendiente (idempotente; en un paso revisado no marca nada). Desde ahi el listado revela la propuesta de ese paso (proposalHidden false).",
+        "review": "PUT fija proposalSeen al guardar la primera revision = (proposalSeenAt IS NOT NULL); al corregir una decision ya tomada proposalSeen = true. El cliente no lo envia.",
+        "legacy": "Las filas revisadas ANTES de la migracion quedan con proposalSeen null: se devuelven como proposalSeen true y NO cuentan como a ciegas en las metricas.",
+        "metrics": "GET /biometrics/review/metrics?blind=true cuenta solo revisiones con proposalSeen = false: results y thresholdSweep salen de ellas. totals.blindReviewed (siempre presente) cuenta las revisiones a ciegas del rango; totals.identifications, reviewed y pending NO cambian con blind (pending = identifications - reviewed). truncated se evalua sobre las filas que entran (las a ciegas con blind=true). La respuesta repite blind."
+      },
       "duplicates": {
         "method": "GET", "path": "/biometrics/review/duplicates", "rateLimit": "biometrics-review-duplicates",
         "query": { "minSimilarity": "0.45..1 (400 bajo 0.45), default 0.55 (SIN CALIBRAR)", "organizationId": "uuid (super-administrador)" },
-        "response": "{ items: [{ a: { id, name }, b: { id, name }, similarity: number }], minSimilarity, peopleCompared, peopleTruncated: boolean, pairsTruncated: boolean }",
+        "response": "{ items: [{ a: { id, name, unit: { id, identifier } | null, family: { id, name } | null }, b: { id, name, unit, family }, similarity: number }], minSimilarity, peopleCompared, peopleTruncated: boolean, pairsTruncated: boolean }",
         "notes": "Pares de cuentas DISTINTAS del condominio cuyas poses front (mismo modelo) superan la similitud (coseno, cosineSimilarity de face-similarity.ts); mas parecidos primero, a < b por id. Coste cuadratico: a lo sumo 400 personas por modelo y 100 pares (peopleTruncated / pairsTruncated lo dicen). Entran solo personas REGISTRADAS (registeredRule: consentimiento vigente de la version actual del texto, cuenta activa, pose front y al menos minPoses poses del modelo); la carga se acota en SQL (maximo 401 personas por modelo) y el calculo cede el event loop. Los vectores no salen del servicio. Se devuelve un objeto (no un arreglo) para poder avisar el recorte."
       }
     },
     "dataModel": {
-      "face_identifications": "id, organizationId, passageId (UNIQUE, FK pedestrian_passages ON DELETE CASCADE), cameraId, matchedUserId (FK user SET NULL | null), score, margin, votes, frames, reason (identified | empty_gallery | no_frames | no_majority | low_score | low_margin), model, galleryVersion, threshold, minMargin, createdAt, reviewOutcome (null | confirmed | unknown | unusable), confirmedUserId (FK user SET NULL), reviewedById (FK user SET NULL), reviewedAt. Indices: (organizationId, createdAt) y uno por cada columna de usuario. NO hay candidateUserId."
+      "face_identifications": "id, organizationId, passageId (UNIQUE, FK pedestrian_passages ON DELETE CASCADE), cameraId, matchedUserId (FK user SET NULL | null), score, margin, votes, frames, reason (identified | empty_gallery | no_frames | no_majority | low_score | low_margin), model, galleryVersion, threshold, minMargin, createdAt, reviewOutcome (null | confirmed | unknown | unusable), confirmedUserId (FK user SET NULL), reviewedById (FK user SET NULL), reviewedAt, proposalSeenAt (timestamptz | null: cuando se revelo la propuesta; migracion 1791840000000-FaceReviewBlind), proposalSeen (boolean | null: fijado al revisar; null en pendientes y en lo revisado antes de la migracion). Indices: (organizationId, createdAt) y uno por cada columna de usuario. NO hay candidateUserId."
     }
   },
   "privacyHooks": {

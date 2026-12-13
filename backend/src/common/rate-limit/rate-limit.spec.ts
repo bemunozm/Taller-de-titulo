@@ -352,6 +352,18 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'biometrics-review-duplicates',
     ],
     [
+      'GET /biometrics/review/people',
+      FaceReviewController,
+      'people',
+      'biometrics-review-people',
+    ],
+    [
+      'GET /biometrics/review/passages/:passageId/proposal',
+      FaceReviewController,
+      'proposal',
+      'biometrics-review-proposal',
+    ],
+    [
       'PUT /biometrics/review/passages/:passageId',
       FaceReviewController,
       'reviewPassage',
@@ -389,7 +401,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     FaceGalleryController,
   ];
 
-  it('exactamente estas 57 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 59 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -408,7 +420,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(57);
+    expect(limited).toHaveLength(59);
   });
 
   it.each(ROUTES)(
@@ -488,6 +500,8 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'biometrics-admin': { limit: 60, ttl: minute },
       'biometrics-review': { limit: 60, ttl: minute },
       'biometrics-review-duplicates': { limit: 6, ttl: minute },
+      'biometrics-review-people': { limit: 60, ttl: minute },
+      'biometrics-review-proposal': { limit: 120, ttl: minute },
       'face-gallery-read': { limit: 30, ttl: minute },
     });
   });

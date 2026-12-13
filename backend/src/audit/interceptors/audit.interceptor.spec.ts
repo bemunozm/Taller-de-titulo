@@ -106,6 +106,44 @@ describe('AuditInterceptor — organizationId (Fase 4 · P5.A)', () => {
     expect(membership.getOrganizationIdForUser).not.toHaveBeenCalled();
   });
 
+  describe('omitQueryString: la ruta auditada no lleva la query string', () => {
+    function withConfig(extra: Partial<AuditableOptions>): AuditInterceptor {
+      return new AuditInterceptor(
+        { get: () => ({ ...CONFIG, ...extra }) } as unknown as Reflector,
+        auditService as unknown as AuditService,
+        membership as unknown as OrganizationMembershipService,
+      );
+    }
+
+    it('con omitQueryString guarda solo la ruta, en éxito y en error', async () => {
+      interceptor = withConfig({ omitQueryString: true });
+      const url = '/api/v1/biometrics/review/people?search=Maria%20Gonzalez';
+
+      const ok = await run(request({ url }));
+      expect((ok.metadata as { endpoint: string }).endpoint).toBe(
+        '/api/v1/biometrics/review/people',
+      );
+
+      auditService.log.mockClear();
+      const failed = await run(request({ url }), {
+        handle: () => throwError(() => new Error('falló')),
+      });
+      expect((failed.metadata as { endpoint: string }).endpoint).toBe(
+        '/api/v1/biometrics/review/people',
+      );
+    });
+
+    it('sin la opción conserva la query string (como siempre)', async () => {
+      interceptor = withConfig({});
+
+      const entry = await run(request({ url: '/api/v1/users?page=2' }));
+
+      expect((entry.metadata as { endpoint: string }).endpoint).toBe(
+        '/api/v1/users?page=2',
+      );
+    });
+  });
+
   it('auditNewValue del handler es el newValue (sin capturar la respuesta) y se sanea', async () => {
     const req = request();
     const entry = await run(req, {

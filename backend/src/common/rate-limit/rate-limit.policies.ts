@@ -157,6 +157,13 @@ export interface RateLimitPolicy {
  *    /biometrics/review/duplicates`, por usuario). Compara todos los pares de
  *    personas del condominio (coste cuadratico, ~1 s de CPU con el tope): 6 por
  *    minuto.
+ *  - `biometrics-review-people`: busqueda de personas para confirmar (`GET
+ *    /biometrics/review/people`, por usuario). Se consulta mientras se escribe
+ *    en un buscador y recorre personas y unidades: 60 por minuto cubre escribir
+ *    con espera (debounce) y frena un barrido de nombres.
+ *  - `biometrics-review-proposal`: revelar la propuesta de un paso (`GET
+ *    /biometrics/review/passages/:passageId/proposal`, por usuario). Una lectura
+ *    por paso revisado: 120 por minuto cubre revisar de corrido.
  *  - `face-gallery-read`: galeria de rostros que el worker Guardian descarga para
  *    identificar en sombra (`GET /workers/face-gallery`, por API key de
  *    servicio). Es el UNICO camino por el que un vector sale del backend: 30 por
@@ -206,6 +213,8 @@ export const RATE_LIMIT_POLICIES = {
   'biometrics-admin': { limit: 60, ttl: MINUTE_MS },
   'biometrics-review': { limit: 60, ttl: MINUTE_MS },
   'biometrics-review-duplicates': { limit: 6, ttl: MINUTE_MS },
+  'biometrics-review-people': { limit: 60, ttl: MINUTE_MS },
+  'biometrics-review-proposal': { limit: 120, ttl: MINUTE_MS },
   'face-gallery-read': { limit: 30, ttl: MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 

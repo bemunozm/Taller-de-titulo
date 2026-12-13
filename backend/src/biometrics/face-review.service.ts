@@ -11,10 +11,13 @@ import {
   ReviewDuplicatesQueryDto,
   ReviewMetricsQueryDto,
   ReviewPassageDto,
+  ReviewPeopleQueryDto,
 } from './dto/face-review.dto';
 import { findDuplicatePairs, type DuplicatesResult } from './face-duplicates';
 import {
   DEFAULT_DUPLICATE_MIN_SIMILARITY,
+  REVIEW_PEOPLE_DEFAULT_LIMIT,
+  REVIEW_PEOPLE_SEARCH_MIN,
   type ReviewOutcome,
   type StoredIdentificationReason,
 } from './face-identification.constants';
@@ -25,6 +28,7 @@ import {
 import {
   FaceReviewRepository,
   type PersonRef,
+  type ReviewPerson,
   type ReviewRow,
 } from './face-review.repository';
 
@@ -37,13 +41,18 @@ export interface ReviewItem {
   crossedAt: string;
   hasFace: boolean;
   hasSnapshot: boolean;
+  /**
+   * Con `proposalHidden: true` (paso PENDIENTE cuya propuesta no se ha visto)
+   * `matched`, `score`, `margin`, `votes`, `frames` y `reason` van en null.
+   */
   identification: {
     matched: PersonRef | null;
     score: number | null;
     margin: number | null;
-    votes: number;
-    frames: number;
-    reason: StoredIdentificationReason;
+    votes: number | null;
+    frames: number | null;
+    reason: StoredIdentificationReason | null;
+    proposalHidden: boolean;
     model: string;
     threshold: number;
     minMargin: number;
@@ -54,6 +63,8 @@ export interface ReviewItem {
     confirmed: PersonRef | null;
     reviewedBy: PersonRef | null;
     reviewedAt: string | null;
+    /** false = revisado a ciegas (sin haber visto la propuesta); las revisadas antes de la migración cuentan como true. */
+    proposalSeen: boolean;
   } | null;
 }
 
@@ -62,12 +73,44 @@ export interface ReviewPage {
   total: number;
   page: number;
   limit: number;
+  /** Pasos con identificación y sin revisar del condominio (independiente de filtros y página). */
+  pendingCount: number;
+}
+
+/** Propuesta del sistema para un paso (`GET .../passages/:passageId/proposal`). */
+export interface ReviewProposal {
+  passageId: string;
+  matched: PersonRef | null;
+  score: number | null;
+  margin: number | null;
+  votes: number;
+  frames: number;
+  reason: StoredIdentificationReason;
+  proposalSeenAt: string | null;
+}
+
+export interface ReviewProposalResult {
+  proposal: ReviewProposal;
+  /** Para la auditoría. */
+  organizationId: string;
+}
+
+export interface ReviewPeopleResponse {
+  items: ReviewPerson[];
 }
 
 export interface ReviewMetricsResponse {
   from: string | null;
   to: string | null;
-  totals: { identifications: number; reviewed: number; pending: number };
+  /** `true`: `results` y `thresholdSweep` cuentan solo las revisiones a ciegas. */
+  blind: boolean;
+  totals: {
+    identifications: number;
+    reviewed: number;
+    pending: number;
+    /** Revisiones a ciegas (proposalSeen = false) del rango, con o sin `blind`. */
+    blindReviewed: number;
+  };
   /**
    * Límite del barrido (ver `sweepNote`): solo se puede reevaluar lo que el
    * worker identificó; de los no identificados solo se informa la distribución
@@ -96,11 +139,17 @@ export interface ReviewSaveResult {
 export const NOT_REGISTERED_MESSAGE =
   'Esa persona no tiene su rostro registrado; marca el paso como "no es nadie registrado".';
 
+/** El filtro `reason` revelaría la propuesta de los pasos pendientes. */
+export const REASON_NEEDS_REVIEWED_MESSAGE =
+  'El filtro reason solo se admite junto con reviewed=true (con pasos pendientes revelaría la propuesta del sistema)';
+
 /** Límite del barrido, tal cual lo ve el frontend. */
 export const SWEEP_NOTE =
   'El barrido de umbral solo reevalúa los pasos que el worker identificó (revisados): cuántos seguirían aceptados al SUBIR el umbral y si eran correctos. De los pasos no identificados no se guarda a qué residente se parecían, así que no se puede afirmar si un umbral más bajo habría acertado: solo se informa la distribución de score según la verdad confirmada.';
 
 function toItem(row: ReviewRow): ReviewItem {
+  // Revisión a ciegas: un paso PENDIENTE cuya propuesta no se ha visto no la revela.
+  const hidden = row.reviewOutcome === null && row.proposalSeenAt === null;
   return {
     passageId: row.passageId,
     cameraId: row.cameraId,
@@ -110,12 +159,13 @@ function toItem(row: ReviewRow): ReviewItem {
     hasFace: row.hasFace,
     hasSnapshot: row.hasSnapshot,
     identification: {
-      matched: row.matched,
-      score: row.score,
-      margin: row.margin,
-      votes: row.votes,
-      frames: row.frames,
-      reason: row.reason,
+      matched: hidden ? null : row.matched,
+      score: hidden ? null : row.score,
+      margin: hidden ? null : row.margin,
+      votes: hidden ? null : row.votes,
+      frames: hidden ? null : row.frames,
+      reason: hidden ? null : row.reason,
+      proposalHidden: hidden,
       model: row.model,
       threshold: row.threshold,
       minMargin: row.minMargin,
@@ -127,6 +177,7 @@ function toItem(row: ReviewRow): ReviewItem {
           confirmed: row.confirmed,
           reviewedBy: row.reviewedBy,
           reviewedAt: row.reviewedAt ? row.reviewedAt.toISOString() : null,
+          proposalSeen: row.proposalSeen ?? true,
         }
       : null,
   };
@@ -150,18 +201,75 @@ export class FaceReviewService {
     const organizationId = this.scopeOf(actor, query.organizationId);
     const { page, limit, offset } = resolvePaging(query);
     const range = this.rangeOf(query.from, query.to);
-    const { rows, total } = await this.repository.listReviewRows(
-      organizationId,
-      {
-        reviewed: query.reviewed,
-        reason: query.reason,
-        from: range.from,
-        to: range.to,
+    if (query.reason !== undefined && query.reviewed !== true) {
+      throw new BadRequestException(REASON_NEEDS_REVIEWED_MESSAGE);
+    }
+    const [{ rows, total }, pendingCount] = await Promise.all([
+      this.repository.listReviewRows(
+        organizationId,
+        {
+          reviewed: query.reviewed,
+          reason: query.reason,
+          from: range.from,
+          to: range.to,
+          cameraId: query.cameraId,
+        },
+        limit,
+        offset,
+      ),
+      this.repository.countPending(organizationId),
+    ]);
+    return { items: rows.map(toItem), total, page, limit, pendingCount };
+  }
+
+  /**
+   * Revela la propuesta del sistema para un paso. La primera lectura de un
+   * paso PENDIENTE fija `proposalSeenAt`; las demás (y las de un paso ya
+   * revisado) devuelven lo mismo sin tocar nada.
+   */
+  async proposal(
+    actor: TenantActor,
+    passageId: string,
+    organizationId?: string,
+  ): Promise<ReviewProposalResult> {
+    const scope = this.scopeOf(actor, organizationId);
+    const row = await this.repository.readProposal(scope, passageId);
+    if (!row) {
+      throw new NotFoundException('Identificación no encontrada');
+    }
+    return {
+      organizationId: scope,
+      proposal: {
+        ...row,
+        proposalSeenAt: row.proposalSeenAt
+          ? row.proposalSeenAt.toISOString()
+          : null,
       },
-      limit,
-      offset,
-    );
-    return { items: rows.map(toItem), total, page, limit };
+    };
+  }
+
+  /**
+   * Personas que se pueden confirmar, por nombre o unidad. Con menos de
+   * `REVIEW_PEOPLE_SEARCH_MIN` caracteres no se consulta nada (no se lista a
+   * todos). La validación final de "registrada" es la del PUT (con el modelo
+   * de cada identificación).
+   */
+  async people(
+    actor: TenantActor,
+    query: ReviewPeopleQueryDto,
+  ): Promise<ReviewPeopleResponse> {
+    const scope = this.scopeOf(actor, query.organizationId);
+    const term = (query.search ?? '').trim();
+    if (term.length < REVIEW_PEOPLE_SEARCH_MIN) {
+      return { items: [] };
+    }
+    return {
+      items: await this.repository.searchConfirmablePeople(
+        scope,
+        term,
+        query.limit ?? REVIEW_PEOPLE_DEFAULT_LIMIT,
+      ),
+    };
   }
 
   async reviewPassage(
@@ -233,19 +341,23 @@ export class FaceReviewService {
   ): Promise<ReviewMetricsResponse> {
     const scope = this.scopeOf(actor, query.organizationId);
     const range = this.rangeOf(query.from, query.to);
+    const blind = query.blind === true;
     const input = await this.repository.loadMetricsInput(
       scope,
       range.from,
       range.to,
+      blind,
     );
     const { thresholdSweep, ...results } = computeReviewMetrics(input.rows);
     return {
       from: range.from ? range.from.toISOString() : null,
       to: range.to ? range.to.toISOString() : null,
+      blind,
       totals: {
         identifications: input.totals.identifications,
         reviewed: input.totals.reviewed,
         pending: input.totals.identifications - input.totals.reviewed,
+        blindReviewed: input.totals.blindReviewed,
       },
       sweepNote: SWEEP_NOTE,
       truncated: input.truncated,
