@@ -2,8 +2,9 @@ import { CheckIcon } from '@heroicons/react/16/solid'
 import { ExclamationTriangleIcon, EyeIcon, SunIcon, UserIcon } from '@heroicons/react/24/outline'
 import clsx from 'clsx'
 import { FaceCameraPreview } from '@/components/biometrics/FaceCameraPreview'
+import { FaceDebugPanel } from '@/components/biometrics/FaceDebugPanel'
 import { PoseChips } from '@/components/biometrics/PoseChips'
-import { POSE_INSTRUCTIONS } from '@/helpers/biometricMessages'
+import { AUTO_CAPTURE_NOTE, POSE_INSTRUCTIONS } from '@/helpers/biometricMessages'
 import type { FaceCaptureController } from '@/hooks/useFaceCaptureController'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
 
@@ -49,6 +50,8 @@ export function FaceCapturePanel({ controller, completeBanner = true }: FaceCapt
         </div>
       ) : null}
 
+      {controller.debug ? <FaceDebugPanel info={controller.debug} /> : null}
+
       <div className="flex min-h-0 flex-1 flex-col gap-3 lg:grid lg:flex-none lg:grid-cols-[minmax(0,19rem)_minmax(0,1fr)] lg:items-start lg:gap-8">
         <FaceCameraPreview
           status={session.cameraStatus}
@@ -57,6 +60,7 @@ export function FaceCapturePanel({ controller, completeBanner = true }: FaceCapt
           takeLabel={live ? takeLabel : null}
           reviewing={session.sending}
           pose={session.currentPose}
+          guide={controller.guide}
           onStart={session.start}
         />
 
@@ -80,6 +84,12 @@ export function FaceCapturePanel({ controller, completeBanner = true }: FaceCapt
           </div>
 
           <h2 className={clsx('order-2 text-lg leading-snug font-semibold text-fg lg:order-1 lg:text-2xl', !live && 'max-lg:hidden')}>{POSE_INSTRUCTIONS[session.currentPose]}</h2>
+
+          {live && controller.guide.status === 'ready' ? (
+            <p data-testid="auto-capture-note" className="order-2 -mt-1.5 text-[13px] leading-snug text-fg-muted lg:order-1 lg:-mt-2 lg:text-sm">
+              {AUTO_CAPTURE_NOTE}
+            </p>
+          ) : null}
 
           {!live ? (
             <ul className="order-3 flex flex-col gap-2 text-[13px] text-fg-muted lg:gap-2.5 lg:text-sm">

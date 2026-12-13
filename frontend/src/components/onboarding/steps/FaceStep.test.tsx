@@ -1,9 +1,10 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/helpers/httpErrors'
 import { makeSessionUser } from '@/test/onboardingFixtures'
 import { CONSENT_TEXT, CURRENT_CONSENT, makeBiometricState, makeEnrollment } from '@/test/biometricsFixtures'
+import { consumeSpy, resetFakeGuide, setFakeGuide } from '@/test/facePoseGuideMock'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import type { FaceCameraStatus } from '@/hooks/useFaceCaptureSession'
 import type { BiometricState } from '@/types/biometrics'
@@ -26,6 +27,7 @@ vi.mock('@/hooks/useFaceCaptureSession', async () => {
   const { createFakeFaceCaptureSession } = await import('@/test/faceCaptureSessionMock')
   return { useFaceCaptureSession: createFakeFaceCaptureSession(fake) }
 })
+vi.mock('@/hooks/useFacePoseGuide', () => import('@/test/facePoseGuideMock'))
 vi.mock('@/hooks/useMediaQuery', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useMediaQuery')>()),
   useIsDesktop: () => true,
@@ -48,6 +50,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   api.getBiometricState.mockReset()
   fake.upload.mockReset()
+  resetFakeGuide()
 })
 
 describe('FaceStep: explicación y autorización', () => {
@@ -169,11 +172,51 @@ describe('FaceStep: captura', () => {
     const take = screen.getByRole('button', { name: 'Tomar foto' })
     await waitFor(() => expect(take).toHaveFocus())
 
-    fake.upload.mockResolvedValue({ kind: 'rejected', reason: 'blurry', detectedPose: null })
+    fake.upload.mockResolvedValue({ kind: 'rejected', reason: 'blurry', detectedPose: null, yaw: null, pitch: null })
     await user.click(take)
     const retake = await screen.findByRole('button', { name: 'Tomar otra' })
     await waitFor(() => expect(retake).toHaveFocus())
     expect(screen.getByText(/La foto salió movida o borrosa/).closest('[role="status"]')).not.toBeNull()
+  })
+
+  it('captura automática: con la guía lista dispara la toma una sola vez, con la misma ruta que el botón', async () => {
+    const user = userEvent.setup()
+    renderStep(withConsent())
+    await heading('Toma tus fotos')
+    await user.click(screen.getByRole('button', { name: 'Encender cámara' }))
+    fake.upload.mockResolvedValue({ kind: 'rejected', reason: 'blurry', detectedPose: null, yaw: null, pitch: null })
+
+    act(() => setFakeGuide({ status: 'ready', readyPose: 'front', faces: 1 }))
+
+    await waitFor(() => expect(fake.upload).toHaveBeenCalledTimes(1))
+    expect(consumeSpy.calls).toBe(1)
+    expect(await screen.findByText(/La foto salió movida o borrosa/)).toBeInTheDocument()
+    // El botón manual sigue disponible como respaldo.
+    expect(screen.getByRole('button', { name: 'Tomar otra' })).toBeEnabled()
+    expect(fake.upload).toHaveBeenCalledTimes(1)
+  })
+
+  it('captura automática: sin cámara en vivo no dispara', async () => {
+    renderStep(withConsent())
+    await heading('Toma tus fotos')
+    act(() => setFakeGuide({ status: 'ready', readyPose: 'front', faces: 1 }))
+    expect(fake.upload).not.toHaveBeenCalled()
+    expect(consumeSpy.calls).toBe(0)
+  })
+
+  it('captura automática: con la guía lista y la cámara en vivo avisa que la foto se toma sola; sin guía no lo dice', async () => {
+    const user = userEvent.setup()
+    renderStep(withConsent())
+    await heading('Toma tus fotos')
+    const note = 'La foto se toma sola cuando estés en posición. También puedes usar «Tomar foto».'
+    expect(screen.queryByText(note)).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Encender cámara' }))
+    // Guía no disponible (o cargando): no se promete nada.
+    expect(screen.queryByText(note)).not.toBeInTheDocument()
+
+    act(() => setFakeGuide({ status: 'ready', faces: 0 }))
+    expect(screen.getByText(note)).toBeInTheDocument()
   })
 
   it('al fallar el encendido de la cámara el foco vuelve a "Reintentar"', async () => {
@@ -250,7 +293,7 @@ describe('FaceStep: captura', () => {
     await heading('Toma tus fotos')
     await user.click(screen.getByRole('button', { name: 'Encender cámara' }))
     await user.click(screen.getByRole('button', { name: /Hacia la izquierda/ }))
-    fake.upload.mockResolvedValue({ kind: 'rejected', reason: 'wrong_pose', detectedPose: 'front' })
+    fake.upload.mockResolvedValue({ kind: 'rejected', reason: 'wrong_pose', detectedPose: 'front', yaw: null, pitch: null })
 
     await user.click(screen.getByRole('button', { name: 'Tomar foto' }))
 

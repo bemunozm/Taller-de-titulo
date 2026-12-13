@@ -272,7 +272,7 @@ describe('captura', () => {
       await hook.result.current.capture('front')
     })
 
-    expect(hook.result.current.poseStates.front).toEqual({ status: 'rejected', reason: 'wrong_pose', detectedPose: 'left' })
+    expect(hook.result.current.poseStates.front).toEqual({ status: 'rejected', reason: 'wrong_pose', detectedPose: 'left', yaw: null, pitch: null })
     expect(hook.result.current.error).toBeNull()
     expect(hook.client.getQueryData(BIOMETRIC_STATE_KEY)).toBeUndefined()
 
@@ -414,7 +414,7 @@ describe('captura', () => {
     await act(async () => {
       await hook.result.current.capture('left')
     })
-    expect(hook.result.current.poseStates.left).toEqual({ status: 'rejected', reason: 'different_person', detectedPose: null })
+    expect(hook.result.current.poseStates.left).toEqual({ status: 'rejected', reason: 'different_person', detectedPose: null, yaw: null, pitch: null })
   })
 
   it('las poses que el servidor ya tiene arrancan como accepted', async () => {

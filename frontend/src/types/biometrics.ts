@@ -165,7 +165,8 @@ export type EnrollmentUploadResult =
   /** El servidor registró la pose. `state` es `null` solo si su respuesta no se pudo leer: hay que volver a pedir el estado. */
   | { kind: 'accepted'; enrollment: BiometricEnrollment | null; state: BiometricState | null }
   /** El análisis rechazó la foto (422): resultado esperado, se pide otra toma. */
-  | { kind: 'rejected'; reason: FaceRejectionReason; detectedPose: BiometricPose | null }
+  /** `yaw`/`pitch`: lo que midió el servidor (misma fórmula que `helpers/facePose.ts`); `null` si no los informó. */
+  | { kind: 'rejected'; reason: FaceRejectionReason; detectedPose: BiometricPose | null; yaw: number | null; pitch: number | null }
   /** `retryAfterSeconds`: lo que el servidor sugiere esperar (429 de rostro); `null` si no lo informó. */
   | { kind: 'error'; code: EnrollmentErrorCode; status: number | null; retryAfterSeconds: number | null }
 
@@ -184,12 +185,18 @@ export function parseAcceptedUpload(data: unknown): Extract<EnrollmentUploadResu
   return { kind: 'accepted', enrollment: parseBiometricEnrollment(record?.enrollment), state: parseBiometricState(record?.state) }
 }
 
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
 export function parseRejectedUpload(data: unknown): Extract<EnrollmentUploadResult, { kind: 'rejected' }> {
   const record = asRecord(data)
   return {
     kind: 'rejected',
     reason: toFaceRejectionReason(record?.reason),
     detectedPose: isBiometricPose(record?.detectedPose) ? record.detectedPose : null,
+    yaw: finiteOrNull(record?.yaw),
+    pitch: finiteOrNull(record?.pitch),
   }
 }
 

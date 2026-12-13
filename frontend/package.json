@@ -5,7 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "prepare:face-assets": "node scripts/prepare-face-assets.mjs",
+    "prebuild": "npm run prepare:face-assets",
     "build": "tsc -b && vite build",
+    "postbuild": "node scripts/check-dist-hosts.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "test": "vitest",
@@ -16,6 +19,7 @@
     "@heroicons/react": "^2.2.0",
     "@hookform/resolvers": "^5.2.2",
     "@livekit/components-react": "^2.9.15",
+    "@mediapipe/tasks-vision": "1.4.0",
     "@openai/agents": "^0.3.0",
     "@remotion/player": "^4.0.427",
     "@remotion/shapes": "^4.0.427",

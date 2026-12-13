@@ -1,3 +1,4 @@
+import { POSE_THRESHOLDS, poseGuidance, type GuideDirection, type GuidanceStatus } from '@/helpers/facePose'
 import type { BiometricPose, EnrollmentErrorCode, FaceRejectionReason } from '@/types/biometrics'
 
 /**
@@ -45,8 +46,51 @@ export const REJECTION_MESSAGES: Readonly<Record<FaceRejectionReason, string>> =
   unknown: 'No pudimos usar esta toma. Toma otra.',
 }
 
-/** Mensaje de un rechazo; para `wrong_pose` nombra la pose detectada cuando el servidor la informa. */
-export function describeRejection(reason: FaceRejectionReason, detectedPose?: BiometricPose | null, expectedPose?: BiometricPose | null): string {
+/** Texto de la guía en vivo mientras se apunta a una pose. */
+export const GUIDE_LOADING_TEXT = 'Preparando la guía…'
+
+/** Línea fija bajo la instrucción cuando la guía está lista: avisa que la foto se toma sola y que el botón sigue ahí. */
+export const AUTO_CAPTURE_NOTE = 'La foto se toma sola cuando estés en posición. También puedes usar «Tomar foto».'
+
+export const GUIDE_TURN_MORE: Readonly<Record<GuideDirection, string>> = {
+  left: 'Gira un poco más hacia tu izquierda',
+  right: 'Gira un poco más hacia tu derecha',
+  down: 'Baja un poco más la cabeza',
+  up: 'Sube un poco más la cabeza',
+}
+
+export function describeGuidance(guidance: { status: GuidanceStatus; direction: GuideDirection | null }): string {
+  switch (guidance.status) {
+    case 'in_target':
+      return 'Mantén así…'
+    case 'turn_less':
+      return 'Te pasaste, vuelve un poco'
+    case 'straighten':
+      return 'Endereza la cabeza'
+    case 'no_face':
+      return 'No vemos tu cara'
+    case 'turn_more':
+      return guidance.direction ? GUIDE_TURN_MORE[guidance.direction] : 'Sigue la indicación'
+  }
+}
+
+/**
+ * Mensaje de un rechazo; para `wrong_pose` nombra la pose detectada cuando el servidor la informa y, si además trae
+ * yaw/pitch, dice hacia dónde corregir (con las franjas del servidor, sin el margen de la captura automática).
+ */
+export function describeRejection(
+  reason: FaceRejectionReason,
+  detectedPose?: BiometricPose | null,
+  expectedPose?: BiometricPose | null,
+  yaw?: number | null,
+  pitch?: number | null,
+): string {
+  if (reason === 'wrong_pose' && expectedPose && typeof yaw === 'number' && typeof pitch === 'number') {
+    const guidance = poseGuidance(expectedPose, yaw, pitch, POSE_THRESHOLDS, 0)
+    if (guidance.status === 'turn_more' && guidance.direction) return `${GUIDE_TURN_MORE[guidance.direction]} y toma otra.`
+    if (guidance.status === 'turn_less') return 'Giraste demasiado. Vuelve un poco y toma otra.'
+    if (guidance.status === 'straighten') return 'Endereza la cabeza y toma otra.'
+  }
   if (reason === 'wrong_pose' && detectedPose) {
     if (expectedPose && detectedPose === expectedPose) return REJECTION_MESSAGES.wrong_pose
     const asked = expectedPose ? ` ${POSE_INSTRUCTIONS[expectedPose]} y toma otra.` : ' Sigue la indicación y toma otra.'

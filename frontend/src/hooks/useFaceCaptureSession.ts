@@ -24,7 +24,7 @@ export type PoseCaptureState =
   | { status: 'pending' }
   | { status: 'sending' }
   | { status: 'accepted' }
-  | { status: 'rejected'; reason: FaceRejectionReason; detectedPose: BiometricPose | null }
+  | { status: 'rejected'; reason: FaceRejectionReason; detectedPose: BiometricPose | null; yaw: number | null; pitch: number | null }
 
 interface UseFaceCaptureSessionOptions {
   /** Poses que el servidor ya tiene (p. ej. `faceProgress(state).done`): arrancan como `accepted`. */
@@ -277,7 +277,7 @@ export function useFaceCaptureSession({ accepted = [], initialPose = 'front' }: 
           else refreshServerState()
           finish({ status: 'accepted' }, null)
         } else if (result.kind === 'rejected') {
-          finish({ status: 'rejected', reason: result.reason, detectedPose: result.detectedPose }, null)
+          finish({ status: 'rejected', reason: result.reason, detectedPose: result.detectedPose, yaw: result.yaw, pitch: result.pitch }, null)
         } else {
           // Incluye `busy` e `in_progress`: la pose vuelve a pendiente (no a rechazada) con el error reintentable expuesto.
           finish(null, result.code, result.retryAfterSeconds)
