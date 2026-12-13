@@ -18,6 +18,7 @@ import { AuthService } from '../auth/auth.service';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
 import { MailService } from '../mail/mail.service';
+import { EmailChangeService } from '../auth/email-change.service';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
 import {
   DataExportService,
@@ -26,7 +27,7 @@ import {
 
 function exportOf(userId: string): PersonalDataExport {
   return {
-    formatVersion: 5,
+    formatVersion: 7,
     generatedAt: '2026-10-09T15:30:00.000Z',
     user: {
       id: userId,
@@ -51,6 +52,7 @@ function exportOf(userId: string): PersonalDataExport {
     householdInvitations: [],
     notifications: [],
     biometrics: { consents: [], enrollments: [], faceIdentifications: [] },
+    pendingEmailChange: null,
   };
 }
 
@@ -92,6 +94,7 @@ describe('GET /auth/me/data-export (Fase 4 · P7.R)', () => {
         { provide: AuthService, useValue: {} },
         { provide: DataExportService, useValue: { exportForUser } },
         { provide: MailService, useValue: { dataExported } },
+        { provide: EmailChangeService, useValue: {} },
         { provide: AuditService, useValue: { log: auditLog } },
         {
           provide: OrganizationMembershipService,

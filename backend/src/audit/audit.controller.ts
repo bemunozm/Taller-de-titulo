@@ -1,12 +1,5 @@
-import {
-  Controller,
-  Get,
-  Param,
-  ParseUUIDPipe,
-  Query,
-  Req,
-  UseGuards,
-} from '@nestjs/common';
+import { Controller, Get, Param, Query, Req, UseGuards } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import type { Request } from 'express';
 import { AuditService, type AuditReader } from './audit.service';
 import {
@@ -87,7 +80,10 @@ export class AuditController {
 
   @Get(':id')
   @RequirePermissions('audit.read')
-  findOne(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuditRequest) {
+  findOne(
+    @Param('id', ParseUuidLowercasePipe) id: string,
+    @Req() req: AuditRequest,
+  ) {
     return this.auditService.findOne(id, auditReaderOf(req));
   }
 }

@@ -10,6 +10,7 @@ import { updateProfile } from '@/api/AuthAPI';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { Field, Label } from '@/components/ui/Fieldset';
+import { EmailChangeField } from '@/components/profile/EmailChangeField';
 import { ProfilePhotoField } from '@/components/profile/ProfilePhotoField';
 import type { User } from '@/types/index';
 import { getDuplicateUserFieldsFromError } from '@/helpers/userDisplay';
@@ -95,6 +96,9 @@ export function PersonalInfoSection({ user }: PersonalInfoSectionProps) {
         )}
       </div>
 
+      {/* El correo ya no se edita en este formulario: se cambia con contraseña y confirmación (fuera del <form>). */}
+      <EmailChangeField user={user} />
+
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
         {/* RUT (No editable) */}
         <Field>
@@ -116,15 +120,6 @@ export function PersonalInfoSection({ user }: PersonalInfoSectionProps) {
           {errors.name && (
             <p className="text-sm text-red-600 mt-1">{errors.name.message}</p>
           )}
-        </Field>
-
-        {/* Email (No editable) */}
-        <Field>
-          <Label>Email</Label>
-          <Input value={user.email} disabled />
-          <p className="text-xs text-zinc-500 mt-1">
-            El email no puede ser modificado
-          </p>
         </Field>
 
         {/* Teléfono */}

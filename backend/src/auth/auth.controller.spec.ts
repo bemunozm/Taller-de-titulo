@@ -8,6 +8,7 @@ import { User } from '../users/entities/user.entity';
 import { AuthService } from './auth.service';
 import { DataExportService } from '../privacy/data-export.service';
 import { MailService } from '../mail/mail.service';
+import { EmailChangeService } from './email-change.service';
 import { AuthGuard } from './auth.guard';
 import { AuthorizationGuard } from './guards/authorization.guard';
 import { VigiliaThrottlerGuard } from '../common/rate-limit/vigilia-throttler.guard';
@@ -63,6 +64,8 @@ describe('AuthController', () => {
           provide: MailService,
           useValue: { dataExported: jest.fn(), passwordChanged: jest.fn() },
         },
+        // Cambio del correo propio (email-change.http.spec.ts lo prueba).
+        { provide: EmailChangeService, useValue: {} },
       ],
     })
       .overrideGuard(AuthGuard)

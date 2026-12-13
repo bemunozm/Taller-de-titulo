@@ -29,7 +29,7 @@ export class UpdateProfileDto {
 
   @ApiPropertyOptional({
     description:
-      'Nuevo correo electrónico del usuario (debe ser único en el sistema)',
+      'Solo se acepta el correo ACTUAL (el formulario del perfil puede reenviarlo): uno distinto responde 400. El cambio del correo propio es POST /auth/email-change.',
     example: 'juan.carlos@example.com',
     format: 'email',
     maxLength: EMAIL_MAX_LENGTH,

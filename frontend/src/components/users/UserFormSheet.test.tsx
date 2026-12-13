@@ -281,6 +281,29 @@ describe('UserFormSheet: editar', () => {
     expect(screen.getByLabelText('Correo')).not.toHaveAttribute('readonly')
   })
 
+  it('en la propia cuenta el correo queda bloqueado, también para el super administrador, y remite a Mi perfil', () => {
+    session.isSuperAdmin = true
+    renderSheet(editing(makeUser({ id: SELF_ID })))
+
+    expect(screen.getByLabelText('Correo')).toHaveAttribute('readonly')
+    expect(screen.getByText('Tu propio correo se cambia desde Mi perfil.')).toBeInTheDocument()
+    expect(screen.queryByText('Solo el super administrador puede cambiar el correo de otra persona.')).not.toBeInTheDocument()
+  })
+
+  it('el super administrador no envía el correo de su propia cuenta al guardar otros cambios', async () => {
+    session.isSuperAdmin = true
+    const own = makeUser({ id: SELF_ID, name: 'Sofía Admin' })
+    const { onSaved } = renderSheet(editing(own))
+    await waitFor(() => expect(screen.getByLabelText('Familia')).toBeInTheDocument())
+
+    await userEvent.clear(screen.getByLabelText('Nombre completo'))
+    await userEvent.type(screen.getByLabelText('Nombre completo'), 'Sofía Administradora')
+    await userEvent.click(screen.getByRole('button', { name: 'Guardar cambios' }))
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(SELF_ID, 'edit'))
+    expect(userApi.updateUser.mock.calls[0]?.[0].formData).toEqual({ name: 'Sofía Administradora' })
+  })
+
   it('vaciar familia, teléfono y edad envía null (y solo eso)', async () => {
     const { onSaved } = renderSheet(editing(CAMILA))
     await waitFor(() => expect(screen.getByLabelText('Familia')).toHaveValue(FAMILY_ID))

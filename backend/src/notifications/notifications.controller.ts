@@ -5,13 +5,13 @@ import {
   Get,
   HttpCode,
   Param,
-  ParseUUIDPipe,
   Post,
   Put,
   Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiBearerAuth,
   ApiForbiddenResponse,
@@ -290,7 +290,7 @@ export class NotificationsController {
   })
   detail(
     @CurrentActor() actor: TenantActor,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
   ) {
     return this.query.detail(
       actor.userId,
@@ -311,7 +311,7 @@ export class NotificationsController {
   })
   async remove(
     @CurrentActor() actor: TenantActor,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
   ) {
     await this.query.remove(actor.userId, id);
     return { success: true };
@@ -329,7 +329,7 @@ export class NotificationsController {
   })
   restore(
     @CurrentActor() actor: TenantActor,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
   ) {
     return this.query.restore(actor.userId, id);
   }

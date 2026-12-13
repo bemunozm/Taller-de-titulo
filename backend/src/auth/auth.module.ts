@@ -4,6 +4,8 @@ import { ConfigModule } from '@nestjs/config';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { EmailChangeService } from './email-change.service';
+import { AccountAttemptsService } from './account-attempts.service';
 import { UsersModule } from 'src/users/users.module';
 import { User } from 'src/users/entities/user.entity';
 import { AuthorizationGuard } from './guards/authorization.guard';
@@ -36,7 +38,14 @@ import { Notification } from '../notifications/entities/notification.entity';
     MailModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, AuthorizationGuard, AuthGuard, DataExportService],
+  providers: [
+    AuthService,
+    EmailChangeService,
+    AccountAttemptsService,
+    AuthorizationGuard,
+    AuthGuard,
+    DataExportService,
+  ],
   // AuthGuard: Fase 1, Bloque A1 — se exporta explícitamente para que
   // `ConciergeAuthGuard` (digital-concierge) pueda inyectarlo por
   // constructor y componerlo con `HubAuthGuard` (OR de transporte: hub O

@@ -206,6 +206,8 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
           'DELETE FROM "account" WHERE "userId" = $1',
           'DELETE FROM "session" WHERE "userId" = $1',
           'DELETE FROM "token" WHERE "userId" = $1',
+          // Un cambio de correo propio a medio confirmar guarda una dirección personal.
+          'DELETE FROM "pending_email_changes" WHERE "userId" = $1',
           'DELETE FROM "verification" WHERE "value" = $1 OR "identifier" = $2',
           'DELETE FROM "notifications" WHERE "recipientId" = $1',
           // Corrección P7 (QA B1): sus vehículos (la patente lo identifica),

@@ -11,11 +11,11 @@ import {
   HttpStatus,
   Logger,
   Param,
-  ParseUUIDPipe,
   Post,
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiBearerAuth,
   ApiForbiddenResponse,
@@ -158,7 +158,7 @@ export class PushController {
   })
   async remove(
     @CurrentActor() actor: TenantActor,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Req() request: AuditCaptureRequest,
   ): Promise<void> {
     await captureOldValue(
@@ -179,7 +179,7 @@ export class PushController {
   })
   async test(
     @CurrentActor() actor: TenantActor,
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
   ): Promise<{ sent: true }> {
     if (!this.config.enabled) {
       throw new ConflictException(PUSH_DISABLED_MESSAGE);

@@ -30,17 +30,22 @@ export interface RateLimitPolicy {
  *    IP). Los tokens son de alta entropía: el límite es más holgado para que
  *    recargar la página no bloquee.
  *  - `auth-profile-update`: la persona edita su propio perfil (`POST
- *    /auth/profile`, por usuario). Cambiar el correo dispara correos a DOS
- *    direcciones (una de ellas la escribe la persona): el decorador no puede
- *    condicionar por el contenido de la petición, así que el tope cubre todo el
- *    endpoint. 20 por hora es holgado para editar el perfil a mano y frena un
- *    bucle o una sesión robada que pruebe direcciones. Los correos que dispara
- *    un cambio de correo tienen además su propio tope por cuenta (5 por hora,
- *    `EmailChangeNoticeLimiter`).
+ *    /auth/profile`, por usuario). Ya NO cambia el correo (eso es `POST
+ *    /auth/email-change`): 20 por hora es holgado para editar el perfil a mano
+ *    y frena un bucle.
+ *  - `auth-email-change-confirm`: confirmar el cambio de correo con el token del
+ *    enlace (`POST /auth/email-change/confirm`, PÚBLICO, por IP). El token es de
+ *    256 bits: el límite solo frena el sondeo y el reintento descontrolado; 10
+ *    por 15 minutos deja margen a abrir el enlace desde varios equipos.
+ *  - `auth-email-change-pending`: ver o cancelar el cambio de correo pendiente
+ *    (`GET|DELETE /auth/email-change`, por usuario). Pedir el cambio usa
+ *    `auth-password` (verifica la contraseña actual: el mismo límite de
+ *    intentos que cambiar la contraseña) y, además, el tope de 3 cambios por
+ *    hora y cuenta del servicio.
  *  - `users-update`: edición de una cuenta por la administración (`PATCH
- *    /users/:id`, por usuario). También sirve para cambiar el correo PROPIO por
- *    esa ruta (quien tiene `users.update`): 60 por hora cubre a un
- *    administrador editando a varias personas seguidas y frena el abuso.
+ *    /users/:id`, por usuario). El correo PROPIO no se cambia por esa ruta (400:
+ *    se usa `POST /auth/email-change`): 60 por hora cubre a un administrador
+ *    editando a varias personas seguidas y frena el abuso.
  *  - `mediamtx-auth` (Fase 4 · P6.M): autorización interna que pide MediaMTX
  *    (por IP: todas sus llamadas salen de su host, así que es UN contador
  *    compartido por todo el despliegue). Una por cada stream que se abre
@@ -171,6 +176,8 @@ export const RATE_LIMIT_POLICIES = {
   'auth-password': { limit: 5, ttl: 15 * MINUTE_MS },
   'auth-public': { limit: 5, ttl: 15 * MINUTE_MS },
   'auth-token-validate': { limit: 20, ttl: 15 * MINUTE_MS },
+  'auth-email-change-confirm': { limit: 10, ttl: 15 * MINUTE_MS },
+  'auth-email-change-pending': { limit: 60, ttl: MINUTE_MS },
   'auth-profile-update': { limit: 20, ttl: 60 * MINUTE_MS },
   'users-update': { limit: 60, ttl: 60 * MINUTE_MS },
   'mediamtx-auth': { limit: 3000, ttl: MINUTE_MS },

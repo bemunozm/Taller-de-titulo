@@ -1,5 +1,6 @@
 import type { MailContext, RenderedEmail } from '../mail.types';
-import { formatMailDateTime } from './format';
+import { VERIFICATION_LINK_TTL_HOURS } from './account-emails';
+import { formatLinkTtl, formatMailDateTime } from './format';
 import { renderEmail } from './layout';
 
 /**
@@ -101,6 +102,56 @@ export function buildEmailChangedPreviousEmail(
       action: { label: 'Ir a Mi perfil', url: `${ctx.frontendUrl}/my-profile` },
       footerReason:
         'Recibes este aviso de seguridad porque esta dirección estaba asociada a una cuenta de Vigilia.',
+    },
+    ctx,
+  );
+}
+
+export interface EmailChangeRequestedParams extends TimedNoticeParams {
+  /** Dirección nueva con usuario Y dominio enmascarados (`m•••@g•••.com`). */
+  maskedNewEmail: string;
+}
+
+/**
+ * Correo 6b: aviso a la dirección ACTUAL de que se PIDIÓ cambiar el correo de la
+ * cuenta (el cambio todavía no ocurrió). Solo si esa dirección estaba confirmada
+ * o la cuenta ya estaba activada.
+ *
+ * Qué sirve si la persona no fue: hasta que se confirme el enlace de la
+ * dirección nueva el correo de la cuenta no cambia, así que el inicio de sesión
+ * y "olvidé mi contraseña" siguen funcionando con ESTA dirección: el enlace de
+ * restablecer contraseña SÍ sirve. Cambiar la contraseña cancela el cambio
+ * pendiente. Tampoco se promete lo que no hay: no dice quién lo pidió ni
+ * muestra la dirección nueva completa.
+ */
+export function buildEmailChangeRequestedEmail(
+  params: EmailChangeRequestedParams,
+  ctx: MailContext,
+): RenderedEmail {
+  return renderEmail(
+    {
+      subject: 'Se pidió cambiar el correo de tu cuenta',
+      preheader:
+        'Tu correo no cambia hasta que se confirme la dirección nueva.',
+      heading: 'Se pidió cambiar el correo de tu cuenta',
+      greetingName: params.name,
+      paragraphs: [
+        `Se pidió cambiar el correo de tu cuenta de Vigilia a otra dirección. Tu correo no cambia hasta que se abra el enlace que enviamos a la dirección nueva, que vence en ${formatLinkTtl(VERIFICATION_LINK_TTL_HOURS)}.`,
+      ],
+      details: [
+        whenDetail(params),
+        { label: 'Dirección nueva', value: params.maskedNewEmail },
+      ],
+      closing: [
+        'Si fuiste tú, abre el enlace que enviamos a la dirección nueva para terminar el cambio.',
+        'Si no fuiste tú, cambia tu contraseña ahora: eso cancela el cambio pendiente y cierra las sesiones abiertas. También puedes cancelarlo desde Mi perfil.',
+      ],
+      action: {
+        label: 'Restablecer mi contraseña',
+        url: forgotPasswordUrl(ctx),
+      },
+      footerReason:
+        'Recibes este aviso de seguridad porque se pidió cambiar el correo de tu cuenta de Vigilia.',
     },
     ctx,
   );

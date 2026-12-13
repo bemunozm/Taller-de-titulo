@@ -7,9 +7,9 @@ import {
   Param,
   Delete,
   UseGuards,
-  ParseUUIDPipe,
   Req,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import { CamerasService } from './cameras.service';
 import {
   CameraStatusService,
@@ -169,7 +169,10 @@ export class CamerasController {
   @ApiParam({ name: 'id', description: 'ID único de la cámara', type: String })
   @ApiResponse({ status: 200, description: 'Cámara encontrada exitosamente' })
   @ApiNotFoundResponse({ description: 'Cámara no encontrada' })
-  findOne(@Param('id', ParseUUIDPipe) id: string, @Req() req: CamerasRequest) {
+  findOne(
+    @Param('id', ParseUuidLowercasePipe) id: string,
+    @Req() req: CamerasRequest,
+  ) {
     return this.camerasService.findOneForActor(id, req.user ?? {});
   }
 
@@ -201,7 +204,7 @@ export class CamerasController {
   })
   @ApiBody({ type: UpdateCameraDto })
   async update(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updateCameraDto: UpdateCameraDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -234,7 +237,7 @@ export class CamerasController {
   @ApiResponse({ status: 200, description: 'Cámara eliminada exitosamente' })
   @ApiNotFoundResponse({ description: 'Cámara no encontrada' })
   async remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Req() request: AuditCaptureRequest,
   ) {
     await captureOldValue(
@@ -471,7 +474,7 @@ export class CamerasController {
   // Fase 4 · P9: el body se valida con `UpdateGuardianZonesDto` (antes
   // `zones: any[]` sin validar) y el id con ParseUUIDPipe (400 en vez de 500).
   async updateZones(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: UpdateGuardianZonesDto,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -512,7 +515,7 @@ export class CamerasController {
     description: 'Cámara inexistente o de otro condominio',
   })
   async updateGuardianPassageLine(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: UpdateGuardianPassageLineDto,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -552,7 +555,7 @@ export class CamerasController {
     description: 'Cámara inexistente o de otro condominio',
   })
   async updateGuardianFace(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: UpdateGuardianFaceDto,
     @Req() request: AuditCaptureRequest,
     @CurrentActor() actor: TenantActor,
@@ -576,7 +579,7 @@ export class CamerasController {
   @ApiNotFoundResponse({
     description: 'Cámara inexistente o de otro condominio',
   })
-  async getLprSettings(@Param('id', ParseUUIDPipe) id: string) {
+  async getLprSettings(@Param('id', ParseUuidLowercasePipe) id: string) {
     return this.camerasService.getLprSettings(id);
   }
 
@@ -606,7 +609,7 @@ export class CamerasController {
     description: 'Cámara inexistente o de otro condominio',
   })
   async updateLprSettings(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: UpdateLprSettingsDto,
     @Req() request: AuditCaptureRequest,
   ) {

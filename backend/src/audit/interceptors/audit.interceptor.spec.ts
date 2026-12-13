@@ -29,6 +29,7 @@ interface FakeRequest {
   method: string;
   auditNewValue?: unknown;
   auditSkip?: boolean;
+  auditActorId?: string;
 }
 
 /**
@@ -235,6 +236,40 @@ describe('AuditInterceptor — organizationId (Fase 4 · P5.A)', () => {
     const entry = await run(request({ user: undefined }));
 
     expect(entry.organizationId).toBeNull();
+  });
+
+  describe('auditActorId: ruta pública que un token de un solo uso ya identificó', () => {
+    it('sin sesión, el autor es el que fijó el handler y su condominio sale de su membresía', async () => {
+      const req = request({ user: undefined });
+      const entry = await run(req, {
+        handle: () => {
+          req.auditActorId = 'user-9';
+          return of({ message: 'ok' });
+        },
+      });
+
+      expect(entry.userId).toBe('user-9');
+      expect(membership.getOrganizationIdForUser).toHaveBeenCalledWith(
+        'user-9',
+      );
+      expect(entry.organizationId).toBe(ORG_B);
+    });
+
+    it('sin fijarlo, la ruta pública sigue sin autor (como antes)', async () => {
+      const entry = await run(request({ user: undefined }));
+
+      expect(entry.userId).toBeUndefined();
+      expect(entry.organizationId).toBeNull();
+    });
+
+    it('un intento fallido que no llegó a identificar a nadie queda sin autor', async () => {
+      const entry = await run(request({ user: undefined }), {
+        handle: () => throwError(() => new Error('enlace inválido')),
+      });
+
+      expect(entry.userId).toBeUndefined();
+      expect(String(entry.description)).toContain('FAILED');
+    });
   });
 
   it('también lo estampa en el registro de una operación fallida', async () => {

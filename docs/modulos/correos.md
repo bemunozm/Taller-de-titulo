@@ -41,39 +41,70 @@ Si el enlace de la accion de un correo no es una URL http(s) valida, `renderEmai
 | Activacion desde Usuarios, Solicitudes o reenvios (`runWithActivationEmail`) | Si | Necesita saber si el correo salio para responder `activationEmailSent`. Un fallo lo avisa `markActivationEmailFailed()`. |
 | "Olvide mi contrasena" (`POST /auth/forgot-password`, publico) | No | El hook `sendResetPassword` devuelve de inmediato y envia en segundo plano; el tiempo de respuesta no distingue una cuenta con correo de una sin el. Aplica tambien a una cuenta pendiente (que recibe su enlace de activacion). |
 | `POST /auth/request-code` (publico) | No | El hook `sendVerificationEmail` envia en segundo plano. Ademas `AuthService.requestConfirmationCode` espera un piso de 500 ms para "no existe" / "ya confirmada" (el mismo que aplica better-auth a la cuenta pendiente), porque antes esas respuestas eran ~500 ms mas rapidas. |
-| Confirmacion de correo tras un cambio de correo | No | Nada depende del resultado; la persona puede pedirlo otra vez. |
+| Cambio del correo propio (`POST /auth/email-change`): enlace a la direccion nueva y aviso a la actual | No | Salen en segundo plano; la respuesta es identica exista o no otra cuenta con la direccion (ver abajo) y su tiempo no depende del SMTP. La persona puede pedir otro. |
 | Avisos (`MailService`) | No | Siempre con `void`, despues del commit. |
 
 `advanced.backgroundTasks` de better-auth NO se uso: es global y habria dejado de esperar tambien a la activacion. La espera selectiva se resuelve en los hooks (`auth/reset-password-hook.ts`, `auth/verification-email-hook.ts`) segun `isActivationEmailRun()`.
 
 ## Cambio de correo de una cuenta
 
-Quien cambia: la propia persona (`POST /auth/profile`, o `PATCH /users/:id` sobre su propio id) o la plataforma (`PATCH /users/:id` de otra persona; solo el super-admin). Ambos caminos terminan en `UsersService.notifyEmailChanged`, que nunca lanza.
+Contrato exacto (rutas, cuerpos, respuestas, errores): `contracts/account-email-change.json`.
+
+Hay DOS caminos y no se mezclan:
+
+- **La propia persona** (`POST /auth/email-change`, desde Mi perfil): con contrasena y confirmacion de la direccion nueva. Es el UNICO camino para cambiar el correo propio.
+- **La plataforma** sobre OTRA cuenta (`PATCH /users/:id`, solo super-admin): sin cambios (ver "Cambio hecho por la plataforma").
+
+### Cambio del correo propio
+
+Problema que resuelve: antes `POST /auth/profile` cambiaba el correo al instante, sin contrasena ni confirmacion; con una sesion robada o un equipo desatendido alguien se lo cambiaba a su propia direccion, usaba "olvide mi contrasena" y se quedaba con la cuenta (ademas revelaba con un 409 si una direccion ya tenia cuenta).
+
+Flujo:
+
+1. **Pedir** (`POST /auth/email-change`, sesion): exige la contrasena actual. El correo de la cuenta NO cambia. Se guarda un cambio PENDIENTE (`pending_email_changes`: direccion nueva + SHA-256 del token + vencimiento a 1 hora; uno por cuenta, pedir otro reemplaza al anterior) y salen dos correos en segundo plano:
+   - a la direccion NUEVA: "Confirma este correo para tu cuenta de Vigilia" (neutro, sin nombre) con el enlace `{FRONTEND_URL}/auth/confirm-email-change?token=...` y la aclaracion "Confirmar asocia esta direccion a una cuenta de Vigilia. Si no pediste este cambio, no confirmes: no pasara nada.". La pagina NO confirma al cargar: pide un clic explicito (un escaner de enlaces o una vista previa no deben cambiar nada);
+   - a la direccion ACTUAL (solo si estaba confirmada o la cuenta activada): "Se pidio cambiar el correo de tu cuenta" con la nueva enmascarada, "Si fuiste tu, abre el enlace que enviamos a la direccion nueva para terminar el cambio." y "Si no fuiste tu, cambia tu contrasena ahora" (el login sigue siendo por la direccion actual, asi que el enlace de restablecer SI sirve).
+2. **Mientras hay un pendiente** la cuenta usa la direccion ANTERIOR para todo (login, "olvide mi contrasena", avisos). `GET /auth/user` suma `pendingEmail` (enmascarado) y `pendingEmailExpiresAt`; `GET /auth/email-change` los devuelve solos; `DELETE /auth/email-change` cancela (idempotente: sin nada que cancelar responde 200 con `cancelled: false` y "No habia un cambio de correo pendiente."). Un pendiente vencido no hace nada ni se muestra.
+3. **Confirmar** (`POST /auth/email-change/confirm`, PUBLICO, por token de un solo uso): en una transaccion cambia el correo, lo deja confirmado (`emailVerified = true`), borra el pendiente y los enlaces de restablecimiento pendientes. Orden de bloqueos: primero la cuenta (`user`), despues el pendiente (el mismo de la anonimizacion, para no interbloquearse); el token se resuelve a su cuenta sin bloquear y el pendiente se revalida bajo el candado, asi dos confirmaciones simultaneas siguen consumiendolo una sola vez. Si la respuesta 200 se pierde y la persona reintenta con el mismo token recibe el 400 generico (el token es de un solo uso y NO se guarda gastado, para no debilitarlo): el frontend agrega "Si ya confirmaste, inicia sesion con la direccion nueva.". Despues cierra las sesiones y avisa a la direccion ANTERIOR ("El correo de tu cuenta cambio", con la nueva enmascarada).
+
+**Sesiones al confirmar.** Se cierran TODAS las de la cuenta salvo la de la propia request cuando trae una sesion valida de la MISMA cuenta (la persona abrio el enlace en su navegador ya autenticado: no se le pide volver a entrar). El enlace es publico, asi que quien lo abre sin sesion (otro equipo, el celular) cierra todas, incluida una robada. La sesion conservada no queda con datos viejos: better-auth lee el usuario de la base en cada request (no hay cache de cookie). Se cierran por la API de better-auth (corre los hooks y corta los sockets al instante) y, si falla, borrando las filas de `session`. Si ninguna via funciona el correo YA cambio: la respuesta trae `otherSessionsRevoked: false` y un texto que manda cambiar la contrasena (no se esconde detras de un 500).
+
+**Sin enumeracion.** Pedir responde LO MISMO (claves, mensaje y vencimiento) exista o no otra cuenta con la direccion, incluidas las deshabilitadas o anonimizadas (la restriccion unica de `user.email` las cuenta). Si existe, el pendiente se guarda igual con un token que nadie recibe y NO sale ningun enlace; al confirmar, y tambien si la direccion paso a ser de otra cuenta entre el pedido y el enlace, falla con un 400 generico (el mismo para token inexistente, usado, vencido, reemplazado, cancelado o cuenta dada de baja). Nunca hay 409. Los correos no bloquean la respuesta.
+
+**Contrasena y limites.**
+- Contrasena incorrecta: 400 "La contrasena no es correcta.". Una cuenta sin contrasena propia (pendiente de activar) no puede pedir el cambio.
+- **Contador de contrasenas incorrectas por CUENTA, en la base** (tabla `account_attempts`, `kind = 'wrong-password'`; `AccountAttemptsService`): lo comparten `POST /auth/email-change`, `POST /auth/update-password` y `POST /auth/check-password` (antes cada ruta tenia su contador en memoria: ~15 intentos por 15 minutos con una sesion robada, reiniciados en cada despliegue y multiplicados por instancia). 5 contrasenas incorrectas en 15 minutos (ventana deslizante) bloquean las TRES rutas con 429 (`WRONG_PASSWORD_LOCKED_MESSAGE`, mas `retryAfterSeconds`) sin verificar la contrasena. El intento se RESERVA antes de verificar (insercion bajo `pg_advisory_xact_lock` por cuenta y clase: cierra la carrera de N solicitudes simultaneas) y se DEVUELVE si la contrasena era correcta o el fallo fue nuestro (500/401); asi un acierto no gasta cupo ni borra fallos previos. Las filas de mas de un dia se limpian al reservar. Cada ruta conserva ademas su limite propio (`auth-password`, 5 por 15 minutos por usuario).
+- Ademas, 3 pedidos con la contrasena correcta por hora por cuenta (429 al 4.o), en la misma tabla (`kind = 'email-change-request'`): sobrevive a reinicios y vale para todas las instancias. Si guardar el pendiente falla, el cupo se devuelve.
+- La direccion nueva solo admite caracteres ASCII (el DTO rechaza con 400 `josé@...`, `ñ`, dominios con tildes): el servidor guarda con `toLowerCase()` de JS y compara con `lower()` de Postgres; con letras no ASCII los dos pueden discrepar y la comprobacion de "ya es de otra cuenta" dejaria de coincidir con la restriccion unica.
+- Confirmar: 10 por 15 minutos por IP (`auth-email-change-confirm`). Ver y cancelar: 60 por minuto por usuario (`auth-email-change-pending`). Los correos tienen ademas el tope de 5 por hora por cuenta de `EmailChangeNoticeLimiter` (este si en memoria: solo frena avisos, no el cambio).
+
+**Identidad en las rutas.** Todo `:id` UUID de ruta pasa por `ParseUuidLowercasePipe` (envuelve `ParseUUIDPipe` y devuelve minusculas): Postgres resuelve un UUID en mayusculas, y una guarda `id === actor.userId` ("es mi propia cuenta") contra el parametro crudo se esquivaba escribiendo el propio UUID en mayusculas. Ademas las guardas de `UsersService` y `RoleAssignmentPolicy` comparan con `isSameId` (sin distinguir mayusculas) y, en `updateForActor`, contra la fila leida (`target.id`).
+
+**Exportacion de datos.** `GET /auth/me/data-export` (`formatVersion` 7) incluye `pendingEmailChange` (direccion nueva completa, `requestedAt`, `expiresAt`; solo si esta vigente; nunca el token ni su hash).
+
+**Que cancela o borra el pendiente:** confirmar, cancelar, pedir otro, cambiar o restablecer la contrasena (el aviso aconseja justamente eso), que la plataforma cambie el correo de esa cuenta, deshabilitarla o anonimizarla, y el barrido de retencion (`pendingEmailChanges`, tecnico, borra los vencidos: guardan una direccion personal).
+
+**Por que no se uso `user.changeEmail` de better-auth (1.6.23, `dist/api/routes/update-user.mjs`):** no pide la contrasena (solo una sesion "fresca"), el pendiente es un JWT sin estado (no se puede ver, cancelar ni reemplazar, ni es de un solo uso), no cierra sesiones ni invalida los enlaces de restablecimiento, y exponerlo exige abrir `/change-email` y `/verify-email` con `requestType` en la lista blanca HTTP de better-auth, que se mantiene cerrada. Por eso el pendiente es una tabla propia (migracion `PendingEmailChange`) con el token guardado solo como hash.
+
+**`POST /auth/profile` y `PATCH /users/:id` sobre la propia cuenta** ya no cambian el correo: un `email` distinto del actual responde 400 ("Para cambiar tu correo usa \"Cambiar correo\" en Mi perfil...") y no se guarda nada; el mismo correo (otra capitalizacion incluida) no hace nada, para que el formulario del perfil pueda seguir reenviandolo. Aplica tambien al super-admin sobre si mismo.
+
+**Auditoria** (modulo AUTH, entidad User, grupo `sessions` de la bitacora): `EMAIL_CHANGE_REQUEST`, `EMAIL_CHANGE_CONFIRM` y `EMAIL_CHANGE_CANCEL`. Guardan solo la direccion nueva enmascarada y el vencimiento; nunca la direccion completa, la contrasena ni el token. Pedir con contrasena incorrecta tambien queda (FAILED). Confirmar es una ruta publica: el autor sale de la cuenta que identifico el token (`request.auditActorId`, fijado DESPUES de validarlo); un token invalido se audita sin autor.
+
+### Cambio hecho por la plataforma (otra cuenta)
+
+`PATCH /users/:id` de otra persona (solo super-admin) termina en `UsersService.notifyEmailChanged`, que nunca lanza. NO cambio con el trabajo anterior.
 
 | Destinatario | Cuando | Contenido |
 | --- | --- | --- |
 | Correo ANTERIOR | Solo si estaba confirmado o la cuenta ya estaba activada antes del cambio (`emailVerified` o `activatedAt`). | "El correo de tu cuenta cambio", con la direccion nueva enmascarada en usuario Y dominio (`m•••@g•••.com`). |
-| Correo NUEVO, cambio propio | Siempre. | Confirmacion NEUTRA: asunto "Confirma este correo para tu cuenta de Vigilia", sin saludo, sin nombre ni texto escrito por el usuario, con el enlace de verificacion de better-auth. |
-| Correo NUEVO, cambio de la plataforma, cuenta en uso | Siempre. | "La administracion actualizo el correo de tu cuenta. Confirma esta direccion para seguir recibiendo los avisos." Sin "activa tu cuenta" ni bienvenida. |
-| Correo NUEVO, cambio de la plataforma, cuenta PENDIENTE (nunca activada) | Siempre. | El cambio borra su enlace de activacion, asi que se reenvia la ACTIVACION a la direccion nueva. |
+| Correo NUEVO, cuenta en uso | Siempre. | "La administracion actualizo el correo de tu cuenta. Confirma esta direccion para seguir recibiendo los avisos." Sin "activa tu cuenta" ni bienvenida. |
+| Correo NUEVO, cuenta PENDIENTE (nunca activada) | Siempre. | El cambio borra su enlace de activacion, asi que se reenvia la ACTIVACION a la direccion nueva. |
 
-- Tope: cada cuenta dispara como maximo 5 correos de cada tipo por hora (`EmailChangeNoticeLimiter`, en memoria; con varias instancias del backend el tope real es 5 por instancia). Ademas `POST /auth/profile` tiene `@RateLimit('auth-profile-update')` (20 por hora por usuario) y `PATCH /users/:id` tiene `@RateLimit('users-update')` (60 por hora por usuario). El decorador no puede condicionar por el contenido de la peticion, por eso el tope de las rutas es amplio y el especifico esta en el limitador de avisos.
-- La bienvenida ("Te damos la bienvenida a Vigilia") solo sale en la PRIMERA confirmacion de una cuenta nueva (la cuenta no se habia activado nunca: sin `activatedAt` ni contrasena). Confirmar la direccion nueva de una cuenta en uso no la dispara (`createAfterEmailVerification`).
-- Si alguien pide el enlace en `/auth/request-code` para una cuenta ya activada pero sin confirmar, recibe la confirmacion neutra (no se sabe quien cambio el correo).
-- Que sirve si la persona no fue (el aviso no promete lo que no funciona): el inicio de sesion es por correo, asi que tras el cambio "olvide mi contrasena" con la direccion anterior ya NO encuentra la cuenta. Lo que si sirve es (1) contactar a la administracion, que escala a la plataforma (solo ella puede cambiar el correo de una cuenta ajena) y (2) cambiar la contrasena desde Mi perfil si la sesion sigue abierta (cierra las demas sesiones).
-
-### `emailVerified` en el cambio de correo propio: NO se desmarca
-
-Decision: el cambio propio deja `emailVerified` como estaba. Marcarlo en `false` sin esperar la confirmacion no bloquea el inicio de sesion (no hay `requireEmailVerification`), ni el restablecimiento de contrasena, ni los guards, ni las notificaciones; pero SI cambia otras cosas:
-
-- `emailVerified` define el estado derivado de la cuenta (`userStatusOf`, `users-query.service`, `household.service`): una persona activa pasaria a verse como `pending` ("creada por un administrador, aun sin activar") en el listado de Usuarios, en el hogar y en el filtro `active`.
-- La alerta de Inicio `accounts-not-activated` (usuarios con `emailVerified = false`) la contaria como cuenta sin activar.
-- `assertResendable` permitiria "reenviar la activacion" a una cuenta que ya esta en uso (enviaria un restablecimiento).
-- El endpoint de better-auth que envia el correo de verificacion no envia nada a una cuenta con `emailVerified = true`, asi que el enlace de la confirmacion neutra se firma directamente (`auth/email-verification-link.ts`, `createEmailVerificationToken` de better-auth, misma vigencia de 1 hora).
-
-Consecuencia: en el cambio propio la confirmacion de la direccion nueva es informativa, no condiciona nada (la direccion nueva ya es la de la cuenta). Si se quiere que la direccion solo se aplique al confirmar, hay que decidirlo aparte (columna de correo pendiente o el flujo `changeEmail` de better-auth).
-
-En el cambio hecho por la plataforma `emailVerified` si se desmarca (correccion P5, cyber B2: el correo es la identidad de login) y se cierran todas las sesiones; eso no cambia.
+- El correo queda SIN confirmar (`emailVerified = false`: el correo es la identidad de login, cyber B2), se cierran todas las sesiones de esa cuenta y se borra su cambio de correo propio pendiente.
+- Tope: cada cuenta dispara como maximo 5 correos de cada tipo por hora (`EmailChangeNoticeLimiter`, en memoria). `PATCH /users/:id` tiene `@RateLimit('users-update')` (60 por hora por usuario).
+- La bienvenida ("Te damos la bienvenida a Vigilia") solo sale en la PRIMERA confirmacion de una cuenta nueva (sin `activatedAt` ni contrasena). Confirmar el cambio de correo propio no la dispara (`createAfterEmailVerification` revisa que la cuenta ya estuviera activada; el flujo propio ni pasa por better-auth).
+- Si alguien pide el enlace en `/auth/request-code` para una cuenta ya activada pero sin confirmar (tras un cambio de la plataforma), recibe la confirmacion neutra (no se sabe quien cambio el correo).
+- Que sirve si la persona no fue tras un cambio de la plataforma: el inicio de sesion es por correo, asi que "olvide mi contrasena" con la direccion anterior ya NO encuentra la cuenta. Sirve contactar a la administracion (que escala a la plataforma) y cambiar la contrasena desde Mi perfil si la sesion sigue abierta.
 
 ## Textos de otras personas y destinatarios no confirmados
 
@@ -113,11 +144,12 @@ faceConsentRevoked(userId: string, by: 'self' | 'administration' | 'expired'): P
 | Activa tu cuenta de Vigilia | Se crea una cuenta o se reenvia la activacion (Usuarios, Solicitudes, hogar); tambien "olvide mi contrasena" de una cuenta pendiente, o al cambiar la plataforma el correo de una cuenta pendiente. | La direccion de la cuenta pendiente. | Contrasenas; nombres sin sanear (titular y condominio pasan por `personNameForMail` / `placeNameForMail`, o "Una persona de tu hogar"). |
 | Restablece tu contrasena | "Olvide mi contrasena" de una cuenta con contrasena. | La direccion de la cuenta. | Si la cuenta existe en otras respuestas (la respuesta HTTP es la misma). |
 | Confirma tu cuenta de Vigilia | `POST /auth/request-code` de una cuenta nueva sin confirmar. | La direccion de la cuenta. | Nada si la cuenta no existe o ya esta confirmada (misma respuesta y misma duracion). |
-| Confirma este correo para tu cuenta de Vigilia | La persona cambia su propio correo; o se pide `request-code` de una cuenta ya activada sin confirmar. | La direccion NUEVA. | Saludo, nombre ni ningun texto escrito por el usuario. |
+| Confirma este correo para tu cuenta de Vigilia | La persona pide cambiar su propio correo (`POST /auth/email-change`, solo si la direccion no es de otra cuenta); o se pide `request-code` de una cuenta ya activada sin confirmar. | La direccion NUEVA. | Saludo, nombre ni ningun texto escrito por el usuario. |
+| Se pidio cambiar el correo de tu cuenta | La persona pide cambiar su propio correo (`POST /auth/email-change`), solo si la direccion actual estaba confirmada o la cuenta activada. | La direccion ACTUAL. | La direccion nueva completa (usuario y dominio enmascarados); quien lo pidio. |
 | Confirma el nuevo correo de tu cuenta de Vigilia | La plataforma cambia el correo de una cuenta en uso. | La direccion NUEVA. | "Activa" ni "bienvenida"; el nombre sale saneado. |
 | Te damos la bienvenida a Vigilia | Primera confirmacion de una cuenta nueva. | La direccion de la cuenta. | Nunca sale al confirmar un cambio de correo de una cuenta en uso. |
 | Tu contrasena cambio | Restablecer con enlace (cuenta que ya tenia contrasena) o cambiarla con sesion. | La direccion de la cuenta. | La contrasena; no sale al activar una cuenta nueva. |
-| El correo de tu cuenta cambio | Cambio de correo, solo si el anterior estaba confirmado o la cuenta activada. | El correo ANTERIOR. | La direccion nueva completa (usuario y dominio enmascarados); enlace de restablecimiento. |
+| El correo de tu cuenta cambio | Se confirma el cambio de correo propio, o la plataforma cambia el correo de la cuenta; solo si el anterior estaba confirmado o la cuenta activada. | El correo ANTERIOR. | La direccion nueva completa (usuario y dominio enmascarados); enlace de restablecimiento. |
 | Tu cuenta fue deshabilitada | Se deshabilita una cuenta que alguna vez se activo. | La direccion de la cuenta. | Motivo ni quien la deshabilito. |
 | Tu cuenta fue habilitada de nuevo | Se habilita una cuenta que alguna vez se activo. | La direccion de la cuenta. | Motivo ni quien la habilito. |
 | Tus datos fueron eliminados de Vigilia | Se anonimiza la cuenta (retencion o supresion), solo en la llamada que hace la transicion. | La direccion que tenia la cuenta ANTES de anonimizarla (solo en memoria). | Una afirmacion de que se borro "todo"; la foto como borrada si sigue pendiente. |

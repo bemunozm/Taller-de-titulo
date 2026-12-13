@@ -17,6 +17,7 @@ export type MailKind =
   | 'account-welcome'
   | 'password-changed'
   | 'account-email-changed-previous'
+  | 'account-email-change-requested'
   | 'account-email-change-confirmation'
   | 'account-email-change-admin'
   | 'account-disabled'

@@ -84,6 +84,15 @@ export enum AuditAction {
   FACE_ENROLL_REJECTED_BURST = 'FACE_ENROLL_REJECTED_BURST',
   /** Un administrador revisó (confirmó, descartó o marcó inutilizable) una identificación facial en sombra. */
   FACE_IDENTIFICATION_REVIEW = 'FACE_IDENTIFICATION_REVIEW',
+
+  // Cambio del correo PROPIO con confirmación de la dirección nueva. Al final:
+  // la migración PendingEmailChange los agrega con ADD VALUE.
+  /** La persona pidió cambiar el correo de su cuenta (con su contraseña). */
+  EMAIL_CHANGE_REQUEST = 'EMAIL_CHANGE_REQUEST',
+  /** Se abrió el enlace de la dirección nueva y el correo de la cuenta cambió. */
+  EMAIL_CHANGE_CONFIRM = 'EMAIL_CHANGE_CONFIRM',
+  /** La persona canceló el cambio de correo pendiente. */
+  EMAIL_CHANGE_CANCEL = 'EMAIL_CHANGE_CANCEL',
 }
 
 export enum AuditModule {

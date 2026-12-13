@@ -10,11 +10,11 @@ import {
   HttpStatus,
   Query,
   UseGuards,
-  ParseUUIDPipe,
   Res,
   Req,
   StreamableFile,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import type { Response } from 'express';
 import {
   ApiTags,
@@ -244,7 +244,7 @@ export class UsersController {
     description: 'Usuario no visible, inexistente o sin foto',
   })
   async getProfilePicture(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
@@ -301,7 +301,7 @@ export class UsersController {
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado' })
   findOne(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return this.usersService.findOneForActor(id, actor);
@@ -353,7 +353,7 @@ export class UsersController {
     description: 'Datos inválidos o RUT/email ya existe en otro usuario',
   })
   async update(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updateUserDto: UpdateUserDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -414,7 +414,7 @@ export class UsersController {
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado o ya eliminado' })
   async remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -458,7 +458,7 @@ export class UsersController {
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado' })
   async disable(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -487,7 +487,7 @@ export class UsersController {
   })
   @ApiParam({ name: 'id', description: 'ID único del usuario', type: String })
   resendActivation(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return this.usersService.resendActivationForActor(id, actor);
@@ -523,7 +523,7 @@ export class UsersController {
   @ApiNotFoundResponse({ description: 'Usuario no encontrado' })
   @ApiBadRequestResponse({ description: 'El usuario ya está habilitado' })
   async enable(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {

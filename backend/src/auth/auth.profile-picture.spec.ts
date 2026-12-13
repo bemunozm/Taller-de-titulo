@@ -11,6 +11,8 @@ import { UsersService } from '../users/users.service';
 import { User } from '../users/entities/user.entity';
 import { StorageService } from '../storage/storage.service';
 import { MailService } from '../mail/mail.service';
+import { AccountAttemptsService } from './account-attempts.service';
+import { InMemoryAccountAttempts } from '../test-utils/in-memory-account-attempts';
 import { MediaService } from '../storage/media.service';
 import { MemoryStorageDriver } from '../storage/memory-storage.driver';
 import { createMockRepository } from '../test-utils/mock-repository';
@@ -81,6 +83,10 @@ describe('AuthService — foto de perfil en R2', () => {
         { provide: MailService, useValue: {} },
         { provide: MediaService, useValue: media },
         { provide: ConfigService, useValue: { get: jest.fn() } },
+        {
+          provide: AccountAttemptsService,
+          useValue: new InMemoryAccountAttempts(),
+        },
         { provide: BetterAuthService, useValue: { api: {} } },
         {
           provide: getRepositoryToken(User),

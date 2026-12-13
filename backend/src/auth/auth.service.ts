@@ -16,8 +16,11 @@ import { AuthService as BetterAuthServiceBase } from '@thallesp/nestjs-better-au
 import { APIError as BetterAuthAPIError } from 'better-auth/api';
 import type { auth } from './better-auth';
 import { UsersService } from 'src/users/users.service';
-import { userFieldConflict } from 'src/users/user-unique-conflict';
 import { MailService } from '../mail/mail.service';
+import { AccountAttemptsService } from './account-attempts.service';
+import { WRONG_PASSWORD_ATTEMPTS } from './account-attempts.constants';
+import { maskEmailForNotice } from '../mail/templates/format';
+import { OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE } from './email-change.constants';
 import { StorageService } from '../storage/storage.service';
 import { MediaService } from '../storage/media.service';
 import { profilePictureKey } from '../storage/object-keys';
@@ -183,6 +186,8 @@ export class AuthService {
     // Avisos de seguridad por correo (contraseña cambiada, correo cambiado),
     // siempre DESPUÉS de confirmar la operación y sin lanzar.
     private readonly mailService: MailService,
+    // Tope compartido de contraseñas incorrectas por cuenta (persistente).
+    private readonly accountAttempts: AccountAttemptsService,
   ) {}
 
   /** `.api` tipado con los plugins de nuestro `auth` (ver `BetterAuthApi` arriba) — solo para llamadas plugin-specific (createApiKey, updateApiKey). */
@@ -439,6 +444,9 @@ export class AuthService {
         { id: userId, emailVerified: false },
         { emailVerified: true, activatedAt: new Date() },
       );
+      // Un cambio de correo propio pendiente se cancela: quien restablece la
+      // contraseña porque "no fue él" no debe dejar vivo el enlace de otro.
+      await this.usersService.clearPendingEmailChange(userId);
 
       // Ya confirmado en la BD: aviso de seguridad sin demorar la respuesta
       // (no lanza; un fallo del correo solo se registra).
@@ -480,9 +488,18 @@ export class AuthService {
   async getUser(userId: string) {
     try {
       const user = await this.usersService.findOne(userId);
+      // Cambio de correo propio pendiente (dirección enmascarada y vencimiento;
+      // nunca el token). Sin cambio pendiente, las claves no existen.
+      const pending = await this.usersService.findPendingEmailChange(userId);
       // Versión vigente de la política: el frontend muestra esa (no una propia).
       return Object.assign(user, {
         currentPrivacyPolicyVersion: CURRENT_PRIVACY_POLICY_VERSION,
+        ...(pending
+          ? {
+              pendingEmail: maskEmailForNotice(pending.newEmail),
+              pendingEmailExpiresAt: pending.expiresAt.toISOString(),
+            }
+          : {}),
       });
     } catch (error) {
       if (error instanceof NotFoundException) {
@@ -502,52 +519,33 @@ export class AuthService {
     return this.usersService.completeOnboarding(userId);
   }
 
+  /**
+   * `POST /auth/profile`: nombre, teléfono y edad. El CORREO ya no se cambia por
+   * acá (saltaría la contraseña y la confirmación de la dirección nueva): un
+   * `email` distinto del actual responde 400 y no se guarda nada; el mismo
+   * (otra capitalización incluida) es un no-op, para que el formulario del perfil
+   * pueda seguir enviándolo. El cambio del correo propio es `POST /auth/email-change`
+   * (`EmailChangeService`).
+   */
   async updateProfile(userId: string, updateProfileDto: UpdateProfileDto) {
     try {
       const { name, email, phone, age } = updateProfileDto;
 
-      // Validar email si se está actualizando
-      if (email) {
-        const userExists = await this.usersService.findByEmail(email);
-        if (userExists && userExists.id !== userId) {
-          // Corrección P5 (QA): 409 con el campo, igual que en /users.
-          throw userFieldConflict('email');
-        }
-      }
-
       const user = await this.usersService.findOne(userId);
 
-      const previousEmail = user.email ?? '';
-      // Antes de tocar nada: ¿esa dirección estaba confirmada o la cuenta activada?
-      const previousWasConfirmed =
-        user.emailVerified === true || user.activatedAt != null;
-      const emailChanged =
+      if (
         email !== undefined &&
-        email.toLowerCase() !== previousEmail.toLowerCase();
+        email.trim().toLowerCase() !== (user.email ?? '').toLowerCase()
+      ) {
+        throw new BadRequestException(OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE);
+      }
 
       // Actualizar solo los campos que estén presentes
       if (name !== undefined) user.name = name;
-      if (email !== undefined) user.email = email.toLowerCase();
       if (phone !== undefined) user.phone = phone;
       if (age !== undefined) user.age = age;
 
       await this.usersService.save(user);
-      if (emailChanged) {
-        // Los enlaces de activación/restablecimiento emitidos al correo
-        // anterior dejan de servir.
-        await this.usersService.purgePendingResetTokens(userId);
-        // Ya guardado: aviso al correo anterior (si estaba confirmado) y
-        // confirmación NEUTRA a la dirección nueva, sin el nombre (no lanza ni
-        // demora). `emailVerified` no cambia: ver docs/modulos/correos.md.
-        void this.usersService.notifyEmailChanged({
-          userId,
-          previousEmail,
-          newEmail: user.email,
-          name: user.name,
-          previousWasConfirmed,
-          by: 'self',
-        });
-      }
       return 'Perfil actualizado correctamente';
     } catch (error) {
       if (error instanceof HttpException) {
@@ -582,6 +580,7 @@ export class AuthService {
       const isCurrentCorrect = await this.verifyCurrentPassword(
         current_password,
         headers,
+        userId,
       );
       throw new BadRequestException(
         isCurrentCorrect
@@ -590,6 +589,13 @@ export class AuthService {
       );
     }
 
+    // Se reserva un intento ANTES de verificar (429 si la cuenta ya agotó sus
+    // contraseñas incorrectas) y se devuelve salvo que la actual sea incorrecta.
+    const attempt = await this.accountAttempts.reserve(
+      userId,
+      WRONG_PASSWORD_ATTEMPTS,
+    );
+    let wrongPassword = false;
     try {
       const { headers: responseHeaders } =
         await this.betterAuthService.api.changePassword({
@@ -602,6 +608,9 @@ export class AuthService {
           returnHeaders: true,
         });
 
+      // Cambiar la contraseña cancela un cambio de correo pendiente (el aviso de
+      // "se pidió cambiar tu correo" aconseja justamente esto).
+      await this.usersService.clearPendingEmailChange(userId);
       // Ya cambiada: aviso de seguridad sin demorar la respuesta (no lanza).
       void this.mailService.passwordChanged({ userId });
 
@@ -613,6 +622,7 @@ export class AuthService {
       if (error instanceof BetterAuthAPIError) {
         const code = betterAuthErrorCode(error);
         if (code === 'INVALID_PASSWORD') {
+          wrongPassword = true;
           throw new BadRequestException('El Password Actual es incorrecto');
         }
         if (code === 'PASSWORD_TOO_SHORT' || code === 'PASSWORD_TOO_LONG') {
@@ -634,6 +644,10 @@ export class AuthService {
         error instanceof Error ? error.stack : String(error),
       );
       throw new InternalServerErrorException('Error al cambiar la contraseña');
+    } finally {
+      if (!wrongPassword) {
+        await attempt.release();
+      }
     }
   }
 
@@ -645,10 +659,12 @@ export class AuthService {
   async checkPassword(
     checkPasswordDto: CheckPasswordDto,
     headers: Headers,
+    userId: string,
   ): Promise<string> {
     const isCorrect = await this.verifyCurrentPassword(
       checkPasswordDto.password,
       headers,
+      userId,
     );
     if (!isCorrect) {
       throw new BadRequestException('Password Incorrecto');
@@ -656,11 +672,21 @@ export class AuthService {
     return 'Password Correcto';
   }
 
-  /** `true`/`false` según better-auth; cualquier otro fallo es 401 o 500. */
+  /**
+   * `true`/`false` según better-auth; cualquier otro fallo es 401 o 500. Reserva
+   * un intento del tope de contraseñas incorrectas (429 si está agotado) y solo
+   * lo conserva cuando la contraseña es incorrecta.
+   */
   private async verifyCurrentPassword(
     password: string,
     headers: Headers,
+    userId: string,
   ): Promise<boolean> {
+    const attempt = await this.accountAttempts.reserve(
+      userId,
+      WRONG_PASSWORD_ATTEMPTS,
+    );
+    let wrongPassword = false;
     try {
       await this.betterAuthService.api.verifyPassword({
         body: { password },
@@ -671,6 +697,7 @@ export class AuthService {
       if (error instanceof BetterAuthAPIError) {
         const code = betterAuthErrorCode(error);
         if (code === 'INVALID_PASSWORD') {
+          wrongPassword = true;
           return false;
         }
         if (code === 'UNAUTHORIZED') {
@@ -684,6 +711,10 @@ export class AuthService {
       throw new InternalServerErrorException(
         'Error al verificar la contraseña',
       );
+    } finally {
+      if (!wrongPassword) {
+        await attempt.release();
+      }
     }
   }
 

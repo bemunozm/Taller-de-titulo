@@ -8,10 +8,10 @@ import {
   Delete,
   Put,
   UseGuards,
-  ParseUUIDPipe,
   Query,
   Req,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiTags,
   ApiOperation,
@@ -296,7 +296,7 @@ export class RolesController {
     },
   })
   findOne(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return this.rolesService.getRole(id, actor);
@@ -333,7 +333,7 @@ export class RolesController {
     },
   })
   @ApiNotFoundResponse({ description: 'Rol no encontrado' })
-  getRolePermissions(@Param('id', ParseUUIDPipe) id: string) {
+  getRolePermissions(@Param('id', ParseUuidLowercasePipe) id: string) {
     return this.rolesService.getRolePermissions(id);
   }
 
@@ -376,7 +376,7 @@ export class RolesController {
   @ApiBadRequestResponse({ description: 'Datos inválidos' })
   @ApiBody({ type: UpdateRoleDto })
   async update(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updateRoleDto: UpdateRoleDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -436,7 +436,7 @@ export class RolesController {
   @ApiNotFoundResponse({ description: 'Rol no encontrado' })
   @ApiBadRequestResponse({ description: 'IDs de permisos inválidos' })
   async updateRolePermissions(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: UpdateRolePermissionsDto,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
@@ -488,7 +488,7 @@ export class RolesController {
       'El rol lo tienen personas o lo usan cámaras. Cuerpo: { statusCode, error, message, userCount, cameraCount }',
   })
   async remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {
@@ -520,7 +520,7 @@ export class RolesController {
   @ApiBadRequestResponse({ description: 'El rol no está eliminado' })
   @ApiConflictResponse({ description: 'Otro rol activo ya usa ese nombre' })
   async restore(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
     @Req() request: AuditCaptureRequest,
   ) {

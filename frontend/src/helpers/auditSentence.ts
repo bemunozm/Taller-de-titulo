@@ -208,6 +208,15 @@ function resolveAuth(ctx: Context): Phrase | null {
       return { subject: 'actor', parts: [plainPart('cambió su contraseña')], detail: userAgentLabel(ctx) }
     case 'PASSWORD_RESET':
       return { subject: 'actor', parts: [plainPart('restableció su contraseña')], detail: userAgentLabel(ctx) }
+    case 'EMAIL_CHANGE_REQUEST':
+      // Con la contraseña mal puesta el intento queda igual: "pidió" no admite el "intentó pedir" automático.
+      return { subject: 'actor', parts: [plainPart(isFailedLog(log) ? 'intentó cambiar su correo' : 'pidió cambiar su correo')], detail: userAgentLabel(ctx) }
+    case 'EMAIL_CHANGE_CONFIRM':
+      // El intento con un enlace que no sirve se audita sin autor: no hay a quién atribuirlo.
+      if (ctx.actor === null) return { subject: 'none', parts: [plainPart('Alguien intentó confirmar un cambio de correo con un enlace que no sirvió')] }
+      return { subject: 'actor', parts: [plainPart('confirmó el cambio de su correo')], detail: userAgentLabel(ctx) }
+    case 'EMAIL_CHANGE_CANCEL':
+      return { subject: 'actor', parts: [plainPart('canceló el cambio de su correo')], detail: userAgentLabel(ctx) }
     case 'CREATE':
       if (log.entityType === 'ApiKey') return { subject: 'actor', parts: named('creó la clave de servicio', label, 'creó una clave de servicio') }
       return null

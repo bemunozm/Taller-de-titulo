@@ -36,12 +36,15 @@ function backendMessage(data: unknown): string | null {
 export class ApiError extends Error {
   readonly status: number | null
   readonly field: string | null
+  /** Segundos de espera que el servidor indica en un 429 (`Retry-After` o `retryAfterSeconds`), o `null`. */
+  readonly retryAfterSeconds: number | null
 
-  constructor(message: string, status: number | null, field: string | null = null) {
+  constructor(message: string, status: number | null, field: string | null = null, retryAfterSeconds: number | null = null) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.field = field
+    this.retryAfterSeconds = retryAfterSeconds
   }
 }
 
@@ -51,6 +54,22 @@ function backendField(data: unknown): string | null {
   }
   const { field } = data
   return typeof field === 'string' && field.trim() !== '' ? field : null
+}
+
+function toWaitSeconds(value: unknown): number | null {
+  const seconds = typeof value === 'string' ? Number(value.trim()) : value
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : null
+}
+
+/** Espera de un 429: la cabecera `Retry-After` en segundos, o `retryAfterSeconds` en el cuerpo. Una fecha HTTP no se interpreta. */
+function retryAfterOf(error: { response?: { headers?: unknown; data?: unknown } }): number | null {
+  const headers = error.response?.headers
+  if (isRecord(headers)) {
+    const fromHeader = toWaitSeconds(headers['retry-after'] ?? headers['Retry-After'])
+    if (fromHeader !== null) return fromHeader
+  }
+  const data = error.response?.data
+  return isRecord(data) ? toWaitSeconds(data.retryAfterSeconds) : null
 }
 
 /** Mensajes por código HTTP para cuando el backend no trae `message`. */
@@ -87,7 +106,7 @@ export function toApiError(
     const status = error.response?.status ?? null
     if (status === 429) {
       const own = options.keepRateLimitMessage ? backendMessage(error.response?.data) : null
-      return new ApiError(own !== null && !THROTTLER_TEXT.test(own) ? own : RATE_LIMIT_MESSAGE, status)
+      return new ApiError(own !== null && !THROTTLER_TEXT.test(own) ? own : RATE_LIMIT_MESSAGE, status, null, retryAfterOf(error))
     }
     const statusMessage = status === null ? undefined : statusMessages[status]
     const data: unknown = error.response?.data

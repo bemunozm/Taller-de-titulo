@@ -28,7 +28,7 @@ export const GATE_ENTITY_TYPES: readonly string[] = [
   'DoorOpenRejected',
 ];
 
-/** Acciones de sesión y de contraseña. */
+/** Acciones de sesión, de contraseña y del correo de la cuenta (identidad de login). */
 export const SESSION_ACTIONS: readonly AuditAction[] = [
   AuditAction.LOGIN,
   AuditAction.LOGOUT,
@@ -36,6 +36,9 @@ export const SESSION_ACTIONS: readonly AuditAction[] = [
   AuditAction.PASSWORD_CHANGE,
   AuditAction.PASSWORD_RESET,
   AuditAction.ACCOUNT_CONFIRM,
+  AuditAction.EMAIL_CHANGE_REQUEST,
+  AuditAction.EMAIL_CHANGE_CONFIRM,
+  AuditAction.EMAIL_CHANGE_CANCEL,
 ];
 
 /** Apertura manual de la web: el contador "aperturas manuales" de las estadísticas. */
@@ -76,6 +79,9 @@ export const EMITTED_AUDIT_ACTIONS: readonly AuditAction[] = [
   AuditAction.FACE_DELETE,
   AuditAction.FACE_ENROLL_REJECTED_BURST,
   AuditAction.FACE_IDENTIFICATION_REVIEW,
+  AuditAction.EMAIL_CHANGE_REQUEST,
+  AuditAction.EMAIL_CHANGE_CONFIRM,
+  AuditAction.EMAIL_CHANGE_CANCEL,
 ];
 
 /** Módulos con al menos un emisor (`MEDIAMTX` no tiene). */

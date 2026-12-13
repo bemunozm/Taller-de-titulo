@@ -1,4 +1,5 @@
 import { ForbiddenException } from '@nestjs/common';
+import { isSameId } from '../common/utils/same-id.util';
 import {
   isAudiencePermission,
   isPlatformPermission,
@@ -203,7 +204,7 @@ export function evaluateTargetHierarchy(
   actor: PolicyActor,
   target: { userId: string; roles: readonly AssignableRole[] },
 ): PolicyDecision {
-  if (actor.isSuperAdmin || target.userId === actor.userId) {
+  if (actor.isSuperAdmin || isSameId(target.userId, actor.userId)) {
     return ALLOWED;
   }
   for (const role of target.roles) {
@@ -235,11 +236,7 @@ export function evaluateRoleAssignment(
     return targetDecision;
   }
 
-  if (
-    changesRoles &&
-    target.userId !== null &&
-    target.userId === actor.userId
-  ) {
+  if (changesRoles && isSameId(target.userId, actor.userId)) {
     return deny('self-role-change', 'No puedes cambiar tus propios roles');
   }
 

@@ -583,3 +583,27 @@ describe('RoleAssignmentPolicy con los DEFAULT_ROLES reales (corrección P5)', (
     );
   });
 });
+
+describe('identidad con el UUID en mayúsculas (la política compara sin distinguir mayúsculas)', () => {
+  const OWN_ID = 'abcdef12-3456-4789-abcd-ef0123456789';
+  const actor: PolicyActor = { ...ADMIN_A, userId: OWN_ID };
+  const upperTarget: PolicyTarget = {
+    userId: OWN_ID.toUpperCase(),
+    organizationId: ORG_A,
+    isSuperAdmin: false,
+  };
+
+  it('self-role-change no se esquiva escribiendo el propio UUID en mayúsculas', () => {
+    expect(OWN_ID.toUpperCase()).not.toBe(OWN_ID);
+    expect(reasonOf(actor, upperTarget, [RESIDENT])).toBe('self-role-change');
+    expect(reasonOf(actor, upperTarget, [])).toBe('self-role-change');
+  });
+
+  it('evaluateTargetHierarchy reconoce al propio actor aunque el id venga en mayúsculas', () => {
+    const decision = evaluateTargetHierarchy(actor, {
+      userId: OWN_ID.toUpperCase(),
+      roles: [SUPER_ADMIN_ROLE],
+    });
+    expect(decision.allowed).toBe(true);
+  });
+});

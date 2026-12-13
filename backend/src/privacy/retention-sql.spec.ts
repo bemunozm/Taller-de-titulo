@@ -54,6 +54,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       systemLogs: 'RETENTION_SYSTEM_LOGS_DAYS',
       authSessions: null,
       authVerifications: null,
+      pendingEmailChanges: null,
       authRateLimits: null,
     });
   });
@@ -81,6 +82,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       systemLogs: 'delete',
       authSessions: 'delete',
       authVerifications: 'delete',
+      pendingEmailChanges: 'delete',
       authRateLimits: 'delete',
     });
   });
@@ -96,6 +98,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       'systemLogs',
       'authSessions',
       'authVerifications',
+      'pendingEmailChanges',
       'authRateLimits',
     ]);
     expect(

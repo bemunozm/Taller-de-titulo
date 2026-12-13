@@ -3,8 +3,8 @@ import {
   ConflictException,
   ForbiddenException,
   NotFoundException,
-  ParseUUIDPipe,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import { GUARDS_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { FindOperator, QueryFailedError, type Repository } from 'typeorm';
 import { UnitsService } from './units.service';
@@ -597,7 +597,7 @@ describe('UnitsController — guard y permisos reales (P5.B)', () => {
         method,
       ) as Record<string, { data?: string; pipes?: unknown[] }>;
       const idArg = Object.values(args).find((arg) => arg.data === 'id');
-      expect(idArg?.pipes).toEqual([ParseUUIDPipe]);
+      expect(idArg?.pipes).toEqual([ParseUuidLowercasePipe]);
     },
   );
 

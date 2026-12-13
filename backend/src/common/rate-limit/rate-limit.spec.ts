@@ -163,6 +163,30 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'updateProfile',
       'auth-profile-update',
     ],
+    [
+      'POST /auth/email-change',
+      AuthController,
+      'requestEmailChange',
+      'auth-password',
+    ],
+    [
+      'GET /auth/email-change',
+      AuthController,
+      'getPendingEmailChange',
+      'auth-email-change-pending',
+    ],
+    [
+      'DELETE /auth/email-change',
+      AuthController,
+      'cancelEmailChange',
+      'auth-email-change-pending',
+    ],
+    [
+      'POST /auth/email-change/confirm',
+      AuthController,
+      'confirmEmailChange',
+      'auth-email-change-confirm',
+    ],
     ['PATCH /users/:id', UsersController, 'update', 'users-update'],
     [
       'POST /users/:id/resend-activation',
@@ -365,7 +389,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     FaceGalleryController,
   ];
 
-  it('exactamente estas 53 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 57 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -384,7 +408,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(53);
+    expect(limited).toHaveLength(57);
   });
 
   it.each(ROUTES)(
@@ -403,7 +427,14 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     },
   );
 
-  it.each(['checkPassword', 'updateCurrentUserPassword', 'exportMyData'])(
+  it.each([
+    'checkPassword',
+    'updateCurrentUserPassword',
+    'exportMyData',
+    'requestEmailChange',
+    'getPendingEmailChange',
+    'cancelEmailChange',
+  ])(
     'AuthController.%s: AuthGuard corre ANTES del throttler (cuenta por usuario)',
     (method) => {
       const guards = methodGuards(handlerOf(AuthController, method));
@@ -427,6 +458,8 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'auth-password': { limit: 5, ttl: 15 * minute },
       'auth-public': { limit: 5, ttl: 15 * minute },
       'auth-token-validate': { limit: 20, ttl: 15 * minute },
+      'auth-email-change-confirm': { limit: 10, ttl: 15 * minute },
+      'auth-email-change-pending': { limit: 60, ttl: minute },
       'auth-profile-update': { limit: 20, ttl: 60 * minute },
       'users-update': { limit: 60, ttl: 60 * minute },
       'mediamtx-auth': { limit: 3000, ttl: minute },

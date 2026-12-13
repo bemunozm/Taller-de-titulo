@@ -16,6 +16,12 @@ export interface AuditCaptureRequest {
   /** Entidad afectada cuando ni la ruta (`:id`) ni la respuesta (`id`) la traen. */
   auditEntityId?: string;
   /**
+   * Autor de la operación en una ruta pública (sin sesión) que un token de un
+   * solo uso ya identificó (ver `AuditInterceptor`). Solo se fija DESPUÉS de
+   * validar el token.
+   */
+  auditActorId?: string;
+  /**
    * No registrar esta operación en la bitácora (ni éxito ni error): una acción
    * idempotente sin cambios o un rechazo esperado y frecuente. Ver
    * `AuditInterceptor`. Solo se respeta si el handler declara

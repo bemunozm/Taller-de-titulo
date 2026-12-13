@@ -133,6 +133,7 @@ export type SetBasedCategory =
   | 'systemLogs'
   | 'authSessions'
   | 'authVerifications'
+  | 'pendingEmailChanges'
   | 'authRateLimits';
 
 export type RetentionAction = 'delete' | 'anonymize' | 'purge-images';
@@ -422,6 +423,18 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     action: 'delete',
     period: null,
     table: 'verification',
+    where: `"expiresAt" < now()`,
+    params: () => [],
+    orderBy: '"expiresAt"',
+  },
+  {
+    // Cambios de correo propio sin confirmar: guardan una dirección personal y
+    // ya no sirven vencidos (el enlace dura 1 hora). Técnica: corre siempre.
+    category: 'pendingEmailChanges',
+    kind: 'technical',
+    action: 'delete',
+    period: null,
+    table: 'pending_email_changes',
     where: `"expiresAt" < now()`,
     params: () => [],
     orderBy: '"expiresAt"',

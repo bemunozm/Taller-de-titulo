@@ -15,6 +15,7 @@ import { AuthService } from './auth.service';
 import { AuthorizationGuard } from './guards/authorization.guard';
 import { DataExportService } from '../privacy/data-export.service';
 import { MailService } from '../mail/mail.service';
+import { EmailChangeService } from './email-change.service';
 
 /**
  * Fase 4 · P4.B (D9): rate limit de las rutas de cuenta con el
@@ -71,6 +72,7 @@ describe('AuthController — rate limit (Fase 4 · P4.B)', () => {
         // Fase 4 · P7.R: `GET /auth/me/data-export` (privacy/data-export.http.spec.ts).
         { provide: DataExportService, useValue: { exportForUser: jest.fn() } },
         { provide: MailService, useValue: { dataExported: jest.fn() } },
+        { provide: EmailChangeService, useValue: {} },
       ],
     })
       .overrideGuard(AuthGuard)

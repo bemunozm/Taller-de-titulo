@@ -41,7 +41,11 @@ function addressOf(argument: string): string {
   return (match ? match[1] : argument).trim();
 }
 
-function handleConnection(socket: Socket, messages: CapturedMail[]): void {
+function handleConnection(
+  socket: Socket,
+  messages: CapturedMail[],
+  onMessage?: (mail: CapturedMail) => void,
+): void {
   const session: SmtpSession = {
     from: '',
     to: [],
@@ -58,11 +62,13 @@ function handleConnection(socket: Socket, messages: CapturedMail[]): void {
 
   const onDataLine = (line: string): void => {
     if (line === '.') {
-      messages.push({
+      const mail: CapturedMail = {
         from: session.from,
         to: [...session.to],
         raw: session.data.join('\r\n'),
-      });
+      };
+      messages.push(mail);
+      onMessage?.(mail);
       if (messages.length > MAX_MESSAGES) {
         messages.shift();
       }
@@ -141,15 +147,24 @@ function handleConnection(socket: Socket, messages: CapturedMail[]): void {
   reply('220 e2e.local ESMTP sumidero de Vigilia (e2e)');
 }
 
+export interface FakeSmtpOptions {
+  /**
+   * Se llama con cada mensaje capturado. Sirve para dejarlos en un archivo que
+   * lean los tests (corren en otro contexto de Jest que el `globalSetup`).
+   */
+  onMessage?: (mail: CapturedMail) => void;
+}
+
 export function startFakeSmtpServer(
   host = '127.0.0.1',
+  options: FakeSmtpOptions = {},
 ): Promise<FakeSmtpServer> {
   const messages: CapturedMail[] = [];
   const sockets = new Set<Socket>();
   const server: Server = createServer((socket) => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
-    handleConnection(socket, messages);
+    handleConnection(socket, messages, options.onMessage);
   });
 
   const close = (): Promise<void> =>

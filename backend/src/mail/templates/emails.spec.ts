@@ -16,6 +16,7 @@ import { formatLinkTtl, formatMailDateTime } from './format';
 import {
   buildAccountDataErasedEmail,
   buildEmailChangedPreviousEmail,
+  buildEmailChangeRequestedEmail,
   buildFaceConsentGrantedEmail,
   buildFaceConsentRevokedEmail,
   buildHouseholdRequestNotApprovedEmail,
@@ -349,6 +350,27 @@ describe('plantillas de correo (una sola plantilla para todos)', () => {
       );
     });
 
+    it('se pidió cambiar el correo: solo la dirección nueva enmascarada, cómo cancelarlo y el enlace de restablecer contraseña', () => {
+      const email = buildEmailChangeRequestedEmail(
+        { name: 'Ana', occurredAt: WHEN, maskedNewEmail: 'n•••@c•••.cl' },
+        ctx,
+      );
+
+      expect(email.subject).toBe('Se pidió cambiar el correo de tu cuenta');
+      expect(email.html).toContain('n•••@c•••.cl');
+      expect(email.text).toContain('Dirección nueva');
+      expect(email.text).toContain(
+        'Si fuiste tú, abre el enlace que enviamos a la dirección nueva para terminar el cambio.',
+      );
+      expect(email.text).not.toContain('no tienes que hacer nada más');
+      expect(email.text).toContain(
+        'Si no fuiste tú, cambia tu contraseña ahora: eso cancela el cambio pendiente y cierra las sesiones abiertas. También puedes cancelarlo desde Mi perfil.',
+      );
+      expect(email.html).toContain(`${ctx.frontendUrl}/auth/forgot-password`);
+      // No dice quién lo pidió ni promete un cambio que todavía no ocurrió.
+      expect(email.text).not.toMatch(/cambió el correo|ya cambi/i);
+    });
+
     it('confirmación del correo nuevo (cambio propio): neutra, sin nombre', () => {
       const email = buildEmailChangeConfirmationEmail(
         { url: 'https://api.test/api/auth/verify-email?token=t&callbackURL=c' },
@@ -359,6 +381,9 @@ describe('plantillas de correo (una sola plantilla para todos)', () => {
       );
       expect(email.text).toContain(
         'Alguien indicó esta dirección como el correo de una cuenta de Vigilia. Si fuiste tú, confírmala con el botón.',
+      );
+      expect(email.text).toContain(
+        'Confirmar asocia esta dirección a una cuenta de Vigilia. Si no pediste este cambio, no confirmes: no pasará nada.',
       );
       expect(email.text).toContain('Si no fuiste tú, ignora este mensaje.');
       expect(email.text).not.toContain('Hola');

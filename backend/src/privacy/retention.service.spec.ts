@@ -180,6 +180,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       'systemLogs',
       'authSessions',
       'authVerifications',
+      'pendingEmailChanges',
       'authRateLimits',
     ]);
     expect(repository.withRunLock).toHaveBeenCalledTimes(1);
@@ -376,6 +377,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       'systemLogs',
       'authSessions',
       'authVerifications',
+      'pendingEmailChanges',
       'authRateLimits',
     ]);
     // `faceEnrollmentsPurge` tiene objeto en R2: va por el camino con medios
@@ -393,6 +395,7 @@ describe('RetentionService (Fase 4 · P7.R)', () => {
       'systemLogs',
       'authSessions',
       'authVerifications',
+      'pendingEmailChanges',
       'authRateLimits',
     ]);
     expect(repository.findDetectionImageBatch).not.toHaveBeenCalled();
