@@ -465,11 +465,13 @@ describe('Rutas de /biometrics (enrolamiento facial)', () => {
       expect(pose).toBe('front');
     });
 
-    it('un rechazo del análisis responde 422 { accepted:false, reason, detectedPose } y NO se audita', async () => {
+    it('un rechazo del análisis responde 422 { accepted:false, reason, detectedPose, yaw, pitch } y NO se audita', async () => {
       service.enroll.mockResolvedValue({
         kind: 'rejected',
         reason: 'blurry',
         detectedPose: 'left',
+        yaw: 0.2517,
+        pitch: null,
       });
 
       const response = await enrollRequest('resident');
@@ -480,6 +482,8 @@ describe('Rutas de /biometrics (enrolamiento facial)', () => {
         accepted: false,
         reason: 'blurry',
         detectedPose: 'left',
+        yaw: 0.2517,
+        pitch: null,
       });
       expect(auditLog).not.toHaveBeenCalled();
     });

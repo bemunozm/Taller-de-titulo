@@ -8,6 +8,7 @@ import {
   REJECTION_MESSAGES,
   describeCameraProblem,
   describeEnrollmentError,
+  describeGuidance,
   describeRejection,
 } from './biometricMessages'
 
@@ -68,6 +69,31 @@ describe('mensajes del registro del rostro', () => {
     expect(describeRejection('wrong_pose', 'left')).toContain('hacia la izquierda')
     expect(describeRejection('wrong_pose', null, 'front')).toBe(REJECTION_MESSAGES.wrong_pose)
     expect(describeRejection('wrong_pose', 'front', 'front')).toBe(REJECTION_MESSAGES.wrong_pose)
+  })
+
+  it('wrong_pose con yaw/pitch dice hacia dónde corregir', () => {
+    // Pidió izquierda (franja 0.20..0.60) y quedó casi de frente.
+    expect(describeRejection('wrong_pose', 'front', 'left', 0.05, 0)).toBe('Gira un poco más hacia tu izquierda y toma otra.')
+    expect(describeRejection('wrong_pose', 'front', 'right', -0.1, 0)).toBe('Gira un poco más hacia tu derecha y toma otra.')
+    expect(describeRejection('wrong_pose', 'front', 'down', 0, 0.1)).toBe('Baja un poco más la cabeza y toma otra.')
+    expect(describeRejection('wrong_pose', 'front', 'up', 0, -0.1)).toBe('Sube un poco más la cabeza y toma otra.')
+    expect(describeRejection('wrong_pose', null, 'left', 0.8, 0)).toBe('Giraste demasiado. Vuelve un poco y toma otra.')
+    expect(describeRejection('wrong_pose', null, 'left', 0.4, 0.5)).toBe('Endereza la cabeza y toma otra.')
+    expect(describeRejection('wrong_pose', null, 'front', 0.13, 0)).toBe('Endereza la cabeza y toma otra.')
+  })
+
+  it('con yaw/pitch ausentes o dentro de la franja se mantienen los mensajes de respaldo', () => {
+    expect(describeRejection('wrong_pose', 'left', 'front', null, null)).toBe('Parece que miras hacia la izquierda. Mira de frente a la cámara y toma otra.')
+    expect(describeRejection('wrong_pose', 'front', 'front', 0.01, 0.01)).toBe(REJECTION_MESSAGES.wrong_pose)
+    expect(describeRejection('blurry', null, 'left', 0.05, 0)).toBe(REJECTION_MESSAGES.blurry)
+  })
+
+  it('textos de la guía en vivo', () => {
+    expect(describeGuidance({ status: 'in_target', direction: null })).toBe('Mantén así…')
+    expect(describeGuidance({ status: 'turn_less', direction: 'right' })).toBe('Te pasaste, vuelve un poco')
+    expect(describeGuidance({ status: 'straighten', direction: 'up' })).toBe('Endereza la cabeza')
+    expect(describeGuidance({ status: 'no_face', direction: null })).toBe('No vemos tu cara')
+    expect(describeGuidance({ status: 'turn_more', direction: 'left' })).toBe('Gira un poco más hacia tu izquierda')
   })
 
   it('la redacción no tiene género ni rayas largas', () => {

@@ -9,6 +9,10 @@
 relay.env
 cameras.conf
 
+# MediaPipe (WASM + modelo + .gz de la guia de angulo): se genera con `npm run prepare:face-assets` en cada build
+# (el modelo fuente SI se versiona en frontend/vendor/mediapipe/)
+frontend/public/mediapipe/
+
 # Videos grandes de pruebas
 mediamtx/*.mp4
 lpr/test_video/*.mp4

@@ -121,7 +121,14 @@ export type EnrollOutcome =
       kind: 'rejected';
       reason: FaceRejectionReason;
       detectedPose: string | null;
+      /** Medidas de la foto rechazada (4 decimales) para guiar al navegador; nunca se persisten. */
+      yaw: number | null;
+      pitch: number | null;
     };
+
+function round4(value: number | null): number | null {
+  return value === null ? null : Math.round(value * 10000) / 10000;
+}
 
 /** IP y user-agent de la request del consentimiento (evidencia). */
 export interface ConsentEvidence {
@@ -361,6 +368,8 @@ export class BiometricsService {
         kind: 'rejected',
         reason: analysis.reason ?? 'low_quality',
         detectedPose: analysis.detectedPose,
+        yaw: round4(analysis.yaw),
+        pitch: round4(analysis.pitch),
       };
     }
     if (
@@ -410,6 +419,8 @@ export class BiometricsService {
           kind: 'rejected',
           reason: 'different_person',
           detectedPose: analysis.detectedPose,
+          yaw: round4(analysis.yaw),
+          pitch: round4(analysis.pitch),
         };
       }
       if (error instanceof FrontRequiredError) {

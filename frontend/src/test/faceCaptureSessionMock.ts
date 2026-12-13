@@ -67,7 +67,7 @@ export function createFakeFaceCaptureSession(fake: FaceCaptureFake) {
           if (result.state) queryClient.setQueryData(BIOMETRIC_STATE_KEY, result.state)
           setSession((previous) => ({ ...previous, [pose]: { status: 'accepted' } }))
         } else if (result.kind === 'rejected') {
-          setSession((previous) => ({ ...previous, [pose]: { status: 'rejected', reason: result.reason, detectedPose: result.detectedPose } }))
+          setSession((previous) => ({ ...previous, [pose]: { status: 'rejected', reason: result.reason, detectedPose: result.detectedPose, yaw: result.yaw, pitch: result.pitch } }))
         } else {
           setError(result.code)
           setRetryAfterSeconds(result.retryAfterSeconds)

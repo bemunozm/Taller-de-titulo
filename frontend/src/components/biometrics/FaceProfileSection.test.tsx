@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/helpers/httpErrors'
 import { CONSENT_TEXT, CURRENT_CONSENT, makeBiometricState, makeEnrollment } from '@/test/biometricsFixtures'
+import { resetFakeGuide } from '@/test/facePoseGuideMock'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import type { BiometricState } from '@/types/biometrics'
 import { FaceProfileSection } from './FaceProfileSection'
@@ -24,6 +25,7 @@ vi.mock('@/hooks/useFaceCaptureSession', async () => {
   const { createFakeFaceCaptureSession } = await import('@/test/faceCaptureSessionMock')
   return { useFaceCaptureSession: createFakeFaceCaptureSession(fake) }
 })
+vi.mock('@/hooks/useFacePoseGuide', () => import('@/test/facePoseGuideMock'))
 vi.mock('@/hooks/useMediaQuery', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useMediaQuery')>()),
   useIsDesktop: () => true,
@@ -43,6 +45,7 @@ function renderSection(state: BiometricState) {
 beforeEach(() => {
   vi.clearAllMocks()
   api.getBiometricState.mockReset()
+  resetFakeGuide()
 })
 
 describe('FaceProfileSection: registro completo', () => {
@@ -258,7 +261,7 @@ describe('FaceProfileSection: foco', () => {
 
   it('tras encender la cámara y tras cada respuesta de una toma el foco queda en el botón principal', async () => {
     const user = userEvent.setup()
-    fake.upload.mockResolvedValue({ kind: 'rejected', reason: 'blurry', detectedPose: null })
+    fake.upload.mockResolvedValue({ kind: 'rejected', reason: 'blurry', detectedPose: null, yaw: null, pitch: null })
     renderSection(registered())
 
     await user.click(await screen.findByRole('button', { name: 'Repetir la toma hacia la izquierda' }))

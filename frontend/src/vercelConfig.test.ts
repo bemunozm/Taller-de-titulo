@@ -24,8 +24,22 @@ function globalHeaders(): Map<string, string> {
 }
 
 describe('vercel.json security headers', () => {
-  it('keeps the SPA rewrite', () => {
-    expect(config.rewrites).toContainEqual({ source: '/(.*)', destination: '/' })
+  it('keeps the SPA rewrite for every route except /mediapipe/ (a missing model must 404, not return index.html)', () => {
+    expect(config.rewrites).toHaveLength(1)
+    const [rewrite] = config.rewrites
+    expect(rewrite?.destination).toBe('/')
+    // El patrón de Vercel (path-to-regexp) con grupos y lookahead se evalúa igual como RegExp anclada.
+    const matches = (path: string) => new RegExp(`^${rewrite?.source}$`).test(path)
+    expect(matches('/')).toBe(true)
+    expect(matches('/visits/new')).toBe(true)
+    expect(matches('/settings/face-recognition')).toBe(true)
+    expect(matches('/mediapipe/1.4.0-64184e22/face_landmarker.task')).toBe(false)
+    expect(matches('/mediapipe/1.4.0-64184e22/falta.wasm')).toBe(false)
+  })
+
+  it('serves /mediapipe/ files with an immutable cache (the folder name carries the version and model hash)', () => {
+    const rule = config.headers.find((r) => r.source === '/mediapipe/(.*)')
+    expect(rule?.headers).toContainEqual({ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' })
   })
 
   it('applies a headers rule to every route', () => {

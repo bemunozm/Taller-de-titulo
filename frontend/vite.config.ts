@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react-swc'
 import tailwindcss from '@tailwindcss/vite'
 import { fileURLToPath } from 'url'
 import type { Plugin } from 'vite'
+import { neutralizeMediapipeTelemetryPlugin } from './build/neutralizeMediapipeTelemetry'
 
 /**
  * Identifica cada build: define `__APP_VERSION__` en el bundle y emite `version.json` con el mismo id.
@@ -23,7 +24,7 @@ function appVersionPlugin(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), tailwindcss(), appVersionPlugin()],
+  plugins: [react(), tailwindcss(), appVersionPlugin(), neutralizeMediapipeTelemetryPlugin()],
   resolve: {
         alias: {
           // Se define un alias para el directorio src
@@ -35,7 +36,7 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],
-    include: ['src/**/*.{test,spec}.{ts,tsx}'],
+    include: ['src/**/*.{test,spec}.{ts,tsx}', 'build/**/*.test.ts'],
     // Sin procesar CSS en los tests, salvo el texto crudo de index.css: un test
     // de la política verifica qué fuentes externas carga (P7.F).
     css: { include: [/index\.css\?raw$/] },

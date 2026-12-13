@@ -130,12 +130,19 @@ describe('POST /biometrics/me/enrollments', () => {
 
   it('un 422 NO lanza: es un rechazo con su motivo y la pose detectada', async () => {
     apiMock.post.mockRejectedValueOnce(http(422, { accepted: false, reason: 'wrong_pose', detectedPose: 'left' }))
-    expect(await uploadFaceEnrollment({ file: jpeg(), pose: 'front' })).toEqual({ kind: 'rejected', reason: 'wrong_pose', detectedPose: 'left' })
+    expect(await uploadFaceEnrollment({ file: jpeg(), pose: 'front' })).toEqual({ kind: 'rejected', reason: 'wrong_pose', detectedPose: 'left', yaw: null, pitch: null })
+  })
+
+  it('un 422 con yaw y pitch los entrega; valores no numéricos quedan en null', async () => {
+    apiMock.post.mockRejectedValueOnce(http(422, { accepted: false, reason: 'wrong_pose', detectedPose: 'front', yaw: 0.05, pitch: -0.1 }))
+    expect(await uploadFaceEnrollment({ file: jpeg(), pose: 'left' })).toEqual({ kind: 'rejected', reason: 'wrong_pose', detectedPose: 'front', yaw: 0.05, pitch: -0.1 })
+    apiMock.post.mockRejectedValueOnce(http(422, { accepted: false, reason: 'wrong_pose', detectedPose: 'front', yaw: '0.1', pitch: null }))
+    expect(await uploadFaceEnrollment({ file: jpeg(), pose: 'left' })).toEqual({ kind: 'rejected', reason: 'wrong_pose', detectedPose: 'front', yaw: null, pitch: null })
   })
 
   it('un 422 con motivo o pose desconocidos cae en `unknown` y null', async () => {
     apiMock.post.mockRejectedValueOnce(http(422, { accepted: false, reason: 'rara', detectedPose: 'arriba-izquierda' }))
-    expect(await uploadFaceEnrollment({ file: jpeg(), pose: 'front' })).toEqual({ kind: 'rejected', reason: 'unknown', detectedPose: null })
+    expect(await uploadFaceEnrollment({ file: jpeg(), pose: 'front' })).toEqual({ kind: 'rejected', reason: 'unknown', detectedPose: null, yaw: null, pitch: null })
   })
 
   it.each([
@@ -172,7 +179,7 @@ describe('POST /biometrics/me/enrollments', () => {
 
   it('un 422 `different_person` es un rechazo, no un error', async () => {
     apiMock.post.mockRejectedValueOnce(http(422, { accepted: false, reason: 'different_person', detectedPose: null }))
-    expect(await uploadFaceEnrollment({ file: jpeg(), pose: 'left' })).toEqual({ kind: 'rejected', reason: 'different_person', detectedPose: null })
+    expect(await uploadFaceEnrollment({ file: jpeg(), pose: 'left' })).toEqual({ kind: 'rejected', reason: 'different_person', detectedPose: null, yaw: null, pitch: null })
   })
 
   it('el multipart lleva SOLO `file` y `pose`: cualquier otro campo hace que el servidor responda 400', async () => {
