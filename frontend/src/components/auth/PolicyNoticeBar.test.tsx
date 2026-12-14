@@ -65,8 +65,15 @@ describe('PolicyNoticeBar', () => {
     expect(screen.getByText('Revisa la política de privacidad.')).toBeInTheDocument()
   })
 
+  it('si solo faltan las condiciones de uso lo dice', () => {
+    auth.user = staff({ privacyPolicyAcceptedVersion: '5.0', termsAcceptedVersion: null })
+    renderBar()
+
+    expect(screen.getByText('Actualizamos las condiciones de uso.')).toBeInTheDocument()
+  })
+
   it('no aparece si no hay nada pendiente, ni para el residente (a él lo bloquea la compuerta)', () => {
-    auth.user = staff({ privacyPolicyAcceptedVersion: '5.0' })
+    auth.user = staff({ privacyPolicyAcceptedVersion: '5.0', termsAcceptedVersion: '1.0' })
     const { rerender } = renderBar()
     expect(screen.queryByRole('link', { name: 'Revisar' })).not.toBeInTheDocument()
 

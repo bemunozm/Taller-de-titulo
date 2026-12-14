@@ -7,6 +7,8 @@ import {
   ChevronLeftIcon,
   ShieldCheckIcon,
   SunIcon,
+  DocumentTextIcon,
+  ScaleIcon,
 } from '@heroicons/react/24/outline'
 import { getUser } from '@/api/AuthAPI'
 import { FaceProfileSection } from '@/components/biometrics/FaceProfileSection'
@@ -23,6 +25,7 @@ import { faceRowState } from '@/helpers/profileFaceState'
 import { PROFILE_FACE_HASH } from '@/helpers/faceProfile'
 import { POLICY_UPDATE_PATH, isPolicyBlocking } from '@/helpers/homePath'
 import { PRIVACY_POLICY_ROUTE } from '@/helpers/privacyPolicy'
+import { LEGAL_INDEX_ROUTE, TERMS_ROUTE } from '@/legal/legalVersions'
 import {
   PROFILE_PATH,
   PROFILE_SECTION_ORDER,
@@ -205,6 +208,12 @@ export function ProfileView() {
         ) : null}
         <li>
           <IndexRow icon={ShieldCheckIcon} title="Política de privacidad" to={PRIVACY_POLICY_ROUTE} />
+        </li>
+        <li>
+          <IndexRow icon={DocumentTextIcon} title="Términos" to={TERMS_ROUTE} />
+        </li>
+        <li>
+          <IndexRow icon={ScaleIcon} title="Documentos legales" to={LEGAL_INDEX_ROUTE} />
         </li>
         <li>
           <IndexRow icon={ArrowRightStartOnRectangleIcon} title="Cerrar sesión" danger onClick={() => void logout()} />

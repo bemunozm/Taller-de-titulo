@@ -424,10 +424,14 @@ describe('contracts/biometrics.json', () => {
     expect(controllerSource).toContain('AdminRevokeBiometricConsentQueryDto');
   });
 
-  it('el contrato explica la versión 1.1 del texto y que la 1.0 nadie la aceptó', () => {
+  it('el contrato explica las versiones del texto: la 1.0 nadie la aceptó, la 1.1 sí y la 2.0 las hace re-aceptar', () => {
     const constants = contract.constants as unknown as Record<string, string>;
     expect(constants.consentTextNote).toContain('nunca fue aceptada por nadie');
     expect(constants.consentTextNote).toContain('Union Europea');
+    expect(constants.consentTextNote).toContain(
+      'La 1.1 la aceptaron usuarios reales',
+    );
+    expect(constants.consentTextNote).toContain('Ley 21.719');
   });
 
   it('el canal al manager: URL, cuerpo y tope del recorte del contrato', () => {
@@ -616,7 +620,7 @@ describe('contracts/biometrics.json: shadow (identificación en sombra)', () => 
     );
   });
 
-  it('el texto del consentimiento vigente es la 1.1', () => {
-    expect(BIOMETRIC_CONSENT_TEXT_VERSION).toBe('1.1');
+  it('el texto del consentimiento vigente es la 2.0', () => {
+    expect(BIOMETRIC_CONSENT_TEXT_VERSION).toBe('2.0');
   });
 });

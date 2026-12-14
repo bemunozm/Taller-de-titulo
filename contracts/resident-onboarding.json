@@ -137,27 +137,45 @@
   },
   "onboarding": {
     "userFields": {
-      "description": "GET /auth/user (y toda serializacion completa de User) trae SIEMPRE, con null explicito si no hay valor: onboardingCompletedAt (ISO|null), privacyPolicyAcceptedVersion (string|null), privacyPolicyAcceptedAt (ISO|null). Suma isHouseholdHead (boolean) y familyId (string|null) cuando la familia esta cargada (siempre en GET /auth/user). GET /auth/user suma currentPrivacyPolicyVersion (string, la version vigente que el servidor acepta). GET /auth/user lee de la base en cada llamada: sin cache de sesion desfasada (better-auth no tiene cookieCache configurado).",
+      "description": "GET /auth/user (y toda serializacion completa de User) trae SIEMPRE, con null explicito si no hay valor: onboardingCompletedAt (ISO|null), privacyPolicyAcceptedVersion (string|null), privacyPolicyAcceptedAt (ISO|null), termsAcceptedVersion (string|null), termsAcceptedAt (ISO|null) (la aceptacion de los terminos y condiciones de uso, que va JUNTO con la de la politica). Suma isHouseholdHead (boolean) y familyId (string|null) cuando la familia esta cargada (siempre en GET /auth/user). GET /auth/user suma currentPrivacyPolicyVersion (string, la version vigente de la politica que el servidor acepta) y currentTermsVersion (string, la version vigente de los terminos de uso que el servidor acepta). GET /auth/user lee de la base en cada llamada: sin cache de sesion desfasada (better-auth no tiene cookieCache configurado).",
       "existingUsers": "Las cuentas anteriores quedan con onboardingCompletedAt null: veran el onboarding en su proximo ingreso."
     },
     "acceptPrivacy": {
       "endpoint": "POST /auth/onboarding/accept-privacy",
-      "body": { "version": "string ^\\d+\\.\\d+$, max 10" },
-      "response200": { "version": "string", "acceptedAt": "ISO date" },
-      "rules": "SOLO acepta la version vigente (CURRENT_PRIVACY_POLICY_VERSION en backend/src/privacy/privacy-policy-version.ts, hoy '5.0'): cualquier otra da 400. Idempotente: la misma version conserva la fecha original. La aceptacion SOLO se exige en el cliente: durante el onboarding, el paso Privacidad; despues, la pantalla \"La politica cambio\" (/policy-update, compuerta en el layout de las rutas con sesion), que manda ahi SOLO a los residentes (cuenta cuyo destino natural es /resident) con una version aceptada distinta de la vigente (o ninguna) y sin el asistente pendiente, y acepta con este mismo endpoint. El residente bloqueado solo puede abrir /my-profile (secciones \"Privacidad y mis datos\" y \"Reconocimiento en el acceso\") para ver o borrar sus datos sin aceptar. El personal (administrador, conserje, seguridad, etc.) NUNCA es redirigido: ve una franja de aviso no bloqueante con enlace a /policy-update, donde puede aceptar o dejarlo para despues (\"Ahora no\"). El backend no condiciona ninguna otra ruta a la aceptacion: exigirla tambien en el servidor queda para la entrega siguiente.",
-      "audit": "module PRIVACY, action UPDATE, entityType User, entityId = el propio usuario; newValue.version y acceptedAt; metadata.ip y metadata.userAgent"
+      "body": { "version": "string ^\\d+\\.\\d+$, max 10 (politica de privacidad)", "termsVersion": "string ^\\d+\\.\\d+$, max 10 (terminos y condiciones de uso)" },
+      "response200": { "version": "string (politica)", "acceptedAt": "ISO date (politica)", "termsVersion": "string", "termsAcceptedAt": "ISO date" },
+      "rateLimit": "20 por 15 minutos por usuario (politica auth-onboarding; 429 al pasarse)",
+      "errors": {
+        "400 validation": "falta version o termsVersion (p. ej. un frontend antiguo que manda solo { version }), formato invalido o campo desconocido (forbidNonWhitelisted): cuerpo estandar de class-validator, SIN code.",
+        "400 LEGAL_VERSION_OUTDATED": "{ statusCode: 400, code: 'LEGAL_VERSION_OUTDATED', message: string, document: 'privacy' | 'terms' }: la version enviada de ese documento no es la vigente (se evalua primero la politica). El cliente debe recargar GET /auth/user, tomar currentPrivacyPolicyVersion y currentTermsVersion y volver a mostrar el texto vigente. Nada se guarda.",
+        "401": "sin sesion",
+        "429": "limite por usuario"
+      },
+      "rules": "Ambos campos del cuerpo son OBLIGATORIOS (400 si falta alguno o no cumple el formato). SOLO acepta las versiones vigentes (CURRENT_PRIVACY_POLICY_VERSION en backend/src/privacy/privacy-policy-version.ts, hoy '6.0', y CURRENT_TERMS_VERSION en backend/src/privacy/terms-version.ts, hoy '1.0'): cualquier otra da 400. Idempotente por par: una version ya aceptada conserva su fecha original; si solo cambio una, solo esa se actualiza. La aceptacion SOLO se exige en el cliente: durante el onboarding, el paso Privacidad; despues, la pantalla \"La politica cambio\" (/policy-update, compuerta en el layout de las rutas con sesion), que manda ahi SOLO a los residentes (cuenta cuyo destino natural es /resident) con una version aceptada distinta de la vigente (o ninguna) y sin el asistente pendiente, y acepta con este mismo endpoint. El residente bloqueado solo puede abrir /my-profile (secciones \"Privacidad y mis datos\" y \"Reconocimiento en el acceso\") para ver o borrar sus datos sin aceptar. El personal (administrador, conserje, seguridad, etc.) NUNCA es redirigido: ve una franja de aviso no bloqueante con enlace a /policy-update, donde puede aceptar o dejarlo para despues (\"Ahora no\"). El backend no condiciona ninguna otra ruta a la aceptacion: exigirla tambien en el servidor queda para la entrega siguiente.",
+      "audit": "module PRIVACY, action UPDATE, entityType User, entityId = el propio usuario; newValue.version, acceptedAt, termsVersion y termsAcceptedAt; metadata.ip y metadata.userAgent"
     },
     "complete": {
       "endpoint": "POST /auth/onboarding/complete",
       "response200": { "onboardingCompletedAt": "ISO date" },
-      "rules": "409 si la politica no fue aceptada o la version aceptada no es la vigente. Idempotente: no cambia la fecha original.",
+      "rules": "409 si la politica o los terminos no fueron aceptados o la version aceptada de alguno no es la vigente. Idempotente: no cambia la fecha original.",
       "audit": "module AUTH, action UPDATE, entityType User; metadata.ip y metadata.userAgent"
     },
     "gating": "El backend no bloquea otras rutas por onboarding pendiente ni por politica sin aceptar: lo hace el frontend.",
-    "privacyPolicyVersion": "5.0"
+    "privacyPolicyVersion": "6.0",
+    "termsVersion": "1.0",
+    "publishedTextSha256": {
+      "privacyPolicy": { "6.0": "3cc105880b66f398ee1d635da013ef157d0d8f1038d8af1158d7b3e426a76a8e" },
+      "terms": { "1.0": "0c27345ee5c8e9c22c1f967c4a5346b1f679bb7a9f61451f1bb3d264a5189c43" }
+    }
   },
   "deployment": {
     "order": "variables de entorno -> backend -> migracion (npm run migration:run) -> frontend. La migracion ResidentOnboarding1791770000000 aun no se aplico en ningun ambiente; el backend nuevo necesita sus columnas y tabla, y el frontend nuevo necesita el backend nuevo.",
+    "legalPackage": {
+      "order": "variables de entorno -> backend -> migracion 1791860000000-AddTermsAcceptance (agrega user.termsAcceptedVersion y user.termsAcceptedAt, ambas NULL; idempotente) -> frontend.",
+      "cachedFrontendWindow": "El frontend instalado como PWA puede seguir sirviendo la version antigua desde cache: manda solo { version } a accept-privacy y recibe 400 de validacion (falta termsVersion) hasta que recargue. Es esperado y se resuelve al recargar; no hay modo de compatibilidad (termsVersion es obligatorio).",
+      "onDeploy": "Al desplegar, todo residente que ya termino el onboarding debe volver a aceptar la politica 6.0 y los terminos 1.0 (pantalla 'La politica cambio'; el servidor no lo exige en otras rutas). Quien tiene el rostro registrado debe volver a aceptar el consentimiento biometrico 2.0 (consentTextVersion): sus poses se conservan, pero hasta que acepte sale de la galeria en sombra (enrolled = false) y los pasos pasados que le correspondian se ven como 'no registrada'. Nada se borra solo.",
+      "runbook": "backend/src/privacy/README.md, seccion 4."
+    },
     "newVariables": "MAIL_FROM (OBLIGATORIA con NODE_ENV=production), ACTIVATION_LINK_TTL_HOURS, FAMILY_MAX_MEMBERS, RETENTION_INVITATIONS_CLOSED_DAYS, RETENTION_INVITATIONS_APPROVED_DAYS, DB_LOCK_TIMEOUT_MS, DB_STATEMENT_TIMEOUT_MS, DB_IDLE_IN_TRANSACTION_TIMEOUT_MS."
   },
   "email": {
@@ -173,6 +191,6 @@
     "redaction": "La redaccion de datos personales existente se respeta: el correo del invitado sale enmascarado y el RUT, telefono, edad, nombre y motivo no se guardan en la bitacora (quedan en household_invitations, ligados por entityId)."
   },
   "dataExport": {
-    "description": "GET /auth/me/data-export (formatVersion 3) suma user.onboardingCompletedAt, user.privacyPolicyAcceptedVersion, user.privacyPolicyAcceptedAt, family.isHouseholdHead y householdInvitations. Al anonimizar la cuenta los tres campos del usuario se ponen en null y deja de ser titular."
+    "description": "GET /auth/me/data-export (formatVersion 3; hoy 8, que suma user.termsAcceptedVersion y user.termsAcceptedAt, null si no los acepto) suma user.onboardingCompletedAt, user.privacyPolicyAcceptedVersion, user.privacyPolicyAcceptedAt, family.isHouseholdHead y householdInvitations. Al anonimizar la cuenta los campos de onboarding, politica y terminos del usuario se ponen en null y deja de ser titular."
   }
 }

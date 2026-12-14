@@ -27,7 +27,7 @@ import {
 
 function exportOf(userId: string): PersonalDataExport {
   return {
-    formatVersion: 7,
+    formatVersion: 8,
     generatedAt: '2026-10-09T15:30:00.000Z',
     user: {
       id: userId,
@@ -43,6 +43,8 @@ function exportOf(userId: string): PersonalDataExport {
       onboardingCompletedAt: null,
       privacyPolicyAcceptedVersion: null,
       privacyPolicyAcceptedAt: null,
+      termsAcceptedVersion: null,
+      termsAcceptedAt: null,
       createdAt: '2026-08-01T12:00:00.000Z',
       updatedAt: '2026-08-01T12:00:00.000Z',
     },

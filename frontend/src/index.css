@@ -356,3 +356,57 @@
     user-select: text;
   }
 }
+
+/*
+ * Documentos legales (/privacy-policy, /legal/*): al imprimir salen en blanco y negro, sin la cabecera, el índice
+ * ni los botones (llevan `print:hidden`), con las tablas con borde. Los carteles (/legal/avisos) van una sección
+ * por hoja. Útil para firmar los contratos y para imprimir los carteles del acceso.
+ */
+@media print {
+  .legal-page,
+  .legal-page * {
+    color: #000 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+  }
+
+  .legal-page {
+    font-size: 11pt;
+    background: #fff !important;
+  }
+
+  .legal-page table {
+    border-collapse: collapse;
+    width: 100%;
+  }
+
+  .legal-page th,
+  .legal-page td {
+    border: 1px solid #000;
+    padding: 0.3rem 0.5rem;
+  }
+
+  .legal-page h2,
+  .legal-page h3 {
+    break-after: avoid;
+  }
+
+  .legal-page tr,
+  .legal-page blockquote,
+  .legal-page li {
+    break-inside: avoid;
+  }
+
+  .legal-page [data-legal-pending] {
+    border: 1px dashed #000;
+  }
+
+  .legal-page blockquote {
+    border: 1px solid #000;
+    border-left-width: 4px;
+  }
+
+  .legal-print-sheets section + section {
+    break-before: page;
+  }
+}

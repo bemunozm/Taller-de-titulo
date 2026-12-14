@@ -1,35 +1,66 @@
-import { ArrowTopRightOnSquareIcon, CheckIcon, ShieldCheckIcon, ViewfinderCircleIcon } from '@heroicons/react/24/outline'
+import {
+  ArrowTopRightOnSquareIcon,
+  BuildingOfficeIcon,
+  CheckIcon,
+  DocumentTextIcon,
+  GlobeAltIcon,
+  TableCellsIcon,
+  UserGroupIcon,
+  ViewfinderCircleIcon,
+} from '@heroicons/react/24/outline'
 import clsx from 'clsx'
 import { useEffect, useId, useRef, useState, type ComponentType, type SVGProps } from 'react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { SessionUnavailable } from '@/components/auth/SessionUnavailable'
+import { LegalAcceptanceLabel } from '@/components/privacy/LegalAcceptanceLabel'
 import { PrivacySummaryList } from '@/components/privacy/PrivacySummaryList'
 import { Button } from '@/components/ui/Button'
 import { BRAND_BUTTON_FIT } from '@/components/visits/visitButtonStyles'
 import { friendlyErrorMessage } from '@/helpers/friendlyError'
 import { homePathFor, needsPolicyAcceptance, policyAcceptanceMode } from '@/helpers/homePath'
-import { currentPrivacyVersion } from '@/helpers/onboarding'
+import { currentPrivacyVersion, currentTermsVersion, hasAcceptedCurrentPrivacy, hasAcceptedCurrentTerms, termsVersionToAccept } from '@/helpers/onboarding'
 import { PRIVACY_POLICY_EFFECTIVE_DATE_LABEL, PRIVACY_POLICY_ROUTE, PRIVACY_POLICY_VERSION, PROFILE_PRIVACY_PATH } from '@/helpers/privacyPolicy'
 import { safeReturnPath } from '@/helpers/safeReturnPath'
 import { getApiErrorStatus } from '@/helpers/httpErrors'
-import { POLICY_CHANGED_MESSAGE, useAcceptPrivacyPolicy } from '@/hooks/useAcceptPrivacyPolicy'
+import { POLICY_CHANGED_MESSAGE, isLegalVersionOutdated, useAcceptPrivacyPolicy } from '@/hooks/useAcceptPrivacyPolicy'
 import { useSessionGate } from '@/hooks/useSessionGate'
 import { useLogout } from '@/hooks/useLogout'
+import { TERMS_ROUTE } from '@/legal/legalVersions'
 import type { User } from '@/types/index'
 
 type Icon = ComponentType<SVGProps<SVGSVGElement>>
 
-/** Lo que cambió en esta versión (5.0). Solo se muestra cuando la versión vigente es la que esta aplicación conoce. */
+/** Lo que cambió en esta versión (6.0). Solo se muestra cuando la versión vigente es la que esta aplicación conoce. */
 const WHAT_CHANGED: ReadonlyArray<{ icon: Icon; title: string; detail: string }> = [
   {
-    icon: ViewfinderCircleIcon,
-    title: 'Registro opcional de tu rostro',
-    detail: 'Solo si tú lo autorizas y cuando tu condominio lo active.',
+    icon: DocumentTextIcon,
+    title: 'Condiciones de uso',
+    detail: 'Ahora hay unas condiciones de uso de la aplicación, aparte de la política. Se aceptan junto con ella.',
   },
   {
-    icon: ShieldCheckIcon,
-    title: 'Comparación en el acceso',
-    detail: 'Donde el condominio la active, el sistema compara el rostro de quien cruza con los rostros registrados. Solo lo ve la administración y no abre nada.',
+    icon: BuildingOfficeIcon,
+    title: 'Responsable y encargado',
+    detail: 'Se identifica quién decide sobre tus datos (la comunidad) y quién opera la plataforma, con su contacto.',
+  },
+  {
+    icon: TableCellsIcon,
+    title: 'Cada tratamiento, con su base legal',
+    detail: 'Una tabla dice qué datos se usan, para qué, con qué fundamento y por cuánto tiempo.',
+  },
+  {
+    icon: UserGroupIcon,
+    title: 'Menores y cookies',
+    detail: 'Cómo se tratan los datos de niños, niñas y adolescentes, y qué guarda la aplicación en tu equipo.',
+  },
+  {
+    icon: GlobeAltIcon,
+    title: 'Proveedores y transferencias',
+    detail: 'Los proveedores se nombran, y cada traspaso de datos fuera de Chile indica su garantía.',
+  },
+  {
+    icon: ViewfinderCircleIcon,
+    title: 'Autorización del rostro, versión 2.0',
+    detail: 'El texto que autoriza el registro de tu rostro explica mejor qué se guarda y para qué. Si ya lo habías autorizado, se te pedirá de nuevo en Mi perfil.',
   },
   { icon: CheckIcon, title: 'Lo demás sigue igual', detail: 'Tus datos, vehículos, visitas e imágenes de cámaras se tratan como antes.' },
 ]
@@ -86,14 +117,20 @@ function PolicyUpdateScreen({ user, destination }: PolicyUpdateScreenProps) {
   const checkboxId = useId()
   const titleRef = useRef<HTMLHeadingElement>(null)
   const version = currentPrivacyVersion(user)
+  const termsVersion = currentTermsVersion(user)
+  const termsPending = !hasAcceptedCurrentTerms(user)
+  // Solo cambiaron los términos de uso: la política ya está al día y no se la presenta como cambiada.
+  const policyPending = !hasAcceptedCurrentPrivacy(user)
+  const scope = policyPending && termsPending ? 'both' : termsPending ? 'terms' : 'policy'
   const firstTime = user.privacyPolicyAcceptedVersion == null
   const optional = policyAcceptanceMode(user) === 'notice'
   const [checked, setChecked] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
   // Si la versión vigente cambia mientras la persona está aquí (se relee la sesión), el visto bueno ya no vale.
-  const [seenVersion, setSeenVersion] = useState(version)
-  if (seenVersion !== version) {
-    setSeenVersion(version)
+  const versionsKey = `${version}|${termsVersion}`
+  const [seenVersion, setSeenVersion] = useState(versionsKey)
+  if (seenVersion !== versionsKey) {
+    setSeenVersion(versionsKey)
     setChecked(false)
   }
 
@@ -101,7 +138,7 @@ function PolicyUpdateScreen({ user, destination }: PolicyUpdateScreenProps) {
     titleRef.current?.focus()
   }, [])
 
-  const accept = useAcceptPrivacyPolicy(version, {
+  const accept = useAcceptPrivacyPolicy({ privacy: version, terms: termsVersionToAccept(user) }, {
     onAccepted: () => navigate(destination, { replace: true }),
     onVersionChanged: () => setChecked(false),
   })
@@ -127,7 +164,7 @@ function PolicyUpdateScreen({ user, destination }: PolicyUpdateScreenProps) {
   let errorText: string | null = null
   if (accept.isError) {
     if (sessionEnded) errorText = SESSION_ENDED_MESSAGE
-    else if (getApiErrorStatus(accept.error) === 400) errorText = POLICY_CHANGED_MESSAGE
+    else if (isLegalVersionOutdated(accept.error)) errorText = POLICY_CHANGED_MESSAGE
     else errorText = friendlyErrorMessage(accept.error, ACCEPT_FAILED_MESSAGE)
   }
 
@@ -146,19 +183,32 @@ function PolicyUpdateScreen({ user, destination }: PolicyUpdateScreenProps) {
 
           <div className="flex flex-col gap-2">
             <h1 ref={titleRef} tabIndex={-1} className="text-2xl leading-tight font-semibold tracking-[-0.02em] text-balance text-fg outline-none md:text-[28px]">
-              {firstTime ? 'Antes de seguir, revisa la política de privacidad' : 'Actualizamos la política de privacidad'}
+              {scope === 'terms'
+                ? 'Actualizamos las condiciones de uso'
+                : `${firstTime ? 'Antes de seguir, revisa la política de privacidad' : 'Actualizamos la política de privacidad'}${termsPending ? ' y las condiciones de uso' : ''}`}
             </h1>
             <p className="text-[15px] leading-relaxed text-fg-muted">
-              {firstTime ? 'Es un resumen: la política completa está disponible.' : 'Antes de seguir, revisa lo que cambió.'} {versionLine}
+              {scope === 'terms'
+                ? 'Las condiciones de uso de la aplicación cambiaron o aún no las aceptas. Léelas antes de continuar.'
+                : `${firstTime ? 'Es un resumen: la política completa está disponible.' : 'Antes de seguir, revisa lo que cambió.'} ${versionLine}`}
             </p>
           </div>
 
           <div className="-mt-1 flex flex-col">
-            <a href={PRIVACY_POLICY_ROUTE} target="_blank" rel="noopener noreferrer" className={LINK_CLASS}>
-              Leer la política completa
-              <ArrowTopRightOnSquareIcon aria-hidden="true" className="size-4" />
-              <span className="sr-only">(se abre en una pestaña nueva)</span>
-            </a>
+            {policyPending ? (
+              <a href={PRIVACY_POLICY_ROUTE} target="_blank" rel="noopener noreferrer" className={LINK_CLASS}>
+                Leer la política completa
+                <ArrowTopRightOnSquareIcon aria-hidden="true" className="size-4" />
+                <span className="sr-only">(se abre en una pestaña nueva)</span>
+              </a>
+            ) : null}
+            {termsPending ? (
+              <a href={TERMS_ROUTE} target="_blank" rel="noopener noreferrer" className={LINK_CLASS}>
+                Leer las condiciones de uso
+                <ArrowTopRightOnSquareIcon aria-hidden="true" className="size-4" />
+                <span className="sr-only">(se abre en una pestaña nueva)</span>
+              </a>
+            ) : null}
             {optional ? null : (
               <Link to={PROFILE_PRIVACY_PATH} className={LINK_CLASS}>
                 No acepto: ver o descargar mis datos
@@ -166,9 +216,13 @@ function PolicyUpdateScreen({ user, destination }: PolicyUpdateScreenProps) {
             )}
           </div>
 
-          {firstTime ? null : <p className="text-xs leading-relaxed text-fg-muted">Aceptar la política no registra tu rostro: eso se autoriza aparte.</p>}
+          {policyPending ? (
+            <p className="text-xs leading-relaxed text-fg-muted">El registro de tu rostro es opcional y se autoriza aparte, más adelante. Aceptar esta política no lo autoriza.</p>
+          ) : null}
 
-          {firstTime ? (
+          {!policyPending ? (
+            <p className="text-[15px] leading-relaxed text-fg-muted">La política de privacidad no cambió: solo hay que aceptar las condiciones de uso.</p>
+          ) : firstTime ? (
             <PrivacySummaryList />
           ) : known ? (
             <section aria-labelledby={`${checkboxId}-changed`} className="rounded-2xl bg-bg px-5 pt-2 pb-3">
@@ -190,7 +244,7 @@ function PolicyUpdateScreen({ user, destination }: PolicyUpdateScreenProps) {
               </ul>
             </section>
           ) : (
-            <p className="text-[15px] leading-relaxed text-fg-muted">La política cambió desde la última vez que la aceptaste. Léela completa antes de continuar.</p>
+            <p className="text-[15px] leading-relaxed text-fg-muted">La política o las condiciones de uso cambiaron desde la última vez que las aceptaste. Léelas completas antes de continuar.</p>
           )}
         </div>
 
@@ -204,7 +258,9 @@ function PolicyUpdateScreen({ user, destination }: PolicyUpdateScreenProps) {
               onChange={(event) => setChecked(event.target.checked)}
               className="size-5 shrink-0 accent-(--color-brand)"
             />
-            <span className="text-[15px] leading-snug font-medium text-fg">He leído y acepto la política de privacidad</span>
+            <span className="text-[15px] leading-snug font-medium text-fg">
+              <LegalAcceptanceLabel privacyVersion={version} scope={scope} />
+            </span>
           </label>
 
           <div role="status" className="flex flex-wrap items-center gap-x-3 text-sm font-medium text-danger empty:hidden">

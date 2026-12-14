@@ -491,7 +491,7 @@ describe('DashboardView: invitación a registrar el rostro en "Tu casa"', () => 
     signIn(FACE_PERMISSIONS)
     replyWithFace(
       makeBiometricStateWire({
-        consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '1.1', current: true },
+        consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '2.0', current: true },
         enrolled: true,
       }),
     )

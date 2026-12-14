@@ -103,7 +103,7 @@ export function PrivacyDataSection() {
           </div>
         )}
         <Link
-          to={`${PRIVACY_POLICY_ROUTE}#derechos`}
+          to={`${PRIVACY_POLICY_ROUTE}#tus-derechos-y-como-ejercerlos`}
           className="mt-4 inline-flex min-h-11 items-center gap-1 rounded-lg text-sm font-semibold text-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
         >
           Leer la política de privacidad

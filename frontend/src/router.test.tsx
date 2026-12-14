@@ -56,19 +56,43 @@ afterEach(() => {
   window.history.pushState({}, '', '/')
 })
 
-describe('Router: política de privacidad pública (Ley 21.719, art. 14 ter)', () => {
+describe('Router: documentos legales públicos (Ley 21.719, art. 14 ter)', () => {
   it('/privacy-policy se ve sin sesión y no redirige al login', async () => {
     const { queryClient } = renderAt('/privacy-policy')
 
-    // Se ve de inmediato, sin el "Verificando permisos..." de ProtectedRoute.
-    expect(screen.getByRole('heading', { level: 1, name: 'Política de privacidad' })).toBeInTheDocument()
+    // Se ve sin el "Verificando permisos..." de ProtectedRoute (los textos cargan bajo demanda, en su propio paquete).
+    expect(await screen.findByRole('heading', { level: 1, name: /Política de privacidad/ })).toBeInTheDocument()
     expect(screen.queryByText('Verificando permisos...')).not.toBeInTheDocument()
 
     // Y sigue ahí cuando `useAuth` ya dio la sesión por inexistente.
     await waitForSessionCheck(queryClient)
     expect(window.location.pathname).toBe('/privacy-policy')
-    expect(screen.getByRole('heading', { level: 1, name: 'Política de privacidad' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1, name: /Política de privacidad/ })).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Iniciar sesión' })).not.toBeInTheDocument()
+  })
+
+  it('/legal lista los documentos y cada uno se ve sin sesión, en su propia ruta', async () => {
+    const { queryClient } = renderAt('/legal')
+    expect(await screen.findByRole('heading', { level: 1, name: 'Documentos legales' })).toBeInTheDocument()
+    await waitForSessionCheck(queryClient)
+    expect(window.location.pathname).toBe('/legal')
+    expect(screen.getByRole('heading', { level: 1, name: 'Documentos legales' })).toBeInTheDocument()
+  })
+
+  it.each([
+    ['/legal/terminos', /Términos y Condiciones de Uso/],
+    ['/legal/condominios', /Condiciones del Servicio Vigilia para Condominios/],
+    ['/legal/contrato-de-encargo', /Contrato de Encargo de Tratamiento/],
+    ['/legal/autorizacion-biometrica', /Autorización para el tratamiento de mi rostro/],
+    ['/legal/avisos', /Avisos y carteles de privacidad/],
+    ['/legal/confidencialidad', /Compromiso de Confidencialidad/],
+  ])('%s es pública: se ve sin sesión y no redirige al login', async (path, title) => {
+    const { queryClient } = renderAt(path)
+
+    expect(await screen.findByRole('heading', { level: 1, name: title })).toBeInTheDocument()
+    await waitForSessionCheck(queryClient)
+    expect(window.location.pathname).toBe(path)
+    expect(screen.getByRole('heading', { level: 1, name: title })).toBeInTheDocument()
   })
 
   it('una ruta protegida sin sesión sí redirige al login (control del test anterior)', async () => {
@@ -90,5 +114,7 @@ describe('Router: política de privacidad pública (Ley 21.719, art. 14 ter)', (
 
     expect(await screen.findByRole('heading', { name: 'Iniciar sesión' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Política de privacidad' })).toHaveAttribute('href', '/privacy-policy')
+    expect(screen.getByRole('link', { name: 'Términos' })).toHaveAttribute('href', '/legal/terminos')
+    expect(screen.getByRole('link', { name: 'Documentos legales' })).toHaveAttribute('href', '/legal')
   })
 })

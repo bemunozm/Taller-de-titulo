@@ -291,7 +291,7 @@ describe('FaceProfileSection: otros estados', () => {
     await user.click(screen.getByRole('checkbox', { name: 'He leído y autorizo el registro de mi rostro' }))
     await user.click(screen.getByRole('button', { name: 'Autorizar y continuar' }))
 
-    expect(api.grantBiometricConsent).toHaveBeenCalledWith({ textVersion: '1.1', adultDeclared: true })
+    expect(api.grantBiometricConsent).toHaveBeenCalledWith({ textVersion: '2.0', adultDeclared: true })
     expect(await screen.findByRole('button', { name: 'Encender cámara' })).toBeInTheDocument()
     expect(fake.start).not.toHaveBeenCalled()
   })

@@ -3,7 +3,10 @@ import { ConfigService } from '@nestjs/config';
 import { MailService } from '../../mail/mail.service';
 import { maskPhone, scrubPiiInText } from '../privacy/pii-mask';
 import { errorMessage } from '../utils/error-message.util';
-import { parseBooleanFlag } from '../../config/env.validation';
+import {
+  parseBooleanFlag,
+  parseRetentionDays,
+} from '../../config/env.validation';
 
 /**
  * Dominio al que se manda el "SMS": Mailtrap convierte `sms+<número>@...` en
@@ -110,6 +113,12 @@ export class SmsService {
           visitId,
           qrBase64: qrDataUrl.split('base64,')[1] ?? '',
           shortCode: shortCode ?? null,
+          // El plazo EFECTIVO (RETENTION_VISITS_DAYS), el mismo que aplica el
+          // barrido de retención: el correo no puede prometer otro.
+          retentionDays: parseRetentionDays(
+            'RETENTION_VISITS_DAYS',
+            this.configService.get<string>('RETENTION_VISITS_DAYS'),
+          ),
         },
       );
 

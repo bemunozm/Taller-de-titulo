@@ -40,6 +40,7 @@ import {
   type PolicyActor,
 } from 'src/roles/role-assignment.policy';
 import { CURRENT_PRIVACY_POLICY_VERSION } from '../privacy/privacy-policy-version';
+import { CURRENT_TERMS_VERSION } from '../privacy/terms-version';
 import { ConfirmAccountDto } from './dto/confirm-account.dto';
 import { RequestConfirmationCodeDto } from './dto/request-confirmation-code.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
@@ -494,6 +495,7 @@ export class AuthService {
       // Versión vigente de la política: el frontend muestra esa (no una propia).
       return Object.assign(user, {
         currentPrivacyPolicyVersion: CURRENT_PRIVACY_POLICY_VERSION,
+        currentTermsVersion: CURRENT_TERMS_VERSION,
         ...(pending
           ? {
               pendingEmail: maskEmailForNotice(pending.newEmail),
@@ -510,8 +512,12 @@ export class AuthService {
   }
 
   /** `POST /auth/onboarding/accept-privacy` (idempotente por versión). */
-  async acceptPrivacyPolicy(userId: string, version: string) {
-    return this.usersService.acceptPrivacyPolicy(userId, version);
+  async acceptPrivacyPolicy(
+    userId: string,
+    version: string,
+    termsVersion: string,
+  ) {
+    return this.usersService.acceptPrivacyPolicy(userId, version, termsVersion);
   }
 
   /** `POST /auth/onboarding/complete` (409 sin política aceptada; idempotente). */

@@ -34,6 +34,10 @@ const FONT_STACK =
 const SECURITY_FOOTER =
   'Nadie de Vigilia te pedirá tu contraseña por correo, teléfono ni mensajes.';
 
+/** Pie legal común (docs legales 06 §E): enlaza la política de privacidad. */
+const PRIVACY_FOOTER_LABEL = 'Cómo tratamos tus datos:';
+const PRIVACY_POLICY_PATH = '/privacy-policy';
+
 export interface EmailAction {
   label: string;
   url: string;
@@ -75,6 +79,12 @@ export interface EmailSpec {
   /** Por qué recibe el correo. */
   footerReason: string;
   /**
+   * Aviso de datos para quien no creó su relación con Vigilia (p. ej. la
+   * visita, cuyos datos entregó un residente: fuente, finalidad, plazo y
+   * derechos; Ley 21.719 art. 14 ter). Va en el pie, tras `footerReason`.
+   */
+  dataNotice?: string;
+  /**
    * "Si no fuiste tú..." cuando aplica. Va en el CUERPO (después de la acción),
    * no en el pie gris: es lo que la persona debe leer si no reconoce el cambio.
    */
@@ -107,6 +117,15 @@ function normalizeBaseUrl(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Enlace a la política de privacidad del frontend, o `null` si la URL base
+ * no es http(s) (el pie sale igual, sin enlace).
+ */
+function privacyPolicyUrl(ctx: MailContext): string | null {
+  const baseUrl = normalizeBaseUrl(ctx.frontendUrl);
+  return baseUrl ? `${baseUrl}${PRIVACY_POLICY_PATH}` : null;
 }
 
 /** URL http(s) válida y normalizada, o `null`. */
@@ -221,8 +240,14 @@ function buildHtml(
   const footerLine = (text: string): string =>
     `<p class="em-muted" style="margin:0 0 8px 0;font-family:${FONT_STACK};font-size:13px;line-height:20px;color:${COLOR.muted};">${escapeHtml(text)}</p>`;
   const ifNotYou = spec.ifNotYou ? paragraphHtml(spec.ifNotYou) : '';
+  const policyUrl = privacyPolicyUrl(ctx);
+  const privacyLine = policyUrl
+    ? `<p class="em-muted" style="margin:0 0 8px 0;font-family:${FONT_STACK};font-size:13px;line-height:20px;color:${COLOR.muted};">${escapeHtml(PRIVACY_FOOTER_LABEL)} <a class="em-link" href="${safeHttpUrl(policyUrl)}" target="_blank" style="color:${COLOR.brand};text-decoration:underline;">${escapeHtml(policyUrl)}</a></p>`
+    : '';
   const footer = [
     footerLine(spec.footerReason),
+    spec.dataNotice ? footerLine(spec.dataNotice) : '',
+    privacyLine,
     footerLine(SECURITY_FOOTER),
   ].join('');
   const filler = '&nbsp;&zwnj;'.repeat(40);
@@ -273,7 +298,11 @@ ${footer}
 </html>`;
 }
 
-function buildText(spec: EmailSpec, actionUrl: string | null): string {
+function buildText(
+  spec: EmailSpec,
+  actionUrl: string | null,
+  ctx: MailContext,
+): string {
   const lines: string[] = [spec.heading, ''];
   const greetingName = greetingNameOf(spec);
   if (greetingName) {
@@ -317,7 +346,15 @@ function buildText(spec: EmailSpec, actionUrl: string | null): string {
     lines.push(spec.ifNotYou, '');
   }
   lines.push('--');
-  lines.push(spec.footerReason, SECURITY_FOOTER, 'Vigilia');
+  lines.push(spec.footerReason);
+  if (spec.dataNotice) {
+    lines.push(spec.dataNotice);
+  }
+  const policyUrl = privacyPolicyUrl(ctx);
+  if (policyUrl) {
+    lines.push(`${PRIVACY_FOOTER_LABEL} ${policyUrl}`);
+  }
+  lines.push(SECURITY_FOOTER, 'Vigilia');
   return lines.join('\n');
 }
 
@@ -334,7 +371,7 @@ export function renderEmail(spec: EmailSpec, ctx: MailContext): RenderedEmail {
   return {
     subject,
     html: buildHtml(normalized, ctx, actionUrl),
-    text: buildText(normalized, actionUrl),
+    text: buildText(normalized, actionUrl, ctx),
     ...(spec.qr ? { attachments: [spec.qr.attachment] } : {}),
   };
 }

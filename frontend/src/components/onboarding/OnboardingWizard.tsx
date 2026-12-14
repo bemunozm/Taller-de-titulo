@@ -4,7 +4,7 @@ import { ONBOARDING_SCREENS } from '@/components/onboarding/onboardingSteps'
 import {
   PRIVACY_STEP_ID,
   buildOnboardingSteps,
-  hasAcceptedCurrentPrivacy,
+  hasAcceptedCurrentLegal,
   indexOfStep,
   loadOnboardingStep,
   resolveInitialStepIndex,
@@ -29,7 +29,7 @@ interface OnboardingWizardProps {
  * cargar el estado no mueva a la persona de paso.
  */
 export function OnboardingWizard({ user }: OnboardingWizardProps) {
-  const privacyAccepted = hasAcceptedCurrentPrivacy(user)
+  const privacyAccepted = hasAcceptedCurrentLegal(user)
   const biometrics = useBiometricState()
   // Se invita a registrar el rostro solo a quien pertenece a una familia (o ya empezó): `buildOnboardingSteps`.
   const inviteFace = belongsToHousehold(user)

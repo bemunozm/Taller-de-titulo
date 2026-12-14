@@ -45,7 +45,7 @@ describe('faceGalleryVersion', () => {
       ORG,
     ],
     ['otro modelo', base, 'm2', '1.0', ORG],
-    ['otra versión del texto', base, 'm', '1.1', ORG],
+    ['otra versión del texto', base, 'm', '2.0', ORG],
     ['otro condominio', base, 'm', '1.0', 'otro'],
   ])('cambia ante %s', (_name, poses, model, textVersion, org) => {
     expect(faceGalleryVersion(org, model, textVersion, poses)).not.toBe(

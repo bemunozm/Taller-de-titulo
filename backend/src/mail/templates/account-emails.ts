@@ -68,7 +68,10 @@ export function buildActivationEmail(
         `Este enlace es válido por ${formatLinkTtl(params.ttlHours)} y solo se puede usar una vez.`,
       ],
       footerReason:
-        'Recibes este correo porque se creó una cuenta de Vigilia con esta dirección.',
+        'Recibes este correo porque la administración del condominio creó tu cuenta en Vigilia, el sistema de control de acceso del condominio, o porque el titular de tu hogar pidió sumarte y la administración lo aprobó.',
+      // Fuente de los datos y responsable (docs legales 06 §E.2).
+      dataNotice:
+        'Tus datos los trata la comunidad del condominio como responsable, para administrar a los residentes y el acceso. Antes de usar la aplicación podrás leer la política de privacidad y las condiciones de uso.',
       ifNotYou:
         'Si no esperabas esta invitación, ignora este correo: mientras no crees tu contraseña, la cuenta no se activa.',
     },

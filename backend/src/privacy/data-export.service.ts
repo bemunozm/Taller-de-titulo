@@ -8,7 +8,7 @@ import { Visit } from '../visits/entities/visit.entity';
 import { requiredString, rowsOf } from './sql-rows';
 
 /** Versión del formato del archivo (cambia si cambia la forma). */
-export const DATA_EXPORT_FORMAT_VERSION = 7;
+export const DATA_EXPORT_FORMAT_VERSION = 8;
 
 /**
  * Archivo que entrega `GET /auth/me/data-export` (Fase 4 · P7.R, Ley 21.719
@@ -108,6 +108,9 @@ export interface ExportedProfile {
   /** Versión de la política de privacidad que aceptó y cuándo. */
   privacyPolicyAcceptedVersion: string | null;
   privacyPolicyAcceptedAt: string | null;
+  /** Versión de los términos de uso que aceptó y cuándo (formatVersion 8). */
+  termsAcceptedVersion: string | null;
+  termsAcceptedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -465,6 +468,8 @@ function toProfile(
     onboardingCompletedAt: iso(user.onboardingCompletedAt),
     privacyPolicyAcceptedVersion: user.privacyPolicyAcceptedVersion ?? null,
     privacyPolicyAcceptedAt: iso(user.privacyPolicyAcceptedAt),
+    termsAcceptedVersion: user.termsAcceptedVersion ?? null,
+    termsAcceptedAt: iso(user.termsAcceptedAt),
     createdAt: isoRequired(user.createdAt),
     updatedAt: isoRequired(user.updatedAt),
   };

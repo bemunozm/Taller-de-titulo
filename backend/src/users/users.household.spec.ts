@@ -25,6 +25,7 @@ import {
 import type { User } from './entities/user.entity';
 import type { NotificationsService } from '../notifications/notifications.service';
 import { CURRENT_PRIVACY_POLICY_VERSION } from '../privacy/privacy-policy-version';
+import { CURRENT_TERMS_VERSION } from '../privacy/terms-version';
 import {
   HOUSEHOLD_RESEND_TOTAL_LIMIT,
   HOUSEHOLD_RESEND_WINDOW_LIMIT,
@@ -600,8 +601,11 @@ describe('UsersService — hogar y onboarding', () => {
     });
   });
 
-  describe('onboarding y política de privacidad', () => {
+  describe('onboarding, política de privacidad y términos de uso', () => {
     const T0 = new Date('2026-12-01T12:00:00.000Z');
+    const T1 = new Date('2026-12-05T12:00:00.000Z');
+    const POLICY = CURRENT_PRIVACY_POLICY_VERSION;
+    const TERMS = CURRENT_TERMS_VERSION;
 
     function state(overrides: Partial<User> = {}): void {
       userRepository.findOne.mockResolvedValue({
@@ -609,74 +613,116 @@ describe('UsersService — hogar y onboarding', () => {
         onboardingCompletedAt: null,
         privacyPolicyAcceptedVersion: null,
         privacyPolicyAcceptedAt: null,
+        termsAcceptedVersion: null,
+        termsAcceptedAt: null,
         ...overrides,
       });
     }
 
-    it('accept-privacy guarda versión y fecha', async () => {
+    const accepted: Partial<User> = {
+      privacyPolicyAcceptedVersion: POLICY,
+      privacyPolicyAcceptedAt: T0,
+      termsAcceptedVersion: TERMS,
+      termsAcceptedAt: T0,
+    };
+
+    it('accept-privacy guarda las dos versiones y sus fechas', async () => {
       state();
 
-      const result = await service.acceptPrivacyPolicy(
-        'u1',
-        CURRENT_PRIVACY_POLICY_VERSION,
-      );
+      const result = await service.acceptPrivacyPolicy('u1', POLICY, TERMS);
 
-      expect(result.version).toBe(CURRENT_PRIVACY_POLICY_VERSION);
+      expect(result.version).toBe(POLICY);
+      expect(result.termsVersion).toBe(TERMS);
       expect(userRepository.update).toHaveBeenCalledWith(
         { id: 'u1' },
-        expect.objectContaining({
-          privacyPolicyAcceptedVersion: CURRENT_PRIVACY_POLICY_VERSION,
+        {
+          privacyPolicyAcceptedVersion: POLICY,
           privacyPolicyAcceptedAt: result.acceptedAt,
-        }),
+          termsAcceptedVersion: TERMS,
+          termsAcceptedAt: result.termsAcceptedAt,
+        },
       );
     });
 
-    it('accept-privacy es idempotente: la misma versión conserva la fecha original', async () => {
-      state({
-        privacyPolicyAcceptedVersion: CURRENT_PRIVACY_POLICY_VERSION,
-        privacyPolicyAcceptedAt: T0,
-      });
+    it('accept-privacy es idempotente por par: ambas ya aceptadas conservan sus fechas y no escribe', async () => {
+      state(accepted);
 
-      const result = await service.acceptPrivacyPolicy(
-        'u1',
-        CURRENT_PRIVACY_POLICY_VERSION,
-      );
+      const result = await service.acceptPrivacyPolicy('u1', POLICY, TERMS);
 
       expect(result).toEqual({
-        version: CURRENT_PRIVACY_POLICY_VERSION,
+        version: POLICY,
         acceptedAt: T0,
+        termsVersion: TERMS,
+        termsAcceptedAt: T0,
       });
       expect(userRepository.update).not.toHaveBeenCalled();
     });
 
-    it('accept-privacy con la versión vigente reemplaza una versión anterior aceptada', async () => {
+    it('accept-privacy con la política ya aceptada y los términos pendientes: solo actualiza los términos', async () => {
       state({
-        privacyPolicyAcceptedVersion: '1.0',
+        privacyPolicyAcceptedVersion: POLICY,
         privacyPolicyAcceptedAt: T0,
       });
 
-      await service.acceptPrivacyPolicy('u1', CURRENT_PRIVACY_POLICY_VERSION);
+      const result = await service.acceptPrivacyPolicy('u1', POLICY, TERMS);
 
+      expect(result.acceptedAt).toBe(T0);
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'u1' },
+        {
+          termsAcceptedVersion: TERMS,
+          termsAcceptedAt: result.termsAcceptedAt,
+        },
+      );
+    });
+
+    it('accept-privacy con los términos ya aceptados y la política anterior: solo actualiza la política', async () => {
+      state({
+        privacyPolicyAcceptedVersion: '5.0',
+        privacyPolicyAcceptedAt: T0,
+        termsAcceptedVersion: TERMS,
+        termsAcceptedAt: T1,
+      });
+
+      const result = await service.acceptPrivacyPolicy('u1', POLICY, TERMS);
+
+      expect(result.termsAcceptedAt).toBe(T1);
       expect(userRepository.update).toHaveBeenCalledTimes(1);
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'u1' },
+        {
+          privacyPolicyAcceptedVersion: POLICY,
+          privacyPolicyAcceptedAt: result.acceptedAt,
+        },
+      );
     });
 
     it.each(['1.0', '2.5', '99.9', '3.1'])(
-      'accept-privacy con una versión que no es la vigente (%s): 400 y no guarda',
+      'accept-privacy con una política que no es la vigente (%s): 400 y no guarda',
       async (version) => {
         state();
 
         await expect(
-          service.acceptPrivacyPolicy('u1', version),
+          service.acceptPrivacyPolicy('u1', version, TERMS),
         ).rejects.toBeInstanceOf(BadRequestException);
         expect(userRepository.update).not.toHaveBeenCalled();
       },
     );
 
-    it('complete con una versión aceptada que ya no es la vigente: 409 y no marca nada', async () => {
-      state({
-        privacyPolicyAcceptedVersion: '1.0',
-        privacyPolicyAcceptedAt: T0,
-      });
+    it.each(['0.9', '2.0', '99.9'])(
+      'accept-privacy con términos que no son los vigentes (%s): 400 y no guarda',
+      async (termsVersion) => {
+        state();
+
+        await expect(
+          service.acceptPrivacyPolicy('u1', POLICY, termsVersion),
+        ).rejects.toBeInstanceOf(BadRequestException);
+        expect(userRepository.update).not.toHaveBeenCalled();
+      },
+    );
+
+    it('complete con una política aceptada que ya no es la vigente: 409 y no marca nada', async () => {
+      state({ ...accepted, privacyPolicyAcceptedVersion: '1.0' });
 
       await expect(service.completeOnboarding('u1')).rejects.toBeInstanceOf(
         ConflictException,
@@ -693,18 +739,37 @@ describe('UsersService — hogar y onboarding', () => {
       expect(userRepository.update).not.toHaveBeenCalled();
     });
 
+    it('complete con la política vigente pero sin términos: 409 y no marca nada', async () => {
+      state({
+        privacyPolicyAcceptedVersion: POLICY,
+        privacyPolicyAcceptedAt: T0,
+      });
+
+      await expect(service.completeOnboarding('u1')).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(userRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('complete con términos de una versión que ya no es la vigente: 409', async () => {
+      state({ ...accepted, termsAcceptedVersion: '0.9' });
+
+      await expect(service.completeOnboarding('u1')).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(userRepository.update).not.toHaveBeenCalled();
+    });
+
     it('complete fija la fecha solo si estaba vacía', async () => {
       userRepository.findOne
         .mockResolvedValueOnce({
           id: 'u1',
-          privacyPolicyAcceptedVersion: CURRENT_PRIVACY_POLICY_VERSION,
-          privacyPolicyAcceptedAt: T0,
+          ...accepted,
           onboardingCompletedAt: null,
         })
         .mockResolvedValueOnce({
           id: 'u1',
-          privacyPolicyAcceptedVersion: CURRENT_PRIVACY_POLICY_VERSION,
-          privacyPolicyAcceptedAt: T0,
+          ...accepted,
           onboardingCompletedAt: T0,
         });
 
@@ -720,11 +785,7 @@ describe('UsersService — hogar y onboarding', () => {
     });
 
     it('complete es idempotente: con la fecha ya fijada no escribe', async () => {
-      state({
-        privacyPolicyAcceptedVersion: CURRENT_PRIVACY_POLICY_VERSION,
-        privacyPolicyAcceptedAt: T0,
-        onboardingCompletedAt: T0,
-      });
+      state({ ...accepted, onboardingCompletedAt: T0 });
 
       const result = await service.completeOnboarding('u1');
 
@@ -736,7 +797,7 @@ describe('UsersService — hogar y onboarding', () => {
       userRepository.findOne.mockResolvedValue(null);
 
       await expect(
-        service.acceptPrivacyPolicy('nadie', CURRENT_PRIVACY_POLICY_VERSION),
+        service.acceptPrivacyPolicy('nadie', POLICY, TERMS),
       ).rejects.toBeInstanceOf(NotFoundException);
     });
   });
@@ -822,6 +883,8 @@ describe('UsersService — hogar y onboarding', () => {
           onboardingCompletedAt: null,
           privacyPolicyAcceptedVersion: null,
           privacyPolicyAcceptedAt: null,
+          termsAcceptedVersion: null,
+          termsAcceptedAt: null,
         }),
       );
       expect(txQuery).toHaveBeenCalledWith(

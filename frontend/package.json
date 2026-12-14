@@ -8,7 +8,7 @@
     "prepare:face-assets": "node scripts/prepare-face-assets.mjs",
     "prebuild": "npm run prepare:face-assets",
     "build": "tsc -b && vite build",
-    "postbuild": "node scripts/check-dist-hosts.mjs",
+    "postbuild": "node scripts/check-dist-hosts.mjs && node scripts/check-dist-legal.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "test": "vitest",

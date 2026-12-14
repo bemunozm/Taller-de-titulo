@@ -1,8 +1,8 @@
 /**
- * Contenido "de datos" de la política de privacidad pública (art. 14 ter,
- * Ley 21.719) y del aviso previo al micrófono del kiosko. Contrato de
- * contenido: `docs/modulos/privacidad-ley-21719.md` (§3 plazos, §5.2 aviso
- * del kiosko, §5.3 secciones de la política).
+ * Constantes de la política de privacidad pública (art. 14 ter, Ley 21.719) y del aviso previo al micrófono
+ * del kiosko. El TEXTO de la política vive en `src/legal/documents/01-politica-de-privacidad.md` (fuente única,
+ * se pinta con `src/legal/markdown`); aquí quedan los números que deben coincidir con el backend y que el
+ * texto referencia con `{{retention.*}}`, `{{aiAbuseLogDays}}`, `{{rightsResponseDays}}` y `{{r2LifecycleDays}}`.
  */
 
 /** Ruta pública (sin sesión) de la política de privacidad. */
@@ -13,6 +13,12 @@ export const PROFILE_PRIVACY_HASH = '#privacidad'
 export const PROFILE_PRIVACY_PATH = `/my-profile${PROFILE_PRIVACY_HASH}`
 
 /**
+ * Versión 6.0 (2026-12-14): revisión completa según la Ley 21.719, ahora con los textos en `src/legal/documents`:
+ * términos de uso como documento aparte (con su propia aceptación), responsable (la comunidad) y encargado
+ * (el operador) identificados, tabla de tratamientos con su base legal, menores, cookies, proveedores nombrados,
+ * transferencias con su garantía y autorización del rostro 2.0. Es un cambio de versión mayor: quien aceptó una
+ * versión anterior la acepta de nuevo.
+ *
  * Versión 5.0 (2026-12-10): se declara el registro opcional del rostro del
  * residente (solo con su autorización, para mayores de 18 años): qué se guarda,
  * por cuánto tiempo y cómo se revoca, y la comparación "en sombra" del rostro de
@@ -32,10 +38,10 @@ export const PROFILE_PRIVACY_PATH = `/my-profile${PROFILE_PRIVACY_HASH}`
  * almacena las imágenes. Un tratamiento nuevo o un encargado nuevo es un
  * cambio de versión mayor.
  */
-export const PRIVACY_POLICY_VERSION = '5.0'
+export const PRIVACY_POLICY_VERSION = '6.0'
 /** Fecha de vigencia de esta versión, para `<time dateTime>`. */
-export const PRIVACY_POLICY_EFFECTIVE_DATE = '2026-12-10'
-export const PRIVACY_POLICY_EFFECTIVE_DATE_LABEL = '10 de diciembre de 2026'
+export const PRIVACY_POLICY_EFFECTIVE_DATE = '2026-12-14'
+export const PRIVACY_POLICY_EFFECTIVE_DATE_LABEL = '14 de diciembre de 2026'
 
 /**
  * Plazos de conservación por defecto del backend (`RetentionService`, P7 ·
@@ -74,165 +80,25 @@ export const RETENTION_DAYS = {
   faceConsentEvidence: 365,
   /** Resultado de la comparación de rostros de un paso: cae con la foto del paso (`RETENTION_IMAGES_DAYS`). */
   faceComparison: 30,
+  /** Solicitudes para sumar a una persona al hogar, rechazadas, canceladas o vencidas (`RETENTION_INVITATIONS_CLOSED_DAYS`). */
+  invitationsClosed: 90,
+  /** Solicitudes para sumar a una persona al hogar, aprobadas (`RETENTION_INVITATIONS_APPROVED_DAYS`). */
+  invitationsApproved: 30,
 } as const
 
 export type RetentionKey = keyof typeof RETENTION_DAYS
+
+/**
+ * Red de seguridad del almacenamiento de imágenes: la regla de ciclo de vida del bucket borra todo objeto con más
+ * de este plazo. Es configuración de infraestructura (no una variable del backend), por eso va como constante.
+ */
+export const R2_IMAGE_LIFECYCLE_DAYS = 120
 
 /** Retención de los logs de monitoreo de abuso del proveedor de IA (OpenAI). */
 export const AI_PROVIDER_ABUSE_LOG_DAYS = 30
 
 /** Plazo legal de respuesta a una solicitud de derechos (días corridos, prorrogable una vez). */
 export const RIGHTS_RESPONSE_DAYS = 30
-
-export interface RetentionRule {
-  key: RetentionKey | 'audio'
-  data: string
-  detail: string
-  /** Qué pasa al vencer el plazo. */
-  action: string
-  /** `null`: el dato no se almacena (audio de las llamadas). */
-  days: number | null
-  /** Desde cuándo corre el plazo. */
-  from: string
-  /** Texto de la columna "Plazo" cuando no hay un número de días (ninguna fila lo usa hoy). */
-  periodLabel?: string
-}
-
-export const RETENTION_RULES: readonly RetentionRule[] = [
-  {
-    key: 'images',
-    data: 'Imágenes',
-    detail: 'Recortes y fotogramas del lector de patentes, y fotos de eventos de seguridad y del registro de personas (incluido el recorte del rostro, si está activo)',
-    action: 'Se borra la imagen; el registro queda sin foto',
-    days: RETENTION_DAYS.images,
-    from: 'desde la captura',
-  },
-  {
-    key: 'lprLocalFrames',
-    data: 'Fotogramas en el equipo del acceso',
-    detail: 'Copia local que guarda el equipo del lector de patentes',
-    action: 'Se borran',
-    days: RETENTION_DAYS.lprLocalFrames,
-    from: 'desde la captura',
-  },
-  {
-    key: 'visits',
-    data: 'Datos del visitante',
-    detail: 'Nombre, RUT, teléfono, patente, motivo y código QR de la visita',
-    action: 'Se anonimizan',
-    days: RETENTION_DAYS.visits,
-    from: 'desde que la visita termina',
-  },
-  {
-    key: 'conciergeSessions',
-    data: 'Llamadas con la asistente',
-    detail: 'Datos del visitante y registro de la conversación con el conserje digital',
-    action: 'Se anonimizan',
-    days: RETENTION_DAYS.conciergeSessions,
-    from: 'desde que termina la llamada',
-  },
-  {
-    key: 'accessLogs',
-    data: 'Registros de acceso',
-    detail: 'Patentes detectadas, intentos de ingreso y su motivo',
-    action: 'Se anonimizan; quedan solo estadísticas',
-    days: RETENTION_DAYS.accessLogs,
-    from: 'desde el registro',
-  },
-  {
-    key: 'anomalies',
-    data: 'Eventos de seguridad',
-    detail: 'Anomalías detectadas por las cámaras y su análisis',
-    action: 'Se borran',
-    days: RETENTION_DAYS.anomalies,
-    from: 'desde el evento',
-  },
-  {
-    key: 'pedestrianLog',
-    data: 'Registro de personas que cruzan la puerta',
-    detail:
-      'Hora, dirección (entró o salió) y cámara de cada paso. No incluye nombres: el registro del paso no identifica a la persona (el resultado de la comparación de rostros, si está activa en esa cámara, se guarda aparte)',
-    action: 'Se borra',
-    days: RETENTION_DAYS.pedestrianLog,
-    from: 'desde el paso',
-  },
-  {
-    key: 'notifications',
-    data: 'Notificaciones',
-    detail: 'Avisos enviados a residentes, que incluyen datos del visitante',
-    action: 'Se borran',
-    days: RETENTION_DAYS.notifications,
-    from: 'desde el envío',
-  },
-  {
-    key: 'pendingActions',
-    data: 'Solicitudes de aprobación',
-    detail: 'Acciones de la asistente que esperaban la decisión de una persona',
-    action: 'Se borran, salvo las que siguen pendientes',
-    days: RETENTION_DAYS.pendingActions,
-    from: 'desde que se crean',
-  },
-  {
-    key: 'audit',
-    data: 'Registro de auditoría',
-    detail:
-      'Quién hizo cada acción, con su dirección IP y su navegador, con fines de seguridad; los demás datos personales de los cambios van ocultos',
-    action: 'Se borra',
-    days: RETENTION_DAYS.audit,
-    from: 'desde el registro',
-  },
-  {
-    key: 'systemLogs',
-    data: 'Registros técnicos del servidor',
-    detail: 'Errores y eventos de funcionamiento, con teléfonos y patentes enmascarados',
-    action: 'Se borran',
-    days: RETENTION_DAYS.systemLogs,
-    from: 'desde el registro',
-  },
-  {
-    key: 'disabledUsers',
-    data: 'Cuenta dada de baja',
-    detail: 'Nombre, correo, RUT, teléfono y foto de perfil, y los vehículos de la cuenta',
-    action: 'Se anonimiza la cuenta y se borran sus vehículos',
-    days: RETENTION_DAYS.disabledUsers,
-    from: 'desde la baja',
-  },
-  {
-    key: 'faceInactive',
-    data: 'Registro de tu rostro (solo si lo autorizas)',
-    detail:
-      'Un código numérico y un recorte pequeño por cada toma. Si revocas la autorización, el código se borra en el momento y el recorte también (si el almacenamiento falla, en el siguiente barrido diario)',
-    action: 'Se borra',
-    days: RETENTION_DAYS.faceInactive,
-    from: 'sin actividad registrada en el sistema',
-  },
-  {
-    key: 'faceConsentEvidence',
-    data: 'Constancia de tu autorización de rostro',
-    detail:
-      'Si la revocas, queda marcada como revocada, con su fecha, la versión del texto aceptado, tu edad registrada y el motivo. La dirección IP y el navegador desde los que la diste se conservan mientras la autorización siga vigente y hasta el plazo indicado después de revocarla',
-    action: 'Se borran la dirección IP y el navegador; si pides borrar tus datos, se borran de inmediato',
-    days: RETENTION_DAYS.faceConsentEvidence,
-    from: 'desde que la revocas (dirección IP y navegador)',
-  },
-  {
-    key: 'faceComparison',
-    data: 'Resultado de la comparación de rostros',
-    detail:
-      'Solo en las cámaras donde el condominio activa la comparación. Si el sistema identificó a una persona registrada: a quién (y, si un administrador lo revisó, a quién confirmó), números de parecido, la cámara y la hora. De quien no está registrado: solo que no hubo identificación, el motivo y un número de parecido, sin nombre ni vínculo con ninguna persona',
-    action: 'Se borra, junto con la foto del paso. Si revocas tu autorización, se borran de inmediato los resultados asociados a ti',
-    days: RETENTION_DAYS.faceComparison,
-    from: 'desde el paso',
-  },
-  {
-    key: 'audio',
-    data: 'Audio de las llamadas',
-    detail: 'Tu voz en el citófono o el kiosko',
-    action: 'Se procesa en tiempo real y no se guarda',
-    days: null,
-    from: 'nunca se almacena',
-  },
-]
 
 /**
  * Qué entrega "Descargar mis datos" (`GET /auth/me/data-export`, P7.R). Lo
@@ -272,54 +138,6 @@ export const THIRD_PARTY_FONT_PROVIDERS: readonly { name: string; hosts: readonl
   },
 ]
 
-/** Columna "Plazo" de la tabla: los días, o el texto propio de la fila cuando no hay un número. */
-export function describeRetentionPeriod(rule: Pick<RetentionRule, 'days' | 'periodLabel'>): string {
-  return rule.periodLabel ?? formatRetention(rule.days)
-}
-
-/** "30 días" / "No se guarda". */
-export function formatRetention(days: number | null): string {
-  if (days === null) {
-    return 'No se guarda'
-  }
-  return days === 1 ? '1 día' : `${days} días`
-}
-
-/** Las 13 secciones del §5.3, en orden: índice, anclas y numeración. */
-export const PRIVACY_POLICY_SECTIONS = [
-  { id: 'responsable', title: 'Responsable y contacto' },
-  { id: 'datos', title: 'Datos que tratamos' },
-  { id: 'finalidades', title: 'Para qué los usamos y con qué base legal' },
-  { id: 'encargados', title: 'Proveedores que tratan datos por encargo' },
-  { id: 'transferencias', title: 'Transferencias internacionales' },
-  { id: 'conservacion', title: 'Cuánto tiempo conservamos los datos' },
-  { id: 'seguridad', title: 'Medidas de seguridad' },
-  { id: 'derechos', title: 'Tus derechos y cómo ejercerlos' },
-  { id: 'reclamo', title: 'Reclamo ante la Agencia' },
-  { id: 'fuentes', title: 'De dónde obtenemos los datos' },
-  { id: 'decisiones', title: 'Decisiones automatizadas' },
-  { id: 'biometria', title: 'Reconocimiento facial solo con tu autorización' },
-  { id: 'version', title: 'Versión y cambios' },
-] as const
-
-export type PrivacySectionId = (typeof PRIVACY_POLICY_SECTIONS)[number]['id']
-
-export interface PrivacySection {
-  id: PrivacySectionId
-  title: string
-  /** "01" … "13". */
-  number: string
-}
-
-export function getPrivacySection(id: PrivacySectionId): PrivacySection {
-  const index = PRIVACY_POLICY_SECTIONS.findIndex((section) => section.id === id)
-  return {
-    id,
-    title: PRIVACY_POLICY_SECTIONS[index].title,
-    number: String(index + 1).padStart(2, '0'),
-  }
-}
-
 // --- Responsable del tratamiento (configurable por env) ---
 
 export const DEFAULT_PRIVACY_CONTROLLER_NAME = 'La administración del condominio'
@@ -333,7 +151,11 @@ export interface PrivacyController {
   contactEmail: string | null
 }
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+/**
+ * Correo estricto: sin espacios ni los caracteres que en un `mailto:` abren parámetros u otros destinatarios
+ * (`? & # % / , ; < > " '` y `\`), de modo que `x@y.cl?bcc=a@b.cl` no es un correo.
+ */
+const EMAIL_PATTERN = /^[^\s@?&#%/\\,;<>"']+@[^\s@?&#%/\\,;<>"']+\.[^\s@?&#%/\\,;<>"']+$/
 
 function readEnvString(value: unknown): string | null {
   if (typeof value !== 'string') {
@@ -344,28 +166,36 @@ function readEnvString(value: unknown): string | null {
 }
 
 /**
+ * Lo que `VITE_PRIVACY_CONTROLLER_NAME` / `VITE_PRIVACY_CONTACT_EMAIL` traen de verdad: `null` si faltan (o el
+ * correo no lo es). Los textos legales lo usan para saber si hay un dato configurado o hay que mostrar "por completar".
+ */
+export function getConfiguredPrivacyController(env: Record<string, unknown> = import.meta.env): {
+  name: string | null
+  contactEmail: string | null
+} {
+  const email = readEnvString(env.VITE_PRIVACY_CONTACT_EMAIL)
+  return {
+    name: readEnvString(env.VITE_PRIVACY_CONTROLLER_NAME),
+    contactEmail: email !== null && EMAIL_PATTERN.test(email) ? email : null,
+  }
+}
+
+/**
  * Responsable (la administración del condominio) y su correo de contacto,
  * desde `VITE_PRIVACY_CONTROLLER_NAME` / `VITE_PRIVACY_CONTACT_EMAIL`. Se lee
  * en cada llamada (no al cargar el módulo) para que un cambio de env aplique.
  */
 export function getPrivacyController(env: Record<string, unknown> = import.meta.env): PrivacyController {
-  const email = readEnvString(env.VITE_PRIVACY_CONTACT_EMAIL)
+  const configured = getConfiguredPrivacyController(env)
   return {
-    name: readEnvString(env.VITE_PRIVACY_CONTROLLER_NAME) ?? DEFAULT_PRIVACY_CONTROLLER_NAME,
-    contactEmail: email !== null && EMAIL_PATTERN.test(email) ? email : null,
+    name: configured.name ?? DEFAULT_PRIVACY_CONTROLLER_NAME,
+    contactEmail: configured.contactEmail,
   }
 }
 
-// --- Kiosko: aviso previo al micrófono (§5.2) ---
-
-/** El texto del §5.2, por oraciones (el kiosko las muestra con un ícono cada una). */
-export const KIOSK_PRIVACY_NOTICE_PARTS = [
-  'Vas a hablar con Sofía, una asistente de inteligencia artificial.',
-  'Para gestionar tu visita, tu voz se procesa en tiempo real con un proveedor de IA (OpenAI, EE.UU.).',
-  `Registramos tu nombre, RUT, teléfono, patente y motivo, que se conservan ${RETENTION_DAYS.visits} días.`,
-] as const
-
-export const KIOSK_PRIVACY_NOTICE = KIOSK_PRIVACY_NOTICE_PARTS.join(' ')
+export function isEmailAddress(value: string): boolean {
+  return EMAIL_PATTERN.test(value)
+}
 
 /** URL absoluta de la política, para el QR del kiosko. */
 export function getPrivacyPolicyUrl(origin: string = window.location.origin): string {

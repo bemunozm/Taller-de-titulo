@@ -15,7 +15,7 @@ import {
 import { KIOSK_SCREENSAVER_AFTER_MS } from '@/components/concierge/KioskScreensaver'
 import { KIOSK_PING_FAILURES_BEFORE_DOWN, KIOSK_PING_INTERVAL_MS, KIOSK_PING_RECHECK_MS, KIOSK_PING_RECOVERY_MS } from '@/hooks/kiosk/useKioskConnectivity'
 import { KIOSK_QR_RESULT_MS, KIOSK_QR_SCAN_TIMEOUT_MS } from '@/hooks/kiosk/useKioskQrRedeem'
-import { KIOSK_PRIVACY_NOTICE, KIOSK_PRIVACY_NOTICE_PARTS } from '@/helpers/privacyPolicy'
+import { getKioskPrivacyNotice, getKioskPrivacyNoticeParts } from '@/helpers/kioskPrivacyNotice'
 import {
   RESIDENT_APPROVAL_PROCESSING_LIMIT_MS,
   RESIDENT_RESPONSE_MAX_WAIT_MS,
@@ -386,12 +386,19 @@ describe('DigitalConciergeView: aviso de privacidad antes del micrófono (Ley 21
     await flush()
 
     const notice = screen.getByRole('region', { name: 'Antes de hablar con Sofía' })
-    for (const part of KIOSK_PRIVACY_NOTICE_PARTS) {
+    // Texto propuesto de 06-avisos-y-carteles.md §C.1: asistente de IA, voz en tiempo real sin guardar audio, datos y plazo, responsable.
+    const parts = getKioskPrivacyNoticeParts()
+    expect(parts).toHaveLength(4)
+    for (const part of parts) {
       expect(notice).toHaveTextContent(part)
     }
-    expect(notice).toHaveTextContent('OpenAI, EE.UU.')
+    expect(notice).toHaveTextContent('asistente de inteligencia artificial, no una persona')
+    expect(notice).toHaveTextContent('OpenAI')
+    expect(notice).toHaveTextContent('El audio no se guarda')
     expect(notice).toHaveTextContent('90 días')
-    expect(notice).toHaveAccessibleDescription(KIOSK_PRIVACY_NOTICE)
+    expect(notice).toHaveTextContent('Responsable:')
+    expect(within(notice).getAllByRole('listitem')).toHaveLength(4)
+    expect(notice).toHaveAccessibleDescription(getKioskPrivacyNotice())
     // QR con la URL absoluta de la política + URL corta legible.
     expect(within(notice).getByRole('img', { name: 'Código QR del aviso de privacidad' })).toBeInTheDocument()
     expect(notice).toHaveTextContent(`${window.location.host}/privacy-policy`)
@@ -486,6 +493,8 @@ describe('DigitalConciergeView: aviso de privacidad antes del micrófono (Ley 21
   })
 
   it('"Ver aviso de privacidad" abre la política dentro del kiosko, sin enlaces que saquen de la pantalla', async () => {
+    // El texto carga bajo demanda (import dinámico): se precarga para que, con timers falsos, resuelva con microtareas.
+    await import('@/components/privacy/PrivacyPolicyEmbedded')
     mockBackend()
     render(<DigitalConciergeView />)
 
@@ -494,8 +503,11 @@ describe('DigitalConciergeView: aviso de privacidad antes del micrófono (Ley 21
     await flush()
 
     const dialog = screen.getByRole('dialog', { name: 'Aviso de privacidad' })
-    expect(within(dialog).getByRole('heading', { name: 'Proveedores que tratan datos por encargo' })).toBeInTheDocument()
+    // El texto es el mismo .md de la página pública (carga bajo demanda), con los encabezados un nivel más abajo.
+    expect(within(dialog).getByRole('heading', { level: 3, name: /Destinatarios y encargados/ })).toBeInTheDocument()
+    expect(within(dialog).queryByRole('heading', { level: 1 })).not.toBeInTheDocument()
     expect(dialog).toHaveTextContent('OpenAI')
+    expect(dialog).not.toHaveTextContent('Nota para revisión legal')
     expect(within(dialog).queryAllByRole('link')).toHaveLength(0)
 
     // Con la política abierta, Escape cierra el diálogo y no cancela la llamada.

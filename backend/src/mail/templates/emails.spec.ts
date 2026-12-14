@@ -525,4 +525,111 @@ describe('plantillas de correo (una sola plantilla para todos)', () => {
       expect(formatMailDateTime(new Date('nope'))).toBe('fecha no disponible');
     });
   });
+
+  describe('pie legal (docs legales 06 §E)', () => {
+    const POLICY_URL = 'https://vigilia.example/privacy-policy';
+    const emails = buildPreviewEmails();
+
+    it.each(emails.map((entry) => [entry.name, entry] as const))(
+      '%s: enlaza la política de privacidad en HTML y texto, antes del aviso de seguridad',
+      (_name, { email }) => {
+        expect(email.html).toContain(`href="${POLICY_URL}"`);
+        expect(email.html).toContain('Cómo tratamos tus datos:');
+        expect(email.text).toContain(`Cómo tratamos tus datos: ${POLICY_URL}`);
+        expect(email.text.indexOf('Cómo tratamos tus datos')).toBeLessThan(
+          email.text.indexOf('Nadie de Vigilia te pedirá'),
+        );
+        expect(email.html.indexOf('Cómo tratamos tus datos')).toBeLessThan(
+          email.html.indexOf('Nadie de Vigilia te pedirá'),
+        );
+      },
+    );
+
+    it('la base con ruta y barra final no duplica barras', () => {
+      const email = buildPasswordResetEmail(
+        { name: 'Ana', url: 'https://api.test/x', ttlHours: 1 },
+        { frontendUrl: 'https://vigilia.example/app/' },
+      );
+      expect(email.text).toContain(
+        'Cómo tratamos tus datos: https://vigilia.example/app/privacy-policy',
+      );
+    });
+
+    it('sin URL pública válida el correo sale igual, sin la línea ni enlace roto', () => {
+      for (const frontendUrl of ['', 'javascript:alert(1)', 'no es url']) {
+        const email = buildPasswordResetEmail(
+          { name: 'Ana', url: 'https://api.test/x', ttlHours: 1 },
+          { frontendUrl },
+        );
+        expect(email.html).not.toContain('Cómo tratamos tus datos');
+        expect(email.text).not.toContain('Cómo tratamos tus datos');
+        expect(email.text).toContain('Nadie de Vigilia te pedirá');
+      }
+    });
+
+    it('QR de visita: fuente de los datos, finalidad, plazo de 90 días, cámaras y derechos', () => {
+      const email = buildVisitorQrEmail(
+        {
+          visitorName: 'Ana',
+          condominiumName: 'San Lorenzo',
+          visitId: 'v1',
+          qrBase64: 'AAAA',
+          shortCode: null,
+        },
+        ctx,
+      );
+      for (const part of [email.html, email.text]) {
+        expect(part).toContain(
+          'diste tus datos en el acceso de San Lorenzo para registrar tu visita en Vigilia y un residente la autorizó',
+        );
+        expect(part).toContain('la comunidad de San Lorenzo, como responsable');
+        expect(part).toContain('solo para gestionar tu ingreso');
+        expect(part).toContain(
+          'se anonimizan 90 días después de terminada la visita',
+        );
+        expect(part).toContain(
+          'las cámaras captan tu imagen y la patente de tu vehículo',
+        );
+        expect(part).toContain(
+          'derechos de acceso, rectificación, supresión u oposición',
+        );
+      }
+    });
+
+    it('QR de visita: el plazo sale del parámetro y el aviso escapa lo que escribió otra persona', () => {
+      const email = buildVisitorQrEmail(
+        {
+          visitorName: 'Ana',
+          condominiumName: MALICIOUS,
+          visitId: 'v1',
+          qrBase64: 'AAAA',
+          shortCode: null,
+          retentionDays: 30,
+        },
+        ctx,
+      );
+      expect(email.html).toContain('se anonimizan 30 días');
+      expect(email.html).not.toContain(MALICIOUS);
+      expect(email.html).not.toContain('<img src=x');
+    });
+
+    it('activación: quién creó la cuenta, responsable y política/condiciones', () => {
+      const email = buildActivationEmail(
+        { name: 'Ana', url: 'https://api.test/x', ttlHours: 168 },
+        ctx,
+      );
+      for (const part of [email.html, email.text]) {
+        expect(part).toContain(
+          'la administración del condominio creó tu cuenta',
+        );
+        expect(part).toContain(
+          'el titular de tu hogar pidió sumarte y la administración lo aprobó',
+        );
+        expect(part).toContain('la comunidad del condominio como responsable');
+        expect(part).toContain(
+          'la política de privacidad y las condiciones de uso',
+        );
+      }
+    });
+  });
 });

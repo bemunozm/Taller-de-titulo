@@ -79,7 +79,7 @@ describe('elegibilidad y declaración de mayoría de edad', () => {
     const state = makeBiometricState()
     expect(buildConsentPayload(state)).toBeNull()
     expect(buildConsentPayload(state, { adultDeclared: false })).toBeNull()
-    expect(buildConsentPayload(state, { adultDeclared: true })).toEqual({ textVersion: '1.1', adultDeclared: true })
+    expect(buildConsentPayload(state, { adultDeclared: true })).toEqual({ textVersion: '2.0', adultDeclared: true })
     // También si el servidor (o una cuenta con edad registrada) no marcó adultDeclarationRequired.
     expect(buildConsentPayload(makeBiometricState({ adultDeclarationRequired: false }))).toBeNull()
   })

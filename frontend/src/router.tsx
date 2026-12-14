@@ -42,9 +42,9 @@ import { NotificationDevicesView } from "./views/NotificationDevicesView";
 import { PwaRuntime } from "./components/pwa/PwaRuntime";
 import { UnitsView } from "./views/UnitsView";
 import CamerasView from "./views/CamerasView";
-import { PrivacyPolicyView } from "./views/PrivacyPolicyView";
+import { LegalDocumentRoute, LegalIndexRoute } from "./views/LegalRoutes";
 import { MoreView } from "./views/MoreView";
-import { PRIVACY_POLICY_ROUTE } from "@/helpers/privacyPolicy";
+import { LEGAL_DOCUMENT_ROUTES, LEGAL_INDEX_ROUTE, type LegalDocumentSlug } from "@/legal/legalVersions";
 import { HomeRedirect } from "@/components/auth/HomeRedirect";
 import { RedirectIfSignedIn } from "@/components/auth/RedirectIfSignedIn";
 import { OnboardingGate } from "@/components/auth/OnboardingGate";
@@ -62,10 +62,13 @@ export default function Router() {
         <Route path="/login" element={<Navigate to={LOGIN_PATH} replace />} />
 
         {/*
-          Política de privacidad: PÚBLICA (art. 14 ter, Ley 21.719). Va fuera
-          de StackedLayout, que redirige al login sin sesión.
+          Política de privacidad, términos y demás documentos legales: PÚBLICOS (art. 14 ter, Ley 21.719). Van
+          fuera de StackedLayout, que redirige al login sin sesión. La política conserva /privacy-policy.
         */}
-        <Route path={PRIVACY_POLICY_ROUTE} element={<PrivacyPolicyView />} />
+        <Route path={LEGAL_INDEX_ROUTE} element={<LegalIndexRoute />} />
+        {(Object.entries(LEGAL_DOCUMENT_ROUTES) as [LegalDocumentSlug, string][]).map(([slug, path]) => (
+          <Route key={slug} path={path} element={<LegalDocumentRoute slug={slug} />} />
+        ))}
 
         {/*
           Configuración guiada del residente: pantalla propia, sin el shell de navegación (que invita a

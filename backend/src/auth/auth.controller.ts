@@ -273,6 +273,7 @@ export class AuthController {
 
   @Post('onboarding/accept-privacy')
   @HttpCode(HttpStatus.OK)
+  @RateLimit('auth-onboarding')
   @UseGuards(AuthGuard)
   @ApiBearerAuth('JWT-auth')
   @Auditable({
@@ -285,7 +286,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Aceptar la política de privacidad (onboarding)',
     description:
-      'Guarda la versión y la fecha de aceptación del usuario de la sesión. SOLO acepta la versión vigente de la política (la misma que GET /auth/user entrega como currentPrivacyPolicyVersion): cualquier otra responde 400. Idempotente: repetir la misma versión devuelve la fecha original. La auditoría (módulo PRIVACY) guarda la versión aceptada, la IP y el user-agent.',
+      'Guarda las versiones y fechas de aceptación de la política de privacidad Y de los términos de uso del usuario de la sesión (ambas son obligatorias en el cuerpo). SOLO acepta las versiones vigentes (las que GET /auth/user entrega como currentPrivacyPolicyVersion y currentTermsVersion): cualquier otra responde 400. Idempotente por par: repetir una versión ya aceptada devuelve su fecha original; si solo cambió una, solo esa se actualiza. La auditoría (módulo PRIVACY) guarda ambas versiones, la IP y el user-agent.',
   })
   @ApiBody({ type: AcceptPrivacyDto })
   @ApiResponse({
@@ -294,13 +295,16 @@ export class AuthController {
     schema: {
       type: 'object',
       properties: {
-        version: { type: 'string', example: '1.0' },
+        version: { type: 'string', example: '6.0' },
         acceptedAt: { type: 'string', format: 'date-time' },
+        termsVersion: { type: 'string', example: '1.0' },
+        termsAcceptedAt: { type: 'string', format: 'date-time' },
       },
     },
   })
   @ApiBadRequestResponse({
-    description: 'Versión con formato inválido o distinta de la vigente',
+    description:
+      'Versión de la política o de los términos con formato inválido, ausente o distinta de la vigente',
   })
   acceptPrivacy(
     @Body() dto: AcceptPrivacyDto,
@@ -308,7 +312,11 @@ export class AuthController {
   ) {
     // La entidad auditada es la propia cuenta (la ruta no lleva `:id`).
     req.auditEntityId = req.user.id;
-    return this.authService.acceptPrivacyPolicy(req.user.id, dto.version);
+    return this.authService.acceptPrivacyPolicy(
+      req.user.id,
+      dto.version,
+      dto.termsVersion,
+    );
   }
 
   @Post('onboarding/complete')

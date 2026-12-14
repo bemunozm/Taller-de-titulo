@@ -48,6 +48,8 @@ describe('User: familyId e isHouseholdHead', () => {
     user.onboardingCompletedAt = null;
     user.privacyPolicyAcceptedVersion = '1.0';
     user.privacyPolicyAcceptedAt = new Date('2026-12-01T00:00:00.000Z');
+    user.termsAcceptedVersion = '1.0';
+    user.termsAcceptedAt = new Date('2026-12-02T00:00:00.000Z');
 
     const json = JSON.parse(JSON.stringify(user)) as Record<string, unknown>;
 
@@ -55,12 +57,14 @@ describe('User: familyId e isHouseholdHead', () => {
       onboardingCompletedAt: null,
       privacyPolicyAcceptedVersion: '1.0',
       privacyPolicyAcceptedAt: '2026-12-01T00:00:00.000Z',
+      termsAcceptedVersion: '1.0',
+      termsAcceptedAt: '2026-12-02T00:00:00.000Z',
       isHouseholdHead: true,
       familyId: 'f1',
     });
   });
 
-  it('los tres campos del onboarding salen SIEMPRE, con null explícito aunque la entidad no los traiga', () => {
+  it('los campos del onboarding, política y términos salen SIEMPRE, con null explícito aunque la entidad no los traiga', () => {
     const json = JSON.parse(JSON.stringify(userWith(null))) as Record<
       string,
       unknown
@@ -69,6 +73,8 @@ describe('User: familyId e isHouseholdHead', () => {
     expect(json.onboardingCompletedAt).toBeNull();
     expect(json.privacyPolicyAcceptedVersion).toBeNull();
     expect(json.privacyPolicyAcceptedAt).toBeNull();
+    expect(json.termsAcceptedVersion).toBeNull();
+    expect(json.termsAcceptedAt).toBeNull();
     expect('onboardingCompletedAt' in json).toBe(true);
   });
 });

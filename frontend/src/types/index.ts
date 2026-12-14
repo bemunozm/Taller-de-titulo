@@ -132,6 +132,10 @@ export const userSchema = z.object({
     privacyPolicyAcceptedAt: z.string().nullable().optional().catch(undefined),
     /** La versión de la política que el servidor acepta hoy (`GET /auth/user`): es la que se acepta en el onboarding. */
     currentPrivacyPolicyVersion: z.string().optional().catch(undefined),
+    /** Términos de uso: lo que aceptó la persona y la versión vigente según el servidor (`GET /auth/user`). */
+    termsAcceptedVersion: z.string().nullable().optional().catch(undefined),
+    termsAcceptedAt: z.string().nullable().optional().catch(undefined),
+    currentTermsVersion: z.string().optional().catch(undefined),
     /** Titular del hogar: la persona que puede invitar a los demás miembros de su familia. */
     isHouseholdHead: z.boolean().optional().catch(undefined),
     familyId: z.string().nullable().optional().catch(undefined),

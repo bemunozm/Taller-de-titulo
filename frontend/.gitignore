@@ -30,3 +30,6 @@ dist-ssr
 .env
 .env.local
 .env.*.local
+
+# playwright-cli (QA en navegador)
+.playwright-cli/

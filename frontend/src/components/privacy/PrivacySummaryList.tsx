@@ -1,6 +1,6 @@
 import { CheckBadgeIcon, DocumentTextIcon, KeyIcon, ShieldCheckIcon, UsersIcon } from '@heroicons/react/24/outline'
 import type { ComponentType, SVGProps } from 'react'
-import { RETENTION_DAYS } from '@/helpers/privacyPolicy'
+import { RETENTION_DAYS, RIGHTS_RESPONSE_DAYS } from '@/helpers/privacyPolicy'
 
 interface PrivacySummaryItem {
   title: string
@@ -9,34 +9,35 @@ interface PrivacySummaryItem {
 }
 
 /**
- * Resumen de la política en cuatro bloques más los derechos. Es la fuente única de esos textos: la usan el paso
- * "Privacidad" del asistente y la pantalla de primera aceptación (`PolicyUpdateView`).
+ * Resumen de la política (el "Resumen en 1 minuto" de `01-politica-de-privacidad.md`) en cinco bloques. Es la
+ * fuente única de esos textos en la aplicación: la usan el paso "Privacidad" del asistente y la pantalla de
+ * primera aceptación (`PolicyUpdateView`). Los plazos salen de las constantes del backend.
  */
 const PRIVACY_SUMMARY_ITEMS: ReadonlyArray<PrivacySummaryItem> = [
   {
     icon: DocumentTextIcon,
     title: 'Qué datos usamos',
-    body: `Tu nombre, RUT, correo y teléfono; las patentes de tus vehículos; las visitas que registras; y las imágenes de las cámaras del acceso, que se borran a los ${RETENTION_DAYS.images} días.`,
+    body: `Tu identificación y contacto, tu unidad y tus vehículos, las visitas, las imágenes de las cámaras del acceso, las patentes y la conversación con la asistente de voz. Las imágenes se borran a los ${RETENTION_DAYS.images} días.`,
   },
   {
     icon: CheckBadgeIcon,
     title: 'Para qué los usamos',
-    body: 'Para abrir el portón a quien corresponde, avisarte cuando llega una visita y cuidar la seguridad del condominio. No los usamos para publicidad ni para fines distintos de los que describe la política.',
+    body: 'Para administrar el condominio, controlar el acceso y cuidar la seguridad. No se venden datos, no se usan para publicidad y no se usan para entrenar sistemas de inteligencia artificial sin tu autorización.',
   },
   {
     icon: UsersIcon,
-    title: 'Quiénes más los procesan',
-    body: 'Algunos datos los procesan proveedores que nos prestan servicio: almacenamiento de imágenes, correo, alojamiento y OpenAI (voz y análisis de imágenes). Algunos están fuera de Chile. La política los detalla uno por uno.',
+    title: 'Quién decide y quién los procesa',
+    body: 'La comunidad de copropietarios, representada por su administración, decide sobre tus datos. Un operador mantiene la plataforma por encargo suyo, con proveedores como OpenAI (voz y análisis de imágenes), de correo y de almacenamiento; algunos están fuera de Chile (Alemania y Estados Unidos). La política los detalla uno por uno.',
   },
   {
     icon: ShieldCheckIcon,
     title: 'Reconocimiento de tu rostro',
-    body: 'El registro de tu rostro es opcional y se autoriza aparte. Donde el condominio activa la comparación en el acceso, solo la administración ve el resultado y no abre nada. No usamos tu voz para identificarte.',
+    body: 'Solo se registra si tú lo autorizas aparte; es opcional y para mayores de 18 años. Donde el condominio activa la comparación en el acceso, el sistema procesa el rostro de todas las personas que cruzan, pero a quien no se registró no se le guarda el código del rostro. No usamos tu voz para identificarte.',
   },
   {
     icon: KeyIcon,
     title: 'Tus derechos',
-    body: 'En Mi perfil, en “Privacidad y mis datos”, puedes descargar tus datos y escribir a la administración para pedir verlos, corregirlos o borrarlos.',
+    body: `Acceso, rectificación, supresión, oposición, portabilidad y más. Ejercerlos es gratis y la respuesta llega en ${RIGHTS_RESPONSE_DAYS} días corridos. En Mi perfil, en “Privacidad y mis datos”, puedes descargar tus datos y escribir a la administración.`,
   },
 ]
 

@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite'
 import { fileURLToPath } from 'url'
 import type { Plugin } from 'vite'
 import { neutralizeMediapipeTelemetryPlugin } from './build/neutralizeMediapipeTelemetry'
+import { legalPartiesWarningPlugin, stripLegalNotesPlugin } from './build/legalDocuments'
 
 /**
  * Identifica cada build: define `__APP_VERSION__` en el bundle y emite `version.json` con el mismo id.
@@ -24,7 +25,7 @@ function appVersionPlugin(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), tailwindcss(), appVersionPlugin(), neutralizeMediapipeTelemetryPlugin()],
+  plugins: [stripLegalNotesPlugin(), react(), tailwindcss(), appVersionPlugin(), neutralizeMediapipeTelemetryPlugin(), legalPartiesWarningPlugin()],
   resolve: {
         alias: {
           // Se define un alias para el directorio src

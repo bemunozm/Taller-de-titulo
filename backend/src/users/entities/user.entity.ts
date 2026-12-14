@@ -36,6 +36,9 @@ import {
 /** Largo de la columna y tope del DTO de `accept-privacy`. */
 export const USER_PRIVACY_POLICY_VERSION_MAX_LENGTH = 10;
 
+/** Largo de la columna `termsAcceptedVersion` y tope de `termsVersion` del DTO. */
+export const USER_TERMS_VERSION_MAX_LENGTH = 10;
+
 @Entity({ name: 'user' })
 export class User {
   @PrimaryGeneratedColumn('uuid')
@@ -186,6 +189,18 @@ export class User {
   @Column({ type: 'timestamptz', nullable: true })
   privacyPolicyAcceptedAt: Date | null;
 
+  /** Versión de los términos y condiciones de uso que aceptó (junto con la política). */
+  @Column({
+    type: 'varchar',
+    length: USER_TERMS_VERSION_MAX_LENGTH,
+    nullable: true,
+  })
+  termsAcceptedVersion: string | null;
+
+  /** Cuándo aceptó esa versión de los términos de uso. */
+  @Column({ type: 'timestamptz', nullable: true })
+  termsAcceptedAt: Date | null;
+
   @ManyToMany(() => Role, (role) => role.users, { eager: true })
   @JoinTable()
   roles: Role[];
@@ -220,6 +235,8 @@ export class User {
       onboardingCompletedAt: this.onboardingCompletedAt ?? null,
       privacyPolicyAcceptedVersion: this.privacyPolicyAcceptedVersion ?? null,
       privacyPolicyAcceptedAt: this.privacyPolicyAcceptedAt ?? null,
+      termsAcceptedVersion: this.termsAcceptedVersion ?? null,
+      termsAcceptedAt: this.termsAcceptedAt ?? null,
       hasProfilePicture:
         typeof profilePictureKey === 'string' && profilePictureKey.length > 0,
       // Solo con los campos de los que se deriva cargados (una entidad

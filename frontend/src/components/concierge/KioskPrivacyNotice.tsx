@@ -3,16 +3,13 @@ import { QRCodeSVG } from 'qrcode.react'
 import { ClockIcon, MicrophoneIcon, ShieldCheckIcon, SparklesIcon } from '@heroicons/react/24/outline'
 import { Button } from '@/components/ui/Button'
 import { PrivacyPolicyDialog } from '@/components/privacy/PrivacyPolicyDialog'
-import {
-  KIOSK_PRIVACY_NOTICE_PARTS,
-  getPrivacyPolicyDisplayUrl,
-  getPrivacyPolicyUrl,
-} from '@/helpers/privacyPolicy'
+import { getKioskPrivacyNoticeParts } from '@/helpers/kioskPrivacyNotice'
+import { getPrivacyPolicyDisplayUrl, getPrivacyPolicyUrl } from '@/helpers/privacyPolicy'
 
 type Icon = ComponentType<SVGProps<SVGSVGElement>>
 
-/** Un ícono por oración del aviso (§5.2), en el mismo orden. */
-const NOTICE_ICONS: readonly [Icon, Icon, Icon] = [SparklesIcon, MicrophoneIcon, ClockIcon]
+/** Un ícono por oración del aviso (`06-avisos-y-carteles.md` §C.1), en el mismo orden: asistente IA, voz, datos y plazo, responsable. */
+const NOTICE_ICONS: readonly [Icon, Icon, Icon, Icon] = [SparklesIcon, MicrophoneIcon, ClockIcon, ShieldCheckIcon]
 
 interface KioskPrivacyNoticeProps {
   /** Casa o departamento que marcó el visitante. */
@@ -34,6 +31,7 @@ export function KioskPrivacyNotice({ houseNumber, isStarting, onContinue, onCanc
   const headingRef = useRef<HTMLHeadingElement>(null)
   const [isPolicyOpen, setIsPolicyOpen] = useState(false)
 
+  const noticeParts = getKioskPrivacyNoticeParts()
   const policyUrl = getPrivacyPolicyUrl()
   const displayUrl = getPrivacyPolicyDisplayUrl()
 
@@ -83,7 +81,7 @@ export function KioskPrivacyNotice({ houseNumber, isStarting, onContinue, onCanc
       {/* Aviso (§5.2) */}
       <div className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
         <ul id={descriptionId} role="list" className="space-y-4">
-          {KIOSK_PRIVACY_NOTICE_PARTS.map((part, position) => {
+          {noticeParts.map((part, position) => {
             const PartIcon = NOTICE_ICONS[position]
             return (
               <li key={part} className="flex gap-4">

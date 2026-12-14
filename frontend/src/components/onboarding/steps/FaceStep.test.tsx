@@ -81,7 +81,7 @@ describe('FaceStep: explicación y autorización', () => {
     await user.click(await screen.findByRole('button', { name: 'Ver la autorización' }))
     await user.click(screen.getByRole('checkbox', { name: 'Declaro que soy mayor de 18 años' }))
     await user.click(screen.getByRole('checkbox', { name: 'He leído y autorizo el registro de mi rostro' }))
-    api.getBiometricState.mockResolvedValue(makeBiometricState({ consentTextVersion: '2.0', consentText: 'Texto nuevo de la autorización' }))
+    api.getBiometricState.mockResolvedValue(makeBiometricState({ consentTextVersion: '3.0', consentText: 'Texto nuevo de la autorización' }))
     await user.click(screen.getByRole('button', { name: 'Autorizar y continuar' }))
 
     expect(await screen.findByText('Texto nuevo de la autorización')).toBeInTheDocument()
@@ -109,7 +109,7 @@ describe('FaceStep: explicación y autorización', () => {
     expect(authorize).toBeEnabled()
 
     await user.click(authorize)
-    expect(api.grantBiometricConsent).toHaveBeenCalledWith({ textVersion: '1.1', adultDeclared: true })
+    expect(api.grantBiometricConsent).toHaveBeenCalledWith({ textVersion: '2.0', adultDeclared: true })
     // Con la autorización vigente pasa a la captura, con la cámara apagada.
     expect(await heading('Toma tus fotos')).toBeInTheDocument()
     expect(fake.start).not.toHaveBeenCalled()

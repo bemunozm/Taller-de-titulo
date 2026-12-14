@@ -28,6 +28,9 @@ interface HomePathUser {
   privacyPolicyAcceptedVersion?: string | null
   /** Versión vigente según el servidor; si falta (respuesta vieja o incompleta) no se bloquea a nadie. */
   currentPrivacyPolicyVersion?: string
+  /** Lo mismo para los términos de uso (`null`: nunca los aceptó; `undefined`: el servidor no lo informó). */
+  termsAcceptedVersion?: string | null
+  currentTermsVersion?: string
 }
 
 /** Destino natural según los permisos, sin considerar el onboarding. */
@@ -57,17 +60,22 @@ export function needsOnboarding(user: HomePathUser | null | undefined): boolean 
 }
 
 /**
- * ¿Hay que pedirle que acepte la política vigente antes de seguir? Sí si la versión que aceptó es distinta de la
- * vigente (o nunca aceptó), salvo que le falte el asistente: el residente que aún lo debe hacer acepta la política en
+ * ¿Hay que pedirle que acepte la política y los términos vigentes antes de seguir? Sí si la versión que aceptó de
+ * cualquiera de los dos es distinta de la vigente (o nunca aceptó), salvo que le falte el asistente: el residente que aún lo debe hacer acepta la política en
  * su paso "Privacidad". Si el servidor no informa la versión vigente o la aceptada (respuesta vieja o incompleta)
  * no se bloquea: ante la duda, la persona sigue.
  */
 export function needsPolicyAcceptance(user: HomePathUser | null | undefined): boolean {
   if (!user) return false
-  const current = user.currentPrivacyPolicyVersion
-  if (!current || user.privacyPolicyAcceptedVersion === undefined) return false
   if (needsOnboarding(user)) return false
-  return user.privacyPolicyAcceptedVersion !== current
+  return isOutdated(user.privacyPolicyAcceptedVersion, user.currentPrivacyPolicyVersion) ||
+    isOutdated(user.termsAcceptedVersion, user.currentTermsVersion)
+}
+
+/** Con la versión vigente o la aceptada sin informar (respuesta vieja o incompleta), no se bloquea: ante la duda, sigue. */
+function isOutdated(accepted: string | null | undefined, current: string | undefined): boolean {
+  if (!current || accepted === undefined) return false
+  return accepted !== current
 }
 
 /** `/policy-update` puede estar pendiente para cualquiera; qué hace la app con eso depende del tipo de cuenta. */

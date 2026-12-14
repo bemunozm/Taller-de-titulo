@@ -172,6 +172,7 @@ services:
         VITE_WS_URL: ${PUBLIC_URL:-https://vigilia.evonova.cl}
         VITE_PRIVACY_CONTROLLER_NAME: ${VITE_PRIVACY_CONTROLLER_NAME:-}
         VITE_PRIVACY_CONTACT_EMAIL: ${VITE_PRIVACY_CONTACT_EMAIL:-}
+        VITE_LEGAL_PARTIES: ${VITE_LEGAL_PARTIES:-}
     image: vigilia-frontend:local
     restart: unless-stopped
     mem_limit: 64m

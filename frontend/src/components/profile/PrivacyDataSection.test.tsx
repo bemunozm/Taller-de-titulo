@@ -150,7 +150,7 @@ describe('PrivacyDataSection: "Descargar mis datos"', () => {
 
     expect(screen.getByRole('link', { name: 'Leer la política de privacidad' })).toHaveAttribute(
       'href',
-      '/privacy-policy#derechos',
+      '/privacy-policy#tus-derechos-y-como-ejercerlos',
     )
     expect(screen.getByRole('link', { name: 'Escribir a la administración' })).toHaveAttribute(
       'href',

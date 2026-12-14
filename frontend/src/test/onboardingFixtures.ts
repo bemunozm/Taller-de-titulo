@@ -1,4 +1,5 @@
 import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
+import { TERMS_VERSION } from '@/legal/legalVersions'
 import type { Household, HouseholdInvitation, HouseholdMember } from '@/types/household'
 import type { User } from '@/types/index'
 import type { AdminInvitation } from '@/types/householdInvitations'
@@ -24,6 +25,9 @@ export function makeSessionUser(overrides: Partial<User> = {}): User {
     onboardingCompletedAt: null,
     privacyPolicyAcceptedVersion: null,
     privacyPolicyAcceptedAt: null,
+    termsAcceptedVersion: null,
+    termsAcceptedAt: null,
+    currentTermsVersion: TERMS_VERSION,
     isHouseholdHead: false,
     familyId: FAMILY_ID,
     ...overrides,
@@ -34,6 +38,8 @@ export function acceptedPrivacy(overrides: Partial<User> = {}): User {
   return makeSessionUser({
     privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION,
     privacyPolicyAcceptedAt: '2026-12-09T10:00:00.000Z',
+    termsAcceptedVersion: TERMS_VERSION,
+    termsAcceptedAt: '2026-12-09T10:00:00.000Z',
     ...overrides,
   })
 }

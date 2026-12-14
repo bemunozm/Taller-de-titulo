@@ -187,16 +187,24 @@ export async function deleteProfilePicture() {
     }
 }
 
+/** Las dos versiones que se aceptan juntas: la política de privacidad y los términos de uso. */
+export interface AcceptedLegalVersions {
+    privacy: string
+    /** Solo si la sesión informa `currentTermsVersion`: un backend anterior a los términos no la conoce y no la recibe. */
+    terms?: string | undefined
+}
+
 /**
- * Registra que la persona leyó y aceptó esa versión de la política de privacidad (idempotente). El servidor solo
- * acepta la versión vigente (`currentPrivacyPolicyVersion` de `GET /auth/user`): con otra responde 400.
+ * Registra que la persona leyó la política de privacidad y aceptó los términos de uso, en esas versiones
+ * (idempotente). El servidor solo acepta las vigentes (`currentPrivacyPolicyVersion` y `currentTermsVersion` de
+ * `GET /auth/user`): con otra responde 400.
  */
-export async function acceptPrivacyPolicy(version: string): Promise<void> {
+export async function acceptPrivacyPolicy({ privacy, terms }: AcceptedLegalVersions): Promise<void> {
     try {
-        await api.post('/auth/onboarding/accept-privacy', { version })
+        await api.post('/auth/onboarding/accept-privacy', terms === undefined ? { version: privacy } : { version: privacy, termsVersion: terms })
     } catch (error) {
         throw toApiError(error, 'No pudimos registrar tu aceptación. Inténtalo de nuevo.', {
-            400: 'Esa versión de la política ya no es la vigente.',
+            400: 'Esas versiones de la política o de los términos ya no son las vigentes.',
         })
     }
 }

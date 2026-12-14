@@ -1,4 +1,4 @@
-import { hasAcceptedCurrentPrivacy, type DeviceSignals, type OnboardingStepId } from '@/helpers/onboarding'
+import { hasAcceptedCurrentLegal, type DeviceSignals, type OnboardingStepId } from '@/helpers/onboarding'
 import { buildFaceSummaryRow } from '@/helpers/biometrics'
 import type { BiometricState } from '@/types/biometrics'
 import type { Household } from '@/types/household'
@@ -21,6 +21,8 @@ interface SummaryInput {
     isHouseholdHead?: boolean
     privacyPolicyAcceptedVersion?: string | null
     currentPrivacyPolicyVersion?: string | null
+    termsAcceptedVersion?: string | null
+    currentTermsVersion?: string | null
   }
   /** `undefined` mientras carga o si falló: la fila se cuenta como pendiente sin afirmar nada falso. */
   vehicleCount: number | undefined
@@ -86,14 +88,14 @@ export function buildOnboardingSummary({ user, vehicleCount, visitCount, househo
   const faceRow = buildFaceSummaryRow(face, inviteFace)
   const hasPhone = typeof user.phone === 'string' && user.phone.trim() !== ''
   const isHead = user.isHouseholdHead === true
-  const privacyDone = hasAcceptedCurrentPrivacy(user)
+  const privacyDone = hasAcceptedCurrentLegal(user)
 
   return [
     {
       id: 'privacy',
       label: 'Privacidad',
       done: privacyDone,
-      detail: privacyDone ? 'Aceptaste la política de privacidad.' : 'Falta aceptar la política de privacidad.',
+      detail: privacyDone ? 'Aceptaste la política de privacidad y los términos de uso.' : 'Falta aceptar la política de privacidad y los términos de uso.',
       fixStep: 'privacy',
     },
     {

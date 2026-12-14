@@ -16,40 +16,105 @@ import { createHash } from 'node:crypto';
  * fija el hash del texto de cada versión publicada y falla si el texto cambia
  * sin una versión nueva. (Excepción única, ya agotada: ver la nota del texto.)
  */
-export const BIOMETRIC_CONSENT_TEXT_VERSION = '1.1';
+export const BIOMETRIC_CONSENT_TEXT_VERSION = '2.0';
 
 /**
  * Texto canónico (español) que la persona acepta al dar su consentimiento.
  *
- * Versión `1.1`: precisa quién más puede ver los resultados (el equipo que
- * opera la plataforma, por soporte), la comparación entre cuentas para detectar
- * duplicados, el plazo real de borrado (el de conservación de imágenes del
- * condominio), la bitácora de auditoría de las revisiones, el borrado de los
- * resultados al revocar y la ubicación de los servidores (Unión Europea).
- * La `1.0` (hash en `PUBLISHED_TEXT_HASHES` del spec) quedó sin aceptar por
- * nadie pero se conserva en la lista. TODO CAMBIO DE ESTE TEXTO EXIGE UNA
- * VERSIÓN NUEVA y una entrada nueva en esa lista.
+ * Versión `2.0` (Ley 21.719): es la conversión a texto plano de la sección
+ * "Texto que acepta la persona" de
+ * `frontend/src/legal/documents/05-autorizacion-tratamiento-biometrico.md`
+ * (la que muestra la página pública). `biometric-consent-markdown.contract.spec.ts`
+ * falla si divergen. Los marcadores `[[...]]` del documento (comunidad, RUT,
+ * correo de privacidad, operador, región de imágenes, plazo de respaldos) no se
+ * pueden resolver en el servidor: se sustituyen por frases neutras que no
+ * necesitan el dato (ver `CONSENT_PLACEHOLDER_SUBSTITUTIONS` en
+ * `consent-markdown.ts`). La `1.1` la aceptaron usuarios reales y la `1.0`
+ * nadie; sus hashes viven en `PUBLISHED_TEXT_HASHES` del spec. TODO CAMBIO DE
+ * ESTE TEXTO EXIGE UNA VERSIÓN NUEVA y una entrada nueva en esa lista.
  */
 export const BIOMETRIC_CONSENT_TEXT = [
-  'Autorización para registrar mi rostro',
+  'Autorización para registrar y comparar mi rostro',
   '',
-  'Autorizo a la administración de mi condominio a registrar mi propio rostro, capturado en este momento con la cámara de mi dispositivo.',
+  '1. Quién trata mis datos.',
   '',
-  'Declaro que soy mayor de 18 años y que la persona que aparece en las fotos soy yo y nadie más.',
+  '• Responsable: la comunidad de copropietarios de mi condominio, representada por su administración. Contacto: la administración de mi condominio.',
+  '• Encargado: el operador de la plataforma Vigilia la opera por encargo de la comunidad y solo según sus instrucciones.',
   '',
-  'Esta autorización es voluntaria: puedo negarme y seguir usando el resto del sistema con normalidad.',
+  '2. Qué autorizo. Autorizo que se registre mi propio rostro, capturado en este momento con la cámara de mi dispositivo, y que se use para las finalidades que se describen abajo. Mi rostro es un dato sensible (biométrico) y esta autorización es expresa.',
   '',
-  'Qué se guarda: por cada toma, un código numérico del rostro (no es una foto) y un recorte pequeño del rostro. La foto original no se guarda. También queda constancia de esta autorización: la fecha, la versión de este texto, mi edad registrada y la dirección IP y el navegador desde los que la di. Si la revoco, la IP y el navegador se conservan un plazo limitado y después se borran; el resto de la constancia no me identifica por sí solo.',
+  '3. Es voluntario. Puedo no autorizarlo y seguir usando todo el resto del sistema con normalidad. Negarme no tiene ninguna consecuencia para mí.',
   '',
-  'Para qué se usa: mi rostro se compara con el de las personas que cruzan el acceso peatonal de mi condominio, para ver si el sistema me reconoce. Por ahora el resultado solo lo ve la administración, para medir cómo funciona el sistema: no lo ven los conserjes ni otros residentes. El reconocimiento no abre puertas ni portones ni decide nada por sí solo. Un administrador puede confirmar a mano si la persona que cruzó era yo. También pueden ver esos resultados, por razones de soporte, las personas del equipo que opera la plataforma. Además, mi rostro se compara con los rostros registrados por otras cuentas del condominio, para detectar registros duplicados.',
+  '4. Declaraciones. Declaro que soy mayor de 18 años y que la persona que aparece en las fotos soy yo y nadie más.',
   '',
-  'Qué se guarda de cada comparación: si el sistema me reconoció (y, si un administrador lo revisa, si confirmó que era yo), junto con números de parecido, la fecha, la cámara y la foto del paso. De quien el sistema no reconoce no se guarda a qué residente se parecía: solo queda que no hubo reconocimiento y un número de parecido. Todo esto se borra junto con la foto del paso, es decir, al cumplirse el plazo de conservación de imágenes de mi condominio (30 días por defecto; no es una cifra fija). De cada revisión que hace un administrador queda registro en la bitácora de auditoría de quién la hizo, sin mi identidad. Si revoco esta autorización, se borran los resultados asociados a mí.',
+  '5. Cómo funciona el sistema.',
   '',
-  'Puedo revocar esta autorización cuando quiera, desde Mi perfil, en Reconocimiento en el acceso. Al revocarla se borran de inmediato mis códigos y recortes. También puedo borrar tomas sueltas.',
+  '• Tomo entre 3 y 5 fotos de mi rostro en distintas posiciones.',
+  '• Por cada toma, el sistema calcula un código numérico del rostro (512 números, también llamado plantilla biométrica). Ese código no es una foto y no permite reconstruirla.',
+  '• El sistema guarda ese código y un recorte pequeño del rostro (112 × 112 píxeles), alineado.',
+  '• La foto original no se guarda.',
+  '• El código lo calculan modelos de reconocimiento facial que funcionan en los servidores de la plataforma, sin enviar mi rostro a servicios de inteligencia artificial de otras empresas.',
   '',
-  'Dónde se guardan: mis datos se guardan en servidores ubicados fuera de Chile, en la Unión Europea.',
+  '6. Para qué se usa. Solo para estas finalidades:',
   '',
-  'Si pasan 365 días sin actividad registrada, la autorización caduca y mi rostro se borra. El sistema no mide mi último ingreso exacto: cuenta desde la más reciente de estas fechas: esta autorización, mi última toma o la última vez que usé el sistema con una sesión vigente.',
+  '• a) Reconocerme en el acceso, en modo de prueba. Cuando la administración activa la comparación en una cámara de acceso peatonal del condominio, el sistema compara el rostro de las personas que cruzan con los rostros registrados, para ver si me reconoce.',
+  '• Por ahora, el resultado no abre puertas ni portones, no avisa a nadie y no decide nada sobre mí.',
+  '• Solo sirve para medir si el sistema acierta.',
+  '• Un administrador puede confirmar a mano si la persona que cruzó era yo.',
+  '• b) Detectar registros duplicados. El sistema compara mi rostro con los de otras cuentas del condominio para detectar si una misma persona se registró dos veces. La administración solo ve los nombres de las dos cuentas, su unidad y su hogar, y un número de parecido, nunca imágenes ni códigos.',
+  '',
+  'Mi rostro no se usa para ninguna otra finalidad. En particular:',
+  '',
+  '• no se usa para entrenar ni ajustar sistemas;',
+  '• no se usa para seguir mis movimientos fuera de las cámaras de acceso donde está activa la comparación;',
+  '• no se entrega a terceros.',
+  '',
+  'Si algún día el reconocimiento llegara a abrir accesos o a tener otro efecto, se me pedirá una autorización nueva.',
+  '',
+  '7. Qué se guarda de cada comparación.',
+  '',
+  '• Si el sistema me reconoce: queda que fui yo (y, si un administrador lo revisa, lo que confirmó), con números de parecido, la fecha, la cámara y la foto del paso.',
+  '• Si el sistema no reconoce a alguien: no queda a qué residente se parecía.',
+  '• Plazo: todo esto se borra junto con la foto del paso, al cumplirse el plazo de conservación de imágenes del condominio (30 días por defecto).',
+  '• Auditoría: cada revisión de un administrador queda registrada en la bitácora de auditoría.',
+  '',
+  '8. Quién puede ver mis datos.',
+  '',
+  '• La administración y el soporte del encargado pueden ver que autoricé el registro, la fecha y cuántas tomas tengo, nunca mis imágenes ni mis códigos.',
+  '• Los resultados de la comparación los ve solo la administración con permiso de revisión, y el soporte del encargado.',
+  '• Los conserjes, los guardias y los demás residentes no ven nada de esto.',
+  '',
+  '9. Dónde se guardan.',
+  '',
+  '• Los códigos y los resultados de la comparación se guardan en la base de datos de la plataforma, en servidores de netcup GmbH en Alemania (Unión Europea).',
+  '• Los recortes se guardan en el almacenamiento privado de imágenes de Cloudflare R2.',
+  '• Ambos están fuera de Chile. La garantía de esa transferencia son las cláusulas contractuales de protección de datos que el encargado tiene con cada proveedor (art. 28), como explica la sección de transferencias internacionales de la Política de Privacidad.',
+  '',
+  '10. Por cuánto tiempo.',
+  '',
+  '• Mientras esta autorización esté vigente.',
+  '• Si pasan 365 días sin actividad registrada, la autorización caduca y mi rostro se borra. Se cuenta desde la más reciente de estas fechas: esta autorización, mi última toma o la última vez que usé el sistema con una sesión vigente.',
+  '• Mi rostro también se borra si mi cuenta se da de baja o se anonimiza, o si mi edad registrada pasa a ser menor de 18 años.',
+  '',
+  '11. Cómo revoco esta autorización.',
+  '',
+  '• Puedo revocarla cuando quiera, sin dar razones, en Mi perfil → Reconocimiento en el acceso, con un solo botón. También puedo pedirlo a la administración de mi condominio.',
+  '• Al revocar se borran de inmediato mis códigos, mis recortes y los resultados de comparación asociados a mí. Si el almacenamiento falla en ese momento, el recorte se borra en el barrido del día siguiente.',
+  '• Las copias de respaldo de la base de datos pueden conservar mis códigos hasta que la copia caduque, en el plazo de rotación de respaldos que indica la Política de Privacidad. No se usan para nada más.',
+  '• La revocación no afecta lo tratado antes de ella.',
+  '• También puedo borrar tomas sueltas.',
+  '',
+  '12. Constancia de esta autorización.',
+  '',
+  '• Queda constancia de la fecha, la versión de este texto, su resumen criptográfico, mi edad registrada, mi declaración de mayoría de edad y la dirección IP y el navegador desde los que la di.',
+  '• Si la revoco, la constancia queda marcada como revocada, con la fecha y el motivo. La IP y el navegador se borran 365 días después de revocar, o de inmediato si pido la supresión de mis datos.',
+  '',
+  '13. Mis derechos.',
+  '',
+  '• Tengo derecho a acceder a mis datos, rectificarlos, suprimirlos, oponerme a su tratamiento, pedir su portabilidad y su bloqueo, y no quedar sujeto a decisiones basadas solo en un tratamiento automatizado.',
+  '• Puedo ejercerlos gratis ante la administración de mi condominio, con respuesta en 30 días corridos, prorrogables una vez.',
+  '• Si no me responden o no estoy de acuerdo, puedo reclamar ante la Agencia de Protección de Datos Personales.',
+  '• El detalle está en la política de privacidad.',
 ].join('\n');
 
 /** SHA-256 (hex) de un texto de consentimiento, en UTF-8. */
