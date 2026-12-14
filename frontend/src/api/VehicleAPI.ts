@@ -1,5 +1,6 @@
 import api from '@/lib/axios'
 import { toApiError, type StatusMessages } from '@/helpers/httpErrors'
+import { idempotencyConfig } from '@/helpers/idempotency'
 import {
   vehicleDetailSchema,
   vehicleListSchema,
@@ -96,9 +97,10 @@ export async function getVehiclePassages(id: string, limit?: number): Promise<Ve
 }
 
 // Crear un nuevo vehículo (400 enum inválido, 403 dueño ajeno, 409 patente duplicada)
-export async function createVehicle(payload: CreateVehiclePayload) {
+// `idempotencyKey` (UUID, uno por intento lógico): reintentar con la misma clave no duplica el vehículo
+export async function createVehicle(payload: CreateVehiclePayload, idempotencyKey?: string) {
     try {
-        const { data } = await api.post<Vehicle>('/vehicles', payload)
+        const { data } = await api.post<Vehicle>('/vehicles', payload, idempotencyConfig(idempotencyKey))
         return data
     } catch (error) {
         throw toApiError(error, 'Error al crear el vehículo', WRITE_ERRORS)

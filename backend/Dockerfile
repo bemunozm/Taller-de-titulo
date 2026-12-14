@@ -42,9 +42,10 @@ RUN mkdir -p /data/firmware && chown -R node:node /data \
 USER node
 EXPOSE 3000
 
-# No dedicated health route exists: any HTTP answer below 500 proves the server
-# is up and the pipeline (guards, filters) is responding.
+# GET /api/v1/health answers 200 only when the server is serving and the
+# database replies to a trivial query (503 while the database is down or the
+# process is shutting down). deploy/docker-compose.prod.yml repeats this probe.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=5 \
-  CMD node -e "require('http').get({host:'127.0.0.1',port:process.env.PORT||3000,path:'/api/v1/',timeout:4000},r=>process.exit(r.statusCode<500?0:1)).on('error',()=>process.exit(1)).on('timeout',function(){this.destroy();process.exit(1)})"
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/v1/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
 
 ENTRYPOINT ["./docker-entrypoint.sh"]

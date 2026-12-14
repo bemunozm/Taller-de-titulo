@@ -131,6 +131,9 @@ export const STAFF_ACCOUNT_PERMISSIONS: readonly string[] = Object.freeze([
 export const STAFF_ACCOUNT_ANONYMIZATION_FORBIDDEN =
   'Solo la plataforma (super-admin) puede anonimizar una cuenta de personal del condominio';
 
+/** Tablas con columnas `idempotency*` (creación idempotente de visitas y vehículos). */
+const IDEMPOTENCY_TABLES = ['visits', 'vehicles'] as const;
+
 export const ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED =
   'Solo se anonimiza una cuenta deshabilitada: deshabilítala primero (PATCH /users/:id/disable)';
 
@@ -1540,6 +1543,14 @@ export class UsersService {
         await manager.query('DELETE FROM "vehicles" WHERE "ownerId" = $1', [
           id,
         ]);
+        // Claves de idempotencia que esta persona envió al crear visitas o
+        // vehículos (autor y huella del cuerpo): son datos suyos y ya no sirven.
+        for (const table of IDEMPOTENCY_TABLES) {
+          await manager.query(
+            `UPDATE "${table}" SET "idempotencyKey" = NULL, "idempotencyActorId" = NULL, "idempotencyBodyHash" = NULL WHERE "idempotencyActorId" = $1`,
+            [id],
+          );
+        }
         return alreadyAnonymized
           ? ('already-anonymized' as const)
           : ('anonymized' as const);

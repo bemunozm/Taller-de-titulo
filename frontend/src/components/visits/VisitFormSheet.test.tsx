@@ -2,13 +2,16 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CreateVisitFormData, UpdateVisitFormData, User, UserSummary, Visit } from '@/types/index'
+import { ApiError } from '@/helpers/httpErrors'
+import { IDEMPOTENCY_EXPIRED_MESSAGE, IDEMPOTENCY_RECORD_DELETED_MESSAGE } from '@/helpers/idempotency'
+import { UNCERTAIN_SAVE_MESSAGE } from '@/helpers/uncertainOutcome'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { swipeSheetDown } from '@/test/swipeSheet'
 import { VisitFormSheet } from './VisitFormSheet'
 import type { VisitFormTarget } from './visitFormModel'
 
 const visitApi = vi.hoisted(() => ({
-  createVisit: vi.fn<(formData: CreateVisitFormData) => Promise<Visit>>(),
+  createVisit: vi.fn<(formData: CreateVisitFormData, idempotencyKey?: string) => Promise<Visit>>(),
   updateVisit: vi.fn<(variables: { id: string; formData: UpdateVisitFormData }) => Promise<Visit>>(),
 }))
 vi.mock('@/api/VisitAPI', () => visitApi)
@@ -834,5 +837,192 @@ describe('VisitFormSheet: cerrado', () => {
     renderWithProviders(<VisitFormSheet target={null} onClose={vi.fn()} onSaved={vi.fn()} />)
 
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+})
+
+describe('VisitFormSheet: Idempotency-Key al crear', () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+  const keyOfCall = (index: number): string | undefined => visitApi.createVisit.mock.calls[index]?.[1]
+
+  it('envía una clave UUID con la creación', async () => {
+    const user = userEvent.setup()
+    renderSheet()
+
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+
+    await waitFor(() => expect(visitApi.createVisit).toHaveBeenCalledTimes(1))
+    expect(keyOfCall(0)).toMatch(UUID)
+  })
+
+  it('reintentar tras un error reenvía la MISMA clave, aunque cambien los datos', async () => {
+    visitApi.createVisit.mockRejectedValueOnce(new ApiError('Error al crear la visita', null))
+    const user = userEvent.setup()
+    renderSheet()
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledTimes(1))
+
+    await user.type(nameField(), ' Pérez')
+    await submit(user)
+    await waitFor(() => expect(visitApi.createVisit).toHaveBeenCalledTimes(2))
+
+    expect(keyOfCall(0)).toMatch(UUID)
+    expect(keyOfCall(1)).toBe(keyOfCall(0))
+    expect(lastCreateCall().visitorName).toBe('Pedro Soto Pérez')
+  })
+
+  it('cerrar y abrir otro formulario usa una clave nueva', async () => {
+    visitApi.createVisit.mockRejectedValueOnce(new ApiError('Error al crear la visita', null))
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    const onSaved = vi.fn()
+    const { rerender } = renderWithProviders(<VisitFormSheet target={CREATE} onClose={onClose} onSaved={onSaved} />)
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledTimes(1))
+
+    const reopened: VisitFormTarget = { mode: 'create' }
+    rerender(<VisitFormSheet target={reopened} onClose={onClose} onSaved={onSaved} />)
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+    await waitFor(() => expect(visitApi.createVisit).toHaveBeenCalledTimes(2))
+
+    expect(keyOfCall(1)).toMatch(UUID)
+    expect(keyOfCall(1)).not.toBe(keyOfCall(0))
+  })
+
+  it('tras crear con éxito, otro envío desde el mismo formulario usa una clave nueva', async () => {
+    const user = userEvent.setup()
+    renderSheet()
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+    await waitFor(() => expect(visitApi.createVisit).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Crear visita' })).toBeEnabled())
+
+    await submit(user)
+    await waitFor(() => expect(visitApi.createVisit).toHaveBeenCalledTimes(2))
+
+    expect(keyOfCall(1)).not.toBe(keyOfCall(0))
+  })
+
+  it('cerrar (target null) y reabrir con la MISMA constante de creación usa una clave nueva', async () => {
+    visitApi.createVisit.mockRejectedValueOnce(new ApiError('Error al crear la visita', null))
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    const onSaved = vi.fn()
+    const { rerender } = renderWithProviders(<VisitFormSheet target={CREATE} onClose={onClose} onSaved={onSaved} />)
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledTimes(1))
+
+    rerender(<VisitFormSheet target={null} onClose={onClose} onSaved={onSaved} />)
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Nueva visita' })).not.toBeInTheDocument())
+    rerender(<VisitFormSheet target={CREATE} onClose={onClose} onSaved={onSaved} />)
+    await user.type(await screen.findByRole('textbox', { name: 'Nombre de la visita' }), 'Pedro Soto')
+    await submit(user)
+    await waitFor(() => expect(visitApi.createVisit).toHaveBeenCalledTimes(2))
+
+    expect(keyOfCall(1)).toMatch(UUID)
+    expect(keyOfCall(1)).not.toBe(keyOfCall(0))
+  })
+
+  it('editar no envía clave', async () => {
+    const user = userEvent.setup()
+    renderSheet({ mode: 'edit', visit: makeVisit() })
+
+    await user.click(screen.getByRole('button', { name: 'Guardar cambios' }))
+
+    await waitFor(() => expect(visitApi.updateVisit).toHaveBeenCalledTimes(1))
+    expect(visitApi.createVisit).not.toHaveBeenCalled()
+  })
+})
+
+describe('VisitFormSheet: resultado incierto al crear', () => {
+  async function failWith(error: Error) {
+    visitApi.createVisit.mockRejectedValueOnce(error)
+    const user = userEvent.setup()
+    const view = renderSheet()
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+    return view
+  }
+
+  it.each([
+    ['sin respuesta (red, timeout)', new ApiError('Error al crear la visita', null, null, null, true)],
+    ['502', new ApiError('Error al crear la visita', 502)],
+    ['503', new ApiError('Error al crear la visita', 503)],
+    ['504', new ApiError('Error al crear la visita', 504)],
+  ])('%s: avisa que no pudimos confirmar si se guardó', async (_label, error) => {
+    const { onSaved } = await failWith(error)
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE))
+    expect(onSaved).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog', { name: 'Nueva visita' })).toBeInTheDocument()
+  })
+
+  it.each([
+    [400, 'El anfitrión no pertenece a tu familia'],
+    [409, 'Ya existe una visita con esos datos'],
+  ])('%s con mensaje del servidor: se muestra tal cual', async (status, message) => {
+    await failWith(new ApiError(message, status))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(message))
+    expect(toastMock.error).not.toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE)
+  })
+
+  it('un error local sin estado (no viene de la red) muestra su mensaje, no "No pudimos confirmar"', async () => {
+    await failWith(new ApiError('Respuesta con formato inesperado', null))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('Respuesta con formato inesperado'))
+    expect(toastMock.error).not.toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE)
+  })
+
+  it('un 422 (la clave ya se usó con otros datos) muestra el mensaje del servidor, mantiene la clave y refresca la lista', async () => {
+    const message = 'Ya se guardó un registro con los datos del primer intento. Revisa tu lista y edítalo desde ahí.'
+    visitApi.createVisit.mockRejectedValueOnce(new ApiError(message, 422))
+    const user = userEvent.setup()
+    const { queryClient } = renderSheet()
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(message))
+    expect(toastMock.error).not.toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE)
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['visits'] }))
+
+    visitApi.createVisit.mockRejectedValueOnce(new ApiError(message, 422))
+    await submit(user)
+    await waitFor(() => expect(visitApi.createVisit).toHaveBeenCalledTimes(2))
+    expect(visitApi.createVisit.mock.calls[1]?.[1]).toBe(visitApi.createVisit.mock.calls[0]?.[1])
+  })
+
+  it.each([IDEMPOTENCY_RECORD_DELETED_MESSAGE, IDEMPOTENCY_EXPIRED_MESSAGE])(
+    'un 409 de idempotencia ("%s") muestra el mensaje del servidor y refresca la lista',
+    async (message) => {
+      visitApi.createVisit.mockRejectedValueOnce(new ApiError(message, 409))
+      const user = userEvent.setup()
+      const { queryClient } = renderSheet()
+      const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+      await user.type(nameField(), 'Pedro Soto')
+      await submit(user)
+
+      await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(message))
+      await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['visits'] }))
+      expect(toastMock.error).not.toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE)
+    },
+  )
+
+  it('refresca la lista de visitas para que se vea si quedó creada', async () => {
+    visitApi.createVisit.mockRejectedValueOnce(new ApiError('Error al crear la visita', null, null, null, true))
+    const user = userEvent.setup()
+    const { queryClient } = renderSheet()
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+
+    await user.type(nameField(), 'Pedro Soto')
+    await submit(user)
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE))
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['visits'] }))
   })
 })

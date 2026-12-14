@@ -9,6 +9,9 @@ import type { CorsOptions } from '@nestjs/common/interfaces/external/cors-option
  * - `X-Hub-Id`/`X-Hub-Secret` (Fase 4 · P4, D6): el kiosko web manda su
  *   credencial de dispositivo desde el navegador. `x-api-key` no va: el LPR
  *   llama servidor a servidor, sin CORS.
+ * - `Idempotency-Key`: el frontend la manda al crear visitas y vehículos
+ *   (creación idempotente, ver common/idempotency). Sin ella el navegador
+ *   bloquea la petición cruzada en el preflight.
  * - `exposedHeaders: Content-Disposition` (Fase 4 · P7): el frontend lee el
  *   nombre del archivo de `GET /auth/me/data-export` cuando front y back
  *   están en orígenes distintos (sin esto, el navegador oculta el header).
@@ -24,6 +27,7 @@ export function buildHttpCorsOptions(origin: string): CorsOptions {
       'Origin',
       'X-Hub-Id',
       'X-Hub-Secret',
+      'Idempotency-Key',
     ],
     exposedHeaders: ['Content-Disposition'],
     credentials: true,

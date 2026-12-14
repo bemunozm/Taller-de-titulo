@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/helpers/httpErrors'
 import { createTestQueryClient, renderWithProviders } from '@/test/renderWithProviders'
 import type { User } from '@/types/index'
@@ -296,15 +296,40 @@ describe('EmailChangeField: pedir el cambio', () => {
 describe('EmailChangeField: cambio pendiente', () => {
   const PENDING: User = { ...ME, pendingEmail: MASKED, pendingEmailExpiresAt: inMinutes(40) }
 
-  it('reemplaza el botón por el aviso sobrio con la dirección enmascarada y el vencimiento', () => {
-    renderField(PENDING)
+  describe('con el reloj fijo (la hora de Chile del vencimiento no depende de cuándo corre el test)', () => {
+    afterEach(() => {
+      vi.useRealTimers()
+    })
 
-    const status = screen.getByText(/Cambio pendiente/).closest('[role="status"]')
-    expect(status?.textContent).toMatch(
-      /^Cambio pendiente: si la dirección n•••@e•••\.com puede usarse, le llegará un enlace\. Vence a las \d{2}:\d{2}\. Si no llega en unos minutos, revisa el correo no deseado o prueba con otra dirección\./,
-    )
-    expect(screen.queryByRole('button', { name: 'Cambiar correo' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Reenviar/ })).not.toBeInTheDocument()
+    const SUMMARY_TAIL = 'Si no llega en unos minutos, revisa el correo no deseado o prueba con otra dirección.'
+
+    function pendingAt(now: string, minutes: number): User {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(new Date(now))
+      return { ...ME, pendingEmail: MASKED, pendingEmailExpiresAt: new Date(Date.now() + minutes * 60_000).toISOString() }
+    }
+
+    it('reemplaza el botón por el aviso sobrio con la dirección enmascarada y la hora de vencimiento', () => {
+      // 12:00 en Chile (UTC-3 en diciembre); vence a las 12:40, el mismo día.
+      renderField(pendingAt('2026-12-13T15:00:00Z', 40))
+
+      const status = screen.getByText(/Cambio pendiente/).closest('[role="status"]')
+      expect(status?.textContent).toMatch(
+        new RegExp(
+          `^Cambio pendiente: si la dirección n•••@e•••\\.com puede usarse, le llegará un enlace\\. Vence a las 12:40\\. ${SUMMARY_TAIL.replace(/\./g, '\\.')}`,
+        ),
+      )
+      expect(screen.queryByRole('button', { name: 'Cambiar correo' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /Reenviar/ })).not.toBeInTheDocument()
+    })
+
+    it('si vence después de medianoche (hora de Chile) incluye el día: "Vence el 14 dic a las 00:10"', () => {
+      // 23:30 en Chile del 13 dic; vence 40 minutos después, ya el 14.
+      renderField(pendingAt('2026-12-14T02:30:00Z', 40))
+
+      const status = screen.getByText(/Cambio pendiente/).closest('[role="status"]')
+      expect(status?.textContent).toContain('Vence el 14 dic a las 00:10.')
+    })
   })
 
   it('un pendiente vencido no se muestra', () => {

@@ -1,0 +1,72 @@
+{
+  "description": "Creacion idempotente: la cabecera opcional Idempotency-Key evita que reintentar una creacion cuya respuesta se perdio (corte de red, redespliegue) cree el registro dos veces. Contrato compartido por el backend y el frontend; cada lado lo prueba contra este archivo. Backend: backend/src/common/idempotency (cabecera, validacion, auditoria), visits.service.ts y vehicles.service.ts (repeticion), migracion CreateIdempotencyKeys. Las rutas cuelgan del prefijo global /api/v1.",
+  "header": {
+    "name": "Idempotency-Key",
+    "optional": true,
+    "format": "UUID (cualquier version, 8-4-4-4-12 hexadecimal; mayusculas o minusculas, el servidor la guarda en minusculas). Una sola cabecera por peticion.",
+    "corsAllowed": true
+  },
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/visits",
+      "note": "Tambien lo usa el asistente de bienvenida (paso de visitas)."
+    },
+    {
+      "method": "POST",
+      "path": "/vehicles",
+      "note": "Tambien lo usa el asistente de bienvenida (paso de vehiculos)."
+    }
+  ],
+  "notApplied": [
+    {
+      "method": "POST",
+      "path": "/families/mine/invitations",
+      "reason": "Paso 'hogar' del asistente. Ya es seguro de reintentar: la BD tiene indices unicos parciales de solicitudes pendientes por correo y por RUT, asi que un reintento no crea otra fila; responde 409 'Ese RUT o ese correo ya estan en tu hogar o en una solicitud pendiente'. El cliente debe tratar ese 409 como 'ya enviada' si el intento anterior quedo con resultado incierto."
+    }
+  ],
+  "semantics": {
+    "scope": "La clave vale por (condominio, persona que la envia, clave). La misma clave de otra persona, u otra clave de la misma, no colisionan; tampoco la misma clave de la misma persona en otro condominio.",
+    "firstRequest": "Se crea el registro y se guarda la clave en su fila. Responde 201 con el registro, igual que sin cabecera.",
+    "repeatedRequest": "Si esa persona ya creo un registro con esa clave en ese condominio, hace menos de 24 horas y con los mismos datos, NO se crea otro: responde 201 (el mismo codigo que la creacion, el cliente no distingue) con el registro existente, presentado igual que en la creacion (mismas reglas de visibilidad del qrCode para visitas). La repeticion se responde ANTES de validar de nuevo el anfitrion o la ventana de la visita, y no vuelve a notificar ni se audita como creacion nueva. El orden de las comprobaciones es: registro eliminado o fuera de alcance (409 deletedRecord), vencida (409 expired), con otros datos (422 bodyMismatch), repeticion valida (201).",
+    "concurrentRequests": "Dos peticiones simultaneas con la misma clave: una crea y la otra devuelve el registro de la primera (201, replay).",
+    "deletedRecord": "Si el registro de esa clave fue eliminado despues (visitas: borrado logico) o la persona ya no puede verlo, responde 409 con el mensaje 'deletedRecord'. No se devuelve el registro ni se crea otro: la persona lo elimino a proposito. Los vehiculos se eliminan de verdad (sin borrado logico): la fila desaparece con su clave, asi que una repeticion tras eliminarlo es una creacion nueva.",
+    "withoutHeader": "Comportamiento de siempre: cada peticion crea un registro nuevo (y la patente repetida de un vehiculo sigue dando 409).",
+    "visibility": "La clave, el autor y la huella del cuerpo son datos internos: nunca salen en las respuestas, la auditoria ni la exportacion de datos del titular, y se ponen a NULL cuando se anonimizan los datos de la persona que las envio.",
+    "clientRules": [
+      "Generar la clave (crypto.randomUUID()) una vez por intencion de crear (al abrir/enviar el formulario) y reutilizarla en TODOS los reintentos de esa misma intencion, incluidos los reintentos tras un error de red, un 5xx o un 502/503/504 de despliegue.",
+      "Una creacion nueva (otra persona/dato, otro envio) usa una clave nueva; no reutilizar una clave entre registros distintos.",
+      "No reintentar solo con una clave nueva: si el intento anterior pudo haberse guardado, una clave nueva lo duplicaria (en vehiculos, daria 409 de patente repetida).",
+      "Un 201 de repeticion es un exito normal: mostrar el registro, no un aviso de duplicado.",
+      "Reutilizar la clave solo con los MISMOS datos: si la persona edita el formulario despues de un intento incierto, un 422 'bodyMismatch' indica que el primer intento si se guardo; mostrar el mensaje y llevarla a su lista, no reintentar con otra clave.",
+      "Una repeticion pasadas 24 horas responde 409 'expired': tratarlo como solicitud ya procesada, no como error de datos."
+    ],
+    "replayScope": "Responder una repeticion es una lectura: se aplica la misma regla de visibilidad que GET /visits/:id y GET /vehicles/:id para la persona que repite en ese momento (su condominio y, si no tiene condominium.view-all, su familia). Si ya no puede ver el registro (reasignado a otra familia, anfitrion de otra familia, permiso retirado, otro condominio) responde 409 con el mismo mensaje que un registro eliminado, sin revelar nada mas.",
+    "replayWindow": "La repeticion solo devuelve el registro durante 24 horas desde que se creo (inclusive). Pasado ese plazo responde 409 con el mensaje 'expired': no se devuelve el registro ni se crea otro (si el cliente quiere crear de nuevo, es una intencion nueva con una clave nueva).",
+    "bodyMismatch": "El servidor guarda una huella SHA-256 del cuerpo validado del primer intento (claves ordenadas, sin campos indefinidos). Si una repeticion con la misma clave trae otros datos responde 422 con el mensaje 'bodyMismatch' y no crea ni modifica nada: el cliente no debe reutilizar una clave con datos editados, y puede orientar a la persona a revisar su lista y editar el registro desde ahi. El mismo contenido con las claves en otro orden cuenta como el mismo cuerpo."
+  },
+  "responses": {
+    "created": 201,
+    "invalidKey": 400,
+    "deletedRecord": 409,
+    "expired": 409,
+    "bodyMismatch": 422
+  },
+  "messages": {
+    "invalidKey": "La clave de idempotencia no es válida.",
+    "deletedRecord": "Esta solicitud ya se procesó y el registro fue eliminado.",
+    "expired": "Esta solicitud ya se procesó.",
+    "bodyMismatch": "Ya se guardó un registro con los datos del primer intento. Revisa tu lista y edítalo desde ahí."
+  },
+  "cors": {
+    "allowedRequestHeader": "Idempotency-Key"
+  },
+  "health": {
+    "note": "Relacionado con el redespliegue sin cortes: GET /api/v1/health (sin autenticacion) responde 200 {status:'ok'} con la BD al dia y 503 {status:'unavailable'} en cualquier otro caso (BD caida o sin responder, o apagado ordenado en curso): hacia afuera hay solo esos dos estados y ningun otro campo. La consulta a la BD se comparte (una en vuelo, resultado reutilizado 2 s). Al recibir SIGTERM/SIGINT el backend deja de aceptar conexiones y responde 503 de inmediato, y termina las peticiones en curso (hasta 15 s) antes de salir; el cliente aun debe tratar un corte de red como resultado incierto y reintentar con la MISMA clave.",
+    "statuses": {
+      "ok": 200,
+      "unavailable": 503
+    }
+  },
+  "replayWindowHours": 24
+}

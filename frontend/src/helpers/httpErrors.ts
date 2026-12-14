@@ -38,13 +38,25 @@ export class ApiError extends Error {
   readonly field: string | null
   /** Segundos de espera que el servidor indica en un 429 (`Retry-After` o `retryAfterSeconds`), o `null`. */
   readonly retryAfterSeconds: number | null
+  /**
+   * `true` solo si una petición HTTP no obtuvo respuesta (red caída, timeout, conexión cortada). Un `status`
+   * nulo no basta para saberlo: también lo llevan errores que nunca salieron a la red.
+   */
+  readonly networkFailure: boolean
 
-  constructor(message: string, status: number | null, field: string | null = null, retryAfterSeconds: number | null = null) {
+  constructor(
+    message: string,
+    status: number | null,
+    field: string | null = null,
+    retryAfterSeconds: number | null = null,
+    networkFailure = false,
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.field = field
     this.retryAfterSeconds = retryAfterSeconds
+    this.networkFailure = networkFailure
   }
 }
 
@@ -110,7 +122,7 @@ export function toApiError(
     }
     const statusMessage = status === null ? undefined : statusMessages[status]
     const data: unknown = error.response?.data
-    return new ApiError(backendMessage(data) ?? statusMessage ?? fallback, status, backendField(data))
+    return new ApiError(backendMessage(data) ?? statusMessage ?? fallback, status, backendField(data), null, error.response === undefined)
   }
   if (error instanceof Error && error.message.trim() !== '') {
     return new ApiError(error.message, null)

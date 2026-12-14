@@ -24,6 +24,7 @@ import {
   ApiBearerAuth,
   ApiParam,
   ApiBody,
+  ApiHeader,
   ApiUnauthorizedResponse,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
@@ -34,6 +35,10 @@ import { VisitsService } from './visits.service';
 import { VisitRecentChecksService } from './visit-recent-checks.service';
 import { LookupVisitDto } from './dto/lookup-visit.dto';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
+import {
+  IdempotencyKey,
+  skipAuditOnReplay,
+} from '../common/idempotency/idempotency';
 import { CreateVisitDto } from './dto/create-visit.dto';
 import { UpdateVisitDto } from './dto/update-visit.dto';
 import { ValidateAccessDto } from './dto/validate-access.dto';
@@ -83,11 +88,18 @@ export class VisitsController {
     entityType: 'Visit',
     description: 'Visita registrada en el sistema',
     captureResponse: true,
+    // Una repetición con `Idempotency-Key` no es una creación nueva.
+    allowSkip: true,
   })
   @ApiOperation({
     summary: 'Crear nueva visita (vehicular o peatonal)',
     description:
-      'Registra una nueva visita en el sistema. Para visitas peatonales se genera automáticamente un código QR para validación de acceso.',
+      'Registra una nueva visita en el sistema. Para visitas peatonales se genera automáticamente un código QR para validación de acceso. Acepta la cabecera opcional Idempotency-Key (UUID): repetir la petición con la misma clave devuelve la visita ya creada (201) sin crear otra.',
+  })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description: 'UUID que identifica este intento de creación',
   })
   @ApiBody({
     type: CreateVisitDto,
@@ -134,19 +146,33 @@ export class VisitsController {
       },
     },
   })
-  @ApiBadRequestResponse({ description: '❌ Datos inválidos o faltantes' })
+  @ApiBadRequestResponse({
+    description: '❌ Datos inválidos o faltantes, o Idempotency-Key inválida',
+  })
+  @ApiConflictResponse({
+    description:
+      '❌ La solicitud con esa Idempotency-Key ya se procesó y la visita fue eliminada',
+  })
   @ApiNotFoundResponse({ description: '❌ Anfitrión o familia no encontrados' })
   @ApiForbiddenResponse({
     description:
       '❌ No tiene permiso para crear visitas (requiere visits.create)',
   })
-  create(
+  async create(
     @Body() createVisitDto: CreateVisitDto,
     @CurrentActor() actor: TenantActor,
+    @IdempotencyKey() idempotencyKey: string | null,
+    @Req() request: AuditCaptureRequest,
   ) {
     // Fase 4 · P7.L: sin el nombre del visitante.
     this.logger.log(`👤 Creando nueva visita ${createVisitDto.type}`);
-    return this.visitsService.createForActor(createVisitDto, actor);
+    const result = await this.visitsService.createForActorIdempotent(
+      createVisitDto,
+      actor,
+      idempotencyKey,
+    );
+    skipAuditOnReplay(request, result);
+    return result.entity;
   }
 
   @Get()

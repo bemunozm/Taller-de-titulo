@@ -54,3 +54,29 @@ describe('createVehicle / updateVehicle: rechazos del backend', () => {
     })
   })
 })
+
+describe('createVehicle: Idempotency-Key', () => {
+  const KEY = '88888888-8888-4888-8888-888888888888'
+
+  it('envía la clave en la cabecera Idempotency-Key', async () => {
+    apiMock.post.mockResolvedValueOnce({ data: { id: ID } })
+
+    await createVehicle({ plate: 'ABCD12' }, KEY)
+
+    expect(apiMock.post).toHaveBeenCalledWith('/vehicles', { plate: 'ABCD12' }, { headers: { 'Idempotency-Key': KEY } })
+  })
+
+  it('sin clave no agrega cabecera', async () => {
+    apiMock.post.mockResolvedValueOnce({ data: { id: ID } })
+
+    await createVehicle({ plate: 'ABCD12' })
+
+    expect(apiMock.post).toHaveBeenCalledWith('/vehicles', { plate: 'ABCD12' }, undefined)
+  })
+
+  it('sin respuesta el error trae status null (resultado incierto)', async () => {
+    apiMock.post.mockRejectedValueOnce(new AxiosError('Network Error', 'ERR_NETWORK'))
+
+    await expect(createVehicle({ plate: 'ABCD12' }, KEY)).rejects.toMatchObject({ status: null })
+  })
+})

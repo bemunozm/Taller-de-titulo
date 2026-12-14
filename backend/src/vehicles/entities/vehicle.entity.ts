@@ -28,7 +28,12 @@ export const VEHICLES_ORGANIZATION_PLATE_UNIQUE =
  * (descriptiva) y `accessLevel` lo único que decide el portón; la migración
  * `VehicleAccessModel` convirtió los datos del modelo anterior.
  */
+/** Índice único parcial `(organizationId, idempotencyActorId, idempotencyKey)`. */
+export const VEHICLES_IDEMPOTENCY_UNIQUE_INDEX = 'UQ_vehicles_idempotency';
+
 @Entity({ name: 'vehicles' })
+// Creación idempotente: ver `Visit` (lo crea la migración `CreateIdempotencyKeys`).
+@Index(VEHICLES_IDEMPOTENCY_UNIQUE_INDEX, { synchronize: false })
 @Index(VEHICLES_ORGANIZATION_PLATE_UNIQUE, ['organizationId', 'plate'], {
   unique: true,
 })
@@ -70,6 +75,21 @@ export class Vehicle {
 
   @Column({ type: 'boolean', default: true })
   active: boolean | null;
+
+  /**
+   * `Idempotency-Key` con la que se registró el vehículo y quién la envió:
+   * repetir la creación devuelve esta fila. `select: false`: no viaja en las
+   * respuestas.
+   */
+  @Column({ type: 'uuid', nullable: true, select: false })
+  idempotencyKey?: string | null;
+
+  @Column({ type: 'uuid', nullable: true, select: false })
+  idempotencyActorId?: string | null;
+
+  /** SHA-256 (hex) del cuerpo del primer intento: una repetición con otros datos da 422. */
+  @Column({ type: 'char', length: 64, nullable: true, select: false })
+  idempotencyBodyHash?: string | null;
 
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
