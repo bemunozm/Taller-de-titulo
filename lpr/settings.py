@@ -107,6 +107,9 @@ class Settings(BaseSettings):
     # Puerto base (loopback, NO se publica) del canal de control entre el manager y
     # cada proceso por modo: patente = base, guardia = base + 1.
     LPR_HOST_CONTROL_PORT_BASE: int = Field(8100, ge=1024, le=65000)
+    # Grupos de camaras de patentes por proceso ADICIONAL (ver lpr/host_shards.py): `a,b;c` =
+    # 2 procesos extra. Vacia = un solo proceso patente. Puertos de control: base+2, base+3...
+    LPR_PLATE_HOST_GROUPS: str = Field('', max_length=4096)
     # Tiempo máximo (s) que un proceso por modo espera a que sus cámaras liberen las
     # patentes pendientes al detenerse; el manager le da un margen extra antes de matarlo.
     LPR_HOST_STOP_TIMEOUT_SECONDS: float = Field(8.0, gt=0, le=120)
