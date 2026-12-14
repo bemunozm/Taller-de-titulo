@@ -6,6 +6,7 @@ and nothing talks to the backend.
 import base64
 import io
 import json
+import re
 import threading
 import time
 
@@ -165,7 +166,9 @@ def test_one_log_line_without_biometrics(client, caplog):
     body = _body(pose='front')
     assert _post(client, body).status_code == 200
     lines = [r.getMessage() for r in caplog.records if 'FACE-ENROLL' in r.getMessage()]
-    assert any('expected=front accepted=True reason=None detected=front ms=' in line for line in lines)
+    assert any('expected=front accepted=True reason=None detected=front yaw=' in line for line in lines)
+    assert any(re.search(r'yaw=-?\d+\.\d{4} pitch=-?\d+\.\d{4} face_px=\d+\.\d{4} quality=\d\.\d{4} ms=', line)
+               for line in lines)
     assert all(body['image_b64'][:40] not in line for line in lines)
     assert all('embedding' not in line for line in lines)
 

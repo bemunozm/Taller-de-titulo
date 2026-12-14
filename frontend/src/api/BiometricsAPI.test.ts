@@ -123,6 +123,26 @@ describe('POST /biometrics/me/enrollments', () => {
     expect(result.kind === 'accepted' && result.state?.enrollments).toHaveLength(1)
   })
 
+  it('con el ángulo del teléfono agrega clientYaw y clientPitch (4 decimales) y nada más', async () => {
+    apiMock.post.mockResolvedValue({ data: { accepted: true } })
+
+    await uploadFaceEnrollment({ file: jpeg(), pose: 'left', clientYaw: 0.31234567, clientPitch: -0.00004 })
+    const body = apiMock.post.mock.calls[0][1] as FormData
+    expect(body.get('clientYaw')).toBe('0.3123')
+    expect(body.get('clientPitch')).toBe('-0.0000')
+    expect([...body.keys()].sort()).toEqual(['clientPitch', 'clientYaw', 'file', 'pose'])
+  })
+
+  it('sin ángulo, con un solo valor o con valores no finitos no manda ningún campo extra', async () => {
+    apiMock.post.mockResolvedValue({ data: { accepted: true } })
+
+    await uploadFaceEnrollment({ file: jpeg(), pose: 'front' })
+    await uploadFaceEnrollment({ file: jpeg(), pose: 'front', clientYaw: null, clientPitch: null })
+    await uploadFaceEnrollment({ file: jpeg(), pose: 'front', clientYaw: 0.2 })
+    await uploadFaceEnrollment({ file: jpeg(), pose: 'front', clientYaw: Number.NaN, clientPitch: 0.1 })
+    for (const call of apiMock.post.mock.calls) expect([...(call[1] as FormData).keys()].sort()).toEqual(['file', 'pose'])
+  })
+
   it('un 201 con cuerpo ilegible sigue siendo aceptado, con estado null para que se vuelva a pedir', async () => {
     apiMock.post.mockResolvedValueOnce({ data: { accepted: true } })
     expect(await uploadFaceEnrollment({ file: jpeg(), pose: 'left' })).toEqual({ kind: 'accepted', enrollment: null, state: null })

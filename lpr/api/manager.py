@@ -583,9 +583,16 @@ def _run_enroll_analysis(raw_jpeg: bytes, expected_pose: str, gate, deadline: fl
     finally:
         gate.leave()
     # One line per request; never the image, the vector or the crop.
-    logger.info('[FACE-ENROLL] expected=%s accepted=%s reason=%s detected=%s ms=%d', expected_pose,
-                result.accepted, result.reason, result.detected_pose, int((time.monotonic() - started) * 1000))
+    # yaw/pitch/face_px/quality are bare measurements (no identifiers) logged to calibrate the pose classes.
+    logger.info('[FACE-ENROLL] expected=%s accepted=%s reason=%s detected=%s yaw=%s pitch=%s face_px=%s '
+                'quality=%s ms=%d', expected_pose, result.accepted, result.reason, result.detected_pose,
+                _fmt4(result.yaw), _fmt4(result.pitch), _fmt4(result.face_px), _fmt4(result.quality),
+                int((time.monotonic() - started) * 1000))
     return body
+
+
+def _fmt4(value: Optional[float]) -> str:
+    return '-' if value is None else f'{float(value):.4f}'
 
 
 async def _discard_body(request: Request, limit: int) -> None:

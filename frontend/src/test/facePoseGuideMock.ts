@@ -18,6 +18,7 @@ const DEFAULT: FacePoseGuide = {
   consumeAutoCapture: () => {
     consumeSpy.calls += 1
   },
+  getClientPose: () => null,
   debug: null,
 }
 

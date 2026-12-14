@@ -1,4 +1,4 @@
-import { POSE_THRESHOLDS, poseGuidance, type GuideDirection, type GuidanceStatus } from '@/helpers/facePose'
+import { SERVER_ZONES, poseGuidance, type GuideDirection, type GuidanceStatus } from '@/helpers/facePose'
 import type { BiometricPose, EnrollmentErrorCode, FaceRejectionReason } from '@/types/biometrics'
 
 /**
@@ -86,7 +86,7 @@ export function describeRejection(
   pitch?: number | null,
 ): string {
   if (reason === 'wrong_pose' && expectedPose && typeof yaw === 'number' && typeof pitch === 'number') {
-    const guidance = poseGuidance(expectedPose, yaw, pitch, POSE_THRESHOLDS, 0)
+    const guidance = poseGuidance(expectedPose, yaw, pitch, SERVER_ZONES)
     if (guidance.status === 'turn_more' && guidance.direction) return `${GUIDE_TURN_MORE[guidance.direction]} y toma otra.`
     if (guidance.status === 'turn_less') return 'Giraste demasiado. Vuelve un poco y toma otra.'
     if (guidance.status === 'straighten') return 'Endereza la cabeza y toma otra.'

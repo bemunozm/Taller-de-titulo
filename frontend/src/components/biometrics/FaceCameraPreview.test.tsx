@@ -13,6 +13,7 @@ function guide(patch: Partial<FacePoseGuide> = {}): FacePoseGuide {
     readyPose: null,
     autoCaptureReady: false,
     consumeAutoCapture: () => undefined,
+    getClientPose: () => null,
     debug: null,
     ...patch,
   }

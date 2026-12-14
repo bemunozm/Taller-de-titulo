@@ -578,6 +578,67 @@ describe('Rutas de /biometrics (enrolamiento facial)', () => {
         const response = await enrollRequest('resident');
         expect(response.status).toBe(201);
       });
+
+      it('clientYaw y clientPitch opcionales: llegan normalizados al servicio', async () => {
+        const response = await enrollRequest('resident', {
+          pose: 'front',
+          extra: { clientYaw: '0.0412', clientPitch: '-0.31' },
+        });
+        expect(response.status).toBe(201);
+        expect((service.enroll.mock.calls as unknown[][])[0][3]).toEqual({
+          yaw: '0.0412',
+          pitch: '-0.3100',
+        });
+      });
+
+      it.each([
+        ['vacíos', { clientYaw: '', clientPitch: '' }],
+        ['no numéricos', { clientYaw: 'abc', clientPitch: 'NaN' }],
+        ['fuera de rango', { clientYaw: '100', clientPitch: '-99.5' }],
+        [
+          'de más de 16 caracteres (pero dentro del tope del campo)',
+          { clientYaw: '0.1234567890123456789', clientPitch: '1'.repeat(30) },
+        ],
+      ])(
+        'clientYaw/clientPitch %s: se ignoran, nunca 400',
+        async (_name, extra) => {
+          const response = await enrollRequest('resident', {
+            pose: 'front',
+            extra,
+          });
+          expect(response.status).toBe(201);
+          expect((service.enroll.mock.calls as unknown[][])[0][3]).toEqual({
+            yaw: null,
+            pitch: null,
+          });
+        },
+      );
+
+      it('sin los campos nuevos el servicio recibe ambos en null', async () => {
+        await enrollRequest('resident');
+        expect((service.enroll.mock.calls as unknown[][])[0][3]).toEqual({
+          yaw: null,
+          pitch: null,
+        });
+      });
+
+      it('un tercer campo desconocido junto a los de calibración sigue dando 400', async () => {
+        const response = await enrollRequest('resident', {
+          pose: 'front',
+          extra: { clientYaw: '0.1', clientPitch: '0.1', userId: TARGET_USER },
+        });
+        expect(response.status).toBe(400);
+        expect(service.enroll).not.toHaveBeenCalled();
+      });
+
+      it('un valor de calibración enorme (1 MB) sigue dando 400 por el tope del campo', async () => {
+        const response = await enrollRequest('resident', {
+          pose: 'front',
+          extra: { clientYaw: '1'.repeat(1024 * 1024) },
+        });
+        expect(response.status).toBe(400);
+        expect(service.enroll).not.toHaveBeenCalled();
+      });
     });
 
     it('un archivo de más de 2 MB: 400 (no 413) sin llegar al servicio', async () => {

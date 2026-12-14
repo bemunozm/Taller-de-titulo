@@ -61,8 +61,9 @@ export interface FaceCaptureSession {
    * Toma el cuadro actual, lo envía y devuelve el resultado. `null` si no se hizo nada: la cámara no está lista,
    * ya hay un envío en curso, o la sesión se reinició/cerró mientras tanto. Una pose distinta de `front` sin la de
    * frente aceptada no se envía: devuelve un error `front_required` sin llamar a la red.
+   * `clientPose` es el último yaw/pitch suavizado del teléfono (se envía para calibrar); sin él no se manda nada.
    */
-  capture: (pose?: BiometricPose) => Promise<EnrollmentUploadResult | null>
+  capture: (pose?: BiometricPose, clientPose?: { yaw: number; pitch: number } | null) => Promise<EnrollmentUploadResult | null>
   /** Descarta el envío en curso y deja todas las poses como las tiene el servidor. La cámara sigue encendida. */
   reset: () => void
 }
@@ -220,7 +221,7 @@ export function useFaceCaptureSession({ accepted = [], initialPose = 'front' }: 
   }, [])
 
   const capture = useCallback(
-    async (pose: BiometricPose = currentPoseRef.current): Promise<EnrollmentUploadResult | null> => {
+    async (pose: BiometricPose = currentPoseRef.current, clientPose?: { yaw: number; pitch: number } | null): Promise<EnrollmentUploadResult | null> => {
       if (sendingRef.current) return null
       if (pose !== 'front' && !frontAcceptedRef.current) {
         setError('front_required')
@@ -264,7 +265,7 @@ export function useFaceCaptureSession({ accepted = [], initialPose = 'front' }: 
           finish(null, 'invalid')
           return { kind: 'error', code: 'invalid', status: null, retryAfterSeconds: null }
         }
-        const result = await uploadFaceEnrollment({ file: blob, pose }, controller.signal)
+        const result = await uploadFaceEnrollment(clientPose ? { file: blob, pose, clientYaw: clientPose.yaw, clientPitch: clientPose.pitch } : { file: blob, pose }, controller.signal)
         // La foto no sale de esta función: ninguna referencia ni estado la conserva tras el envío.
         if (!isCurrent()) {
           // Se descartó la respuesta, pero el servidor pudo haber guardado la pose: se vuelve a leer su estado.

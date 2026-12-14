@@ -39,16 +39,16 @@ FULL_FACE_PX = 140.0              # scale at which the size term of `quality` sa
 MIN_SHARPNESS_VAR = 40.0          # Laplacian variance of the aligned 112x112 gray crop
 FULL_SHARPNESS_VAR = 150.0        # saturation of the sharpness term (same as quality.SHARPNESS_FULL)
 MIN_DETECTOR_SCORE = 0.70         # SCRFD score of the chosen face (-> low_quality)
-# --- pose classes (ratios of `signed_pose`; `|.|` = absolute value) ---------------------------
-FRONT_MAX_YAW = 0.12              # front: |yaw| <= this ...
-FRONT_MAX_PITCH = 0.15            # ... and |pitch| <= this
-SIDE_MIN_YAW = 0.20               # left/right: SIDE_MIN_YAW <= |yaw| <= SIDE_MAX_YAW ...
-SIDE_MAX_YAW = 0.60               # ... (a full profile, beyond this, is "other")
-SIDE_MAX_PITCH = 0.30             # ... and |pitch| <= this
-VERTICAL_MIN_PITCH = 0.22         # up/down: VERTICAL_MIN_PITCH <= |pitch| <= VERTICAL_MAX_PITCH ...
-VERTICAL_MAX_PITCH = 0.80
-VERTICAL_MAX_YAW = 0.15           # ... and |yaw| <= this
-# Gaps between the classes (e.g. 0.12 < |yaw| < 0.20) are a dead zone classified as "other".
+# --- pose classes (ratios of `signed_pose`; `|.|` = absolute value). Mirrored in contracts/biometrics.json ---
+# No dead zones: every (yaw, pitch) pair lands in exactly one class. The front is asymmetric on purpose:
+# a selfie held at chest height naturally tilts the face down, so "down" starts later than "up".
+SIDE_MIN_YAW = 0.20               # |yaw| >= this: left/right (or other); below it: front/up/down (or other)
+SIDE_MAX_YAW = 0.85               # left/right needs |yaw| <= this (a full profile, beyond it, is "other") ...
+SIDE_MAX_PITCH = 0.60             # ... and |pitch| <= this
+UP_MAX_PITCH = -0.25              # |yaw| < SIDE_MIN_YAW: up if pitch <= this
+DOWN_MIN_PITCH = 0.45             # ... down if pitch >= this; front in between
+VERTICAL_MAX_PITCH = 1.50         # up/down need |pitch| <= this, beyond it is "other"
+DEGENERATE_RATIO = 99.0           # `signed_pose` clamps degenerate geometry to +-99 -> "other"
 # --- own 0..1 enrolment quality ----------------------------------------------------------------
 W_SIZE = 0.35
 W_SHARPNESS = 0.35
@@ -73,14 +73,18 @@ class EnrollmentAnalysis:
 
 def classify_pose(yaw: float, pitch: float) -> str:
     """`front | left | right | down | up | other` from the signed ratios (see the module docstring)."""
-    ay, ap = abs(yaw), abs(pitch)
-    if ay <= FRONT_MAX_YAW and ap <= FRONT_MAX_PITCH:
-        return 'front'
-    if SIDE_MIN_YAW <= ay <= SIDE_MAX_YAW and ap <= SIDE_MAX_PITCH:
-        return 'left' if yaw > 0 else 'right'
-    if VERTICAL_MIN_PITCH <= ap <= VERTICAL_MAX_PITCH and ay <= VERTICAL_MAX_YAW:
-        return 'down' if pitch > 0 else 'up'
-    return 'other'
+    ay = abs(yaw)
+    if ay >= DEGENERATE_RATIO or abs(pitch) >= DEGENERATE_RATIO:
+        return 'other'
+    if ay >= SIDE_MIN_YAW:
+        if ay <= SIDE_MAX_YAW and abs(pitch) <= SIDE_MAX_PITCH:
+            return 'left' if yaw > 0 else 'right'
+        return 'other'
+    if pitch >= DOWN_MIN_PITCH:
+        return 'down' if pitch <= VERTICAL_MAX_PITCH else 'other'
+    if pitch <= UP_MAX_PITCH:
+        return 'up' if pitch >= -VERTICAL_MAX_PITCH else 'other'
+    return 'front'
 
 
 def _area(box: Sequence[float]) -> float:

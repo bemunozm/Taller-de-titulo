@@ -110,31 +110,31 @@ beforeEach(() => {
 })
 
 describe('controlador + guía reales: carrera del "listo" pendiente', () => {
-  it('con una toma automática normal dispara una vez, tras 600 ms en la zona', async () => {
+  it('con una toma automática normal dispara una vez, tras 500 ms en la zona', async () => {
     fake.upload.mockResolvedValue(REJECTED)
     const hook = mount()
     await turnOnWithGuide(hook)
     frame(0)
-    frame(500)
+    frame(400)
     expect(fake.upload).not.toHaveBeenCalled()
-    frame(600)
+    frame(500)
     await waitFor(() => expect(fake.upload).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(hook.result.current.session.poseStates.front.status).toBe('rejected'))
   })
 
-  it('clic manual dentro de la zona + rechazo: no hay segunda toma automática hasta salir 400 ms y volver 600 ms', async () => {
+  it('clic manual dentro de la zona + rechazo: no hay segunda toma automática hasta salir 400 ms y volver 500 ms', async () => {
     fake.upload.mockResolvedValue(REJECTED)
     const hook = mount()
     await turnOnWithGuide(hook)
 
-    // La cabeza lleva 300 ms en la zona (falta para los 600 ms) y la persona pulsa "Tomar foto".
+    // La cabeza lleva 300 ms en la zona (falta para los 500 ms) y la persona pulsa "Tomar foto".
     frame(0)
     frame(300)
     act(() => hook.result.current.primary.onClick())
     await waitFor(() => expect(fake.upload).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(hook.result.current.session.poseStates.front.status).toBe('rejected'))
 
-    // Sigue quieta en la zona mucho más de 600 ms con el botón ya habilitado: no se vuelve a disparar sola.
+    // Sigue quieta en la zona mucho más de 500 ms con el botón ya habilitado: no se vuelve a disparar sola.
     frames(400, 4000)
     await act(async () => {})
     expect(fake.upload).toHaveBeenCalledTimes(1)
@@ -143,14 +143,14 @@ describe('controlador + guía reales: carrera del "listo" pendiente', () => {
     // Sale de la zona 400 ms (la salida empieza en 4100)...
     detect.mockReturnValue([OUT_OF_ZONE])
     frames(4100, 4500)
-    // ...y vuelve: antes de 600 ms continuos no dispara.
+    // ...y vuelve: la media móvil tarda unos cuadros en volver al centro (entra a la zona hacia los 4800 ms) y antes de
+    // 500 ms dentro no dispara.
     detect.mockReturnValue([IN_ZONE])
-    frame(4600)
-    frame(5100)
+    frames(4600, 5200)
     await act(async () => {})
     expect(fake.upload).toHaveBeenCalledTimes(1)
-    // A los 600 ms continuos, sí.
-    frame(5200)
+    // A los 500 ms en la zona, sí.
+    frame(5300)
     await waitFor(() => expect(fake.upload).toHaveBeenCalledTimes(2))
   })
 

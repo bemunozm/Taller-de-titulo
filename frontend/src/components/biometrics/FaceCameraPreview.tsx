@@ -26,7 +26,7 @@ interface FaceCameraPreviewProps {
 
 /**
  * Espera antes de anunciar un cambio de la guía a un lector de pantalla: no se lee cada cuadro ni cada titubeo.
- * El aviso de que la foto está por tomarse sola ("Mantén así…") no espera: la toma ocurre 600 ms después de estar
+ * El aviso de que la foto está por tomarse sola ("Mantén así…") no espera: la toma ocurre 500 ms después de estar
  * en la zona y una espera de 1,2 s lo dejaría sin decirse antes de la foto.
  */
 export const GUIDE_ANNOUNCE_DELAY_MS = 1200

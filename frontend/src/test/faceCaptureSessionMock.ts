@@ -10,7 +10,7 @@ export interface FaceCaptureFake {
   start: () => void
   stop: () => void
   /** Lo que "el servidor" responde a la siguiente foto. */
-  upload: () => Promise<EnrollmentUploadResult>
+  upload: (clientPose?: { yaw: number; pitch: number } | null) => Promise<EnrollmentUploadResult>
   /** Estado en que queda la cámara al encenderla (por defecto, en vivo). */
   cameraAfterStart?: FaceCameraStatus
 }
@@ -57,11 +57,11 @@ export function createFakeFaceCaptureSession(fake: FaceCaptureFake) {
       sending,
       error,
       retryAfterSeconds,
-      capture: async (pose: BiometricPose = currentPose) => {
+      capture: async (pose: BiometricPose = currentPose, clientPose?: { yaw: number; pitch: number } | null) => {
         setSending(true)
         setError(null)
         setRetryAfterSeconds(null)
-        const result = await fake.upload()
+        const result = await fake.upload(clientPose ?? null)
         setSending(false)
         if (result.kind === 'accepted') {
           if (result.state) queryClient.setQueryData(BIOMETRIC_STATE_KEY, result.state)

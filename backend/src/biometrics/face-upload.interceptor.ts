@@ -18,10 +18,11 @@ import { ENROLLMENT_MAX_UPLOAD_BYTES } from './biometrics.constants';
  */
 export class FaceUploadInterceptor extends FileInterceptor('file', {
   storage: memoryStorage(),
-  // Un archivo y UN campo de texto corto (`pose`): nada más se lee.
+  // Un archivo y TRES campos de texto cortos (`pose`, y `clientYaw` /
+  // `clientPitch` para calibrar la guía): nada más se lee.
   limits: singleFileLimits({
     fileSize: ENROLLMENT_MAX_UPLOAD_BYTES,
-    fields: 1,
+    fields: 3,
     fieldSize: 32,
     fieldNameSize: 16,
   }),

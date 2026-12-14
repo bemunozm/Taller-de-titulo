@@ -225,6 +225,36 @@ describe('useFaceCaptureController: rechazo con dirección', () => {
   })
 })
 
+describe('useFaceCaptureController: ángulo del teléfono al capturar', () => {
+  it('la toma manual lleva el último ángulo suavizado de la guía', async () => {
+    fake.upload.mockResolvedValue(ACCEPTED)
+    const hook = setup(makeBiometricState())
+    turnOn(hook)
+    act(() => setFakeGuide({ status: 'ready', getClientPose: () => ({ yaw: 0.1234, pitch: -0.05 }) }))
+    act(() => hook.result.current.primary.onClick())
+    await waitFor(() => expect(fake.upload).toHaveBeenCalledTimes(1))
+    expect(fake.upload).toHaveBeenCalledWith({ yaw: 0.1234, pitch: -0.05 })
+  })
+
+  it('la toma automática también lo lleva', async () => {
+    fake.upload.mockResolvedValue(ACCEPTED)
+    const hook = setup(makeBiometricState())
+    turnOn(hook)
+    act(() => setFakeGuide({ status: 'ready', readyPose: 'front', getClientPose: () => ({ yaw: 0.02, pitch: 0.1 }) }))
+    await waitFor(() => expect(fake.upload).toHaveBeenCalledTimes(1))
+    expect(fake.upload).toHaveBeenCalledWith({ yaw: 0.02, pitch: 0.1 })
+  })
+
+  it('sin valor de la guía no se manda ángulo', async () => {
+    fake.upload.mockResolvedValue(ACCEPTED)
+    const hook = setup(makeBiometricState())
+    turnOn(hook)
+    act(() => hook.result.current.primary.onClick())
+    await waitFor(() => expect(fake.upload).toHaveBeenCalledTimes(1))
+    expect(fake.upload).toHaveBeenCalledWith(null)
+  })
+})
+
 describe('useFaceCaptureController: diagnóstico', () => {
   it('sin ?faceDebug=1 no hay panel', () => {
     const hook = setup(makeBiometricState())
@@ -237,8 +267,9 @@ describe('useFaceCaptureController: diagnóstico', () => {
       fake.upload.mockResolvedValue({ kind: 'rejected', reason: 'wrong_pose', detectedPose: 'other', yaw: 0.31, pitch: -0.12 })
       const hook = setup(makeBiometricState())
       turnOn(hook)
-      act(() => setFakeGuide({ status: 'ready', debug: { yaw: 0.3, pitch: -0.1, scalePx: 140 } }))
-      expect(hook.result.current.debug?.phone).toEqual({ yaw: 0.3, pitch: -0.1, scalePx: 140 })
+      const phone = { rawYaw: 0.32, rawPitch: -0.12, yaw: 0.3, pitch: -0.1, scalePx: 140, inZone: true, holdRemainingMs: 200 }
+      act(() => setFakeGuide({ status: 'ready', debug: phone }))
+      expect(hook.result.current.debug?.phone).toEqual(phone)
       act(() => hook.result.current.primary.onClick())
       await waitFor(() => expect(hook.result.current.debug?.server).toEqual({ reason: 'wrong_pose', detectedPose: 'other', yaw: 0.31, pitch: -0.12 }))
     } finally {

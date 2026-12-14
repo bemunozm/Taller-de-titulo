@@ -136,17 +136,24 @@ describe('contracts/biometrics.json', () => {
   it('el contrato lleva los umbrales de pose y el 422 documenta yaw y pitch', () => {
     expect(Object.keys(contract.constants.poseThresholds).sort()).toEqual(
       [
-        'frontMaxYaw',
-        'frontMaxPitch',
         'sideMinYaw',
         'sideMaxYaw',
         'sideMaxPitch',
-        'verticalMinPitch',
+        'upMaxPitch',
+        'downMinPitch',
         'verticalMaxPitch',
-        'verticalMaxYaw',
         'pitchReferenceRatio',
       ].sort(),
     );
+    expect(contract.constants.poseThresholds).toEqual({
+      sideMinYaw: 0.2,
+      sideMaxYaw: 0.85,
+      sideMaxPitch: 0.6,
+      upMaxPitch: -0.25,
+      downMinPitch: 0.45,
+      verticalMaxPitch: 1.5,
+      pitchReferenceRatio: 0.98,
+    });
     for (const value of Object.values(contract.constants.poseThresholds)) {
       expect(Number.isFinite(value)).toBe(true);
     }
@@ -156,6 +163,17 @@ describe('contracts/biometrics.json', () => {
     };
     expect(enroll.rejection).toContain('yaw: number | null');
     expect(enroll.rejection).toContain('pitch: number | null');
+  });
+
+  it('el contrato documenta clientYaw/clientPitch como opcionales y solo de log', () => {
+    const enroll = contract.endpoints.enroll as unknown as {
+      body: Record<string, string>;
+      calibration: string;
+    };
+    expect(enroll.body.clientYaw).toContain('opcional');
+    expect(enroll.body.clientPitch).toContain('opcional');
+    expect(enroll.calibration).toContain('[FACE-POSE]');
+    expect(enroll.calibration).toContain('no se persisten');
   });
 
   it('el contrato documenta los códigos nuevos y los campos del estado', () => {

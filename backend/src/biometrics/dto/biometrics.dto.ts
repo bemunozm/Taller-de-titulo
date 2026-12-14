@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional, OmitType } from '@nestjs/swagger';
 import {
+  Allow,
   IsBoolean,
   IsIn,
   IsNotEmpty,
@@ -51,6 +52,22 @@ export class EnrollFaceDto {
     message: `La pose debe ser una de: ${FACE_POSES.join(', ')}`,
   })
   pose: FacePose;
+
+  @ApiPropertyOptional({
+    type: String,
+    description:
+      'Yaw medido por el navegador (número en [-99, 99], máx. 16 caracteres). Opcional: ausente o inválido se ignora, nunca da 400. No se guarda; solo va a un log técnico para calibrar',
+  })
+  @Allow()
+  clientYaw?: unknown;
+
+  @ApiPropertyOptional({
+    type: String,
+    description:
+      'Pitch medido por el navegador (número en [-99, 99], máx. 16 caracteres). Opcional: ausente o inválido se ignora, nunca da 400. No se guarda; solo va a un log técnico para calibrar',
+  })
+  @Allow()
+  clientPitch?: unknown;
 }
 
 /** Query de `GET /biometrics/users`: paginación y filtro opcional por persona (sin búsqueda de texto). */
