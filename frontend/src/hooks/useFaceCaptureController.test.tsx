@@ -267,7 +267,7 @@ describe('useFaceCaptureController: diagnóstico', () => {
       fake.upload.mockResolvedValue({ kind: 'rejected', reason: 'wrong_pose', detectedPose: 'other', yaw: 0.31, pitch: -0.12 })
       const hook = setup(makeBiometricState())
       turnOn(hook)
-      const phone = { rawYaw: 0.32, rawPitch: -0.12, yaw: 0.3, pitch: -0.1, scalePx: 140, inZone: true, holdRemainingMs: 200 }
+      const phone = { rawYaw: 0.32, rawPitch: -0.12, yaw: 0.3, pitch: -0.1, scalePx: 140, inZone: true, stillDeltaYaw: 0.012, stillDeltaPitch: 0.01, stillMaxDelta: 0.05, still: true, holdRemainingMs: 200 }
       act(() => setFakeGuide({ status: 'ready', debug: phone }))
       expect(hook.result.current.debug?.phone).toEqual(phone)
       act(() => hook.result.current.primary.onClick())

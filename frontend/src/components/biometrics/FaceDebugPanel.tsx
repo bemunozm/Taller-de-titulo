@@ -12,7 +12,7 @@ function holdText(info: FaceDebugInfo): string {
 
 /**
  * Diagnóstico de la guía de ángulo: solo aparece con `?faceDebug=1` en la URL. Muestra lo que mide el teléfono (crudo y
- * suavizado), el estado de la zona con histéresis, lo que falta para el disparo y, si la última foto fue rechazada,
+ * suavizado), el estado de la zona con histéresis, la quietud de la cabeza, lo que falta para el disparo y, si la última foto fue rechazada,
  * lo que midió el servidor. Son números de pose, sin imágenes ni datos
  * personales, y no se envían a ningún lado.
  */
@@ -36,6 +36,10 @@ export function FaceDebugPanel({ info }: { info: FaceDebugInfo }) {
       <dt>Escala (px) · caras</dt>
       <dd>
         {info.phone?.scalePx ?? '-'} · {info.faces}
+      </dd>
+      <dt>Quietud Δyaw / Δpitch (límite)</dt>
+      <dd>
+        {show(info.phone?.stillDeltaYaw)} / {show(info.phone?.stillDeltaPitch)} ({show(info.phone?.stillMaxDelta)}) · {info.phone ? (info.phone.still ? 'quieto' : 'moviéndose') : '-'}
       </dd>
       <dt>Disparo</dt>
       <dd>{holdText(info)}</dd>
