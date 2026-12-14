@@ -11,7 +11,7 @@ interface PolicyAcceptanceGateProps {
  * Compuerta única de las rutas con sesión (la monta `StackedLayout`, que envuelve todas las protegidas).
  *
  * - Residente que no aceptó la política vigente: va a `/policy-update` y vuelve a donde iba al aceptar. La única
- *   ruta que sigue abierta es Mi perfil (`/my-profile`), para que pueda ver o borrar sus datos sin aceptar.
+ *   ruta que sigue abierta es Mi perfil (`/my-profile`), para que pueda ver o descargar sus datos sin aceptar (pedir que los borren es escribir a la administración).
  * - Personal (administrador, conserje, seguridad…): nunca se redirige; ve un aviso persistente (`PolicyNoticeBar`).
  *
  * Las rutas públicas, el login, el kiosco y la propia pantalla de la política no pasan por aquí, así que no hay

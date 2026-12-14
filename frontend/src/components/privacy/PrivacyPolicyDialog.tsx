@@ -23,7 +23,7 @@ export function PrivacyPolicyDialog({ open, onClose }: PrivacyPolicyDialogProps)
         <PrivacyPolicyContent embedded />
       </DialogBody>
       <DialogActions>
-        <Button color="indigo" onClick={onClose} className="min-h-12 min-w-32 items-center!">
+        <Button color="brand" onClick={onClose} className="min-h-12 min-w-32 items-center!">
           Cerrar
         </Button>
       </DialogActions>

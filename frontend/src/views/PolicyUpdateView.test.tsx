@@ -204,10 +204,10 @@ describe('PolicyUpdateView: la política cambió', () => {
     expect(screen.queryByText('Internal server error')).not.toBeInTheDocument()
   })
 
-  it('el residente puede ir a ver o borrar sus datos sin aceptar, y no ve "Ahora no"', async () => {
+  it('el residente puede ir a ver o descargar sus datos sin aceptar, y no ve "Ahora no"', async () => {
     renderView()
 
-    const link = await screen.findByRole('link', { name: 'No acepto: ver o borrar mis datos' })
+    const link = await screen.findByRole('link', { name: 'No acepto: ver o descargar mis datos' })
     expect(link).toHaveAttribute('href', '/my-profile#privacidad')
     expect(screen.queryByRole('button', { name: 'Ahora no' })).not.toBeInTheDocument()
   })
@@ -217,7 +217,7 @@ describe('PolicyUpdateView: la política cambió', () => {
     server.user = residentUser({ roles: accessUser('Conserje', CONCIERGE_PERMISSIONS).roles as unknown as User['roles'] })
     renderView({ from: '/visits' })
 
-    expect(screen.queryByRole('link', { name: 'No acepto: ver o borrar mis datos' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'No acepto: ver o descargar mis datos' })).not.toBeInTheDocument()
     await user.click(await screen.findByRole('button', { name: 'Ahora no' }))
 
     expect(await screen.findByText('Visitas')).toBeInTheDocument()

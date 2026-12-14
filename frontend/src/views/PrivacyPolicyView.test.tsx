@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import {
   DATA_EXPORT_CONTENTS,
@@ -472,5 +473,81 @@ describe('PrivacyPolicyView: reconocimiento facial solo con autorización (secci
     expect(document.getElementById('derechos')).not.toHaveTextContent('navegador guardados')
     const table = screen.getByRole('table', { name: 'Plazos de conservación de los datos' })
     expect(within(table).getByRole('row', { name: startsWith('Registro de tu rostro') })).toHaveTextContent('365 días')
+  })
+})
+
+describe('PrivacyPolicyView: navegación y presentación', () => {
+  it('el índice marca la sección actual y en celular se despliega con el botón "Contenido"', async () => {
+    const user = userEvent.setup()
+    renderPolicy()
+
+    const toc = screen.getByRole('navigation', { name: 'Índice de la política' })
+    const first = PRIVACY_POLICY_SECTIONS[0]
+    expect(within(toc).getByRole('link', { name: first.title })).toHaveAttribute('aria-current', 'location')
+    expect(within(toc).getAllByRole('link').filter((link) => link.hasAttribute('aria-current'))).toHaveLength(1)
+
+    const toggle = within(toc).getByRole('button', { name: /Contenido/ })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  })
+
+  it('al elegir una sección del índice móvil, el foco pasa a su encabezado y no queda en la lista plegada', async () => {
+    const user = userEvent.setup()
+    renderPolicy()
+
+    const toc = screen.getByRole('navigation', { name: 'Índice de la política' })
+    await user.click(within(toc).getByRole('button', { name: /Contenido/ }))
+    const target = PRIVACY_POLICY_SECTIONS[7]
+    await user.click(within(toc).getByRole('link', { name: target.title }))
+
+    expect(screen.getByRole('heading', { level: 2, name: target.title })).toHaveFocus()
+    expect(within(toc).getByRole('button', { name: /Contenido/ })).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it.each([['#%E0'], ['#no-existe'], ['#%E0%A4%A']])('un hash inválido o desconocido (%s) no rompe la página', (hash) => {
+    renderWithProviders(<PrivacyPolicyView />, { route: `/privacy-policy${hash}` })
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Política de privacidad' })).toBeInTheDocument()
+    expect(screen.getAllByRole('heading', { level: 2 }).length).toBeGreaterThanOrEqual(PRIVACY_POLICY_SECTIONS.length)
+  })
+
+  it('un hash de sección conocido lleva a su ancla', () => {
+    const scrollIntoView = vi.fn()
+    Element.prototype.scrollIntoView = scrollIntoView
+    try {
+      renderWithProviders(<PrivacyPolicyView />, { route: '/privacy-policy#derechos' })
+
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+      expect(scrollIntoView.mock.contexts[0]).toBe(document.getElementById('derechos'))
+    } finally {
+      Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+    }
+  })
+
+  it('el logo es el Wordmark de la app y lleva al inicio', () => {
+    renderPolicy()
+
+    expect(screen.getByRole('link', { name: 'VigilIA+, ir al inicio' })).toHaveAttribute('href', '/')
+  })
+
+  it('la barra superior lleva a Vigilia y muestra versión y vigencia', () => {
+    renderPolicy()
+
+    expect(screen.getByRole('link', { name: /Ir a Vigilia/ })).toHaveAttribute('href', '/')
+    expect(screen.getByText(`Versión ${PRIVACY_POLICY_VERSION}`, { selector: 'strong' })).toBeInTheDocument()
+  })
+
+  it('los plazos también están como lista para celular, con el mismo contenido que la tabla', () => {
+    renderPolicy()
+
+    const list = screen.getByRole('list', { name: 'Plazos de conservación de los datos' })
+    const cards = within(list).getAllByRole('listitem')
+    expect(cards).toHaveLength(RETENTION_RULES.length)
+    for (const [index, rule] of RETENTION_RULES.entries()) {
+      expect(cards[index]).toHaveTextContent(rule.data)
+      expect(cards[index]).toHaveTextContent(describeRetentionPeriod(rule))
+      expect(cards[index]).toHaveTextContent(rule.action)
+    }
   })
 })

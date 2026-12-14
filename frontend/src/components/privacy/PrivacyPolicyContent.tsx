@@ -43,39 +43,46 @@ function PolicySection({ id, headingTag: Heading, children }: PolicySectionProps
   const headingId = `${id}-titulo`
 
   return (
-    <section
-      id={id}
-      aria-labelledby={headingId}
-      className="scroll-mt-24 border-t border-zinc-950/5 pt-10 first:border-t-0 first:pt-0 dark:border-white/10"
-    >
+    <section id={id} aria-labelledby={headingId} className="scroll-mt-6">
       <Heading
         id={headingId}
+        // Recibe el foco al elegir la sección en el índice del celular; no es interactivo, así que sin contorno.
+        tabIndex={-1}
         className={clsx(
-          'flex items-baseline gap-3 font-semibold tracking-tight text-balance text-zinc-950 dark:text-white',
+          'outline-none',
+          'flex items-baseline gap-3 font-semibold tracking-tight text-balance text-fg',
           // h3 = dentro del diálogo del kiosko, bajo su título.
-          Heading === 'h3' ? 'text-base/7' : 'text-xl/8',
+          Heading === 'h3' ? 'text-base/7' : 'text-xl/8 md:text-[22px]/8',
         )}
       >
-        <span aria-hidden="true" className="font-mono text-sm font-medium text-indigo-600 tabular-nums dark:text-indigo-400">
+        <span aria-hidden="true" className="font-mono text-sm font-semibold text-accent tabular-nums">
           {number}
         </span>
         {title}
       </Heading>
-      <div className="mt-4 space-y-4 text-base/7 text-pretty text-zinc-600 dark:text-zinc-300">{children}</div>
+      {/* Los párrafos y listas quedan en ~70 caracteres por línea; tablas y tarjetas usan todo el ancho de la columna. */}
+      <div
+        className={clsx(
+          'mt-4 space-y-4 text-base/7 text-fg',
+          '[&>p]:max-w-[70ch] [&>p]:text-pretty',
+        )}
+      >
+        {children}
+      </div>
     </section>
   )
 }
 
 function Strong({ children }: { children: ReactNode }) {
-  return <strong className="font-semibold text-zinc-950 dark:text-white">{children}</strong>
+  return <strong className="font-semibold text-fg">{children}</strong>
 }
 
 function BulletList({ items }: { items: readonly string[] }) {
   return (
-    <ul role="list" className="space-y-2">
+    <ul role="list" className="max-w-[70ch] space-y-2">
       {items.map((item) => (
         <li key={item} className="relative pl-5">
-          <span aria-hidden="true" className="absolute top-[0.7rem] left-0 size-1.5 rounded-full bg-indigo-500/70" />
+          <span aria-hidden="true" className="absolute top-[0.7rem] left-0 size-1.5 rounded-full bg-accent/60" />
           {item}
         </li>
       ))}
@@ -88,12 +95,12 @@ function ContactValue({ controller, embedded }: { controller: PrivacyController;
     return <span>{MISSING_PRIVACY_CONTACT_TEXT}</span>
   }
   if (embedded) {
-    return <span className="font-medium break-all text-zinc-950 dark:text-white">{controller.contactEmail}</span>
+    return <span className="font-medium break-all text-fg">{controller.contactEmail}</span>
   }
   return (
     <a
       href={`mailto:${controller.contactEmail}`}
-      className="font-medium break-all text-indigo-600 underline decoration-indigo-600/30 underline-offset-4 hover:decoration-indigo-600 dark:text-indigo-400 dark:decoration-indigo-400/40"
+      className="font-medium break-all text-accent underline decoration-accent/40 underline-offset-4 hover:decoration-accent"
     >
       {controller.contactEmail}
     </a>
@@ -265,51 +272,71 @@ const BACKUP_COPIES_NOTE =
 function RetentionBar({ days }: { days: number }) {
   const percent = Math.max(2, Math.min(100, (days / RETENTION_DAYS.audit) * 100))
   return (
-    <span aria-hidden="true" className="mt-2 ml-auto block h-1 w-20 overflow-hidden rounded-full bg-zinc-950/5 dark:bg-white/10">
-      <span className="block h-full rounded-full bg-indigo-500 dark:bg-indigo-400" style={{ width: `${percent}%` }} />
+    <span aria-hidden="true" className="mt-2 block h-1 w-20 overflow-hidden rounded-full bg-surface-2">
+      <span className="block h-full rounded-full bg-accent" style={{ width: `${percent}%` }} />
     </span>
   )
 }
 
+/**
+ * Tabla de plazos. Desde `md` es la tabla de datos de siempre; en celular la reemplaza una lista de tarjetas con el
+ * mismo contenido. Cada una se oculta con `display: none` en el ancho que no le toca, así que los lectores de pantalla
+ * solo encuentran una de las dos.
+ */
 function RetentionTable() {
   return (
-    <div className="overflow-hidden rounded-xl ring-1 ring-zinc-950/10 dark:ring-white/10">
-      <table className="w-full text-left text-sm/6">
-        <caption className="sr-only">Plazos de conservación de los datos</caption>
-        <thead className="bg-zinc-50 text-xs font-medium tracking-wide text-zinc-500 uppercase dark:bg-white/5 dark:text-zinc-400">
-          <tr>
-            <th scope="col" className="px-4 py-3 font-medium">
-              Dato
-            </th>
-            <th scope="col" className="hidden px-4 py-3 font-medium md:table-cell">
-              Al vencer el plazo
-            </th>
-            <th scope="col" className="px-4 py-3 text-right font-medium">
-              Plazo
-            </th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-zinc-950/5 dark:divide-white/5">
-          {RETENTION_RULES.map((rule) => (
-            <tr key={rule.key} className="align-top">
-              <th scope="row" className="px-4 py-4 font-normal">
-                <span className="block font-medium text-zinc-950 dark:text-white">{rule.data}</span>
-                <span className="mt-0.5 block text-zinc-500 dark:text-zinc-400">{rule.detail}</span>
-                <span className="mt-1 block text-zinc-700 md:hidden dark:text-zinc-300">{rule.action}</span>
+    <>
+      <div className="hidden overflow-hidden rounded-xl bg-surface ring-1 ring-border md:block">
+        <table className="w-full text-left text-sm/6">
+          <caption className="sr-only">Plazos de conservación de los datos</caption>
+          <thead className="bg-surface-2/60 text-xs font-medium tracking-wide text-fg-muted uppercase">
+            <tr>
+              <th scope="col" className="px-4 py-3 font-medium">
+                Dato
               </th>
-              <td className="hidden px-4 py-4 text-zinc-700 md:table-cell dark:text-zinc-300">{rule.action}</td>
-              <td className="px-4 py-4 text-right">
-                <span className="block font-mono text-base font-semibold whitespace-nowrap text-zinc-950 tabular-nums dark:text-white">
-                  {describeRetentionPeriod(rule)}
-                </span>
-                <span className="block text-xs text-zinc-500 dark:text-zinc-400">{rule.from}</span>
-                {rule.days !== null && <RetentionBar days={rule.days} />}
-              </td>
+              <th scope="col" className="px-4 py-3 font-medium">
+                Al vencer el plazo
+              </th>
+              <th scope="col" className="w-36 px-4 py-3 font-medium">
+                Plazo
+              </th>
             </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody className="divide-y divide-border/60">
+            {RETENTION_RULES.map((rule) => (
+              <tr key={rule.key} className="align-top">
+                <th scope="row" className="px-4 py-4 font-normal">
+                  <span className="block font-semibold text-fg">{rule.data}</span>
+                  <span className="mt-0.5 block text-fg-muted">{rule.detail}</span>
+                </th>
+                <td className="px-4 py-4 text-fg">{rule.action}</td>
+                <td className="px-4 py-4">
+                  <span className="block font-semibold whitespace-nowrap text-fg tabular-nums">{describeRetentionPeriod(rule)}</span>
+                  <span className="block text-xs text-fg-muted">{rule.from}</span>
+                  {rule.days !== null && <RetentionBar days={rule.days} />}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <ul role="list" aria-label="Plazos de conservación de los datos" className="flex flex-col gap-3 md:hidden">
+        {RETENTION_RULES.map((rule) => (
+          <li key={rule.key} className="rounded-xl bg-surface p-4 ring-1 ring-border">
+            <div className="flex items-start justify-between gap-3">
+              <p className="text-[15px]/6 font-semibold text-fg">{rule.data}</p>
+              <p className="shrink-0 rounded-full bg-surface-2 px-2.5 py-0.5 text-xs/5 font-semibold whitespace-nowrap text-fg">
+                {describeRetentionPeriod(rule)}
+              </p>
+            </div>
+            <p className="mt-1 text-sm/6 text-fg-muted">{rule.detail}</p>
+            <p className="mt-2 text-sm/6 text-fg">{rule.action}</p>
+            <p className="mt-1 text-xs/5 text-fg-muted">{rule.from}</p>
+          </li>
+        ))}
+      </ul>
+    </>
   )
 }
 
@@ -322,26 +349,26 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
   const headingTag: HeadingTag = embedded ? 'h3' : 'h2'
 
   return (
-    <div className="space-y-10">
+    <div className={embedded ? 'space-y-9' : 'space-y-14'}>
       <PolicySection id="responsable" headingTag={headingTag}>
         <p>
           Esta política explica cómo se tratan los datos personales en el control de acceso del condominio, que funciona
           con Vigilia: la asistente de voz del citófono y del kiosko, las cámaras y el lector de patentes. Se rige por la
           Ley 19.628, modificada por la Ley 21.719.
         </p>
-        <dl className="divide-y divide-zinc-950/5 rounded-xl bg-zinc-50 px-5 dark:divide-white/5 dark:bg-white/5">
+        <dl className="divide-y divide-border/60 rounded-xl bg-surface-2/50 px-5">
           <div className="grid gap-1 py-4 sm:grid-cols-[12rem_1fr] sm:gap-4">
-            <dt className="text-sm font-medium text-zinc-500 dark:text-zinc-400">Responsable del tratamiento</dt>
-            <dd className="font-medium text-zinc-950 dark:text-white">{controller.name}</dd>
+            <dt className="text-sm font-medium text-fg-muted">Responsable del tratamiento</dt>
+            <dd className="font-medium text-fg">{controller.name}</dd>
           </div>
           <div className="grid gap-1 py-4 sm:grid-cols-[12rem_1fr] sm:gap-4">
-            <dt className="text-sm font-medium text-zinc-500 dark:text-zinc-400">Contacto de privacidad</dt>
+            <dt className="text-sm font-medium text-fg-muted">Contacto de privacidad</dt>
             <dd>
               <ContactValue controller={controller} embedded={embedded} />
             </dd>
           </div>
           <div className="grid gap-1 py-4 sm:grid-cols-[12rem_1fr] sm:gap-4">
-            <dt className="text-sm font-medium text-zinc-500 dark:text-zinc-400">Rol de Vigilia</dt>
+            <dt className="text-sm font-medium text-fg-muted">Rol de Vigilia</dt>
             <dd>
               Encargado del tratamiento: es la plataforma tecnológica que usa la administración y trata los datos por
               cuenta de ella y según sus instrucciones.
@@ -353,8 +380,8 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
       <PolicySection id="datos" headingTag={headingTag}>
         <ul role="list" className="grid gap-3 sm:grid-cols-2">
           {DATA_CATEGORIES.map((category) => (
-            <li key={category.title} className="rounded-xl p-4 ring-1 ring-zinc-950/5 dark:ring-white/10">
-              <p className="font-semibold text-zinc-950 dark:text-white">{category.title}</p>
+            <li key={category.title} className="rounded-xl p-4 ring-1 ring-border">
+              <p className="font-semibold text-fg">{category.title}</p>
               <p className="mt-1 text-sm/6">{category.detail}</p>
             </li>
           ))}
@@ -368,10 +395,10 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
 
       <PolicySection id="finalidades" headingTag={headingTag}>
         <p>Cada uso de los datos tiene una base de licitud del artículo 13 de la ley:</p>
-        <dl className="divide-y divide-zinc-950/5 border-y border-zinc-950/5 dark:divide-white/5 dark:border-white/5">
+        <dl className="divide-y divide-border/60 border-y border-border/60">
           {PURPOSES.map((item) => (
             <div key={item.purpose} className="grid gap-1 py-4 md:grid-cols-2 md:gap-6">
-              <dt className="font-medium text-zinc-950 dark:text-white">{item.purpose}</dt>
+              <dt className="font-medium text-fg">{item.purpose}</dt>
               <dd className="text-sm/6">{item.basis}</dd>
             </div>
           ))}
@@ -388,26 +415,26 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
           {PROCESSORS.map((processor) => (
             <li
               key={processor.name}
-              className="flex flex-col rounded-xl p-5 ring-1 ring-zinc-950/10 dark:ring-white/10"
+              className="flex flex-col rounded-xl p-5 ring-1 ring-border"
             >
               <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                <p className="font-semibold text-zinc-950 dark:text-white">{processor.name}</p>
-                <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">{processor.location}</p>
+                <p className="font-semibold text-fg">{processor.name}</p>
+                <p className="text-xs font-medium text-fg-muted">{processor.location}</p>
               </div>
               <p className="mt-2 text-sm/6">{processor.service}</p>
               <p className="mt-2 text-sm/6">
                 <Strong>Datos:</Strong> {processor.data}
               </p>
               {processor.note && (
-                <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-sm/6 text-amber-900 dark:bg-amber-400/10 dark:text-amber-200">
+                <p className="mt-3 rounded-lg bg-warning/10 px-3 py-2 text-sm/6 text-warning">
                   {processor.note}
                 </p>
               )}
             </li>
           ))}
         </ul>
-        <div className="rounded-xl bg-zinc-50 p-5 dark:bg-white/5">
-          <p className="font-semibold text-zinc-950 dark:text-white">Otros terceros: fuentes tipográficas</p>
+        <div className="rounded-xl bg-surface-2/50 p-5">
+          <p className="font-semibold text-fg">Otros terceros: fuentes tipográficas</p>
           <p className="mt-1 text-sm/6">
             Al abrir la aplicación o esta página, tu navegador descarga las fuentes tipográficas desde servidores
             externos, que reciben tu dirección IP y datos técnicos del navegador:
@@ -459,18 +486,18 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
       <PolicySection id="derechos" headingTag={headingTag}>
         <ul role="list" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {RIGHTS.map((right) => (
-            <li key={right.name} className="rounded-xl bg-zinc-50 p-4 dark:bg-white/5">
-              <p className="font-semibold text-zinc-950 dark:text-white">{right.name}</p>
+            <li key={right.name} className="rounded-xl bg-surface-2/50 p-4">
+              <p className="font-semibold text-fg">{right.name}</p>
               <p className="mt-1 text-sm/6">{right.detail}</p>
             </li>
           ))}
         </ul>
 
         <div>
-          <p className="font-semibold text-zinc-950 dark:text-white">Cómo ejercerlos</p>
+          <p className="font-semibold text-fg">Cómo ejercerlos</p>
           <ol className="mt-3 space-y-3">
             <li className="grid grid-cols-[1.75rem_1fr] gap-2">
-              <span aria-hidden="true" className="font-mono text-sm text-indigo-600 dark:text-indigo-400">1.</span>
+              <span aria-hidden="true" className="font-mono text-sm text-accent">1.</span>
               <span>
                 {controller.contactEmail === null ? (
                   <>
@@ -487,33 +514,33 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
               </span>
             </li>
             <li className="grid grid-cols-[1.75rem_1fr] gap-2">
-              <span aria-hidden="true" className="font-mono text-sm text-indigo-600 dark:text-indigo-400">2.</span>
+              <span aria-hidden="true" className="font-mono text-sm text-accent">2.</span>
               <span>Se te puede pedir que acredites tu identidad, para no entregar tus datos a otra persona.</span>
             </li>
             <li className="grid grid-cols-[1.75rem_1fr] gap-2">
-              <span aria-hidden="true" className="font-mono text-sm text-indigo-600 dark:text-indigo-400">3.</span>
+              <span aria-hidden="true" className="font-mono text-sm text-accent">3.</span>
               <span>
                 La respuesta llega en un plazo de <Strong>{RIGHTS_RESPONSE_DAYS} días corridos</Strong>, prorrogable una
                 vez por otros {RIGHTS_RESPONSE_DAYS} días. Si se prorroga, se te avisa.
               </span>
             </li>
             <li className="grid grid-cols-[1.75rem_1fr] gap-2">
-              <span aria-hidden="true" className="font-mono text-sm text-indigo-600 dark:text-indigo-400">4.</span>
+              <span aria-hidden="true" className="font-mono text-sm text-accent">4.</span>
               <span>Ejercer tus derechos es gratuito.</span>
             </li>
           </ol>
         </div>
 
-        <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-5 dark:border-indigo-400/20 dark:bg-indigo-400/10">
-          <p className="font-semibold text-indigo-950 dark:text-indigo-100">¿Tienes cuenta de residente?</p>
-          <p className="mt-1 text-sm/6 text-indigo-900 dark:text-indigo-200">
+        <div className="rounded-xl bg-selected p-5">
+          <p className="font-semibold text-fg">¿Tienes cuenta de residente?</p>
+          <p className="mt-1 text-sm/6 text-fg">
             Puedes descargar tus datos cuando quieras desde{' '}
             {embedded ? (
               <Strong>Mi perfil</Strong>
             ) : (
               <Link
                 to={PROFILE_PRIVACY_PATH}
-                className="font-medium underline decoration-indigo-600/40 underline-offset-4 hover:decoration-indigo-600"
+                className="font-medium text-accent underline decoration-accent/40 underline-offset-4 hover:decoration-accent"
               >
                 Mi perfil
               </Link>
@@ -521,12 +548,12 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
             , en <Strong>Privacidad y mis datos → Descargar mis datos</Strong> (acceso y portabilidad), y corregir tus
             datos de contacto en Información personal. El archivo incluye:
           </p>
-          <ul className="mt-2 list-disc space-y-0.5 pl-5 text-sm/6 text-indigo-900 dark:text-indigo-200">
+          <ul className="mt-2 list-disc space-y-0.5 pl-5 text-sm/6 text-fg">
             {DATA_EXPORT_CONTENTS.map((item) => (
               <li key={item}>{item}</li>
             ))}
           </ul>
-          <p className="mt-2 text-sm/6 text-indigo-900 dark:text-indigo-200">
+          <p className="mt-2 text-sm/6 text-fg">
             No incluye {DATA_EXPORT_EXCLUDED}: esos datos se piden por correo, como se indica arriba.
           </p>
         </div>
@@ -595,8 +622,8 @@ export function PrivacyPolicyContent({ embedded = false }: PrivacyPolicyContentP
           resultado. Si el reconocimiento llegara a abrir accesos o a tener otro efecto, se publicará una versión nueva de
           esta política. Tus tomas no se usan para entrenar ni ajustar sistemas sin tu autorización.
         </p>
-        <div className="rounded-xl bg-zinc-50 p-5 dark:bg-white/5">
-          <p className="font-semibold text-zinc-950 dark:text-white">
+        <div className="rounded-xl bg-surface-2/50 p-5">
+          <p className="font-semibold text-fg">
             Si cruzas por una cámara con comparación y no registraste tu rostro
           </p>
           <p className="mt-2 text-sm/6">

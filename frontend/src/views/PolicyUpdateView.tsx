@@ -56,7 +56,7 @@ function readFrom(state: unknown): unknown {
 /**
  * `/policy-update`: la política de privacidad vigente no está aceptada. Fuera del armazón de la app (sin menú):
  * quien llega aquí puede leerla, aceptarla o salir. El residente, que no puede usar la app sin aceptar, además
- * puede ir a ver o borrar sus datos; el personal puede dejarlo para después ("Ahora no"). Sin sesión va al login; si
+ * puede ir a ver o descargar sus datos; el personal puede dejarlo para después ("Ahora no"). Sin sesión va al login; si
  * no hace falta aceptar nada va a donde iba (una ruta interna segura) o a su inicio, así la pantalla no se puede
  * revisitar por la URL.
  */
@@ -161,7 +161,7 @@ function PolicyUpdateScreen({ user, destination }: PolicyUpdateScreenProps) {
             </a>
             {optional ? null : (
               <Link to={PROFILE_PRIVACY_PATH} className={LINK_CLASS}>
-                No acepto: ver o borrar mis datos
+                No acepto: ver o descargar mis datos
               </Link>
             )}
           </div>
