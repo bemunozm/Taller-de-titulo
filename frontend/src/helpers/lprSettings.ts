@@ -3,6 +3,7 @@ import {
   LPR_ACTIONS,
   LPR_DETECTOR_IMGSZ_VALUES,
   LPR_DIRECTIONS,
+  LPR_EMIT_ON,
   LPR_MIN_CONFIRM_READS_ACCESS,
   directionLineSchema,
   zonePolygonsSchema,
@@ -92,6 +93,7 @@ export interface LprFormCopy {
   maxWidthBelowMin: string
   maxRatioBelowMin: string
   accessMinReads: (min: number) => string
+  lineCrossingNeedsLine: string
 }
 
 export const DEFAULT_LPR_FORM_COPY: LprFormCopy = {
@@ -111,6 +113,7 @@ export const DEFAULT_LPR_FORM_COPY: LprFormCopy = {
   maxWidthBelowMin: 'El ancho máximo no puede ser menor que el mínimo',
   maxRatioBelowMin: 'La relación máxima no puede ser menor que la mínima',
   accessMinReads: (min) => `Con control de acceso se requieren al menos ${min} lecturas`,
+  lineCrossingNeedsLine: 'Para registrar solo al cruzar la línea, dibuja la línea de sentido',
 }
 
 /**
@@ -123,6 +126,7 @@ export function buildLprFormSchema(copy: LprFormCopy = DEFAULT_LPR_FORM_COPY) {
   .object({
     action: z.enum(LPR_ACTIONS),
     direction: z.enum(['', ...LPR_DIRECTIONS] as const).transform(emptyToUndefined),
+    emitOn: z.enum(LPR_EMIT_ON),
     detectorImgsz: z.enum(IMGSZ_FIELD_VALUES).transform((value): DetectorImgsz | undefined => {
       const parsed = LPR_DETECTOR_IMGSZ_VALUES.find((size) => String(size) === value)
       return parsed
@@ -139,6 +143,10 @@ export function buildLprFormSchema(copy: LprFormCopy = DEFAULT_LPR_FORM_COPY) {
     directionLine: directionLineSchema.nullable(),
   })
   .superRefine((value, ctx) => {
+    // Sin línea no hay cruce que esperar: el backend lo rechaza (400).
+    if (value.emitOn === 'lineCrossing' && value.directionLine === null) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['emitOn'], message: copy.lineCrossingNeedsLine })
+    }
     // Pares de recorte obligatorios (contrato): uno sin el otro lo rechaza el backend.
     const hasMaxWidth = value.unlimitedMaxWidth || value.maxWidth !== undefined
     if (value.minWidth !== undefined && !hasMaxWidth) {
@@ -215,6 +223,8 @@ export function toLprFormValues(settings: LprSettings | null): LprFormValues {
     // configuración (o sin `action`) la cámara solo registra, y se muestra así.
     action: settings?.action ?? 'register',
     direction: settings?.direction ?? '',
+    // Ausente = 'read'; una configuración guardada con 'lineCrossing' sin línea se muestra tal cual y avisa al guardar.
+    emitOn: settings?.emitOn ?? 'read',
     detectorImgsz: settings?.detectorImgsz === undefined ? '' : String(settings.detectorImgsz),
     sampleFps: numberToField(settings?.sampleFps),
     minWidth: numberToField(crop?.minWidth),
@@ -237,6 +247,8 @@ export function toLprFormValues(settings: LprSettings | null): LprFormValues {
 export function toLprSettingsPayload(values: LprFormOutput): LprSettings {
   const payload: LprSettings = { action: values.action }
   if (values.direction !== undefined) payload.direction = values.direction
+  // 'read' es el default del backend: se omite, igual que el resto de los opcionales (el PATCH reemplaza todo).
+  if (values.emitOn === 'lineCrossing') payload.emitOn = values.emitOn
   if (values.detectorImgsz !== undefined) payload.detectorImgsz = values.detectorImgsz
   if (values.sampleFps !== undefined) payload.sampleFps = values.sampleFps
   if (values.confirmReads !== undefined) payload.confirmReads = values.confirmReads

@@ -542,6 +542,11 @@ class WorkerConfig(BaseModel):
     # Linea de direccion normalizada 0-1 (contrato `lprSettings.directionLine`):
     # {'from': {'x','y'}, 'to': {'x','y'}, 'exitSide': 'left'|'right'}. None = sin linea.
     direction_line: Optional[Dict[str, Any]] = None
+    # Cuando emite una patente confirmada (contrato `lprSettings.emitOn`): 'read' = al
+    # confirmar la lectura (default, comportamiento historico); 'lineCrossing' = ademas
+    # el vehiculo debe haber CRUZADO `direction_line` en el sentido de `direction`.
+    # Fail-closed: 'lineCrossing' sin linea valida no emite nada (ver `PlateTracker`).
+    emit_on: str = Field('read', pattern='^(read|lineCrossing)$')
     # Fail-closed: zona de detección inválida y sin una válida previa. La cámara
     # no detecta nada (ver `apply_camera_settings`).
     detection_blocked: bool = False
@@ -626,6 +631,9 @@ MAX_ZONE_POINTS = 100
 ZONE_INVALID_KEY = '_zone_invalid'
 # Idem para `directionLine` (se conserva la previa, como con la zona).
 DIRECTION_LINE_INVALID_KEY = '_direction_line_invalid'
+EMIT_ON_READ = 'read'
+EMIT_ON_LINE_CROSSING = 'lineCrossing'
+EMIT_ON_VALUES = (EMIT_ON_READ, EMIT_ON_LINE_CROSSING)
 
 
 def _as_int(value: Any) -> Optional[int]:
@@ -747,6 +755,15 @@ def camera_settings_updates(settings_dict: Optional[Mapping[str, Any]]) -> Dict[
             updates[DIRECTION_LINE_INVALID_KEY] = True
         else:
             updates['direction_line'] = line.to_settings()
+
+    emit_on = settings_dict.get('emitOn')
+    if emit_on is not None:
+        if emit_on in EMIT_ON_VALUES:
+            # 'lineCrossing' sin linea valida SE APLICA igual (fail-closed): el tracker no
+            # emite hasta recibir una linea; ignorarlo reabriria el guardado de autos de la calle.
+            updates['emit_on'] = emit_on
+        else:
+            warn('emitOn', emit_on)
 
     imgsz = settings_dict.get('detectorImgsz')
     if imgsz is not None:

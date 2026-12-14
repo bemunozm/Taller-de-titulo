@@ -33,6 +33,8 @@ def _expected_fields(settings):
             expected['zone'] = value
         elif key == 'directionLine':
             expected['direction_line'] = value
+        elif key == 'emitOn':
+            expected['emit_on'] = value
         elif key == 'detectorImgsz':
             expected['detector_imgsz'] = value
         elif key == 'sampleFps':
@@ -54,7 +56,7 @@ def _fields_of(key):
         return ['min_crop_w', 'max_crop_w', 'min_crop_ratio', 'max_crop_ratio']
     return {'detectorImgsz': ['detector_imgsz'], 'sampleFps': ['sample_fps', 'poll_interval'],
             'confirmReads': ['confirm_reads'], 'directionLine': ['direction_line'],
-            'plateRotationDeg': ['plate_rotation_deg']}.get(key, [key])
+            'plateRotationDeg': ['plate_rotation_deg'], 'emitOn': ['emit_on']}.get(key, [key])
 
 
 def test_el_contrato_existe_y_tiene_casos():
@@ -75,6 +77,10 @@ def test_casos_validos_se_aplican(base, case):
 def test_clave_ofensora_no_se_aplica(base, case):
     cfg = apply_camera_settings(base, case['settings'])
     offending = case['offending']
+    if case.get('workerFailClosed'):
+        # `lineCrossing` sin linea: el worker lo APLICA y queda mudo (ver `test_emit_on_*`).
+        assert cfg.emit_on == 'lineCrossing' and cfg.direction_line is None
+        return
     for field in _fields_of(offending):
         if field in WorkerConfig.model_fields:
             assert getattr(cfg, field) == getattr(base, field), f'{case["name"]}: {field} se aplico'
@@ -167,3 +173,33 @@ def test_limites_del_giro_de_placa_del_contrato(base):
     # un valor roto no pisa el resto de la config
     cfg = apply_camera_settings(base, {'plateRotationDeg': 99, 'sampleFps': 4})
     assert cfg.plate_rotation_deg == 0.0 and cfg.sample_fps == 4.0
+
+
+def test_emit_on_valores_del_contrato(base):
+    rule = CASES['rules']['emitOn']
+    assert base.emit_on == rule['default'] == 'read'   # ausente = comportamiento historico
+    line = {'from': {'x': 0.2, 'y': 0.7}, 'to': {'x': 0.85, 'y': 0.75}, 'exitSide': 'left'}
+    for value in rule['values']:
+        assert apply_camera_settings(base, {'emitOn': value, 'directionLine': line}).emit_on == value
+    for bad in ('always', '', 1, True, None, ['read']):
+        assert apply_camera_settings(base, {'emitOn': bad}).emit_on == 'read'
+    # un valor roto no pisa el resto de la config
+    assert apply_camera_settings(base, {'emitOn': 'always', 'sampleFps': 4}).sample_fps == 4.0
+
+
+def test_emit_on_ausente_quita_el_modo_en_el_refetch(base):
+    line = {'from': {'x': 0.2, 'y': 0.7}, 'to': {'x': 0.85, 'y': 0.75}, 'exitSide': 'left'}
+    current = apply_camera_settings(base, {'emitOn': 'lineCrossing', 'directionLine': line})
+    assert current.emit_on == 'lineCrossing'
+    assert apply_camera_settings(base, {'directionLine': line}, previous=current).emit_on == 'read'
+
+
+def test_emit_on_line_crossing_sin_linea_valida_es_fail_closed(base):
+    """Se aplica el modo aunque la linea falte o venga rota: el tracker no emite nada."""
+    from lpr.processor.pipeline import make_tracker
+    broken = {'from': {'x': 0.5, 'y': 0.5}, 'to': {'x': 0.52, 'y': 0.51}, 'exitSide': 'left'}
+    for settings in ({'emitOn': 'lineCrossing'}, {'emitOn': 'lineCrossing', 'directionLine': broken}):
+        cfg = apply_camera_settings(base, settings)
+        assert cfg.emit_on == 'lineCrossing' and cfg.direction_line is None
+        tracker = make_tracker(cfg)
+        assert tracker.require_line_crossing is True and tracker.direction_line is None

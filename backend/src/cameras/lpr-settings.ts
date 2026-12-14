@@ -7,6 +7,13 @@ import type { GuardianZone } from './entities/camera.entity';
  */
 export type LprAction = 'register' | 'access';
 export type LprDirection = 'entry' | 'exit' | 'both';
+/**
+ * Cuándo emite el worker una patente confirmada:
+ * - `read` (default si falta): basta con leerla `confirmReads` veces.
+ * - `lineCrossing`: además el vehículo debe cruzar `directionLine` en el
+ *   sentido configurado (descarta autos de la calle o estacionados).
+ */
+export type LprEmitOn = 'read' | 'lineCrossing';
 
 export const LPR_ACTIONS: readonly LprAction[] = ['register', 'access'];
 export const LPR_DIRECTIONS: readonly LprDirection[] = [
@@ -14,6 +21,7 @@ export const LPR_DIRECTIONS: readonly LprDirection[] = [
   'exit',
   'both',
 ];
+export const LPR_EMIT_ON: readonly LprEmitOn[] = ['read', 'lineCrossing'];
 export type LprExitSide = 'left' | 'right';
 export const LPR_EXIT_SIDES: readonly LprExitSide[] = ['left', 'right'];
 /** Longitud mínima (normalizada) de la línea de dirección. */
@@ -60,6 +68,11 @@ export interface LprSettings {
   /** Línea de cruce para medir la dirección (entrada/salida). */
   directionLine?: LprDirectionLine;
   /**
+   * Cuándo emite el worker una patente confirmada. Ausente = `read`
+   * (comportamiento histórico). `lineCrossing` exige `directionLine`.
+   */
+  emitOn?: LprEmitOn;
+  /**
    * Grados (-45..45) que se gira el recorte de la placa en sentido
    * antihorario antes del OCR, para enderezar placas inclinadas. Ausente o 0 =
    * sin giro.
@@ -90,6 +103,22 @@ export function isRegisterOnly(settings: unknown): boolean {
     return true;
   }
   return (settings as { action?: unknown }).action !== 'access';
+}
+
+/**
+ * ¿La cámara solo emite patentes cuyo vehículo cruzó la línea de dirección
+ * (`emitOn: 'lineCrossing'`)? Tolerante a un valor corrupto en el jsonb: solo
+ * el literal exacto activa el modo.
+ */
+export function emitsOnLineCrossing(settings: unknown): boolean {
+  if (
+    typeof settings !== 'object' ||
+    settings === null ||
+    Array.isArray(settings)
+  ) {
+    return false;
+  }
+  return (settings as { emitOn?: unknown }).emitOn === 'lineCrossing';
 }
 
 /**

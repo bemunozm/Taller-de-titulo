@@ -44,6 +44,7 @@ const entity = {
     sampleFps: 4,
     confirmReads: 2,
     plateRotationDeg: 5,
+    emitOn: 'lineCrossing',
     zone: [[{ x: 0.1, y: 0.1 }], [{ x: 0.2, y: 0.2 }]],
     directionLine: {
       from: { x: 0.1, y: 0.5 },
@@ -166,6 +167,7 @@ describe('instantáneas acotadas de cámara', () => {
         sampleFps: 4,
         confirmReads: 2,
         plateRotationDeg: 5,
+        emitOn: 'lineCrossing',
         zoneCount: 2,
         hasDirectionLine: true,
         directionLineExitSide: 'right',

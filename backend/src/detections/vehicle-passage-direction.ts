@@ -159,6 +159,42 @@ export function directionMismatchReason(fixed: FixedAccessDirection): string {
     : 'Cámara de entrada: el vehículo venía saliendo - solo se registra, no se evalúa acceso';
 }
 
+/** Motivo (visible en la trazabilidad) cuando falta el cruce de línea exigido. */
+export const LINE_CROSSING_REQUIRED_REASON =
+  'Cámara configurada para emitir solo al cruzar la línea: la lectura no trae un cruce de línea verificado - solo se registra, no se evalúa acceso';
+
+/** Motivo cuando el cruce de línea fue en sentido contrario al configurado. */
+export function lineCrossingDirectionReason(
+  configured: FixedAccessDirection,
+): string {
+  return configured === 'entry'
+    ? 'Cámara configurada para emitir al cruzar la línea en entrada: el cruce fue de salida - solo se registra, no se evalúa acceso'
+    : 'Cámara configurada para emitir al cruzar la línea en salida: el cruce fue de entrada - solo se registra, no se evalúa acceso';
+}
+
+/**
+ * Resguardo de una cámara con `emitOn: 'lineCrossing'` (defensa ante un worker
+ * desactualizado que emita sin exigir el cruce): una lectura solo puede decidir
+ * acceso si su fuente EFECTIVA (ya pasada por `verifyReadingSource`) es `line`
+ * y el sentido del cruce coincide con el configurado (`entry`/`exit`; `both` o
+ * ausente acepta cualquiera). Devuelve el motivo para no abrir, o `null`.
+ */
+export function lineCrossingBlockReason(
+  configuredDirection: unknown,
+  reading: DirectionReading,
+): string | null {
+  if (reading.source !== 'line' || !isKnown(reading.direction)) {
+    return LINE_CROSSING_REQUIRED_REASON;
+  }
+  if (
+    (configuredDirection === 'entry' || configuredDirection === 'exit') &&
+    reading.direction !== configuredDirection
+  ) {
+    return lineCrossingDirectionReason(configuredDirection);
+  }
+  return null;
+}
+
 /**
  * ¿Una cámara de acceso con sentido fijo NO debe decidir esta lectura porque
  * la pasada ya va en el sentido contrario?

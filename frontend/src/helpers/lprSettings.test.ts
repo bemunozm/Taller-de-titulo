@@ -41,6 +41,39 @@ describe('línea de dirección en el formulario LPR', () => {
   })
 })
 
+describe('emitOn (registrar solo al cruzar la línea) en el formulario LPR', () => {
+  it('ausente se carga como "read" y no viaja en el payload', () => {
+    expect(toLprFormValues(null).emitOn).toBe('read')
+    expect(toLprFormValues({ action: 'register', emitOn: 'read' }).emitOn).toBe('read')
+    expect(submit({ action: 'register', emitOn: 'read', directionLine: LINE })).toEqual({
+      action: 'register',
+      directionLine: LINE,
+    })
+  })
+
+  it('"lineCrossing" con línea se carga y se reenvía, y pasa el esquema estricto', () => {
+    const saved: LprSettings = { action: 'access', emitOn: 'lineCrossing', directionLine: LINE, confirmReads: 3 }
+    expect(toLprFormValues(saved).emitOn).toBe('lineCrossing')
+    const payload = submit(saved)
+    expect(payload).toEqual(saved)
+    expect(lprSettingsRequestSchema.safeParse(payload).success).toBe(true)
+  })
+
+  it('"lineCrossing" sin línea se rechaza en el formulario, en el error de emitOn', () => {
+    const values = { ...toLprFormValues(null), emitOn: 'lineCrossing' as const }
+    const parsed = lprFormSchema.safeParse(values)
+    expect(parsed.success).toBe(false)
+    if (parsed.success) return
+    expect(parsed.error.issues.map((issue) => issue.path[0])).toContain('emitOn')
+  })
+
+  it('el esquema estricto de escritura también lo rechaza sin línea', () => {
+    expect(lprSettingsRequestSchema.safeParse({ emitOn: 'lineCrossing' }).success).toBe(false)
+    expect(lprSettingsRequestSchema.safeParse({ emitOn: 'read' }).success).toBe(true)
+    expect(lprSettingsRequestSchema.safeParse({ emitOn: 'otro' }).success).toBe(false)
+  })
+})
+
 describe('valores recomendados para patentes', () => {
   it('completan resolución, FPS, recorte y lecturas, y el payload pasa el esquema estricto', () => {
     const values = { ...toLprFormValues(null), ...recommendedPlateFormValues() }

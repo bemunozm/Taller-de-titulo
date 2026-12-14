@@ -703,6 +703,75 @@ describe('PlatesSheet: zona de lectura y línea de sentido en la misma hoja', ()
     expect(screen.getByText(/se registran igual, con su sentido real/)).toBeInTheDocument()
   })
 
+  describe('registrar solo al cruzar la línea', () => {
+    const SWITCH = { name: 'Registrar solo al cruzar la línea' }
+
+    it('sin línea el interruptor está apagado, deshabilitado y explica por qué', async () => {
+      await renderSheet(null)
+
+      const toggle = screen.getByRole('switch', SWITCH)
+      expect(toggle).toBeDisabled()
+      expect(toggle).toHaveAttribute('aria-checked', 'false')
+      expect(screen.getByText(/Dibuja primero la línea de sentido/)).toBeInTheDocument()
+    })
+
+    it('con línea se puede activar y viaja emitOn "lineCrossing" con la línea', async () => {
+      const { user } = await renderSheet({ action: 'register', directionLine: LINE })
+
+      expect(screen.getByRole('switch', SWITCH)).toBeEnabled()
+      await user.click(screen.getByRole('switch', SWITCH))
+      expect(screen.getByRole('switch', SWITCH)).toHaveAttribute('aria-checked', 'true')
+      await user.click(screen.getByRole('button', SAVE))
+
+      await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
+      expect(lastSavedPayload()).toEqual({ action: 'register', emitOn: 'lineCrossing', directionLine: LINE })
+    })
+
+    it('carga activo, y al desactivarlo se guarda sin emitOn (vuelve a "read")', async () => {
+      const { user } = await renderSheet({ action: 'register', emitOn: 'lineCrossing', directionLine: LINE })
+
+      expect(screen.getByRole('switch', SWITCH)).toHaveAttribute('aria-checked', 'true')
+      await user.click(screen.getByRole('switch', SWITCH))
+      await user.click(screen.getByRole('button', SAVE))
+
+      await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
+      expect(lastSavedPayload()).toEqual({ action: 'register', directionLine: LINE })
+    })
+
+    it('al borrar la línea con la opción activa avisa y no guarda; se puede desactivar', async () => {
+      const { user } = await renderSheet({ action: 'register', emitOn: 'lineCrossing', directionLine: LINE })
+
+      await user.click(screen.getByRole('button', { name: 'Editar línea de sentido' }))
+      await user.click(screen.getByRole('button', { name: /Borrar línea/ }))
+
+      expect(screen.getByRole('alert')).toHaveTextContent(/Dibuja la línea de sentido o desactiva/)
+      const toggle = screen.getByRole('switch', SWITCH)
+      expect(toggle).toBeEnabled()
+      await user.click(screen.getByRole('button', SAVE))
+      expect(cameraApi.updateCameraLprSettings).not.toHaveBeenCalled()
+
+      await user.click(toggle)
+      expect(screen.queryByText(/Dibuja la línea de sentido o desactiva/)).not.toBeInTheDocument()
+      await user.click(screen.getByRole('button', SAVE))
+      await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
+      expect(lastSavedPayload()).toEqual({ action: 'register' })
+    })
+
+    it('con "Abrir el portón" lo dice en la descripción y activo oculta la nota de "se registran igual"', async () => {
+      const { user } = await renderSheet({ action: 'access', confirmReads: 3, directionLine: LINE })
+
+      await user.click(screen.getByRole('switch', SWITCH))
+      expect(screen.getByText(/la patente se registra y abre el portón solo cuando el vehículo cruza la línea/)).toBeInTheDocument()
+      expect(screen.queryByText(/La línea manda sobre el sentido elegido arriba/)).not.toBeInTheDocument()
+    })
+
+    it('sin permiso el interruptor no se puede cambiar', async () => {
+      await renderSheet({ directionLine: LINE }, { canEdit: false })
+
+      expect(screen.getByRole('switch', SWITCH)).toBeDisabled()
+    })
+  })
+
   it('cambiar el sentido no mueve la flecha: recalcula exitSide y se guarda así', async () => {
     const { user } = await renderSheet({ direction: 'exit', directionLine: { ...LINE, exitSide: 'left' } })
 

@@ -377,6 +377,8 @@ export type LprExitSide = (typeof LPR_EXIT_SIDES)[number]
 // Todos los campos son opcionales: el worker mezcla lo presente sobre sus defaults.
 export const LPR_ACTIONS = ['register', 'access'] as const
 export const LPR_DIRECTIONS = ['entry', 'exit', 'both'] as const
+/** Cuándo emite la cámara: al leer la patente (default) o solo al cruzar la línea de sentido (exige `directionLine`). */
+export const LPR_EMIT_ON = ['read', 'lineCrossing'] as const
 export const LPR_DETECTOR_IMGSZ_VALUES = [640, 960, 1280, 1920] as const
 
 export const lprCropSettingsSchema = z.object({
@@ -390,6 +392,7 @@ export const lprCropSettingsSchema = z.object({
 const lprSettingsShape = {
     action: z.enum(LPR_ACTIONS).optional(),
     direction: z.enum(LPR_DIRECTIONS).optional(),
+    emitOn: z.enum(LPR_EMIT_ON).optional(),
     zone: zonePolygonsSchema.optional(),
     directionLine: directionLineReadSchema.optional(),
     detectorImgsz: z
@@ -438,6 +441,13 @@ export const lprSettingsRequestSchema = z
                 ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['crop', 'maxRatio'], message: 'maxRatio < minRatio' })
             }
         }
+        if (value.emitOn === 'lineCrossing' && value.directionLine === undefined) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ['emitOn'],
+                message: 'emitOn "lineCrossing" exige directionLine',
+            })
+        }
         if (
             value.action === 'access' &&
             value.confirmReads !== undefined &&
@@ -453,6 +463,7 @@ export const lprSettingsRequestSchema = z
 
 export type LprAction = (typeof LPR_ACTIONS)[number]
 export type LprDirection = (typeof LPR_DIRECTIONS)[number]
+export type LprEmitOn = (typeof LPR_EMIT_ON)[number]
 export type LprCropSettings = z.infer<typeof lprCropSettingsSchema>
 export type LprSettings = z.infer<typeof lprSettingsSchema>
 

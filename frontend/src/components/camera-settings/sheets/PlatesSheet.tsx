@@ -26,16 +26,18 @@ import { DRAW_COLORS, LINE_COLOR } from '../editor/editorColors'
 import { hasPendingDrawing, toPolygons } from '../editor/editorState'
 import { ImageEditor } from '../editor/ImageEditor'
 import { useImageEditor } from '../editor/useImageEditor'
-import { RadioChoice, ToolCard } from './controls'
+import { RadioChoice, ToggleSwitch, ToolCard } from './controls'
 import { PlatesAdvancedFields, type PlatesAdvancedValues } from './PlatesAdvancedFields'
 import {
   ACCESS_WARNING,
   ACTION_HELP,
+  LINE_CROSSING_LABEL,
   LINE_PRIORITY_NOTE,
   MEANING_RADIO_HELP,
   RESET_PLATES_COPY,
   SAVED_MESSAGE,
   describeDirection,
+  describeLineCrossing,
   describeLineCard,
   describeZoneCard,
   platesFormSchema,
@@ -238,6 +240,7 @@ function PlatesSheetForm({ camera, canEdit, initial, onClose, exit }: FormProps)
   const fixedMeaning = meaningForRole(role)
   const meaning: TravelMeaning = fixedMeaning ?? chosenMeaning
   const preset = detectQualityPreset(fields)
+  const lineCrossingActive = fields.emitOn === 'lineCrossing'
 
   // Cualquier cambio retira el aviso del pie (ya no describe lo que hay en pantalla).
   useEffect(() => setAlert(null), [valuesKey])
@@ -423,7 +426,28 @@ function PlatesSheetForm({ camera, canEdit, initial, onClose, exit }: FormProps)
             La línea de sentido no es válida: vuelve a dibujarla (debe tener cierto largo y quedar dentro de la imagen).
           </p>
         ) : null}
-        {state.line ? <Notice tone="info">{LINE_PRIORITY_NOTE}</Notice> : null}
+        {state.line && !lineCrossingActive ? <Notice tone="info">{LINE_PRIORITY_NOTE}</Notice> : null}
+        <div className="flex items-start justify-between gap-4 pt-1">
+          <div className="flex min-w-0 flex-col gap-1">
+            <span className="text-sm font-semibold text-fg">
+              {LINE_CROSSING_LABEL}
+            </span>
+            <p className="text-[13px] leading-snug text-fg-muted">
+              {describeLineCrossing(fields.action, state.line !== null, lineCrossingActive)}
+            </p>
+          </div>
+          <ToggleSwitch
+            label={LINE_CROSSING_LABEL}
+            checked={lineCrossingActive}
+            disabled={!canEdit || (!lineCrossingActive && state.line === null)}
+            onChange={(checked) => update({ emitOn: checked ? 'lineCrossing' : 'read' })}
+          />
+        </div>
+        {errors.emitOn ? (
+          <p role="alert" className="text-xs text-danger">
+            {errors.emitOn}
+          </p>
+        ) : null}
         {state.line && fixedMeaning === null ? (
           <div className="flex flex-col gap-1">
             <RadioChoice<TravelMeaning>

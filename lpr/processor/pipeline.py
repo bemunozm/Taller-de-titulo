@@ -281,6 +281,7 @@ def make_tracker(cfg: Any, clock: Optional[Callable[[], float]] = None) -> Plate
         direction_line=direction_line_of(cfg),
         vote_settle_seconds=float(settings.LPR_VOTE_SETTLE_SECONDS),
         freeze_text_after_settle=bool(settings.LPR_VOTE_FREEZE_AFTER_SETTLE),
+        emit_on=getattr(cfg, 'emit_on', 'read'),
         **kwargs,
     )
 
