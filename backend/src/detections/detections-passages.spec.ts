@@ -814,6 +814,123 @@ describe('DetectionsService — pasadas', () => {
     });
   });
 
+  describe('cámara con emitOn lineCrossing (resguardo ante un worker desactualizado)', () => {
+    const lineCrossingCamera = {
+      action: 'access',
+      direction: 'exit',
+      directionLine: LINE,
+      emitOn: 'lineCrossing',
+    } as const;
+
+    function expectRegisteredWithoutOpening(reasonPart: string): void {
+      expect(hub.sendDoorOpen).not.toHaveBeenCalled();
+      expect(vehiclesService.findByPlate).not.toHaveBeenCalled();
+      expect(notifications.notify).not.toHaveBeenCalled();
+      expect(attemptsRepo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          decision: 'Registrado',
+          reason: expect.stringContaining(reasonPart) as string,
+        }),
+      );
+    }
+
+    it('cruce de línea en el sentido configurado: decide y abre como siempre', async () => {
+      camera.lprSettings = lineCrossingCamera;
+
+      const result = await service.createDetection(
+        dto({ direction: 'exit', direction_source: 'line' }),
+        ORG,
+      );
+
+      expect(hub.sendDoorOpen).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ attempt: { decision: 'Permitido' } });
+    });
+
+    it('fuente camera (sentido fijo sin cruce): NO abre, registra con motivo visible', async () => {
+      camera.lprSettings = lineCrossingCamera;
+
+      await service.createDetection(
+        dto({ direction: 'exit', direction_source: 'camera' }),
+        ORG,
+      );
+
+      expectRegisteredWithoutOpening('emitir solo al cruzar la línea');
+    });
+
+    it.each(['motion', 'width', 'none'] as const)(
+      'fuente %s: NO abre',
+      async (source) => {
+        camera.lprSettings = lineCrossingCamera;
+
+        await service.createDetection(
+          dto({ direction: 'exit', direction_source: source }),
+          ORG,
+        );
+
+        expectRegisteredWithoutOpening('emitir solo al cruzar la línea');
+      },
+    );
+
+    it('worker sin dirección ni fuente (anterior al cruce): NO abre', async () => {
+      camera.lprSettings = lineCrossingCamera;
+
+      await service.createDetection(dto(), ORG);
+
+      expectRegisteredWithoutOpening('emitir solo al cruzar la línea');
+    });
+
+    it('declara line pero la cámara no tiene directionLine: la fuente baja a width y NO abre', async () => {
+      camera.lprSettings = {
+        action: 'access',
+        direction: 'exit',
+        emitOn: 'lineCrossing',
+      };
+
+      await service.createDetection(
+        dto({ direction: 'exit', direction_source: 'line' }),
+        ORG,
+      );
+
+      expectRegisteredWithoutOpening('emitir solo al cruzar la línea');
+    });
+
+    it('cruce en el sentido contrario al configurado: NO abre', async () => {
+      camera.lprSettings = lineCrossingCamera;
+
+      await service.createDetection(
+        dto({ direction: 'entry', direction_source: 'line' }),
+        ORG,
+      );
+
+      expectRegisteredWithoutOpening('el cruce fue de entrada');
+    });
+
+    it.each(['entry', 'exit'] as const)(
+      'sentido both: acepta un cruce de %s',
+      async (direction) => {
+        camera.lprSettings = { ...lineCrossingCamera, direction: 'both' };
+
+        await service.createDetection(
+          dto({ direction, direction_source: 'line' }),
+          ORG,
+        );
+
+        expect(hub.sendDoorOpen).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('emitOn read (o ausente): sin cambios, abre con fuente camera', async () => {
+      camera.lprSettings = { ...lineCrossingCamera, emitOn: 'read' };
+
+      await service.createDetection(
+        dto({ direction: 'exit', direction_source: 'camera' }),
+        ORG,
+      );
+
+      expect(hub.sendDoorOpen).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('listAttempts', () => {
     it('withPassages:false no consulta pasadas y deja passage en null', async () => {
       const rows = [{ id: 'att-1', passageId: 'passage-1' }] as AccessAttempt[];

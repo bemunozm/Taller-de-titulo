@@ -84,11 +84,16 @@ import {
   type ListAttemptsQueryDto,
 } from './dto/list-attempts-query.dto';
 import { normalizeChileanPlate } from '../common/utils/chilean-format.util';
-import { fixedAccessDirection, isRegisterOnly } from '../cameras/lpr-settings';
+import {
+  emitsOnLineCrossing,
+  fixedAccessDirection,
+  isRegisterOnly,
+} from '../cameras/lpr-settings';
 import { VehiclePassage } from './entities/vehicle-passage.entity';
 import { VehiclePassagesService } from './vehicle-passages.service';
 import {
   directionMismatchReason,
+  lineCrossingBlockReason,
   methodForDirection,
   readDirection,
   verifyReadingSource,
@@ -671,6 +676,23 @@ export class DetectionsService implements OnModuleDestroy {
     // baja del worker, ingesta directa con la API key): solo registra.
     if (!cameraDecidesAccess(camera)) {
       return this.registerOnly(saved, passage, CAMERA_NOT_ANALYZING_REASON);
+    }
+    // Cámara con `emitOn: 'lineCrossing'`: solo una lectura con cruce de línea
+    // verificado (fuente efectiva `line`, ya validada contra la configuración)
+    // y en el sentido configurado puede abrir. El worker ya descarta el resto;
+    // esto cubre a un worker desactualizado que emita sin exigir el cruce.
+    if (emitsOnLineCrossing(camera.lprSettings)) {
+      const effective = verifyReadingSource(
+        readDirection(saved.meta?.direction, saved.meta?.direction_source),
+        camera.lprSettings,
+      );
+      const blockReason = lineCrossingBlockReason(
+        camera.lprSettings?.direction,
+        effective,
+      );
+      if (blockReason !== null) {
+        return this.registerOnly(saved, passage, blockReason);
+      }
     }
     // Cámara de acceso con sentido fijo (`entry`/`exit`) a la que OTRAS cámaras
     // le establecieron el sentido contrario en la pasada: `claim` ya la dejó

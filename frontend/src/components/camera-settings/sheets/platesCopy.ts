@@ -20,6 +20,15 @@ export const PLATES_FORM_COPY: LprFormCopy = {
   maxWidthBelowMin: 'El ancho máximo no puede ser menor que el mínimo.',
   maxRatioBelowMin: 'La forma máxima no puede ser menor que la mínima.',
   accessMinReads: (min) => `Con "Abrir el portón" se necesitan al menos ${min} lecturas.`,
+  lineCrossingNeedsLine: 'Dibuja la línea de sentido o desactiva "Registrar solo al cruzar la línea".',
+}
+
+export const LINE_CROSSING_LABEL = 'Registrar solo al cruzar la línea'
+
+export function describeLineCrossing(action: LprAction, hasLine: boolean, active: boolean): string {
+  if (!hasLine && !active) return 'Dibuja primero la línea de sentido para poder usar esta opción.'
+  const registers = action === 'access' ? 'la patente se registra y abre el portón' : 'la patente se registra'
+  return `Ignora autos estacionados o que pasan por la calle: ${registers} solo cuando el vehículo cruza la línea en el sentido elegido.`
 }
 
 export const platesFormSchema = buildLprFormSchema(PLATES_FORM_COPY)

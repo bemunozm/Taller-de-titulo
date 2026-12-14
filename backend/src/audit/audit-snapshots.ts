@@ -440,6 +440,7 @@ function lprSettingsSummary(
     'detectorImgsz',
     'sampleFps',
     'confirmReads',
+    'emitOn',
     'plateRotationDeg',
   ]);
   summary.zoneCount = Array.isArray(source.zone) ? source.zone.length : 0;

@@ -15,12 +15,13 @@ from lpr.utils.images import encode_evidence_b64, frame_to_pil
 from lpr.utils.capture import failed_read_needs_reconnect, read_timed_out, reconnect_capture
 from lpr.ocr.fast_ocr_adapter import FastPlateOCR
 from lpr.processor.pipeline import STATUS_SHAPE_REJECTED, make_tracker, process_frame, wants_vehicle_tracking
-from lpr.processor.plate_tracker import PlateEmission
+from lpr.processor.plate_tracker import EMIT_ON_LINE_CROSSING, PlateEmission
 from lpr.processor.plate_search import make_plate_search
 from lpr.processor.vehicle_tracker import VehicleTracker
 from lpr.api.client import consumes_dedupe, fetch_camera_json, is_success, post_event
 from lpr.processor.rules import analyze_char_confidences
 from lpr.settings import apply_camera_settings, settings
+from lpr.utils.direction import DirectionLine
 from lpr.utils.pii import mask_plate
 from lpr.utils.rest_mode import (
     ChangeDetector, LatencyEstimator, MotionGate, RestController, catchup_frame_count, catchup_wait_budget,
@@ -35,7 +36,7 @@ from lpr.utils.throughput import ThroughputMeter, format_report
 _LOGGED_CONFIG_FIELDS = (
     'action', 'direction', 'detector_imgsz', 'sample_fps', 'confirm_reads',
     'track_max_gap_seconds', 'min_crop_w', 'max_crop_w', 'min_crop_ratio', 'max_crop_ratio',
-    'detection_blocked', 'direction_line', 'plate_rotation_deg',
+    'detection_blocked', 'direction_line', 'plate_rotation_deg', 'emit_on',
 )
 # Cambios que obligan a rehacer el `PlateTracker` (el resto de la config se lee por frame).
 # `direction_line` NO está: el voto no depende de la línea; `process_frame` se la pasa
@@ -43,7 +44,8 @@ _LOGGED_CONFIG_FIELDS = (
 # `sample_fps` tampoco: no rehace el PlateTracker, solo reconfigura el `VehicleTracker`
 # (`_ensure_vehicle_tracker`: mismo modelo, `track_buffer` nuevo). Rehacer el PlateTracker
 # descarta sus pistas, también las confirmadas que esperaban dirección o asentamiento.
-_TRACKER_FIELDS = ('confirm_reads', 'direction', 'track_max_gap_seconds')
+# `emit_on` SI esta: cambia cuando emite el tracker (al leer / al cruzar la linea) y no se lee por frame.
+_TRACKER_FIELDS = ('confirm_reads', 'direction', 'track_max_gap_seconds', 'emit_on')
 # Modo reposo: un hueco de reposo mayor se comprime a esto en el reloj del pipeline
 # (los vehiculos estacionados en la zona conservan su id y no se vuelven a emitir).
 REST_CLOCK_BRIDGE_SECONDS = 1.0
@@ -57,6 +59,8 @@ REST_CATCHUP_DEFAULT_LATENCY = 0.5
 # la evidencia del HD llega una vez por cuadro procesado; con 2 se tolera un cuadro perdido.
 REST_IDLE_LATENCY_FACTOR = 2.0
 REST_IDLE_FLOOR_MAX_SECONDS = 60.0
+# Aviso (limitado) de una camara `lineCrossing` sin seguimiento de vehiculos.
+LINE_CROSSING_BLIND_WARN_SECONDS = 600.0
 
 
 class _RestRuntime:
@@ -137,6 +141,9 @@ class LprWorker:
         self._throughput = ThroughputMeter()
         # Busqueda de patentes por vehiculo (`LPR_PLATE_SEARCH`): None = zona completa, como siempre.
         self.plate_search = make_plate_search(settings)
+        # `lineCrossing`: ultimo estado reportado de descartes y ultimo aviso de tracker ciego.
+        self._discard_report_state: tuple = (None, {})
+        self._blind_warned_at: Optional[float] = None
 
     # ------------------------------------------------------------------
     # Config por cámara (lprSettings) con refetch en caliente
@@ -186,6 +193,11 @@ class LprWorker:
         rebuild_tracker = any(getattr(old_cfg, f, None) != getattr(new_cfg, f, None)
                               for f in _TRACKER_FIELDS)
         new_tracker = make_tracker(new_cfg) if rebuild_tracker else None
+        if (getattr(new_cfg, 'emit_on', 'read') == EMIT_ON_LINE_CROSSING
+                and DirectionLine.from_settings(getattr(new_cfg, 'direction_line', None)) is None):
+            # Solo llega aqui cuando la config CAMBIO (no en cada refetch): un aviso por cambio.
+            logging.warning('Camara %s con emitOn=lineCrossing pero sin directionLine valida: '
+                            'NO emitira patentes hasta recibir una linea (fail-closed)', new_cfg.camera_id)
         with self._runtime_lock:
             self.cfg = new_cfg
             if new_tracker is not None:
@@ -725,8 +737,43 @@ class LprWorker:
         if line:
             logging.info('%s', line)
 
+    def _log_line_crossing_counters(self) -> None:
+        """Camara `lineCrossing`: descartes de la ventana (y acumulados) por motivo, siempre
+        visibles junto al throughput: sin esto una camara muda (linea mal puesta, zona que no
+        cubre la linea) no deja rastro. Un tracker nuevo (config en caliente) reinicia la cuenta."""
+        with self._runtime_lock:
+            tracker = self.tracker
+        if not getattr(tracker, 'require_line_crossing', False):
+            return
+        totals = dict(tracker.discarded_by_reason)
+        prev_tracker, prev = self._discard_report_state
+        if prev_tracker is not tracker:
+            prev = {}
+        window = {k: v - prev.get(k, 0) for k, v in totals.items() if v - prev.get(k, 0) > 0}
+        self._discard_report_state = (tracker, totals)
+        logging.info('Emision por cruce de linea (%s): descartadas en la ventana=%d %s | acumuladas=%d %s',
+                     getattr(self.cfg, 'camera_id', '?'), sum(window.values()), window or '',
+                     tracker.discarded_no_crossing, totals or '')
+
+    def _warn_line_crossing_blind(self, cfg, vehicle_tracker, now: Optional[float] = None) -> None:
+        """`lineCrossing` sin tracker de vehiculos disponible no puede emitir NUNCA (sin
+        trayectorias no hay cruce): aviso con limite de frecuencia para no inundar el log."""
+        if getattr(cfg, 'emit_on', 'read') != EMIT_ON_LINE_CROSSING:
+            return
+        if vehicle_tracker is not None and getattr(vehicle_tracker, 'available', False):
+            return
+        t = time.monotonic() if now is None else now
+        last = self._blind_warned_at
+        if last is not None and t - last < LINE_CROSSING_BLIND_WARN_SECONDS:
+            return
+        self._blind_warned_at = t
+        logging.warning('Camara %s con emitOn=lineCrossing pero el seguimiento de vehiculos NO esta '
+                        'disponible (modelo sin cargar): no emitira patentes hasta que cargue',
+                        getattr(cfg, 'camera_id', '?'))
+
     def _log_throughput(self, report, quiet: bool = False) -> None:
         self._log_plate_search()
+        self._log_line_crossing_counters()
         if report.low:
             logging.warning('%s - BAJO el 80%% de lo configurado: el voto pierde lecturas '
                             '(contención de GPU/CPU)', format_report(report))
@@ -849,6 +896,7 @@ class LprWorker:
             for old in [k for k in self._activation_first_id if k < activation - 3]:
                 del self._activation_first_id[old]
         vehicle_tracker = self._ensure_vehicle_tracker(cfg)
+        self._warn_line_crossing_blind(cfg, vehicle_tracker)
         reads, emissions = process_frame(
             frame, self.detector, self.fast_ocr, cfg, tracker, clock_now,
             save_only_on_plate=bool(settings.LPR_SAVE_ONLY_ON_PLATE),

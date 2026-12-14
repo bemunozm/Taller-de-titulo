@@ -26,6 +26,7 @@ import {
   LPR_ACTIONS,
   LPR_DETECTOR_IMGSZ_VALUES,
   LPR_DIRECTIONS,
+  LPR_EMIT_ON,
   LPR_EXIT_SIDES,
   MAX_PLATE_ROTATION_DEG,
   MIN_DIRECTION_LINE_LENGTH,
@@ -36,6 +37,7 @@ import type {
   LprCropSettings,
   LprDirection,
   LprDirectionLine,
+  LprEmitOn,
   LprExitSide,
   LprPoint,
   LprSettings,
@@ -147,6 +149,32 @@ function IsMinReadsForAccess(): PropertyDecorator {
           const { action } = args.object as { action?: unknown };
           // Fail-closed: sin `action` la cámara solo registra, sin mínimo.
           return action !== 'access' || value >= MIN_CONFIRM_READS_FOR_ACCESS;
+        },
+      },
+    });
+  };
+}
+
+/**
+ * `emitOn: 'lineCrossing'` solo tiene sentido con una línea: sin ella el worker
+ * no emitiría nunca (fail-closed), así que se rechaza al guardar en vez de
+ * dejar una cámara muda sin explicación.
+ */
+function RequiresDirectionLineWhenLineCrossing(): PropertyDecorator {
+  return (target: object, propertyKey: string | symbol): void => {
+    registerDecorator({
+      name: 'requiresDirectionLineWhenLineCrossing',
+      target: target.constructor,
+      propertyName: String(propertyKey),
+      options: {
+        message:
+          'emitOn "lineCrossing" exige configurar directionLine (la línea que debe cruzar el vehículo)',
+      },
+      validator: {
+        validate(value: unknown, args: ValidationArguments): boolean {
+          if (value !== 'lineCrossing') return true;
+          const { directionLine } = args.object as { directionLine?: unknown };
+          return directionLine !== undefined && directionLine !== null;
         },
       },
     });
@@ -403,6 +431,16 @@ export class LprSettingsDto {
   directionLine?: LprDirectionLineDto;
 
   @ApiPropertyOptional({
+    enum: LPR_EMIT_ON,
+    description:
+      '"read" (default si falta): emite al confirmar la lectura. "lineCrossing": solo emite si el vehículo cruzó directionLine en el sentido configurado (exige directionLine); descarta autos de la calle o estacionados',
+  })
+  @IfDefined()
+  @IsIn(LPR_EMIT_ON)
+  @RequiresDirectionLineWhenLineCrossing()
+  emitOn?: LprEmitOn;
+
+  @ApiPropertyOptional({
     minimum: MIN_PLATE_ROTATION_DEG,
     maximum: MAX_PLATE_ROTATION_DEG,
     description:
@@ -460,6 +498,7 @@ export function toStoredLprSettings(dto: LprSettingsDto): LprSettings | null {
   if (dto.directionLine !== undefined) {
     out.directionLine = toStoredDirectionLine(dto.directionLine);
   }
+  if (dto.emitOn !== undefined) out.emitOn = dto.emitOn;
   if (dto.plateRotationDeg !== undefined) {
     out.plateRotationDeg = dto.plateRotationDeg;
   }

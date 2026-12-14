@@ -294,3 +294,81 @@ def test_recorte_incoherente_no_pierde_la_zona_en_el_worker(worker, backend):
     backend.responses = [_payload({'zone': SQUARE, 'crop': {'maxRatio': 1.5}})]
     worker.refresh_camera_settings()
     assert worker.cfg.zone == SQUARE
+
+
+LINE = {'from': {'x': 0.2, 'y': 0.5}, 'to': {'x': 0.8, 'y': 0.5}, 'exitSide': 'right'}
+
+
+def test_emit_on_change_rebuilds_the_tracker(worker, backend):
+    """`emitOn` no se lee por frame: el tracker se rehace al cambiarlo en caliente."""
+    backend.responses = [
+        _payload({'directionLine': LINE}),
+        _payload({'directionLine': LINE, 'emitOn': 'lineCrossing'}),
+        _payload({'directionLine': LINE}),
+    ]
+    worker.refresh_camera_settings()
+    read_tracker = worker.tracker
+    assert read_tracker.require_line_crossing is False
+
+    worker.refresh_camera_settings()
+    assert worker.cfg.emit_on == 'lineCrossing'
+    assert worker.tracker is not read_tracker and worker.tracker.require_line_crossing is True
+
+    worker.refresh_camera_settings()
+    assert worker.cfg.emit_on == 'read' and worker.tracker.require_line_crossing is False
+
+
+def test_line_crossing_without_valid_line_warns_once_per_change(worker, backend, caplog):
+    backend.responses = [_payload({'emitOn': 'lineCrossing'})] * 3
+    with caplog.at_level(logging.WARNING):
+        worker.refresh_camera_settings()
+        worker.refresh_camera_settings()   # misma config: no repite el aviso
+        worker.refresh_camera_settings()
+    warnings = [r for r in caplog.records if 'emitOn=lineCrossing' in r.getMessage()]
+    assert len(warnings) == 1 and 'fail-closed' in warnings[0].getMessage()
+    assert worker.tracker.require_line_crossing is True and worker.tracker.direction_line is None
+
+
+def test_line_crossing_blind_warning_is_rate_limited(worker, worker_module, caplog):
+    cfg = WorkerConfig(camera_id=CAMERA_ID, backend_url=BACKEND, emit_on='lineCrossing', direction_line=LINE)
+    down = SimpleNamespace(available=False)
+    with caplog.at_level(logging.WARNING):
+        worker._warn_line_crossing_blind(cfg, down, now=1000.0)
+        worker._warn_line_crossing_blind(cfg, None, now=1100.0)        # dentro de la ventana: callado
+        worker._warn_line_crossing_blind(cfg, down, now=1000.0 + worker_module.LINE_CROSSING_BLIND_WARN_SECONDS + 1)
+    blind = [r for r in caplog.records if 'seguimiento de vehiculos NO esta' in r.getMessage()]
+    assert len(blind) == 2
+
+
+def test_line_crossing_blind_warning_only_when_needed(worker, caplog):
+    line_cfg = WorkerConfig(camera_id=CAMERA_ID, backend_url=BACKEND, emit_on='lineCrossing', direction_line=LINE)
+    read_cfg = WorkerConfig(camera_id=CAMERA_ID, backend_url=BACKEND)
+    with caplog.at_level(logging.WARNING):
+        worker._warn_line_crossing_blind(line_cfg, SimpleNamespace(available=True), now=1.0)   # disponible
+        worker._warn_line_crossing_blind(read_cfg, None, now=2.0)                              # modo read
+    assert not [r for r in caplog.records if 'seguimiento de vehiculos' in r.getMessage()]
+
+
+def test_line_crossing_discards_show_up_in_the_periodic_report(worker, backend, caplog):
+    from lpr.processor.plate_tracker import TrackObservation
+    backend.responses = [_payload({'emitOn': 'lineCrossing', 'directionLine': LINE})]
+    worker.refresh_camera_settings()
+    tracker = worker.tracker
+    for i in range(3):
+        tracker.update([TrackObservation(box=(470 + i, 385, 530 + i, 415), text='BBCD12', ocr_conf=0.9,
+                                         det_conf=0.8, vehicle_id=1)],
+                       now=0.1 * i, paths={1: [(0.0, 500.0, 400.0), (0.1, 500.0, 410.0)]}, frame_size=(1000, 1000))
+    tracker.update([], now=5.0, paths={}, frame_size=(1000, 1000))     # cierra sin cruce
+    with caplog.at_level(logging.INFO):
+        worker._log_line_crossing_counters()
+        worker._log_line_crossing_counters()
+    lines = [r.getMessage() for r in caplog.records if 'Emision por cruce de linea' in r.getMessage()]
+    assert len(lines) == 2
+    assert 'descartadas en la ventana=1' in lines[0] and 'sin cruce de linea' in lines[0]
+    assert 'descartadas en la ventana=0' in lines[1] and 'acumuladas=1' in lines[1]
+
+
+def test_read_mode_report_has_no_line_crossing_line(worker, caplog):
+    with caplog.at_level(logging.INFO):
+        worker._log_line_crossing_counters()
+    assert not [r for r in caplog.records if 'Emision por cruce' in r.getMessage()]

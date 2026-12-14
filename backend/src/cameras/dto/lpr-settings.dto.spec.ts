@@ -370,3 +370,69 @@ describe('UpdateLprSettingsDto.plateRotationDeg', () => {
     },
   );
 });
+
+describe('UpdateLprSettingsDto.emitOn', () => {
+  const LINE = {
+    from: { x: 0.2, y: 0.7 },
+    to: { x: 0.85, y: 0.75 },
+    exitSide: 'left',
+  };
+
+  it('lineCrossing con línea válida se acepta y se persiste', async () => {
+    const dto = await validate({
+      action: 'access',
+      direction: 'entry',
+      directionLine: LINE,
+      emitOn: 'lineCrossing',
+    });
+
+    expect(toStoredLprSettings(dto)).toEqual({
+      action: 'access',
+      direction: 'entry',
+      directionLine: LINE,
+      emitOn: 'lineCrossing',
+    });
+  });
+
+  it('read se acepta con o sin línea', async () => {
+    expect(toStoredLprSettings(await validate({ emitOn: 'read' }))).toEqual({
+      emitOn: 'read',
+    });
+    await expect(
+      validate({ emitOn: 'read', directionLine: LINE }),
+    ).resolves.toBeDefined();
+  });
+
+  it('ausente: no aparece en lo persistido (= read)', async () => {
+    const dto = await validate({ directionLine: LINE });
+
+    expect(toStoredLprSettings(dto)).not.toHaveProperty('emitOn');
+  });
+
+  it('lineCrossing SIN directionLine se rechaza con un mensaje claro', async () => {
+    expect(await messagesFor({ emitOn: 'lineCrossing' })).toContain(
+      'emitOn "lineCrossing" exige configurar directionLine',
+    );
+    expect(
+      await messagesFor({ action: 'access', emitOn: 'lineCrossing' }),
+    ).toContain('directionLine');
+  });
+
+  it('lineCrossing con una línea inválida se rechaza (por la línea)', async () => {
+    const tooShort = {
+      from: { x: 0.5, y: 0.5 },
+      to: { x: 0.52, y: 0.51 },
+      exitSide: 'left',
+    };
+    await expect(
+      validate({ emitOn: 'lineCrossing', directionLine: tooShort }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it.each(['always', '', 'LINECROSSING', 1, null, true, ['read']])(
+    'rechaza %p',
+    async (emitOn) => {
+      await expect(validate({ emitOn })).rejects.toThrow(BadRequestException);
+    },
+  );
+});
