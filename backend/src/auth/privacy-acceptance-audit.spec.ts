@@ -93,18 +93,21 @@ describe('auditoría de la aceptación de la política y del cierre del onboardi
     const response: unknown = await (
       AuthController.prototype.acceptPrivacy as unknown as (
         this: unknown,
-        dto: { version: string },
+        dto: { version: string; termsVersion: string },
         req: Record<string, unknown>,
       ) => Promise<unknown>
     ).call(
       {
         authService: {
-          acceptPrivacyPolicy: jest
-            .fn()
-            .mockResolvedValue({ version: '3.0', acceptedAt }),
+          acceptPrivacyPolicy: jest.fn().mockResolvedValue({
+            version: '3.0',
+            acceptedAt,
+            termsVersion: '2.0',
+            termsAcceptedAt: acceptedAt,
+          }),
         },
       },
-      { version: '3.0' },
+      { version: '3.0', termsVersion: '2.0' },
       request,
     );
 
@@ -125,7 +128,11 @@ describe('auditoría de la aceptación de la política y del cierre del onboardi
       userId: 'u1',
       organizationId: ORG,
     });
-    expect(entry.newValue).toMatchObject({ version: '3.0' });
+    // Quedan las DOS versiones aceptadas (política y términos).
+    expect(entry.newValue).toMatchObject({
+      version: '3.0',
+      termsVersion: '2.0',
+    });
     expect(entry.metadata).toMatchObject({
       ip: '203.0.113.7',
       userAgent: 'Mozilla/5.0 (Test)',

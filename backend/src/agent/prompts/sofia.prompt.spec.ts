@@ -170,9 +170,9 @@ describe('buildSofiaInstructions', () => {
    * el saludo, finalidad al pedir el RUT, nunca nombrar a los residentes y
    * una persona decide cuando Sofía no puede resolver o el acceso se niega.
    */
-  it('saludo con aviso de IA (texto exacto del §5.1 + casa + nombre)', () => {
+  it('saludo con aviso de IA (texto exacto del doc legal 06 §D.1 + casa + nombre)', () => {
     expect(buildSofiaGreeting('15')).toBe(
-      '¡Hola! Soy Sofía, la asistente virtual con inteligencia artificial del condominio. Esta conversación se transcribe solo para gestionar tu visita; el aviso de privacidad está en el acceso. Veo que deseas visitar la casa 15. ¿Cómo te llamas?',
+      '¡Hola! Soy Sofía, la asistente virtual con inteligencia artificial del condominio. Proceso esta conversación solo para gestionar tu visita y no guardo el audio. El aviso de privacidad está en el acceso. Si prefieres, te comunico con una persona. Veo que deseas visitar la casa 15. ¿Cómo te llamas?',
     );
   });
 
@@ -188,6 +188,16 @@ describe('buildSofiaInstructions', () => {
       const step2 = prompt.indexOf('2. RECOPILACIÓN DE DATOS');
       expect(prompt.indexOf(greeting)).toBeGreaterThan(step1);
       expect(prompt.indexOf(greeting)).toBeLessThan(step2);
+    });
+
+    it('no dice que transcribe y avisa que no guarda el audio y que puede pasar con una persona', () => {
+      expect(prompt).not.toContain('se transcribe');
+      expect(prompt).toContain('no guardo el audio');
+      expect(prompt).toContain('te comunico con una persona');
+      expect(prompt).toContain(
+        'puede escribir a la administración del condominio',
+      );
+      expect(prompt).toContain('Si prefiere hablar con una persona');
     });
 
     it('se presenta como IA, nunca como "la conserje"', () => {

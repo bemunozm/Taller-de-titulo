@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CURRENT_PRIVACY_POLICY_VERSION } from './privacy-policy-version';
+import { CURRENT_TERMS_VERSION } from './terms-version';
 
 /**
  * La versión vigente de la política de privacidad vive en DOS lugares que
@@ -25,6 +26,7 @@ function findFromRepoRoot(...segments: string[]): string | null {
 interface OnboardingContract {
   onboarding: {
     privacyPolicyVersion: string;
+    termsVersion: string;
     acceptPrivacy: { rules: string };
   };
 }
@@ -47,9 +49,16 @@ describe('versión de la política de privacidad (contracts/resident-onboarding.
     );
   });
 
-  it('el texto del contrato (acceptPrivacy.rules) cita la misma versión', () => {
+  it('CURRENT_TERMS_VERSION coincide con la del contrato (onboarding.termsVersion)', () => {
+    expect(contract.onboarding.termsVersion).toBe(CURRENT_TERMS_VERSION);
+  });
+
+  it('el texto del contrato (acceptPrivacy.rules) cita las mismas versiones', () => {
     expect(contract.onboarding.acceptPrivacy.rules).toContain(
       `hoy '${CURRENT_PRIVACY_POLICY_VERSION}'`,
+    );
+    expect(contract.onboarding.acceptPrivacy.rules).toContain(
+      `hoy '${CURRENT_TERMS_VERSION}'`,
     );
   });
 

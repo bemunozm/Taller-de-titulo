@@ -111,6 +111,28 @@ describe('SmsService (Fase 4 · P7)', () => {
       expectNoPii();
     });
 
+    it.each([
+      ['sin la variable', {}, '90 días'],
+      [
+        'con RETENTION_VISITS_DAYS=45',
+        { RETENTION_VISITS_DAYS: '45' },
+        '45 días',
+      ],
+    ])(
+      'el correo dice el plazo EFECTIVO de retención de visitas (%s)',
+      async (_label, extra, expected) => {
+        const service = serviceWith({ ...ENABLED, ...extra });
+
+        await service.sendQRCodeSMS(QR_PARAMS);
+
+        const [[mail]] = sendMail.mock.calls as Array<
+          [{ html: string; text: string }]
+        >;
+        expect(mail.html).toContain(`se anonimizan ${expected} después`);
+        expect(mail.text).toContain(`se anonimizan ${expected} después`);
+      },
+    );
+
     it('incluye el código corto en bloques de 4 como respaldo del QR', async () => {
       const service = serviceWith(ENABLED);
 

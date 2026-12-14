@@ -33,6 +33,10 @@ export interface RateLimitPolicy {
  *    /auth/profile`, por usuario). Ya NO cambia el correo (eso es `POST
  *    /auth/email-change`): 20 por hora es holgado para editar el perfil a mano
  *    y frena un bucle.
+ *  - `auth-onboarding`: aceptar la política y los términos (`POST
+ *    /auth/onboarding/accept-privacy`, por usuario). Es idempotente y barato,
+ *    pero escribe en la cuenta: 20 por 15 minutos cubre reintentos de red y
+ *    varias pestañas y frena un bucle.
  *  - `auth-email-change-confirm`: confirmar el cambio de correo con el token del
  *    enlace (`POST /auth/email-change/confirm`, PÚBLICO, por IP). El token es de
  *    256 bits: el límite solo frena el sondeo y el reintento descontrolado; 10
@@ -195,6 +199,7 @@ export const RATE_LIMIT_POLICIES = {
   'auth-token-validate': { limit: 20, ttl: 15 * MINUTE_MS },
   'auth-email-change-confirm': { limit: 10, ttl: 15 * MINUTE_MS },
   'auth-email-change-pending': { limit: 60, ttl: MINUTE_MS },
+  'auth-onboarding': { limit: 20, ttl: 15 * MINUTE_MS },
   'auth-profile-update': { limit: 20, ttl: 60 * MINUTE_MS },
   'users-update': { limit: 60, ttl: 60 * MINUTE_MS },
   'mediamtx-auth': { limit: 3000, ttl: MINUTE_MS },

@@ -88,3 +88,30 @@ curl -b cookies.txt -H "Content-Type: application/json" -H "Origin: $FRONTEND_UR
 
 - **B2, el nombre en `access_attempts.reason`:** el motivo de un intento de acceso puede llevar el nombre del residente (p. ej. "Residente X autorizado"). Se limpia solo en dos casos: al anonimizar la detección, a los `RETENTION_ACCESS_LOG_DAYS` (90 días), o con una supresión **por patente**. Una supresión por RUT o por usuario no lo toca, porque el intento no guarda el RUT. Para borrarlo antes, hay que pedir además la supresión por las patentes de la persona.
 - **Vehículos de residentes:** se borran al anonimizar la cuenta. La supresión por patente solo borra los vehículos **de visita** (sin dueño).
+
+---
+
+## 4. Despliegue del paquete legal (Ley 21.719: política 6.0, términos 1.0, consentimiento facial 2.0)
+
+Orden: variables de entorno -> backend -> migración
+`1791860000000-AddTermsAcceptance` (`npm run migration:run`; agrega
+`user.termsAcceptedVersion` y `user.termsAcceptedAt`, NULL, idempotente) ->
+frontend. Contrato: `contracts/resident-onboarding.json` (`deployment.legalPackage`).
+
+- **Ventana de frontend en caché (PWA).** El frontend viejo manda solo
+  `{ version }` a `POST /auth/onboarding/accept-privacy` y recibe 400 de
+  validación (falta `termsVersion`) hasta que la persona recargue. Es lo
+  esperado; `termsVersion` es obligatorio y no hay modo de compatibilidad.
+  Una versión desactualizada responde 400 con `code: 'LEGAL_VERSION_OUTDATED'`
+  y `document: 'privacy' | 'terms'`.
+- **Re-aceptación de residentes.** Al desplegar, quien ya terminó el onboarding
+  debe aceptar de nuevo la política 6.0 y los términos 1.0 (pantalla "La política
+  cambió"). El servidor no bloquea otras rutas por eso.
+- **Re-aceptación del consentimiento facial 2.0.** Quien tiene el rostro
+  registrado con la 1.1 debe aceptar la 2.0. Sus poses NO se borran y pasan al
+  consentimiento nuevo al aceptar, pero mientras tanto `enrolled` es false: sale
+  de la galería en sombra y los pasos pasados que le correspondían se muestran
+  como "no registrada". No se purga nada automáticamente.
+- **Retención en el correo de visitas.** El plazo que dice el correo del QR es el
+  efectivo (`RETENTION_VISITS_DAYS`), no un valor fijo.
+- **Límite de ritmo.** `accept-privacy`: 20 por 15 minutos por usuario (429).

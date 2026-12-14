@@ -50,6 +50,8 @@ function user(): User {
     onboardingCompletedAt: T0,
     privacyPolicyAcceptedVersion: '1.0',
     privacyPolicyAcceptedAt: T0,
+    termsAcceptedVersion: '1.0',
+    termsAcceptedAt: T0,
     roles: [
       { id: 'r2', name: 'Residente' },
       { id: 'r1', name: 'Conserje' },
@@ -268,6 +270,8 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
         onboardingCompletedAt: T0.toISOString(),
         privacyPolicyAcceptedVersion: '1.0',
         privacyPolicyAcceptedAt: T0.toISOString(),
+        termsAcceptedVersion: '1.0',
+        termsAcceptedAt: T0.toISOString(),
         createdAt: T0.toISOString(),
         updatedAt: T0.toISOString(),
       },
@@ -373,7 +377,7 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
   it('biometría: fechas, versión y poses con calidad; NUNCA el vector, el recorte ni su clave', async () => {
     const exported = await service.exportForUser(USER_ID, NOW);
 
-    expect(exported.formatVersion).toBe(7);
+    expect(exported.formatVersion).toBe(8);
     const serialized = JSON.stringify(exported.biometrics);
     for (const secret of [
       'embedding',

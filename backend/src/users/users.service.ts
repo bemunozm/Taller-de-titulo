@@ -69,6 +69,10 @@ import { clearHeadOfUser, setFamilyHead } from '../families/family-head';
 import { purgeInvitationPersonalData } from '../families/household-invitation-privacy';
 import { CURRENT_PRIVACY_POLICY_VERSION } from '../privacy/privacy-policy-version';
 import {
+  CURRENT_TERMS_VERSION,
+  LEGAL_VERSION_OUTDATED_CODE,
+} from '../privacy/terms-version';
+import {
   lockBiometricConsents,
   releasePurgedPhotos,
   revokeAndPurgeBiometrics,
@@ -1034,37 +1038,75 @@ export class UsersService {
   }
 
   /**
-   * `POST /auth/onboarding/accept-privacy`: guarda la versión de la política y
-   * cuándo se aceptó. SOLO acepta la versión vigente
-   * (`CURRENT_PRIVACY_POLICY_VERSION`; 400 con cualquier otra: el cliente no
-   * decide qué se acepta). Idempotente: repetir la MISMA versión no cambia la
-   * fecha original; quien aceptó una versión anterior la reemplaza.
+   * `POST /auth/onboarding/accept-privacy`: guarda la versión de la política
+   * de privacidad Y la de los términos de uso, cada una con su fecha. SOLO
+   * acepta las versiones vigentes (`CURRENT_PRIVACY_POLICY_VERSION` y
+   * `CURRENT_TERMS_VERSION`; 400 con cualquier otra: el cliente no decide qué
+   * se acepta). Idempotente por par: una versión ya aceptada conserva su fecha
+   * original; si solo una cambió, solo esa se actualiza.
    */
   async acceptPrivacyPolicy(
     userId: string,
     version: string,
-  ): Promise<{ version: string; acceptedAt: Date }> {
+    termsVersion: string,
+  ): Promise<{
+    version: string;
+    acceptedAt: Date;
+    termsVersion: string;
+    termsAcceptedAt: Date;
+  }> {
     if (version !== CURRENT_PRIVACY_POLICY_VERSION) {
-      throw new BadRequestException(
-        `La versión vigente de la política de privacidad es la ${CURRENT_PRIVACY_POLICY_VERSION}`,
-      );
+      throw new BadRequestException({
+        statusCode: 400,
+        code: LEGAL_VERSION_OUTDATED_CODE,
+        message: `La versión vigente de la política de privacidad es la ${CURRENT_PRIVACY_POLICY_VERSION}`,
+        document: 'privacy',
+      });
+    }
+    if (termsVersion !== CURRENT_TERMS_VERSION) {
+      throw new BadRequestException({
+        statusCode: 400,
+        code: LEGAL_VERSION_OUTDATED_CODE,
+        message: `La versión vigente de los términos de uso es la ${CURRENT_TERMS_VERSION}`,
+        document: 'terms',
+      });
     }
     const user = await this.findOnboardingState(userId);
-    if (
-      user.privacyPolicyAcceptedVersion === version &&
-      user.privacyPolicyAcceptedAt
-    ) {
-      return { version, acceptedAt: user.privacyPolicyAcceptedAt };
+    const now = new Date();
+    const policyAcceptedAt =
+      user.privacyPolicyAcceptedVersion === version
+        ? user.privacyPolicyAcceptedAt
+        : null;
+    const termsAcceptedAtBefore =
+      user.termsAcceptedVersion === termsVersion ? user.termsAcceptedAt : null;
+    const acceptedAt = policyAcceptedAt ?? now;
+    const termsAcceptedAt = termsAcceptedAtBefore ?? now;
+    const changes: Partial<
+      Pick<
+        User,
+        | 'privacyPolicyAcceptedVersion'
+        | 'privacyPolicyAcceptedAt'
+        | 'termsAcceptedVersion'
+        | 'termsAcceptedAt'
+      >
+    > = {
+      ...(policyAcceptedAt
+        ? {}
+        : {
+            privacyPolicyAcceptedVersion: version,
+            privacyPolicyAcceptedAt: acceptedAt,
+          }),
+      ...(termsAcceptedAtBefore
+        ? {}
+        : {
+            termsAcceptedVersion: termsVersion,
+            termsAcceptedAt,
+          }),
+    };
+    if (Object.keys(changes).length > 0) {
+      await this.userRepository.update({ id: userId }, changes);
     }
-    const acceptedAt = new Date();
-    await this.userRepository.update(
-      { id: userId },
-      {
-        privacyPolicyAcceptedVersion: version,
-        privacyPolicyAcceptedAt: acceptedAt,
-      },
-    );
-    return { version, acceptedAt };
+    return { version, acceptedAt, termsVersion, termsAcceptedAt };
   }
 
   /**
@@ -1084,6 +1126,14 @@ export class UsersService {
     if (user.privacyPolicyAcceptedVersion !== CURRENT_PRIVACY_POLICY_VERSION) {
       throw new ConflictException(
         `Acepta la versión vigente de la política de privacidad (${CURRENT_PRIVACY_POLICY_VERSION}) antes de terminar el onboarding`,
+      );
+    }
+    if (
+      !user.termsAcceptedAt ||
+      user.termsAcceptedVersion !== CURRENT_TERMS_VERSION
+    ) {
+      throw new ConflictException(
+        `Acepta la versión vigente de los términos de uso (${CURRENT_TERMS_VERSION}) antes de terminar el onboarding`,
       );
     }
     if (user.onboardingCompletedAt) {
@@ -1110,6 +1160,8 @@ export class UsersService {
       | 'onboardingCompletedAt'
       | 'privacyPolicyAcceptedVersion'
       | 'privacyPolicyAcceptedAt'
+      | 'termsAcceptedVersion'
+      | 'termsAcceptedAt'
     >
   > {
     const user = await this.userRepository.findOne({
@@ -1120,6 +1172,8 @@ export class UsersService {
         onboardingCompletedAt: true,
         privacyPolicyAcceptedVersion: true,
         privacyPolicyAcceptedAt: true,
+        termsAcceptedVersion: true,
+        termsAcceptedAt: true,
       },
     });
     if (!user) {
@@ -1504,6 +1558,8 @@ export class UsersService {
             onboardingCompletedAt: null,
             privacyPolicyAcceptedVersion: null,
             privacyPolicyAcceptedAt: null,
+            termsAcceptedVersion: null,
+            termsAcceptedAt: null,
             anonymizedAt: () => 'COALESCE("anonymizedAt", now())',
           },
         );

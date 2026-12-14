@@ -1,3 +1,4 @@
+import { RETENTION_PERIODS } from '../../config/env.validation';
 import type { MailContext, RenderedEmail } from '../mail.types';
 import { placeNameForMail } from './format';
 import { renderEmail } from './layout';
@@ -14,6 +15,11 @@ export interface VisitorQrEmailParams {
   qrBase64: string;
   /** Código corto escrito (respaldo del QR), en bloques de 4: `K7M2-X9PQ`. */
   shortCode: string | null;
+  /**
+   * Días después de terminada la visita en que se anonimizan sus datos
+   * (`RETENTION_VISITS_DAYS`). Quien llama pasa el efectivo; sin valor, el por defecto.
+   */
+  retentionDays?: number;
 }
 
 /** Formatea el código corto en bloques de 4 (`K7M2X9PQ` -> `K7M2-X9PQ`). */
@@ -34,6 +40,8 @@ export function buildVisitorQrEmail(
     : null;
   const to = name ? `a ${name}` : 'al condominio';
   const ofPlace = name ? `de ${name}` : 'del condominio';
+  const retentionDays =
+    params.retentionDays ?? RETENTION_PERIODS.RETENTION_VISITS_DAYS.defaultDays;
   return renderEmail(
     {
       subject: name
@@ -57,7 +65,11 @@ export function buildVisitorQrEmail(
         shortCode: params.shortCode ? formatShortCode(params.shortCode) : null,
       },
       afterAction: [`Visita: ${params.visitId}`],
-      footerReason: `Recibes este mensaje porque un residente ${ofPlace} registró tu visita en Vigilia.`,
+      footerReason: `Recibes este mensaje porque diste tus datos en el acceso ${ofPlace} para registrar tu visita en Vigilia y un residente la autorizó.`,
+      // Los datos los dio la propia persona a la asistente virtual del acceso
+      // (digital-concierge); se informa igual responsable, finalidad, plazo y
+      // derechos (docs legales 06 §E.1).
+      dataNotice: `Tus datos (nombre, RUT, teléfono, patente y motivo) los trata la comunidad ${ofPlace}, como responsable, solo para gestionar tu ingreso, y se anonimizan ${retentionDays} días después de terminada la visita. Al ingresar, las cámaras captan tu imagen y la patente de tu vehículo. Puedes ejercer tus derechos de acceso, rectificación, supresión u oposición ante la administración del condominio.`,
     },
     ctx,
   );

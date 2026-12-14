@@ -159,6 +159,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'auth-public',
     ],
     [
+      'POST /auth/onboarding/accept-privacy',
+      AuthController,
+      'acceptPrivacy',
+      'auth-onboarding',
+    ],
+    [
       'POST /auth/profile',
       AuthController,
       'updateProfile',
@@ -410,7 +416,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     FeedbackController,
   ];
 
-  it('exactamente estas 61 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 62 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -429,7 +435,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(61);
+    expect(limited).toHaveLength(62);
   });
 
   it.each(ROUTES)(
@@ -481,6 +487,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'auth-token-validate': { limit: 20, ttl: 15 * minute },
       'auth-email-change-confirm': { limit: 10, ttl: 15 * minute },
       'auth-email-change-pending': { limit: 60, ttl: minute },
+      'auth-onboarding': { limit: 20, ttl: 15 * minute },
       'auth-profile-update': { limit: 20, ttl: 60 * minute },
       'users-update': { limit: 60, ttl: 60 * minute },
       'mediamtx-auth': { limit: 3000, ttl: minute },
