@@ -1,5 +1,8 @@
-import { Injectable } from '@nestjs/common';
-import { ThrottlerGuard } from '@nestjs/throttler';
+import { type ExecutionContext, Injectable } from '@nestjs/common';
+import { ThrottlerGuard, type ThrottlerLimitDetail } from '@nestjs/throttler';
+
+/** Clave del metadato con el mensaje propio del 429 de una ruta (ver `@RateLimit`). */
+export const RATE_LIMIT_MESSAGE_KEY = 'vigilia:rate-limit-message';
 
 /** Lee `obj[key]` si `obj` es un objeto. */
 function readProperty(obj: unknown, key: string): unknown {
@@ -50,5 +53,19 @@ export function rateLimitTracker(req: unknown): string {
 export class VigiliaThrottlerGuard extends ThrottlerGuard {
   protected getTracker(req: Record<string, unknown>): Promise<string> {
     return Promise.resolve(rateLimitTracker(req));
+  }
+
+  /** Mensaje propio de la ruta (`@RateLimit(policy, { message })`) o el del throttler. */
+  protected async getErrorMessage(
+    context: ExecutionContext,
+    detail: ThrottlerLimitDetail,
+  ): Promise<string> {
+    const custom = this.reflector.getAllAndOverride<string | undefined>(
+      RATE_LIMIT_MESSAGE_KEY,
+      [context.getHandler(), context.getClass()],
+    );
+    return typeof custom === 'string' && custom.length > 0
+      ? custom
+      : await super.getErrorMessage(context, detail);
   }
 }

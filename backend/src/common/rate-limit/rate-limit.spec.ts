@@ -21,6 +21,7 @@ import { VehiclesController } from '../../vehicles/vehicles.controller';
 import { HomeController } from '../../home/home.controller';
 import { BiometricsController } from '../../biometrics/biometrics.controller';
 import { FaceGalleryController } from '../../biometrics/face-gallery.controller';
+import { FeedbackController } from '../../feedback/feedback.controller';
 import { FaceReviewController } from '../../biometrics/face-review.controller';
 import { ServiceApiKeyGuard } from '../../auth/guards/service-api-key.guard';
 import {
@@ -381,6 +382,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'getFaceGallery',
       'face-gallery-read',
     ],
+    ['POST /feedback', FeedbackController, 'send', 'feedback-send'],
   ];
 
   /** Controllers con rutas limitadas (y donde se buscan rutas sin declarar). */
@@ -405,9 +407,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     BiometricsController,
     FaceReviewController,
     FaceGalleryController,
+    FeedbackController,
   ];
 
-  it('exactamente estas 60 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 61 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -426,7 +429,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(60);
+    expect(limited).toHaveLength(61);
   });
 
   it.each(ROUTES)(
@@ -510,6 +513,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'biometrics-review-people': { limit: 60, ttl: minute },
       'biometrics-review-proposal': { limit: 120, ttl: minute },
       'face-gallery-read': { limit: 30, ttl: minute },
+      'feedback-send': { limit: 5, ttl: 60 * minute },
     });
   });
 

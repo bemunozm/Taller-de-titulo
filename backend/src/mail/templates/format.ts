@@ -46,6 +46,46 @@ function stripInvisible(text: string): string {
     .trim();
 }
 
+/**
+ * Texto libre escrito por una persona (un comentario, el contexto técnico del
+ * navegador), listo para un correo o para validar su largo: NFC; saltos de línea
+ * normalizados a `\n` (CRLF, CR, NEL, separadores de línea y de párrafo); sin
+ * caracteres de control (`Cc`; tabulación, tabulación vertical y salto de página pasan a espacio), de formato (`Cf`:
+ * bidi, ancho cero, etiquetas) ni sustitutos sueltos (`Cs`); espacios al final de
+ * cada línea fuera y no más de una línea en blanco seguida. Con
+ * `multiline: false` todo queda en UNA línea. No toca el HTML (se escapa aparte)
+ * ni neutraliza enlaces. Es idempotente.
+ */
+export function freeTextForMail(
+  text: string,
+  options: { multiline?: boolean } = {},
+): string {
+  const lines = text
+    .normalize('NFC')
+    .replace(/\r\n|[\r\u0085\p{Zl}\p{Zp}]/gu, '\n')
+    .replace(/[\t\v\f]/g, ' ')
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, (char) => (char === '\n' ? char : ''))
+    .split('\n')
+    .map((line) => line.trim());
+  if (options.multiline !== true) {
+    return lines
+      .filter((line) => line.length > 0)
+      .join(' ')
+      .replace(/ {2,}/g, ' ');
+  }
+  const kept: string[] = [];
+  for (const line of lines) {
+    if (line === '' && (kept.length === 0 || kept[kept.length - 1] === '')) {
+      continue;
+    }
+    kept.push(line);
+  }
+  while (kept.length > 0 && kept[kept.length - 1] === '') {
+    kept.pop();
+  }
+  return kept.join('\n');
+}
+
 /** Recorta a `MAX_NAME_LENGTH` caracteres (por puntos de código, sin partir uno). */
 function limitLength(text: string): string {
   const characters = Array.from(text);

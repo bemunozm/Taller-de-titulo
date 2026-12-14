@@ -21,6 +21,7 @@ import {
   buildHouseholdRequestNotApprovedEmail,
   buildPasswordChangedEmail,
 } from './templates/notice-emails';
+import { buildFeedbackEmail } from './templates/feedback-email';
 import { maskEmailForNotice } from './templates/format';
 import { buildVisitorQrEmail } from './templates/visitor-qr-email';
 
@@ -177,6 +178,33 @@ export function buildPreviewEmails(
           visitId: '7d2f1c3a-5b6e-4f70-8a91-b2c3d4e5f607',
           qrBase64: SAMPLE_QR_BASE64,
           shortCode: 'K7M2X9PQ',
+        },
+        ctx,
+      ),
+    },
+    {
+      name: '13-feedback',
+      email: buildFeedbackEmail(
+        {
+          category: 'problem',
+          message:
+            'Hola, equipo.\nAl abrir la pantalla de cámaras desde mi celular el video se queda cargando.\n\nGracias.',
+          receivedAt: SAMPLE_WHEN,
+          context: {
+            path: '/cameras',
+            viewport: '390x844',
+            userAgent:
+              'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 Version/18.2 Mobile/15E148 Safari/604.1',
+            appVersion: '1.4.0',
+          },
+          sender: {
+            id: '3f6b1a52-8d0e-4c1f-9a3b-2e7c5d4f1b08',
+            name,
+            email: 'maria.perez@example.com',
+            roles: ['Residente'],
+            condominiumId: '9a2d7c14-5e3b-4f68-b1a0-6c8e2f4d7a31',
+            condominiumName: 'Condominio San Lorenzo',
+          },
         },
         ctx,
       ),

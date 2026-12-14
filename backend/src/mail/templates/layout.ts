@@ -42,6 +42,12 @@ export interface EmailAction {
 export interface EmailDetail {
   label: string;
   value: string;
+  /**
+   * El valor puede tener varias líneas (un texto escrito por una persona): en
+   * el HTML cada salto de línea sale como `<br>` (el texto ya escapado) y en
+   * el texto plano el valor va en las líneas siguientes a la etiqueta.
+   */
+  multiline?: boolean;
 }
 
 export interface EmailSpec {
@@ -126,13 +132,19 @@ function logoHtml(baseUrl: string | null): string {
   );
 }
 
+/** Valor de un recuadro: escapado y, si es multilínea, con `<br>` por salto de línea. */
+function detailValueHtml(detail: EmailDetail): string {
+  const escaped = escapeHtml(detail.value);
+  return detail.multiline ? escaped.replace(/\r\n|\r|\n/g, '<br>') : escaped;
+}
+
 function detailsHtml(details: readonly EmailDetail[]): string {
   const rows = details
     .map(
       (detail) =>
         `<tr><td style="padding:10px 16px;font-family:${FONT_STACK};">` +
         `<div class="em-muted" style="font-size:13px;line-height:18px;color:${COLOR.muted};">${escapeHtml(detail.label)}</div>` +
-        `<div class="em-text" style="font-size:16px;line-height:24px;font-weight:600;color:${COLOR.fg};">${escapeHtml(detail.value)}</div>` +
+        `<div class="em-text" style="font-size:16px;line-height:24px;font-weight:600;color:${COLOR.fg};">${detailValueHtml(detail)}</div>` +
         `</td></tr>`,
     )
     .join('');
@@ -271,7 +283,11 @@ function buildText(spec: EmailSpec, actionUrl: string | null): string {
     lines.push(paragraph, '');
   }
   for (const detail of spec.details ?? []) {
-    lines.push(`${detail.label}: ${detail.value}`);
+    lines.push(
+      detail.multiline
+        ? `${detail.label}:\n${detail.value}\n`
+        : `${detail.label}: ${detail.value}`,
+    );
   }
   if (spec.details?.length) {
     lines.push('');

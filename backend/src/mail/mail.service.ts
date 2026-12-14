@@ -17,6 +17,10 @@ import type {
   RenderedEmail,
 } from './mail.types';
 import { buildEmailChangeConfirmationEmail } from './templates/account-emails';
+import {
+  buildFeedbackEmail,
+  type FeedbackEmailParams,
+} from './templates/feedback-email';
 import { maskEmailForNotice } from './templates/format';
 import {
   buildAccountDataErasedEmail,
@@ -113,6 +117,19 @@ export class MailService {
       to,
       buildVisitorQrEmail(params, this.context),
     );
+  }
+
+  /**
+   * Comentario de una persona al equipo de la plataforma ("Enviar comentarios").
+   * El `Reply-To` es la dirección de quien lo escribe (el remitente sigue siendo
+   * `MAIL_FROM`: no se suplanta). Relanza si el envío falla.
+   */
+  async sendFeedback(to: string, params: FeedbackEmailParams): Promise<void> {
+    await sendMailOrThrow(this.sender, 'feedback', {
+      to,
+      replyTo: params.sender.email,
+      ...buildFeedbackEmail(params, this.context),
+    });
   }
 
   // ---------------------------------------------------------------------
