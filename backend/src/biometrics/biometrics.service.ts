@@ -54,6 +54,11 @@ import {
   type FaceRejectionReason,
 } from './biometrics.constants';
 import { FaceAnalysisLimiter, faceBusy } from './face-analysis-limiter';
+import {
+  formatFacePoseLog,
+  NO_CLIENT_ANGLES,
+  type ClientPoseAngles,
+} from './face-pose-calibration';
 import { isFaceEnrollmentEnabled } from './face-enrollment-flag';
 import {
   BiometricsRepository,
@@ -306,6 +311,7 @@ export class BiometricsService {
     actor: TenantActor,
     file: Pick<Express.Multer.File, 'buffer' | 'size'> | undefined,
     pose: FacePose,
+    clientAngles: ClientPoseAngles = NO_CLIENT_ANGLES,
   ): Promise<EnrollOutcome> {
     const organizationId = this.requireOrganization(actor);
     this.assertEnabled();
@@ -337,6 +343,7 @@ export class BiometricsService {
         organizationId,
         file.buffer,
         pose,
+        clientAngles,
       );
     } finally {
       releaseUser();
@@ -348,6 +355,7 @@ export class BiometricsService {
     organizationId: string,
     image: Buffer,
     pose: FacePose,
+    clientAngles: ClientPoseAngles,
   ): Promise<EnrollOutcome> {
     // Barato y antes del análisis: toda pose distinta de `front` necesita una
     // `front` activa (la que fija «quién es»).
@@ -362,7 +370,21 @@ export class BiometricsService {
     }
 
     const analysis = await this.analyze(image, pose);
+    // Una línea por análisis para calibrar los umbrales de pose: sin userId,
+    // organización ni IP, y sin guardarse en base ni en auditoría.
+    const logPose = (result: string): void =>
+      this.logger.log(
+        formatFacePoseLog({
+          expected: pose,
+          result,
+          detected: analysis.detectedPose,
+          yaw: analysis.yaw,
+          pitch: analysis.pitch,
+          client: clientAngles,
+        }),
+      );
     if (!analysis.accepted) {
+      logPose(analysis.reason ?? 'low_quality');
       await this.recordRejection(userId, organizationId);
       return {
         kind: 'rejected',
@@ -414,6 +436,7 @@ export class BiometricsService {
       // log y la próxima purga de la persona barre el prefijo).
       await this.discardCrop(photoKey);
       if (error instanceof DifferentPersonError) {
+        logPose('different_person');
         await this.recordRejection(userId, organizationId);
         return {
           kind: 'rejected',
@@ -446,6 +469,7 @@ export class BiometricsService {
       }
       throw error;
     }
+    logPose('accepted');
     await this.releasePhotos({ photos: stored.replaced, userIds: [] });
     return {
       kind: 'enrolled',

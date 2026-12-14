@@ -772,6 +772,75 @@ describe('BiometricsService', () => {
       expect(repository.enrollments).toHaveLength(0);
     });
 
+    describe('registro de calibración [FACE-POSE]', () => {
+      const poseLines = (log: jest.SpyInstance): string[] =>
+        (log.mock.calls as unknown[][])
+          .map((call) => String(call[0]))
+          .filter((line) => line.startsWith('[FACE-POSE]'));
+
+      afterEach(() => jest.restoreAllMocks());
+
+      it('un rechazo deja UNA línea con lo que midió el servidor y lo del navegador, sin identificadores', async () => {
+        const { service, analyzeFace } = await ready();
+        const log = jest
+          .spyOn(Logger.prototype, 'log')
+          .mockImplementation(() => undefined);
+        analyzeFace.mockResolvedValue(
+          parseFaceAnalysis(rejectedAnalysisBody('wrong_pose')),
+        );
+
+        await service.enroll(actor(), file(), 'front', {
+          yaw: '0.0412',
+          pitch: '-0.1000',
+        });
+
+        expect(poseLines(log)).toEqual([
+          '[FACE-POSE] expected=front result=wrong_pose detected=left yaw=40.0000 pitch=0.0000 clientYaw=0.0412 clientPitch=-0.1000',
+        ]);
+        const line = poseLines(log)[0];
+        expect(line).not.toContain(USER);
+        expect(line).not.toContain(ORG);
+      });
+
+      it('una pose aceptada deja una línea con result=accepted y "-" si el navegador no informó', async () => {
+        const { service, analyzeFace } = await ready();
+        const log = jest
+          .spyOn(Logger.prototype, 'log')
+          .mockImplementation(() => undefined);
+        analyzeFace.mockResolvedValue(accepted());
+
+        await service.enroll(actor(), file(), 'front');
+
+        const lines = poseLines(log);
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toMatch(
+          /^\[FACE-POSE\] expected=front result=accepted detected=\w+ yaw=-?\d+\.\d{4} pitch=-?\d+\.\d{4} clientYaw=- clientPitch=-$/,
+        );
+      });
+
+      it('sin medición (rostro no detectado) escribe detected=null y yaw/pitch "-"', async () => {
+        const { service, analyzeFace } = await ready();
+        const log = jest
+          .spyOn(Logger.prototype, 'log')
+          .mockImplementation(() => undefined);
+        analyzeFace.mockResolvedValue(
+          parseFaceAnalysis(
+            rejectedAnalysisBody('no_face', {
+              detected_pose: null,
+              yaw: null,
+              pitch: null,
+            }),
+          ),
+        );
+
+        await service.enroll(actor(), file(), 'front');
+
+        expect(poseLines(log)).toEqual([
+          '[FACE-POSE] expected=front result=no_face detected=null yaw=- pitch=- clientYaw=- clientPitch=-',
+        ]);
+      });
+    });
+
     it('el rechazo redondea yaw/pitch a 4 decimales y conserva null', async () => {
       const { service, analyzeFace } = await ready();
       analyzeFace.mockResolvedValue(

@@ -119,13 +119,18 @@ def test_wrong_pose(embedder):
     assert mirrored.reason == 'wrong_pose' and mirrored.detected_pose == 'left'
 
 
-def test_dead_zone_and_profile_are_other(embedder):
-    assert classify_pose(0.16, 0.0) == 'other'          # between front (<= 0.12) and side (>= 0.20)
-    assert classify_pose(0.80, 0.0) == 'other'          # full profile
-    assert classify_pose(0.0, 1.5) == 'other'
-    assert classify_pose(0.5, 0.5) == 'other'
+def test_no_dead_zones_and_extremes_are_other(embedder):
+    assert classify_pose(0.16, 0.0) == 'front'          # the old 0.12-0.20 yaw gap is front now
+    assert classify_pose(0.0, 0.30) == 'front'          # selfie tilted down (old "down")
+    assert classify_pose(0.0, 0.449) == 'front' and classify_pose(0.0, 0.45) == 'down'
+    assert classify_pose(0.0, -0.249) == 'front' and classify_pose(0.0, -0.25) == 'up'
+    assert classify_pose(0.5, 0.5) == 'left'
+    assert classify_pose(0.90, 0.0) == 'other'          # full profile
+    assert classify_pose(0.5, 0.61) == 'other'
+    assert classify_pose(0.0, 1.6) == 'other' and classify_pose(0.0, -1.6) == 'other'
+    assert classify_pose(99.0, 0.0) == 'other' and classify_pose(0.0, -99.0) == 'other'
     lm = _landmarks('front').copy()
-    lm[2, 0] += 0.16 * 35.2 * SCALE
+    lm[2, 0] += 0.95 * 35.2 * SCALE
     face = FaceDetection(box=(100, 50, 500, 450), score=0.9, landmarks=lm)
     result = analyze_enrollment_photo(_sharp_image(), 'front', FakeDetector([face]), embedder)
     assert (result.reason, result.detected_pose) == ('wrong_pose', 'other')

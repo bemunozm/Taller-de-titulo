@@ -13,14 +13,12 @@ CONTRACT = json.loads(
 THRESHOLDS = CONTRACT['constants']['poseThresholds']
 
 WORKER_VALUES = {
-    'frontMaxYaw': enroll.FRONT_MAX_YAW,
-    'frontMaxPitch': enroll.FRONT_MAX_PITCH,
     'sideMinYaw': enroll.SIDE_MIN_YAW,
     'sideMaxYaw': enroll.SIDE_MAX_YAW,
     'sideMaxPitch': enroll.SIDE_MAX_PITCH,
-    'verticalMinPitch': enroll.VERTICAL_MIN_PITCH,
+    'upMaxPitch': enroll.UP_MAX_PITCH,
+    'downMinPitch': enroll.DOWN_MIN_PITCH,
     'verticalMaxPitch': enroll.VERTICAL_MAX_PITCH,
-    'verticalMaxYaw': enroll.VERTICAL_MAX_YAW,
     'pitchReferenceRatio': quality.PITCH_REFERENCE_RATIO,
 }
 
