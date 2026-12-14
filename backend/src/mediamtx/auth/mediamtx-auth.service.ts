@@ -25,11 +25,12 @@ import {
 } from '../mediamtx-credentials';
 
 /**
- * Cuerpo que MediaMTX v1.15.2 manda con `authMethod: http` (verificado contra
- * el binario):
- * `{ ip, user, password, token, action, path, protocol, id, query }`.
- * Los campos extra se ignoran (una versión nueva puede agregar más); uno
- * requerido ausente o de otro tipo es una denegación.
+ * Cuerpo que MediaMTX manda con `authMethod: http` (verificado contra el
+ * binario v1.15.2 y v1.22.1):
+ * `{ ip, user, password, token, action, path, protocol, id, query }`; v1.22.1
+ * agrega `userAgent` (y `token` repite la contraseña del Basic).
+ * Los campos extra se ignoran (`z.object` no es estricto); uno requerido
+ * ausente o de otro tipo es una denegación.
  */
 const mediamtxAuthRequestSchema = z.object({
   user: z.string().max(256).default(''),
@@ -66,7 +67,7 @@ export type MediamtxAuthDecision =
 const READ_ACTION = 'read';
 /**
  * Control API de MediaMTX (registro de paths y `/v3/info`). MediaMTX la manda
- * con `path` y `protocol` vacíos (verificado en v1.15.2). Solo el backend.
+ * con `path` y `protocol` vacíos (verificado en v1.15.2 y v1.22.1). Solo el backend.
  */
 const API_ACTION = 'api';
 /** Único protocolo de lectura del backend: WebRTC (WHEP), el que usa el forward. */
