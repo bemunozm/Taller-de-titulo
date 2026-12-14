@@ -264,6 +264,18 @@ services:
       # vehicle: safety net, one full-zone frame every N seconds (frame time) even while the ROIs
       # find plates (vehicles the vehicle model does not see); range (0, 5], it cannot be disabled.
       LPR_PLATE_SEARCH_FULL_EVERY_SECONDS: ${LPR_PLATE_SEARCH_FULL_EVERY_SECONDS:-1.0}
+      # vehicle/shadow, when EVERY vehicle touching the zone is parked (stopped, no plate in its ROI):
+      # skip = that frame does not search plates (only the periodic full-zone frame above looks at the
+      # zone); zone = full-zone search on every such frame (the previous behaviour). Revert with
+      # LPR_PLATE_SEARCH_PARKED=zone, no code change. No effect with LPR_PLATE_SEARCH=zone.
+      LPR_PLATE_SEARCH_PARKED: ${LPR_PLATE_SEARCH_PARKED:-skip}
+      # Per-camera pipeline: 2 = vehicle stage (zone + vehicle tracking) and plate stage (search + OCR +
+      # vote + emission) in two threads, stage V of frame N+1 overlapping stage P of frame N (queue of 1,
+      # strict FIFO; a frame is dropped as "busy" when stage V is busy or the queue is full);
+      # 1 = one frame at a time (the previous behaviour). Revert with LPR_PIPELINE_STAGES=1, no code
+      # change. With 2 a camera can run two inferences at once: see LPR_INFERENCE_THREADS above and
+      # docs/modulos/vision.md ("Pipeline de dos etapas").
+      LPR_PIPELINE_STAGES: ${LPR_PIPELINE_STAGES:-2}
       # Guardian YOLO input (longest side). 960 = what ran before; lowering it is faster but
       # misses far-away people.
       LPR_GUARDIAN_IMGSZ: ${LPR_GUARDIAN_IMGSZ:-960}

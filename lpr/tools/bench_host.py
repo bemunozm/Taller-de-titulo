@@ -50,6 +50,21 @@ def _install_timers(durations: Dict[str, List[float]], lock: threading.Lock) -> 
     wrap(LprWorker)
     wrap(GuardianWorker)
 
+    # Con dos etapas el worker de patentes no pasa por `_process_frame`: se mide la vida del cuadro
+    # (entrada a V -> fin de P), que es lo que cierra `_on_stages_finished`.
+    original_finished = LprWorker._on_stages_finished
+
+    def finished(self, job, failed):
+        try:
+            return original_finished(self, job, failed)
+        finally:
+            if failed is None:
+                elapsed_ms = (time.perf_counter() - job.submitted_at) * 1000.0
+                with lock:
+                    durations.setdefault(self.cfg.camera_id, []).append(elapsed_ms)
+
+    LprWorker._on_stages_finished = finished
+
 
 def _percentile(values: List[float], q: float) -> float:
     ordered = sorted(values)
@@ -66,6 +81,9 @@ def main(argv=None) -> int:
              '(usar fuentes distintas con el relay, que limita lectores por path)')
     parser.add_argument('--warmup', type=float, default=30.0, help='segundos antes de medir')
     parser.add_argument('--seconds', type=float, default=120.0, help='ventana de medicion')
+    parser.add_argument('--stages', type=int, choices=(1, 2), default=1,
+                        help='LPR_PIPELINE_STAGES de las camaras de patentes (1 = secuencial; 2 = dos etapas, '
+                             'las duraciones son de punta a punta)')
     add_runtime_argument(parser)
     args = parser.parse_args(argv)
 
@@ -76,6 +94,7 @@ def main(argv=None) -> int:
     from lpr.settings import settings
 
     settings.LPR_DRY_RUN = True  # lo lee `build_worker_config` al armar cada camara
+    settings.LPR_PIPELINE_STAGES = args.stages  # type: ignore[assignment]
     apply_runtime_argument(args.runtime)
     apply_thread_limits(inference_threads_for(args.mode))
     durations: Dict[str, List[float]] = {}
@@ -124,6 +143,7 @@ def main(argv=None) -> int:
         'mode': args.mode,
         'cameras': args.cameras,
         'threads_setting': inference_threads_for(args.mode),
+        'pipeline_stages': args.stages,
         # Que backend sirvio de verdad cada llamada (con `auto`, los cuadros previos a un
         # export en cache van por torch): comparar torch vs NCNN con el mismo clip.
         'runtime': usage_summary(),

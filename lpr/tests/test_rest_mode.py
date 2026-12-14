@@ -517,6 +517,7 @@ def test_start_capture_loop_reposo_sin_modelo_cae_al_bucle_viejo(worker_module, 
     assert Cap.released is False                      # no toco la captura
 
 
+@pytest.mark.usefixtures('sequential_pipeline')
 def test_submit_frame_bloqueante_espera_al_cuadro_en_curso(worker_module, tmp_path):
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd')
     gate = threading.Event()

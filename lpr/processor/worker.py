@@ -6,15 +6,22 @@ import sys
 import cv2
 from typing import Optional
 import concurrent.futures
+import itertools
 import threading
 import numpy as np
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, List
 
 from lpr.detector.yolo_detector import Detection
 from lpr.utils.images import encode_evidence_b64, frame_to_pil
 from lpr.utils.capture import failed_read_needs_reconnect, read_timed_out, reconnect_capture
 from lpr.ocr.fast_ocr_adapter import FastPlateOCR
-from lpr.processor.pipeline import STATUS_SHAPE_REJECTED, make_tracker, process_frame, wants_vehicle_tracking
+from lpr.processor.pipeline import (
+    STATUS_SHAPE_REJECTED, VehicleStage, make_tracker, plate_stage, process_frame, vehicle_stage,
+    wants_vehicle_tracking,
+)
+from lpr.processor.stage_pipeline import TwoStagePipeline
 from lpr.processor.plate_tracker import EMIT_ON_LINE_CROSSING, PlateEmission
 from lpr.processor.plate_search import make_plate_search
 from lpr.processor.vehicle_tracker import VehicleTracker
@@ -61,6 +68,38 @@ REST_IDLE_LATENCY_FACTOR = 2.0
 REST_IDLE_FLOOR_MAX_SECONDS = 60.0
 # Aviso (limitado) de una camara `lineCrossing` sin seguimiento de vehiculos.
 LINE_CROSSING_BLIND_WARN_SECONDS = 600.0
+# Pipeline de dos etapas: espera maxima por el vaciado antes de rehacer el tracker en caliente
+# (`_publish_config`) y al detener el worker. Pasado el tiempo se sigue igual: cada cuadro lleva SU
+# (cfg, tracker), asi que un cuadro tardio nunca usa un tracker a medio reconstruir.
+STAGES_DRAIN_SECONDS = 10.0
+# Pipeline de dos etapas: espera maxima de V por la etapa P antes de reenlazar ids de vehiculos (ver
+# `VehicleTracker.relink_barrier`): una patente emitida en el cuadro anterior debe estar marcada como consumida.
+RELINK_BARRIER_SECONDS = 2.0
+
+
+@dataclass
+class _FrameJob:
+    """Un cuadro admitido por el pipeline de dos etapas (entra a V y viaja hasta P)."""
+    frame: np.ndarray
+    now_ts: Optional[float]
+    track_now: Optional[float]
+    activation: Optional[int]
+    key: int                    # llave de la medicion de latencia (`LatencyEstimator`)
+    submitted_at: float         # time.perf_counter() al admitirlo
+    lock_wait: float = 0.0      # espera de P por `_pipeline_lock` (un vaciado): no cuenta como latencia
+
+
+@dataclass
+class _FrameCarry:
+    """Lo que V le entrega a P para ese cuadro: la foto de (cfg, tracker) tomada por V, asi las dos
+    etapas ven la MISMA config aunque un refetch cambie `self.cfg` entre ambas."""
+    now_ts: float
+    clock_now: float
+    cfg: Any
+    tracker: Any
+    vehicle_tracker: Optional[VehicleTracker]
+    stage: VehicleStage
+    current_boxes: Optional[List[Any]] = field(default=None)   # cajas vistas en ESTE cuadro (modo reposo)
 
 
 class _RestRuntime:
@@ -125,6 +164,8 @@ class LprWorker:
         # Latencia medida por cuadro (catch-up y piso de la ventana idle del modo reposo).
         # El primer cuadro paga la carga de modelos/redes: no entra a la media (el cuadro en
         # curso si cuenta en `effective()`, asi que un pipeline atascado sigue subiendo el piso).
+        # Con dos etapas la muestra es de punta a punta (entrada a V -> fin de P, sin la espera por un
+        # vaciado), y la llave de cada cuadro evita que las dos mediciones en vuelo se pisen.
         self._latency = LatencyEstimator(warmup_samples=1)
         # activacion del HD -> (tracker, `next_track_id` justo antes de su primer cuadro).
         # Solo se toca bajo `_pipeline_lock`.
@@ -141,6 +182,13 @@ class LprWorker:
         self._throughput = ThroughputMeter()
         # Busqueda de patentes por vehiculo (`LPR_PLATE_SEARCH`): None = zona completa, como siempre.
         self.plate_search = make_plate_search(settings)
+        # Pipeline de dos etapas (`LPR_PIPELINE_STAGES`): None = un cuadro a la vez, como siempre. Los hilos
+        # arrancan con el primer cuadro (un worker que nunca recibe cuadros no deja hilos).
+        self._frame_keys = itertools.count(1)
+        self._stages: Optional[TwoStagePipeline] = None
+        if int(getattr(settings, 'LPR_PIPELINE_STAGES', 1)) == 2:
+            self._stages = TwoStagePipeline(f"lpr-{getattr(cfg, 'camera_id', 'cam')}", self._stage_v, self._stage_p,
+                                            self._on_stages_finished)
         # `lineCrossing`: ultimo estado reportado de descartes y ultimo aviso de tracker ciego.
         self._discard_report_state: tuple = (None, {})
         self._blind_warned_at: Optional[float] = None
@@ -198,15 +246,27 @@ class LprWorker:
             # Solo llega aqui cuando la config CAMBIO (no en cada refetch): un aviso por cambio.
             logging.warning('Camara %s con emitOn=lineCrossing pero sin directionLine valida: '
                             'NO emitira patentes hasta recibir una linea (fail-closed)', new_cfg.camera_id)
-        with self._runtime_lock:
-            self.cfg = new_cfg
-            if new_tracker is not None:
-                self.tracker = new_tracker
+        if new_tracker is not None and self._stages is not None:
+            # Rehacer el tracker con cuadros en vuelo: se vacian ambas etapas (los cuadros ya admitidos
+            # terminan, y emiten, con el tracker VIEJO) y no entra ninguno hasta el cambio.
+            with self._stages.quiesce(STAGES_DRAIN_SECONDS) as drained:
+                if not drained:
+                    logging.warning('El pipeline de %s no se vacio a tiempo antes de rehacer el tracker; los '
+                                    'cuadros en vuelo terminan con el tracker anterior', new_cfg.camera_id)
+                self._swap_runtime(new_cfg, new_tracker)
+        else:
+            self._swap_runtime(new_cfg, new_tracker)
         summary = {f: getattr(new_cfg, f, None) for f in changed}
         if zone_changed:
             summary['zone_polygons'] = len(new_cfg.zone or [])
         logging.info('Config por cámara actualizada para %s: %s%s', new_cfg.camera_id, summary,
                      ' (tracker reiniciado)' if rebuild_tracker else '')
+
+    def _swap_runtime(self, new_cfg, new_tracker) -> None:
+        with self._runtime_lock:
+            self.cfg = new_cfg
+            if new_tracker is not None:
+                self.tracker = new_tracker
 
     def start_settings_sync(self, interval: Optional[float] = None) -> None:
         """Pull inicial (síncrono, antes de abrir la captura) y refetch periódico
@@ -240,12 +300,17 @@ class LprWorker:
         solo cierra las pistas nacidas antes del primer cuadro de la activacion siguiente
         (`_activation_first_id`). Las pistas de esa activacion siguen esperando su
         direccion/asentamiento: cerrarlas aqui las emitiria con direccion de respaldo."""
-        future = self.processing_future
-        if future is not None:
-            try:
-                future.result(timeout=10)  # que termine el cuadro en curso
-            except Exception:
-                logging.exception('El cuadro en curso fallo antes de liberar los pendientes')
+        if self._stages is not None:
+            # Dos etapas: que terminen TODOS los cuadros ya admitidos (en V, en la cola o en P).
+            if not self._stages.drain(STAGES_DRAIN_SECONDS):
+                logging.warning('El pipeline no se vacio a tiempo antes de liberar los pendientes')
+        else:
+            future = self.processing_future
+            if future is not None:
+                try:
+                    future.result(timeout=10)  # que termine el cuadro en curso
+                except Exception:
+                    logging.exception('El cuadro en curso fallo antes de liberar los pendientes')
         # El lock deja a un cuadro que ya estaba en la cola del executor terminar de
         # tocar el tracker antes del vaciado (y viceversa); `flush()` es idempotente
         # (`_finalize` marca la pista), asi que dos vaciados no emiten dos veces.
@@ -367,10 +432,19 @@ class LprWorker:
                 self.flush_pending()
             except Exception:
                 logging.exception('Error liberando las patentes pendientes')
+            self._close_stages()
             try:
                 self.executor.shutdown(wait=False)
             except Exception:
                 pass
+
+    def _close_stages(self) -> None:
+        """Detiene los hilos del pipeline de dos etapas (despues del vaciado final)."""
+        if self._stages is not None:
+            try:
+                self._stages.close(STAGES_DRAIN_SECONDS)
+            except Exception:
+                logging.exception('Error deteniendo el pipeline de dos etapas')
 
     # ------------------------------------------------------------------
     # Modo reposo (LPR_REST_MODE): HD solo mientras pasa un vehiculo
@@ -471,6 +545,7 @@ class LprWorker:
                 self.flush_pending()
             except Exception:
                 logging.exception('Error liberando las patentes pendientes')
+            self._close_stages()
             try:
                 self.executor.shutdown(wait=False)
             except Exception:
@@ -683,11 +758,15 @@ class LprWorker:
         return convert
 
     def _rest_hd_motion(self, vehicle_tracker, frame: np.ndarray, track_now: float,
-                        plate_tracker=None) -> None:
+                        plate_tracker=None, boxes: Optional[List[Any]] = None) -> None:
         """Evidencia del HD para el modo reposo. MOVIMIENTO (`touch`): el seguimiento de
         vehiculos ve uno moviendose dentro de la zona. PRESENCIA (`hold`): hay un vehiculo
         en la zona aunque este quieto, o pistas de patente abiertas; prolonga el periodo
-        activo hasta `LPR_REST_MAX_ACTIVE_SECONDS` desde el ultimo movimiento."""
+        activo hasta `LPR_REST_MAX_ACTIVE_SECONDS` desde el ultimo movimiento.
+
+        `boxes` (pipeline de dos etapas): las cajas que la etapa V vio en ESTE cuadro; la etapa P corre
+        cuando V ya puede estar en el cuadro siguiente, y `vehicle_tracker.current(track_now)` ya no
+        devolveria las de este."""
         rt = getattr(self, '_rest', None)
         if rt is None:
             return
@@ -695,7 +774,8 @@ class LprWorker:
         if vehicle_tracker is not None and getattr(vehicle_tracker, 'available', False):
             h, w = frame.shape[:2]
             rt.hd_gate.set_zone(getattr(self.cfg, 'zone', None))
-            boxes = [box for _tid, box in vehicle_tracker.current(track_now)]
+            if boxes is None:
+                boxes = [box for _tid, box in vehicle_tracker.current(track_now)]
             if rt.hd_gate.update(boxes, w, h, track_now):
                 rt.controller.touch()
             # Presencia (aunque este QUIETO): un auto esperando que abra el porton ya no
@@ -794,7 +874,12 @@ class LprWorker:
         invoca SOLO cuando el cuadro se va a procesar, para no pagar la conversion
         YUV->BGR 1080p de un cuadro que se descartaria por ocupado. Solo el hilo de
         captura/HD llama a este metodo, asi que `processing_future` no puede pasar de
-        libre a ocupado entre la decision y el `submit`."""
+        libre a ocupado entre la decision y el `submit`.
+
+        Con dos etapas (`LPR_PIPELINE_STAGES=2`) "ocupado" es: la etapa V sigue con el cuadro anterior, la
+        cola entre V y P esta llena, o hay una pausa (`_publish_config`). `block` espera a que se libere."""
+        if self._stages is not None:
+            return self._submit_staged(frame, now_ts, track_now, block, max_wait, activation)
         busy = self.processing_future is not None and not self.processing_future.done()
         if busy:
             if not block:
@@ -823,6 +908,94 @@ class LprWorker:
             fut = self.executor.submit(self._process_frame, frame, now_ts, track_now, activation=activation)
         fut.add_done_callback(self._on_frame_done)
         self.processing_future = fut
+
+    def _submit_staged(self, frame, now_ts: Optional[float], track_now: Optional[float], block: bool,
+                       max_wait: Optional[float], activation: Optional[int]) -> None:
+        wait = 0.0
+        if block:
+            wait = REST_CATCHUP_WAIT_SECONDS if max_wait is None else max(0.0, float(max_wait))
+        if not self._stages.admit(block=block, max_wait=wait):
+            self._throughput.offered()
+            self._throughput.dropped()
+            return
+        try:
+            if callable(frame):
+                frame = frame()
+        except BaseException:
+            self._stages.cancel()
+            raise
+        if frame is None:
+            self._stages.cancel()
+            return  # cancelado al convertir (se desactivo el HD): no se ofrecio
+        self._throughput.offered()
+        job = _FrameJob(frame, now_ts, track_now, activation, key=next(self._frame_keys),
+                        submitted_at=time.perf_counter())
+        self._latency.start(job.key)
+        self._stages.start(job)
+
+    def _on_stages_finished(self, job: _FrameJob, failed: Optional[str]) -> None:
+        """Cierre de un cuadro del pipeline de dos etapas (exito, error en V o P, o perdido al parar)."""
+        self._throughput.processed()
+        if failed in ('V', 'stop'):
+            self._latency.discard(job.key)
+        else:
+            self._latency.finish(job.key, exclude=job.lock_wait)
+
+    def _stage_v(self, job: _FrameJob) -> _FrameCarry:
+        """Etapa V (hilo propio): foto de (cfg, tracker), seguimiento de vehiculos y sus cajas. Es el unico
+        hilo que toca el `VehicleTracker` (salvo `mark_consumed`, que lo protege con su lock)."""
+        now_ts = time.time() if job.now_ts is None else job.now_ts
+        clock_now = now_ts if job.track_now is None else job.track_now
+        with self._runtime_lock:
+            cfg, tracker = self.cfg, self.tracker
+        vehicle_tracker = self._ensure_vehicle_tracker(cfg)
+        self._warn_line_crossing_blind(cfg, vehicle_tracker)
+        stage = vehicle_stage(job.frame, cfg, vehicle_tracker, clock_now)
+        current_boxes = None
+        if getattr(self, '_rest', None) is not None and vehicle_tracker is not None \
+                and getattr(vehicle_tracker, 'available', False):
+            current_boxes = [box for _tid, box in vehicle_tracker.current(clock_now)]
+        return _FrameCarry(now_ts, clock_now, cfg, tracker, vehicle_tracker, stage, current_boxes)
+
+    def _stage_p(self, job: _FrameJob, carry: _FrameCarry) -> None:
+        """Etapa P (hilo propio): patentes + OCR + voto + emision, en exclusion mutua con `flush_pending`."""
+        waiting_since = time.monotonic()
+        with self._pipeline_lock:
+            job.lock_wait = time.monotonic() - waiting_since
+            frame, tracker = job.frame, carry.tracker
+            self._last_frame = frame
+            self._prune_state(carry.now_ts)
+            self._note_activation(job.activation, tracker)
+            reads, emissions = plate_stage(
+                carry.stage, self.detector, self.fast_ocr, carry.cfg, tracker, carry.clock_now,
+                save_only_on_plate=bool(settings.LPR_SAVE_ONLY_ON_PLATE),
+                vehicle_tracker=carry.vehicle_tracker,
+                plate_search=self.plate_search,
+            )
+            if getattr(self, '_rest', None) is not None:
+                self._rest_hd_motion(carry.vehicle_tracker, frame, carry.clock_now, tracker,
+                                     boxes=carry.current_boxes)
+            self._log_reads(reads)
+            for emission in emissions:
+                self._handle_emission(frame, emission, carry.now_ts)
+
+    def _note_activation(self, activation: Optional[int], tracker) -> None:
+        if activation is not None and activation not in self._activation_first_id:
+            # Primer cuadro de esta activacion: las pistas que nazcan de aqui en adelante son suyas.
+            self._activation_first_id[activation] = (tracker, tracker.next_track_id)
+            for old in [k for k in self._activation_first_id if k < activation - 3]:
+                del self._activation_first_id[old]
+
+    @staticmethod
+    def _log_reads(reads) -> None:
+        for read in reads:
+            if read.status == STATUS_SHAPE_REJECTED:
+                logging.debug('Crop descartado por tamaño/forma (w=%d h=%d ratio=%.2f)',
+                              read.crop_w, read.crop_h, read.crop_ratio)
+            else:
+                logging.debug('Detección: conf=%.2f | OCR: "%s" conf=%.2f | patente=%s (%s)',
+                              read.det_conf, mask_plate(read.raw_text), read.ocr_conf,
+                              mask_plate(read.plate), read.status)
 
     def _prune_state(self, now_ts: float):
         """Purga `emitted_cache` pasada la ventana de dedupe desde la última
@@ -854,6 +1027,9 @@ class LprWorker:
                 lost_seconds=float(settings.LPR_VEHICLE_LOST_SECONDS),
                 relink_seconds=float(settings.LPR_VEHICLE_RELINK_SECONDS),
             )
+            if self._stages is not None:
+                self.vehicle_tracker.relink_barrier = lambda: self._stages.wait_predecessors(
+                    RELINK_BARRIER_SECONDS)
             logging.info('Seguimiento de vehículos %s para %s',
                          'activo' if self.vehicle_tracker.available else 'NO disponible (sin voto por vehiculo; direccion por ancho)',
                          getattr(cfg, 'camera_id', '?'))
@@ -890,11 +1066,7 @@ class LprWorker:
         # mezcla la config nueva con el tracker viejo.
         with self._runtime_lock:
             cfg, tracker = self.cfg, self.tracker
-        if activation is not None and activation not in self._activation_first_id:
-            # Primer cuadro de esta activacion: las pistas que nazcan de aqui en adelante son suyas.
-            self._activation_first_id[activation] = (tracker, tracker.next_track_id)
-            for old in [k for k in self._activation_first_id if k < activation - 3]:
-                del self._activation_first_id[old]
+        self._note_activation(activation, tracker)
         vehicle_tracker = self._ensure_vehicle_tracker(cfg)
         self._warn_line_crossing_blind(cfg, vehicle_tracker)
         reads, emissions = process_frame(
@@ -905,14 +1077,7 @@ class LprWorker:
         )
         if getattr(self, '_rest', None) is not None:
             self._rest_hd_motion(vehicle_tracker, frame, clock_now, tracker)
-        for read in reads:
-            if read.status == STATUS_SHAPE_REJECTED:
-                logging.debug('Crop descartado por tamaño/forma (w=%d h=%d ratio=%.2f)',
-                              read.crop_w, read.crop_h, read.crop_ratio)
-            else:
-                logging.debug('Detección: conf=%.2f | OCR: "%s" conf=%.2f | patente=%s (%s)',
-                              read.det_conf, mask_plate(read.raw_text), read.ocr_conf,
-                              mask_plate(read.plate), read.status)
+        self._log_reads(reads)
         for emission in emissions:
             self._handle_emission(frame, emission, now_ts)
 

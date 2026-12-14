@@ -151,6 +151,20 @@ class Settings(BaseSettings):
     # lejanos que el modelo de vehiculos no ve mientras otro vehiculo mantiene los ROI con patentes).
     # NO se puede desactivar (gt=0): es la red de seguridad de `vehicle`.
     LPR_PLATE_SEARCH_FULL_EVERY_SECONDS: float = Field(1.0, gt=0, le=5)
+    # Que hace `vehicle`/`shadow` cuando TODOS los vehiculos que tocan la zona estan estacionados
+    # (detenidos sin patente en su ROI):
+    #   skip = ese cuadro no busca patentes (lista vacia); solo la revision periodica de zona completa
+    #          (`LPR_PLATE_SEARCH_FULL_EVERY_SECONDS`) y el resto de las reglas siguen mirando la zona.
+    #   zone = zona completa en cada cuadro (el comportamiento anterior): sirve para volver atras sin codigo.
+    # Solo tiene efecto con `LPR_PLATE_SEARCH=vehicle|shadow`.
+    LPR_PLATE_SEARCH_PARKED: Literal['skip', 'zone'] = 'skip'
+    # Etapas del pipeline POR CAMARA de patentes:
+    #   2 = V (zona + seguimiento de vehiculos) y P (busqueda de patentes + OCR + voto + emision) corren
+    #       en dos hilos: V del cuadro N+1 mientras P procesa el N (cola de capacidad 1, orden FIFO).
+    #       Sube los fps efectivos cuando sobra CPU; ver docs/modulos/vision.md.
+    #   1 = un cuadro a la vez, secuencial (el comportamiento anterior): para volver atras sin codigo.
+    # Con 2, cada camara puede tener dos inferencias en vuelo: revisa `LPR_INFERENCE_THREADS`.
+    LPR_PIPELINE_STAGES: int = Field(2, ge=1, le=2)
     # Lado mayor de entrada del YOLO del Guardian (personas). 960 = balance velocidad/alcance
     # que corria hasta ahora; bajarlo acelera pero pierde personas lejanas.
     LPR_GUARDIAN_IMGSZ: int = Field(960, ge=32, le=4096)
@@ -417,6 +431,22 @@ class Settings(BaseSettings):
         # `LPR_PLATE_SEARCH=` (vacio) = sin configurar = `zone`; otro valor desconocido SI falla.
         if isinstance(value, str):
             return value.strip().lower() or 'zone'
+        return value
+
+    @field_validator('LPR_PLATE_SEARCH_PARKED', mode='before')
+    @classmethod
+    def _plate_search_parked_default_when_empty(cls, value: object) -> object:
+        # Vacio = sin configurar = `skip`; otro valor desconocido SI falla (no se adivina una politica de seguridad).
+        if isinstance(value, str):
+            return value.strip().lower() or 'skip'
+        return value
+
+    @field_validator('LPR_PIPELINE_STAGES', mode='before')
+    @classmethod
+    def _pipeline_stages_default_when_empty(cls, value: object) -> object:
+        # Vacio = sin configurar = 2; otro valor distinto de 1 o 2 SI falla.
+        if isinstance(value, str):
+            return value.strip() or 2
         return value
 
     @field_validator('LPR_FACE_MODE', mode='before')

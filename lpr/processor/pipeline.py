@@ -16,6 +16,13 @@ which votes per vehicle and decides the direction (see `utils/direction.py`).
 `iter_plate_reads` is a generator: the OCR of box N+1 only runs when the caller
 asks for it. `process_frame` consumes all the boxes of a frame (the tracker
 needs every one to associate them).
+
+Two-stage pipeline (`LPR_PIPELINE_STAGES=2`, see `stage_pipeline.py`): the same decision path is
+split into `vehicle_stage` (zone view + vehicle tracker + vehicle boxes: stage V) and `plate_stage`
+(plate search + OCR + vehicle association + `PlateTracker.update`: stage P) so that V of frame N+1 can
+run while P processes frame N. `process_frame` (the sequential path, `LPR_PIPELINE_STAGES=1`, the
+replay harness and the tests) and `plate_stage` share `_associate_and_track`, so both produce the
+same emissions for the same frames.
 """
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -317,6 +324,86 @@ def _vehicle_boxes(vehicle_tracker: Optional[Any],
     return [tuple(float(v) for v in box) for box in source]  # type: ignore[misc]
 
 
+@dataclass
+class VehicleStage:
+    """Output of stage V for ONE frame, handed to stage P. Everything here is owned by the frame:
+    `paths` are COPIES of the vehicle trajectories and `raw_ids` a copy of the id map (stage V keeps
+    writing the tracker's live ones while P still reads these), and `vehicle_boxes` is a new list."""
+    frame: np.ndarray
+    view: ZoneView
+    line: Optional[DirectionLine]
+    vehicles: List[Tuple[int, Tuple[float, float, float, float]]]
+    paths: Optional[dict]
+    raw_ids: Optional[dict]
+    vehicle_boxes: List[Tuple[float, float, float, float]]
+
+
+def vehicle_stage(frame: np.ndarray, cfg: Any, vehicle_tracker: Optional[Any], now: Optional[float] = None,
+                  force_vehicle_tracking: bool = False) -> VehicleStage:
+    """Stage V: zone view, `VehicleTracker.update` (+ `sync_line`) and the vehicle boxes of the frame.
+    Only the stage-V thread may call it (it owns the vehicle tracker's state, see `vehicle_tracker.py`)."""
+    line = direction_line_of(cfg)
+    view = zone_view(cfg, frame)
+    vehicles, paths, raw_ids = _track_vehicles(vehicle_tracker, frame, view, cfg, line, now, force_vehicle_tracking)
+    boxes = _vehicle_boxes(vehicle_tracker, vehicles, paths is not None)
+    if paths is not None:  # `paths()` returns the live lists: copy them before the next frame's update writes more points
+        paths = {tid: list(points) for tid, points in paths.items()}
+    return VehicleStage(frame, view, line, list(vehicles), paths, dict(raw_ids) if raw_ids else raw_ids, boxes)
+
+
+def plate_stage(
+    stage: VehicleStage,
+    detector: Callable[[np.ndarray, float], Iterable[Any]],
+    fast_ocr: Any,
+    cfg: Any,
+    tracker: PlateTracker,
+    now: Optional[float] = None,
+    *,
+    save_only_on_plate: bool = False,
+    vehicle_tracker: Optional[Any] = None,
+    vehicle_ids_out: Optional[List[Optional[int]]] = None,
+    plate_search: Optional[Any] = None,
+) -> Tuple[List[PlateRead], List[PlateEmission]]:
+    """Stage P: plate search (zone or per-vehicle ROI) -> OCR -> vehicle association -> `tracker.update`.
+    Same result as the second half of `process_frame`, from what stage V produced for this frame. It only
+    touches the vehicle tracker through `mark_consumed` (thread-safe)."""
+    frame, view = stage.frame, stage.view
+    tracker.set_direction_line(stage.line)
+    search = plate_search if (plate_search is not None and plate_search.enabled) else None
+    if search is None:
+        boxes = detect_plates(detector, frame, cfg, view)
+    else:
+        boxes = search.detect(detector, frame, cfg, view, stage.vehicle_boxes,
+                              lambda: detect_plates(detector, frame, cfg, view), now)
+    reads = list(iter_plate_reads(frame, boxes, fast_ocr, cfg, save_only_on_plate=save_only_on_plate))
+    emissions = _associate_and_track(frame, reads, tracker, now, stage.vehicles, stage.paths, stage.raw_ids,
+                                     vehicle_tracker, vehicle_ids_out)
+    return reads, emissions
+
+
+def _associate_and_track(frame: np.ndarray, reads: List[PlateRead], tracker: PlateTracker, now: Optional[float],
+                         vehicles: Sequence[Tuple[int, Tuple[float, float, float, float]]], paths: Optional[dict],
+                         raw_ids: Optional[dict], vehicle_tracker: Optional[Any],
+                         vehicle_ids_out: Optional[List[Optional[int]]]) -> List[PlateEmission]:
+    """Tail shared by `process_frame` and `plate_stage`: bind each read to its vehicle, feed the plate
+    tracker and mark the emitted vehicles as consumed."""
+    h, w = frame.shape[:2]
+    assigned = [assign_vehicle(tuple(float(v) for v in r.box), vehicles)  # type: ignore[arg-type]
+                for r in reads]
+    if vehicle_ids_out is not None:
+        vehicle_ids_out.extend(assigned)
+    observations = [
+        read_to_observation(r, vid, evidence=frame)
+        for r, vid in zip(reads, assigned) if r.status != STATUS_SHAPE_REJECTED
+    ]
+    emissions = tracker.update(observations, now, paths=paths, frame_size=(w, h), raw_ids=raw_ids)
+    if vehicle_tracker is not None and hasattr(vehicle_tracker, 'mark_consumed'):
+        for emission in emissions:
+            if emission.vehicle_id is not None:
+                vehicle_tracker.mark_consumed(emission.vehicle_id)  # no se hereda tras emitir
+    return emissions
+
+
 def process_frame(
     frame: np.ndarray,
     detector: Callable[[np.ndarray, float], Iterable[Any]],
@@ -348,7 +435,6 @@ def process_frame(
     `plate_search` (optional, `plate_search.PlateSearch`, modes `vehicle`/`shadow` of
     `LPR_PLATE_SEARCH`): the vehicle stage then runs FIRST and the plate detector looks only
     inside the vehicle boxes (see that module). None (or mode `zone`) = the zone search, as always."""
-    h, w = frame.shape[:2]
     line = direction_line_of(cfg)
     tracker.set_direction_line(line)
     view = zone_view(cfg, frame)
@@ -370,17 +456,6 @@ def process_frame(
         vehicles, paths, raw_ids = _track_vehicles(
             vehicle_tracker, frame, view, cfg, line, now, force_vehicle_tracking)
 
-    assigned = [assign_vehicle(tuple(float(v) for v in r.box), vehicles)  # type: ignore[arg-type]
-                for r in reads]
-    if vehicle_ids_out is not None:
-        vehicle_ids_out.extend(assigned)
-    observations = [
-        read_to_observation(r, vid, evidence=frame)
-        for r, vid in zip(reads, assigned) if r.status != STATUS_SHAPE_REJECTED
-    ]
-    emissions = tracker.update(observations, now, paths=paths, frame_size=(w, h), raw_ids=raw_ids)
-    if vehicle_tracker is not None and hasattr(vehicle_tracker, 'mark_consumed'):
-        for emission in emissions:
-            if emission.vehicle_id is not None:
-                vehicle_tracker.mark_consumed(emission.vehicle_id)  # no se hereda tras emitir
+    emissions = _associate_and_track(frame, reads, tracker, now, vehicles, paths, raw_ids, vehicle_tracker,
+                                     vehicle_ids_out)
     return reads, emissions
