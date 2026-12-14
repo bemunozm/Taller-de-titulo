@@ -175,10 +175,11 @@ services:
     logging: *default-logging
 
   mediamtx:
-    # Pinned to 1.15.2 (same as the camera relay). 1.22.1 deadlocks its Control
-    # API when an API request triggers a config reload (paths/replace): the API
-    # closes and never comes back, so camera registration fails.
-    image: bluenviron/mediamtx:${MEDIAMTX_VERSION:-1.15.2}
+    # 1.22.1 (same as the camera relay): 1.15.2 left the RTP padding of large
+    # Hikvision keyframes inside the video. deploy/mediamtx.yml must NOT carry the
+    # removed global `rtspUDPReadBufferSize` key: with it 1.22.1 deadlocks its
+    # Control API on the first paths/replace (reload). Verify the version after deploy.
+    image: bluenviron/mediamtx:${MEDIAMTX_VERSION:-1.22.1}
     restart: unless-stopped
     mem_limit: 256m
     volumes:

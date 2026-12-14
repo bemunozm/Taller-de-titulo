@@ -4,6 +4,8 @@
 are listed in `.env.example`; Dokploy writes the real `.env` next to the compose
 file. Secrets never live in the repo.
 
+> **MediaMTX 1.22.1** (was 1.15.2): 1.15.2 left RTP padding bytes of large Hikvision keyframes inside the video (artifacts at the bottom of the image). `deploy/mediamtx.yml` has `moq: no`, `*AllowOrigins` lists and no global `rtspUDPReadBufferSize` (that key makes the Control API deadlock on `paths/replace`). Dokploy does not recreate the container when only `mediamtx.yml` changes; here the image changes, but verify after deploying that `/v3/info` reports `v1.22.1` and that registering a camera answers.
+
 ## Architecture
 
 ```

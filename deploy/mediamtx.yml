@@ -10,6 +10,11 @@
 #   are meaningless to browsers). Media flows over UDP 8189 (published).
 # - rtsp is enabled only for the vision workers (see "RTSP server" below) and is
 #   NOT published on the host; hls/rtmp/srt stay disabled.
+# - Adapted to MediaMTX v1.22.1 (v1.15.2 left the RTP padding bytes of large
+#   Hikvision keyframes inside the video): MoQ disabled explicitly (on by default
+#   since v1.18), *AllowOrigin renamed to *AllowOrigins, keys removed or renamed
+#   by v1.16-v1.22 updated. This file does NOT load on v1.15.2 (moq, *AllowOrigins
+#   are unknown keys there).
 ###############################################
 
 ###############################################
@@ -145,9 +150,6 @@ authJWTClaimKey: mediamtx_permissions
 # Actions to exclude from JWT-based authentication.
 # Format is the same as the one of user permissions.
 authJWTExclude: []
-# allow passing the JWT through query parameters of HTTP requests (i.e. ?jwt=JWT).
-# This is a security risk and will be disabled by default in the future.
-authJWTInHTTPQuery: true
 
 ###############################################
 # Global settings -> Control API
@@ -172,12 +174,10 @@ apiEncryption: no
 apiServerKey: server.key
 # Path to the server certificate.
 apiServerCert: server.crt
-# Value of the Access-Control-Allow-Origin header provided in every HTTP response.
-#
-# Vigilia (P6.M): no '*'. Only the backend calls the API (server to server,
-# CORS does not apply); a loopback origin that no browser page has keeps a
-# web page from reading API responses.
-apiAllowOrigin: 'http://127.0.0.1'
+# Vigilia (P6.M): the API had apiAllowOrigin: 'http://127.0.0.1' (no '*') so a web
+# page could not read responses. v1.22.1 deprecates apiAllowOrigin with no
+# replacement key, so it is dropped here (the backend calls the API server to
+# server; every request still goes through the HTTP auth hook).
 # List of IPs or CIDRs of proxies placed before the HTTP server.
 # If the server receives a request from one of these entries, IP in logs
 # will be taken from the X-Forwarded-For header.
@@ -199,8 +199,6 @@ metricsEncryption: no
 metricsServerKey: server.key
 # Path to the server certificate.
 metricsServerCert: server.crt
-# Value of the Access-Control-Allow-Origin header provided in every HTTP response.
-metricsAllowOrigin: '*'
 # List of IPs or CIDRs of proxies placed before the HTTP server.
 # If the server receives a request from one of these entries, IP in logs
 # will be taken from the X-Forwarded-For header.
@@ -222,8 +220,6 @@ pprofEncryption: no
 pprofServerKey: server.key
 # Path to the server certificate.
 pprofServerCert: server.crt
-# Value of the Access-Control-Allow-Origin header provided in every HTTP response.
-pprofAllowOrigin: '*'
 # List of IPs or CIDRs of proxies placed before the HTTP server.
 # If the server receives a request from one of these entries, IP in logs
 # will be taken from the X-Forwarded-For header.
@@ -246,7 +242,7 @@ playbackServerKey: server.key
 # Path to the server certificate.
 playbackServerCert: server.crt
 # Value of the Access-Control-Allow-Origin header provided in every HTTP response.
-playbackAllowOrigin: '*'
+playbackAllowOrigins: ['*']
 # List of IPs or CIDRs of proxies placed before the HTTP server.
 # If the server receives a request from one of these entries, IP in logs
 # will be taken from the X-Forwarded-For header.
@@ -309,10 +305,12 @@ rtspServerCert: server.crt
 # Authentication methods. Available are "basic" and "digest".
 # "digest" doesn't provide any additional security and is available for compatibility only.
 rtspAuthMethods: [basic]
-# Size of the UDP buffer of the RTSP server.
-# This can be increased to mitigate packet losses.
-# It defaults to the default value of the operating system.
-rtspUDPReadBufferSize: 0
+# Vigilia (v1.22.1): the global rtspUDPReadBufferSize key is gone (replaced by
+# udpReadBufferSize/udpWriteBufferSize). Left in the file it is accepted silently
+# but DEADLOCKS the Control API on any config reload (paths/replace never answers).
+# Size of the read/write buffer of every UDP socket (0 = operating system default).
+udpReadBufferSize: 0
+udpWriteBufferSize: 0
 
 ###############################################
 # Global settings -> RTMP server
@@ -355,7 +353,7 @@ hlsServerKey: server.key
 hlsServerCert: server.crt
 # Value of the Access-Control-Allow-Origin header provided in every HTTP response.
 # This allows to play the HLS stream from an external website.
-hlsAllowOrigin: '*'
+hlsAllowOrigins: ['*']
 # List of IPs or CIDRs of proxies placed before the HLS server.
 # If the server receives a request from one of these entries, IP in logs
 # will be taken from the X-Forwarded-For header.
@@ -423,7 +421,7 @@ webrtcServerCert: server.crt
 #
 # Vigilia (P6.M): no '*'. Signaling is server to server (backend -> MediaMTX),
 # so no browser origin needs access.
-webrtcAllowOrigin: 'http://127.0.0.1'
+webrtcAllowOrigins: ['http://127.0.0.1']
 # List of IPs or CIDRs of proxies placed before the WebRTC server.
 # If the server receives a request from one of these entries, IP in logs
 # will be taken from the X-Forwarded-For header.
@@ -475,6 +473,11 @@ webrtcSTUNGatherTimeout: 5s
 
 ###############################################
 # Global settings -> SRT server
+
+# Enable publishing and reading streams with the MoQ protocol.
+# Vigilia (v1.22.1): MoQ is ON by default since v1.18 and would listen on
+# :8892 (TCP+UDP) and :8893 (UDP) on every interface. Unused: disabled.
+moq: no
 
 # Enable publishing and reading streams with the SRT protocol.
 # Vigilia (P6.M, D14): disabled, unused (only WebRTC through the backend).
@@ -600,28 +603,16 @@ pathDefaults:
   # * npt: duration such as "300ms", "1.5m" or "2h45m", valid time units are "ns", "us" (or "µs"), "ms", "s", "m", "h"
   # * smpte: duration such as "300ms", "1.5m" or "2h45m", valid time units are "ns", "us" (or "µs"), "ms", "s", "m", "h"
   rtspRangeStart:
-  # Size of the UDP buffer of the RTSP client.
-  # This can be increased to mitigate packet losses.
-  # It defaults to the default value of the operating system.
-  rtspUDPReadBufferSize: 0
 
   ###############################################
   # Default path settings -> MPEG-TS source (when source is MPEG-TS)
 
-  # Size of the UDP buffer of the MPEG-TS client.
-  # This can be increased to mitigate packet losses.
-  # It defaults to the default value of the operating system.
-  mpegtsUDPReadBufferSize: 0
 
   ###############################################
   # Default path settings -> RTP source (when source is RTP)
 
   # session description protocol (SDP) of the RTP stream.
   rtpSDP:
-  # Size of the UDP buffer of the RTP client.
-  # This can be increased to mitigate packet losses.
-  # It defaults to the default value of the operating system.
-  rtpUDPReadBufferSize: 0
 
   ###############################################
   # Default path settings -> Redirect source (when source is "redirect")
@@ -713,14 +704,12 @@ pathDefaults:
   rpiCameraIDRPeriod: 60
   # Bitrate (when codec is hardwareH264 or softwareH264).
   rpiCameraBitrate: 5000000
-  # Hardware H264 profile (baseline, main or high) (when codec is hardwareH264).
-  rpiCameraHardwareH264Profile: main
-  # Hardware H264 level (4.0, 4.1 or 4.2) (when codec is hardwareH264).
-  rpiCameraHardwareH264Level: '4.1'
-  # Software H264 profile (baseline, main or high) (when codec is softwareH264).
-  rpiCameraSoftwareH264Profile: baseline
-  # Software H264 level (4.0, 4.1 or 4.2) (when codec is softwareH264).
-  rpiCameraSoftwareH264Level: '4.1'
+  # H264 profile (auto, baseline, main or high) (when codec is hardwareH264 or softwareH264).
+  # Replaces rpiCameraHardwareH264Profile / rpiCameraSoftwareH264Profile.
+  rpiCameraH264Profile: auto
+  # H264 level (4.0, 4.1 or 4.2) (when codec is hardwareH264 or softwareH264).
+  # Replaces rpiCameraHardwareH264Level / rpiCameraSoftwareH264Level.
+  rpiCameraH264Level: '4.1'
   # M-JPEG JPEG quality (when codec is mjpeg).
   rpiCameraMJPEGQuality: 60
 
@@ -773,12 +762,12 @@ pathDefaults:
   # * RTSP_PORT: RTSP server port
   # * G1, G2, ...: regular expression groups, if path name is
   #   a regular expression.
-  runOnReady:
+  runOnAvailable:
   # Restart the command if it exits.
-  runOnReadyRestart: no
+  runOnAvailableRestart: no
   # Command to run when the stream is not available anymore.
-  # Environment variables are the same of runOnReady.
-  runOnNotReady:
+  # Environment variables are the same of runOnAvailable.
+  runOnUnavailable:
 
   # Command to run when a client starts reading.
   # This is terminated with SIGINT when a client stops reading.
