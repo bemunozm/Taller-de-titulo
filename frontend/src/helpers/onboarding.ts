@@ -1,6 +1,7 @@
 import { DEVICES_ROUTE } from '@/helpers/notificationSettingsRoutes'
 import { FACE_ONBOARDING_STEP, isFaceInvitationDue } from '@/helpers/biometrics'
 import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
+import { TERMS_VERSION } from '@/legal/legalVersions'
 import type { BiometricState } from '@/types/biometrics'
 
 /**
@@ -89,6 +90,42 @@ export function currentPrivacyVersion(user: Pick<PrivacyAcceptance, 'currentPriv
 /** ¿Aceptó la versión vigente de la política? Una versión anterior pide aceptar de nuevo. */
 export function hasAcceptedCurrentPrivacy(user: PrivacyAcceptance | null | undefined): boolean {
   return user != null && user.privacyPolicyAcceptedVersion === currentPrivacyVersion(user)
+}
+
+interface TermsAcceptance {
+  termsAcceptedVersion?: string | null
+  /** La versión de los términos que el servidor acepta hoy (`GET /auth/user`). */
+  currentTermsVersion?: string | null
+}
+
+/** La versión de los términos de uso que se acepta: la del servidor y, si el campo no viene, la de esta aplicación. */
+export function currentTermsVersion(user: Pick<TermsAcceptance, 'currentTermsVersion'> | null | undefined): string {
+  const fromServer = user?.currentTermsVersion
+  return typeof fromServer === 'string' && fromServer !== '' ? fromServer : TERMS_VERSION
+}
+
+/**
+ * La versión de los términos que hay que enviar al aceptar: solo si el servidor la informó. Un backend anterior a los
+ * términos no la trae, y entonces el cuerpo lleva solo la política (sigue funcionando).
+ */
+export function termsVersionToAccept(user: Pick<TermsAcceptance, 'currentTermsVersion'> | null | undefined): string | undefined {
+  const fromServer = user?.currentTermsVersion
+  return typeof fromServer === 'string' && fromServer !== '' ? fromServer : undefined
+}
+
+/**
+ * ¿Aceptó la versión vigente de los términos de uso? Si el servidor no informa `currentTermsVersion` (backend anterior
+ * a los términos) no hay términos que aceptar: cuenta como aceptado, igual que en `needsPolicyAcceptance`.
+ */
+export function hasAcceptedCurrentTerms(user: TermsAcceptance | null | undefined): boolean {
+  if (user == null) return false
+  if (termsVersionToAccept(user) === undefined) return true
+  return user.termsAcceptedVersion === currentTermsVersion(user)
+}
+
+/** Política de privacidad y términos de uso: ambos en su versión vigente (se aceptan juntos). */
+export function hasAcceptedCurrentLegal(user: (PrivacyAcceptance & TermsAcceptance) | null | undefined): boolean {
+  return hasAcceptedCurrentPrivacy(user) && hasAcceptedCurrentTerms(user)
 }
 
 // ---------------------------------------------------------------------------------------------

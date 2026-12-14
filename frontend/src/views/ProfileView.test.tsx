@@ -263,6 +263,8 @@ describe('ProfileView en celular', () => {
     }
     expect(screen.getByRole('radiogroup', { name: 'Tema' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Política de privacidad' })).toHaveAttribute('href', '/privacy-policy')
+    expect(screen.getByRole('link', { name: 'Términos' })).toHaveAttribute('href', '/legal/terminos')
+    expect(screen.getByRole('link', { name: 'Documentos legales' })).toHaveAttribute('href', '/legal')
     expect(screen.getByRole('button', { name: 'Cerrar sesión' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Enviar comentarios' })).not.toBeInTheDocument()
   })

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
+import { TERMS_VERSION } from '@/legal/legalVersions'
 import { makeBiometricState } from '@/test/biometricsFixtures'
 import {
   ONBOARDING_STEPS,
@@ -10,7 +11,11 @@ import {
   currentPrivacyVersion,
   dismissReminder,
   dismissedReminderKey,
+  currentTermsVersion,
+  hasAcceptedCurrentLegal,
   hasAcceptedCurrentPrivacy,
+  hasAcceptedCurrentTerms,
+  termsVersionToAccept,
   isReminderDismissed,
   loadOnboardingStep,
   onboardingStorageKey,
@@ -39,8 +44,43 @@ describe('hasAcceptedCurrentPrivacy', () => {
   })
 
   it('con la versión del servidor manda ella: una versión nueva pide aceptar de nuevo', () => {
-    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: '6.0', currentPrivacyPolicyVersion: '6.0' })).toBe(true)
-    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION, currentPrivacyPolicyVersion: '6.0' })).toBe(false)
+    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: '7.0', currentPrivacyPolicyVersion: '7.0' })).toBe(true)
+    expect(hasAcceptedCurrentPrivacy({ privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION, currentPrivacyPolicyVersion: '7.0' })).toBe(false)
+  })
+})
+
+describe('términos de uso', () => {
+  it('la versión es la del servidor y solo cae a la de la aplicación si el campo no viene', () => {
+    expect(currentTermsVersion({ currentTermsVersion: '2.0' })).toBe('2.0')
+    expect(currentTermsVersion({ currentTermsVersion: undefined })).toBe(TERMS_VERSION)
+    expect(currentTermsVersion({ currentTermsVersion: '' })).toBe(TERMS_VERSION)
+    expect(currentTermsVersion(null)).toBe(TERMS_VERSION)
+  })
+
+  it('hasAcceptedCurrentTerms exige la versión vigente de los términos', () => {
+    const current = { currentTermsVersion: TERMS_VERSION }
+    expect(hasAcceptedCurrentTerms({ ...current, termsAcceptedVersion: TERMS_VERSION })).toBe(true)
+    expect(hasAcceptedCurrentTerms({ ...current, termsAcceptedVersion: '0.9' })).toBe(false)
+    expect(hasAcceptedCurrentTerms({ ...current, termsAcceptedVersion: null })).toBe(false)
+    expect(hasAcceptedCurrentTerms({ termsAcceptedVersion: '1.0', currentTermsVersion: '2.0' })).toBe(false)
+    expect(hasAcceptedCurrentTerms(null)).toBe(false)
+  })
+
+  it('un backend que no informa los términos (sin currentTermsVersion) no tiene términos que aceptar', () => {
+    expect(hasAcceptedCurrentTerms({})).toBe(true)
+    expect(hasAcceptedCurrentTerms({ termsAcceptedVersion: null })).toBe(true)
+    expect(termsVersionToAccept({})).toBeUndefined()
+    expect(termsVersionToAccept({ currentTermsVersion: '' })).toBeUndefined()
+    expect(termsVersionToAccept({ currentTermsVersion: '2.0' })).toBe('2.0')
+    expect(termsVersionToAccept(null)).toBeUndefined()
+  })
+
+  it('hasAcceptedCurrentLegal pide la política Y los términos', () => {
+    const both = { privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION, termsAcceptedVersion: TERMS_VERSION, currentTermsVersion: TERMS_VERSION }
+    expect(hasAcceptedCurrentLegal(both)).toBe(true)
+    expect(hasAcceptedCurrentLegal({ ...both, termsAcceptedVersion: null })).toBe(false)
+    expect(hasAcceptedCurrentLegal({ ...both, privacyPolicyAcceptedVersion: '5.0' })).toBe(false)
+    expect(hasAcceptedCurrentLegal(null)).toBe(false)
   })
 })
 

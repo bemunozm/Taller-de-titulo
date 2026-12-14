@@ -51,6 +51,8 @@ describe('MobileHeader: hoja del avatar', () => {
     expect(within(sheet).getByText('ana@example.com')).toBeInTheDocument()
     expect(within(sheet).getByRole('link', { name: 'Mi perfil' })).toHaveAttribute('href', '/my-profile')
     expect(within(sheet).getByRole('link', { name: 'Política de privacidad' })).toHaveAttribute('href', '/privacy-policy')
+    expect(within(sheet).getByRole('link', { name: 'Términos' })).toHaveAttribute('href', '/legal/terminos')
+    expect(within(sheet).getByRole('link', { name: 'Documentos legales' })).toHaveAttribute('href', '/legal')
     expect(within(sheet).getByRole('button', { name: 'Enviar comentarios' })).toBeInTheDocument()
     for (const label of ['Claro', 'Oscuro', 'Sistema']) {
       expect(within(sheet).getByRole('radio', { name: label })).toHaveTextContent(label)

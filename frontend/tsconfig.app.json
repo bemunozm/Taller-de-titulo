@@ -21,6 +21,7 @@
       "@/helpers/*": ["helpers/*"],
       "@/api/*": ["api/*"],
       "@/services/*": ["services/*"],
+      "@/legal/*": ["legal/*"],
       "@/test/*": ["test/*"]
     },
 

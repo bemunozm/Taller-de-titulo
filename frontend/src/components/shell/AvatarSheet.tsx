@@ -4,11 +4,14 @@ import {
   ChatBubbleLeftEllipsisIcon,
   ShieldCheckIcon,
   UserIcon,
+  DocumentTextIcon,
+  ScaleIcon,
 } from '@heroicons/react/24/outline'
 import { useFeedbackPanel } from '@/components/feedback/feedbackPanelContext'
 import { BottomSheet, BottomSheetBody, BottomSheetHeader } from '@/components/ui/BottomSheet'
 import { ThemePicker } from '@/components/ui/ThemePicker'
 import { PRIVACY_POLICY_ROUTE } from '@/helpers/privacyPolicy'
+import { LEGAL_INDEX_ROUTE, TERMS_ROUTE } from '@/legal/legalVersions'
 import { PROFILE_PATH } from '@/helpers/profileSections'
 import { useLogout } from '@/hooks/useLogout'
 import { AccountDivider, AccountHeader, AccountRow } from './AccountParts'
@@ -47,6 +50,12 @@ export function AvatarSheet({ open, onClose, triggerRef }: AvatarSheetProps) {
         ) : null}
         <AccountRow icon={ShieldCheckIcon} to={PRIVACY_POLICY_ROUTE} onClick={onClose}>
           Política de privacidad
+        </AccountRow>
+        <AccountRow icon={DocumentTextIcon} to={TERMS_ROUTE} onClick={onClose}>
+          Términos
+        </AccountRow>
+        <AccountRow icon={ScaleIcon} to={LEGAL_INDEX_ROUTE} onClick={onClose}>
+          Documentos legales
         </AccountRow>
         <AccountDivider />
         <p className="px-3 pt-1.5 pb-2 text-xs font-semibold text-fg-muted">Tema</p>

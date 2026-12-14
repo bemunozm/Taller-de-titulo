@@ -34,7 +34,10 @@ vi.mock('@/views/ResidentDashboardView', () => ({ ResidentDashboardView: () => <
 vi.mock('@/views/ProfileView', () => ({ ProfileView: () => <p>Mi perfil restringido</p> }))
 vi.mock('@/views/DashboardView', () => ({ DashboardView: () => <p>Panel de administración</p> }))
 vi.mock('@/views/DigitalConciergeView', () => ({ DigitalConciergeView: () => <p>Kiosco</p> }))
-vi.mock('@/views/PrivacyPolicyView', () => ({ PrivacyPolicyView: () => <p>Política pública</p> }))
+vi.mock('@/views/LegalRoutes', () => ({
+  LegalDocumentRoute: () => <p>Política pública</p>,
+  LegalIndexRoute: () => <p>Documentos legales públicos</p>,
+}))
 vi.mock('@/views/auth/LoginView', () => ({ default: () => <p>Ingreso</p> }))
 vi.mock('@/components/onboarding/OnboardingWizard', () => ({ OnboardingWizard: () => <p>Asistente de bienvenida</p> }))
 
@@ -44,6 +47,8 @@ function sessionUser(overrides: Partial<User> = {}): User {
       onboardingCompletedAt: '2026-12-01T10:00:00.000Z',
       privacyPolicyAcceptedVersion: '4.0',
       currentPrivacyPolicyVersion: '5.0',
+      termsAcceptedVersion: '1.0',
+      currentTermsVersion: '1.0',
     }),
     roles: accessUser('Residente', ['visits.read']).roles as unknown as User['roles'],
     ...overrides,
@@ -119,10 +124,41 @@ describe('compuerta de la política (StackedLayout)', () => {
     expect(screen.getByText('Armazón de la app')).toBeInTheDocument()
   })
 
+  it('si la política está al día pero faltan los términos de uso, también manda a /policy-update', async () => {
+    authApi.getUser.mockResolvedValue(sessionUser({ privacyPolicyAcceptedVersion: '5.0', termsAcceptedVersion: null }))
+    renderAt('/settings/users')
+
+    // La política no cambió: la pantalla habla solo de las condiciones de uso.
+    expect(await screen.findByRole('heading', { level: 1, name: 'Actualizamos las condiciones de uso' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/policy-update')
+  })
+
+  it('si los términos suben de versión, quien aceptó la anterior vuelve a /policy-update', async () => {
+    authApi.getUser.mockResolvedValue(sessionUser({ privacyPolicyAcceptedVersion: '5.0', currentTermsVersion: '2.0' }))
+    renderAt('/settings/users')
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'Actualizamos las condiciones de uso' })).toBeInTheDocument()
+  })
+
+  it('si la sesión no informa los términos (respuesta vieja) no bloquea a nadie por ellos', async () => {
+    authApi.getUser.mockResolvedValue(
+      adminUser({ privacyPolicyAcceptedVersion: '5.0', termsAcceptedVersion: undefined, currentTermsVersion: undefined }),
+    )
+    renderAt('/dashboard')
+
+    expect(await screen.findByText('Panel de administración')).toBeInTheDocument()
+  })
+
   it('las rutas públicas no se tocan, aunque la sesión deba aceptar la política', async () => {
     renderAt('/privacy-policy')
     expect(await screen.findByText('Política pública')).toBeInTheDocument()
     expect(window.location.pathname).toBe('/privacy-policy')
+  })
+
+  it('los términos y el índice legal tampoco se tocan', async () => {
+    renderAt('/legal/terminos')
+    expect(await screen.findByText('Política pública')).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/legal/terminos')
   })
 
   it('el kiosco no se toca', async () => {

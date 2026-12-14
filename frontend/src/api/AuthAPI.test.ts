@@ -64,18 +64,41 @@ describe('AuthAPI: endpoints públicos con throttling', () => {
 })
 
 describe('AuthAPI: onboarding del residente', () => {
-  it('accept-privacy envía la versión', async () => {
+  it('accept-privacy envía la versión de la política y la de los términos', async () => {
     axiosMock.api.post.mockResolvedValueOnce({ data: {} })
 
-    await acceptPrivacyPolicy('3.0')
+    await acceptPrivacyPolicy({ privacy: '6.0', terms: '1.0' })
 
-    expect(axiosMock.api.post).toHaveBeenCalledWith('/auth/onboarding/accept-privacy', { version: '3.0' })
+    expect(axiosMock.api.post).toHaveBeenCalledWith('/auth/onboarding/accept-privacy', { version: '6.0', termsVersion: '1.0' })
+  })
+
+  it('accept-privacy sin versión de términos (backend anterior) envía solo la política', async () => {
+    axiosMock.api.post.mockResolvedValueOnce({ data: {} })
+
+    await acceptPrivacyPolicy({ privacy: '6.0' })
+
+    expect(axiosMock.api.post).toHaveBeenCalledWith('/auth/onboarding/accept-privacy', { version: '6.0' })
+  })
+
+  it('accept-privacy: el 400 con code LEGAL_VERSION_OUTDATED conserva el code', async () => {
+    axiosMock.api.post.mockRejectedValueOnce(httpError(400, { message: 'Versión desactualizada', code: 'LEGAL_VERSION_OUTDATED' }))
+
+    await expect(acceptPrivacyPolicy({ privacy: '2.0', terms: '1.0' })).rejects.toMatchObject({ status: 400, code: 'LEGAL_VERSION_OUTDATED' })
+  })
+
+  it('accept-privacy: un 400 sin code (validación) no lo trae', async () => {
+    axiosMock.api.post.mockRejectedValueOnce(httpError(400, { message: 'version must match' }))
+
+    await expect(acceptPrivacyPolicy({ privacy: '2.0', terms: '1.0' })).rejects.toMatchObject({ status: 400, code: null })
   })
 
   it('accept-privacy: el 400 (la versión no es la vigente) conserva el status y dice qué pasó', async () => {
     axiosMock.api.post.mockRejectedValueOnce(httpError(400, {}))
 
-    await expect(acceptPrivacyPolicy('2.0')).rejects.toMatchObject({ status: 400, message: 'Esa versión de la política ya no es la vigente.' })
+    await expect(acceptPrivacyPolicy({ privacy: '2.0', terms: '1.0' })).rejects.toMatchObject({
+      status: 400,
+      message: 'Esas versiones de la política o de los términos ya no son las vigentes.',
+    })
   })
 
   it('complete llama al endpoint sin cuerpo', async () => {

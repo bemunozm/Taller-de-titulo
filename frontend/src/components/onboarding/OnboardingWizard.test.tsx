@@ -7,6 +7,7 @@ import api from '@/lib/axios'
 import { ApiError } from '@/helpers/httpErrors'
 import { loadOnboardingStep, onboardingStorageKey } from '@/helpers/onboarding'
 import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
+import { TERMS_VERSION } from '@/legal/legalVersions'
 import type { PushChannel } from '@/hooks/usePushChannel'
 import { makeBiometricStateWire } from '@/test/biometricsFixtures'
 import { ME_ID, acceptedPrivacy, makeHousehold, makeInvitation, makeMember, makeSessionUser } from '@/test/onboardingFixtures'
@@ -107,8 +108,15 @@ beforeEach(() => {
   vi.clearAllMocks()
   window.localStorage.clear()
   authApi.updateProfile.mockResolvedValue('ok')
-  authApi.acceptPrivacyPolicy.mockImplementation(async (version: string) => {
-    serverSession = { ...serverSession, privacyPolicyAcceptedVersion: version, privacyPolicyAcceptedAt: new Date().toISOString() }
+  authApi.acceptPrivacyPolicy.mockImplementation(async ({ privacy, terms }: { privacy: string; terms: string }) => {
+    const acceptedAt = new Date().toISOString()
+    serverSession = {
+      ...serverSession,
+      privacyPolicyAcceptedVersion: privacy,
+      privacyPolicyAcceptedAt: acceptedAt,
+      termsAcceptedVersion: terms,
+      termsAcceptedAt: acceptedAt,
+    }
   })
   authApi.completeOnboarding.mockImplementation(async () => {
     serverSession = { ...serverSession, onboardingCompletedAt: new Date().toISOString() }
@@ -204,6 +212,9 @@ describe('Asistente de bienvenida', () => {
   })
 })
 
+/** Texto de la casilla de aceptación (06-avisos-y-carteles.md §F.1). */
+const ACCEPT_LABEL = /^He leído la política de privacidad \(versión 6\.0\) y acepto las condiciones de uso de la aplicación\.$/
+
 describe('Paso de privacidad (obligatorio)', () => {
   beforeEach(() => window.localStorage.setItem(onboardingStorageKey(ME_ID), JSON.stringify({ step: 'privacy' })))
 
@@ -231,45 +242,94 @@ describe('Paso de privacidad (obligatorio)', () => {
     expect(link).toHaveAttribute('target', '_blank')
   })
 
+  it('la casilla enlaza la política y las condiciones de uso en pestaña nueva y avisa que el rostro se autoriza aparte', async () => {
+    renderWizard(makeSessionUser())
+
+    await heading('Tu privacidad')
+    const label = screen.getByRole('checkbox', { name: ACCEPT_LABEL }).closest('label') as HTMLElement
+    const policy = within(label).getByRole('link', { name: 'política de privacidad' })
+    expect(policy).toHaveAttribute('href', '/privacy-policy')
+    expect(policy).toHaveAttribute('target', '_blank')
+    expect(policy).toHaveAttribute('rel', expect.stringContaining('noopener'))
+    expect(within(label).getByRole('link', { name: 'condiciones de uso' })).toHaveAttribute('href', '/legal/terminos')
+    expect(screen.getByRole('link', { name: /Leer las condiciones de uso/ })).toHaveAttribute('href', '/legal/terminos')
+    expect(screen.getByText('El registro de tu rostro es opcional y se autoriza aparte, más adelante. Aceptar esta política no lo autoriza.')).toBeInTheDocument()
+  })
+
+  it('con los términos sin aceptar la privacidad no cuenta como aceptada, aunque la política sí lo esté', async () => {
+    const user = userEvent.setup()
+    renderWizard(acceptedPrivacy({ termsAcceptedVersion: null, termsAcceptedAt: null }))
+
+    await heading('Tu privacidad')
+    expect(screen.getByRole('checkbox', { name: ACCEPT_LABEL })).not.toBeChecked()
+    await user.click(screen.getByRole('checkbox', { name: ACCEPT_LABEL }))
+    await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
+    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith({ privacy: PRIVACY_POLICY_VERSION, terms: TERMS_VERSION }))
+  })
+
   it('al marcar la casilla registra la versión vigente y pasa a instalar y avisos', async () => {
     const user = userEvent.setup()
     renderWizard(makeSessionUser())
 
     await heading('Tu privacidad')
-    await user.click(screen.getByRole('checkbox', { name: 'He leído y acepto la política de privacidad' }))
+    await user.click(screen.getByRole('checkbox', { name: ACCEPT_LABEL }))
     await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
 
-    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith(PRIVACY_POLICY_VERSION))
+    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith({ privacy: PRIVACY_POLICY_VERSION, terms: TERMS_VERSION }))
     expect(await heading('Instala Vigilia y activa los permisos')).toBeInTheDocument()
   })
 
   it('acepta la versión que el servidor da por vigente, no la de esta aplicación', async () => {
     const user = userEvent.setup()
-    renderWizard(makeSessionUser({ currentPrivacyPolicyVersion: '6.0' }))
+    renderWizard(makeSessionUser({ currentPrivacyPolicyVersion: '7.0', currentTermsVersion: '2.0' }))
 
     await heading('Tu privacidad')
-    expect(screen.getByText('Versión 6.0.')).toBeInTheDocument()
-    await user.click(screen.getByRole('checkbox', { name: /He leído y acepto/ }))
+    expect(screen.getByText('Versión 7.0.')).toBeInTheDocument()
+    await user.click(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ }))
     await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
 
-    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith('6.0'))
+    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith({ privacy: '7.0', terms: '2.0' }))
     expect(await heading('Instala Vigilia y activa los permisos')).toBeInTheDocument()
   })
 
   it('si el servidor responde 400 (la política cambió) se queda en el paso, vuelve a pedir el visto bueno y lo explica', async () => {
-    authApi.acceptPrivacyPolicy.mockRejectedValue(new ApiError('Esa versión de la política ya no es la vigente.', 400))
+    authApi.acceptPrivacyPolicy.mockRejectedValue(new ApiError('Esa versión de la política ya no es la vigente.', 400, null, null, false, 'LEGAL_VERSION_OUTDATED'))
     const user = userEvent.setup()
     const { queryClient } = renderWizard(makeSessionUser())
     const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
 
     await heading('Tu privacidad')
-    await user.click(screen.getByRole('checkbox', { name: /He leído y acepto/ }))
+    await user.click(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ }))
     await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('La política de privacidad se actualizó mientras la leías')
+    expect(await screen.findByRole('alert')).toHaveTextContent('La política de privacidad o las condiciones de uso se actualizaron mientras las leías')
     expect(screen.getByRole('heading', { level: 1, name: 'Tu privacidad' })).toBeInTheDocument()
-    expect(screen.getByRole('checkbox', { name: /He leído y acepto/ })).not.toBeChecked()
+    expect(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ })).not.toBeChecked()
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['user'] })
+  })
+
+  it('un 400 que NO es de versión desactualizada se trata como error genérico, sin decir que la política cambió', async () => {
+    authApi.acceptPrivacyPolicy.mockRejectedValue(new ApiError('termsVersion must match /^\\d+\\.\\d+$/', 400))
+    const user = userEvent.setup()
+    renderWizard(makeSessionUser())
+
+    await heading('Tu privacidad')
+    await user.click(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ }))
+    await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
+
+    expect(await screen.findByRole('alert')).not.toHaveTextContent('se actualizaron mientras las leías')
+    expect(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ })).toBeChecked()
+  })
+
+  it('contra un backend sin términos solo envía la versión de la política', async () => {
+    const user = userEvent.setup()
+    renderWizard(makeSessionUser({ currentTermsVersion: undefined, termsAcceptedVersion: undefined }))
+
+    await heading('Tu privacidad')
+    await user.click(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ }))
+    await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
+
+    await waitFor(() => expect(authApi.acceptPrivacyPolicy).toHaveBeenCalledWith({ privacy: PRIVACY_POLICY_VERSION, terms: undefined }))
   })
 
   it('si la versión vigente cambia mientras está en el paso, el visto bueno anterior ya no vale', async () => {
@@ -277,13 +337,13 @@ describe('Paso de privacidad (obligatorio)', () => {
     const { queryClient } = renderWizard(makeSessionUser())
 
     await heading('Tu privacidad')
-    await user.click(screen.getByRole('checkbox', { name: /He leído y acepto/ }))
-    expect(screen.getByRole('checkbox', { name: /He leído y acepto/ })).toBeChecked()
+    await user.click(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ }))
+    expect(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ })).toBeChecked()
 
-    queryClient.setQueryData<User>(['user'], { ...serverSession, currentPrivacyPolicyVersion: '6.0' })
+    queryClient.setQueryData<User>(['user'], { ...serverSession, currentPrivacyPolicyVersion: '7.0' })
 
-    await waitFor(() => expect(screen.getByRole('checkbox', { name: /He leído y acepto/ })).not.toBeChecked())
-    expect(screen.getByText('Versión 6.0.')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ })).not.toBeChecked())
+    expect(screen.getByText('Versión 7.0.')).toBeInTheDocument()
   })
 
   it('si el servidor falla muestra el error y se queda en el paso', async () => {
@@ -292,7 +352,7 @@ describe('Paso de privacidad (obligatorio)', () => {
     renderWizard(makeSessionUser())
 
     await heading('Tu privacidad')
-    await user.click(screen.getByRole('checkbox', { name: /He leído y acepto/ }))
+    await user.click(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ }))
     await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('No pudimos registrar tu aceptación.')
@@ -304,7 +364,7 @@ describe('Paso de privacidad (obligatorio)', () => {
     renderWizard(acceptedPrivacy())
 
     await heading('Tu privacidad')
-    expect(screen.getByRole('checkbox', { name: /He leído y acepto/ })).toBeChecked()
+    expect(screen.getByRole('checkbox', { name: /^He leído la política de privacidad/ })).toBeChecked()
     expect(screen.getByText(/Ya la aceptaste el 9 de diciembre de 2026/)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Aceptar y continuar' }))
 
@@ -567,7 +627,7 @@ describe('Paso final: terminar', () => {
 
     expect(await heading('Casi listo')).toBeInTheDocument()
     const summary = await screen.findByRole('list', { name: 'Resumen de tu configuración' })
-    expect(within(summary).getByText('Aceptaste la política de privacidad.')).toBeInTheDocument()
+    expect(within(summary).getByText('Aceptaste la política de privacidad y los términos de uso.')).toBeInTheDocument()
     expect(within(summary).getByText('Aún no registras ninguno.')).toBeInTheDocument()
     expect(within(summary).getByText('1 visita creada.')).toBeInTheDocument()
 
@@ -755,7 +815,7 @@ describe('Rostro según la familia de la cuenta', () => {
   })
 
   it('sin familia, con el registro a medias, el paso se mantiene (9 pasos)', async () => {
-    wire({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '1.1', current: true } })
+    wire({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '2.0', current: true } })
     renderWizard(makeSessionUser({ familyId: null }))
 
     await waitFor(() => expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuemax', '9'))

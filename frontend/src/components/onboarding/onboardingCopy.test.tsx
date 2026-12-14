@@ -15,7 +15,9 @@ vi.mock('@/lib/axios', () => ({ default: { get: vi.fn(), post: vi.fn() } }))
 const FACE_RECOGNITION = /reconocimiento|facial|rostro|biom[eé]tric/i
 const PRIVACY_FACE_TITLE = 'Reconocimiento de tu rostro'
 const PRIVACY_FACE_BODY =
-  'El registro de tu rostro es opcional y se autoriza aparte. Donde el condominio activa la comparación en el acceso, solo la administración ve el resultado y no abre nada. No usamos tu voz para identificarte.'
+  'Solo se registra si tú lo autorizas aparte; es opcional y para mayores de 18 años. Donde el condominio activa la comparación en el acceso, el sistema procesa el rostro de todas las personas que cruzan, pero a quien no se registró no se le guarda el código del rostro. No usamos tu voz para identificarte.'
+/** Nota bajo la casilla de aceptación (06-avisos-y-carteles.md §F.1). */
+const PRIVACY_FACE_NOTE = 'El registro de tu rostro es opcional y se autoriza aparte, más adelante. Aceptar esta política no lo autoriza.'
 const CAMERA_DESCRIPTION =
   'La usamos para tu foto de perfil y, si lo autorizas, para registrar tu rostro. Solo se enciende cuando tú lo pides.'
 
@@ -34,7 +36,8 @@ describe('Textos del asistente frente a la política de privacidad', () => {
 
     expect(text).toContain(PRIVACY_FACE_TITLE)
     expect(text).toContain(PRIVACY_FACE_BODY)
-    expect(text.replace(PRIVACY_FACE_TITLE, '').replace(PRIVACY_FACE_BODY, '')).not.toMatch(FACE_RECOGNITION)
+    expect(text).toContain(PRIVACY_FACE_NOTE)
+    expect(text.replace(PRIVACY_FACE_TITLE, '').replace(PRIVACY_FACE_BODY, '').replace(PRIVACY_FACE_NOTE, '')).not.toMatch(FACE_RECOGNITION)
     expect(text).not.toContain('No usamos reconocimiento facial')
   })
 
@@ -44,7 +47,7 @@ describe('Textos del asistente frente a la política de privacidad', () => {
 
     expect(text).not.toContain('nada más')
     expect(text).not.toContain('no vendemos')
-    expect(text).toContain('proveedores que nos prestan servicio')
+    expect(text).toContain('con proveedores como OpenAI')
     expect(text).toContain('OpenAI')
     expect(text).toContain('La política los detalla uno por uno.')
     expect(screen.getByRole('link', { name: /Leer la política completa/ })).toHaveAttribute('href', '/privacy-policy')

@@ -1,6 +1,7 @@
 import { Link, useLocation } from 'react-router-dom'
 import { PageContainer } from '@/components/shell/PageContainer'
 import { POLICY_UPDATE_PATH, policyAcceptanceMode } from '@/helpers/homePath'
+import { hasAcceptedCurrentPrivacy } from '@/helpers/onboarding'
 import { useAuth } from '@/hooks/useAuth'
 
 /**
@@ -16,12 +17,14 @@ export function PolicyNoticeBar() {
   if (policyAcceptanceMode(user) !== 'notice') return null
 
   const firstTime = user?.privacyPolicyAcceptedVersion == null
+  // La política está al día: lo pendiente son las condiciones de uso.
+  const onlyTerms = hasAcceptedCurrentPrivacy(user)
   const from = `${location.pathname}${location.search}${location.hash}`
 
   return (
     <aside aria-label="Política de privacidad" className="border-b border-hairline bg-surface-2">
       <PageContainer className="flex items-center justify-between gap-3 py-0">
-        <p className="min-w-0 text-sm leading-snug text-fg">{firstTime ? 'Revisa la política de privacidad.' : 'Actualizamos la política de privacidad.'}</p>
+        <p className="min-w-0 text-sm leading-snug text-fg">{firstTime ? 'Revisa la política de privacidad.' : onlyTerms ? 'Actualizamos las condiciones de uso.' : 'Actualizamos la política de privacidad.'}</p>
         <Link
           to={POLICY_UPDATE_PATH}
           state={{ from }}

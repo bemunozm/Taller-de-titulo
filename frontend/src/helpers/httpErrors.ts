@@ -43,6 +43,8 @@ export class ApiError extends Error {
    * nulo no basta para saberlo: también lo llevan errores que nunca salieron a la red.
    */
   readonly networkFailure: boolean
+  /** Código de negocio estable que el backend manda en el cuerpo (p. ej. `LEGAL_VERSION_OUTDATED`), o `null`. */
+  readonly code: string | null
 
   constructor(
     message: string,
@@ -50,6 +52,7 @@ export class ApiError extends Error {
     field: string | null = null,
     retryAfterSeconds: number | null = null,
     networkFailure = false,
+    code: string | null = null,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -57,6 +60,7 @@ export class ApiError extends Error {
     this.field = field
     this.retryAfterSeconds = retryAfterSeconds
     this.networkFailure = networkFailure
+    this.code = code
   }
 }
 
@@ -66,6 +70,14 @@ function backendField(data: unknown): string | null {
   }
   const { field } = data
   return typeof field === 'string' && field.trim() !== '' ? field : null
+}
+
+function backendCode(data: unknown): string | null {
+  if (!isRecord(data)) {
+    return null
+  }
+  const { code } = data
+  return typeof code === 'string' && code.trim() !== '' ? code : null
 }
 
 function toWaitSeconds(value: unknown): number | null {
@@ -122,7 +134,7 @@ export function toApiError(
     }
     const statusMessage = status === null ? undefined : statusMessages[status]
     const data: unknown = error.response?.data
-    return new ApiError(backendMessage(data) ?? statusMessage ?? fallback, status, backendField(data), null, error.response === undefined)
+    return new ApiError(backendMessage(data) ?? statusMessage ?? fallback, status, backendField(data), null, error.response === undefined, backendCode(data))
   }
   if (error instanceof Error && error.message.trim() !== '') {
     return new ApiError(error.message, null)

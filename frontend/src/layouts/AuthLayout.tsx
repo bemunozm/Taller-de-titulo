@@ -1,6 +1,7 @@
 import { Outlet } from 'react-router-dom'
 import { TextLink } from '@/components/ui/Text'
 import { PRIVACY_POLICY_ROUTE } from '@/helpers/privacyPolicy'
+import { LEGAL_INDEX_ROUTE, TERMS_ROUTE } from '@/legal/legalVersions'
 
 export function AuthLayout() {
   return (
@@ -14,8 +15,10 @@ export function AuthLayout() {
           />
           <Outlet />
           {/* Transparencia (Ley 21.719): la política es pública, también antes de iniciar sesión. */}
-          <p className="text-center text-xs text-zinc-500 dark:text-zinc-400">
+          <p className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-center text-xs text-zinc-500 dark:text-zinc-400">
             <TextLink to={PRIVACY_POLICY_ROUTE}>Política de privacidad</TextLink>
+            <TextLink to={TERMS_ROUTE}>Términos</TextLink>
+            <TextLink to={LEGAL_INDEX_ROUTE}>Documentos legales</TextLink>
           </p>
         </div>
       </div>

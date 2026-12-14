@@ -7,10 +7,13 @@ import {
   ShieldCheckIcon,
   SunIcon,
   UserIcon,
+  DocumentTextIcon,
+  ScaleIcon,
 } from '@heroicons/react/24/outline'
 import { useFeedbackPanel } from '@/components/feedback/feedbackPanelContext'
 import { ThemePicker } from '@/components/ui/ThemePicker'
 import { PRIVACY_POLICY_ROUTE } from '@/helpers/privacyPolicy'
+import { LEGAL_INDEX_ROUTE, TERMS_ROUTE } from '@/legal/legalVersions'
 import { PROFILE_PATH, profileSectionTo } from '@/helpers/profileSections'
 import { useLogout } from '@/hooks/useLogout'
 import type { NavItem } from '@/navigation/navItems'
@@ -69,6 +72,12 @@ export function UserMenu({ extraItems }: UserMenuProps) {
             <AccountDivider />
             <AccountRow icon={ShieldCheckIcon} to={PRIVACY_POLICY_ROUTE} onClick={close}>
               Política de privacidad
+            </AccountRow>
+            <AccountRow icon={DocumentTextIcon} to={TERMS_ROUTE} onClick={close}>
+              Términos
+            </AccountRow>
+            <AccountRow icon={ScaleIcon} to={LEGAL_INDEX_ROUTE} onClick={close}>
+              Documentos legales
             </AccountRow>
             {feedback.available ? (
               <AccountRow

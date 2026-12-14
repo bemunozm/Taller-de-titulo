@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { PRIVACY_POLICY_VERSION } from '@/helpers/privacyPolicy'
+import { TERMS_VERSION } from '@/legal/legalVersions'
 import { makeHousehold, makeInvitation, makeMember } from '@/test/onboardingFixtures'
 import { buildOnboardingSummary } from './onboardingSummary'
 
@@ -13,7 +14,7 @@ const HOUSEHOLD = makeHousehold({
 const row = (rows: ReturnType<typeof buildOnboardingSummary>, id: string) => rows.find((candidate) => candidate.id === id)
 
 describe('buildOnboardingSummary', () => {
-  const user = { phone: '+56912345678', hasProfilePicture: true, isHouseholdHead: true, privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION }
+  const user = { phone: '+56912345678', hasProfilePicture: true, isHouseholdHead: true, privacyPolicyAcceptedVersion: PRIVACY_POLICY_VERSION, termsAcceptedVersion: TERMS_VERSION }
 
   it('con todo hecho no deja pendientes', () => {
     const rows = buildOnboardingSummary({ user, vehicleCount: 2, visitCount: 1, household: HOUSEHOLD, device: { installed: true, notifications: 'active' } })
@@ -70,12 +71,17 @@ describe('buildOnboardingSummary', () => {
 
   it('la política vigente es la que informa el servidor', () => {
     const rows = buildOnboardingSummary({
-      user: { ...user, currentPrivacyPolicyVersion: '6.0' },
+      user: { ...user, currentPrivacyPolicyVersion: '7.0' },
       vehicleCount: 1,
       visitCount: 1,
       household: HOUSEHOLD,
     })
-    expect(row(rows, 'privacy')).toMatchObject({ done: false, detail: 'Falta aceptar la política de privacidad.' })
+    expect(row(rows, 'privacy')).toMatchObject({ done: false, detail: 'Falta aceptar la política de privacidad y los términos de uso.' })
+  })
+
+  it('si solo faltan los términos de uso, la privacidad sigue pendiente', () => {
+    const rows = buildOnboardingSummary({ user: { ...user, termsAcceptedVersion: null, currentTermsVersion: TERMS_VERSION }, vehicleCount: 1, visitCount: 1, household: HOUSEHOLD })
+    expect(row(rows, 'privacy')).toMatchObject({ done: false, fixStep: 'privacy' })
   })
 
   describe('fila de instalación y avisos (según lo que dice el navegador)', () => {

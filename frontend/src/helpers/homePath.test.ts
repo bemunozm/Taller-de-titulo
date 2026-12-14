@@ -242,6 +242,48 @@ describe('needsPolicyAcceptance', () => {
     expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: '2026-12-01T00:00:00Z', currentPrivacyPolicyVersion: '5.0' })).toBe(false)
   })
 
+  describe('términos de uso', () => {
+    const done = { ...resident, onboardingCompletedAt: '2026-12-01T00:00:00Z', privacyPolicyAcceptedVersion: '6.0', currentPrivacyPolicyVersion: '6.0' }
+
+    it('con la política al día pero los términos sin aceptar o en otra versión, hay que aceptar', () => {
+      expect(needsPolicyAcceptance({ ...done, termsAcceptedVersion: null, currentTermsVersion: '1.0' })).toBe(true)
+      expect(needsPolicyAcceptance({ ...done, termsAcceptedVersion: '1.0', currentTermsVersion: '2.0' })).toBe(true)
+    })
+
+    it('con política y términos al día no se pide nada', () => {
+      expect(needsPolicyAcceptance({ ...done, termsAcceptedVersion: '1.0', currentTermsVersion: '1.0' })).toBe(false)
+    })
+
+    it('si la política está desactualizada se pide aunque los términos estén al día', () => {
+      expect(needsPolicyAcceptance({ ...done, privacyPolicyAcceptedVersion: '5.0', termsAcceptedVersion: '1.0', currentTermsVersion: '1.0' })).toBe(true)
+    })
+
+    it('misma tolerancia que la política: sin versión vigente o sin lo aceptado informado, no bloquea', () => {
+      expect(needsPolicyAcceptance({ ...done, termsAcceptedVersion: null })).toBe(false)
+      expect(needsPolicyAcceptance({ ...done, termsAcceptedVersion: null, currentTermsVersion: '' })).toBe(false)
+      expect(needsPolicyAcceptance({ ...done, currentTermsVersion: '1.0' })).toBe(false)
+    })
+
+    it('backend anterior: sin ninguno de los campos de términos no se bloquea', () => {
+      expect(needsPolicyAcceptance({ ...done })).toBe(false)
+      expect(needsPolicyAcceptance({ ...done, termsAcceptedVersion: undefined, currentTermsVersion: undefined })).toBe(false)
+    })
+
+    it('la política sin informar (undefined) y los términos desactualizados sí piden aceptar', () => {
+      const termsOutdated = { ...resident, onboardingCompletedAt: '2026-12-01T00:00:00Z', termsAcceptedVersion: '0.9', currentTermsVersion: '1.0' }
+      expect(needsPolicyAcceptance({ ...termsOutdated, privacyPolicyAcceptedVersion: undefined, currentPrivacyPolicyVersion: undefined })).toBe(true)
+    })
+
+    it('el residente con el asistente pendiente los acepta en su paso: no se le pide aparte', () => {
+      expect(needsPolicyAcceptance({ ...done, onboardingCompletedAt: null, termsAcceptedVersion: null, currentTermsVersion: '1.0' })).toBe(false)
+    })
+
+    it('el personal con los términos pendientes solo ve el aviso (nunca se le redirige)', () => {
+      expect(policyAcceptanceMode({ ...staff, onboardingCompletedAt: null, privacyPolicyAcceptedVersion: '6.0', currentPrivacyPolicyVersion: '6.0', termsAcceptedVersion: null, currentTermsVersion: '1.0' })).toBe('notice')
+      expect(isPolicyBlocking({ ...done, termsAcceptedVersion: null, currentTermsVersion: '1.0' })).toBe(true)
+    })
+  })
+
   it('el residente con el asistente pendiente la acepta en el paso Privacidad: no se le pide aparte', () => {
     expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: null, privacyPolicyAcceptedVersion: '4.0', currentPrivacyPolicyVersion: '5.0' })).toBe(false)
     expect(needsPolicyAcceptance({ ...resident, onboardingCompletedAt: null, privacyPolicyAcceptedVersion: null, currentPrivacyPolicyVersion: '5.0' })).toBe(false)

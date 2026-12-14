@@ -611,7 +611,7 @@ describe('Te falta completar (recordatorios de la configuración inicial)', () =
     expect(await screen.findByText('Revisa tu autorización')).toBeInTheDocument()
     cleanup()
 
-    reply({ face: makeBiometricStateWire({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '1.1', current: true } }) })
+    reply({ face: makeBiometricStateWire({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '2.0', current: true } }) })
     await renderLoaded()
     expect(await screen.findByText('Termina tu registro')).toBeInTheDocument()
   })
