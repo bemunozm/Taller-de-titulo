@@ -114,8 +114,8 @@ describe('controlador + guía reales: carrera del "listo" pendiente', () => {
     fake.upload.mockResolvedValue(REJECTED)
     const hook = mount()
     await turnOnWithGuide(hook)
-    frame(0)
-    frame(400)
+    // La cabeza está quieta desde el primer cuadro: la quietud (4 cuadros) se cumple antes que los 500 ms.
+    frames(0, 400)
     expect(fake.upload).not.toHaveBeenCalled()
     frame(500)
     await waitFor(() => expect(fake.upload).toHaveBeenCalledTimes(1))

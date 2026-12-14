@@ -69,6 +69,10 @@ export const AUTO_CAPTURE_REARM_MS = 400
 export const AUTO_CAPTURE_EXIT_WIDEN = 0.06
 /** Peso del valor nuevo en la media móvil exponencial de yaw y pitch. */
 export const POSE_SMOOTHING_ALPHA = 0.35
+/** Cuadros válidos seguidos (con el más reciente) sobre los que se mide la quietud de la cabeza. */
+export const STILLNESS_WINDOW_FRAMES = 4
+/** Variación máxima (máx - mín, en yaw y en pitch CRUDOS) dentro de esa ventana para considerar la cabeza quieta. */
+export const STILLNESS_MAX_DELTA = 0.05
 /** Tomas automáticas máximas por pose mientras la pantalla de captura sigue montada (apagar y encender la cámara no lo reinicia); después, solo manual. */
 export const AUTO_CAPTURE_MAX_PER_POSE = 3
 
@@ -222,13 +226,22 @@ export interface PoseZone {
 export type ZoneTable = Readonly<Record<BiometricPose, PoseZone>>
 
 /**
- * Zonas de CAPTURA: dónde dispara la foto automática. Quedan dentro de las franjas del servidor con margen, para
- * absorber el desfase entre los puntos de MediaPipe y los del servidor. Es la tabla que se ajusta con las mediciones.
+ * Cuánto exagera el teléfono (MediaPipe) el yaw respecto del servidor: yaw del teléfono ≈ `CLIENT_YAW_GAIN` × yaw del
+ * servidor. Medida en producción con 2 muestras (izquierda: 0.517 vs 0.318; derecha: -0.694 vs -0.424); se recalibra
+ * con más datos. Las zonas laterales de `CAPTURE_ZONES` están pensadas en el yaw del teléfono: dividido por esta
+ * ganancia, deben caer dentro de la franja del servidor.
+ */
+export const CLIENT_YAW_GAIN = 1.6
+
+/**
+ * Zonas de CAPTURA: dónde dispara la foto automática, en el yaw/pitch que mide el TELÉFONO. Quedan dentro de las franjas
+ * del servidor con margen (el yaw lateral, tras dividirlo por `CLIENT_YAW_GAIN`), para absorber el desfase entre los
+ * puntos de MediaPipe y los del servidor. Es la tabla que se ajusta con las mediciones.
  */
 export const CAPTURE_ZONES: ZoneTable = {
   front: { yaw: { min: -0.1, max: 0.1 }, pitch: { min: -0.1, max: 0.3 } },
-  left: { yaw: { min: 0.3, max: 0.7 }, pitch: { min: -0.4, max: 0.4 } },
-  right: { yaw: { min: -0.7, max: -0.3 }, pitch: { min: -0.4, max: 0.4 } },
+  left: { yaw: { min: 0.45, max: 0.85 }, pitch: { min: -0.4, max: 0.4 } },
+  right: { yaw: { min: -0.85, max: -0.45 }, pitch: { min: -0.4, max: 0.4 } },
   down: { yaw: { min: -0.12, max: 0.12 }, pitch: { min: 0.6, max: 1.2 } },
   up: { yaw: { min: -0.12, max: 0.12 }, pitch: { min: -1.2, max: -0.4 } },
 }
@@ -367,6 +380,52 @@ export function createPoseSmoother(alpha = POSE_SMOOTHING_ALPHA): PoseSmoother {
     current: () => state,
     reset() {
       state = null
+    },
+  }
+}
+
+export interface StillnessTracker {
+  /** Suma un cuadro válido (yaw/pitch CRUDOS, sin suavizar). */
+  push: (pose: HeadPose) => void
+  /** `true` si ya hay una ventana completa de cuadros y la variación de cada eje no pasa del límite. */
+  isStill: () => boolean
+  /** Variación (máx - mín) de yaw y pitch en la ventana actual; `null` si aún no hay cuadros. */
+  delta: () => HeadPose | null
+  /** Último cuadro crudo válido; `null` si no hay (recién reiniciado). */
+  last: () => HeadPose | null
+  /** Se perdió la cara: la ventana empieza de cero. */
+  reset: () => void
+}
+
+/**
+ * Mide si la cabeza está quieta en el instante actual: la variación del yaw y del pitch CRUDOS en los últimos
+ * `windowFrames` cuadros válidos no pasa de `maxDelta` en ningún eje. El suavizado no sirve aquí: arrastra la cabeza
+ * que ya se movió (un rechazo real: el teléfono suavizado decía -0.456 y la cabeza ya había vuelto).
+ */
+export function createStillnessTracker({
+  windowFrames = STILLNESS_WINDOW_FRAMES,
+  maxDelta = STILLNESS_MAX_DELTA,
+}: { windowFrames?: number; maxDelta?: number } = {}): StillnessTracker {
+  let frames: HeadPose[] = []
+  const delta = (): HeadPose | null => {
+    if (frames.length === 0) return null
+    const yaws = frames.map((frame) => frame.yaw)
+    const pitches = frames.map((frame) => frame.pitch)
+    return { yaw: Math.max(...yaws) - Math.min(...yaws), pitch: Math.max(...pitches) - Math.min(...pitches) }
+  }
+  return {
+    push(pose) {
+      frames.push({ yaw: pose.yaw, pitch: pose.pitch })
+      if (frames.length > windowFrames) frames = frames.slice(frames.length - windowFrames)
+    },
+    isStill() {
+      const spread = delta()
+      return frames.length >= windowFrames && spread !== null && spread.yaw <= maxDelta + EDGE_EPSILON && spread.pitch <= maxDelta + EDGE_EPSILON
+    },
+    delta,
+    last: () => (frames.length > 0 ? { ...frames[frames.length - 1] } : null),
+    reset() {
+      frames = []
     },
   }
 }

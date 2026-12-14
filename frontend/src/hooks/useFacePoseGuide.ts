@@ -3,7 +3,9 @@ import {
   AUTO_CAPTURE_HOLD_MS,
   AUTO_CAPTURE_MIN_SCALE_PX,
   createPoseSmoother,
+  STILLNESS_MAX_DELTA,
   createStabilityTracker,
+  createStillnessTracker,
   createZoneHysteresis,
   extractPosePoints,
   faceScalePx,
@@ -14,6 +16,7 @@ import {
   type HeadPose,
   type PoseSmoother,
   type StabilityTracker,
+  type StillnessTracker,
   type ZoneHysteresis,
 } from '@/helpers/facePose'
 import type { FaceCameraStatus } from '@/hooks/useFaceCaptureSession'
@@ -43,12 +46,19 @@ export interface GuideDebug {
   /** Último valor medido sin suavizar. */
   rawYaw: number | null
   rawPitch: number | null
-  /** Valor suavizado (el que decide la zona y el que se envía para calibrar). */
+  /** Valor suavizado (el que decide la zona y la guía; lo que se envía para calibrar es el crudo). */
   yaw: number | null
   pitch: number | null
   scalePx: number | null
   /** Dentro de la zona con histéresis (entrar con la zona normal, salir con la ampliada). */
   inZone: boolean
+  /** Variación del yaw/pitch crudos en la ventana de quietud (máx - mín); `null` sin cuadros. */
+  stillDeltaYaw: number | null
+  stillDeltaPitch: number | null
+  /** Límite de variación por eje para considerar la cabeza quieta. */
+  stillMaxDelta: number
+  /** La cabeza está quieta (ventana completa y variación dentro del límite en ambos ejes). */
+  still: boolean
   /** Lo que falta de tiempo dentro de la zona para disparar (ms); `null` si no se está contando. */
   holdRemainingMs: number | null
 }
@@ -68,7 +78,8 @@ export interface FacePoseGuide {
    */
   consumeAutoCapture: () => void
   /**
-   * Último yaw/pitch SUAVIZADO del teléfono, para mandarlo al servidor y calibrar; `null` si no hay cara o la guía no está lista.
+   * Yaw/pitch CRUDO (sin suavizar) del último cuadro válido del teléfono, el más cercano al cuadro que se envía, para
+   * mandarlo al servidor y calibrar; `null` si no hay cara o la guía no está lista.
    * Estable entre renders: se puede llamar en cualquier momento (p. ej. al tomar la foto).
    */
   getClientPose: () => HeadPose | null
@@ -139,6 +150,8 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
   if (!trackerRef.current) trackerRef.current = createStabilityTracker()
   const smootherRef = useRef<PoseSmoother | null>(null)
   if (!smootherRef.current) smootherRef.current = createPoseSmoother()
+  const stillnessRef = useRef<StillnessTracker | null>(null)
+  if (!stillnessRef.current) stillnessRef.current = createStillnessTracker()
   const hysteresisRef = useRef<ZoneHysteresis | null>(null)
   if (!hysteresisRef.current) hysteresisRef.current = createZoneHysteresis()
   const leaseRef = useRef<FaceLandmarkerLease | null>(null)
@@ -156,6 +169,7 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
     setStatus('loading')
     trackerRef.current?.reset()
     smootherRef.current?.reset()
+    stillnessRef.current?.reset()
     hysteresisRef.current?.reset()
 
     const giveUp = () => {
@@ -190,6 +204,7 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
       leaseRef.current?.release()
       leaseRef.current = null
       smootherRef.current?.reset()
+      stillnessRef.current?.reset()
       hysteresisRef.current?.reset()
       setReadyPose(null)
       setFaces(0)
@@ -215,6 +230,7 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
     let stopped = false
     const smoother = smootherRef.current as PoseSmoother
     const hysteresis = hysteresisRef.current as ZoneHysteresis
+    const stillness = stillnessRef.current as StillnessTracker
 
     const tick = (now: number) => {
       if (stopped) return
@@ -235,6 +251,7 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
         stopped = true
         window.cancelAnimationFrame(frame)
         smoother.reset()
+        stillness.reset()
         setReadyPose(null)
         setStatus('unavailable')
         return
@@ -246,6 +263,7 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
           stopped = true
           window.cancelAnimationFrame(frame)
           smoother.reset()
+          stillness.reset()
           setReadyPose(null)
           setStatus('unavailable')
         }
@@ -269,6 +287,7 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
         lastSeen = now
         measured = poseFromLandmarks(points)
         smoothed = smoother.push(measured)
+        stillness.push(measured)
         scale = sentImageScalePx(faceScalePx(points), video.videoWidth, video.videoHeight)
         const current = hysteresis.evaluate(target, smoothed.yaw, smoothed.pitch)
         view = { status: current.status, progress: roundStep(current.progress), direction: current.direction }
@@ -277,17 +296,21 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
       } else {
         // Sin cara: el suavizado y la histéresis empiezan de cero con la próxima.
         smoother.reset()
+        stillness.reset()
         hysteresis.reset()
         view = NO_FACE_VIEW
       }
 
-      const shouldFire = tracker.update({ now, pose: target, eligible })
+      // La quietud solo posterga el disparo: la cuenta de 500 ms en la zona sigue corriendo y no se reinicia.
+      const still = stillness.isStill()
+      const shouldFire = tracker.update({ now, pose: target, eligible }) && still
       const nextReady = shouldFire ? target : null
       setReadyPose((current) => (current === nextReady ? current : nextReady))
       setFaces((current) => (current === count ? current : count))
       // Sin cara por poco tiempo se conserva la guía anterior: un cuadro perdido no debe parpadear el texto.
       if (view.status !== 'no_face' || now - lastSeen >= NO_FACE_GRACE_MS) setGuidance((current) => (sameView(current, view) ? current : view))
       if (debugRef.current) {
+        const spread = stillness.delta()
         setDebugValues({
           rawYaw: measured ? round3(measured.yaw) : null,
           rawPitch: measured ? round3(measured.pitch) : null,
@@ -295,6 +318,10 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
           pitch: smoothed ? round3(smoothed.pitch) : null,
           scalePx: scale === null ? null : Math.round(scale),
           inZone,
+          stillDeltaYaw: spread ? round3(spread.yaw) : null,
+          stillDeltaPitch: spread ? round3(spread.pitch) : null,
+          stillMaxDelta: STILLNESS_MAX_DELTA,
+          still,
           holdRemainingMs: eligible ? Math.max(0, Math.round(AUTO_CAPTURE_HOLD_MS - tracker.heldMs())) : null,
         })
       }
@@ -312,8 +339,7 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
   }, [])
 
   const getClientPose = useCallback((): HeadPose | null => {
-    const current = smootherRef.current?.current()
-    return current ? { yaw: current.yaw, pitch: current.pitch } : null
+    return stillnessRef.current?.last() ?? null
   }, [])
 
   return { status, guidance, faces, readyPose, autoCaptureReady: readyPose !== null, consumeAutoCapture, getClientPose, debug: debug ? debugValues : null }

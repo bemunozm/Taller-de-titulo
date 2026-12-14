@@ -26,8 +26,8 @@ function mesh({ noseX = 0.5, noseY = 0.50889, eyeSpan = 0.1 }: Mesh = {}) {
   return points
 }
 const FRONT = mesh()
-/** yaw 0.4 (hacia la izquierda de la persona): la nariz 0.08 hacia la derecha de la imagen con ojos a 0.2 de distancia. */
-const LEFT = mesh({ noseX: 0.58 })
+/** yaw 0.7 (hacia la izquierda de la persona, en la zona 0.45..0.85): la nariz 0.14 hacia la derecha de la imagen con ojos a 0.2 de distancia. */
+const LEFT = mesh({ noseX: 0.64 })
 
 type Frame = (time: number) => void
 let queue: Map<number, Frame>
@@ -346,8 +346,7 @@ describe('useFacePoseGuide: disparo automático', () => {
   it('queda listo tras 500 ms en la zona y se apaga al consumirlo', async () => {
     const hook = setup()
     await ready(hook)
-    frame(0)
-    frame(300)
+    for (let time = 0; time <= 400; time += 100) frame(time)
     expect(hook.result.current.autoCaptureReady).toBe(false)
     frame(500)
     expect(hook.result.current.autoCaptureReady).toBe(true)
@@ -357,6 +356,59 @@ describe('useFacePoseGuide: disparo automático', () => {
     // Sigue en la zona: no vuelve a quedar listo.
     for (let time = 700; time <= 3000; time += 100) frame(time)
     expect(hook.result.current.autoCaptureReady).toBe(false)
+  })
+
+  describe('quietud de la cabeza', () => {
+    /** Cabeza de frente con yaw crudo `yaw` (la nariz se mueve en x con ojos a 0.2 de distancia). */
+    const yawed = (yaw: number) => mesh({ noseX: 0.5 + yaw * 0.2 })
+    const WOBBLE = [0, 0.04, 0.08, 0.04]
+
+    it('en la zona pero moviéndose no queda listo, aunque pasen más de 500 ms', async () => {
+      const hook = setup()
+      await ready(hook)
+      for (let i = 0; i < 14; i += 1) {
+        lease.detect.mockReturnValue([yawed(WOBBLE[i % 4] as number)])
+        frame(i * 100)
+        expect(hook.result.current.guidance.status).toBe('in_target')
+        expect(hook.result.current.autoCaptureReady).toBe(false)
+      }
+    })
+
+    it('al detenerse queda listo en el 4.º cuadro quieto, sin reiniciar los 500 ms; la guía sigue en "in_target"', async () => {
+      const hook = setup()
+      await ready(hook)
+      let time = 0
+      for (let i = 0; i < 8; i += 1) {
+        lease.detect.mockReturnValue([yawed(WOBBLE[i % 4] as number)])
+        frame((time += 100))
+      }
+      // Último cuadro en movimiento: yaw 0.04 -> la ventana se ensucia hasta que lleguen 4 cuadros iguales.
+      lease.detect.mockReturnValue([yawed(0.08)])
+      frame((time += 100))
+      lease.detect.mockReturnValue([FRONT])
+      for (let i = 0; i < 3; i += 1) {
+        frame((time += 100))
+        expect(hook.result.current.autoCaptureReady).toBe(false)
+        expect(hook.result.current.guidance.status).toBe('in_target')
+      }
+      frame((time += 100))
+      expect(hook.result.current.autoCaptureReady).toBe(true)
+    })
+
+    it('el panel de diagnóstico trae la variación de quietud y el límite', async () => {
+      const hook = setup({ debug: true })
+      await ready(hook)
+      for (let i = 0; i < 4; i += 1) {
+        lease.detect.mockReturnValue([yawed(WOBBLE[i] as number)])
+        frame(i * 100)
+      }
+      expect(hook.result.current.debug).toMatchObject({ stillMaxDelta: 0.05, still: false })
+      expect(hook.result.current.debug?.stillDeltaYaw).toBeCloseTo(0.08, 2)
+      expect(hook.result.current.debug?.stillDeltaPitch).toBeCloseTo(0, 2)
+      lease.detect.mockReturnValue([FRONT])
+      for (let i = 4; i < 8; i += 1) frame(i * 100)
+      expect(hook.result.current.debug).toMatchObject({ still: true, stillDeltaYaw: 0, stillDeltaPitch: 0 })
+    })
   })
 
   it('tras consumir, sale de la zona 400 ms o más, vuelve y vuelve a quedar listo', async () => {
@@ -457,10 +509,10 @@ describe('useFacePoseGuide: disparo automático', () => {
     lease.detect.mockReturnValue([LEFT])
     for (let time = 3100; time <= 3500; time += 100) frame(time)
     lease.detect.mockReturnValue([FRONT])
-    // La media móvil vuelve al centro hacia los 3800 ms; desde ahí cuentan los 500 ms de la zona.
-    for (let time = 3600; time <= 4200; time += 100) frame(time)
+    // La media móvil vuelve al centro hacia los 4000 ms; desde ahí cuentan los 500 ms de la zona.
+    for (let time = 3600; time <= 4400; time += 100) frame(time)
     expect(hook.result.current.readyPose).toBeNull()
-    frame(4300)
+    frame(4500)
     expect(hook.result.current.readyPose).toBe('front')
   })
 })
@@ -477,7 +529,7 @@ describe('useFacePoseGuide: suavizado, histéresis y tolerancia', () => {
     expect(hook.result.current.guidance.status).toBe('in_target')
     lease.detect.mockReturnValue([yawed(0.1)])
     frame(700)
-    // Crudo 0.1 pero suavizado ~0.3: sigue dentro (con histéresis) en vez de pasar a "gira más".
+    // Crudo 0.1 pero suavizado ~0.49: sigue dentro en vez de pasar a "gira más".
     expect(hook.result.current.guidance.status).toBe('in_target')
   })
 
@@ -488,7 +540,7 @@ describe('useFacePoseGuide: suavizado, histéresis y tolerancia', () => {
     for (let time = 0; time <= 600; time += 100) frame(time)
     const seen = new Set<string>()
     for (let i = 0; i < 30; i += 1) {
-      lease.detect.mockReturnValue([yawed(0.3 + (i % 2 === 0 ? 0.04 : -0.04))])
+      lease.detect.mockReturnValue([yawed(0.45 + (i % 2 === 0 ? 0.04 : -0.04))])
       frame(700 + i * 100)
       seen.add(hook.result.current.guidance.status)
     }
@@ -532,8 +584,8 @@ describe('useFacePoseGuide: suavizado, histéresis y tolerancia', () => {
     expect(hook.result.current.autoCaptureReady).toBe(true)
   })
 
-  it('getClientPose entrega el último valor suavizado y es null sin cara o con la cámara apagada', async () => {
-    const hook = setup({ pose: 'left' })
+  it('getClientPose entrega el último valor CRUDO y es null sin cara o con la cámara apagada', async () => {
+    const hook = setup({ pose: 'left', debug: true })
     await ready(hook)
     expect(hook.result.current.getClientPose()).toBeNull()
     frame(0)
@@ -542,14 +594,15 @@ describe('useFacePoseGuide: suavizado, histéresis y tolerancia', () => {
     lease.detect.mockReturnValue([LEFT])
     frame(100)
     const second = hook.result.current.getClientPose()
-    // Suavizado: 0.35 * 0.4 desde 0, no el 0.4 crudo.
-    expect(second?.yaw).toBeCloseTo(0.14, 2)
+    // Crudo: el 0.7 medido en el último cuadro, no el suavizado (0.35 * 0.7 desde 0) con que se guía la zona.
+    expect(second?.yaw).toBeCloseTo(0.7, 2)
+    expect(hook.result.current.debug?.yaw).toBeCloseTo(0.245, 2)
     lease.detect.mockReturnValue([])
     frame(200)
     expect(hook.result.current.getClientPose()).toBeNull()
     lease.detect.mockReturnValue([LEFT])
     frame(300)
-    expect(hook.result.current.getClientPose()?.yaw).toBeCloseTo(0.4, 2)
+    expect(hook.result.current.getClientPose()?.yaw).toBeCloseTo(0.7, 2)
     hook.rerender({ camera: 'idle', pose: 'left' })
     expect(hook.result.current.getClientPose()).toBeNull()
   })
@@ -588,8 +641,8 @@ describe('useFacePoseGuide: diagnóstico', () => {
     lease.detect.mockReturnValue([LEFT])
     frame(100)
     const early = hook.result.current.debug
-    expect(early?.rawYaw).toBeCloseTo(0.4, 2)
-    expect(early?.yaw).toBeCloseTo(0.14, 2)
+    expect(early?.rawYaw).toBeCloseTo(0.7, 2)
+    expect(early?.yaw).toBeCloseTo(0.245, 2)
     for (let time = 200; time <= 700; time += 100) frame(time)
     const settled = hook.result.current.debug
     expect(settled?.inZone).toBe(true)
