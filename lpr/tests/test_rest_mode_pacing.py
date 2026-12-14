@@ -173,6 +173,7 @@ def test_worker_en_reposo_sin_actividad_no_ensucia_el_log(worker_module, tmp_pat
 
 
 # ------------------------------------------- #2 conversion solo si se procesa --
+@pytest.mark.usefixtures('sequential_pipeline')
 def test_submit_frame_no_convierte_un_cuadro_que_se_descarta_por_ocupado(worker_module, tmp_path):
     w = make_worker(worker_module, tmp_path)
     gate = threading.Event()
@@ -194,6 +195,7 @@ def test_submit_frame_no_convierte_un_cuadro_que_se_descarta_por_ocupado(worker_
     w.executor.shutdown(wait=False)
 
 
+@pytest.mark.usefixtures('sequential_pipeline')
 def test_submit_frame_catchup_convierte_despues_de_esperar_y_no_si_vence_la_espera(worker_module, tmp_path):
     w = make_worker(worker_module, tmp_path)
     gate = threading.Event()
@@ -636,6 +638,7 @@ class FakeTracker:
         return out
 
 
+@pytest.mark.usefixtures('sequential_pipeline')
 def test_desactivar_no_bloquea_aunque_haya_un_cuadro_en_curso_y_libera_los_pendientes(worker_module, tmp_path):
     w = make_worker(worker_module, tmp_path)
     release = threading.Event()
@@ -744,6 +747,7 @@ def feed(w, script, now, observations, paths, activation):
     w._process_frame(np.zeros((2, 2, 3), np.uint8), now, now, activation=activation)
 
 
+@pytest.mark.usefixtures('sequential_pipeline')
 def test_el_vaciado_de_una_desactivacion_no_cierra_las_pistas_de_la_activacion_siguiente(
         worker_module, tmp_path, monkeypatch):
     """Auto A sale (activacion 1) y el vaciado queda esperando al cuadro en curso; mientras

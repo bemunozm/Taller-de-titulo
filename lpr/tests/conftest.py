@@ -39,3 +39,12 @@ import pytest  # noqa: E402
 def _detections_dir_temporal(tmp_path_factory, monkeypatch):
     from lpr.settings import settings
     monkeypatch.setattr(settings, 'LPR_DETECTIONS_DIR', str(tmp_path_factory.mktemp('detecciones')))
+
+
+@pytest.fixture
+def sequential_pipeline(monkeypatch):
+    """`LPR_PIPELINE_STAGES=1`: el worker procesa un cuadro a la vez con `executor` + `processing_future`.
+    Para los tests que sustituyen `_process_frame` o esperan `processing_future` (esa es la ruta secuencial);
+    el default de produccion (2 etapas) se cubre en `test_stage_pipeline.py` / `test_worker_two_stages.py`."""
+    from lpr.settings import settings
+    monkeypatch.setattr(settings, 'LPR_PIPELINE_STAGES', 1)

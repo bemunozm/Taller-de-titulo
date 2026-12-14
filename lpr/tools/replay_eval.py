@@ -655,7 +655,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from lpr.processor.plate_search import PlateSearch
         plate_search = PlateSearch(args.plate_search, margin=float(settings.LPR_PLATE_SEARCH_MARGIN),
                                    fallback_frames=int(settings.LPR_PLATE_SEARCH_FALLBACK_FRAMES),
-                                   full_every_seconds=float(settings.LPR_PLATE_SEARCH_FULL_EVERY_SECONDS))
+                                   full_every_seconds=float(settings.LPR_PLATE_SEARCH_FULL_EVERY_SECONDS),
+                                   parked_policy=str(settings.LPR_PLATE_SEARCH_PARKED))
     emissions: List[Emission] = []
     timings: List[float] = []
     read_log: List[ReadRecord] = []

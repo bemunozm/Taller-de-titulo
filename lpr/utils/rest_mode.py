@@ -710,7 +710,13 @@ class RestController:
 class LatencyEstimator:
     """Latencia medida del pipeline por cuadro (media movil exponencial) y tiempo del
     cuadro en curso. Segura entre hilos: la escribe el executor de inferencia y la
-    leen el hilo del sub-stream (piso de la ventana idle) y el del HD (catch-up)."""
+    leen el hilo del sub-stream (piso de la ventana idle) y el del HD (catch-up).
+
+    Con el pipeline de DOS etapas (`LPR_PIPELINE_STAGES=2`) hay hasta dos cuadros en vuelo a la
+    vez: cada uno lleva su `key` (`start(key)` ... `finish(key)`), asi las dos mediciones no se
+    pisan. La muestra es el tiempo de punta a punta del cuadro (desde que entra a la etapa V
+    hasta que P termina), restando `exclude` (espera por `_pipeline_lock` durante un vaciado).
+    Sin `key` (pipeline secuencial) se comporta como siempre: un unico cuadro en vuelo."""
 
     def __init__(self, alpha: float = 0.3, clock: Callable[[], float] = time.monotonic,
                  warmup_samples: int = 0) -> None:
@@ -719,22 +725,27 @@ class LatencyEstimator:
         self._clock = clock
         self._lock = threading.Lock()
         self._ema: Optional[float] = None
-        self._started: Optional[float] = None
+        self._inflight: Dict[Any, float] = {}
 
-    def start(self) -> None:
+    def start(self, key: Any = None) -> None:
         with self._lock:
-            self._started = self._clock()
+            self._inflight[key] = self._clock()
 
-    def finish(self) -> None:
+    def finish(self, key: Any = None, exclude: float = 0.0) -> None:
         with self._lock:
-            if self._started is None:
+            started = self._inflight.pop(key, None)
+            if started is None:
                 return
-            sample = max(0.0, self._clock() - self._started)
-            self._started = None
+            sample = max(0.0, self._clock() - started - max(0.0, float(exclude)))
             if self._warmup > 0:
                 self._warmup -= 1
                 return
             self._ema = sample if self._ema is None else self._alpha * sample + (1.0 - self._alpha) * self._ema
+
+    def discard(self, key: Any = None) -> None:
+        """El cuadro se perdio antes de terminar (error): no es una muestra de latencia."""
+        with self._lock:
+            self._inflight.pop(key, None)
 
     @property
     def ema(self) -> Optional[float]:
@@ -742,12 +753,13 @@ class LatencyEstimator:
             return self._ema
 
     def effective(self) -> Optional[float]:
-        """Mejor estimacion actual: la media o, si el cuadro en curso ya la supero, lo
-        que lleva corriendo (un pipeline que se atasca sube el piso antes de terminar)."""
+        """Mejor estimacion actual: la media o, si el cuadro en curso (el mas viejo, con dos
+        etapas) ya la supero, lo que lleva corriendo (un pipeline que se atasca sube el piso
+        antes de terminar)."""
         with self._lock:
-            running = None if self._started is None else max(0.0, self._clock() - self._started)
-            if running is None:
+            if not self._inflight:
                 return self._ema
+            running = max(0.0, self._clock() - min(self._inflight.values()))
             return running if self._ema is None else max(self._ema, running)
 
 
