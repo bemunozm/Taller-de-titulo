@@ -111,6 +111,11 @@ services:
       # it must not be MediaMTX's own IP (172.30.0.10) or loopback.
       MEDIAMTX_VISION_ALLOWED_IPS: 172.30.0.20
       CAMERAS_REGISTER_IN_MEDIAMTX: "true"
+      # Seconds during which readings of the same plate (any camera) are grouped into ONE
+      # vehicle passage. 120 instead of the backend's 60: a visitor waiting for the
+      # concierge's approval at the street cameras reached the gate camera 65 s later and
+      # was split into two passages (two approval requests for one car).
+      LPR_PASSAGE_WINDOW_SECONDS: ${LPR_PASSAGE_WINDOW_SECONDS:-120}
       # LPR / Guardian manager
       WORKER_MANAGER_URL: http://lpr:8000
       WORKER_MANAGER_SECRET: ${WORKER_MANAGER_SECRET:?WORKER_MANAGER_SECRET is required}
