@@ -22,6 +22,7 @@ from lpr.mode_host import (
     CONTROL_TOKEN_ENV, CONTROL_TOKEN_HEADER, MAX_RTSP_URL_LENGTH, OMP_ENV_DEFAULTS, THREAD_ENV_VARS, MODES as HOST_MODES,
     inference_threads_for,
 )
+from lpr.host_shards import control_port, host_key, parse_plate_host_groups, split_host_key
 from lpr.settings import settings
 from lpr.utils.logging_setup import configure_logging
 from lpr.utils.legacy_evidence import purge_legacy_evidence
@@ -59,7 +60,9 @@ class UnregisterPayload(BaseModel):
 _LOCK = threading.Lock()
 # Un proceso por MODO (`patente`, `guardia`) que aloja todas las cámaras de ese modo
 # como hilos (lpr/mode_host.py); antes era un proceso por cámara (~1 GB de torch c/u).
-# modo -> { proc, port, token, start_time, cmd, mode, log_path, bootstrap_log_handle,
+# Con `LPR_PLATE_HOST_GROUPS` hay además procesos `patente` adicionales (`patente-1`,
+# `patente-2`...): la clave de este dict es la CLAVE DE PROCESO (`host_key`), no el modo.
+# clave -> { proc, port, token, start_time, cmd, mode, log_path, bootstrap_log_handle,
 #           restarts, restart_window_start, status, pending_restart_at,
 #           synced, snapshot, host_info, snapshot_at }
 _HOSTS: Dict[str, Dict] = {}
@@ -68,6 +71,16 @@ _HOSTS: Dict[str, Dict] = {}
 _CAMERAS: Dict[str, Dict] = {}
 # Serializa la reconciliación (registro/baja/supervisor) de cada modo.
 _SYNC_LOCKS: Dict[str, threading.Lock] = {mode: threading.Lock() for mode in HOST_MODES}
+_SYNC_LOCKS_GUARD = threading.Lock()
+
+
+def _sync_lock(key: str) -> threading.Lock:
+    """Candado de reconciliación del proceso `key` (los shards extra se crean al vuelo)."""
+    with _SYNC_LOCKS_GUARD:
+        lock = _SYNC_LOCKS.get(key)
+        if lock is None:
+            lock = _SYNC_LOCKS[key] = threading.Lock()
+        return lock
 # Canal de control hacia los procesos: solo loopback, sin proxies del entorno.
 _HOST_HTTP = requests.Session()
 _HOST_HTTP.trust_env = False
@@ -142,8 +155,24 @@ def _sanitize_fname(s: str) -> str:
     return ''.join(out)
 
 
-def _host_port(mode: str) -> int:
-    return int(settings.LPR_HOST_CONTROL_PORT_BASE) + HOST_MODES.index(mode)
+def _host_port(key: str) -> int:
+    mode, shard = split_host_key(key)
+    return control_port(int(settings.LPR_HOST_CONTROL_PORT_BASE), HOST_MODES, mode, shard)
+
+
+def _plate_groups():
+    return parse_plate_host_groups(settings.LPR_PLATE_HOST_GROUPS)
+
+
+def _host_key_for(cam: Dict) -> str:
+    """Proceso que le toca a una cámara registrada: las de patentes listadas en
+    `LPR_PLATE_HOST_GROUPS` (por cameraId o mountPath) van a su proceso extra; el resto
+    (y todo el Guardián) al proceso de su modo. Solo depende de la cámara y de la
+    variable, así que una cámara cae siempre en un único proceso."""
+    mode = cam['mode']
+    if mode != 'patente':
+        return mode
+    return host_key(mode, _plate_groups().shard_of(cam.get('cameraId'), cam.get('mountPath')))
 
 
 def _stop_wait_seconds() -> float:
@@ -152,9 +181,9 @@ def _stop_wait_seconds() -> float:
     return float(settings.LPR_HOST_STOP_TIMEOUT_SECONDS) + 7.0
 
 
-def _start_host_process(mode: str) -> Dict:
-    """Lanza el proceso compartido del modo `mode` (`lpr.mode_host`) y arma la
-    entrada de `_HOSTS`. Un proceso por modo aloja todas las cámaras de ese modo
+def _start_host_process(key: str) -> Dict:
+    """Lanza el proceso compartido `key` (`lpr.mode_host`; `patente`, `guardia` o un
+    shard extra `patente-N`) y arma la entrada de `_HOSTS`. Un proceso por modo aloja todas las cámaras de ese modo
     (un hilo por cámara), en vez de un proceso por cámara.
 
     Reutilizado por `register_camera` (arranque nuevo) y por el supervisor
@@ -168,18 +197,19 @@ def _start_host_process(mode: str) -> Dict:
     # `log_path`: el proceso configura su PROPIO logging con rotación acotada sobre
     # este archivo (utils/logging_setup.py; el nombre del hilo identifica la cámara).
     # El manager NO escribe aquí — solo lo reporta como referencia.
-    log_path = LOG_DIR / f"worker_host_{mode}.log"
+    mode, shard = split_host_key(key)
+    log_path = LOG_DIR / f"worker_host_{key}.log"
     # `bootstrap_log_path`: captura el stdout/stderr crudo del subproceso SOLO para
     # el arranque (tracebacks de import, crashes antes de configurar su logger). Se
     # trunca ('wb') en cada arranque/reinicio para que nunca crezca sin cota.
-    bootstrap_log_path = LOG_DIR / f"worker_host_{mode}.bootstrap.log"
+    bootstrap_log_path = LOG_DIR / f"worker_host_{key}.bootstrap.log"
 
     try:
         bootstrap_log_file = open(bootstrap_log_path, 'wb')
     except Exception as e:
         raise HTTPException(status_code=500, detail=f'failed to open bootstrap log file {bootstrap_log_path}: {e}')
 
-    port = _host_port(mode)
+    port = _host_port(key)
     token = secrets.token_urlsafe(32)
     try:
         # ensure the subprocess can import the `lpr` package:
@@ -202,15 +232,17 @@ def _start_host_process(mode: str) -> Dict:
             env.setdefault(var, value)
 
         cmd = [sys.executable or 'python', '-m', 'lpr.mode_host', '--mode', mode, '--port', str(port)]
+        if shard:
+            cmd += ['--shard', str(shard)]
         proc = subprocess.Popen(cmd, stdout=bootstrap_log_file, stderr=subprocess.STDOUT, env=env, cwd=proj_str)
-        logger.info(f"--- [STARTED] Host {mode} (PID {proc.pid}, control 127.0.0.1:{port}) ---")
+        logger.info(f"--- [STARTED] Host {key} (PID {proc.pid}, control 127.0.0.1:{port}) ---")
         logger.info(f"--- [LOGS] {log_path} (bootstrap: {bootstrap_log_path}) ---")
     except Exception as e:
         try:
             bootstrap_log_file.close()
         except Exception:
             pass
-        raise HTTPException(status_code=500, detail=f'failed to start {mode} host: {e}')
+        raise HTTPException(status_code=500, detail=f'failed to start {key} host: {e}')
 
     now = time.time()
     return {
@@ -259,9 +291,10 @@ def _host_alive(info: Optional[Dict]) -> bool:
     return info is not None and info.get('proc') is not None and info['proc'].poll() is None
 
 
-def _cameras_of_mode(mode: str) -> Dict[str, Dict]:
-    """Estado deseado de un modo. El llamador debe tener `_LOCK` tomado."""
-    return {cid: dict(cam) for cid, cam in _CAMERAS.items() if cam['mode'] == mode}
+def _cameras_of_mode(key: str) -> Dict[str, Dict]:
+    """Estado deseado de un proceso (`key`: modo o shard extra). El llamador debe tener
+    `_LOCK` tomado."""
+    return {cid: dict(cam) for cid, cam in _CAMERAS.items() if _host_key_for(cam) == key}
 
 
 def _sync_host(mode: str, force: Iterable[str] = ()) -> bool:
@@ -276,7 +309,7 @@ def _sync_host(mode: str, force: Iterable[str] = ()) -> bool:
     reinicia sola desde aquí: se respeta el tope de reinicios.
     """
     forced = set(force)
-    with _SYNC_LOCKS[mode]:
+    with _sync_lock(mode):
         with _LOCK:
             info = _HOSTS.get(mode)
             if info is None or info['status'] != 'running' or not _host_alive(info):
@@ -379,12 +412,22 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
     # Sin I/O de red ni esperas: el backend da 5 s (WORKER_MANAGER_TIMEOUT) y hace un
     # solo POST. Aquí solo se actualiza el estado deseado y se despierta al supervisor,
     # que arranca el proceso si falta y empuja la cámara (ver `_supervise_once`).
+    new_cam = {
+        'cameraId': camera_id,
+        'rtspUrl': payload.rtspUrl,
+        'subRtspUrl': sub_rtsp_url,
+        'mode': mode,
+        'mountPath': payload.mountPath,
+        'registered_at': time.time(),
+    }
+    # Proceso que le toca (el de su modo o un shard extra de patentes, ver LPR_PLATE_HOST_GROUPS).
+    host_id = _host_key_for(new_cam)
     with _LOCK:
         existing = _CAMERAS.get(camera_id)
-        host = _HOSTS.get(mode)
+        host = _HOSTS.get(host_id)
 
         if (existing is not None and existing['mode'] == mode and existing['rtspUrl'] == payload.rtspUrl
-                and existing.get('subRtspUrl') == sub_rtsp_url):
+                and existing.get('subRtspUrl') == sub_rtsp_url and _host_key_for(existing) == host_id):
             camera_state = (host or {}).get('snapshot', {}).get(camera_id, {}).get('status')
             if (host is not None and host['status'] not in ('failed', 'stopping')
                     and camera_state not in ('failed', 'stopped')):
@@ -408,25 +451,18 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
             except Exception:
                 pass
             _close_bootstrap_handle(host)
-            del _HOSTS[mode]
+            del _HOSTS[host_id]
             old = host
-            host = _start_host_process(mode)
+            host = _start_host_process(host_id)
             # No se elude el tope de reinicios: el reemplazo hereda el contador y la ventana.
             host['restarts'] = old.get('restarts', 0)
             host['restart_window_start'] = old.get('restart_window_start', host['restart_window_start'])
-            _HOSTS[mode] = host
+            _HOSTS[host_id] = host
         elif host is None:
-            host = _start_host_process(mode)
-            _HOSTS[mode] = host
+            host = _start_host_process(host_id)
+            _HOSTS[host_id] = host
 
-        _CAMERAS[camera_id] = {
-            'cameraId': camera_id,
-            'rtspUrl': payload.rtspUrl,
-            'subRtspUrl': sub_rtsp_url,
-            'mode': mode,
-            'mountPath': payload.mountPath,
-            'registered_at': time.time(),
-        }
+        _CAMERAS[camera_id] = new_cam
         _PENDING_PUSH.add(camera_id)
         pid = host['proc'].pid if host is not None else None
         log_path = host['log_path'] if host is not None else None
@@ -456,7 +492,7 @@ def _camera_views() -> Dict[str, Dict]:
     out: Dict[str, Dict] = {}
     for camera_id, cam in _CAMERAS.items():
         mode = cam['mode']
-        host = _HOSTS.get(mode)
+        host = _HOSTS.get(_host_key_for(cam))
         alive = _host_alive(host)
         snap = (host or {}).get('snapshot', {}).get(camera_id)
         if host is None:
@@ -482,7 +518,8 @@ def _camera_views() -> Dict[str, Dict]:
 
 
 def _host_views() -> Dict[str, Dict]:
-    """Resumen por proceso (modo). El llamador debe tener `_LOCK` tomado."""
+    """Resumen por proceso (clave `patente`, `guardia`, `patente-1`...). El llamador debe
+    tener `_LOCK` tomado."""
     out: Dict[str, Dict] = {}
     for mode, host in _HOSTS.items():
         info = host.get('host_info') or {}
@@ -792,16 +829,17 @@ def _sync_all_hosts():
 
 
 def _start_missing_hosts():
-    """Modos con cámaras deseadas y sin proceso (se detuvo mientras se registraba una
+    """Procesos con cámaras deseadas y sin proceso (se detuvo mientras se registraba una
     cámara, o el registro lo dejó para después): se arranca el proceso."""
     with _LOCK:
-        for mode in HOST_MODES:
-            if mode in _HOSTS or not _cameras_of_mode(mode):
+        wanted = sorted({_host_key_for(cam) for cam in _CAMERAS.values()})
+        for key in wanted:
+            if key in _HOSTS:
                 continue
             try:
-                _HOSTS[mode] = _start_host_process(mode)
+                _HOSTS[key] = _start_host_process(key)
             except HTTPException as e:
-                logger.error('No se pudo arrancar el host %s: %s', mode, e.detail)
+                logger.error('No se pudo arrancar el host %s: %s', key, e.detail)
 
 
 def _stop_idle_hosts():
@@ -897,9 +935,30 @@ def _terminate_all_children():
         _PENDING_PUSH.clear()
 
 
+def _log_plate_groups() -> None:
+    """Deja en el log qué reparto de cámaras de patentes quedó activo (y sus duplicados)."""
+    groups = _plate_groups()
+    if not groups.groups:
+        return
+    for shard, group in enumerate(groups.groups, start=1):
+        logger.info('LPR_PLATE_HOST_GROUPS: host %s (control 127.0.0.1:%d) = %s',
+                    host_key('patente', shard), _host_port(host_key('patente', shard)), ', '.join(group))
+    if groups.duplicates:
+        logger.warning('LPR_PLATE_HOST_GROUPS: ids repetidos, se conserva su primera aparición: %s',
+                       ', '.join(groups.duplicates))
+
+
+def _warn_unmatched_plate_group_ids(known_ids) -> None:
+    unmatched = _plate_groups().unmatched(known_ids)
+    if unmatched:
+        logger.warning('LPR_PLATE_HOST_GROUPS: ids sin cámara LPR en el backend (se ignoran): %s',
+                       ', '.join(unmatched))
+
+
 @APP.on_event('startup')
 def _start_background_threads():
     global _SUPERVISOR_THREAD, _LEGACY_CLEANUP_THREAD
+    _log_plate_groups()
     _SHUTDOWN_EVENT.clear()
     _WAKE_EVENT.clear()
     _SUPERVISOR_THREAD = threading.Thread(target=_supervisor_loop, name='lpr-supervisor', daemon=True)
@@ -964,6 +1023,7 @@ def reconcile_with_backend():
         cams = resp.json()
         if not isinstance(cams, list):
             return
+        lpr_ids = set()
         for cam in cams:
             try:
                 cam_id = cam.get('id') or cam.get('mountPath')
@@ -972,6 +1032,8 @@ def reconcile_with_backend():
 
                 # Decidir qué modos arrancar
                 enable_lpr = cam.get('enableLpr', False)
+                if enable_lpr:
+                    lpr_ids.update((cam.get('id'), cam.get('mountPath')))
                 enable_guardian = cam.get('enableGuardian', False)
 
                 if not (enable_lpr or enable_guardian):
@@ -1026,6 +1088,7 @@ def reconcile_with_backend():
             except Exception as e:
                 logger.error(f"Error procesando cámara {cam.get('id')} en startup: {e}")
                 continue
+        _warn_unmatched_plate_group_ids(lpr_ids)
     except Exception:
         # Antes se tragaba en silencio: un backend caído dejaba al manager sin
         # cámaras y sin rastro en el log.

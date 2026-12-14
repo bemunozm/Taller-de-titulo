@@ -204,8 +204,10 @@ services:
     image: vigilia-lpr:local
     restart: unless-stopped
     # One process per mode (patente / guardia) hosts every camera of that mode;
-    # measured ~3.1 GB for 4+4 HD cameras on the CAX21.
-    mem_limit: ${LPR_MEM_LIMIT:-5g}
+    # measured ~3.1 GB for 4+4 HD cameras on the CAX21. Each EXTRA plate process
+    # (LPR_PLATE_HOST_GROUPS) loads its own models: budget ~1 GB more per extra process,
+    # hence 6g by default (4 plate cameras split in 2 processes + the Guardian).
+    mem_limit: ${LPR_MEM_LIMIT:-6g}
     stop_grace_period: 30s
     depends_on:
       backend:
@@ -223,13 +225,23 @@ services:
       # Counts CAMERAS (all modes), not processes, since one process hosts a mode.
       LPR_MAX_PROCS: ${LPR_MAX_PROCS:-14}
       LPR_MAX_WORKERS: ${LPR_MAX_WORKERS:-1}
-      # Compute threads per inference in the PLATE process (NCNN/torch/OpenCV/ONNX OCR). 2 because
-      # that process hosts few cameras and, in rest mode, only the ones with motion infer: on the
+      # Compute threads per inference in EACH PLATE process (NCNN/torch/OpenCV/ONNX OCR; applies
+      # per process, so with LPR_PLATE_HOST_GROUPS every extra plate process gets this many too).
+      # Few cameras per plate process and, in rest mode, only the ones with motion infer: on the
       # 4-vCPU Neoverse-N1 NCNN cuts the 1920 px plate detector from 450 ms (1 thread) to 285 ms
       # (2) and the zone crop from 166 to 113 ms, which is what keeps the HD sampling rate up.
+      # Default 3 = measured on the 8-core VPS with 4.5 cores free: 2 plate processes x 3 threads
+      # fills them (a single plate process only used ~2.5 cores and each camera dropped 70-80 %
+      # of its frames as dropped(busy)). With ONE plate process (no groups) 3 threads is a
+      # little above the old 2; set LPR_INFERENCE_THREADS=2 to keep the old behaviour.
       # The Guardian process hosts up to ~10 cameras inferring at once, so it keeps 1 thread
       # (LPR_GUARDIAN_INFERENCE_THREADS): more only oversubscribes the CPU there.
-      LPR_INFERENCE_THREADS: ${LPR_INFERENCE_THREADS:-2}
+      LPR_INFERENCE_THREADS: ${LPR_INFERENCE_THREADS:-3}
+      # Plate cameras split across EXTRA plate processes: groups separated by ';', cameras in a
+      # group by ',' (camera id or mountPath). Example: "id1,id2" = one extra process with those
+      # two cameras; the rest stay in the default plate process. Empty = a single plate process.
+      # See docs/modulos/vision.md ("Varios procesos de patentes").
+      LPR_PLATE_HOST_GROUPS: ${LPR_PLATE_HOST_GROUPS:-}
       LPR_GUARDIAN_INFERENCE_THREADS: ${LPR_GUARDIAN_INFERENCE_THREADS:-1}
       # YOLO runtime: auto = NCNN when available (3-4x faster on CPU ARM, same boxes), torch if
       # not; torch = the old behaviour; ncnn = fail loudly if it cannot be used. Exports of new

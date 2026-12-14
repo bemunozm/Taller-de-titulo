@@ -571,15 +571,19 @@ def apply_thread_limits(threads: int) -> None:
     logger.info('Hilos de calculo limitados a %d (torch/OpenCV/OpenMP)', threads)
 
 
-def default_control_port(mode: str) -> int:
-    return int(settings.LPR_HOST_CONTROL_PORT_BASE) + MODES.index(mode)
+def default_control_port(mode: str, shard: int = 0) -> int:
+    from lpr.host_shards import control_port
+    return control_port(int(settings.LPR_HOST_CONTROL_PORT_BASE), MODES, mode, shard)
 
 
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(prog='lpr.mode_host')
     parser.add_argument('--mode', required=True, choices=MODES)
     parser.add_argument('--port', type=int, default=None, help='puerto de control en loopback')
+    parser.add_argument('--shard', type=int, default=0, help='proceso patente adicional (0 = el de por defecto)')
     args = parser.parse_args(argv)
+    if args.shard < 0 or (args.shard > 0 and args.mode != 'patente'):
+        parser.error('--shard solo aplica al modo patente y debe ser >= 0')
 
     token = os.environ.get(CONTROL_TOKEN_ENV, '')
     if not token:
@@ -591,13 +595,16 @@ def main(argv: Optional[list] = None) -> int:
     # Un archivo por proceso por modo (`worker_host_<modo>.log`); el nombre del hilo
     # identifica la camara (`cam-<id>` / `frames-<id>_N`). Sin consola: el manager ya
     # redirige el stdout a un log de bootstrap acotado.
-    configure_logging('worker', camera_id=f'host_{args.mode}', add_console=False, include_thread=True)
+    # Un shard extra de patentes escribe su propio archivo (`worker_host_patente-1.log`).
+    from lpr.host_shards import host_key
+    configure_logging('worker', camera_id=f'host_{host_key(args.mode, args.shard)}', add_console=False,
+                      include_thread=True)
 
     apply_thread_limits(inference_threads_for(args.mode))
 
     host = CameraHost(args.mode, default_session_factory, RestartPolicy.from_settings(),
                       stop_timeout_seconds=float(settings.LPR_HOST_STOP_TIMEOUT_SECONDS))
-    port = args.port if args.port is not None else default_control_port(args.mode)
+    port = args.port if args.port is not None else default_control_port(args.mode, args.shard)
     server = make_control_server(host, token, port)
 
     stop = threading.Event()
