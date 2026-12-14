@@ -44,6 +44,14 @@ import {
   isShortCode,
   normalizeShortCode,
 } from './visit-short-code';
+import {
+  assertReplayNotExpired,
+  assertSameBody,
+  hashIdempotentBody,
+  IDEMPOTENT_RECORD_DELETED_MESSAGE,
+  type IdempotencyContext,
+  type IdempotentResult,
+} from '../common/idempotency/idempotency';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import {
   scopeWhere,
@@ -169,6 +177,12 @@ export interface CreateVisitOptions {
    * él, el anfitrión debe ser el actor o un miembro de su familia (403 si no).
    */
   familyScope?: FamilyScope | null;
+  /**
+   * Creación idempotente (cabecera `Idempotency-Key` de `POST /visits`): si
+   * ese autor ya creó una visita con la clave en el condominio, `create` no
+   * crea otra y devuelve la existente. Sin esto, comportamiento de siempre.
+   */
+  idempotency?: IdempotencyContext;
 }
 
 /**
@@ -607,7 +621,24 @@ export class VisitsService {
     createVisitDto: CreateVisitDto,
     options?: CreateVisitOptions,
   ): Promise<Visit> {
+    return (await this.createIdempotent(createVisitDto, options)).entity;
+  }
+
+  /**
+   * `create` que además informa si la visita ya existía (`replayed`): con
+   * `options.idempotency`, repetir la creación devuelve la visita creada la
+   * primera vez, sin crear otra, sin notificar de nuevo y sin tocar nada.
+   */
+  async createIdempotent(
+    createVisitDto: CreateVisitDto,
+    options?: CreateVisitOptions,
+  ): Promise<IdempotentResult<Visit>> {
     const { hostId, type, validFrom, validUntil } = createVisitDto;
+    const idempotency = options?.idempotency;
+    // Huella de lo que el cliente envió (el DTO ya validado), para detectar la
+    // misma clave con otros datos.
+    const bodyHash = idempotency ? hashIdempotentBody(createVisitDto) : null;
+    const familyScope = options?.familyScope ?? null;
     const initialStatus = options?.initialStatus ?? VisitStatus.PENDING;
     const awaitingApproval = initialStatus === VisitStatus.AWAITING_APPROVAL;
 
@@ -619,6 +650,20 @@ export class VisitsService {
 
     // Condominio de la escritura ANTES de tocar nada (403 sin condominio).
     const scope = await this.resolveWriteScope(options?.organizationId);
+
+    // Repetición de una creación ya hecha: se responde antes de validar nada
+    // más (el anfitrión o la ventana pudieron cambiar desde la primera vez).
+    if (idempotency && scope.kind === 'organization') {
+      const replay = await this.findIdempotentReplay(
+        scope.organizationId,
+        idempotency,
+        bodyHash,
+        familyScope,
+      );
+      if (replay) {
+        return { entity: replay, replayed: true };
+      }
+    }
 
     // Validar que el anfitrión exista
     const host = await this.usersService.findOne(hostId);
@@ -657,7 +702,26 @@ export class VisitsService {
     // El condominio de la visita es el de la escritura (explícito o del
     // usuario autenticado), nunca uno derivado de un contexto nulo. El
     // anfitrión ya se validó contra él.
-    visit.organizationId = this.visitOrganizationId(host, scope);
+    const visitOrganizationId = this.visitOrganizationId(host, scope);
+    visit.organizationId = visitOrganizationId;
+
+    if (idempotency) {
+      // El super-administrador no trae condominio hasta conocer al anfitrión.
+      if (scope.kind === 'platform') {
+        const replay = await this.findIdempotentReplay(
+          visitOrganizationId,
+          idempotency,
+          bodyHash,
+          familyScope,
+        );
+        if (replay) {
+          return { entity: replay, replayed: true };
+        }
+      }
+      visit.idempotencyKey = idempotency.key;
+      visit.idempotencyActorId = idempotency.actorId;
+      visit.idempotencyBodyHash = bodyHash;
+    }
 
     // Código QR único para las visitas autorizadas (peatonales y vehiculares;
     // en las vehiculares es el respaldo si el LPR falla). Una solicitud
@@ -694,12 +758,35 @@ export class VisitsService {
       }
     }
 
-    const savedVisit = awaitingApproval
-      ? await this.visitRepository.save(visit)
-      : await this.withUniqueShortCode((shortCode) => {
-          visit.shortCode = shortCode;
-          return this.visitRepository.save(visit);
-        });
+    let savedVisit: Visit;
+    try {
+      savedVisit = awaitingApproval
+        ? await this.visitRepository.save(visit)
+        : await this.withUniqueShortCode((shortCode) => {
+            visit.shortCode = shortCode;
+            return this.visitRepository.save(visit);
+          });
+    } catch (error) {
+      // Dos peticiones con la misma clave a la vez: la BD deja pasar una y
+      // rechaza la otra por unicidad; esa devuelve la visita de la ganadora.
+      const replay =
+        idempotency && isUniqueViolation(error)
+          ? await this.findIdempotentReplay(
+              visitOrganizationId,
+              idempotency,
+              bodyHash,
+              familyScope,
+            )
+          : null;
+      if (replay) {
+        return { entity: replay, replayed: true };
+      }
+      throw error;
+    }
+    // La clave es un dato interno: no viaja en la respuesta.
+    savedVisit.idempotencyKey = undefined;
+    savedVisit.idempotencyActorId = undefined;
+    savedVisit.idempotencyBodyHash = undefined;
 
     if (!awaitingApproval) {
       // Notificar al host sobre la creación de la visita
@@ -714,7 +801,70 @@ export class VisitsService {
       });
     }
 
-    return savedVisit;
+    return { entity: savedVisit, replayed: false };
+  }
+
+  /**
+   * La visita que ese autor creó con esa clave en el condominio, o `null` si
+   * no hay. Responder una repetición es una lectura, así que aplica las mismas
+   * reglas que `GET /visits/:id`:
+   *  - eliminada después (borrado lógico), o ya fuera del condominio o del
+   *    alcance por familia de quien repite: 409 con el mensaje del registro
+   *    eliminado, sin revelar nada más (devolverla mostraría una visita que la
+   *    persona ya no puede ver; crear otra desharía lo que se eliminó);
+   *  - creada hace más de 24 h: 409, no se devuelve ni se crea otra;
+   *  - con otros datos que el primer intento: 422.
+   */
+  private async findIdempotentReplay(
+    organizationId: string,
+    idempotency: IdempotencyContext,
+    bodyHash: string | null,
+    familyScope: FamilyScope | null,
+  ): Promise<Visit | null> {
+    const stored = await this.visitRepository.findOne({
+      where: {
+        organizationId,
+        idempotencyActorId: idempotency.actorId,
+        idempotencyKey: idempotency.key,
+      },
+      // La huella es `select: false`: solo se lee aquí, nunca viaja en respuestas.
+      select: {
+        id: true,
+        createdAt: true,
+        deletedAt: true,
+        idempotencyBodyHash: true,
+      },
+      withDeleted: true,
+    });
+    if (!stored) {
+      return null;
+    }
+    if (stored.deletedAt) {
+      throw new ConflictException(IDEMPOTENT_RECORD_DELETED_MESSAGE);
+    }
+    const visit = await this.loadVisibleReplay(stored.id, familyScope);
+    assertReplayNotExpired(stored.createdAt);
+    if (bodyHash !== null) {
+      assertSameBody(stored.idempotencyBodyHash, bodyHash);
+    }
+    return visit;
+  }
+
+  /** La visita de una repetición, con la misma visibilidad que `GET /visits/:id`; 409 si ya no la ve. */
+  private async loadVisibleReplay(
+    id: string,
+    familyScope: FamilyScope | null,
+  ): Promise<Visit> {
+    try {
+      const visit = await this.loadVisitEntity(id);
+      this.assertVisitInFamilyScope(visit, familyScope);
+      return visit;
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        throw new ConflictException(IDEMPOTENT_RECORD_DELETED_MESSAGE);
+      }
+      throw error;
+    }
   }
 
   /** Unidad de una persona para el texto del aviso; `null` si no se sabe (nunca lanza). */
@@ -1179,10 +1329,29 @@ export class VisitsService {
     dto: CreateVisitDto,
     actor: TenantActor,
   ): Promise<Visit> {
-    const created = await this.create(dto, {
+    return (await this.createForActorIdempotent(dto, actor, null)).entity;
+  }
+
+  /**
+   * `POST /visits` con `Idempotency-Key` opcional: `replayed` indica que la
+   * visita ya existía (misma respuesta que la creación; el controller lo usa
+   * para no auditarla como creación nueva).
+   */
+  async createForActorIdempotent(
+    dto: CreateVisitDto,
+    actor: TenantActor,
+    idempotencyKey: string | null,
+  ): Promise<IdempotentResult<Visit>> {
+    const result = await this.createIdempotent(dto, {
       familyScope: familyScopeOf(actor),
+      idempotency: idempotencyKey
+        ? { key: idempotencyKey, actorId: actor.userId }
+        : undefined,
     });
-    return this.presentForViewer(created, actor);
+    return {
+      entity: await this.presentForViewer(result.entity, actor),
+      replayed: result.replayed,
+    };
   }
 
   /** `GET /visits`. */

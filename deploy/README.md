@@ -47,7 +47,13 @@ backend only accepts the auth hook from that socket address.
 2. Deploy. Startup order: `postgres` (healthy) -> `backend` (its entrypoint runs
    `typeorm migration:run`; if a migration fails the container exits and the
    server never starts) -> `lpr` (waits for a healthy backend). `frontend` and
-   `mediamtx` start independently.
+   `mediamtx` start independently. `backend` is healthy when
+   `GET /api/v1/health` answers 200 (server up and the database replies; 503
+   otherwise). On `docker stop`/redeploy it shuts down gracefully: it stops
+   accepting connections, lets in-flight requests finish (up to 15 s, hard stop
+   at 25 s) and exits within its 30 s `stop_grace_period`. `frontend` does not
+   wait for `backend` on purpose: it only serves static files, so it can start
+   (and keep serving the app shell) while the backend is migrating or restarting.
 3. Create the first admin (registration is disabled). Idempotent:
    ```
    docker compose -p <project> exec backend \

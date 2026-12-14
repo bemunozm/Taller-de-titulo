@@ -16,6 +16,7 @@ import {
   ApiTags,
   ApiOperation,
   ApiBody,
+  ApiHeader,
   ApiResponse,
   ApiBearerAuth,
   ApiUnauthorizedResponse,
@@ -47,6 +48,10 @@ import {
 } from '../audit/audit-capture';
 import { vehicleAuditSnapshot } from '../audit/audit-snapshots';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
+import {
+  IdempotencyKey,
+  skipAuditOnReplay,
+} from '../common/idempotency/idempotency';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 import {
@@ -144,11 +149,18 @@ export class VehiclesController {
     entityType: 'Vehicle',
     description: 'Vehículo registrado en el sistema',
     captureResponse: true,
+    // Una repetición con `Idempotency-Key` no es un registro nuevo.
+    allowSkip: true,
   })
   @ApiOperation({
     summary: 'Registrar nuevo vehículo',
     description:
-      'Crea un nuevo registro de vehículo en el sistema con su patente, marca, modelo y color.',
+      'Crea un nuevo registro de vehículo en el sistema con su patente, marca, modelo y color. Acepta la cabecera opcional Idempotency-Key (UUID): repetir la petición con la misma clave devuelve el vehículo ya registrado (201) sin registrar otro.',
+  })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description: 'UUID que identifica este intento de registro',
   })
   @ApiBody({
     type: CreateVehicleDto,
@@ -194,14 +206,19 @@ export class VehiclesController {
   async create(
     @Body() dto: CreateVehicleDto,
     @CurrentActor() actor: TenantActor,
+    @IdempotencyKey() idempotencyKey: string | null,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(
       `🚗 Registrando nuevo vehículo con patente: ${maskPlate(dto.plate)}`,
     );
-    return presentVehicle(
-      await this.svc.create(dto, familyScopeOf(actor)),
-      actor,
+    const result = await this.svc.createIdempotent(
+      dto,
+      familyScopeOf(actor),
+      idempotencyKey ? { key: idempotencyKey, actorId: actor.userId } : null,
     );
+    skipAuditOnReplay(request, result);
+    return presentVehicle(result.entity, actor);
   }
 
   @Get()

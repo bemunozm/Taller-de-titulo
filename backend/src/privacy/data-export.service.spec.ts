@@ -83,6 +83,8 @@ function user(): User {
   } as unknown as User;
 }
 
+const IDEMPOTENCY_KEY = '3f2b8c1e-5d4a-4e7b-9a60-1c2d3e4f5a6b';
+
 function visit(): Visit {
   return {
     id: 'v1',
@@ -96,6 +98,8 @@ function visit(): Visit {
     requestedPlate: VISITOR_PLATE,
     qrCode: QR_CODE,
     shortCode: SHORT_CODE,
+    idempotencyKey: IDEMPOTENCY_KEY,
+    idempotencyActorId: 'actor-de-la-clave',
     maxUses: 1,
     usedCount: 1,
     validFrom: T0,
@@ -452,6 +456,10 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
     ]) {
       expect(serialized).not.toContain(thirdParty);
     }
+    // La clave de idempotencia es un dato interno de la creación.
+    expect(serialized).not.toContain(IDEMPOTENCY_KEY);
+    expect(serialized).not.toContain('actor-de-la-clave');
+    expect(serialized.toLowerCase()).not.toContain('idempotency');
     // Campos internos del perfil tampoco.
     expect(serialized).not.toContain('internal.example');
     expect(serialized).not.toContain('anonymizedAt');

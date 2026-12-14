@@ -9,6 +9,7 @@ import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import {
   Brackets,
   DataSource,
+  IsNull,
   Repository,
   FindOptionsWhere,
   type SelectQueryBuilder,
@@ -30,6 +31,14 @@ import { User } from '../users/entities/user.entity';
 import { UsersService } from '../users/users.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationType } from '../notifications/entities/notification.entity';
+import {
+  assertReplayNotExpired,
+  assertSameBody,
+  hashIdempotentBody,
+  IDEMPOTENT_RECORD_DELETED_MESSAGE,
+  type IdempotencyContext,
+  type IdempotentResult,
+} from '../common/idempotency/idempotency';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import {
   applyTenantFilter,
@@ -168,10 +177,38 @@ export class VehiclesService {
    *    propietario es él mismo (si no, no vería el vehículo que creó).
    */
   async create(dto: CreateVehicleDto, scope: FamilyScope | null) {
+    return (await this.createIdempotent(dto, scope, null)).entity;
+  }
+
+  /**
+   * `create` con `Idempotency-Key` opcional: repetir la creación con la misma
+   * clave (mismo autor y condominio) devuelve el vehículo registrado la primera
+   * vez (`replayed: true`), sin registrar otro, sin avisar de nuevo y sin dar el
+   * 409 de patente repetida que daría el segundo intento.
+   */
+  async createIdempotent(
+    dto: CreateVehicleDto,
+    scope: FamilyScope | null,
+    idempotency: IdempotencyContext | null,
+  ): Promise<IdempotentResult<Vehicle>> {
     const organizationId =
       await this.tenantContext.resolveCreationOrganizationId(
         dto.organizationId,
       );
+    // Huella de lo que el cliente envió (el DTO ya validado), para detectar la
+    // misma clave con otros datos.
+    const bodyHash = idempotency ? hashIdempotentBody(dto) : null;
+    if (idempotency) {
+      const replay = await this.findIdempotentReplay(
+        organizationId,
+        idempotency,
+        bodyHash,
+        scope,
+      );
+      if (replay) {
+        return { entity: replay, replayed: true };
+      }
+    }
     const ownerId = dto.ownerId ?? scope?.userId ?? null;
     if (ownerId) {
       await this.assertOwnerInFamilyScope(ownerId, scope);
@@ -192,12 +229,41 @@ export class VehiclesService {
       scopeSince: new Date(),
     });
     ent.organizationId = organizationId;
+    if (idempotency) {
+      ent.idempotencyKey = idempotency.key;
+      ent.idempotencyActorId = idempotency.actorId;
+      ent.idempotencyBodyHash = bodyHash;
+    }
 
     if (ownerId) {
       await this.assertOwnerIsMember(ownerId, organizationId);
     }
 
-    const savedVehicle = await this.saveOrConflict(ent);
+    let savedVehicle: Vehicle;
+    try {
+      savedVehicle = await this.saveOrConflict(ent);
+    } catch (error) {
+      // Dos peticiones con la misma clave a la vez: la BD deja pasar una y
+      // rechaza la otra (según el índice que se revise primero, como patente
+      // repetida o como clave repetida); esa devuelve el vehículo de la ganadora.
+      const replay =
+        idempotency && error instanceof ConflictException
+          ? await this.findIdempotentReplay(
+              organizationId,
+              idempotency,
+              bodyHash,
+              scope,
+            )
+          : null;
+      if (replay) {
+        return { entity: replay, replayed: true };
+      }
+      throw error;
+    }
+    // La clave es un dato interno: no viaja en la respuesta.
+    savedVehicle.idempotencyKey = undefined;
+    savedVehicle.idempotencyActorId = undefined;
+    savedVehicle.idempotencyBodyHash = undefined;
 
     this.logger.log(
       `Vehículo ${savedVehicle.id} (${maskPlate(savedVehicle.plate)}) registrado`,
@@ -218,7 +284,51 @@ export class VehiclesService {
       );
     }
 
-    return savedVehicle;
+    return { entity: savedVehicle, replayed: false };
+  }
+
+  /**
+   * El vehículo que ese autor registró con esa clave en el condominio, o
+   * `null` si no hay. Responder una repetición es una lectura, así que aplica
+   * las mismas reglas que `GET /vehicles/:id` (`findOneForActorOrFail`):
+   *  - si ya no está en el condominio o alcance por familia de quien repite
+   *    (p. ej. lo reasignaron a otra familia): 409 con el mismo mensaje que un
+   *    registro eliminado, sin revelar nada más;
+   *  - registrado hace más de 24 h: 409, no se devuelve ni se registra otro;
+   *  - con otros datos que el primer intento: 422.
+   */
+  private async findIdempotentReplay(
+    organizationId: string | null,
+    idempotency: IdempotencyContext,
+    bodyHash: string | null,
+    scope: FamilyScope | null,
+  ): Promise<Vehicle | null> {
+    const stored = await this.repo.findOne({
+      where: {
+        organizationId: organizationId ?? IsNull(),
+        idempotencyActorId: idempotency.actorId,
+        idempotencyKey: idempotency.key,
+      },
+      // La huella es `select: false`: solo se lee aquí, nunca viaja en respuestas.
+      select: { id: true, createdAt: true, idempotencyBodyHash: true },
+    });
+    if (!stored) {
+      return null;
+    }
+    let vehicle: Vehicle;
+    try {
+      vehicle = await this.findOneForActorOrFail(stored.id, scope);
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        throw new ConflictException(IDEMPOTENT_RECORD_DELETED_MESSAGE);
+      }
+      throw error;
+    }
+    assertReplayNotExpired(stored.createdAt);
+    if (bodyHash !== null) {
+      assertSameBody(stored.idempotencyBodyHash, bodyHash);
+    }
+    return vehicle;
   }
 
   /**

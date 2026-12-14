@@ -15,6 +15,16 @@ describe('Superficie HTTP (e2e)', () => {
     scenario = await E2eScenario.start();
   });
 
+  describe('salud', () => {
+    it('GET /health sin cookie responde 200 con { status: ok } y ningún otro dato', async () => {
+      const response = await scenario.newClient().get(`${API}/health`);
+
+      expect(response.status).toBe(200);
+      expect(response.json).toEqual({ status: 'ok' });
+      expect(response.text).toBe('{"status":"ok"}');
+    });
+  });
+
   describe('lista blanca de better-auth', () => {
     const NATIVE_ENDPOINTS = [
       '/api/auth/organization/delete',

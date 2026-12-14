@@ -137,6 +137,24 @@ services:
       SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
     volumes:
       - hub-firmware:/data/firmware
+    # Graceful shutdown: on SIGTERM the backend stops accepting connections and
+    # lets in-flight requests finish (up to 15 s; hard stop at 25 s, see
+    # backend/src/health). 30 s covers that plus closing the database pool.
+    stop_grace_period: 30s
+    # Same probe as the image's HEALTHCHECK: GET /api/v1/health answers 200 only
+    # when the process is serving and the database replies to a trivial query.
+    # node is already in the image (no wget/curl); the 60 s start period covers
+    # the migrations that docker-entrypoint.sh runs before the server boots.
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/v1/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     networks:
       - vigilia
     logging: *default-logging

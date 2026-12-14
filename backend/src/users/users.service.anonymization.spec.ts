@@ -229,6 +229,20 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       expect(verification?.[1]).toEqual([USER_ID, 'ana@example.com']);
     });
 
+    it('pone a NULL las claves de idempotencia que la persona envió (visitas y vehículos)', async () => {
+      await service.anonymizeDisabledUser(USER_ID, { keepPictures: false });
+
+      for (const table of ['visits', 'vehicles']) {
+        const cleanup = managerQuery.mock.calls.find(([sql]) =>
+          sql.startsWith(`UPDATE "${table}" SET "idempotencyKey" = NULL`),
+        );
+        expect(cleanup?.[0]).toBe(
+          `UPDATE "${table}" SET "idempotencyKey" = NULL, "idempotencyActorId" = NULL, "idempotencyBodyHash" = NULL WHERE "idempotencyActorId" = $1`,
+        );
+        expect(cleanup?.[1]).toEqual([USER_ID]);
+      }
+    });
+
     it('devuelve "anonymized" solo a quien hace la transición; si bajo el lock ya estaba anonimizada, "already-anonymized" (no se avisa dos veces)', async () => {
       await expect(
         service.anonymizeDisabledUser(USER_ID, { keepPictures: false }),
@@ -320,6 +334,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       );
       expect(deleteUserSessions).not.toHaveBeenCalled();
       expect(managerUpdate).not.toHaveBeenCalled();
+      expect(managerQuery).not.toHaveBeenCalled();
     });
 
     it('si la habilitan en paralelo (revalidación bajo el lock): 409 sin escribir', async () => {

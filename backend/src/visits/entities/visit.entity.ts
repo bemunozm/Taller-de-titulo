@@ -13,6 +13,9 @@ import { User } from '../../users/entities/user.entity';
 import { Vehicle } from '../../vehicles/entities/vehicle.entity';
 import { Family } from '../../families/entities/family.entity';
 
+/** Índice único parcial `(organizationId, idempotencyActorId, idempotencyKey)`. */
+export const VISITS_IDEMPOTENCY_UNIQUE_INDEX = 'UQ_visits_idempotency';
+
 export enum VisitType {
   VEHICULAR = 'vehicular',
   PEDESTRIAN = 'pedestrian',
@@ -48,6 +51,10 @@ export enum VisitStatus {
 // condominio, la lectura más frecuente). Lo crea la migración VisitSoftDelete;
 // mismo criterio que el índice anterior (TypeORM no expresa índices parciales).
 @Index('IDX_visits_not_deleted_org_created', { synchronize: false })
+// Creación idempotente: índice único PARCIAL (organización, autor, clave) de las
+// filas creadas con `Idempotency-Key`. Lo crea la migración
+// `CreateIdempotencyKeys` (con `NULLS NOT DISTINCT`, que TypeORM no expresa).
+@Index(VISITS_IDEMPOTENCY_UNIQUE_INDEX, { synchronize: false })
 export class Visit {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -164,6 +171,22 @@ export class Visit {
    */
   @Column({ type: 'timestamptz', nullable: true })
   anonymizedAt: Date | null;
+
+  /**
+   * Clave de idempotencia (`Idempotency-Key`) con la que se creó la visita y
+   * quién la envió. Con ambas, repetir la creación devuelve esta fila en vez de
+   * crear otra. `select: false`: nunca viajan en las respuestas ni en las
+   * exportaciones; solo las usa la búsqueda de la repetición.
+   */
+  @Column({ type: 'uuid', nullable: true, select: false })
+  idempotencyKey?: string | null;
+
+  @Column({ type: 'uuid', nullable: true, select: false })
+  idempotencyActorId?: string | null;
+
+  /** SHA-256 (hex) del cuerpo del primer intento: una repetición con otros datos da 422. */
+  @Column({ type: 'char', length: 64, nullable: true, select: false })
+  idempotencyBodyHash?: string | null;
 
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;

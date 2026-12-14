@@ -44,6 +44,7 @@ import { AgentModule } from './agent/agent.module';
 import { PrivacyModule } from './privacy/privacy.module';
 import { BiometricsModule } from './biometrics/biometrics.module';
 import { StorageModule } from './storage/storage.module';
+import { HealthModule } from './health/health.module';
 import { MediaBackfillModule } from './media-backfill/media-backfill.module';
 import { FeedbackModule } from './feedback/feedback.module';
 
@@ -126,6 +127,8 @@ import { FeedbackModule } from './feedback/feedback.module';
     StorageModule,
     // Traspaso temporal de las imágenes legacy (BD/Cloudinary) a R2; se elimina con las columnas legacy.
     MediaBackfillModule,
+    // GET /health (healthcheck del despliegue) y apagado ordenado del servidor HTTP.
+    HealthModule,
   ],
   controllers: [],
   providers: [DataInitializationService, ExpirationService],
