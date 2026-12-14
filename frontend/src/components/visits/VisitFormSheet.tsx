@@ -14,7 +14,11 @@ import { Button } from '@/components/ui/Button'
 import { PhoneTextInput } from '@/components/ui/PhoneTextInput'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { formatRUT } from '@/helpers/index'
+import { isOutcomeUncertain, UNCERTAIN_SAVE_MESSAGE } from '@/helpers/uncertainOutcome'
 import { getVisitPassFacts, normalizePlate, type DatePreset } from '@/helpers/visitsView'
+import { isIdempotencyConflict } from '@/helpers/idempotency'
+import { useFormSession } from '@/hooks/useFormSession'
+import { useIdempotencyKey } from '@/hooks/useIdempotencyKey'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
 import { usePermissions } from '@/hooks/usePermissions'
 import { formatUserOptionLabel, useUserOptions, withAssignedUser } from '@/hooks/useUserOptions'
@@ -86,11 +90,8 @@ const TITLES: Record<VisitFormMode, string> = {
  * diálogo de dos columnas con la vista previa viva del pase a la derecha.
  */
 export function VisitFormSheet({ target, onClose, onSaved, successFeedback = 'toast' }: VisitFormSheetProps) {
-  // El último destino se conserva mientras la hoja se cierra; cada apertura monta un formulario nuevo.
-  const [shown, setShown] = useState<{ target: VisitFormTarget; key: number } | null>(null)
-  if (target && target !== shown?.target) {
-    setShown({ target, key: (shown?.key ?? 0) + 1 })
-  }
+  // El último destino se conserva mientras la hoja se cierra; cada apertura (aunque sea con el mismo objeto) monta un formulario nuevo.
+  const shown = useFormSession(target)
 
   // Mientras se guarda no se cierra (Esc, clic afuera, arrastre o botones): si no, la respuesta llegaría a una hoja ya cerrada.
   // La ref responde al instante (doble toque); el estado le avisa a la hoja para que vuelva a su sitio.
@@ -202,16 +203,30 @@ function VisitFormBody({ target, savingRef, onSavingChange, onClose, onSaved, su
       endDate: schedule.endDate < startDate ? startDate : schedule.endDate,
     })
 
+  // Una clave por apertura del formulario (cada apertura monta este cuerpo de nuevo): reintentar tras un error la reenvía
+  // igual y el servidor devuelve la visita ya creada en vez de duplicarla. Solo rota al crear con éxito.
+  const idempotencyKey = useIdempotencyKey()
+
   const mutation = useMutation({
     mutationFn: (payload: ReturnType<typeof buildVisitPayload>) =>
       editedVisit
         ? updateVisit({ id: editedVisit.id, formData: payload })
-        : createVisit(payload as CreateVisitFormData),
+        : createVisit(payload as CreateVisitFormData, idempotencyKey.current()),
     onSuccess: (visit) => {
+      if (!isEditing) idempotencyKey.rotate()
       if (successFeedback === 'toast') toast.success(isEditing ? 'Cambios guardados' : 'Visita creada')
       onSaved(visit, mode)
     },
     onError: (error: Error) => {
+      if (!isEditing && isOutcomeUncertain(error)) {
+        toast.error(UNCERTAIN_SAVE_MESSAGE)
+        return
+      }
+      if (!isEditing && isIdempotencyConflict(error)) {
+        // La creación ya se procesó: la lista se refresca en onSettled y el mensaje del servidor explica qué pasó.
+        toast.error(error.message)
+        return
+      }
       toast.error(error.message || 'No pudimos guardar la visita. Inténtalo de nuevo.')
     },
     // También tras un error: un 409 significa que la visita cambió de estado y la lista quedó vieja.

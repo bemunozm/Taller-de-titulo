@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
+import type { CreateVisitFormData } from '@/types/index'
 import {
   cancelVisit,
   checkInVisit,
   checkOutVisit,
+  createVisit,
   getMyRecentChecks,
   lookupVisit,
   updateVisit,
@@ -131,5 +133,41 @@ describe('getMyRecentChecks', () => {
     apiMock.get.mockRejectedValueOnce(httpError(500, {}))
 
     await expect(getMyRecentChecks()).rejects.toMatchObject({ status: 500 })
+  })
+})
+
+describe('createVisit: Idempotency-Key', () => {
+  const BODY = { visitorName: 'Pedro Soto' } as unknown as CreateVisitFormData
+  const KEY = '77777777-7777-4777-8777-777777777777'
+
+  it('envía la clave en la cabecera Idempotency-Key', async () => {
+    apiMock.post.mockResolvedValueOnce({ data: { id: ID } })
+
+    await createVisit(BODY, KEY)
+
+    expect(apiMock.post).toHaveBeenCalledWith('/visits', BODY, { headers: { 'Idempotency-Key': KEY } })
+  })
+
+  it('sin clave no agrega cabecera', async () => {
+    apiMock.post.mockResolvedValueOnce({ data: { id: ID } })
+
+    await createVisit(BODY)
+
+    expect(apiMock.post).toHaveBeenCalledWith('/visits', BODY, undefined)
+  })
+
+  it('un 400 por clave inválida conserva el mensaje del servidor', async () => {
+    apiMock.post.mockRejectedValueOnce(httpError(400, { message: 'Idempotency-Key must be a UUID' }))
+
+    await expect(createVisit(BODY, 'no-es-uuid')).rejects.toMatchObject({
+      status: 400,
+      message: 'Idempotency-Key must be a UUID',
+    })
+  })
+
+  it('sin respuesta el error trae status null (resultado incierto) y el mensaje genérico', async () => {
+    apiMock.post.mockRejectedValueOnce(new AxiosError('Network Error', 'ERR_NETWORK'))
+
+    await expect(createVisit(BODY, KEY)).rejects.toMatchObject({ status: null, message: 'Error al crear la visita' })
   })
 })

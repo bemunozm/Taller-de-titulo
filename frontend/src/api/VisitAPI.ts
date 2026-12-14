@@ -1,6 +1,7 @@
 import api from '@/lib/axios'
 import { isAxiosError } from 'axios'
 import { ApiError } from '@/helpers/httpErrors'
+import { idempotencyConfig } from '@/helpers/idempotency'
 import type { Visit, CreateVisitFormData, UpdateVisitFormData } from '@/types/index'
 
 // Shape de error de los endpoints de Nest: `message` es un string (p.ej. el 409
@@ -40,15 +41,16 @@ function getApiErrorMessage(error: unknown, fallback: string): string {
  * quien solo lee `message` no nota la diferencia.
  */
 export class VisitApiError extends ApiError {
-    constructor(message: string, status: number | null) {
-        super(message, status)
+    constructor(message: string, status: number | null, networkFailure = false) {
+        super(message, status, null, null, networkFailure)
         this.name = 'VisitApiError'
     }
 }
 
 function toVisitApiError(error: unknown, fallback: string): VisitApiError {
     const status = isAxiosError(error) ? (error.response?.status ?? null) : null
-    return new VisitApiError(getApiErrorMessage(error, fallback), status)
+    const networkFailure = isAxiosError(error) && error.response === undefined
+    return new VisitApiError(getApiErrorMessage(error, fallback), status, networkFailure)
 }
 
 // Obtener todas las visitas
@@ -112,10 +114,13 @@ export async function getMyRecentChecks(): Promise<RecentCheck[]> {
     }
 }
 
-// Crear una nueva visita
-export async function createVisit(formData: CreateVisitFormData) {
+/**
+ * Crear una nueva visita. `idempotencyKey` (UUID, uno por intento lógico) permite reintentar
+ * sin duplicar: con la misma clave el servidor devuelve la visita ya creada.
+ */
+export async function createVisit(formData: CreateVisitFormData, idempotencyKey?: string) {
     try {
-        const { data } = await api.post<Visit>('/visits', formData)
+        const { data } = await api.post<Visit>('/visits', formData, idempotencyConfig(idempotencyKey))
         return data
     } catch (error) {
         throw toVisitApiError(error, 'Error al crear la visita')

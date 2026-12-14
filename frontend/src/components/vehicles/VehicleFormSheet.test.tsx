@@ -2,6 +2,8 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/helpers/httpErrors'
+import { IDEMPOTENCY_EXPIRED_MESSAGE, IDEMPOTENCY_RECORD_DELETED_MESSAGE } from '@/helpers/idempotency'
+import { UNCERTAIN_SAVE_MESSAGE } from '@/helpers/uncertainOutcome'
 import { PLATE_LOCKED_HINT, VEHICLE_ESCALATION_FORBIDDEN_MESSAGE } from '@/helpers/vehicleAccess'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { makeDetail, makeVehicle, OWNER_ID } from '@/test/vehicleFixtures'
@@ -17,7 +19,7 @@ import type {
 import { VehicleFormSheet, type VehicleFormTarget } from './VehicleFormSheet'
 
 const vehicleApi = vi.hoisted(() => ({
-  createVehicle: vi.fn<(payload: CreateVehiclePayload) => Promise<Vehicle>>(),
+  createVehicle: vi.fn<(payload: CreateVehiclePayload, idempotencyKey?: string) => Promise<Vehicle>>(),
   updateVehicle: vi.fn<(variables: { id: string; formData: UpdateVehiclePayload }) => Promise<Vehicle>>(),
   getVehicleByPlate: vi.fn<(plate: string) => Promise<VehicleDetail>>(),
 }))
@@ -545,5 +547,165 @@ describe('VehicleFormSheet: aviso de residente sin propietario', () => {
 
     expect(screen.queryByRole('combobox', { name: 'Propietario' })).not.toBeInTheDocument()
     expect(screen.queryByText(WARNING)).not.toBeInTheDocument()
+  })
+})
+
+describe('VehicleFormSheet: Idempotency-Key al crear', () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+  const keyOfCall = (index: number): string | undefined => vehicleApi.createVehicle.mock.calls[index]?.[1]
+
+  it('envía una clave UUID con la creación', async () => {
+    const user = userEvent.setup()
+    renderSheet()
+
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+
+    await waitFor(() => expect(vehicleApi.createVehicle).toHaveBeenCalledTimes(1))
+    expect(keyOfCall(0)).toMatch(UUID)
+  })
+
+  it('reintentar tras un error reenvía la MISMA clave, aunque cambie la patente', async () => {
+    vehicleApi.createVehicle.mockRejectedValueOnce(new ApiError('Error al crear el vehículo', null))
+    const user = userEvent.setup()
+    renderSheet()
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledTimes(1))
+
+    await user.clear(plateInput())
+    await user.type(plateInput(), 'WXYZ34')
+    await user.click(submitButton('Registrar vehículo'))
+    await waitFor(() => expect(vehicleApi.createVehicle).toHaveBeenCalledTimes(2))
+
+    expect(keyOfCall(0)).toMatch(UUID)
+    expect(keyOfCall(1)).toBe(keyOfCall(0))
+  })
+
+  it('cerrar y abrir otro formulario usa una clave nueva', async () => {
+    vehicleApi.createVehicle.mockRejectedValueOnce(new ApiError('Error al crear el vehículo', null))
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    const onSaved = vi.fn()
+    const { rerender } = renderWithProviders(<VehicleFormSheet target={CREATE} onClose={onClose} onSaved={onSaved} />)
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledTimes(1))
+
+    const reopened: VehicleFormTarget = { mode: 'create' }
+    rerender(<VehicleFormSheet target={reopened} onClose={onClose} onSaved={onSaved} />)
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+    await waitFor(() => expect(vehicleApi.createVehicle).toHaveBeenCalledTimes(2))
+
+    expect(keyOfCall(1)).toMatch(UUID)
+    expect(keyOfCall(1)).not.toBe(keyOfCall(0))
+  })
+
+  it('cerrar (target null) y reabrir con la MISMA constante de creación usa una clave nueva', async () => {
+    vehicleApi.createVehicle.mockRejectedValueOnce(new ApiError('Error al crear el vehículo', null))
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    const onSaved = vi.fn()
+    const { rerender } = renderWithProviders(<VehicleFormSheet target={CREATE} onClose={onClose} onSaved={onSaved} />)
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledTimes(1))
+
+    rerender(<VehicleFormSheet target={null} onClose={onClose} onSaved={onSaved} />)
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    rerender(<VehicleFormSheet target={CREATE} onClose={onClose} onSaved={onSaved} />)
+    await user.type(await screen.findByRole('textbox', { name: /patente/i }), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+    await waitFor(() => expect(vehicleApi.createVehicle).toHaveBeenCalledTimes(2))
+
+    expect(keyOfCall(1)).toMatch(UUID)
+    expect(keyOfCall(1)).not.toBe(keyOfCall(0))
+  })
+})
+
+describe('VehicleFormSheet: resultado incierto al crear', () => {
+  async function failWith(error: Error) {
+    vehicleApi.createVehicle.mockRejectedValueOnce(error)
+    const user = userEvent.setup()
+    const view = renderSheet()
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+    return view
+  }
+
+  it.each([
+    ['sin respuesta (red, timeout)', new ApiError('Error al crear el vehículo', null, null, null, true)],
+    ['502', new ApiError('Error al crear el vehículo', 502)],
+    ['504', new ApiError('Error al crear el vehículo', 504)],
+  ])('%s: avisa que no pudimos confirmar si se guardó y refresca la lista', async (_label, error) => {
+    vehicleApi.createVehicle.mockRejectedValueOnce(error)
+    const user = userEvent.setup()
+    const { onSaved, queryClient } = renderSheet()
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE))
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['vehicles'] }))
+    expect(onSaved).not.toHaveBeenCalled()
+    expect(screen.queryByText(/Ya está registrada/)).not.toBeInTheDocument()
+  })
+
+  it('un error local sin estado (no viene de la red) muestra su mensaje, no "No pudimos confirmar"', async () => {
+    await failWith(new ApiError('Respuesta con formato inesperado', null))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('Respuesta con formato inesperado'))
+    expect(toastMock.error).not.toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE)
+  })
+
+  it('un 422 (la clave ya se usó con otros datos) muestra el mensaje del servidor, mantiene la clave y refresca la lista', async () => {
+    const message = 'Ya se guardó un registro con los datos del primer intento. Revisa tu lista y edítalo desde ahí.'
+    vehicleApi.createVehicle.mockRejectedValueOnce(new ApiError(message, 422))
+    const user = userEvent.setup()
+    const { queryClient } = renderSheet()
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+    await user.type(plateInput(), 'ABCD12')
+    await user.click(submitButton('Registrar vehículo'))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(message))
+    expect(toastMock.error).not.toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE)
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['vehicles'] }))
+
+    vehicleApi.createVehicle.mockRejectedValueOnce(new ApiError(message, 422))
+    await user.click(submitButton('Registrar vehículo'))
+    await waitFor(() => expect(vehicleApi.createVehicle).toHaveBeenCalledTimes(2))
+    expect(vehicleApi.createVehicle.mock.calls[1]?.[1]).toBe(vehicleApi.createVehicle.mock.calls[0]?.[1])
+  })
+
+  it('un 400 con mensaje del servidor se muestra tal cual', async () => {
+    await failWith(new ApiError('Revisa los datos: tipo de vehículo o nivel de acceso no válido', 400))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('Revisa los datos: tipo de vehículo o nivel de acceso no válido'))
+    expect(toastMock.error).not.toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE)
+  })
+
+  it.each([IDEMPOTENCY_RECORD_DELETED_MESSAGE, IDEMPOTENCY_EXPIRED_MESSAGE])(
+    'un 409 de idempotencia ("%s") muestra el mensaje del servidor, refresca la lista y no es patente duplicada',
+    async (message) => {
+      vehicleApi.createVehicle.mockRejectedValueOnce(new ApiError(message, 409))
+      const user = userEvent.setup()
+      const { queryClient } = renderSheet()
+      const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+      await user.type(plateInput(), 'ABCD12')
+      await user.click(submitButton('Registrar vehículo'))
+
+      await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(message))
+      await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['vehicles'] }))
+      expect(screen.queryByText(/Ya está registrada/)).not.toBeInTheDocument()
+      expect(toastMock.error).not.toHaveBeenCalledWith(UNCERTAIN_SAVE_MESSAGE)
+    },
+  )
+
+  it('un 409 sigue siendo patente duplicada, no resultado incierto', async () => {
+    await failWith(new ApiError('dup', 409))
+
+    expect(await screen.findByText(/Ya está registrada/)).toBeInTheDocument()
+    expect(toastMock.error).not.toHaveBeenCalled()
   })
 })

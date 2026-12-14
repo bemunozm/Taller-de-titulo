@@ -15,6 +15,7 @@ import { BRAND_BUTTON_FIT, SECONDARY_BUTTON } from '@/components/visits/visitBut
 import { fieldA11y, fieldClasses } from '@/components/visits/visitFieldUtils'
 import { CONDOMINIUM_REQUIRED_MESSAGE, scopeCreatePayload } from '@/helpers/condominium'
 import { getApiErrorStatus } from '@/helpers/httpErrors'
+import { isOutcomeUncertain, UNCERTAIN_SAVE_MESSAGE } from '@/helpers/uncertainOutcome'
 import {
   ACCESS_LEVEL_OPTIONS,
   PLATE_LOCKED_HINT,
@@ -29,6 +30,9 @@ import {
 import { getAccessChoiceSentence, getUnownedResidentWarning } from '@/helpers/vehicleGate'
 import { normalizePlate } from '@/helpers/visitsView'
 import { useCondominiumScope } from '@/hooks/useCondominiumScope'
+import { isIdempotencyConflict } from '@/helpers/idempotency'
+import { useFormSession } from '@/hooks/useFormSession'
+import { useIdempotencyKey } from '@/hooks/useIdempotencyKey'
 import { usePermissions } from '@/hooks/usePermissions'
 import { formatUserOptionLabel, useUserOptions, withAssignedUser } from '@/hooks/useUserOptions'
 import { VEHICLES_KEY } from '@/hooks/useVehicleList'
@@ -84,11 +88,8 @@ const CHOICE_ICONS: Record<'residente' | 'visitante' | 'servicio', ComponentType
  * frase que explica qué hará el portón.
  */
 export function VehicleFormSheet({ target, onClose, onSaved, onViewExisting, successFeedback = 'toast' }: VehicleFormSheetProps) {
-  // El último destino se conserva mientras la hoja se cierra; cada apertura monta un formulario nuevo.
-  const [shown, setShown] = useState<{ target: VehicleFormTarget; key: number } | null>(null)
-  if (target && target !== shown?.target) {
-    setShown({ target, key: (shown?.key ?? 0) + 1 })
-  }
+  // El último destino se conserva mientras la hoja se cierra; cada apertura (aunque sea con el mismo objeto) monta un formulario nuevo.
+  const shown = useFormSession(target)
 
   // Mientras se guarda no se cierra (Esc, clic afuera, arrastre o botones): la respuesta llegaría a una hoja cerrada.
   const savingRef = useRef(false)
@@ -225,14 +226,30 @@ function VehicleFormBody({ target, savingRef, onSavingChange, onClose, onSaved, 
   const upgradeLocked = accessOptions.some((option) => option.disabled)
   const ChoiceIcon = accessLevel ? CHOICE_ICONS[accessLevel] : BellIcon
 
+  // Una clave por apertura del formulario (cada apertura monta este cuerpo de nuevo): reintentar tras un error la reenvía
+  // igual y el servidor devuelve el vehículo ya creado en vez de duplicarlo. Solo rota al crear con éxito.
+  const idempotencyKey = useIdempotencyKey()
+
   const mutation = useMutation({
     mutationFn: (input: SaveInput) =>
-      input.mode === 'edit' ? updateVehicle({ id: input.id, formData: input.payload }) : createVehicle(input.payload),
+      input.mode === 'edit'
+        ? updateVehicle({ id: input.id, formData: input.payload })
+        : createVehicle(input.payload, idempotencyKey.current()),
     onSuccess: (vehicle) => {
+      if (!isEditing) idempotencyKey.rotate()
       if (successFeedback === 'toast') toast.success(isEditing ? 'Cambios guardados' : 'Vehículo registrado')
       onSaved(vehicle, mode)
     },
     onError: (error: Error, input) => {
+      if (input.mode === 'create' && isOutcomeUncertain(error)) {
+        toast.error(UNCERTAIN_SAVE_MESSAGE)
+        return
+      }
+      if (input.mode === 'create' && isIdempotencyConflict(error)) {
+        // La creación ya se procesó: la lista se refresca en onSettled y el mensaje del servidor explica qué pasó.
+        toast.error(error.message)
+        return
+      }
       const status = getApiErrorStatus(error)
       if (status === 409) {
         // El error queda en el campo, con el enlace al vehículo que ya la tiene (si quien mira puede verlo).
