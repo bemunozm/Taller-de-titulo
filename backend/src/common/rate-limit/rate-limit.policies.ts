@@ -175,6 +175,10 @@ export interface RateLimitPolicy {
  *    servicio). Es el UNICO camino por el que un vector sale del backend: 30 por
  *    minuto cubre el sondeo del worker (que manda `version` y recibe `unchanged`)
  *    y frena un uso como servicio de consulta.
+ *  - `feedback-send`: "Enviar comentarios" (`POST /feedback`, por usuario). Cada
+ *    comentario sale por correo al equipo de la plataforma: 5 por hora por
+ *    usuario. El mecanismo cuenta por ruta Y por quién llama (un solo contador),
+ *    así que NO hay un tope adicional por condominio.
  */
 export const RATE_LIMIT_POLICIES = {
   'concierge-session-start': { limit: 6, ttl: MINUTE_MS },
@@ -223,6 +227,7 @@ export const RATE_LIMIT_POLICIES = {
   'biometrics-review-people': { limit: 60, ttl: MINUTE_MS },
   'biometrics-review-proposal': { limit: 120, ttl: MINUTE_MS },
   'face-gallery-read': { limit: 30, ttl: MINUTE_MS },
+  'feedback-send': { limit: 5, ttl: 60 * MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

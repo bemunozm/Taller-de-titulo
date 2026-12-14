@@ -98,27 +98,16 @@ describe('MoreView', () => {
     expect(screen.getByRole('region', { name: 'Cuenta' })).toBeInTheDocument()
   })
 
-  it('la cuenta tiene tema, perfil, comentarios y política de privacidad', () => {
+  it('la cuenta solo tiene Mi perfil y cerrar sesión: tema, comentarios y política viven en la hoja del avatar', () => {
     signIn('Ana Pérez', 'Residente', ['visits.read'])
     renderMore()
 
     const account = screen.getByRole('region', { name: 'Cuenta' })
-    expect(account).toHaveTextContent('Tema')
-    expect(screen.getByRole('group', { name: 'Tema' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Mi perfil' })).toHaveAttribute('href', '/my-profile')
-    expect(screen.getByRole('link', { name: 'Enviar comentarios' })).toHaveAttribute('href', '/share-feedback')
-    expect(screen.getByRole('link', { name: 'Política de privacidad' })).toHaveAttribute('href', '/privacy-policy')
-  })
-
-  it('cambiar el tema desde Más lo aplica', async () => {
-    signIn('Ana Pérez', 'Residente', ['visits.read'])
-    const user = userEvent.setup()
-    renderMore()
-
-    await user.click(screen.getByRole('button', { name: 'Oscuro' }))
-
-    expect(screen.getByRole('button', { name: 'Oscuro' })).toHaveAttribute('aria-pressed', 'true')
-    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    expect(account).not.toHaveTextContent('Tema')
+    expect(screen.queryByRole('radiogroup', { name: 'Tema' })).toBeNull()
+    expect(screen.queryByRole('link', { name: 'Enviar comentarios' })).toBeNull()
+    expect(screen.queryByRole('link', { name: 'Política de privacidad' })).toBeNull()
   })
 
   it('cerrar sesión cierra, avisa y lleva al login', async () => {

@@ -1,11 +1,14 @@
-import { applyDecorators, UseGuards } from '@nestjs/common';
+import { applyDecorators, SetMetadata, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import {
   DEFAULT_THROTTLER_NAME,
   RATE_LIMIT_POLICIES,
   type RateLimitPolicyName,
 } from './rate-limit.policies';
-import { VigiliaThrottlerGuard } from './vigilia-throttler.guard';
+import {
+  RATE_LIMIT_MESSAGE_KEY,
+  VigiliaThrottlerGuard,
+} from './vigilia-throttler.guard';
 
 /**
  * Aplica una política de `RATE_LIMIT_POLICIES` a un handler (Fase 4 · P4.B,
@@ -20,10 +23,15 @@ import { VigiliaThrottlerGuard } from './vigilia-throttler.guard';
  */
 export function RateLimit(
   policy: RateLimitPolicyName,
+  options: { message?: string } = {},
 ): MethodDecorator & ClassDecorator {
   const { limit, ttl } = RATE_LIMIT_POLICIES[policy];
   return applyDecorators(
     UseGuards(VigiliaThrottlerGuard),
     Throttle({ [DEFAULT_THROTTLER_NAME]: { limit, ttl } }),
+    // Mensaje propio del 429 (p. ej. en español); sin él, el del throttler.
+    ...(options.message !== undefined
+      ? [SetMetadata(RATE_LIMIT_MESSAGE_KEY, options.message)]
+      : []),
   );
 }

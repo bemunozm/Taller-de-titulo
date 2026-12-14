@@ -1,7 +1,7 @@
 import { Logger } from '@nestjs/common';
 import * as nodemailer from 'nodemailer';
 import type SMTPPool from 'nodemailer/lib/smtp-pool';
-import { parseMailFrom } from '../config/env.validation';
+import { isPlainMailAddress, parseMailFrom } from '../config/env.validation';
 import { scrubPiiInText } from '../common/privacy/pii-mask';
 import { errorMessage } from '../common/utils/error-message.util';
 import type { MailKind, MailSender, OutgoingMail } from './mail.types';
@@ -198,6 +198,9 @@ export function createSmtpMailSender(
         html: mail.html,
         text: mail.text,
         headers: { ...AUTOMATED_MAIL_HEADERS },
+        ...(mail.replyTo !== undefined && isPlainMailAddress(mail.replyTo)
+          ? { replyTo: mail.replyTo }
+          : {}),
         ...(mail.attachments ? { attachments: [...mail.attachments] } : {}),
       });
     },

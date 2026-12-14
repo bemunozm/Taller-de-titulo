@@ -77,6 +77,9 @@ services:
       # Sender of every email ("Name <address@domain>"). Required: the backend
       # refuses to start in production without it.
       MAIL_FROM: ${MAIL_FROM:?MAIL_FROM is required}
+      # Optional: where in-app "Send feedback" messages go. Empty or invalid =
+      # the feature is off (the option is hidden in the app).
+      FEEDBACK_EMAIL_TO: ${FEEDBACK_EMAIL_TO:-}
       # Cloudflare R2 (private bucket): ALL images the system generates
       # (evidence photos, profile pictures). Required: the backend does not start
       # without them (see contracts/media-storage.json).

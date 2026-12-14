@@ -3,7 +3,6 @@ import clsx from 'clsx'
 import { LockOpenIcon } from '@heroicons/react/24/outline'
 import { NotificationBell } from '@/components/NotificationBell'
 import { Button } from '@/components/ui/Button'
-import { ThemeToggleButton } from '@/components/ui/ThemeSelector'
 import { useAuth } from '@/hooks/useAuth'
 import { usePermissions } from '@/hooks/usePermissions'
 import { MANUAL_OPEN_PERMISSION } from '@/helpers/accessRequirement'
@@ -16,7 +15,7 @@ interface DesktopTopBarProps {
   onOpenAccess: () => void
 }
 
-/** Barra superior de escritorio (desde `lg`): logo, secciones, Abrir, tema, notificaciones y cuenta. */
+/** Barra superior de escritorio (desde `lg`): logo, secciones, Abrir, notificaciones y cuenta. */
 export function DesktopTopBar({ onOpenAccess }: DesktopTopBarProps) {
   const { data: user } = useAuth()
   const { hasPermission } = usePermissions()
@@ -62,7 +61,6 @@ export function DesktopTopBar({ onOpenAccess }: DesktopTopBarProps) {
               Abrir
             </Button>
           )}
-          <ThemeToggleButton />
           <NotificationBell />
           <UserMenu extraItems={secondary} />
         </div>

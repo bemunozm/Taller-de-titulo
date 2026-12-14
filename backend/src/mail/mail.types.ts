@@ -27,7 +27,8 @@ export type MailKind =
   | 'household-request-not-approved'
   | 'face-consent-granted'
   | 'face-consent-revoked'
-  | 'visitor-qr';
+  | 'visitor-qr'
+  | 'feedback';
 
 /** Adjunto en línea (`cid:`), p. ej. el QR de la visita. */
 export interface MailAttachment {
@@ -51,6 +52,12 @@ export interface RenderedEmail {
 /** Un correo listo para el transporte (`RenderedEmail` + destinatario). */
 export interface OutgoingMail extends RenderedEmail {
   to: string;
+  /**
+   * Dirección a la que responde quien conteste el correo (opcional). Debe ser
+   * una dirección simple (`usuario@dominio.ext`): `mail-sender.ts` la valida y,
+   * si no lo es, NO pone el encabezado (el correo sale igual).
+   */
+  replyTo?: string;
 }
 
 /** Quien envía de verdad. Lanza si el envío falla. */

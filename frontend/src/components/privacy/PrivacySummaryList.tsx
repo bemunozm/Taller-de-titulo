@@ -36,7 +36,7 @@ const PRIVACY_SUMMARY_ITEMS: ReadonlyArray<PrivacySummaryItem> = [
   {
     icon: KeyIcon,
     title: 'Tus derechos',
-    body: 'Puedes pedir ver, corregir o borrar tus datos, y descargarlos, cuando quieras desde Mi perfil, en “Privacidad y mis datos”.',
+    body: 'En Mi perfil, en “Privacidad y mis datos”, puedes descargar tus datos y escribir a la administración para pedir verlos, corregirlos o borrarlos.',
   },
 ]
 

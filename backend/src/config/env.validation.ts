@@ -144,6 +144,8 @@ const trustProxy = z
 export const DEFAULT_MAIL_FROM = 'Vigilia <no-reply@vigilia.local>';
 const MAIL_FROM_MAX_LENGTH = 200;
 const MAIL_ADDRESS_PATTERN = /^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/;
+/** Caracteres de control (\p{Cc}, incluido NEL) y separadores de línea y de párrafo. */
+const MAIL_CONTROL_CHARACTERS = /[\p{Cc}\u0085\u2028\u2029]/u;
 const MAIL_NAMED_ADDRESS_PATTERN =
   /^([^<>"\r\n@]{1,100}?)\s*<([^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+)>$/;
 
@@ -183,6 +185,32 @@ export function parseMailFrom(raw: string | undefined): string {
     throw new Error(`MAIL_FROM: ${issue}`);
   }
   return value;
+}
+
+/**
+ * ¿Es una dirección de correo simple (`usuario@dominio.ext`, sin nombre, sin
+ * espacios, comillas ni saltos de línea) de hasta 254 caracteres? La usan el
+ * Reply-To del remitente SMTP y `FEEDBACK_EMAIL_TO`: nada que se pueda colar en
+ * un encabezado.
+ */
+export function isPlainMailAddress(value: string): boolean {
+  // El chequeo de largo DEBE ir antes de cualquier regex: acota el trabajo del patrón.
+  return (
+    value.length <= 254 &&
+    !MAIL_CONTROL_CHARACTERS.test(value) &&
+    MAIL_ADDRESS_PATTERN.test(value)
+  );
+}
+
+/**
+ * FEEDBACK_EMAIL_TO: dirección que recibe los comentarios de "Enviar
+ * comentarios". Opcional y TOLERANTE: vacía o inválida -> `null` (la función
+ * queda apagada y la opción no aparece), sin tumbar el arranque. Por eso el
+ * esquema acepta cualquier texto y la validez se decide acá, al usarla.
+ */
+export function parseFeedbackEmailTo(raw: string | undefined): string | null {
+  const value = raw?.trim() ?? '';
+  return value !== '' && isPlainMailAddress(value) ? value : null;
 }
 
 /**
@@ -941,6 +969,8 @@ const envFieldsSchema = z.object({
 
   // Correo: remitente (obligatorio en producción) y vigencia del enlace de activación.
   MAIL_FROM: optionalNonBlank(mailFrom),
+  // Destino de "Enviar comentarios" (opcional; vacío o inválido = función apagada).
+  FEEDBACK_EMAIL_TO: optionalNonBlank(z.string().trim()),
   ACTIVATION_LINK_TTL_HOURS: optionalNonBlank(
     integerDuration(
       MAX_ACTIVATION_LINK_TTL_HOURS,
@@ -1368,6 +1398,15 @@ export function envWarnings(env: ValidatedEnv): string[] {
   ];
 }
 
+/** Aviso (sin el valor) cuando `FEEDBACK_EMAIL_TO` tiene texto pero no es una dirección usable. */
+export const FEEDBACK_EMAIL_TO_INVALID_WARNING =
+  'FEEDBACK_EMAIL_TO no es una dirección válida; el envío de comentarios queda desactivado.';
+
+/** ¿Hay un valor en `FEEDBACK_EMAIL_TO` que no sirve? (vacío o ausente no cuenta). */
+export function feedbackEmailToIsInvalid(raw: string | undefined): boolean {
+  return (raw?.trim() ?? '') !== '' && parseFeedbackEmailTo(raw) === null;
+}
+
 const envLogger = new Logger('EnvValidation');
 
 /**
@@ -1391,6 +1430,9 @@ export function validateEnv(
   }
   for (const warning of envWarnings(result.data)) {
     envLogger.warn(warning);
+  }
+  if (feedbackEmailToIsInvalid(result.data.FEEDBACK_EMAIL_TO)) {
+    envLogger.warn(FEEDBACK_EMAIL_TO_INVALID_WARNING);
   }
   return config;
 }

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Outlet } from 'react-router-dom'
 import { PolicyNoticeBar } from '@/components/auth/PolicyNoticeBar'
+import { FeedbackProvider } from '@/components/feedback/FeedbackProvider'
 import { usePermissions } from '@/hooks/usePermissions'
 import { MANUAL_OPEN_PERMISSION } from '@/helpers/accessRequirement'
 import { DesktopTopBar } from './DesktopTopBar'
@@ -19,6 +20,7 @@ export function AppShell() {
   const { hasPermission } = usePermissions()
 
   return (
+    <FeedbackProvider>
     <div className="relative flex min-h-svh w-full flex-col bg-bg text-fg">
         <DesktopTopBar onOpenAccess={() => setAccessOpen(true)} />
         <MobileHeader />
@@ -36,5 +38,6 @@ export function AppShell() {
           <OpenAccessSheet open={accessOpen} onClose={() => setAccessOpen(false)} />
         )}
     </div>
+    </FeedbackProvider>
   )
 }

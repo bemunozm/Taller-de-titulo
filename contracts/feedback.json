@@ -1,0 +1,88 @@
+{
+  "description": "Enviar comentarios: un usuario con sesion le escribe al equipo de la plataforma y el comentario sale POR CORREO (no se guarda en la base de datos ni en el log). Contrato compartido por el backend y el frontend; cada lado lo prueba contra este archivo. Modulo backend/src/feedback (feedback.controller.ts, feedback.service.ts, dto/create-feedback.dto.ts) y plantilla backend/src/mail/templates/feedback-email.ts; operacion en docs/modulos/correos.md. Las rutas cuelgan del prefijo global /api/v1.",
+  "constants": {
+    "envVar": "FEEDBACK_EMAIL_TO",
+    "envVarRules": "OPCIONAL. Una direccion de correo simple (usuario@dominio.ext, sin nombre, sin espacios, hasta 254 caracteres) o vacia. Vacia, ausente o invalida = la funcion esta APAGADA (GET availability responde enabled=false y POST responde 503); un valor invalido NO impide que el backend arranque. Necesita SMTP configurado (SMTP_HOST...): sin el, el envio falla con 502.",
+    "categories": ["problem", "idea", "other"],
+    "categoryLabels": {
+      "problem": "Algo no funciona",
+      "idea": "Una idea",
+      "other": "Otro"
+    },
+    "limits": {
+      "messageMin": 1,
+      "messageMax": 2000,
+      "messageNote": "Se cuenta DESPUES de sanear el texto (ver sanitization).",
+      "contextPathMax": 200,
+      "contextViewportMax": 20,
+      "contextUserAgentMax": 300,
+      "contextAppVersionMax": 40
+    },
+    "sanitization": "El servidor sanea el mensaje y cada dato del contexto ANTES de validar el largo: recorta los bordes, normaliza los saltos de linea a \\n (CRLF, CR, NEL, separadores de linea y de parrafo), quita caracteres de control (menos \\n en el mensaje; la tabulacion pasa a espacio) y de formato Unicode (bidi, ancho cero, marca de orden de bytes, etiquetas), deja a lo mas una linea en blanco seguida y NFC. Los datos del contexto quedan en UNA linea y, si quedan vacios, se ignoran. El frontend no necesita sanear, pero debe contar el largo del mensaje recortado y mostrar el limite (2000).",
+    "rateLimit": {
+      "perUser": "5 por hora por persona (politica `feedback-send`). El 6.o responde 429.",
+      "total": "Ademas, un tope total por hora para todo el sistema (todas las personas y condominios). Al alcanzarlo, POST responde 429 con el mismo mensaje. Solo cuenta cuando de verdad se intenta enviar (cuerpo valido y funcion encendida).",
+      "perCondominium": "NO hay tope por condominio: el mecanismo de limite de tasa del proyecto cuenta por ruta y por quien llama (un solo contador), no admite un segundo contador por condominio."
+    },
+    "frontendRules": [
+      "Pedir GET /feedback/availability una vez (con sesion). Si enabled es false la opcion 'Enviar comentarios' NO se muestra.",
+      "Aunque la opcion se muestre, POST puede responder 503 (la funcion se apago despues): mostrar el mensaje del cuerpo.",
+      "Mostrar el mensaje del cuerpo en 429, 502 y 503 (vienen en espanol). En 400 el cuerpo trae `message: string[]` (ver errors.400).",
+      "No reintentar solo ante 502/503: dejar que la persona vuelva a enviar (el texto sigue en el formulario).",
+      "No enviar nada que identifique a la persona en el cuerpo: quien envia sale SIEMPRE de la sesion."
+    ]
+  },
+  "messages": {
+    "unavailable": "El envío de comentarios no está disponible.",
+    "sendFailed": "No pudimos enviar tu comentario. Inténtalo de nuevo en unos minutos.",
+    "tooManyRequests": "Enviaste varios comentarios seguidos. Inténtalo de nuevo más tarde."
+  },
+  "endpoints": {
+    "availability": {
+      "endpoint": "GET /feedback/availability",
+      "auth": "sesion humana (cookie); cualquier usuario autenticado, sin permisos; no acepta API keys",
+      "status": 200,
+      "response": { "enabled": "boolean: true si FEEDBACK_EMAIL_TO es una direccion valida. Un valor invalido de la variable apaga la funcion sin impedir el arranque del servidor." },
+      "errors": { "401": "sin sesion" }
+    },
+    "send": {
+      "endpoint": "POST /feedback",
+      "auth": "sesion humana (cookie); cualquier usuario autenticado, sin permisos; no acepta API keys",
+      "rateLimit": "5 por hora por persona (politica `feedback-send`) y un tope total por hora para todo el sistema (constants.rateLimit)",
+      "status": 202,
+      "body": {
+        "category": "'problem' | 'idea' | 'other' (obligatorio)",
+        "message": "string, 1 a 2000 caracteres tras recortar y sanear (obligatorio)",
+        "context": {
+          "path": "string opcional, maximo 200, debe empezar con '/' (pantalla donde estaba la persona, p. ej. '/cameras')",
+          "viewport": "string opcional, maximo 20 (p. ej. '390x844')",
+          "userAgent": "string opcional, maximo 300",
+          "appVersion": "string opcional, maximo 40"
+        }
+      },
+      "bodyRules": "`context` es opcional y todos sus campos tambien. Campos desconocidos (en el cuerpo o en `context`) -> 400 (forbidNonWhitelisted): NO mandar correo, usuario, nombre ni condominio, el servidor los toma de la sesion.",
+      "response": { "received": true },
+      "errors": {
+        "400": "validacion ({ statusCode: 400, message: string[], error: 'Bad Request' }), mensajes en espanol. Los de `context` vienen con el prefijo 'context.' (p. ej. 'context.La pantalla debe empezar con \"/\"'). Mensajes: 'Escribe tu comentario' | 'El comentario no puede superar los 2000 caracteres' | 'El comentario debe ser un texto' | 'El tipo de comentario debe ser \"problem\", \"idea\" u \"other\"' | 'La pantalla debe empezar con \"/\"' | 'La pantalla no puede superar los 200 caracteres' | 'El tamaño de ventana no puede superar los 20 caracteres' | 'El navegador no puede superar los 300 caracteres' | 'La versión de la app no puede superar los 40 caracteres' | 'El contexto debe ser un objeto' | 'property <campo> should not exist'.",
+        "401": "sin sesion",
+        "429": "{ statusCode: 429, message: messages.tooManyRequests } (limite por persona o tope total por hora; el mensaje es el mismo)",
+        "502": "{ statusCode: 502, message: messages.sendFailed, error: 'Bad Gateway' } si el correo no sale (SMTP caido, rechazado o sin configurar)",
+        "503": "{ statusCode: 503, message: messages.unavailable, error: 'Service Unavailable' } si la funcion esta apagada (FEEDBACK_EMAIL_TO vacia o invalida). La validacion (400) corre antes que esta comprobacion."
+      },
+      "sideEffects": [
+        "Un correo al equipo (FEEDBACK_EMAIL_TO) con la plantilla unica del modulo de correo (HTML + texto plano).",
+        "NO se guarda el comentario (ni en la base de datos ni en el log)."
+      ],
+      "email": {
+        "to": "FEEDBACK_EMAIL_TO",
+        "from": "MAIL_FROM (el remitente del sistema; no se suplanta a la persona)",
+        "replyTo": "el correo de la cuenta de quien envia: al responder, la respuesta llega a la persona. Solo se pone si es una direccion simple valida (sin nombre, sin saltos de linea ni comas); si no, el correo sale sin Reply-To.",
+        "subject": "'Comentario de Vigilia: Algo no funciona' | 'Comentario de Vigilia: Una idea' | 'Comentario de Vigilia: Otro'. Fijo por tipo: NUNCA lleva texto de la persona.",
+        "body": "Tipo; Texto escrito por la persona, rotulado como no verificado (HTML escapado, saltos de linea preservados, enlaces neutralizados); Enviado por (nombre y correo); Roles (nombres de sus roles, separados por coma); Condominio y su id; Fecha y hora (hora de Chile); Contexto tecnico (solo si vino).",
+        "kind": "'feedback' (lo unico que registra el log del modulo de correo, con el resultado)"
+      },
+      "log": "Solo 'Comentario enviado (tipo: <categoria>)' o 'Comentario no enviado (tipo: <categoria>)'. Nunca el texto, la direccion de destino ni la de la persona. El modulo de correo registra ademas 'Correo \"feedback\" enviado' o, si falla, el codigo de fallo (CONNECTION, TLS, AUTH, REJECTED...) con el motivo pasado por el filtro de datos personales (direcciones enmascaradas).",
+      "audit": "NO se audita: la accion `FEEDBACK_SENT` exigiria agregar un valor al tipo enum de Postgres de `audit_logs.action` (migracion), que queda fuera de este contrato."
+    }
+  }
+}

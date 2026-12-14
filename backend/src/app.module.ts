@@ -45,6 +45,7 @@ import { PrivacyModule } from './privacy/privacy.module';
 import { BiometricsModule } from './biometrics/biometrics.module';
 import { StorageModule } from './storage/storage.module';
 import { MediaBackfillModule } from './media-backfill/media-backfill.module';
+import { FeedbackModule } from './feedback/feedback.module';
 
 @Module({
   imports: [
@@ -119,6 +120,8 @@ import { MediaBackfillModule } from './media-backfill/media-backfill.module';
     PrivacyModule,
     // Consentimiento biométrico y enrolamiento del rostro del residente.
     BiometricsModule,
+    // "Enviar comentarios": correo al equipo (contracts/feedback.json).
+    FeedbackModule,
     // Cloudflare R2: TODAS las imágenes del sistema (contracts/media-storage.json).
     StorageModule,
     // Traspaso temporal de las imágenes legacy (BD/Cloudinary) a R2; se elimina con las columnas legacy.

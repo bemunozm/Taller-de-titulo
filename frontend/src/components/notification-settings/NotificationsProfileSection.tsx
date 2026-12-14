@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 import { BellIcon, ChevronRightIcon, DevicePhoneMobileIcon } from '@heroicons/react/24/outline'
+import { SectionHeader } from '@/components/profile/ProfileParts'
 import { DEVICES_ROUTE, PREFERENCES_ROUTE } from '@/helpers/notificationSettingsRoutes'
 
 const ENTRIES = [
@@ -20,11 +21,8 @@ const ENTRIES = [
 /** Entrada a los avisos desde "Mi perfil": reemplaza la antigua maqueta de preferencias. */
 export function NotificationsProfileSection() {
   return (
-    <div className="space-y-6">
-      <div>
-        <h3 className="text-lg font-semibold text-fg">Avisos</h3>
-        <p className="text-sm text-fg-muted">Elige qué te avisamos y dónde lo recibes.</p>
-      </div>
+    <div className="flex flex-col gap-6">
+      <SectionHeader title="Avisos" lead="Elige qué te avisamos y dónde lo recibes." />
       <ul className="divide-y divide-hairline overflow-hidden rounded-2xl border border-hairline">
         {ENTRIES.map((entry) => {
           const Icon = entry.icon
