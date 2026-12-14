@@ -41,4 +41,11 @@ describe('DesktopTopBar', () => {
     const active = within(nav).getAllByRole('link').filter((link) => link.getAttribute('aria-current') === 'page')
     expect(active.map((link) => link.textContent)).toEqual(['Inicio'])
   })
+
+  it('la barra ya no tiene botón de tema: el tema vive en el menú de la cuenta', () => {
+    renderBar('/dashboard')
+
+    expect(screen.queryByRole('button', { name: /Cambiar a tema/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Menú de la cuenta' })).toBeInTheDocument()
+  })
 })

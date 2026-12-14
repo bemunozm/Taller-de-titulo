@@ -149,10 +149,8 @@ export async function updateCurrentUserPassword(formData: { current_password: st
         const { data } = await api.post<string>(url, formData)
         return data
     } catch (error) {
-        if(isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al actualizar la contraseña')
+        // 429 (contador de contraseñas incorrectas): conserva el mensaje del servidor y `retryAfterSeconds`.
+        throw toApiError(error, 'Error al actualizar la contraseña', {}, { keepRateLimitMessage: true })
     }
 }
 

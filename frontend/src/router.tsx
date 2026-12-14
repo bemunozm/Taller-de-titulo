@@ -36,14 +36,13 @@ import { FACE_REVIEW_PATH, FACE_REVIEW_PERMISSION } from "@/helpers/faceReviewVi
 import { CamerasSettingsView } from "./views/CamerasSettingsView";
 import { AuditLogsView } from './views/AuditLogsView'
 import { SystemLogsView } from './views/SystemLogsView'
-import ProfileView from "./views/ProfileView";
+import { ProfileView } from "./views/ProfileView";
 import { NotificationSettingsView } from "./views/NotificationSettingsView";
 import { NotificationDevicesView } from "./views/NotificationDevicesView";
 import { PwaRuntime } from "./components/pwa/PwaRuntime";
 import { UnitsView } from "./views/UnitsView";
 import CamerasView from "./views/CamerasView";
 import { PrivacyPolicyView } from "./views/PrivacyPolicyView";
-import ShareFeedbackView from "./views/ShareFeedbackView";
 import { MoreView } from "./views/MoreView";
 import { PRIVACY_POLICY_ROUTE } from "@/helpers/privacyPolicy";
 import { HomeRedirect } from "@/components/auth/HomeRedirect";
@@ -357,15 +356,8 @@ export default function Router() {
             }
           />
 
-          {/* Enviar Comentarios - Accesible para todos */}
-          <Route 
-            path="/share-feedback" 
-            element={
-              <ProtectedRoute>
-                <ShareFeedbackView />
-              </ProtectedRoute>
-            } 
-          />
+          {/* Los comentarios ahora son un panel (menú de la cuenta): el enlace antiguo lleva al inicio. */}
+          <Route path="/share-feedback" element={<Navigate to="/" replace />} />
           
         </Route>
 

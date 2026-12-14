@@ -31,7 +31,7 @@ vi.mock('@/components/shell/AppShell', () => ({
   ),
 }))
 vi.mock('@/views/ResidentDashboardView', () => ({ ResidentDashboardView: () => <p>Inicio del residente</p> }))
-vi.mock('@/views/ProfileView', () => ({ default: () => <p>Mi perfil restringido</p> }))
+vi.mock('@/views/ProfileView', () => ({ ProfileView: () => <p>Mi perfil restringido</p> }))
 vi.mock('@/views/DashboardView', () => ({ DashboardView: () => <p>Panel de administración</p> }))
 vi.mock('@/views/DigitalConciergeView', () => ({ DigitalConciergeView: () => <p>Kiosco</p> }))
 vi.mock('@/views/PrivacyPolicyView', () => ({ PrivacyPolicyView: () => <p>Política pública</p> }))

@@ -1,179 +1,172 @@
-import { useState } from 'react';
-import { useForm } from 'react-hook-form';
-import { zodResolver } from '@hookform/resolvers/zod';
-import { useMutation } from '@tanstack/react-query';
-import { z } from 'zod';
-import { toast } from 'react-toastify';
-import { EyeIcon, EyeSlashIcon, ShieldCheckIcon } from '@heroicons/react/24/outline';
-import { updateCurrentUserPassword } from '@/api/AuthAPI';
-import { Button } from '@/components/ui/Button';
-import { Input } from '@/components/ui/Input';
-import { Field, Label } from '@/components/ui/Fieldset';
+import { CheckIcon, MinusIcon } from '@heroicons/react/16/solid'
+import { CheckCircleIcon, ExclamationCircleIcon } from '@heroicons/react/16/solid'
+import { useMutation } from '@tanstack/react-query'
+import clsx from 'clsx'
+import { useEffect, useId, useState, type FormEvent } from 'react'
+import { updateCurrentUserPassword } from '@/api/AuthAPI'
+import { PasswordField } from '@/components/auth/PasswordField'
+import { Button } from '@/components/ui/Button'
+import { BRAND_BUTTON_FIT } from '@/components/visits/visitButtonStyles'
+import { ApiError } from '@/helpers/httpErrors'
+import { friendlyErrorMessage } from '@/helpers/friendlyError'
+import { SectionHeader } from './ProfileParts'
 
-const changePasswordSchema = z.object({
-  currentPassword: z.string().min(1, 'La contraseña actual es requerida'),
-  newPassword: z.string()
-    .min(8, 'La contraseña debe tener al menos 8 caracteres')
-    .regex(/[A-Z]/, 'Debe contener al menos una mayúscula')
-    .regex(/[a-z]/, 'Debe contener al menos una minúscula')
-    .regex(/[0-9]/, 'Debe contener al menos un número'),
-  confirmPassword: z.string().min(1, 'Confirma tu nueva contraseña'),
-}).refine((data) => data.newPassword === data.confirmPassword, {
-  message: 'Las contraseñas no coinciden',
-  path: ['confirmPassword'],
-});
+const UPDATE_FAILED = 'No pudimos cambiar tu contraseña. Inténtalo de nuevo.'
+/** Tope de un `setTimeout` (2^31 - 1 ms). */
+const MAX_TIMEOUT_MS = 2_147_483_647
 
-type ChangePasswordFormData = z.infer<typeof changePasswordSchema>;
+interface Requirement {
+  label: string
+  isMet: (newPassword: string, confirmation: string) => boolean
+}
 
+/** Las mismas reglas que valida el cambio de contraseña, una por una. */
+const REQUIREMENTS: ReadonlyArray<Requirement> = [
+  { label: 'Al menos 8 caracteres', isMet: (password) => password.length >= 8 },
+  { label: 'Una mayúscula y una minúscula', isMet: (password) => /[A-Z]/.test(password) && /[a-z]/.test(password) },
+  { label: 'Un número', isMet: (password) => /\d/.test(password) },
+  { label: 'Las dos contraseñas coinciden', isMet: (password, confirmation) => password !== '' && password === confirmation },
+]
+
+function RequirementList({ password, confirmation }: { password: string; confirmation: string }) {
+  return (
+    <div className="flex flex-col gap-2">
+      <p id="security-requirements-title" className="text-[13px] font-semibold text-fg">
+        La contraseña nueva debe tener
+      </p>
+      <ul aria-labelledby="security-requirements-title" className="flex flex-col gap-2">
+        {REQUIREMENTS.map((requirement) => {
+          const met = requirement.isMet(password, confirmation)
+          return (
+            <li key={requirement.label} className={clsx('flex items-center gap-2.5 text-sm', met ? 'text-success' : 'text-fg-muted')}>
+              <span
+                aria-hidden="true"
+                className={clsx('flex size-5 shrink-0 items-center justify-center rounded-full', met ? 'bg-success/14' : 'bg-surface-2')}
+              >
+                {met ? <CheckIcon className="size-3.5" /> : <MinusIcon className="size-3.5" />}
+              </span>
+              {requirement.label}
+              <span className="sr-only">{met ? ' (cumplido)' : ' (pendiente)'}</span>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+/** Seguridad: cambiar la contraseña con la actual, con los requisitos marcándose mientras se escribe. */
 export function SecuritySection() {
-  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
-  const [showNewPassword, setShowNewPassword] = useState(false);
-  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const idPrefix = useId()
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+  const [confirmation, setConfirmation] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [done, setDone] = useState(false)
+  // Un 429 con tiempo de espera conocido: el envío se deshabilita hasta que pasa.
+  const [blockedUntil, setBlockedUntil] = useState<number | null>(null)
 
-  const {
-    register,
-    handleSubmit,
-    formState: { errors },
-    reset,
-  } = useForm<ChangePasswordFormData>({
-    resolver: zodResolver(changePasswordSchema),
-  });
+  useEffect(() => {
+    if (blockedUntil === null) return
+    const timer = window.setTimeout(
+      () => {
+        setBlockedUntil(null)
+        setError(null)
+      },
+      Math.min(Math.max(0, blockedUntil - Date.now()), MAX_TIMEOUT_MS),
+    )
+    return () => window.clearTimeout(timer)
+  }, [blockedUntil])
 
   const mutation = useMutation({
     mutationFn: updateCurrentUserPassword,
     onSuccess: () => {
-      toast.success('Contraseña actualizada exitosamente');
-      reset();
+      setCurrent('')
+      setNext('')
+      setConfirmation('')
+      setError(null)
+      setBlockedUntil(null)
+      setDone(true)
     },
-    onError: (error: Error) => {
-      toast.error(error.message || 'Error al actualizar la contraseña');
+    onError: (failure: Error) => {
+      setDone(false)
+      setError(friendlyErrorMessage(failure, UPDATE_FAILED))
+      if (failure instanceof ApiError && failure.status === 429 && failure.retryAfterSeconds !== null) {
+        setBlockedUntil(Date.now() + failure.retryAfterSeconds * 1000)
+      }
     },
-  });
+  })
 
-  const onSubmit = (data: ChangePasswordFormData) => {
-    mutation.mutate({
-      current_password: data.currentPassword,
-      password: data.newPassword,
-    });
-  };
+  const allMet = REQUIREMENTS.every((requirement) => requirement.isMet(next, confirmation))
+  const canSubmit = current !== '' && allMet && blockedUntil === null && !mutation.isPending
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    if (!canSubmit) return
+    setError(null)
+    setDone(false)
+    mutation.mutate({ current_password: current, password: next })
+  }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h3 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-          Seguridad de la Cuenta
-        </h3>
-        <p className="text-sm text-zinc-600 dark:text-zinc-400">
-          Cambia tu contraseña para mantener tu cuenta segura
-        </p>
-      </div>
+    <div className="flex flex-col gap-6">
+      <SectionHeader title="Seguridad" lead="Cambia la contraseña con la que entras a Vigilia." />
 
-      {/* Security Tips */}
-      <div className="bg-sky-50 dark:bg-sky-900/20 border border-sky-200 dark:border-sky-800 rounded-lg p-4">
-        <div className="flex gap-3">
-          <ShieldCheckIcon className="w-5 h-5 text-sky-600 dark:text-sky-400 flex-shrink-0 mt-0.5" />
-          <div>
-            <h4 className="text-sm font-semibold text-sky-900 dark:text-sky-100 mb-2">
-              Consejos de Seguridad
-            </h4>
-            <ul className="text-sm text-sky-800 dark:text-sky-200 space-y-1 list-disc list-inside">
-              <li>Usa al menos 8 caracteres</li>
-              <li>Combina mayúsculas, minúsculas y números</li>
-              <li>No reutilices contraseñas de otras cuentas</li>
-              <li>Cambia tu contraseña periódicamente</li>
-            </ul>
+      <form onSubmit={submit} noValidate aria-label="Cambiar contraseña" className="flex flex-col gap-5 border-t border-hairline pt-6">
+        <h3 className="text-base font-semibold text-fg">Cambiar contraseña</h3>
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,320px)]">
+          <div className="flex flex-col gap-4">
+            <PasswordField
+              id={`${idPrefix}-current`}
+              label="Contraseña actual"
+              autoComplete="current-password"
+              value={current}
+              onChange={(event) => setCurrent(event.target.value)}
+              readOnly={mutation.isPending}
+            />
+            <PasswordField
+              id={`${idPrefix}-new`}
+              label="Contraseña nueva"
+              autoComplete="new-password"
+              value={next}
+              onChange={(event) => setNext(event.target.value)}
+              readOnly={mutation.isPending}
+            />
+            <PasswordField
+              id={`${idPrefix}-confirm`}
+              label="Confirma la contraseña nueva"
+              autoComplete="new-password"
+              placeholder="Escríbela otra vez"
+              value={confirmation}
+              onChange={(event) => setConfirmation(event.target.value)}
+              readOnly={mutation.isPending}
+            />
           </div>
+          <RequirementList password={next} confirmation={confirmation} />
         </div>
-      </div>
 
-      <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-        {/* Current Password */}
-        <Field>
-          <Label>Contraseña Actual *</Label>
-          <div className="relative">
-            <Input
-              type={showCurrentPassword ? 'text' : 'password'}
-              {...register('currentPassword')}
-              invalid={!!errors.currentPassword}
-              placeholder="Ingresa tu contraseña actual"
-            />
-            <button
-              type="button"
-              onClick={() => setShowCurrentPassword(!showCurrentPassword)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600"
-            >
-              {showCurrentPassword ? (
-                <EyeSlashIcon className="w-5 h-5" />
-              ) : (
-                <EyeIcon className="w-5 h-5" />
-              )}
-            </button>
-          </div>
-          {errors.currentPassword && (
-            <p className="text-sm text-red-600 mt-1">{errors.currentPassword.message}</p>
-          )}
-        </Field>
+        {error ? (
+          <p role="alert" className="flex items-start gap-1.5 text-sm text-danger">
+            <ExclamationCircleIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+            {error}
+          </p>
+        ) : null}
+        <div aria-live="polite">
+          {done ? (
+            <p role="status" className="flex items-start gap-1.5 text-sm text-success">
+              <CheckCircleIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+              Listo, cambiaste tu contraseña.
+            </p>
+          ) : null}
+        </div>
 
-        {/* New Password */}
-        <Field>
-          <Label>Nueva Contraseña *</Label>
-          <div className="relative">
-            <Input
-              type={showNewPassword ? 'text' : 'password'}
-              {...register('newPassword')}
-              invalid={!!errors.newPassword}
-              placeholder="Ingresa tu nueva contraseña"
-            />
-            <button
-              type="button"
-              onClick={() => setShowNewPassword(!showNewPassword)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600"
-            >
-              {showNewPassword ? (
-                <EyeSlashIcon className="w-5 h-5" />
-              ) : (
-                <EyeIcon className="w-5 h-5" />
-              )}
-            </button>
-          </div>
-          {errors.newPassword && (
-            <p className="text-sm text-red-600 mt-1">{errors.newPassword.message}</p>
-          )}
-        </Field>
-
-        {/* Confirm Password */}
-        <Field>
-          <Label>Confirmar Nueva Contraseña *</Label>
-          <div className="relative">
-            <Input
-              type={showConfirmPassword ? 'text' : 'password'}
-              {...register('confirmPassword')}
-              invalid={!!errors.confirmPassword}
-              placeholder="Confirma tu nueva contraseña"
-            />
-            <button
-              type="button"
-              onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600"
-            >
-              {showConfirmPassword ? (
-                <EyeSlashIcon className="w-5 h-5" />
-              ) : (
-                <EyeIcon className="w-5 h-5" />
-              )}
-            </button>
-          </div>
-          {errors.confirmPassword && (
-            <p className="text-sm text-red-600 mt-1">{errors.confirmPassword.message}</p>
-          )}
-        </Field>
-
-        <div className="flex justify-end pt-4 border-t border-zinc-200 dark:border-zinc-700">
-          <Button type="submit" color="indigo" disabled={mutation.isPending}>
-            {mutation.isPending ? 'Actualizando...' : 'Cambiar Contraseña'}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <Button type="submit" color="brand" className={clsx(BRAND_BUTTON_FIT, 'w-full sm:w-auto')} disabled={!canSubmit}>
+            {mutation.isPending ? 'Cambiando…' : 'Cambiar contraseña'}
           </Button>
+          <p className="text-xs text-fg-muted">Al cambiarla se cierran tus sesiones en otros equipos.</p>
         </div>
       </form>
     </div>
-  );
+  )
 }

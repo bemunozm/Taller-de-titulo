@@ -11,6 +11,7 @@ const authState = vi.hoisted(() => ({ user: null as unknown }))
 vi.mock('@/hooks/useAuth', () => ({
   useAuth: () => ({ data: authState.user, isLoading: false, isError: false, logout: vi.fn() }),
 }))
+vi.mock('@/api/FeedbackAPI', () => ({ getFeedbackAvailability: vi.fn(async () => false), sendFeedback: vi.fn() }))
 vi.mock('@/api/AccessAPI', () => ({ manualOpen: vi.fn() }))
 vi.mock('@/api/GateSafetyAPI', () => ({ getGateSafetyStatus: vi.fn(async () => 'not-configured') }))
 vi.mock('@/api/OnboardingAPI', () => ({ listCondominiums: vi.fn(async () => []) }))
@@ -60,8 +61,9 @@ describe('AppShell', () => {
     renderShell('/visits')
 
     expect(screen.getAllByRole('navigation', { name: 'Navegación principal' })).toHaveLength(2)
-    expect(screen.getByRole('button', { name: 'Cambiar a tema oscuro' })).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Mi perfil' })).toHaveAttribute('href', '/my-profile')
+    // El tema ya no está en la barra: vive en el menú de la cuenta (escritorio) y en su hoja (celular).
+    expect(screen.queryByRole('button', { name: /Cambiar a tema/ })).not.toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Menú de la cuenta' })).toHaveLength(2)
   })
 
   it('el botón Abrir de escritorio abre la hoja de apertura', async () => {

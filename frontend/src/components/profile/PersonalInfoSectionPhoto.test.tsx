@@ -69,10 +69,10 @@ describe('ProfileAvatar', () => {
 })
 
 describe('PersonalInfoSection: foto de perfil', () => {
-  it('sin foto no ofrece "Quitar Foto" ni pide imagen', () => {
+  it('sin foto no ofrece "Quitar" ni pide imagen', () => {
     renderWithProviders(<PersonalInfoSection user={{ ...ME, hasProfilePicture: false }} />)
 
-    expect(screen.queryByRole('button', { name: /Quitar Foto/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Quitar' })).not.toBeInTheDocument()
     expect(mediaApi.fetchImageBlob).not.toHaveBeenCalled()
   })
 
@@ -81,7 +81,7 @@ describe('PersonalInfoSection: foto de perfil', () => {
 
     expect(await screen.findByRole('img', { name: 'Foto de perfil' })).toBeInTheDocument()
     expect(mediaApi.fetchImageBlob.mock.calls[0]?.[0]).toBe(PHOTO_PATH)
-    expect(screen.getByRole('button', { name: /Quitar Foto/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Quitar' })).toBeInTheDocument()
   })
 
   it('tras subir una foto nueva invalida la imagen en caché (misma URL, otro contenido) y recarga la sesión', async () => {
@@ -109,12 +109,12 @@ describe('PersonalInfoSection: foto de perfil', () => {
 
   it('tras borrar la foto recarga la sesión (el flag pasa a false y el avatar deja de pedirla)', async () => {
     authApi.deleteProfilePicture.mockResolvedValue('ok')
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
     const user = userEvent.setup()
     const { queryClient } = renderWithProviders(<PersonalInfoSection user={{ ...ME, hasProfilePicture: true }} />)
     const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
 
-    await user.click(await screen.findByRole('button', { name: /Quitar Foto/ }))
+    await user.click(await screen.findByRole('button', { name: 'Quitar' }))
+    await user.click(screen.getByRole('button', { name: 'Sí, quitar' }))
 
     await waitFor(() => expect(authApi.deleteProfilePicture).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['currentUser'] }))

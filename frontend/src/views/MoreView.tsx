@@ -1,15 +1,9 @@
 import type { ComponentType, ReactNode, SVGProps } from 'react'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
-import {
-  ArrowRightStartOnRectangleIcon,
-  LightBulbIcon,
-  ShieldCheckIcon,
-  UserIcon,
-} from '@heroicons/react/24/outline'
+import { ArrowRightStartOnRectangleIcon, UserIcon } from '@heroicons/react/24/outline'
 import { ProfileAvatar } from '@/components/profile/ProfileAvatar'
-import { ThemeSelector } from '@/components/ui/ThemeSelector'
-import { PRIVACY_POLICY_ROUTE } from '@/helpers/privacyPolicy'
+import { PROFILE_PATH } from '@/helpers/profileSections'
 import { useAuth } from '@/hooks/useAuth'
 import { useLogout } from '@/hooks/useLogout'
 import { selectTabBar } from '@/navigation/tabBar'
@@ -42,7 +36,10 @@ function LinkRow({ to, icon: Icon, children }: LinkRowProps) {
   )
 }
 
-/** Pantalla "Más" del celular: lo que no cabe en la barra inferior y la cuenta. */
+/**
+ * Pantalla "Más" del celular: lo que no cabe en la barra inferior y la cuenta. El tema, los comentarios y la
+ * política viven en la hoja del avatar y en Mi perfil: aquí no se repiten.
+ */
 export function MoreView() {
   const { data: user } = useAuth()
   const logout = useLogout()
@@ -74,18 +71,8 @@ export function MoreView() {
 
       <section aria-labelledby="more-account-heading">
         <SectionHeading id="more-account-heading">Cuenta</SectionHeading>
-        <div className={clsx(ROW_CLASS, 'justify-between pointer-fine:hover:bg-transparent')}>
-          <span>Tema</span>
-          <ThemeSelector />
-        </div>
-        <LinkRow to="/my-profile" icon={UserIcon}>
+        <LinkRow to={PROFILE_PATH} icon={UserIcon}>
           Mi perfil
-        </LinkRow>
-        <LinkRow to="/share-feedback" icon={LightBulbIcon}>
-          Enviar comentarios
-        </LinkRow>
-        <LinkRow to={PRIVACY_POLICY_ROUTE} icon={ShieldCheckIcon}>
-          Política de privacidad
         </LinkRow>
         <button type="button" onClick={() => void logout()} className={clsx(ROW_CLASS, 'text-danger')}>
           <ArrowRightStartOnRectangleIcon aria-hidden="true" className="size-[22px] shrink-0" />

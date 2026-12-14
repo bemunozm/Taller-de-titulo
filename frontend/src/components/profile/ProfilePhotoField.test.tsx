@@ -39,24 +39,48 @@ describe('ProfilePhotoField', () => {
     expect(authApi.uploadProfilePicture).not.toHaveBeenCalled()
   })
 
-  it('"Capturar Foto" abre la cámara; si el permiso está denegado lo explica en el diálogo', async () => {
+  it('"Tomar foto" abre la cámara; si el permiso está denegado lo explica en el diálogo', async () => {
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
       value: { getUserMedia: vi.fn().mockRejectedValue(Object.assign(new Error('x'), { name: 'NotAllowedError' })) },
     })
-    renderWithProviders(<ProfilePhotoField user={USER} layout="centered" inputId="onboarding-profile-picture-input" />)
+    renderWithProviders(<ProfilePhotoField user={USER} inputId="onboarding-profile-picture-input" />)
 
-    await userEvent.click(screen.getByRole('button', { name: /Capturar Foto/ }))
+    await userEvent.click(screen.getByRole('button', { name: /Tomar foto/ }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('No tenemos permiso para usar la cámara')
     await userEvent.click(screen.getByRole('button', { name: 'Entendido' }))
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
   })
 
-  it('la distribución centrada usa el id de input que se le pasa (no choca con el del perfil)', () => {
-    const { container } = renderWithProviders(<ProfilePhotoField user={USER} layout="centered" inputId="onboarding-profile-picture-input" />)
+  it('la distribución compacta usa el id de input que se le pasa (no choca con el del perfil)', () => {
+    const { container } = renderWithProviders(<ProfilePhotoField user={USER} layout="compact" inputId="onboarding-profile-picture-input" />)
 
     expect(container.querySelector('#onboarding-profile-picture-input')).not.toBeNull()
     expect(container.querySelector('#profile-picture-input')).toBeNull()
+  })
+  it('quitar la foto se confirma en el mismo botón, sin diálogo del navegador', async () => {
+    authApi.deleteProfilePicture.mockResolvedValue('ok')
+    const confirmSpy = vi.spyOn(window, 'confirm')
+    const user = userEvent.setup()
+    renderWithProviders(<ProfilePhotoField user={{ ...USER, hasProfilePicture: true }} />)
+
+    await user.click(screen.getByRole('button', { name: 'Quitar' }))
+    expect(authApi.deleteProfilePicture).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: 'Sí, quitar' }))
+    await waitFor(() => expect(authApi.deleteProfilePicture).toHaveBeenCalledTimes(1))
+    expect(confirmSpy).not.toHaveBeenCalled()
+  })
+
+  it('si nadie confirma, "Quitar" vuelve al reposo al perder el foco', async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<ProfilePhotoField user={{ ...USER, hasProfilePicture: true }} />)
+
+    await user.click(screen.getByRole('button', { name: 'Quitar' }))
+    await user.tab()
+
+    expect(screen.getByRole('button', { name: 'Quitar' })).toBeInTheDocument()
+    expect(authApi.deleteProfilePicture).not.toHaveBeenCalled()
   })
 })
