@@ -223,6 +223,25 @@ describe('captura', () => {
     expect(apiMock.post).not.toHaveBeenCalled()
   })
 
+  it('con el ángulo del teléfono manda clientYaw y clientPitch con 4 decimales; sin él, nada más que file y pose', async () => {
+    const hook = await liveSession()
+    apiMock.post.mockResolvedValue({ data: { accepted: true, enrollment, state: makeBiometricStateWire({ enrollments: [enrollment] }) } })
+
+    await act(async () => {
+      await hook.result.current.capture('front', { yaw: 0.123456, pitch: -0.0123 })
+    })
+    const withAngle = apiMock.post.mock.calls[0][1] as FormData
+    expect(withAngle.get('clientYaw')).toBe('0.1235')
+    expect(withAngle.get('clientPitch')).toBe('-0.0123')
+    expect([...withAngle.keys()].sort()).toEqual(['clientPitch', 'clientYaw', 'file', 'pose'])
+
+    await act(async () => {
+      await hook.result.current.capture('front', null)
+    })
+    const without = apiMock.post.mock.calls[1][1] as FormData
+    expect([...without.keys()].sort()).toEqual(['file', 'pose'])
+  })
+
   it('envía un JPEG sin espejar, con el lado mayor acotado a 1280, y actualiza la caché con el estado del servidor', async () => {
     const hook = await liveSession()
     const state = makeBiometricStateWire({ enrollments: [enrollment] })

@@ -124,7 +124,8 @@ export function useFaceCaptureController(state: BiometricState, { initialPose }:
   const take = async () => {
     const pose = session.currentPose
     setLastAccepted(null)
-    const result = await session.capture(pose)
+    // El ángulo del teléfono se toma ahora (antes de codificar el cuadro): es el valor del instante de la foto.
+    const result = await session.capture(pose, guide.getClientPose())
     if (result?.kind !== 'accepted') return
     setLastAccepted(pose)
     // El estado nuevo trae la toma; si no se pudo leer, se supone la pose agregada.

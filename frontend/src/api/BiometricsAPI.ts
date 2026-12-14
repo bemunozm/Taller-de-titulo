@@ -107,17 +107,22 @@ function errorCodeFor(status: number, body: unknown): EnrollmentErrorCode {
 }
 
 /**
- * Sube una toma (`POST /biometrics/me/enrollments`, multipart: SOLO `file` y `pose`; cualquier otro campo lo rechaza el servidor con 400). Un rechazo del análisis (422) NO
+ * Sube una toma (`POST /biometrics/me/enrollments`, multipart: `file` y `pose`, más `clientYaw` y `clientPitch` opcionales: el último
+ * ángulo suavizado que midió el teléfono, con 4 decimales, para calibrar la guía; no se envía nada más). Un rechazo del análisis (422) NO
  * lanza: es un resultado esperado (`kind: 'rejected'`). Los demás fallos salen como `kind: 'error'` con un código.
  * Si se cancela con `signal`, la cancelación sí se relanza (quien cancela no espera un resultado).
  */
 export async function uploadFaceEnrollment(
-  { file, pose }: { file: Blob; pose: BiometricPose },
+  { file, pose, clientYaw, clientPitch }: { file: Blob; pose: BiometricPose; clientYaw?: number | null; clientPitch?: number | null },
   signal?: AbortSignal,
 ): Promise<EnrollmentUploadResult> {
   const form = new FormData()
   form.append('file', file, 'face.jpg')
   form.append('pose', pose)
+  if (typeof clientYaw === 'number' && Number.isFinite(clientYaw) && typeof clientPitch === 'number' && Number.isFinite(clientPitch)) {
+    form.append('clientYaw', clientYaw.toFixed(4))
+    form.append('clientPitch', clientPitch.toFixed(4))
+  }
   try {
     const { data } = await api.post<unknown>('/biometrics/me/enrollments', form, {
       headers: { 'Content-Type': 'multipart/form-data' },

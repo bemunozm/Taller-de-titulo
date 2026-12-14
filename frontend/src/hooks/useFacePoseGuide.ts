@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import {
+  AUTO_CAPTURE_HOLD_MS,
   AUTO_CAPTURE_MIN_SCALE_PX,
+  createPoseSmoother,
   createStabilityTracker,
+  createZoneHysteresis,
   extractPosePoints,
   faceScalePx,
   poseFromLandmarks,
-  poseGuidance,
   sentImageScalePx,
   type GuideDirection,
   type GuidanceStatus,
   type HeadPose,
+  type PoseSmoother,
   type StabilityTracker,
+  type ZoneHysteresis,
 } from '@/helpers/facePose'
 import type { FaceCameraStatus } from '@/hooks/useFaceCaptureSession'
 import { acquireFaceLandmarker, type FaceLandmarkerLease, type FaceLandmarks } from '@/lib/faceLandmarker'
@@ -36,9 +40,17 @@ export interface GuideView {
 }
 
 export interface GuideDebug {
+  /** Último valor medido sin suavizar. */
+  rawYaw: number | null
+  rawPitch: number | null
+  /** Valor suavizado (el que decide la zona y el que se envía para calibrar). */
   yaw: number | null
   pitch: number | null
   scalePx: number | null
+  /** Dentro de la zona con histéresis (entrar con la zona normal, salir con la ampliada). */
+  inZone: boolean
+  /** Lo que falta de tiempo dentro de la zona para disparar (ms); `null` si no se está contando. */
+  holdRemainingMs: number | null
 }
 
 export interface FacePoseGuide {
@@ -55,6 +67,11 @@ export interface FacePoseGuide {
    * listo hasta salir de la zona y volver.
    */
   consumeAutoCapture: () => void
+  /**
+   * Último yaw/pitch SUAVIZADO del teléfono, para mandarlo al servidor y calibrar; `null` si no hay cara o la guía no está lista.
+   * Estable entre renders: se puede llamar en cualquier momento (p. ej. al tomar la foto).
+   */
+  getClientPose: () => HeadPose | null
   /** Solo con `debug`: valores medidos en el teléfono. */
   debug: GuideDebug | null
 }
@@ -72,6 +89,10 @@ const NO_FACE_VIEW: GuideView = { status: 'no_face', progress: 0, direction: nul
 
 function sameView(a: GuideView, b: GuideView): boolean {
   return a.status === b.status && a.progress === b.progress && a.direction === b.direction
+}
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000
 }
 
 function roundStep(value: number): number {
@@ -116,6 +137,10 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
   const debugRef = useRef(debug)
   const trackerRef = useRef<StabilityTracker | null>(null)
   if (!trackerRef.current) trackerRef.current = createStabilityTracker()
+  const smootherRef = useRef<PoseSmoother | null>(null)
+  if (!smootherRef.current) smootherRef.current = createPoseSmoother()
+  const hysteresisRef = useRef<ZoneHysteresis | null>(null)
+  if (!hysteresisRef.current) hysteresisRef.current = createZoneHysteresis()
   const leaseRef = useRef<FaceLandmarkerLease | null>(null)
   poseRef.current = pose
   debugRef.current = debug
@@ -130,6 +155,8 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
     let timer: number | undefined
     setStatus('loading')
     trackerRef.current?.reset()
+    smootherRef.current?.reset()
+    hysteresisRef.current?.reset()
 
     const giveUp = () => {
       if (cancelled) return
@@ -162,6 +189,8 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
       timer = undefined
       leaseRef.current?.release()
       leaseRef.current = null
+      smootherRef.current?.reset()
+      hysteresisRef.current?.reset()
       setReadyPose(null)
       setFaces(0)
       setGuidance(NO_FACE_VIEW)
@@ -184,6 +213,8 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
     let lastSeen = -Infinity
     let nullSince: number | null = null
     let stopped = false
+    const smoother = smootherRef.current as PoseSmoother
+    const hysteresis = hysteresisRef.current as ZoneHysteresis
 
     const tick = (now: number) => {
       if (stopped) return
@@ -203,6 +234,7 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
       } catch {
         stopped = true
         window.cancelAnimationFrame(frame)
+        smoother.reset()
         setReadyPose(null)
         setStatus('unavailable')
         return
@@ -213,6 +245,7 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
         if (now - nullSince > GUIDE_STALL_MS) {
           stopped = true
           window.cancelAnimationFrame(frame)
+          smoother.reset()
           setReadyPose(null)
           setStatus('unavailable')
         }
@@ -228,16 +261,23 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
 
       let view: GuideView
       let eligible = false
+      let inZone = false
       let measured: HeadPose | null = null
+      let smoothed: HeadPose | null = null
       let scale: number | null = null
       if (points) {
         lastSeen = now
         measured = poseFromLandmarks(points)
+        smoothed = smoother.push(measured)
         scale = sentImageScalePx(faceScalePx(points), video.videoWidth, video.videoHeight)
-        const raw = poseGuidance(target, measured.yaw, measured.pitch)
-        view = { status: raw.status, progress: roundStep(raw.progress), direction: raw.direction }
-        eligible = raw.status === 'in_target' && count === 1 && scale >= AUTO_CAPTURE_MIN_SCALE_PX
+        const current = hysteresis.evaluate(target, smoothed.yaw, smoothed.pitch)
+        view = { status: current.status, progress: roundStep(current.progress), direction: current.direction }
+        inZone = current.status === 'in_target'
+        eligible = inZone && count === 1 && scale >= AUTO_CAPTURE_MIN_SCALE_PX
       } else {
+        // Sin cara: el suavizado y la histéresis empiezan de cero con la próxima.
+        smoother.reset()
+        hysteresis.reset()
         view = NO_FACE_VIEW
       }
 
@@ -248,7 +288,15 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
       // Sin cara por poco tiempo se conserva la guía anterior: un cuadro perdido no debe parpadear el texto.
       if (view.status !== 'no_face' || now - lastSeen >= NO_FACE_GRACE_MS) setGuidance((current) => (sameView(current, view) ? current : view))
       if (debugRef.current) {
-        setDebugValues({ yaw: measured ? Math.round(measured.yaw * 1000) / 1000 : null, pitch: measured ? Math.round(measured.pitch * 1000) / 1000 : null, scalePx: scale === null ? null : Math.round(scale) })
+        setDebugValues({
+          rawYaw: measured ? round3(measured.yaw) : null,
+          rawPitch: measured ? round3(measured.pitch) : null,
+          yaw: smoothed ? round3(smoothed.yaw) : null,
+          pitch: smoothed ? round3(smoothed.pitch) : null,
+          scalePx: scale === null ? null : Math.round(scale),
+          inZone,
+          holdRemainingMs: eligible ? Math.max(0, Math.round(AUTO_CAPTURE_HOLD_MS - tracker.heldMs())) : null,
+        })
       }
     }
     frame = window.requestAnimationFrame(tick)
@@ -263,5 +311,10 @@ export function useFacePoseGuide({ videoRef, cameraStatus, pose, debug = false }
     setReadyPose(null)
   }, [])
 
-  return { status, guidance, faces, readyPose, autoCaptureReady: readyPose !== null, consumeAutoCapture, debug: debug ? debugValues : null }
+  const getClientPose = useCallback((): HeadPose | null => {
+    const current = smootherRef.current?.current()
+    return current ? { yaw: current.yaw, pitch: current.pitch } : null
+  }, [])
+
+  return { status, guidance, faces, readyPose, autoCaptureReady: readyPose !== null, consumeAutoCapture, getClientPose, debug: debug ? debugValues : null }
 }

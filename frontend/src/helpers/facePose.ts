@@ -26,28 +26,29 @@ export interface HeadPose {
   pitch: number
 }
 
-/** Franjas de cada pose; coinciden con `constants.poseThresholds` del contrato. */
+/**
+ * Umbrales de la clasificación del servidor (sin huecos); coinciden con `constants.poseThresholds` del contrato.
+ * - `|yaw| >= sideMinYaw`: lateral (`left`/`right`) si `|yaw| <= sideMaxYaw` y `|pitch| <= sideMaxPitch`; si no, `other`.
+ * - `|yaw| < sideMinYaw`: `down` si `downMinPitch <= pitch <= verticalMaxPitch`; `up` si `-verticalMaxPitch <= pitch <= upMaxPitch`;
+ *   `front` si `upMaxPitch < pitch < downMinPitch`; si no, `other`.
+ */
 export interface PoseThresholds {
-  frontMaxYaw: number
-  frontMaxPitch: number
   sideMinYaw: number
   sideMaxYaw: number
   sideMaxPitch: number
-  verticalMinPitch: number
+  upMaxPitch: number
+  downMinPitch: number
   verticalMaxPitch: number
-  verticalMaxYaw: number
   pitchReferenceRatio: number
 }
 
 export const POSE_THRESHOLDS: PoseThresholds = {
-  frontMaxYaw: 0.12,
-  frontMaxPitch: 0.15,
   sideMinYaw: 0.2,
-  sideMaxYaw: 0.6,
-  sideMaxPitch: 0.3,
-  verticalMinPitch: 0.22,
-  verticalMaxPitch: 0.8,
-  verticalMaxYaw: 0.15,
+  sideMaxYaw: 0.85,
+  sideMaxPitch: 0.6,
+  upMaxPitch: -0.25,
+  downMinPitch: 0.45,
+  verticalMaxPitch: 1.5,
   pitchReferenceRatio: 0.98,
 }
 
@@ -58,15 +59,16 @@ export const POSE_RAW_CAP = 99
 export const SERVER_MIN_FACE_SCALE_PX = 60
 /** Escala mínima para disparar solo: margen sobre lo que exige el servidor. */
 export const AUTO_CAPTURE_MIN_SCALE_PX = 72
-/** Qué tanto se recorta cada borde de la franja (fracción de su ancho) para la zona de captura automática. */
-export const AUTO_CAPTURE_MARGIN = 0.25
-/** Zona de captura de la pose de frente (más estricta que la franja del servidor). */
-export const AUTO_CAPTURE_FRONT_MAX_YAW = 0.08
-export const AUTO_CAPTURE_FRONT_MAX_PITCH = 0.1
-/** Tiempo continuo en la zona antes de disparar. */
-export const AUTO_CAPTURE_HOLD_MS = 600
-/** Tiempo fuera de la zona para que vuelva a poder disparar. */
+/** Tiempo (acumulado) dentro de la zona antes de disparar. */
+export const AUTO_CAPTURE_HOLD_MS = 500
+/** Una salida de la zona de hasta este tiempo solo pausa la cuenta; más larga la reinicia. */
+export const AUTO_CAPTURE_GRACE_MS = 250
+/** Tiempo fuera de la zona ampliada para que vuelva a poder disparar tras un disparo. */
 export const AUTO_CAPTURE_REARM_MS = 400
+/** Cuánto se amplía cada lado de la zona (en ambos ejes) para SALIR de ella (histéresis). */
+export const AUTO_CAPTURE_EXIT_WIDEN = 0.06
+/** Peso del valor nuevo en la media móvil exponencial de yaw y pitch. */
+export const POSE_SMOOTHING_ALPHA = 0.35
 /** Tomas automáticas máximas por pose mientras la pantalla de captura sigue montada (apagar y encender la cámara no lo reinicia); después, solo manual. */
 export const AUTO_CAPTURE_MAX_PER_POSE = 3
 
@@ -131,13 +133,18 @@ export function sentImageScalePx(scalePx: number, videoWidth: number, videoHeigh
   return scalePx * (sent.width / videoWidth)
 }
 
-/** Pose que clasifica el servidor para un yaw/pitch (en el mismo orden); `other` = hueco entre franjas. */
+/** Pose que clasifica el servidor para un yaw/pitch (misma regla, sin huecos); `other` = fuera de todo rango. */
 export function classifyPose(yaw: number, pitch: number, thresholds: PoseThresholds = POSE_THRESHOLDS): BiometricPose | 'other' {
+  if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return 'other'
+  if (Math.abs(yaw) >= POSE_RAW_CAP || Math.abs(pitch) >= POSE_RAW_CAP) return 'other'
   const absYaw = Math.abs(yaw)
-  const absPitch = Math.abs(pitch)
-  if (absYaw <= thresholds.frontMaxYaw && absPitch <= thresholds.frontMaxPitch) return 'front'
-  if (absYaw >= thresholds.sideMinYaw && absYaw <= thresholds.sideMaxYaw && absPitch <= thresholds.sideMaxPitch) return yaw > 0 ? 'left' : 'right'
-  if (absPitch >= thresholds.verticalMinPitch && absPitch <= thresholds.verticalMaxPitch && absYaw <= thresholds.verticalMaxYaw) return pitch > 0 ? 'down' : 'up'
+  if (absYaw >= thresholds.sideMinYaw) {
+    if (absYaw <= thresholds.sideMaxYaw && Math.abs(pitch) <= thresholds.sideMaxPitch) return yaw > 0 ? 'left' : 'right'
+    return 'other'
+  }
+  if (pitch >= thresholds.downMinPitch && pitch <= thresholds.verticalMaxPitch) return 'down'
+  if (pitch <= thresholds.upMaxPitch && pitch >= -thresholds.verticalMaxPitch) return 'up'
+  if (pitch > thresholds.upMaxPitch && pitch < thresholds.downMinPitch) return 'front'
   return 'other'
 }
 
@@ -192,7 +199,7 @@ export type GuidanceStatus = 'in_target' | 'turn_more' | 'turn_less' | 'straight
 
 export interface PoseGuidance {
   status: GuidanceStatus
-  /** Avance hacia el CENTRO de la franja de la pose pedida (0..1); 1 al estar en la zona o pasado. */
+  /** Avance hacia el CENTRO de la zona de la pose pedida (0..1); 1 al estar en la zona o pasado. */
   progress: number
   /** Hacia dónde mover la cabeza (de la persona); `null` si no hay nada que mover. */
   direction: GuideDirection | null
@@ -200,79 +207,168 @@ export interface PoseGuidance {
 
 const NO_FACE: PoseGuidance = { status: 'no_face', progress: 0, direction: null }
 
-interface Zone {
-  /** Eje principal de la pose. */
-  axis: 'yaw' | 'pitch'
-  /** Signo del eje hacia la pose pedida (+1/-1). */
-  sign: 1 | -1
-  /** Límites de la zona de captura sobre el eje principal (valor con signo orientado a la pose, ya recortado). */
+/** Rango cerrado sobre un eje (con signo: yaw > 0 = izquierda de la persona, pitch > 0 = abajo). */
+export interface Range {
   min: number
   max: number
-  /** Centro de la franja (orientado a la pose). */
-  center: number
-  /** Tope absoluto del otro eje dentro de la zona. */
-  otherLimit: number
-  direction: GuideDirection
 }
 
-const DIRECTION_OF: Record<Exclude<BiometricPose, 'front'>, { axis: 'yaw' | 'pitch'; sign: 1 | -1; direction: GuideDirection }> = {
+/** Zona de una pose: rango de yaw y de pitch (ambos con signo). */
+export interface PoseZone {
+  yaw: Range
+  pitch: Range
+}
+
+export type ZoneTable = Readonly<Record<BiometricPose, PoseZone>>
+
+/**
+ * Zonas de CAPTURA: dónde dispara la foto automática. Quedan dentro de las franjas del servidor con margen, para
+ * absorber el desfase entre los puntos de MediaPipe y los del servidor. Es la tabla que se ajusta con las mediciones.
+ */
+export const CAPTURE_ZONES: ZoneTable = {
+  front: { yaw: { min: -0.1, max: 0.1 }, pitch: { min: -0.1, max: 0.3 } },
+  left: { yaw: { min: 0.3, max: 0.7 }, pitch: { min: -0.4, max: 0.4 } },
+  right: { yaw: { min: -0.7, max: -0.3 }, pitch: { min: -0.4, max: 0.4 } },
+  down: { yaw: { min: -0.12, max: 0.12 }, pitch: { min: 0.6, max: 1.2 } },
+  up: { yaw: { min: -0.12, max: 0.12 }, pitch: { min: -1.2, max: -0.4 } },
+}
+
+/** Las franjas que acepta el servidor, como zonas (para explicar un rechazo con sus mismos números). */
+export function serverZones(thresholds: PoseThresholds = POSE_THRESHOLDS): ZoneTable {
+  const side = { min: thresholds.sideMinYaw, max: thresholds.sideMaxYaw }
+  const sidePitch = { min: -thresholds.sideMaxPitch, max: thresholds.sideMaxPitch }
+  const centerYaw = { min: -thresholds.sideMinYaw, max: thresholds.sideMinYaw }
+  return {
+    front: { yaw: centerYaw, pitch: { min: thresholds.upMaxPitch, max: thresholds.downMinPitch } },
+    left: { yaw: side, pitch: sidePitch },
+    right: { yaw: { min: -side.max, max: -side.min }, pitch: sidePitch },
+    down: { yaw: centerYaw, pitch: { min: thresholds.downMinPitch, max: thresholds.verticalMaxPitch } },
+    up: { yaw: centerYaw, pitch: { min: -thresholds.verticalMaxPitch, max: thresholds.upMaxPitch } },
+  }
+}
+
+export const SERVER_ZONES: ZoneTable = serverZones()
+
+const OPPOSITE: Record<GuideDirection, GuideDirection> = { left: 'right', right: 'left', up: 'down', down: 'up' }
+const EDGE_EPSILON = 1e-9
+
+function roundProgress(value: number): number {
+  return Math.round(clamp(value, 0, 1) * 1000) / 1000
+}
+
+function within(value: number, range: Range, widen: number): boolean {
+  return value >= range.min - widen - EDGE_EPSILON && value <= range.max + widen + EDGE_EPSILON
+}
+
+const centerOf = (range: Range): number => (range.min + range.max) / 2
+const halfOf = (range: Range): number => (range.max - range.min) / 2
+
+const SIDE_AXIS: Record<'left' | 'right' | 'down' | 'up', { axis: 'yaw' | 'pitch'; sign: 1 | -1; direction: GuideDirection }> = {
   left: { axis: 'yaw', sign: 1, direction: 'left' },
   right: { axis: 'yaw', sign: -1, direction: 'right' },
   down: { axis: 'pitch', sign: 1, direction: 'down' },
   up: { axis: 'pitch', sign: -1, direction: 'up' },
 }
 
-const OPPOSITE: Record<GuideDirection, GuideDirection> = { left: 'right', right: 'left', up: 'down', down: 'up' }
-
-function zoneFor(target: Exclude<BiometricPose, 'front'>, thresholds: PoseThresholds, margin: number): Zone {
-  const { axis, sign, direction } = DIRECTION_OF[target]
-  const band = axis === 'yaw' ? { low: thresholds.sideMinYaw, high: thresholds.sideMaxYaw, other: thresholds.sideMaxPitch } : { low: thresholds.verticalMinPitch, high: thresholds.verticalMaxPitch, other: thresholds.verticalMaxYaw }
-  const trim = (band.high - band.low) * margin
-  return { axis, sign, min: band.low + trim, max: band.high - trim, center: (band.low + band.high) / 2, otherLimit: band.other * (1 - margin), direction }
-}
-
-function roundProgress(value: number): number {
-  return Math.round(clamp(value, 0, 1) * 1000) / 1000
-}
-
 /**
- * Cómo va la persona respecto de la pose pedida. `in_target` = dentro de la ZONA DE CAPTURA (la franja del servidor
- * recortada por `AUTO_CAPTURE_MARGIN` en cada borde; para `front`, |yaw| ≤ 0.08 y |pitch| ≤ 0.10), que es lo único
- * que dispara la toma automática: los bordes de la franja se evitan a propósito.
+ * Cómo va la persona respecto de la pose pedida, medido contra una tabla de zonas (por defecto `CAPTURE_ZONES`).
+ * `widen` agranda cada lado de la zona en ambos ejes (la histéresis de salida usa `AUTO_CAPTURE_EXIT_WIDEN`).
  *
- * - `turn_more`: falta girar hacia la pose pedida (`direction` = hacia dónde).
- * - `turn_less`: se pasó del extremo de la franja (`direction` = de vuelta).
+ * - `in_target`: dentro de la zona; es lo único que dispara la toma automática.
+ * - `turn_more`: falta girar hacia la pose pedida (`direction` = hacia dónde). `progress` = avance hacia el CENTRO de la zona.
+ * - `turn_less`: se pasó del extremo de la zona (`direction` = de vuelta).
  * - `straighten`: el otro eje se salió (inclinado al pedir un lado; torcido al pedir frente); `direction` corrige ese eje.
  */
-export function poseGuidance(
-  target: BiometricPose,
-  yaw: number | null,
-  pitch: number | null,
-  thresholds: PoseThresholds = POSE_THRESHOLDS,
-  margin: number = AUTO_CAPTURE_MARGIN,
-): PoseGuidance {
+export function poseGuidance(target: BiometricPose, yaw: number | null, pitch: number | null, zones: ZoneTable = CAPTURE_ZONES, widen = 0): PoseGuidance {
   if (yaw === null || pitch === null || !Number.isFinite(yaw) || !Number.isFinite(pitch)) return NO_FACE
+  const zone = zones[target]
+  const inside = within(yaw, zone.yaw, widen) && within(pitch, zone.pitch, widen)
+  if (inside) return { status: 'in_target', progress: 1, direction: null }
 
   if (target === 'front') {
-    // Sin margen (margin 0) vale la franja completa del servidor.
-    const yawFraction = Math.abs(yaw) / (margin > 0 ? AUTO_CAPTURE_FRONT_MAX_YAW : thresholds.frontMaxYaw)
-    const pitchFraction = Math.abs(pitch) / (margin > 0 ? AUTO_CAPTURE_FRONT_MAX_PITCH : thresholds.frontMaxPitch)
-    const worst = Math.max(yawFraction, pitchFraction)
-    if (worst <= 1) return { status: 'in_target', progress: 1, direction: null }
-    const direction: GuideDirection = yawFraction >= pitchFraction ? (yaw > 0 ? 'right' : 'left') : pitch > 0 ? 'up' : 'down'
+    const yawDeviation = (yaw - centerOf(zone.yaw)) / halfOf(zone.yaw)
+    const pitchDeviation = (pitch - centerOf(zone.pitch)) / halfOf(zone.pitch)
+    const worst = Math.max(Math.abs(yawDeviation), Math.abs(pitchDeviation))
+    const direction: GuideDirection = Math.abs(yawDeviation) >= Math.abs(pitchDeviation) ? (yawDeviation > 0 ? 'right' : 'left') : pitchDeviation > 0 ? 'up' : 'down'
     return { status: 'straighten', progress: roundProgress(1 - (worst - 1) / 2), direction }
   }
 
-  const zone = zoneFor(target, thresholds, margin)
-  const main = (zone.axis === 'yaw' ? yaw : pitch) * zone.sign
-  const other = zone.axis === 'yaw' ? pitch : yaw
-  const progress = roundProgress(main / zone.center)
-  const otherAxisDirection = (): GuideDirection => (zone.axis === 'yaw' ? (other > 0 ? 'up' : 'down') : other > 0 ? 'right' : 'left')
+  const { axis, sign, direction } = SIDE_AXIS[target]
+  const mainRange = axis === 'yaw' ? zone.yaw : zone.pitch
+  const oriented: Range = sign === 1 ? mainRange : { min: -mainRange.max, max: -mainRange.min }
+  const main = (axis === 'yaw' ? yaw : pitch) * sign
+  const progress = roundProgress(main / centerOf(oriented))
+  if (main < oriented.min - widen - EDGE_EPSILON) return { status: 'turn_more', progress, direction }
+  if (main > oriented.max + widen + EDGE_EPSILON) return { status: 'turn_less', progress: 1, direction: OPPOSITE[direction] }
+  const otherRange = axis === 'yaw' ? zone.pitch : zone.yaw
+  const other = axis === 'yaw' ? pitch : yaw
+  const otherDirection: GuideDirection = axis === 'yaw' ? (other - centerOf(otherRange) > 0 ? 'up' : 'down') : other - centerOf(otherRange) > 0 ? 'right' : 'left'
+  return { status: 'straighten', progress, direction: otherDirection }
+}
 
-  if (main < zone.min) return { status: 'turn_more', progress, direction: zone.direction }
-  if (main > zone.max) return { status: 'turn_less', progress: 1, direction: OPPOSITE[zone.direction] }
-  if (Math.abs(other) > zone.otherLimit) return { status: 'straighten', progress, direction: otherAxisDirection() }
-  return { status: 'in_target', progress: 1, direction: null }
+export interface ZoneHysteresis {
+  /** Evalúa la pose pedida; con la cara dentro de la zona, para salir hace falta pasar la zona ampliada. */
+  evaluate: (target: BiometricPose, yaw: number | null, pitch: number | null) => PoseGuidance
+  /** Olvida si estaba dentro (cara perdida o cámara nueva). */
+  reset: () => void
+}
+
+/**
+ * Histéresis de la zona: se ENTRA con la zona normal y se SALE solo al pasar la zona ampliada en `widen` por cada
+ * lado. Así el temblor alrededor del borde no hace parpadear la guía ni cortar la cuenta del disparo. Cambiar de
+ * pose empieza de cero (se está "fuera").
+ */
+export function createZoneHysteresis({ zones = CAPTURE_ZONES, widen = AUTO_CAPTURE_EXIT_WIDEN }: { zones?: ZoneTable; widen?: number } = {}): ZoneHysteresis {
+  let inside = false
+  let lastTarget: BiometricPose | null = null
+  return {
+    evaluate(target, yaw, pitch) {
+      if (target !== lastTarget) {
+        lastTarget = target
+        inside = false
+      }
+      let result = poseGuidance(target, yaw, pitch, zones, inside ? widen : 0)
+      // Fuera incluso de la zona ampliada: el mensaje se explica con la zona normal.
+      if (inside && result.status !== 'in_target' && result.status !== 'no_face') result = poseGuidance(target, yaw, pitch, zones, 0)
+      inside = result.status === 'in_target'
+      return result
+    },
+    reset() {
+      inside = false
+      lastTarget = null
+    },
+  }
+}
+
+export interface PoseSmoother {
+  /** Suma un cuadro válido y devuelve el valor suavizado. */
+  push: (pose: HeadPose) => HeadPose
+  /** Último valor suavizado; `null` si no hay (recién reiniciado). */
+  current: () => HeadPose | null
+  /** Se perdió la cara: el siguiente cuadro empieza de cero. */
+  reset: () => void
+}
+
+/**
+ * Media móvil exponencial de yaw y pitch (`alpha` = peso del valor nuevo). Un cuadro con geometría rota (valor en el tope
+ * ±99) no se promedia: reinicia el filtro y se devuelve tal cual, para que se clasifique como fuera de rango.
+ */
+export function createPoseSmoother(alpha = POSE_SMOOTHING_ALPHA): PoseSmoother {
+  let state: HeadPose | null = null
+  return {
+    push(pose) {
+      if (Math.abs(pose.yaw) >= POSE_RAW_CAP || Math.abs(pose.pitch) >= POSE_RAW_CAP) {
+        state = null
+        return pose
+      }
+      state = state ? { yaw: state.yaw + alpha * (pose.yaw - state.yaw), pitch: state.pitch + alpha * (pose.pitch - state.pitch) } : { ...pose }
+      return state
+    },
+    current: () => state,
+    reset() {
+      state = null
+    },
+  }
 }
 
 /**
@@ -292,12 +388,12 @@ export interface StabilityInput {
   /** Reloj en ms (monótono). */
   now: number
   pose: BiometricPose
-  /** `true` si la cara está en la zona, hay una sola cara y la escala alcanza. */
+  /** `true` si la cara está en la zona (con histéresis), hay una sola cara y la escala alcanza. */
   eligible: boolean
 }
 
 export interface StabilityTracker {
-  /** Registra una medición; `true` si ya se cumplió el tiempo continuo en la zona y se puede disparar (no consume). */
+  /** Registra una medición; `true` si ya se cumplió el tiempo acumulado en la zona y se puede disparar (no consume). */
   update: (input: StabilityInput) => boolean
   /** Marca que se disparó: no vuelve a estar listo hasta que la cara salga de la zona ≥ `AUTO_CAPTURE_REARM_MS` y vuelva. */
   consume: (pose: BiometricPose) => void
@@ -305,62 +401,77 @@ export interface StabilityTracker {
   reset: () => void
   /** Tomas automáticas ya hechas con esa pose en esta sesión. */
   count: (pose: BiometricPose) => number
+  /** Tiempo acumulado dentro de la zona en la entrada actual (ms). */
+  heldMs: () => number
 }
 
 interface StabilityOptions {
   holdMs?: number
+  graceMs?: number
   rearmMs?: number
   maxPerPose?: number
 }
 
 /**
- * Decide cuándo disparar la toma sola: la zona se cumple de forma continua `holdMs`, una vez por "entrada" en la
- * zona (tras disparar, o tras un rechazo del servidor, hace falta salir `rearmMs` y volver) y con un tope por pose
- * que dura lo que dura el tracker (no se reinicia al apagar y encender la cámara). Cambiar de pose empieza de cero la entrada.
+ * Decide cuándo disparar la toma sola: se acumulan `holdMs` dentro de la zona; una salida de hasta `graceMs` solo
+ * pausa la cuenta (una más larga la reinicia). Una vez por "entrada" (tras disparar, o tras un rechazo del servidor,
+ * hace falta salir `rearmMs` y volver) y con un tope por pose que dura lo que dura el tracker (no se reinicia al
+ * apagar y encender la cámara). Cambiar de pose empieza de cero la entrada.
  */
-export function createStabilityTracker({ holdMs = AUTO_CAPTURE_HOLD_MS, rearmMs = AUTO_CAPTURE_REARM_MS, maxPerPose = AUTO_CAPTURE_MAX_PER_POSE }: StabilityOptions = {}): StabilityTracker {
+export function createStabilityTracker({
+  holdMs = AUTO_CAPTURE_HOLD_MS,
+  graceMs = AUTO_CAPTURE_GRACE_MS,
+  rearmMs = AUTO_CAPTURE_REARM_MS,
+  maxPerPose = AUTO_CAPTURE_MAX_PER_POSE,
+}: StabilityOptions = {}): StabilityTracker {
   let lastPose: BiometricPose | null = null
   let armed = true
-  let holdSince: number | null = null
+  let held = 0
+  let previousIn: number | null = null
   let outSince: number | null = null
   const counts: Partial<Record<BiometricPose, number>> = {}
+
+  const clear = () => {
+    held = 0
+    previousIn = null
+    outSince = null
+  }
 
   return {
     update({ now, pose, eligible }) {
       if (pose !== lastPose) {
         lastPose = pose
         armed = true
-        holdSince = null
-        outSince = null
+        clear()
       }
       if (eligible) {
+        if (outSince !== null && now - outSince > graceMs) held = 0
         outSince = null
         if (!armed) return false
-        if (holdSince === null) holdSince = now
-        return now - holdSince >= holdMs && (counts[pose] ?? 0) < maxPerPose
+        if (previousIn !== null) held += now - previousIn
+        previousIn = now
+        return held >= holdMs && (counts[pose] ?? 0) < maxPerPose
       }
-      holdSince = null
-      if (!armed) {
-        if (outSince === null) outSince = now
-        if (now - outSince >= rearmMs) {
-          armed = true
-          outSince = null
-        }
+      previousIn = null
+      outSince ??= now
+      if (now - outSince > graceMs) held = 0
+      if (!armed && now - outSince >= rearmMs) {
+        armed = true
+        outSince = null
       }
       return false
     },
     consume(pose) {
       counts[pose] = (counts[pose] ?? 0) + 1
       armed = false
-      holdSince = null
-      outSince = null
+      clear()
     },
     reset() {
       lastPose = null
       armed = true
-      holdSince = null
-      outSince = null
+      clear()
     },
     count: (pose) => counts[pose] ?? 0,
+    heldMs: () => held,
   }
 }

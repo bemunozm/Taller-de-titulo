@@ -72,14 +72,14 @@ describe('mensajes del registro del rostro', () => {
   })
 
   it('wrong_pose con yaw/pitch dice hacia dónde corregir', () => {
-    // Pidió izquierda (franja 0.20..0.60) y quedó casi de frente.
+    // Pidió izquierda (franja 0.20..0.85) y quedó casi de frente.
     expect(describeRejection('wrong_pose', 'front', 'left', 0.05, 0)).toBe('Gira un poco más hacia tu izquierda y toma otra.')
     expect(describeRejection('wrong_pose', 'front', 'right', -0.1, 0)).toBe('Gira un poco más hacia tu derecha y toma otra.')
     expect(describeRejection('wrong_pose', 'front', 'down', 0, 0.1)).toBe('Baja un poco más la cabeza y toma otra.')
     expect(describeRejection('wrong_pose', 'front', 'up', 0, -0.1)).toBe('Sube un poco más la cabeza y toma otra.')
-    expect(describeRejection('wrong_pose', null, 'left', 0.8, 0)).toBe('Giraste demasiado. Vuelve un poco y toma otra.')
-    expect(describeRejection('wrong_pose', null, 'left', 0.4, 0.5)).toBe('Endereza la cabeza y toma otra.')
-    expect(describeRejection('wrong_pose', null, 'front', 0.13, 0)).toBe('Endereza la cabeza y toma otra.')
+    expect(describeRejection('wrong_pose', null, 'left', 0.9, 0)).toBe('Giraste demasiado. Vuelve un poco y toma otra.')
+    expect(describeRejection('wrong_pose', null, 'left', 0.4, 0.7)).toBe('Endereza la cabeza y toma otra.')
+    expect(describeRejection('wrong_pose', null, 'front', 0.25, 0)).toBe('Endereza la cabeza y toma otra.')
   })
 
   it('con yaw/pitch ausentes o dentro de la franja se mantienen los mensajes de respaldo', () => {

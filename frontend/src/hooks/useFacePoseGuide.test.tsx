@@ -253,7 +253,10 @@ describe('useFacePoseGuide: detección', () => {
     frame(0)
     expect(hook.result.current.guidance).toMatchObject({ status: 'turn_more', direction: 'left' })
     lease.detect.mockReturnValue([LEFT])
+    // La media móvil (alpha 0.35) tarda unos cuadros en llegar al yaw medido.
     frame(100)
+    expect(hook.result.current.guidance).toMatchObject({ status: 'turn_more' })
+    for (let time = 200; time <= 600; time += 100) frame(time)
     expect(hook.result.current.guidance).toMatchObject({ status: 'in_target' })
   })
 
@@ -335,17 +338,18 @@ describe('useFacePoseGuide: detección', () => {
 })
 
 describe('useFacePoseGuide: disparo automático', () => {
-  async function holdInZone(from = 0) {
-    for (let time = from; time <= from + AUTO_CAPTURE_HOLD_MS + 100; time += 100) frame(time)
+  /** Cuadros de la cabeza de frente cada 100 ms; `settle` da margen para que la media móvil vuelva al centro tras un giro. */
+  async function holdInZone(from = 0, settle = 0) {
+    for (let time = from; time <= from + settle + AUTO_CAPTURE_HOLD_MS + 100; time += 100) frame(time)
   }
 
-  it('queda listo tras 600 ms continuos en la zona y se apaga al consumirlo', async () => {
+  it('queda listo tras 500 ms en la zona y se apaga al consumirlo', async () => {
     const hook = setup()
     await ready(hook)
     frame(0)
     frame(300)
     expect(hook.result.current.autoCaptureReady).toBe(false)
-    frame(600)
+    frame(500)
     expect(hook.result.current.autoCaptureReady).toBe(true)
 
     act(() => hook.result.current.consumeAutoCapture())
@@ -365,7 +369,7 @@ describe('useFacePoseGuide: disparo automático', () => {
     lease.detect.mockReturnValue([LEFT])
     for (let time = 800; time <= 1400; time += 100) frame(time)
     lease.detect.mockReturnValue([FRONT])
-    await holdInZone(1500)
+    await holdInZone(1500, 500)
     expect(hook.result.current.autoCaptureReady).toBe(true)
   })
 
@@ -375,16 +379,16 @@ describe('useFacePoseGuide: disparo automático', () => {
     let time = 0
     for (let shot = 0; shot < 3; shot += 1) {
       lease.detect.mockReturnValue([LEFT])
-      for (let i = 0; i < 6; i += 1) frame((time += 100))
-      lease.detect.mockReturnValue([FRONT])
       for (let i = 0; i < 8; i += 1) frame((time += 100))
+      lease.detect.mockReturnValue([FRONT])
+      for (let i = 0; i < 14; i += 1) frame((time += 100))
       expect(hook.result.current.autoCaptureReady).toBe(true)
       act(() => hook.result.current.consumeAutoCapture())
     }
     lease.detect.mockReturnValue([LEFT])
-    for (let i = 0; i < 6; i += 1) frame((time += 100))
+    for (let i = 0; i < 8; i += 1) frame((time += 100))
     lease.detect.mockReturnValue([FRONT])
-    for (let i = 0; i < 12; i += 1) frame((time += 100))
+    for (let i = 0; i < 14; i += 1) frame((time += 100))
     expect(hook.result.current.autoCaptureReady).toBe(false)
   })
 
@@ -403,9 +407,9 @@ describe('useFacePoseGuide: disparo automático', () => {
     let time = 0
     for (let shot = 0; shot < 3; shot += 1) {
       lease.detect.mockReturnValue([LEFT])
-      for (let i = 0; i < 6; i += 1) frame((time += 100))
-      lease.detect.mockReturnValue([FRONT])
       for (let i = 0; i < 8; i += 1) frame((time += 100))
+      lease.detect.mockReturnValue([FRONT])
+      for (let i = 0; i < 14; i += 1) frame((time += 100))
       expect(hook.result.current.autoCaptureReady).toBe(true)
       act(() => hook.result.current.consumeAutoCapture())
     }
@@ -440,7 +444,7 @@ describe('useFacePoseGuide: disparo automático', () => {
     expect(hook.result.current.readyPose).toBeNull()
   })
 
-  it('un clic manual (consumeAutoCapture) con la cabeza ya en la zona exige salir 400 ms y volver 600 ms', async () => {
+  it('un clic manual (consumeAutoCapture) con la cabeza ya en la zona exige salir 400 ms y volver 500 ms', async () => {
     const hook = setup()
     await ready(hook)
     frame(0)
@@ -453,11 +457,109 @@ describe('useFacePoseGuide: disparo automático', () => {
     lease.detect.mockReturnValue([LEFT])
     for (let time = 3100; time <= 3500; time += 100) frame(time)
     lease.detect.mockReturnValue([FRONT])
-    frame(3600)
-    frame(4100)
+    // La media móvil vuelve al centro hacia los 3800 ms; desde ahí cuentan los 500 ms de la zona.
+    for (let time = 3600; time <= 4200; time += 100) frame(time)
     expect(hook.result.current.readyPose).toBeNull()
-    frame(4200)
+    frame(4300)
     expect(hook.result.current.readyPose).toBe('front')
+  })
+})
+
+describe('useFacePoseGuide: suavizado, histéresis y tolerancia', () => {
+  /** Cabeza con yaw 0.4 menos `dx`: la nariz se mueve en x con ojos a 0.2 de distancia (yaw = dx / 0.2). */
+  const yawed = (yaw: number) => mesh({ noseX: 0.5 + yaw * 0.2 })
+
+  it('la media móvil atenúa un cuadro con temblor: un salto único no saca de la zona', async () => {
+    const hook = setup({ pose: 'left' })
+    await ready(hook)
+    lease.detect.mockReturnValue([LEFT])
+    for (let time = 0; time <= 600; time += 100) frame(time)
+    expect(hook.result.current.guidance.status).toBe('in_target')
+    lease.detect.mockReturnValue([yawed(0.1)])
+    frame(700)
+    // Crudo 0.1 pero suavizado ~0.3: sigue dentro (con histéresis) en vez de pasar a "gira más".
+    expect(hook.result.current.guidance.status).toBe('in_target')
+  })
+
+  it('con ruido de ±0.04 alrededor del borde de la zona el estado no parpadea', async () => {
+    const hook = setup({ pose: 'left' })
+    await ready(hook)
+    lease.detect.mockReturnValue([LEFT])
+    for (let time = 0; time <= 600; time += 100) frame(time)
+    const seen = new Set<string>()
+    for (let i = 0; i < 30; i += 1) {
+      lease.detect.mockReturnValue([yawed(0.3 + (i % 2 === 0 ? 0.04 : -0.04))])
+      frame(700 + i * 100)
+      seen.add(hook.result.current.guidance.status)
+    }
+    expect([...seen]).toEqual(['in_target'])
+  })
+
+  it('una salida breve (<= 250 ms) de la zona no reinicia la cuenta del disparo', async () => {
+    const hook = setup()
+    await ready(hook)
+    frame(0)
+    frame(100)
+    frame(200)
+    // Dos cuadros sin cara (200 ms): se pausa.
+    lease.detect.mockReturnValue([])
+    frame(300)
+    frame(400)
+    lease.detect.mockReturnValue([FRONT])
+    frame(500)
+    frame(600)
+    frame(700)
+    expect(hook.result.current.autoCaptureReady).toBe(false)
+    frame(800)
+    frame(900)
+    expect(hook.result.current.autoCaptureReady).toBe(true)
+  })
+
+  it('una salida larga (> 250 ms) sí reinicia la cuenta', async () => {
+    const hook = setup()
+    await ready(hook)
+    frame(0)
+    frame(100)
+    frame(200)
+    frame(300)
+    frame(400)
+    lease.detect.mockReturnValue([])
+    for (let time = 500; time <= 900; time += 100) frame(time)
+    lease.detect.mockReturnValue([FRONT])
+    for (let time = 1000; time <= 1400; time += 100) frame(time)
+    expect(hook.result.current.autoCaptureReady).toBe(false)
+    frame(1500)
+    expect(hook.result.current.autoCaptureReady).toBe(true)
+  })
+
+  it('getClientPose entrega el último valor suavizado y es null sin cara o con la cámara apagada', async () => {
+    const hook = setup({ pose: 'left' })
+    await ready(hook)
+    expect(hook.result.current.getClientPose()).toBeNull()
+    frame(0)
+    const first = hook.result.current.getClientPose()
+    expect(first?.yaw).toBeCloseTo(0, 1)
+    lease.detect.mockReturnValue([LEFT])
+    frame(100)
+    const second = hook.result.current.getClientPose()
+    // Suavizado: 0.35 * 0.4 desde 0, no el 0.4 crudo.
+    expect(second?.yaw).toBeCloseTo(0.14, 2)
+    lease.detect.mockReturnValue([])
+    frame(200)
+    expect(hook.result.current.getClientPose()).toBeNull()
+    lease.detect.mockReturnValue([LEFT])
+    frame(300)
+    expect(hook.result.current.getClientPose()?.yaw).toBeCloseTo(0.4, 2)
+    hook.rerender({ camera: 'idle', pose: 'left' })
+    expect(hook.result.current.getClientPose()).toBeNull()
+  })
+
+  it('getClientPose mantiene la misma identidad entre renders', async () => {
+    const hook = setup()
+    await ready(hook)
+    const first = hook.result.current.getClientPose
+    hook.rerender({ camera: 'live', pose: 'front' })
+    expect(hook.result.current.getClientPose).toBe(first)
   })
 })
 
@@ -476,5 +578,22 @@ describe('useFacePoseGuide: diagnóstico', () => {
     expect(debug?.yaw).toBeCloseTo(0, 1)
     expect(debug?.pitch).toBeCloseTo(0, 1)
     expect(debug?.scalePx).toBeGreaterThan(200)
+  })
+
+  it('trae el crudo y el suavizado, la zona con histéresis y lo que falta para el disparo', async () => {
+    const hook = setup({ debug: true, pose: 'left' })
+    await ready(hook)
+    frame(0)
+    expect(hook.result.current.debug).toMatchObject({ rawYaw: 0, inZone: false, holdRemainingMs: null })
+    lease.detect.mockReturnValue([LEFT])
+    frame(100)
+    const early = hook.result.current.debug
+    expect(early?.rawYaw).toBeCloseTo(0.4, 2)
+    expect(early?.yaw).toBeCloseTo(0.14, 2)
+    for (let time = 200; time <= 700; time += 100) frame(time)
+    const settled = hook.result.current.debug
+    expect(settled?.inZone).toBe(true)
+    expect(settled?.holdRemainingMs).toBeGreaterThan(0)
+    expect(settled?.holdRemainingMs).toBeLessThanOrEqual(AUTO_CAPTURE_HOLD_MS)
   })
 })

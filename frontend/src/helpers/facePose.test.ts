@@ -3,14 +3,20 @@ import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  AUTO_CAPTURE_EXIT_WIDEN,
+  AUTO_CAPTURE_GRACE_MS,
   AUTO_CAPTURE_HOLD_MS,
-  AUTO_CAPTURE_MARGIN,
   AUTO_CAPTURE_MAX_PER_POSE,
   AUTO_CAPTURE_REARM_MS,
+  CAPTURE_ZONES,
   POSE_RAW_CAP,
+  POSE_SMOOTHING_ALPHA,
   POSE_THRESHOLDS,
+  SERVER_ZONES,
   classifyPose,
+  createPoseSmoother,
   createStabilityTracker,
+  createZoneHysteresis,
   extractPosePoints,
   faceScalePx,
   poseFromLandmarks,
@@ -146,6 +152,10 @@ describe('faceScalePx (igual que face_scale_px del servidor)', () => {
 })
 
 describe('umbrales del contrato', () => {
+  it('POSE_THRESHOLDS son los acordados', () => {
+    expect(POSE_THRESHOLDS).toEqual({ sideMinYaw: 0.2, sideMaxYaw: 0.85, sideMaxPitch: 0.6, upMaxPitch: -0.25, downMinPitch: 0.45, verticalMaxPitch: 1.5, pitchReferenceRatio: 0.98 })
+  })
+
   const contractPath = [resolve(process.cwd(), '..', 'contracts', 'biometrics.json'), resolve(process.cwd(), 'contracts', 'biometrics.json')].find((candidate) => existsSync(candidate))
 
   it('POSE_THRESHOLDS es idéntico a contracts/biometrics.json (constants.poseThresholds)', () => {
@@ -155,26 +165,42 @@ describe('umbrales del contrato', () => {
   })
 })
 
-describe('classifyPose', () => {
+describe('classifyPose (regla nueva del servidor, sin huecos)', () => {
   it('cada franja', () => {
     expect(classifyPose(0, 0)).toBe('front')
-    expect(classifyPose(0.12, 0.15)).toBe('front')
+    expect(classifyPose(0.19, 0.44)).toBe('front')
+    expect(classifyPose(-0.19, -0.24)).toBe('front')
     expect(classifyPose(0.2, 0)).toBe('left')
-    expect(classifyPose(0.6, 0.3)).toBe('left')
+    expect(classifyPose(0.85, 0.6)).toBe('left')
     expect(classifyPose(-0.4, 0.1)).toBe('right')
-    expect(classifyPose(0, 0.22)).toBe('down')
-    expect(classifyPose(0.15, 0.8)).toBe('down')
-    expect(classifyPose(-0.15, -0.5)).toBe('up')
+    expect(classifyPose(-0.85, -0.6)).toBe('right')
+    expect(classifyPose(0, 0.45)).toBe('down')
+    expect(classifyPose(0.19, 1.5)).toBe('down')
+    expect(classifyPose(-0.15, -0.25)).toBe('up')
+    expect(classifyPose(0, -1.5)).toBe('up')
   })
 
-  it('los huecos entre franjas son `other`', () => {
-    expect(classifyPose(0.16, 0)).toBe('other')
-    expect(classifyPose(0.61, 0)).toBe('other')
-    expect(classifyPose(0.4, 0.31)).toBe('other')
-    expect(classifyPose(0, 0.18)).toBe('other')
-    expect(classifyPose(0, 0.81)).toBe('other')
-    expect(classifyPose(0.2, 0.5)).toBe('other')
-    expect(classifyPose(0.13, 0.1)).toBe('other')
+  it('bordes: justo fuera es `other`', () => {
+    expect(classifyPose(0.851, 0)).toBe('other')
+    expect(classifyPose(-0.851, 0)).toBe('other')
+    expect(classifyPose(0.5, 0.601)).toBe('other')
+    expect(classifyPose(0.5, -0.601)).toBe('other')
+    expect(classifyPose(0, 1.501)).toBe('other')
+    expect(classifyPose(0, -1.501)).toBe('other')
+    expect(classifyPose(0.19, 1.6)).toBe('other')
+  })
+
+  it('con yaw lateral, mirar arriba o abajo NO es `down`/`up` sino `other` si pasa el tope', () => {
+    expect(classifyPose(0.3, 0.7)).toBe('other')
+    expect(classifyPose(0.3, -0.7)).toBe('other')
+  })
+
+  it('valores en el tope (±99) o no finitos son `other`', () => {
+    expect(classifyPose(POSE_RAW_CAP, 0)).toBe('other')
+    expect(classifyPose(0, POSE_RAW_CAP)).toBe('other')
+    expect(classifyPose(0, -POSE_RAW_CAP)).toBe('other')
+    expect(classifyPose(Number.NaN, 0)).toBe('other')
+    expect(classifyPose(0, Number.POSITIVE_INFINITY)).toBe('other')
   })
 
   it('el yaw positivo es izquierda y el pitch positivo es abajo', () => {
@@ -182,6 +208,17 @@ describe('classifyPose', () => {
     expect(classifyPose(-0.4, 0)).toBe('right')
     expect(classifyPose(0, 0.5)).toBe('down')
     expect(classifyPose(0, -0.5)).toBe('up')
+  })
+
+  it('no hay huecos: solo es `other` lo que está fuera de todos los rangos', () => {
+    for (let yaw = -1.2; yaw < 1.2; yaw += 0.01) {
+      for (let pitch = -2; pitch < 2; pitch += 0.01) {
+        const a = Math.abs(yaw)
+        const p = Math.abs(pitch)
+        const outside = (a >= 0.2 && (a > 0.85 || p > 0.6)) || (a < 0.2 && p > 1.5)
+        expect(classifyPose(yaw, pitch) === 'other').toBe(outside)
+      }
+    }
   })
 
   it('una cabeza sintética de 25 grados cae en la franja lateral', () => {
@@ -237,90 +274,114 @@ describe('extractPosePoints', () => {
   })
 })
 
-describe('poseGuidance', () => {
-  const margin = AUTO_CAPTURE_MARGIN
-
+describe('poseGuidance (zonas de captura)', () => {
   it('sin cara', () => {
     expect(poseGuidance('left', null, null)).toEqual({ status: 'no_face', progress: 0, direction: null })
     expect(poseGuidance('front', 0, Number.NaN).status).toBe('no_face')
   })
 
-  it('el margen inicial es el 25 % de la franja', () => {
-    expect(margin).toBe(0.25)
+  it('las zonas de captura son las acordadas', () => {
+    expect(CAPTURE_ZONES).toEqual({
+      front: { yaw: { min: -0.1, max: 0.1 }, pitch: { min: -0.1, max: 0.3 } },
+      left: { yaw: { min: 0.3, max: 0.7 }, pitch: { min: -0.4, max: 0.4 } },
+      right: { yaw: { min: -0.7, max: -0.3 }, pitch: { min: -0.4, max: 0.4 } },
+      down: { yaw: { min: -0.12, max: 0.12 }, pitch: { min: 0.6, max: 1.2 } },
+      up: { yaw: { min: -0.12, max: 0.12 }, pitch: { min: -1.2, max: -0.4 } },
+    })
   })
 
-  it('frente: zona estricta (|yaw| <= 0.08, |pitch| <= 0.10)', () => {
+  it('frente: |yaw| <= 0.10 y -0.10 <= pitch <= 0.30', () => {
     expect(poseGuidance('front', 0.05, -0.08)).toEqual({ status: 'in_target', progress: 1, direction: null })
-    expect(poseGuidance('front', 0.08, 0.1).status).toBe('in_target')
+    expect(poseGuidance('front', 0.1, 0.3).status).toBe('in_target')
+    expect(poseGuidance('front', -0.1, -0.1).status).toBe('in_target')
     const yawed = poseGuidance('front', 0.11, 0)
     expect(yawed.status).toBe('straighten')
     expect(yawed.direction).toBe('right')
     expect(poseGuidance('front', -0.11, 0).direction).toBe('left')
-    expect(poseGuidance('front', 0, 0.14).direction).toBe('up')
-    expect(poseGuidance('front', 0, -0.14).direction).toBe('down')
+    expect(poseGuidance('front', 0, 0.35)).toMatchObject({ status: 'straighten', direction: 'up' })
+    expect(poseGuidance('front', 0, -0.15)).toMatchObject({ status: 'straighten', direction: 'down' })
   })
 
-  it('izquierda: falta girar, en zona y pasado', () => {
-    // Franja 0.20..0.60; zona 0.30..0.50; centro 0.40.
-    const far = poseGuidance('left', 0, 0)
-    expect(far).toEqual({ status: 'turn_more', progress: 0, direction: 'left' })
-    const half = poseGuidance('left', 0.2, 0)
+  it('izquierda: falta girar, en zona y pasado (zona 0.30..0.70, centro 0.50)', () => {
+    expect(poseGuidance('left', 0, 0)).toEqual({ status: 'turn_more', progress: 0, direction: 'left' })
+    const half = poseGuidance('left', 0.25, 0)
     expect(half.status).toBe('turn_more')
     expect(half.progress).toBeCloseTo(0.5, 3)
     expect(poseGuidance('left', 0.3, 0).status).toBe('in_target')
-    expect(poseGuidance('left', 0.5, 0).status).toBe('in_target')
-    const past = poseGuidance('left', 0.55, 0)
-    expect(past).toEqual({ status: 'turn_less', progress: 1, direction: 'right' })
+    expect(poseGuidance('left', 0.7, 0).status).toBe('in_target')
+    expect(poseGuidance('left', 0.75, 0)).toEqual({ status: 'turn_less', progress: 1, direction: 'right' })
   })
 
   it('derecha usa el yaw negativo; girar al lado contrario no avanza', () => {
-    expect(poseGuidance('right', -0.4, 0).status).toBe('in_target')
+    expect(poseGuidance('right', -0.5, 0).status).toBe('in_target')
     expect(poseGuidance('right', -0.15, 0)).toMatchObject({ status: 'turn_more', direction: 'right' })
-    expect(poseGuidance('right', 0.3, 0)).toEqual({ status: 'turn_more', progress: 0, direction: 'right' })
-    expect(poseGuidance('right', -0.55, 0)).toMatchObject({ status: 'turn_less', direction: 'left' })
+    expect(poseGuidance('right', 0.4, 0)).toEqual({ status: 'turn_more', progress: 0, direction: 'right' })
+    expect(poseGuidance('right', -0.75, 0)).toMatchObject({ status: 'turn_less', direction: 'left' })
   })
 
-  it('abajo y arriba usan el pitch', () => {
-    // Franja 0.22..0.80; zona 0.365..0.655; centro 0.51.
-    expect(poseGuidance('down', 0, 0.5).status).toBe('in_target')
-    expect(poseGuidance('down', 0, 0.1)).toMatchObject({ status: 'turn_more', direction: 'down' })
-    expect(poseGuidance('down', 0, 0.7)).toMatchObject({ status: 'turn_less', direction: 'up' })
-    expect(poseGuidance('up', 0, -0.5).status).toBe('in_target')
-    expect(poseGuidance('up', 0, -0.1)).toMatchObject({ status: 'turn_more', direction: 'up' })
-    expect(poseGuidance('up', 0, -0.7)).toMatchObject({ status: 'turn_less', direction: 'down' })
+  it('abajo y arriba usan el pitch (zonas 0.60..1.20 y -1.20..-0.40)', () => {
+    expect(poseGuidance('down', 0, 0.9).status).toBe('in_target')
+    expect(poseGuidance('down', 0, 0.3)).toMatchObject({ status: 'turn_more', direction: 'down' })
+    expect(poseGuidance('down', 0, 0.3).progress).toBeCloseTo(0.333, 3)
+    expect(poseGuidance('down', 0, 1.3)).toMatchObject({ status: 'turn_less', direction: 'up' })
+    expect(poseGuidance('up', 0, -0.8).status).toBe('in_target')
+    expect(poseGuidance('up', 0, -0.2)).toMatchObject({ status: 'turn_more', direction: 'up' })
+    expect(poseGuidance('up', 0, -1.3)).toMatchObject({ status: 'turn_less', direction: 'down' })
   })
 
   it('el otro eje fuera: endereza (lado con la cabeza inclinada, vertical con la cabeza girada)', () => {
-    const tilted = poseGuidance('left', 0.4, 0.25)
-    expect(tilted.status).toBe('straighten')
-    expect(tilted.direction).toBe('up')
-    expect(poseGuidance('left', 0.4, -0.25).direction).toBe('down')
-    expect(poseGuidance('left', 0.4, 0.2).status).toBe('in_target')
-    expect(poseGuidance('down', 0.13, 0.5)).toMatchObject({ status: 'straighten', direction: 'right' })
-    expect(poseGuidance('down', -0.13, 0.5)).toMatchObject({ status: 'straighten', direction: 'left' })
+    expect(poseGuidance('left', 0.5, 0.45)).toMatchObject({ status: 'straighten', direction: 'up' })
+    expect(poseGuidance('left', 0.5, -0.45)).toMatchObject({ status: 'straighten', direction: 'down' })
+    expect(poseGuidance('left', 0.5, 0.4).status).toBe('in_target')
+    expect(poseGuidance('down', 0.13, 0.9)).toMatchObject({ status: 'straighten', direction: 'right' })
+    expect(poseGuidance('down', -0.13, 0.9)).toMatchObject({ status: 'straighten', direction: 'left' })
+    expect(poseGuidance('down', 0.12, 0.6).status).toBe('in_target')
   })
 
-  it('el progreso crece hacia el centro de la franja', () => {
+  it('el progreso crece hacia el CENTRO de la zona', () => {
     const values = [0, 0.1, 0.2, 0.29].map((yaw) => poseGuidance('left', yaw, 0).progress)
     expect([...values].sort((a, b) => a - b)).toEqual(values)
-    expect(values[3]).toBeGreaterThan(0.7)
+    expect(values[3]).toBeGreaterThan(0.55)
+    expect(poseGuidance('left', 0.5, 0).progress).toBe(1)
   })
 
-  it('todo lo que está en zona también lo clasifica el servidor como la pose pedida', () => {
-    const cases: [Parameters<typeof poseGuidance>[0], number, number][] = [
-      ['front', 0.08, 0.1],
-      ['left', 0.3, 0.22],
-      ['left', 0.5, -0.22],
-      ['right', -0.3, 0],
-      ['right', -0.5, 0.2],
-      ['down', 0.11, 0.37],
-      ['down', -0.11, 0.65],
-      ['up', 0, -0.37],
-      ['up', 0.1, -0.65],
-    ]
-    for (const [target, yaw, pitch] of cases) {
-      expect(poseGuidance(target, yaw, pitch).status).toBe('in_target')
-      expect(classifyPose(yaw, pitch)).toBe(target)
+  it('con `widen` la zona crece por cada lado en ambos ejes', () => {
+    expect(poseGuidance('left', 0.25, 0, CAPTURE_ZONES, 0).status).toBe('turn_more')
+    expect(poseGuidance('left', 0.25, 0, CAPTURE_ZONES, AUTO_CAPTURE_EXIT_WIDEN).status).toBe('in_target')
+    expect(poseGuidance('left', 0.23, 0, CAPTURE_ZONES, AUTO_CAPTURE_EXIT_WIDEN).status).toBe('turn_more')
+    expect(poseGuidance('left', 0.5, 0.45, CAPTURE_ZONES, AUTO_CAPTURE_EXIT_WIDEN).status).toBe('in_target')
+    expect(poseGuidance('front', 0.15, 0.35, CAPTURE_ZONES, AUTO_CAPTURE_EXIT_WIDEN).status).toBe('in_target')
+    expect(poseGuidance('front', 0.17, 0, CAPTURE_ZONES, AUTO_CAPTURE_EXIT_WIDEN).status).toBe('straighten')
+    expect(poseGuidance('front', 0, 0.37, CAPTURE_ZONES, AUTO_CAPTURE_EXIT_WIDEN).status).toBe('straighten')
+  })
+
+  it('la zona de captura queda dentro de lo que acepta el servidor (con margen)', () => {
+    for (const target of ['front', 'left', 'right', 'down', 'up'] as const) {
+      const zone = CAPTURE_ZONES[target]
+      const points = [
+        [zone.yaw.min, zone.pitch.min],
+        [zone.yaw.min, zone.pitch.max],
+        [zone.yaw.max, zone.pitch.min],
+        [zone.yaw.max, zone.pitch.max],
+        [(zone.yaw.min + zone.yaw.max) / 2, (zone.pitch.min + zone.pitch.max) / 2],
+      ] as const
+      for (const [yaw, pitch] of points) {
+        expect(poseGuidance(target, yaw, pitch).status).toBe('in_target')
+        expect(classifyPose(yaw, pitch)).toBe(target)
+        expect(poseGuidance(target, yaw, pitch, SERVER_ZONES).status).toBe('in_target')
+      }
+    }
+  })
+
+  it('SERVER_ZONES describe la misma regla que classifyPose', () => {
+    const targets = ['front', 'left', 'right', 'down', 'up'] as const
+    for (let yaw = -1.1; yaw < 1.1; yaw += 0.05) {
+      for (let pitch = -1.8; pitch < 1.8; pitch += 0.05) {
+        const server = classifyPose(yaw + 0.005, pitch + 0.005)
+        for (const target of targets) {
+          expect(poseGuidance(target, yaw + 0.005, pitch + 0.005, SERVER_ZONES).status === 'in_target').toBe(server === target)
+        }
+      }
     }
   })
 
@@ -329,17 +390,107 @@ describe('poseGuidance', () => {
     expect(screenDirection('right', true)).toBe('right')
     expect(screenDirection('left', false)).toBe('right')
     expect(screenDirection('up', false)).toBe('up')
-    // Con el cuadro sin espejar, girar a la izquierda de la persona mueve la nariz a la derecha de la imagen (yaw > 0).
     const guidance = poseGuidance('left', 0.1, 0)
     expect(guidance.direction).toBe('left')
     expect(screenDirection(guidance.direction ?? 'up', true)).toBe('left')
   })
 })
 
+describe('createPoseSmoother (media móvil exponencial)', () => {
+  it('el primer cuadro pasa tal cual y los siguientes pesan alpha 0.35', () => {
+    expect(POSE_SMOOTHING_ALPHA).toBe(0.35)
+    const smoother = createPoseSmoother()
+    expect(smoother.current()).toBeNull()
+    expect(smoother.push({ yaw: 0, pitch: 0 })).toEqual({ yaw: 0, pitch: 0 })
+    const second = smoother.push({ yaw: 1, pitch: -1 })
+    expect(second.yaw).toBeCloseTo(0.35, 9)
+    expect(second.pitch).toBeCloseTo(-0.35, 9)
+    const third = smoother.push({ yaw: 1, pitch: -1 })
+    expect(third.yaw).toBeCloseTo(0.35 + 0.35 * 0.65, 9)
+    expect(smoother.current()).toEqual(third)
+  })
+
+  it('converge al valor sostenido y atenúa el temblor', () => {
+    const smoother = createPoseSmoother()
+    let last = smoother.push({ yaw: 0.3, pitch: 0 })
+    for (let i = 0; i < 40; i += 1) last = smoother.push({ yaw: 0.3 + (i % 2 === 0 ? 0.04 : -0.04), pitch: 0 })
+    expect(Math.abs(last.yaw - 0.3)).toBeLessThan(0.03)
+  })
+
+  it('reinicia al perder la cara: el siguiente cuadro empieza de cero', () => {
+    const smoother = createPoseSmoother()
+    smoother.push({ yaw: 0.5, pitch: 0.5 })
+    smoother.reset()
+    expect(smoother.current()).toBeNull()
+    expect(smoother.push({ yaw: -0.2, pitch: 0.1 })).toEqual({ yaw: -0.2, pitch: 0.1 })
+  })
+
+  it('un cuadro con geometría rota (±99) no se promedia: reinicia y sale tal cual', () => {
+    const smoother = createPoseSmoother()
+    smoother.push({ yaw: 0.1, pitch: 0.1 })
+    expect(smoother.push({ yaw: 0.1, pitch: POSE_RAW_CAP })).toEqual({ yaw: 0.1, pitch: POSE_RAW_CAP })
+    expect(smoother.current()).toBeNull()
+  })
+})
+
+describe('createZoneHysteresis (entrar con la zona, salir con la ampliada)', () => {
+  it('entra en 0.30 y sigue dentro hasta pasar 0.30 - 0.06', () => {
+    const zone = createZoneHysteresis()
+    expect(zone.evaluate('left', 0.28, 0).status).toBe('turn_more')
+    expect(zone.evaluate('left', 0.31, 0).status).toBe('in_target')
+    expect(zone.evaluate('left', 0.25, 0).status).toBe('in_target')
+    // Fuera de la ampliada: se explica con la zona normal.
+    expect(zone.evaluate('left', 0.23, 0)).toMatchObject({ status: 'turn_more', direction: 'left' })
+    // Ya fuera: para volver hay que entrar de nuevo con la zona normal.
+    expect(zone.evaluate('left', 0.27, 0).status).toBe('turn_more')
+    expect(zone.evaluate('left', 0.3, 0).status).toBe('in_target')
+  })
+
+  it('con ruido de ±0.04 alrededor del borde no parpadea (sin histéresis sí)', () => {
+    const noisy = (index: number) => 0.3 + (index % 2 === 0 ? 0.04 : -0.04)
+    const zone = createZoneHysteresis()
+    expect(zone.evaluate('left', 0.31, 0).status).toBe('in_target')
+    const statuses = Array.from({ length: 20 }, (_, i) => zone.evaluate('left', noisy(i), 0).status)
+    expect(new Set(statuses)).toEqual(new Set(['in_target']))
+    const plain = Array.from({ length: 20 }, (_, i) => poseGuidance('left', noisy(i), 0).status)
+    expect(new Set(plain).size).toBeGreaterThan(1)
+  })
+
+  it('también ampliada en el otro eje y en frente', () => {
+    const zone = createZoneHysteresis()
+    expect(zone.evaluate('left', 0.5, 0.39).status).toBe('in_target')
+    expect(zone.evaluate('left', 0.5, 0.45).status).toBe('in_target')
+    expect(zone.evaluate('left', 0.5, 0.47).status).toBe('straighten')
+    const front = createZoneHysteresis()
+    expect(front.evaluate('front', 0.15, 0).status).toBe('straighten')
+    expect(front.evaluate('front', 0.09, 0).status).toBe('in_target')
+    expect(front.evaluate('front', 0.15, 0).status).toBe('in_target')
+    expect(front.evaluate('front', 0.17, 0).status).toBe('straighten')
+  })
+
+  it('cambiar de pose o perder la cara empieza fuera', () => {
+    const zone = createZoneHysteresis()
+    zone.evaluate('left', 0.4, 0)
+    expect(zone.evaluate('right', -0.25, 0).status).toBe('turn_more')
+    zone.evaluate('right', -0.4, 0)
+    expect(zone.evaluate('right', null, null).status).toBe('no_face')
+    expect(zone.evaluate('right', -0.25, 0).status).toBe('turn_more')
+    zone.evaluate('right', -0.4, 0)
+    zone.reset()
+    expect(zone.evaluate('right', -0.25, 0).status).toBe('turn_more')
+  })
+})
+
 describe('createStabilityTracker', () => {
   const pose = 'front' as const
 
-  it('dispara tras 600 ms continuos en la zona y solo una vez por entrada', () => {
+  it('los tiempos acordados: 500 ms de zona, 250 ms de tolerancia, 400 ms para re-armar', () => {
+    expect(AUTO_CAPTURE_HOLD_MS).toBe(500)
+    expect(AUTO_CAPTURE_GRACE_MS).toBe(250)
+    expect(AUTO_CAPTURE_REARM_MS).toBe(400)
+  })
+
+  it('dispara tras 500 ms en la zona y solo una vez por entrada', () => {
     const tracker = createStabilityTracker()
     expect(tracker.update({ now: 0, pose, eligible: true })).toBe(false)
     expect(tracker.update({ now: AUTO_CAPTURE_HOLD_MS - 1, pose, eligible: true })).toBe(false)
@@ -350,14 +501,56 @@ describe('createStabilityTracker', () => {
     expect(tracker.count(pose)).toBe(1)
   })
 
-  it('salir de la zona reinicia el tiempo', () => {
+  it('una salida breve (hasta 250 ms) pausa la cuenta, no la reinicia', () => {
+    const tracker = createStabilityTracker()
+    tracker.update({ now: 0, pose, eligible: true })
+    tracker.update({ now: 300, pose, eligible: true })
+    expect(tracker.heldMs()).toBe(300)
+    tracker.update({ now: 350, pose, eligible: false })
+    // Vuelve a los 250 ms justos: la cuenta sigue en 300 y se reanuda desde aquí.
+    expect(tracker.update({ now: 600, pose, eligible: true })).toBe(false)
+    expect(tracker.heldMs()).toBe(300)
+    expect(tracker.update({ now: 799, pose, eligible: true })).toBe(false)
+    expect(tracker.update({ now: 800, pose, eligible: true })).toBe(true)
+  })
+
+  it('varias salidas breves seguidas siguen sin reiniciar', () => {
+    const tracker = createStabilityTracker()
+    let now = 0
+    tracker.update({ now, pose, eligible: true })
+    for (let i = 0; i < 4; i += 1) {
+      now += 100
+      tracker.update({ now, pose, eligible: true })
+      now += 100
+      tracker.update({ now, pose, eligible: false })
+      now += 100
+      tracker.update({ now, pose, eligible: true })
+    }
+    expect(tracker.heldMs()).toBe(400)
+    now += 100
+    expect(tracker.update({ now, pose, eligible: true })).toBe(true)
+  })
+
+  it('una salida de más de 250 ms reinicia la cuenta', () => {
     const tracker = createStabilityTracker()
     tracker.update({ now: 0, pose, eligible: true })
     tracker.update({ now: 400, pose, eligible: true })
     tracker.update({ now: 450, pose, eligible: false })
-    expect(tracker.update({ now: 500, pose, eligible: true })).toBe(false)
-    expect(tracker.update({ now: 500 + AUTO_CAPTURE_HOLD_MS - 1, pose, eligible: true })).toBe(false)
-    expect(tracker.update({ now: 500 + AUTO_CAPTURE_HOLD_MS, pose, eligible: true })).toBe(true)
+    expect(tracker.update({ now: 701, pose, eligible: true })).toBe(false)
+    expect(tracker.heldMs()).toBe(0)
+    expect(tracker.update({ now: 701 + AUTO_CAPTURE_HOLD_MS - 1, pose, eligible: true })).toBe(false)
+    expect(tracker.update({ now: 701 + AUTO_CAPTURE_HOLD_MS, pose, eligible: true })).toBe(true)
+  })
+
+  it('una salida larga con varios cuadros fuera también reinicia aunque no haya vuelto todavía', () => {
+    const tracker = createStabilityTracker()
+    tracker.update({ now: 0, pose, eligible: true })
+    tracker.update({ now: 400, pose, eligible: true })
+    tracker.update({ now: 450, pose, eligible: false })
+    tracker.update({ now: 700, pose, eligible: false })
+    expect(tracker.heldMs()).toBe(400)
+    tracker.update({ now: 701, pose, eligible: false })
+    expect(tracker.heldMs()).toBe(0)
   })
 
   it('se re-arma tras salir al menos 400 ms y volver', () => {
@@ -370,7 +563,7 @@ describe('createStabilityTracker', () => {
     tracker.update({ now: 1000 + AUTO_CAPTURE_REARM_MS - 1, pose, eligible: false })
     tracker.update({ now: 1500, pose, eligible: true })
     expect(tracker.update({ now: 3000, pose, eligible: true })).toBe(false)
-    // Sale 400 ms o más: vuelve a poder disparar tras otros 600 ms.
+    // Sale 400 ms o más: vuelve a poder disparar tras otros 500 ms.
     tracker.update({ now: 3100, pose, eligible: false })
     tracker.update({ now: 3100 + AUTO_CAPTURE_REARM_MS, pose, eligible: false })
     expect(tracker.update({ now: 4000, pose, eligible: true })).toBe(false)
@@ -420,6 +613,7 @@ describe('createStabilityTracker', () => {
     tracker.consume(pose)
     tracker.reset()
     expect(tracker.count(pose)).toBe(1)
+    expect(tracker.heldMs()).toBe(0)
     // Armado de nuevo, pero el tope de la pose sigue lleno: no dispara.
     tracker.update({ now: 1000, pose, eligible: true })
     expect(tracker.update({ now: 1600, pose, eligible: true })).toBe(false)
