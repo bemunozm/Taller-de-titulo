@@ -1,7 +1,5 @@
 import { useEffect, useRef } from 'react';
 import { UserIcon, CpuChipIcon, ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
-import { Subheading } from '@/components/ui/Heading';
-import { Text } from '@/components/ui/Text';
 import { Badge } from '@/components/ui/Badge';
 
 export interface TranscriptMessage {
@@ -9,15 +7,24 @@ export interface TranscriptMessage {
   role: 'user' | 'assistant';
   content: string;
   timestamp: Date;
+  /** `system`: aviso del kiosko (no es habla de nadie); por defecto `speech`. */
+  kind?: 'speech' | 'system';
 }
 
 interface TranscriptDisplayProps {
   messages: TranscriptMessage[];
 }
 
+/**
+ * Transcripción de la llamada. Ocupa el espacio flexible que le deja la
+ * pantalla (el padre es una columna de altura fija) y desplaza SOLO su propia
+ * lista, pegada siempre al último mensaje: la página nunca se mueve.
+ */
 export function TranscriptDisplay({ messages }: TranscriptDisplayProps) {
   const listRef = useRef<HTMLDivElement>(null);
   const messageCount = messages.length;
+  // Un turno que crece (deltas) también debe mantener el final a la vista.
+  const lastLength = messages[messages.length - 1]?.content.length ?? 0;
 
   // La conversación crece hacia abajo: siempre se ve lo último que se dijo.
   useEffect(() => {
@@ -25,80 +32,93 @@ export function TranscriptDisplay({ messages }: TranscriptDisplayProps) {
     if (list) {
       list.scrollTop = list.scrollHeight;
     }
-  }, [messageCount]);
-
-  if (messages.length === 0) {
-    return (
-      <div className="bg-white dark:bg-zinc-900 rounded-2xl shadow-xl border border-zinc-200 dark:border-zinc-800 p-6">
-        <div className="flex items-center gap-3 mb-6">
-          <div className="w-10 h-10 bg-blue-100 dark:bg-blue-900/30 rounded-lg flex items-center justify-center">
-            <ChatBubbleLeftRightIcon className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-          </div>
-          <Subheading>Transcripción</Subheading>
-        </div>
-        <Text className="text-center py-12">
-          La conversación aparecerá aquí...
-        </Text>
-      </div>
-    );
-  }
+  }, [messageCount, lastLength]);
 
   return (
-    <div className="bg-white dark:bg-zinc-900 rounded-2xl shadow-xl border border-zinc-200 dark:border-zinc-800 p-5">
-      <div className="flex items-center justify-between mb-6">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 bg-blue-100 dark:bg-blue-900/30 rounded-lg flex items-center justify-center">
-            <ChatBubbleLeftRightIcon className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-          </div>
-          <Subheading>Transcripción</Subheading>
+    <section
+      aria-label="Transcripción"
+      className="flex min-h-24 flex-1 flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+    >
+      <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <ChatBubbleLeftRightIcon aria-hidden="true" className="size-5 text-blue-600 dark:text-blue-400" />
+          <h2 className="text-base/6 font-semibold text-zinc-950 dark:text-white">Transcripción</h2>
         </div>
-        <Badge color="zinc">{messages.length} mensajes</Badge>
+        {messages.length > 0 && <Badge color="zinc">{messages.length} mensajes</Badge>}
       </div>
 
-      <div ref={listRef} className="space-y-4 max-h-[min(38dvh,26rem)] overflow-y-auto pr-2 scrollbar-thin scrollbar-thumb-zinc-300 dark:scrollbar-thumb-zinc-700 scrollbar-track-transparent">
-        {messages.map((message) => (
-          <div
-            key={message.id}
-            className={`flex gap-3 ${message.role === 'user' ? 'justify-end' : 'justify-start'} animate-in fade-in slide-in-from-bottom-2 duration-300`}
-          >
-            {/* Avatar del conserje (izquierda) */}
-            {message.role === 'assistant' && (
-              <div className="flex-shrink-0 w-9 h-9 rounded-full bg-gradient-to-br from-blue-600 to-purple-600 flex items-center justify-center shadow-lg">
-                <CpuChipIcon className="w-5 h-5 text-white" />
-              </div>
-            )}
+      <div
+        ref={listRef}
+        role="log"
+        aria-live="polite"
+        aria-label="Transcripción de la conversación"
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain pr-1"
+      >
+        {messages.length === 0 && (
+          <p className="py-6 text-center text-base/6 text-zinc-500 dark:text-zinc-400">
+            La conversación aparecerá aquí...
+          </p>
+        )}
 
-            {/* Burbuja de mensaje */}
-            <div
-              className={`max-w-[85%] rounded-2xl px-4 py-3 shadow-sm ${
-                message.role === 'user'
-                  ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100'
-                  : 'bg-gradient-to-br from-blue-600 to-blue-700 text-white'
-              }`}
+        {messages.map((message) =>
+          message.kind === 'system' ? (
+            <p
+              key={message.id}
+              className="mx-auto max-w-[90%] rounded-full bg-zinc-100 dark:bg-zinc-800 px-4 py-1.5 text-center text-sm text-zinc-600 dark:text-zinc-300"
             >
-              <p className="text-base leading-relaxed whitespace-pre-wrap">{message.content}</p>
-              <p
-                className={`text-xs mt-2 font-mono ${
-                  message.role === 'user' ? 'text-zinc-500 dark:text-zinc-400' : 'text-blue-200'
+              {message.content}
+            </p>
+          ) : (
+            <div
+              key={message.id}
+              className={`flex gap-2 ${message.role === 'user' ? 'justify-end' : 'justify-start'} animate-in fade-in slide-in-from-bottom-2 duration-300`}
+            >
+              {/* Avatar del conserje (izquierda) */}
+              {message.role === 'assistant' && (
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-blue-600 to-purple-600 shadow-lg">
+                  <CpuChipIcon className="size-4 text-white" />
+                </div>
+              )}
+
+              {/* Burbuja de mensaje */}
+              <div
+                className={`max-w-[85%] rounded-2xl px-3 py-2 shadow-sm ${
+                  message.role === 'user'
+                    ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100'
+                    : 'bg-gradient-to-br from-blue-600 to-blue-700 text-white'
                 }`}
               >
-                {message.timestamp.toLocaleTimeString('es-CL', {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                  second: '2-digit',
-                })}
-              </p>
-            </div>
-
-            {/* Avatar del usuario (derecha) */}
-            {message.role === 'user' && (
-              <div className="flex-shrink-0 w-9 h-9 rounded-full bg-gradient-to-br from-zinc-600 to-zinc-700 dark:from-zinc-700 dark:to-zinc-800 flex items-center justify-center shadow-lg">
-                <UserIcon className="w-5 h-5 text-white" />
+                <p
+                  className={`text-xs font-semibold uppercase tracking-wide mb-0.5 ${
+                    message.role === 'user' ? 'text-zinc-500 dark:text-zinc-400' : 'text-blue-200'
+                  }`}
+                >
+                  {message.role === 'user' ? 'Visitante' : 'Sofía'}
+                </p>
+                <p className="text-base leading-snug whitespace-pre-wrap wrap-break-word">{message.content}</p>
+                <p
+                  className={`text-[0.7rem] mt-1 font-mono ${
+                    message.role === 'user' ? 'text-zinc-500 dark:text-zinc-400' : 'text-blue-200'
+                  }`}
+                >
+                  {message.timestamp.toLocaleTimeString('es-CL', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })}
+                </p>
               </div>
-            )}
-          </div>
-        ))}
+
+              {/* Avatar del usuario (derecha) */}
+              {message.role === 'user' && (
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-zinc-600 to-zinc-700 dark:from-zinc-700 dark:to-zinc-800 shadow-lg">
+                  <UserIcon className="size-4 text-white" />
+                </div>
+              )}
+            </div>
+          ),
+        )}
       </div>
-    </div>
+    </section>
   );
 }

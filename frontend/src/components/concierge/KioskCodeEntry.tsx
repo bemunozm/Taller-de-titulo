@@ -14,7 +14,7 @@ const keyLabel = (key: string): string => (/[0-9]/.test(key) ? `Número ${key}` 
 const SLOTS = Array.from({ length: SHORT_CODE_LENGTH }, (_, index) => index)
 
 const KEY_CLASS =
-  'h-14 rounded-xl bg-zinc-800 font-mono text-xl font-semibold text-white transition-[background-color,scale] duration-150 ease-out active:scale-[0.97] active:bg-zinc-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-300 disabled:opacity-40 disabled:active:scale-100 motion-reduce:transition-none motion-reduce:active:scale-100'
+  'h-full min-h-11 rounded-xl bg-zinc-800 font-mono text-xl font-semibold text-white transition-[background-color,scale] duration-150 ease-out active:scale-[0.97] active:bg-zinc-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-300 disabled:opacity-40 disabled:active:scale-100 motion-reduce:transition-none motion-reduce:active:scale-100'
 
 interface KioskCodeEntryProps {
   /** Volver al inicio (inactividad, fin del resultado). */
@@ -39,7 +39,7 @@ export function KioskCodeEntry({ onExit, onBackToCamera }: KioskCodeEntryProps) 
 
   if (phase === 'result' && outcome) {
     return (
-      <div className="mx-auto w-full max-w-md">
+      <div className="mx-auto flex min-h-0 w-full max-w-md flex-1 flex-col">
         <KioskNotice {...describeQrOutcome(outcome)} focusOnMount>
           <Button color="cyan" onClick={onExit} className="mt-10 min-h-16 w-full items-center! text-lg!">
             Volver al inicio
@@ -54,7 +54,7 @@ export function KioskCodeEntry({ onExit, onBackToCamera }: KioskCodeEntryProps) 
       key={index}
       aria-hidden="true"
       className={clsx(
-        'flex h-14 w-10 items-center justify-center rounded-xl bg-zinc-900 font-mono text-2xl font-semibold text-white ring-2 min-[400px]:w-11',
+        'flex h-12 w-10 items-center justify-center rounded-xl bg-zinc-900 font-mono text-2xl font-semibold text-white ring-2 min-[400px]:w-11',
         notFound ? 'ring-rose-400' : index === code.length && !isPaused ? 'ring-cyan-400' : 'ring-zinc-700',
       )}
     >
@@ -63,18 +63,18 @@ export function KioskCodeEntry({ onExit, onBackToCamera }: KioskCodeEntryProps) 
   )
 
   return (
-    <section aria-labelledby="kiosk-code-title" className="mx-auto w-full max-w-md">
-      <div className="text-center">
+    <section aria-labelledby="kiosk-code-title" className="mx-auto flex min-h-0 w-full max-w-md flex-1 flex-col">
+      <div className="shrink-0 text-center">
         <h2
           id="kiosk-code-title"
-          className="font-[Outfit,ui-sans-serif,system-ui,sans-serif] text-3xl font-semibold tracking-tight text-white"
+          className="font-[Outfit,ui-sans-serif,system-ui,sans-serif] text-2xl font-semibold tracking-tight text-white"
         >
           Escribe tu código
         </h2>
-        <p className="mt-2 text-lg/7 text-zinc-300">Son 8 letras y números. Están bajo el código QR de tu pase.</p>
+        <p className="mt-1 text-base/6 text-zinc-300">Son 8 letras y números. Están bajo el código QR de tu pase.</p>
       </div>
 
-      <div role="group" aria-label="Código escrito" className="mt-6 flex items-center justify-center gap-1.5">
+      <div role="group" aria-label="Código escrito" className="mt-3 flex shrink-0 items-center justify-center gap-1.5">
         {SLOTS.slice(0, SHORT_CODE_GROUP_LENGTH).map(cell)}
         <span aria-hidden="true" className="h-0.5 w-2.5 shrink-0 rounded-full bg-zinc-600" />
         {SLOTS.slice(SHORT_CODE_GROUP_LENGTH).map(cell)}
@@ -83,7 +83,7 @@ export function KioskCodeEntry({ onExit, onBackToCamera }: KioskCodeEntryProps) 
         {code.length === 0 ? 'Todavía no escribes nada.' : `Llevas ${code.length} de ${SHORT_CODE_LENGTH} caracteres.`}
       </p>
 
-      <div className="mt-4 min-h-16">
+      <div className="mt-2 min-h-12 shrink-0">
         {isPaused ? (
           <KioskPauseNotice
             seconds={pausedSeconds}
@@ -98,7 +98,8 @@ export function KioskCodeEntry({ onExit, onBackToCamera }: KioskCodeEntryProps) 
         ) : null}
       </div>
 
-      <div className="grid grid-cols-7 gap-1.5">
+      {/* El teclado toma el alto que sobra: cinco filas que se reparten el espacio, nunca bajo 44 px. */}
+      <div className="grid min-h-0 flex-1 grid-cols-7 grid-rows-5 gap-1.5">
         {KEYS.map((key) => (
           <button
             key={key}
@@ -122,11 +123,11 @@ export function KioskCodeEntry({ onExit, onBackToCamera }: KioskCodeEntryProps) 
         </button>
       </div>
 
-      <Button color="cyan" disabled={!canSubmit} onClick={submit} className="mt-5 min-h-16 w-full items-center! text-lg!">
+      <Button color="cyan" disabled={!canSubmit} onClick={submit} className="mt-2 min-h-12 w-full shrink-0 items-center! text-lg!">
         {isRedeeming ? 'Revisando el código…' : 'Entrar'}
       </Button>
 
-      <Button outline disabled={isRedeeming} onClick={onBackToCamera} className="mt-3 min-h-16 w-full items-center! text-lg!">
+      <Button outline disabled={isRedeeming} onClick={onBackToCamera} className="mt-2 min-h-12 w-full shrink-0 items-center! text-lg!">
         <ArrowLeftIcon data-slot="icon" />
         Volver a la cámara
       </Button>

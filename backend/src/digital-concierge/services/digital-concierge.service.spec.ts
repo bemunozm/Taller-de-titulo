@@ -28,6 +28,7 @@ import { RealtimeVoiceTokenService } from './realtime-voice-token.service';
 import { UsersService } from '../../users/users.service';
 import { FamiliesService } from '../../families/families.service';
 import { VisitsService } from '../../visits/visits.service';
+import { ResidentDecisionBus } from './resident-decision.bus';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { VisitEntryAlreadyRegisteredException } from '../../visits/visit-entry-already-registered.exception';
 import { NotificationsGateway } from '../../notifications/notifications.gateway';
@@ -113,6 +114,7 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       { isEnabled: () => false } as unknown as SmsService,
       {} as unknown as QRCodeService,
       noConfig,
+      new ResidentDecisionBus(),
     );
   });
 
@@ -144,9 +146,40 @@ describe('DigitalConciergeService.saveVisitorData', () => {
 
       expect(result.ok).toBe(false);
       expect(result.campo).toBe('rut');
-      expect(result.mensaje).toContain('12345678-9');
+      expect(result.mensaje).toContain('12.345.678 guion 9');
+      expect(result.mensaje).toContain('dígito a dígito: 1 2 3 4 5 6 7 8');
       expect(session.visitorRut).toBeNull();
       expect(result.saved.rut).toBeNull();
+    });
+
+    it.each([
+      [
+        'doce millones trescientos cuarenta y cinco mil seiscientos setenta y ocho guion cinco',
+        '12.345.678-5',
+      ],
+      ['12.345.678 guion 5', '12.345.678-5'],
+      ['12 punto 345 punto 678 raya cinco', '12.345.678-5'],
+      ['uno dos tres cuatro cinco seis siete ocho cinco', '12.345.678-5'],
+    ])('RUT dictado %j se normaliza y se guarda', async (spoken, expected) => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, { rut: spoken });
+
+      expect(result.ok).toBe(true);
+      expect(session.visitorRut).toBe(expected);
+    });
+
+    it('RUT dictado con un dígito mal oído: no se guarda y la voz relee lo entendido', async () => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, {
+        rut: 'veintiún millones ciento noventa y nueve mil ciento treinta y ocho guion cinco',
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.campo).toBe('rut');
+      expect(result.mensaje).toContain('21.199.138 guion 5');
+      expect(session.visitorRut).toBeNull();
     });
 
     it('acepta un pasaporte extranjero válido (no parece RUT) sin exigir dígito verificador', async () => {
@@ -158,6 +191,31 @@ describe('DigitalConciergeService.saveVisitorData', () => {
 
       expect(result.ok).toBe(true);
       expect(session.visitorRut).toBe('AB123456');
+    });
+
+    it('guarda el pasaporte dictado con espacios sin ellos y dentro del largo de la columna (32)', async () => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, {
+        rut: 'a b 1 2 3 4 5 6 7',
+      });
+
+      expect(result.ok).toBe(true);
+      expect(session.visitorRut).toBe('AB1234567');
+      expect(session.visitorRut).not.toMatch(/\s/);
+      expect((session.visitorRut ?? '').length).toBeLessThanOrEqual(32);
+    });
+
+    it('un pasaporte con espacios que supera el largo válido se rechaza sin guardar nada', async () => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, {
+        rut: 'a b c d 1 2 3 4 5 6 7 8 9 0',
+        nombre: 'Ana',
+      });
+
+      expect(result.ok).toBe(false);
+      expect(session.visitorRut).toBeNull();
     });
 
     it('rechaza un valor que no parece RUT ni pasaporte válido', async () => {
@@ -309,6 +367,145 @@ describe('DigitalConciergeService.saveVisitorData', () => {
     });
   });
 
+  describe('getRequestState (tool consultar_estado_solicitud)', () => {
+    function visit(
+      overrides: Partial<Visit> = {},
+    ): NonNullable<ConciergeSession['createdVisit']> {
+      return {
+        id: 'visit-1',
+        status: VisitStatus.AWAITING_APPROVAL,
+        respondedAt: null,
+        ...overrides,
+      } as NonNullable<ConciergeSession['createdVisit']>;
+    }
+
+    it('sin solicitud enviada: esperando, solicitudEnviada=false, acceso cerrado', () => {
+      expect(
+        service.getRequestState(
+          makeSession({ residentResponse: null, createdVisit: null }),
+        ),
+      ).toEqual({
+        estado: 'esperando',
+        accesoAbierto: false,
+        solicitudEnviada: false,
+      });
+    });
+
+    it('solicitud en espera: esperando, acceso cerrado', () => {
+      expect(
+        service.getRequestState(
+          makeSession({ residentResponse: 'pending', createdVisit: visit() }),
+        ),
+      ).toEqual({
+        estado: 'esperando',
+        accesoAbierto: false,
+        solicitudEnviada: true,
+      });
+    });
+
+    it('aprobada con ingreso efectivo: accesoAbierto=true', () => {
+      expect(
+        service.getRequestState(
+          makeSession({
+            residentResponse: 'approved',
+            entryRegistered: true,
+            createdVisit: visit({
+              status: VisitStatus.PENDING,
+              respondedAt: new Date(),
+            }),
+          }),
+        ),
+      ).toEqual({
+        estado: 'aprobada',
+        accesoAbierto: true,
+        solicitudEnviada: true,
+      });
+    });
+
+    it('aprobada sin apertura (sin hub físico): aprobada con accesoAbierto=false, nunca rechazada', () => {
+      const state = service.getRequestState(
+        makeSession({
+          residentResponse: 'approved',
+          entryRegistered: false,
+          createdVisit: visit({
+            status: VisitStatus.PENDING,
+            respondedAt: new Date(),
+          }),
+        }),
+      );
+      expect(state.estado).toBe('aprobada');
+      expect(state.accesoAbierto).toBe(false);
+    });
+
+    it('aprobada con el ingreso aún sin persistir: accesoAbierto=null (nunca true por defecto)', () => {
+      const state = service.getRequestState(
+        makeSession({
+          residentResponse: 'approved',
+          entryRegistered: null,
+          createdVisit: visit({
+            status: VisitStatus.PENDING,
+            respondedAt: new Date(),
+          }),
+        }),
+      );
+      expect(state).toMatchObject({ estado: 'aprobada', accesoAbierto: null });
+    });
+
+    it('la visita manda sobre la sesión: respondida y denegada => rechazada', () => {
+      expect(
+        service.getRequestState(
+          makeSession({
+            residentResponse: 'pending',
+            createdVisit: visit({
+              status: VisitStatus.DENIED,
+              respondedAt: new Date(),
+            }),
+          }),
+        ),
+      ).toEqual({
+        estado: 'rechazada',
+        accesoAbierto: false,
+        solicitudEnviada: true,
+      });
+    });
+
+    it.each([
+      ['la sesión venció', { status: SessionStatus.TIMEOUT }, visit()],
+      [
+        'la solicitud expiró',
+        { status: SessionStatus.ACTIVE },
+        visit({ status: VisitStatus.EXPIRED }),
+      ],
+    ])('sin respuesta: %s', (_label, sessionOverrides, createdVisit) => {
+      expect(
+        service.getRequestState(
+          makeSession({
+            residentResponse: 'pending',
+            createdVisit,
+            ...sessionOverrides,
+          }),
+        ),
+      ).toMatchObject({ estado: 'sin_respuesta', accesoAbierto: false });
+    });
+
+    it('no devuelve datos personales', () => {
+      const state = service.getRequestState(
+        makeSession({
+          visitorName: 'Ana Pérez',
+          visitorRut: '12.345.678-5',
+          residentResponse: 'approved',
+          entryRegistered: true,
+          createdVisit: visit({ respondedAt: new Date() }),
+        }),
+      );
+      expect(Object.keys(state).sort()).toEqual([
+        'accesoAbierto',
+        'estado',
+        'solicitudEnviada',
+      ]);
+    });
+  });
+
   describe('múltiples campos en una sola llamada', () => {
     it('guarda los campos válidos y reporta solo el primer campo inválido (prioridad rut > telefono > patente)', async () => {
       const session = makeSession();
@@ -367,6 +564,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
     resolveByRef: jest.Mock;
     countSendsByRef: jest.Mock;
   };
+  let decisionBus: ResidentDecisionBus;
   let hubGateway: {
     sendDoorOpen: jest.Mock<number, [unknown, unknown]>;
     sendVisitorResponse: jest.Mock<boolean, [unknown, unknown]>;
@@ -389,6 +587,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       smsService as unknown as SmsService,
       qrcodeService as unknown as QRCodeService,
       config,
+      decisionBus,
     );
   }
 
@@ -525,6 +724,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       sendQRCodeSMS: jest.fn().mockResolvedValue(true),
     };
 
+    decisionBus = new ResidentDecisionBus();
     service = buildService();
   });
 
@@ -2644,6 +2844,172 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       visitsService.findAll.mockRejectedValueOnce(new Error('db caída'));
       await expect(service.getHouseContext('15')).resolves.toStrictEqual({
         expectedVisitorsCount: 0,
+      });
+    });
+  });
+
+  describe('voz Live del kiosko: sesión, cierre idempotente y decisión del residente', () => {
+    const ORIGIN = {
+      hubId: 'kiosk-1',
+      source: 'hub' as const,
+      organizationId: ORG,
+    };
+
+    it('startVoiceSession crea la sesión ACTIVE sin token efímero', async () => {
+      (sessionRepository as { create?: jest.Mock }).create = jest.fn(
+        (data: Partial<ConciergeSession>) => data,
+      );
+      const sessionId = await service.startVoiceSession('sock-1', ORIGIN);
+
+      expect(sessionId).toMatch(/^[0-9a-f]{32}$/);
+      expect(sessionRepository.save).toHaveBeenCalledTimes(1);
+      const [saved] = sessionRepository.save.mock.calls[0] as [
+        ConciergeSession,
+      ];
+      expect(saved).toMatchObject({
+        sessionId,
+        status: SessionStatus.ACTIVE,
+        visitorSocketId: 'sock-1',
+        hubId: 'kiosk-1',
+        organizationId: ORG,
+      });
+    });
+
+    it('endSessionIfActive cierra una sesión ACTIVE y no toca una ya cerrada', async () => {
+      useSession(makeSession({ residentResponse: 'approved' }));
+      await expect(
+        service.endSessionIfActive(SESSION_ID, SessionStatus.COMPLETED),
+      ).resolves.toBe(true);
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1', status: SessionStatus.ACTIVE },
+        expect.objectContaining({ status: SessionStatus.COMPLETED }),
+      );
+
+      sessionRepository.update.mockClear();
+      useSession(makeSession({ status: SessionStatus.COMPLETED }));
+      await expect(
+        service.endSessionIfActive(SESSION_ID, SessionStatus.TIMEOUT),
+      ).resolves.toBe(false);
+      expect(sessionRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('endSessionIfActive actualiza con criterio status=ACTIVE (atómico)', async () => {
+      useSession(makeSession());
+      await service.endSessionIfActive(SESSION_ID, SessionStatus.COMPLETED);
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1', status: SessionStatus.ACTIVE },
+        expect.objectContaining({ status: SessionStatus.COMPLETED }),
+      );
+    });
+
+    it('dos cierres concurrentes con estados distintos: el segundo no pisa al primero ni repite efectos', async () => {
+      // Ambos leen ACTIVE; la BD solo deja ganar al primero (affected 1 / 0).
+      useSession(makeSession());
+      sessionRepository.update
+        .mockResolvedValueOnce({ affected: 1 })
+        .mockResolvedValueOnce({ affected: 0 });
+      const expireSpy = jest.spyOn(
+        service as unknown as {
+          applySessionEndedEffects: (s: ConciergeSession) => Promise<void>;
+        },
+        'applySessionEndedEffects',
+      );
+
+      const [first, second] = await Promise.all([
+        service.endSessionIfActive(SESSION_ID, SessionStatus.COMPLETED),
+        service.endSessionIfActive(SESSION_ID, SessionStatus.CANCELLED),
+      ]);
+
+      expect(first).toBe(true);
+      expect(second).toBe(false);
+      expect(expireSpy).toHaveBeenCalledTimes(1);
+      const finalStatuses = sessionRepository.update.mock.calls.map(
+        (call: unknown[]) => (call[1] as { status: SessionStatus }).status,
+      );
+      expect(finalStatuses).toEqual([
+        SessionStatus.COMPLETED,
+        SessionStatus.CANCELLED,
+      ]);
+    });
+
+    describe('decisiones del residente (bus)', () => {
+      beforeEach(() => {
+        useSession(makeSession());
+        visitsService.approve.mockResolvedValue(
+          makeVisit({ status: VisitStatus.PENDING }),
+        );
+        visitsService.checkIn.mockResolvedValue(
+          makeVisit({ status: VisitStatus.ACTIVE }),
+        );
+      });
+
+      it('aprobada con acceso efectivo -> admitted', async () => {
+        const listener = jest.fn();
+        decisionBus.subscribe(listener);
+        await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+        expect(listener).toHaveBeenCalledWith({
+          sessionId: SESSION_ID,
+          outcome: 'admitted',
+        });
+      });
+
+      it('aprobada sin apertura (ningún hub físico) -> approved-not-opened (fail-closed)', async () => {
+        hubGateway.sendDoorOpen.mockReturnValue(0);
+        const listener = jest.fn();
+        decisionBus.subscribe(listener);
+        await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+        expect(listener).toHaveBeenCalledWith({
+          sessionId: SESSION_ID,
+          outcome: 'approved-not-opened',
+        });
+      });
+
+      it('la decisión se publica con la respuesta YA persistida (consultar_estado_solicitud lee entryRegistered definitivo)', async () => {
+        hubGateway.sendDoorOpen.mockReturnValue(0);
+        let persistedAtPublish: unknown[] = [];
+        decisionBus.subscribe(() => {
+          persistedAtPublish = [...persistedResponses()];
+        });
+        await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+        expect(persistedAtPublish).toEqual(['approved']);
+      });
+
+      it('rechazada -> denied', async () => {
+        visitsService.deny.mockResolvedValue(
+          makeVisit({ status: VisitStatus.DENIED }),
+        );
+        const listener = jest.fn();
+        decisionBus.subscribe(listener);
+        await service.respondToVisitor(SESSION_ID, DENY, RESIDENT);
+        expect(listener).toHaveBeenCalledWith({
+          sessionId: SESSION_ID,
+          outcome: 'denied',
+        });
+      });
+
+      it('un listener que falla no rompe la respuesta; desuscribir lo saca', async () => {
+        const failing = jest.fn(() => {
+          throw new Error('boom');
+        });
+        const unsubscribe = decisionBus.subscribe(failing);
+        await expect(
+          service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT),
+        ).resolves.toMatchObject({ success: true });
+        expect(failing).toHaveBeenCalledTimes(1);
+
+        unsubscribe();
+        useSession(makeSession());
+        await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+        expect(failing).toHaveBeenCalledTimes(1);
+      });
+
+      it('una autorización rechazada no publica ninguna decisión', async () => {
+        const listener = jest.fn();
+        decisionBus.subscribe(listener);
+        await expect(
+          service.respondToVisitor(SESSION_ID, APPROVE, human('intruso')),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(listener).not.toHaveBeenCalled();
       });
     });
   });
