@@ -9,7 +9,8 @@ import { Input } from '@/components/ui/Input'
 import { Text, TextLink } from '@/components/ui/Text'
 import { PasswordInput } from '@/components/ui/PasswordInput'
 import { type UserLoginForm } from '@/types/index'
-import { authenticateUser } from '@/api/AuthAPI'
+import { authenticateUser, getUser } from '@/api/AuthAPI'
+import { homePathFor } from '@/helpers/homePath'
 import { toast } from 'react-toastify'
 import { useNavigate } from 'react-router-dom'
 
@@ -28,12 +29,21 @@ export default function LoginView() {
   const { mutate, isPending } = useMutation({
     mutationFn: authenticateUser,
     onSuccess: async () => {
-      // La cookie de sesión ya quedó seteada por better-auth; invalidamos
-      // ['user'] para que useAuth recargue el usuario con esa sesión.
-      await queryClient.invalidateQueries({ queryKey: ['user'] })
-      toast.success('¡Bienvenido! Has iniciado sesión correctamente')
-      reset() // Limpiar el formulario
-      navigate('/') // Redirigir al dashboard
+      // La cookie de sesión ya quedó seteada por better-auth. En el login nadie
+      // observa ['user'], así que invalidar no recargaría nada: se pide el
+      // usuario ya y queda en el cache, para navegar con él (no con uno viejo).
+      // Nada de una sesión anterior (otro usuario en el mismo navegador, o una
+      // sesión vencida sin cierre) debe quedar en la caché de la nueva.
+      queryClient.removeQueries()
+      try {
+        const user = await queryClient.fetchQuery({ queryKey: ['user'], queryFn: getUser, staleTime: 0 })
+        toast.success('¡Bienvenido! Has iniciado sesión correctamente')
+        reset() // Limpiar el formulario
+        navigate(homePathFor(user), { replace: true })
+      } catch (error) {
+        console.error('Error al cargar el usuario tras iniciar sesión:', error)
+        toast.error('Iniciaste sesión, pero no pudimos cargar tu cuenta. Intenta de nuevo')
+      }
     },
     onError: (error) => {
       console.error('Error al iniciar sesión:', error)

@@ -11,6 +11,7 @@ import { VisitsService } from '../../visits/visits.service';
 import type { AuthorizedContext } from '../types/authorized-context.type';
 import type { VigiliaTool } from '../types/vigilia-tool.type';
 import { isInTenantScope } from '../../common/tenant/tenant-context.util';
+import { normalizeShortCode } from '../../visits/visit-short-code';
 
 /** Nombre de la tool en el catálogo (lo lee `PendingActionsService`). */
 export const ABRIR_ACCESO_TOOL_NAME = 'abrir_acceso';
@@ -321,7 +322,12 @@ export class AbrirAccesoTool
         );
       }
 
-      return !!visit.qrCode && visit.qrCode === identity.qrCode;
+      // El código corto escrito es la misma credencial que el QR.
+      return (
+        (!!visit.qrCode && visit.qrCode === identity.qrCode) ||
+        (!!visit.shortCode &&
+          visit.shortCode === normalizeShortCode(identity.qrCode))
+      );
     });
   }
 }

@@ -1,9 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import type { RealtimeSession } from '@/services/WebSocketService'
+import { notificationKeys } from '@/helpers/notificationsCache'
+import { makeNotification, makeVehiclePending } from '@/test/notificationFixtures'
+import { ApiError } from '@/helpers/httpErrors'
 import { renderWithProviders } from '@/test/renderWithProviders'
+import type { NotificationItem } from '@/types/notifications'
+import { notificationPanel } from '@/components/notifications/responseDialogStore'
 import { RealtimeConnection } from './RealtimeConnection'
 
 interface FakeUser {
@@ -14,8 +19,9 @@ interface FakeUser {
 const authState = vi.hoisted(() => ({
   user: undefined as FakeUser | undefined,
   isError: false,
+  error: null as unknown,
 }))
-const useAuthMock = vi.hoisted(() => vi.fn(() => ({ data: authState.user, isError: authState.isError })))
+const useAuthMock = vi.hoisted(() => vi.fn(() => ({ data: authState.user, isError: authState.isError, error: authState.error })))
 vi.mock('@/hooks/useAuth', () => ({ useAuth: useAuthMock }))
 
 const authApiMock = vi.hoisted(() => ({ getUser: vi.fn() }))
@@ -23,7 +29,13 @@ vi.mock('@/api/AuthAPI', () => authApiMock)
 
 const socketState = vi.hoisted(() => ({
   notificationHandlers: new Set<(payload: unknown) => void>(),
+  updatedHandlers: new Set<(payload: unknown) => void>(),
+  counterHandlers: new Set<(payload: unknown) => void>(),
+  statusListeners: new Set<() => void>(),
+  status: 'connected' as string,
 }))
+const pushSessionMock = vi.hoisted(() => ({ releaseDeviceAfterSessionEnded: vi.fn() }))
+vi.mock('@/services/pushDeviceSession', () => pushSessionMock)
 const webSocketServiceMock = vi.hoisted(() => ({
   connect: vi.fn<(session: RealtimeSession) => void>(),
   disconnect: vi.fn(),
@@ -33,7 +45,28 @@ const webSocketServiceMock = vi.hoisted(() => ({
       socketState.notificationHandlers.delete(handler)
     }
   }),
+  onNotificationUpdated: vi.fn((handler: (payload: unknown) => void) => {
+    socketState.updatedHandlers.add(handler)
+    return () => {
+      socketState.updatedHandlers.delete(handler)
+    }
+  }),
+  onNotificationCounters: vi.fn((handler: (payload: unknown) => void) => {
+    socketState.counterHandlers.add(handler)
+    return () => {
+      socketState.counterHandlers.delete(handler)
+    }
+  }),
+  onStatusChange: vi.fn((listener: () => void) => {
+    socketState.statusListeners.add(listener)
+    return () => {
+      socketState.statusListeners.delete(listener)
+    }
+  }),
+  getStatus: vi.fn(() => socketState.status),
 }))
+const toastMock = vi.hoisted(() => ({ showNotificationToast: vi.fn<(item: NotificationItem, onOpen: (item: NotificationItem) => void) => void>() }))
+vi.mock('@/services/notificationToast', () => toastMock)
 vi.mock('@/services/WebSocketService', () => ({ webSocketService: webSocketServiceMock }))
 
 const USER = { id: 'user-1', name: 'Ana' }
@@ -47,6 +80,11 @@ function GoToKiosk() {
   )
 }
 
+function Where() {
+  const { pathname, search } = useLocation()
+  return <p data-testid="where">{pathname + search}</p>
+}
+
 function lastSession(): RealtimeSession {
   const session = webSocketServiceMock.connect.mock.lastCall?.[0]
   if (!session) {
@@ -58,8 +96,15 @@ function lastSession(): RealtimeSession {
 beforeEach(() => {
   vi.clearAllMocks()
   socketState.notificationHandlers.clear()
+  socketState.updatedHandlers.clear()
+  socketState.counterHandlers.clear()
+  notificationPanel.setOpen(false)
+  socketState.statusListeners.clear()
+  socketState.status = 'connected'
+  pushSessionMock.releaseDeviceAfterSessionEnded.mockResolvedValue(undefined)
   authState.user = undefined
   authState.isError = false
+  authState.error = null
 })
 
 afterEach(() => {
@@ -147,6 +192,84 @@ describe('RealtimeConnection: ciclo de vida del socket', () => {
   })
 })
 
+describe('RealtimeConnection: baja del equipo cuando la sesión terminó', () => {
+  const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve() })
+
+  it('un 401 al leer el usuario da de baja este equipo por prueba de posesión', async () => {
+    authState.isError = true
+    authState.error = new ApiError('Sin sesión', 401)
+
+    renderWithProviders(<RealtimeConnection />)
+    await vi.waitFor(() => expect(pushSessionMock.releaseDeviceAfterSessionEnded).toHaveBeenCalledTimes(1))
+  })
+
+  it('un 403 (permisos) o un fallo de red no cuentan como sesión terminada', async () => {
+    authState.isError = true
+    authState.error = new ApiError('Prohibido', 403)
+    const { rerender } = renderWithProviders(<RealtimeConnection />)
+    authState.error = new ApiError('Sin red', null)
+    rerender(<RealtimeConnection />)
+    await flush()
+
+    expect(pushSessionMock.releaseDeviceAfterSessionEnded).not.toHaveBeenCalled()
+  })
+
+  it('cuando el socket informa que la sesión terminó, también da de baja el equipo', async () => {
+    authState.user = USER
+    renderWithProviders(<RealtimeConnection />)
+    await flush()
+    expect(pushSessionMock.releaseDeviceAfterSessionEnded).not.toHaveBeenCalled()
+
+    socketState.status = 'session-ended'
+    act(() => socketState.statusListeners.forEach((listener) => listener()))
+
+    await vi.waitFor(() => expect(pushSessionMock.releaseDeviceAfterSessionEnded).toHaveBeenCalledTimes(1))
+  })
+
+  it('no se dispara dos veces aunque lleguen el cierre del socket y el 401', async () => {
+    authState.user = USER
+    const { rerender } = renderWithProviders(<RealtimeConnection />)
+    socketState.status = 'session-ended'
+    act(() => socketState.statusListeners.forEach((listener) => listener()))
+    authState.user = undefined
+    authState.isError = true
+    authState.error = new ApiError('Sin sesión', 401)
+    rerender(<RealtimeConnection />)
+    await flush()
+
+    expect(pushSessionMock.releaseDeviceAfterSessionEnded).toHaveBeenCalledTimes(1)
+  })
+
+  it('un cierre de sesión normal (sin error) no la dispara: el cierre ya da de baja el equipo', async () => {
+    authState.user = USER
+    const { rerender } = renderWithProviders(<RealtimeConnection />)
+    authState.user = undefined
+    rerender(<RealtimeConnection />)
+    await flush()
+
+    expect(pushSessionMock.releaseDeviceAfterSessionEnded).not.toHaveBeenCalled()
+  })
+
+  it('en el kiosko no hace nada', async () => {
+    authState.isError = true
+    authState.error = new ApiError('Sin sesión', 401)
+
+    renderWithProviders(<RealtimeConnection />, { route: '/digital-concierge' })
+    await flush()
+
+    expect(pushSessionMock.releaseDeviceAfterSessionEnded).not.toHaveBeenCalled()
+  })
+
+  it('un fallo de la baja no rompe nada ni bloquea', async () => {
+    pushSessionMock.releaseDeviceAfterSessionEnded.mockRejectedValue(new Error('sin red'))
+    authState.isError = true
+    authState.error = new ApiError('Sin sesión', 401)
+
+    expect(() => renderWithProviders(<RealtimeConnection />)).not.toThrow()
+    await vi.waitFor(() => expect(pushSessionMock.releaseDeviceAfterSessionEnded).toHaveBeenCalled())
+  })
+})
+
 describe('RealtimeConnection: revalidación de la sesión', () => {
   it.each([
     ['la sesión sigue siendo del mismo usuario', () => Promise.resolve(USER), true],
@@ -162,47 +285,108 @@ describe('RealtimeConnection: revalidación de la sesión', () => {
   })
 })
 
-describe('RealtimeConnection: notificaciones', () => {
-  it('es el único suscriptor: refresca la lista del usuario una vez por evento', () => {
+describe('RealtimeConnection: avisos', () => {
+  function emit(payload: unknown) {
+    act(() => {
+      socketState.notificationHandlers.forEach((handler) => handler(payload))
+    })
+  }
+
+  it('es el único suscriptor de los tres eventos de avisos y los suelta al salir', () => {
     authState.user = USER
-    const { queryClient } = renderWithProviders(<RealtimeConnection />)
-    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+    const { unmount } = renderWithProviders(<RealtimeConnection />)
 
     expect(socketState.notificationHandlers.size).toBe(1)
-    act(() => {
-      socketState.notificationHandlers.forEach((handler) => handler({ title: 'Visita', message: 'Llegó Ana' }))
-    })
-
-    expect(invalidateSpy).toHaveBeenCalledTimes(1)
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['notifications', 'user-1'] })
+    expect(socketState.updatedHandlers.size).toBe(1)
+    expect(socketState.counterHandlers.size).toBe(1)
+    unmount()
+    expect(socketState.notificationHandlers.size + socketState.updatedHandlers.size + socketState.counterHandlers.size).toBe(0)
   })
 
-  it('con el permiso del navegador concedido muestra la notificación del sistema', () => {
-    const created: Array<{ title: string; options?: NotificationOptions }> = []
+  it('un aviso informativo nuevo muestra el aviso flotante, una vez, y si no llegan los contadores del servidor los pide', () => {
+    vi.useFakeTimers()
+    try {
+      authState.user = USER
+      const { queryClient } = renderWithProviders(<RealtimeConnection />)
+      const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+      const summaryRequests = () =>
+        invalidate.mock.calls.filter(([filters]) => JSON.stringify(filters?.queryKey) === JSON.stringify(notificationKeys.summary('user-1')))
+
+      emit(makeNotification({ id: 'n-1', title: 'Llegó la visita' }))
+
+      expect(toastMock.showNotificationToast).toHaveBeenCalledTimes(1)
+      expect(toastMock.showNotificationToast.mock.calls[0][0]).toMatchObject({ id: 'n-1', title: 'Llegó la visita' })
+      expect(summaryRequests()).toHaveLength(0)
+      act(() => {
+        vi.advanceTimersByTime(2500)
+      })
+      expect(summaryRequests()).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('tocar el aviso flotante abre ese aviso', () => {
+    authState.user = USER
+    renderWithProviders(
+      <>
+        <RealtimeConnection />
+        <Where />
+      </>,
+    )
+    emit(makeNotification({ id: 'n-7' }))
+
+    act(() => {
+      toastMock.showNotificationToast.mock.calls[0][1](makeNotification({ id: 'n-7' }))
+    })
+
+    expect(screen.getByTestId('where')).toHaveTextContent('/notifications?item=n-7')
+  })
+
+  it('lo que pide respuesta no suma un aviso flotante: ya tiene su pop-up', () => {
+    authState.user = USER
+    renderWithProviders(<RealtimeConnection />)
+    emit(makeVehiclePending())
+    expect(toastMock.showNotificationToast).not.toHaveBeenCalled()
+  })
+
+  it('la alerta del Guardián tampoco: ya tiene su propio aviso', () => {
+    authState.user = USER
+    renderWithProviders(<RealtimeConnection />)
+    emit(makeNotification({ eventKey: 'guardian.alert', topic: 'security' }))
+    expect(toastMock.showNotificationToast).not.toHaveBeenCalled()
+  })
+
+  it('no repite el aviso si la persona ya está mirando la lista', () => {
+    authState.user = USER
+    renderWithProviders(<RealtimeConnection />, { route: '/notifications' })
+    emit(makeNotification())
+    expect(toastMock.showNotificationToast).not.toHaveBeenCalled()
+  })
+
+  it('ni con el panel de avisos abierto', () => {
+    authState.user = USER
+    renderWithProviders(<RealtimeConnection />)
+    notificationPanel.setOpen(true)
+    emit(makeNotification())
+    expect(toastMock.showNotificationToast).not.toHaveBeenCalled()
+  })
+
+  it('ya no usa la notificación del navegador aunque el permiso esté concedido (eso lo hace el service worker)', () => {
+    const created: string[] = []
     class FakeNotification {
       static permission: NotificationPermission = 'granted'
-      onclick: (() => void) | null = null
-      readonly close = vi.fn()
-      constructor(title: string, options?: NotificationOptions) {
-        created.push({ title, options })
+      constructor(title: string) {
+        created.push(title)
       }
     }
     vi.stubGlobal('Notification', FakeNotification)
     authState.user = USER
     renderWithProviders(<RealtimeConnection />)
 
-    act(() => {
-      socketState.notificationHandlers.forEach((handler) =>
-        handler({ title: 'Visita en portería', message: 'Llegó Ana', type: 'VISITOR_ARRIVAL' }),
-      )
-    })
+    emit(makeNotification({ title: 'Visita en portería' }))
 
-    expect(created).toEqual([
-      {
-        title: 'Visita en portería',
-        options: expect.objectContaining({ body: 'Llegó Ana', tag: 'VISITOR_ARRIVAL' }),
-      },
-    ])
+    expect(created).toEqual([])
   })
 
   it('sin usuario no se suscribe', () => {

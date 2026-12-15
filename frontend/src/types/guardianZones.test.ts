@@ -3,6 +3,7 @@ import {
   LOITER_SECONDS,
   cameraSchema,
   clampLoiterSeconds,
+  guardianZoneSchema,
   parseGuardianZones,
   serializeGuardianZones,
   type GuardianZone,
@@ -99,6 +100,40 @@ describe('serializeGuardianZones', () => {
 
   it('una cámara legacy se re-guarda en el formato nuevo', () => {
     expect(serializeGuardianZones(parseGuardianZones([SQUARE]))).toEqual([{ points: SQUARE, type: 'intrusion' }])
+  })
+})
+
+describe('zonas de seguridad del portón (gate-safety)', () => {
+  it('se lee sin arrastrar segundos, aunque el servidor los mande', () => {
+    expect(parseGuardianZones([{ points: SQUARE, type: 'gate-safety', loiterSeconds: 30 }])).toEqual([
+      { points: SQUARE, type: 'gate-safety' },
+    ])
+  })
+
+  it('se serializa sin loiterSeconds', () => {
+    expect(serializeGuardianZones([{ points: SQUARE, type: 'gate-safety', loiterSeconds: 45 }])).toEqual([
+      { points: SQUARE, type: 'gate-safety' },
+    ])
+  })
+
+  it('convive con intrusión y merodeo y mantiene el orden', () => {
+    const raw = [
+      { points: SQUARE, type: 'intrusion' },
+      { points: SQUARE, type: 'gate-safety' },
+      { points: SQUARE, type: 'loitering', loiterSeconds: 60 },
+    ]
+    expect(serializeGuardianZones(parseGuardianZones(raw))).toEqual(raw)
+  })
+
+  it('el esquema de escritura y el de cámara lo aceptan', () => {
+    expect(guardianZoneSchema.safeParse({ points: SQUARE, type: 'gate-safety' }).success).toBe(true)
+    expect(
+      cameraSchema.safeParse({
+        id: '11111111-1111-4111-8111-111111111111',
+        name: 'Portón',
+        guardianZones: [{ points: SQUARE, type: 'gate-safety' }],
+      }).success,
+    ).toBe(true)
   })
 })
 

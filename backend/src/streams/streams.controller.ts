@@ -14,6 +14,7 @@ import { AuthorizationGuard } from 'src/auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
 import { CameraViewGuard } from 'src/cameras/guards/camera-view.guard';
 import type { CameraViewRequest } from 'src/cameras/guards/camera-view.guard';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 
@@ -55,6 +56,12 @@ export class StreamsController {
    * 2. Guard específico para validar acceso a la cámara individual
    */
   @Post('whep')
+  // Orden de guards: AuthGuard y AuthorizationGuard (clase) -> CameraViewGuard
+  // -> VigiliaThrottlerGuard. `@RateLimit` va ARRIBA de `@UseGuards` para que el
+  // throttler corra al final: `req.user` ya existe y cuenta por usuario
+  // (`user:<id>`), y solo cuentan las negociaciones autorizadas, que son las que
+  // llegan a MediaMTX.
+  @RateLimit('streams-whep')
   @UseGuards(CameraViewGuard)
   @RequirePermissions('streams.read')
   @Auditable({
@@ -62,7 +69,6 @@ export class StreamsController {
     action: AuditAction.READ,
     entityType: 'Stream',
     description: 'Usuario accedió a visualización de cámara mediante WHEP',
-    captureRequest: false,
     captureResponse: false,
   })
   @ApiOperation({
@@ -79,6 +85,7 @@ export class StreamsController {
           offer:
             'v=0\r\no=- 123456789 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n...',
           cameraMount: 'live/cam1',
+          quality: 'sub',
         },
       },
     },
@@ -91,6 +98,7 @@ export class StreamsController {
       example: {
         answer:
           'v=0\r\no=- 987654321 2 IN IP4 192.168.1.100\r\ns=-\r\nt=0 0\r\n...',
+        quality: 'sub',
       },
     },
   })
@@ -120,12 +128,16 @@ export class StreamsController {
     }
     this.logger.log(`📹 Negociando WHEP para cámara: ${camera.id}`);
 
-    const answer = await this.streamsService.forwardOfferToMediaMtx(
-      body.offer,
-      camera.id,
-    );
+    const { answer, quality } =
+      await this.streamsService.forwardOfferToMediaMtx(
+        body.offer,
+        camera.id,
+        body.quality ?? 'main',
+      );
 
-    this.logger.log(`✅ Negociación WHEP exitosa para cámara: ${camera.id}`);
-    return { answer };
+    this.logger.log(
+      `✅ Negociación WHEP exitosa para cámara: ${camera.id} (calidad ${quality})`,
+    );
+    return { answer, quality };
   }
 }

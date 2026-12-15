@@ -173,6 +173,7 @@ export class OnboardingService {
         age: dto.age,
         roleIds: dto.roleIds,
         familyId: dto.familyId,
+        isHouseholdHead: dto.isHouseholdHead,
       },
       actor,
     );

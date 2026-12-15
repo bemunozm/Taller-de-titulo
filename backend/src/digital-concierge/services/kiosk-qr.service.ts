@@ -12,10 +12,6 @@ import {
 } from '../../audit/entities/audit-log.entity';
 import { HubGateway } from '../../hub/hub.gateway';
 import { errorMessage } from '../../common/utils/error-message.util';
-import {
-  NotificationPriority,
-  NotificationType,
-} from '../../notifications/entities/notification.entity';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { UsersService } from '../../users/users.service';
 import {
@@ -26,9 +22,15 @@ import {
 import { VisitEntryAlreadyRegisteredException } from '../../visits/visit-entry-already-registered.exception';
 import { hasActiveVisitHost } from '../../visits/visit-host';
 import { QR_VALID } from '../../visits/visit-state-machine';
+import { isShortCode, normalizeShortCode } from '../../visits/visit-short-code';
 import { VisitsService } from '../../visits/visits.service';
+import {
+  KIOSK_TYPED_MAX_FAILURES,
+  KioskTypedCodeLimiter,
+} from './kiosk-typed-code-limiter';
 import type {
   RedeemQrDenialReason,
+  RedeemQrSource,
   RedeemQrResponse,
 } from '../dto/redeem-qr.dto';
 
@@ -40,7 +42,23 @@ export interface KioskRedeemer {
 
 const DOOR_NOT_ORDERED_TITLE = 'Visita con QR sin apertura automática';
 const DOOR_NOT_ORDERED_MESSAGE =
-  'Una visita canjeó su QR en el kiosko y el ingreso quedó registrado, pero ningún hub físico del condominio recibió la orden de apertura. Abre el acceso manualmente.';
+  'Una visita usó su código QR en el kiosco y su ingreso quedó registrado, pero el portón no recibió la orden de abrir. Ábrelo a mano.';
+
+const TYPED_PAUSE_TITLE = 'Códigos fallidos en el kiosco';
+const TYPED_PAUSE_MESSAGE = `Alguien probó ${KIOSK_TYPED_MAX_FAILURES} códigos de visita inválidos seguidos en el kiosco. Se pausó el ingreso por código escrito por un minuto (el código QR sigue funcionando). Revisa el kiosco.`;
+
+/** Contexto de un canje: el `source` es solo informativo (lo declara el cliente). */
+interface RedeemAttempt {
+  source: RedeemQrSource;
+  /**
+   * El valor tiene forma de código corto: la respuesta de rechazo es genérica
+   * (`invalid`) para no servir de oráculo; el motivo real solo va a la auditoría.
+   */
+  concealReason: boolean;
+}
+
+/** Motivos de rechazo de un canje evaluado (sin la pausa del código escrito). */
+type StandardDenialReason = Exclude<RedeemQrDenialReason, 'too_many_attempts'>;
 
 /**
  * Canje del QR de una visita desde el kiosko (apertura DETERMINISTA, sin el
@@ -65,11 +83,74 @@ export class KioskQrService {
     private readonly hubGateway: HubGateway,
     private readonly notificationsService: NotificationsService,
     private readonly auditService: AuditService,
+    private readonly typedCodeLimiter: KioskTypedCodeLimiter,
   ) {}
 
+  /**
+   * Canjea un código. La pausa por fallos seguidos (ver `KioskTypedCodeLimiter`)
+   * la decide el SERVIDOR por la FORMA del valor: si, normalizado, parece un
+   * código corto (8 símbolos), cuenta y respeta la pausa sin importar `source`
+   * (el cliente lo controla). Un QR real de 32 caracteres nunca se pausa. Con
+   * forma de código corto el rechazo es siempre `invalid` (salvo
+   * `already_inside` y `too_many_attempts`); el motivo real queda en la auditoría.
+   */
   async redeem(
     kiosk: KioskRedeemer,
     qrCode: string,
+    source: RedeemQrSource = 'camera',
+  ): Promise<RedeemQrResponse> {
+    const shortShape = isShortCode(normalizeShortCode(qrCode));
+    const attempt: RedeemAttempt = { source, concealReason: shortShape };
+    if (!shortShape) {
+      return this.attemptRedeem(kiosk, qrCode, attempt);
+    }
+
+    const remaining = this.typedCodeLimiter.retryAfterSeconds(kiosk.hubId);
+    if (remaining > 0) {
+      // En pausa: ni se mira el código (no se puede probar durante la pausa).
+      this.logger.log(
+        `Canje de QR en kiosko ${kiosk.hubId}: código corto en pausa (${remaining}s)`,
+      );
+      await this.audit(kiosk, undefined, 'denied', source, 'too_many_attempts');
+      return {
+        status: 'denied',
+        reason: 'too_many_attempts',
+        retryAfterSeconds: remaining,
+      };
+    }
+
+    const result = await this.attemptRedeem(kiosk, qrCode, attempt);
+    if (result.status === 'granted') {
+      this.typedCodeLimiter.recordSuccess(kiosk.hubId);
+      return result;
+    }
+
+    const outcome = this.typedCodeLimiter.recordFailure(kiosk.hubId);
+    if (!outcome.paused) {
+      return result;
+    }
+    this.logger.warn(
+      `Kiosko ${kiosk.hubId}: ${KIOSK_TYPED_MAX_FAILURES} códigos cortos fallidos seguidos; pausa de ${outcome.retryAfterSeconds}s`,
+    );
+    // A lo más una alerta cada 15 min por kiosko (fatiga de alertas).
+    if (this.typedCodeLimiter.claimPauseAlert(kiosk.hubId)) {
+      await this.alertGateStaff(kiosk, 'kiosk.codes-blocked', {
+        title: TYPED_PAUSE_TITLE,
+        message: TYPED_PAUSE_MESSAGE,
+        data: { hubId: kiosk.hubId },
+      });
+    }
+    return {
+      status: 'denied',
+      reason: 'too_many_attempts',
+      retryAfterSeconds: outcome.retryAfterSeconds,
+    };
+  }
+
+  private async attemptRedeem(
+    kiosk: KioskRedeemer,
+    qrCode: string,
+    attempt: RedeemAttempt,
   ): Promise<RedeemQrResponse> {
     const { organizationId } = kiosk;
 
@@ -78,14 +159,14 @@ export class KioskQrService {
 
     // Otro condominio se trata como inexistente (sin revelar que existe).
     if (visit && visit.organizationId !== organizationId) {
-      return this.deny(kiosk, null, 'invalid');
+      return this.deny(kiosk, null, 'invalid', attempt);
     }
     if (!validation.valid || !visit) {
-      return this.deny(kiosk, visit ?? null, this.reasonOf(visit));
+      return this.deny(kiosk, visit ?? null, this.reasonOf(visit), attempt);
     }
 
     if (!(await hasActiveVisitHost(visit, organizationId, this.usersService))) {
-      return this.deny(kiosk, visit, 'host_inactive');
+      return this.deny(kiosk, visit, 'host_inactive', attempt);
     }
 
     // Solo la PRIMERA entrada: un QR estático fotografiado no debe permitir
@@ -96,7 +177,7 @@ export class KioskQrService {
     // anfitrión (canal kiosco). QR rotativo = Fase 6. La visita peatonal queda
     // ACTIVE hasta un checkOut manual.
     if (visit.status !== VisitStatus.PENDING || visit.usedCount > 0) {
-      return this.deny(kiosk, visit, 'no_uses_left');
+      return this.deny(kiosk, visit, 'no_uses_left', attempt);
     }
 
     try {
@@ -109,7 +190,7 @@ export class KioskQrService {
       );
     } catch (error) {
       if (error instanceof VisitEntryAlreadyRegisteredException) {
-        return this.deny(kiosk, visit, 'already_inside');
+        return this.deny(kiosk, visit, 'already_inside', attempt);
       }
       // Carrera con otra request que movió la visita (estado/ventana): se
       // deniega sin abrir. Cualquier otro error es un fallo real (500).
@@ -117,7 +198,7 @@ export class KioskQrService {
         error instanceof ConflictException ||
         error instanceof BadRequestException
       ) {
-        return this.deny(kiosk, visit, 'invalid');
+        return this.deny(kiosk, visit, 'invalid', attempt);
       }
       throw error;
     }
@@ -127,7 +208,21 @@ export class KioskQrService {
     const commandId = randomUUID();
     const doorOpened = this.openDoor(kiosk, visit, access, commandId);
     if (!doorOpened) {
-      await this.alertConserjes(kiosk, visit);
+      // Portería necesita saber a qué casa va el visitante (solo dentro de Vigilia).
+      const unit = await this.visitsService.unitIdentifierOfUser(
+        visit.host?.id ?? null,
+      );
+      await this.alertGateStaff(kiosk, 'gate.not-opened', {
+        title: DOOR_NOT_ORDERED_TITLE,
+        message: unit
+          ? `${DOOR_NOT_ORDERED_MESSAGE} Unidad ${unit}.`
+          : DOOR_NOT_ORDERED_MESSAGE,
+        data: {
+          visitId: visit.id,
+          hubId: kiosk.hubId,
+          ...(unit ? { unitIdentifier: unit } : {}),
+        },
+      });
     }
 
     this.logger.log(
@@ -137,6 +232,7 @@ export class KioskQrService {
       kiosk,
       visit.id,
       'granted',
+      attempt.source,
       undefined,
       doorOpened,
       commandId,
@@ -148,7 +244,7 @@ export class KioskQrService {
    * Motivo de rechazo según el ESTADO de la visita, no según el texto de
    * `validateAccess` (que es un mensaje para humanos y puede cambiar).
    */
-  private reasonOf(visit: Visit | undefined): RedeemQrDenialReason {
+  private reasonOf(visit: Visit | undefined): StandardDenialReason {
     if (!visit) {
       return 'invalid';
     }
@@ -194,26 +290,31 @@ export class KioskQrService {
     }
   }
 
-  /** Alerta (best-effort) a conserjería: ingreso registrado sin apertura. */
-  private async alertConserjes(
+  /**
+   * Alerta (best-effort) al personal de portería del condominio: ingreso
+   * registrado sin apertura (`gate.not-opened`), o pausa del código escrito por
+   * fallos seguidos (`kiosk.codes-blocked`).
+   */
+  private async alertGateStaff(
     kiosk: KioskRedeemer,
-    visit: Visit,
+    eventKey: 'gate.not-opened' | 'kiosk.codes-blocked',
+    alert: {
+      title: string;
+      message: string;
+      data: Record<string, string>;
+    },
   ): Promise<void> {
     try {
-      await this.notificationsService.notifyByRoleForOrganization(
-        'Conserje',
-        kiosk.organizationId,
-        NotificationType.SYSTEM_ALERT,
-        DOOR_NOT_ORDERED_TITLE,
-        DOOR_NOT_ORDERED_MESSAGE,
-        {
-          priority: NotificationPriority.HIGH,
-          data: { visitId: visit.id, hubId: kiosk.hubId },
-        },
-      );
+      await this.notificationsService.notify({
+        eventKey,
+        recipients: { organizationId: kiosk.organizationId },
+        title: alert.title,
+        message: alert.message,
+        data: alert.data,
+      });
     } catch (error) {
       this.logger.warn(
-        `No se pudo alertar a los conserjes por la visita ${visit.id}: ${errorMessage(error)}`,
+        `No se pudo avisar a portería (kiosco ${kiosk.hubId}): ${errorMessage(error)}`,
       );
     }
   }
@@ -221,13 +322,21 @@ export class KioskQrService {
   private async deny(
     kiosk: KioskRedeemer,
     visit: Visit | null,
-    reason: RedeemQrDenialReason,
+    reason: StandardDenialReason,
+    attempt: RedeemAttempt,
   ): Promise<RedeemQrResponse> {
     this.logger.log(
       `Canje de QR en kiosko ${kiosk.hubId}: denegado (visita=${visit?.id ?? 'n/a'}, motivo=${reason})`,
     );
-    await this.audit(kiosk, visit?.id, 'denied', reason);
-    return { status: 'denied', reason };
+    // El motivo REAL solo va a la auditoría y al log interno.
+    await this.audit(kiosk, visit?.id, 'denied', attempt.source, reason);
+    return {
+      status: 'denied',
+      reason:
+        attempt.concealReason && reason !== 'already_inside'
+          ? 'invalid'
+          : reason,
+    };
   }
 
   /**
@@ -239,6 +348,7 @@ export class KioskQrService {
     kiosk: KioskRedeemer,
     visitId: string | undefined,
     result: 'granted' | 'denied',
+    source: RedeemQrSource,
     reason?: RedeemQrDenialReason,
     doorOpened?: boolean,
     commandId?: string,
@@ -253,6 +363,8 @@ export class KioskQrService {
         newValue: {
           source: 'kiosk',
           hubId: kiosk.hubId,
+          // Informativo: lo declara el cliente, no decide ninguna regla.
+          redeemSource: source,
           result,
           reason,
           doorOpened,

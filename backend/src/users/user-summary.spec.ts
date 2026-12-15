@@ -1,4 +1,5 @@
 import type { TenantActor } from '../common/tenant/tenant-actor';
+import type { AuditSearchRecorder } from '../audit/audit-search-recorder';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import { DetectionsController } from '../detections/detections.controller';
 import type { DetectionsService } from '../detections/detections.service';
@@ -11,6 +12,7 @@ import type { UnitsService } from '../units/units.service';
 import type { Unit } from '../units/entities/unit.entity';
 import { VehiclesController } from '../vehicles/vehicles.controller';
 import type { VehiclesService } from '../vehicles/vehicles.service';
+import type { VehicleActivityService } from '../vehicles/vehicle-activity.service';
 import type { Vehicle } from '../vehicles/entities/vehicle.entity';
 import type { User } from './entities/user.entity';
 import {
@@ -19,6 +21,9 @@ import {
   optionalEmbeddedUserFor,
   toUserSummary,
 } from './user-summary';
+
+/** Request mínima de `listAttempts` (la auditoría de búsquedas lee ip y user-agent). */
+const REQUEST = { headers: {} };
 
 const ORG = '11111111-1111-4111-8111-111111111111';
 
@@ -79,15 +84,24 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
   });
 
   it('vehículos: el propietario va resumido para el Conserje y completo para el Administrador', async () => {
-    const listAll = jest.fn(() =>
-      Promise.resolve([{ id: 'veh-1', owner: fullUser('owner-1') } as Vehicle]),
+    const listPage = jest.fn(() =>
+      Promise.resolve({
+        items: [{ id: 'veh-1', owner: fullUser('owner-1') } as Vehicle],
+        total: 1,
+      }),
     );
-    const controller = new VehiclesController({
-      listAll,
-    } as unknown as VehiclesService);
+    const describeActivity = jest.fn(() => Promise.resolve(new Map()));
+    const controller = new VehiclesController(
+      { listPage } as unknown as VehiclesService,
+      { describe: describeActivity } as unknown as VehicleActivityService,
+    );
 
-    const [forConcierge] = await controller.list(CONCIERGE);
-    const [forAdmin] = await controller.list(ADMIN);
+    const {
+      items: [forConcierge],
+    } = await controller.list({}, CONCIERGE);
+    const {
+      items: [forAdmin],
+    } = await controller.list({}, ADMIN);
 
     expect(forConcierge.owner).toEqual({
       id: 'owner-1',
@@ -98,21 +112,26 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
     );
   });
 
-  it('familias: los miembros van resumidos sin users.update (también para el Residente)', async () => {
-    const findAll = jest.fn(() =>
-      Promise.resolve([
-        { id: 'fam-1', members: [fullUser('m-1'), fullUser('m-2')] } as Family,
-      ]),
+  it('familias: los miembros del detalle van resumidos sin users.update (también para el Residente)', async () => {
+    const findOneDetailed = jest.fn(() =>
+      Promise.resolve({
+        id: 'fam-1',
+        members: [fullUser('m-1'), fullUser('m-2')],
+      } as Family),
     );
-    const controller = new FamiliesController({
-      findAll,
-    } as unknown as FamiliesService);
+    const controller = new FamiliesController(
+      {
+        findOneDetailed,
+      } as unknown as FamiliesService,
+      {} as never,
+      {} as never,
+    );
 
-    const [family] = await controller.findAll(RESIDENT);
+    const family = await controller.findOne('fam-1', RESIDENT);
 
     expect(family.members).toEqual([
-      { id: 'm-1', name: 'Nombre m-1' },
-      { id: 'm-2', name: 'Nombre m-2' },
+      { id: 'm-1', name: 'Nombre m-1', isHead: false },
+      { id: 'm-2', name: 'Nombre m-2', isHead: false },
     ]);
   });
 
@@ -120,14 +139,18 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
     const getAvailableUsers = jest.fn(() =>
       Promise.resolve([fullUser('libre-1')]),
     );
-    const controller = new FamiliesController({
-      getAvailableUsers,
-    } as unknown as FamiliesService);
+    const controller = new FamiliesController(
+      {
+        getAvailableUsers,
+      } as unknown as FamiliesService,
+      {} as never,
+      {} as never,
+    );
 
-    await expect(controller.getAvailableUsers(CONCIERGE)).resolves.toEqual([
+    await expect(controller.getAvailableUsers({}, CONCIERGE)).resolves.toEqual([
       { id: 'libre-1', name: 'Nombre libre-1' },
     ]);
-    const [forAdmin] = await controller.getAvailableUsers(ADMIN);
+    const [forAdmin] = await controller.getAvailableUsers({}, ADMIN);
     expect(forAdmin).toEqual(
       expect.objectContaining({ email: 'libre-1@x.cl' }),
     );
@@ -142,33 +165,51 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
     }
 
     it('sin condominium.view-all: no se cargan los miembros', async () => {
-      const findOne = jest.fn(() =>
+      const findOneDetailed = jest.fn(() =>
         Promise.resolve({ id: 'unit-1', families: [] } as unknown as Unit),
       );
       const findByIdentifier = jest.fn(() => Promise.resolve(null));
       const controller = new UnitsController({
-        findOne,
+        findOneDetailed,
         findByIdentifier,
       } as unknown as UnitsService);
 
       await controller.findOne('unit-1', RESIDENT);
       await controller.findByIdentifier('A-101', RESIDENT);
 
-      expect(findOne).toHaveBeenCalledWith('unit-1', { includeMembers: false });
-      expect(findByIdentifier).toHaveBeenCalledWith('A-101', {
-        includeMembers: false,
-      });
+      expect(findOneDetailed).toHaveBeenCalledWith(
+        'unit-1',
+        {
+          includeMembers: false,
+          includeActorNames: false,
+          includeDeleted: false,
+        },
+        expect.objectContaining({ userId: RESIDENT.userId }),
+      );
+      expect(findByIdentifier).toHaveBeenCalledWith(
+        'A-101',
+        { includeMembers: false },
+        expect.objectContaining({ userId: RESIDENT.userId }),
+      );
     });
 
     it('con condominium.view-all: se cargan, resumidos para el Conserje', async () => {
-      const findOne = jest.fn(() => Promise.resolve(unitWithMembers()));
+      const findOneDetailed = jest.fn(() => Promise.resolve(unitWithMembers()));
       const controller = new UnitsController({
-        findOne,
+        findOneDetailed,
       } as unknown as UnitsService);
 
       const unit = await controller.findOne('unit-1', CONCIERGE);
 
-      expect(findOne).toHaveBeenCalledWith('unit-1', { includeMembers: true });
+      expect(findOneDetailed).toHaveBeenCalledWith(
+        'unit-1',
+        {
+          includeMembers: true,
+          includeActorNames: true,
+          includeDeleted: false,
+        },
+        null,
+      );
       expect(unit.families[0].members).toEqual([
         { id: 'm-1', name: 'Nombre m-1' },
       ]);
@@ -176,21 +217,31 @@ describe('Resumen de usuarios embebidos (corrección P5)', () => {
   });
 
   it('detecciones: el residente de los intentos de acceso va resumido sin users.update', async () => {
-    const listAttempts = jest.fn(() =>
-      Promise.resolve([
-        { id: 'att-1', residente: fullUser('res-1') } as AccessAttempt,
-        { id: 'att-2', residente: null } as AccessAttempt,
-      ]),
+    const findAttemptsPage = jest.fn(() =>
+      Promise.resolve({
+        items: [
+          { id: 'att-1', residente: fullUser('res-1') } as AccessAttempt,
+          { id: 'att-2', residente: null } as AccessAttempt,
+        ],
+        total: 2,
+      }),
     );
     const controller = new DetectionsController(
-      { listAttempts } as unknown as DetectionsService,
+      { findAttemptsPage } as unknown as DetectionsService,
       {
         getContext: () =>
           Promise.resolve({ organizationId: ORG, isSuperAdmin: false }),
       } as unknown as TenantContextService,
+      {
+        recordAccessHistorySearch: jest.fn().mockResolvedValue(undefined),
+      } as unknown as AuditSearchRecorder,
     );
 
-    const attempts = await controller.listAttempts(CONCIERGE);
+    const { items: attempts } = await controller.listAttempts(
+      CONCIERGE,
+      {},
+      REQUEST,
+    );
 
     expect(attempts[0].residente).toEqual({
       id: 'res-1',

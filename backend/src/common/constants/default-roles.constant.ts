@@ -13,8 +13,13 @@
  * condominio tiene `roles.create/update/delete/assign-permissions`.
  */
 import {
+  BIOMETRICS_MANAGE_OWN_PERMISSION,
+  BIOMETRICS_MANAGE_PERMISSION,
+  BIOMETRICS_REVIEW_PERMISSION,
   CONDOMINIUM_VIEW_ALL_PERMISSION,
   MANUAL_OPEN_PERMISSION,
+  NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION,
+  NOTIFICATIONS_RECEIVE_GATE_PERMISSION,
   PRIVACY_MANAGE_PERMISSION,
 } from './default-permissions.constant';
 
@@ -40,7 +45,7 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
   {
     name: 'Administrador',
     description:
-      'Gestión completa de usuarios, roles, familias y configuraciones',
+      'Gestión del condominio: usuarios, familias, unidades, vehículos, visitas y cámaras. Consulta los roles, pero no los modifica',
     permissions: [
       // Apertura manual del portón/puerta
       MANUAL_OPEN_PERMISSION,
@@ -72,6 +77,9 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'families.delete',
       'families.add-member',
       'families.remove-member',
+      // Necesario para asignar el rol Residente: `RoleAssignmentPolicy` exige que
+      // el actor tenga todos los permisos del rol que otorga.
+      'families.invite-own-member',
 
       // Gestión de unidades
       'units.create',
@@ -123,11 +131,12 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Guardián: revisar/descartar anomalías
       'anomalies.resolve',
 
-      // Notificaciones
+      // Notificaciones (propias) y avisos de administración
       'notifications.read',
       'notifications.create',
       'notifications.mark-read',
       'notifications.delete',
+      NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION,
 
       // Conserje Digital
       'digital-concierge.access',
@@ -145,6 +154,14 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
 
       // Derechos de los titulares: supresión en su condominio (P7.R)
       PRIVACY_MANAGE_PERMISSION,
+
+      // Biometría: administra el consentimiento del condominio y, como asigna
+      // el rol Residente, también tiene el permiso propio de ese rol.
+      BIOMETRICS_MANAGE_PERMISSION,
+      // Revisión de la identificación facial en sombra: solo la administración
+      // (el Conserje no ve el resultado de la identificación).
+      BIOMETRICS_REVIEW_PERMISSION,
+      BIOMETRICS_MANAGE_OWN_PERMISSION,
     ],
   },
 
@@ -206,10 +223,12 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Guardián: revisar/descartar anomalías (sin conserje humano lo hace el Administrador)
       'anomalies.resolve',
 
-      // Notificaciones
+      // Notificaciones (propias) y avisos operativos de portería
       'notifications.read',
       'notifications.create',
       'notifications.mark-read',
+      'notifications.delete',
+      NOTIFICATIONS_RECEIVE_GATE_PERMISSION,
 
       // Conserje Digital
       'digital-concierge.access',
@@ -222,8 +241,20 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
   // ============================================
   {
     name: 'Residente',
-    description: 'Gestión de visitas propias, vehículos y perfil familiar',
+    description:
+      'Gestión de visitas propias, vehículos y perfil familiar; ve las cámaras y abre el portón y la puerta',
     permissions: [
+      // Apertura manual del portón/puerta (decisión de producto: el residente
+      // abre desde la app; auditada y limitada a 6/min por usuario)
+      MANUAL_OPEN_PERMISSION,
+
+      // Cámaras del condominio: lectura y visualización en vivo. Además de
+      // estos permisos, CameraViewGuard exige que el rol esté asignado a la
+      // cámara (camera_roles).
+      'cameras.read',
+      'cameras.view-stream',
+      'streams.read',
+
       // Perfil
       'users.profile',
       'users.update-profile',
@@ -241,15 +272,20 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'vehicles.update',
       'vehicles.delete',
 
-      // Familia propia
+      // Familia propia (invitar además exige ser el titular del hogar)
       'families.read',
+      'families.invite-own-member',
+
+      // Enrolamiento facial propio (consentimiento biométrico y poses)
+      BIOMETRICS_MANAGE_OWN_PERMISSION,
 
       // Unidad propia - Solo lectura
       'units.read',
 
-      // Notificaciones
+      // Notificaciones (propias)
       'notifications.read',
       'notifications.mark-read',
+      'notifications.delete',
 
       // Detecciones - Solo ver las propias
       'detections.read',
@@ -291,6 +327,11 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'families.read',
       'families.create',
       'families.update',
+      // Necesario para asignar el rol Residente (`RoleAssignmentPolicy`: el actor
+      // debe tener todos los permisos del rol que otorga).
+      'families.invite-own-member',
+      // Idem: el Desarrollador también asigna el rol Residente.
+      BIOMETRICS_MANAGE_OWN_PERMISSION,
 
       // Unidades
       'units.read',
@@ -321,6 +362,11 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       'detections.create',
       'detections.update',
       'detections.delete',
+
+      // Notificaciones (propias)
+      'notifications.read',
+      'notifications.mark-read',
+      'notifications.delete',
 
       // Tokens
       'tokens.read',
@@ -369,10 +415,11 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Alcance: todo el condominio (P5)
       CONDOMINIUM_VIEW_ALL_PERMISSION,
 
-      // Notificaciones
+      // Notificaciones (propias)
       'notifications.read',
       'notifications.create',
       'notifications.mark-read',
+      'notifications.delete',
 
       // Conserje Digital
       'digital-concierge.access',

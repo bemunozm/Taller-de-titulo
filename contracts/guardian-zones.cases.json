@@ -1,0 +1,20 @@
+{
+  "description": "Contrato compartido de validez de una zona gate-safety (backend hasGateSafetyZone y worker parse_guardian_zones). Cada caso trae la lista guardianZones TAL COMO viaja por GET /anomalies/cameras/:id/zones y si cuenta como zona gate-safety válida. Backend y worker deben coincidir en todos: si el backend espera a una cámara cuya zona el worker descartó, el portón queda retenido sin motivo.",
+  "cases": [
+    { "name": "triángulo válido", "guardianZones": [{ "type": "gate-safety", "points": [{ "x": 0.1, "y": 0.1 }, { "x": 0.5, "y": 0.1 }, { "x": 0.3, "y": 0.6 }] }], "gateSafety": true },
+    { "name": "cuadrado válido junto a otra zona", "guardianZones": [{ "type": "intrusion", "points": [{ "x": 0, "y": 0 }, { "x": 1, "y": 0 }, { "x": 1, "y": 1 }] }, { "type": "gate-safety", "points": [{ "x": 0.4, "y": 0.4 }, { "x": 0.6, "y": 0.4 }, { "x": 0.6, "y": 0.6 }, { "x": 0.4, "y": 0.6 }] }], "gateSafety": true },
+    { "name": "dos puntos", "guardianZones": [{ "type": "gate-safety", "points": [{ "x": 0.1, "y": 0.1 }, { "x": 0.5, "y": 0.1 }] }], "gateSafety": false },
+    { "name": "sin puntos", "guardianZones": [{ "type": "gate-safety", "points": [] }], "gateSafety": false },
+    { "name": "un punto con x no numérica descarta el polígono entero", "guardianZones": [{ "type": "gate-safety", "points": [{ "x": "0.1", "y": 0.1 }, { "x": 0.5, "y": 0.1 }, { "x": 0.3, "y": 0.6 }, { "x": 0.2, "y": 0.5 }] }], "gateSafety": false },
+    { "name": "punto sin y", "guardianZones": [{ "type": "gate-safety", "points": [{ "x": 0.1 }, { "x": 0.5, "y": 0.1 }, { "x": 0.3, "y": 0.6 }] }], "gateSafety": false },
+    { "name": "punto booleano", "guardianZones": [{ "type": "gate-safety", "points": [{ "x": true, "y": 0.1 }, { "x": 0.5, "y": 0.1 }, { "x": 0.3, "y": 0.6 }] }], "gateSafety": false },
+    { "name": "punto null", "guardianZones": [{ "type": "gate-safety", "points": [null, { "x": 0.5, "y": 0.1 }, { "x": 0.3, "y": 0.6 }] }], "gateSafety": false },
+    { "name": "points no es lista", "guardianZones": [{ "type": "gate-safety", "points": "x" }], "gateSafety": false },
+    { "name": "sin points", "guardianZones": [{ "type": "gate-safety" }], "gateSafety": false },
+    { "name": "tipo intrusion no cuenta", "guardianZones": [{ "type": "intrusion", "points": [{ "x": 0.1, "y": 0.1 }, { "x": 0.5, "y": 0.1 }, { "x": 0.3, "y": 0.6 }] }], "gateSafety": false },
+    { "name": "formato legacy (lista de puntos) no cuenta", "guardianZones": [[{ "x": 0.1, "y": 0.1 }, { "x": 0.5, "y": 0.1 }, { "x": 0.3, "y": 0.6 }]], "gateSafety": false },
+    { "name": "tipo desconocido no cuenta", "guardianZones": [{ "type": "gate_safety", "points": [{ "x": 0.1, "y": 0.1 }, { "x": 0.5, "y": 0.1 }, { "x": 0.3, "y": 0.6 }] }], "gateSafety": false },
+    { "name": "lista vacía", "guardianZones": [], "gateSafety": false },
+    { "name": "una válida entre una inválida", "guardianZones": [{ "type": "gate-safety", "points": [{ "x": 0.1, "y": 0.1 }] }, { "type": "gate-safety", "points": [{ "x": 0.1, "y": 0.1 }, { "x": 0.5, "y": 0.1 }, { "x": 0.3, "y": 0.6 }] }], "gateSafety": true }
+  ]
+}

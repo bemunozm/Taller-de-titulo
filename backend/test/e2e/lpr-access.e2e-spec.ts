@@ -170,7 +170,7 @@ describe('POST /detections/plates — apertura según la visita (e2e)', () => {
 
       expect(response.json).toEqual({
         cameraId: registerCamera.id,
-        enableLpr: false,
+        enableLpr: true,
         lprSettings: { action: 'register', direction: 'both', sampleFps: 8 },
       });
     });
@@ -227,6 +227,68 @@ describe('POST /detections/plates — apertura según la visita (e2e)', () => {
     expect(result.status).toBe(201);
     expect(result.decision).toBe('Registrado');
     expect(result.requiresApproval).toBe(false);
+  });
+
+  describe('cámara en modo acceso desactivada o con Patentes apagado', () => {
+    async function registerResidentVehicle(): Promise<string> {
+      const plate = randomPlate();
+      ensureStatus(
+        await condominium.admin.http.post(`${API}/vehicles`, {
+          plate,
+          ownerId: resident.id,
+          accessLevel: 'residente',
+          vehicleType: 'auto',
+        }),
+        [201],
+        'registrar el vehículo del residente',
+      );
+      return plate;
+    }
+
+    it('control: activa y con Patentes encendido, el vehículo del residente abre (Permitido)', async () => {
+      const plate = await registerResidentVehicle();
+
+      const result = await reportPlate(lpr, camera.id, plate);
+
+      expect(result.status).toBe(201);
+      expect(result.decision).toBe('Permitido');
+    });
+
+    it('desactivada: solo queda Registrado, aunque su worker siga leyendo', async () => {
+      const inactive = await scenario.createCamera(
+        condominium.admin,
+        'LPR desactivada',
+      );
+      ensureStatus(
+        await condominium.admin.http.patch(`${API}/cameras/${inactive.id}`, {
+          active: false,
+        }),
+        [200],
+        'desactivar la cámara',
+      );
+      const plate = await registerResidentVehicle();
+
+      const result = await reportPlate(lpr, inactive.id, plate);
+
+      expect(result.status).toBe(201);
+      expect(result.decision).toBe('Registrado');
+      expect(result.requiresApproval).toBe(false);
+    });
+
+    it('con Patentes apagado: solo queda Registrado', async () => {
+      const noLpr = await scenario.createCamera(
+        condominium.admin,
+        'LPR sin patentes',
+        { enableLpr: false },
+      );
+      const plate = await registerResidentVehicle();
+
+      const result = await reportPlate(lpr, noLpr.id, plate);
+
+      expect(result.status).toBe(201);
+      expect(result.decision).toBe('Registrado');
+      expect(result.requiresApproval).toBe(false);
+    });
   });
 
   it('sin API key la ingesta responde 401', async () => {

@@ -6,17 +6,39 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository, FindOptionsWhere } from 'typeorm';
+import {
+  Brackets,
+  DataSource,
+  IsNull,
+  Repository,
+  FindOptionsWhere,
+  type SelectQueryBuilder,
+} from 'typeorm';
 import { Vehicle } from './entities/vehicle.entity';
-import { CreateVehicleDto } from './dto/create-vehicle.dto';
+import {
+  CreateVehicleDto,
+  VEHICLE_PLATE_MAX_LENGTH,
+} from './dto/create-vehicle.dto';
 import { UpdateVehicleDto } from './dto/update-vehicle.dto';
+import {
+  DEFAULT_VEHICLE_SORT,
+  DEFAULT_VEHICLES_LIMIT,
+  MAX_VEHICLES_LIMIT,
+  type ListVehiclesQueryDto,
+  type VehicleGroup,
+} from './dto/list-vehicles-query.dto';
 import { User } from '../users/entities/user.entity';
 import { UsersService } from '../users/users.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { NotificationType } from '../notifications/entities/notification.entity';
 import {
-  NotificationType,
-  NotificationPriority,
-} from '../notifications/entities/notification.entity';
+  assertReplayNotExpired,
+  assertSameBody,
+  hashIdempotentBody,
+  IDEMPOTENT_RECORD_DELETED_MESSAGE,
+  type IdempotencyContext,
+  type IdempotentResult,
+} from '../common/idempotency/idempotency';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import {
   applyTenantFilter,
@@ -24,12 +46,26 @@ import {
   scopeWhere,
 } from '../common/tenant/tenant-context.util';
 import type { FamilyScope } from '../common/tenant/tenant-actor';
-import { vehicleAccessLevelRank } from './vehicle-access';
+import { VehicleAccessLevel, vehicleAccessLevelRank } from './vehicle-access';
 import {
   isForeignKeyViolation,
   isUniqueViolation,
 } from '../common/utils/unique-violation.util';
 import { maskPlate } from '../common/privacy/pii-mask';
+import {
+  containsPattern,
+  MAX_SEARCH_LENGTH,
+} from '../common/utils/like-pattern.util';
+import { normalizeChileanPlate } from '../common/utils/chilean-format.util';
+
+/** Counters of `GET /vehicles/stats` (see `VehiclesService.stats` for the convention). */
+export interface VehicleStats {
+  total: number;
+  residents: number;
+  visits: number;
+  service: number;
+  inactive: number;
+}
 
 /** Datos del vehículo que van en las notificaciones al propietario. */
 type VehicleNotificationData = Pick<
@@ -141,10 +177,38 @@ export class VehiclesService {
    *    propietario es él mismo (si no, no vería el vehículo que creó).
    */
   async create(dto: CreateVehicleDto, scope: FamilyScope | null) {
+    return (await this.createIdempotent(dto, scope, null)).entity;
+  }
+
+  /**
+   * `create` con `Idempotency-Key` opcional: repetir la creación con la misma
+   * clave (mismo autor y condominio) devuelve el vehículo registrado la primera
+   * vez (`replayed: true`), sin registrar otro, sin avisar de nuevo y sin dar el
+   * 409 de patente repetida que daría el segundo intento.
+   */
+  async createIdempotent(
+    dto: CreateVehicleDto,
+    scope: FamilyScope | null,
+    idempotency: IdempotencyContext | null,
+  ): Promise<IdempotentResult<Vehicle>> {
     const organizationId =
       await this.tenantContext.resolveCreationOrganizationId(
         dto.organizationId,
       );
+    // Huella de lo que el cliente envió (el DTO ya validado), para detectar la
+    // misma clave con otros datos.
+    const bodyHash = idempotency ? hashIdempotentBody(dto) : null;
+    if (idempotency) {
+      const replay = await this.findIdempotentReplay(
+        organizationId,
+        idempotency,
+        bodyHash,
+        scope,
+      );
+      if (replay) {
+        return { entity: replay, replayed: true };
+      }
+    }
     const ownerId = dto.ownerId ?? scope?.userId ?? null;
     if (ownerId) {
       await this.assertOwnerInFamilyScope(ownerId, scope);
@@ -161,14 +225,45 @@ export class VehiclesService {
       // La columna es NOT NULL (default true): `null` respondía 500.
       active: dto.active ?? true,
       ownerId,
+      // History visible to a family starts now (see `Vehicle.scopeSince`).
+      scopeSince: new Date(),
     });
     ent.organizationId = organizationId;
+    if (idempotency) {
+      ent.idempotencyKey = idempotency.key;
+      ent.idempotencyActorId = idempotency.actorId;
+      ent.idempotencyBodyHash = bodyHash;
+    }
 
     if (ownerId) {
       await this.assertOwnerIsMember(ownerId, organizationId);
     }
 
-    const savedVehicle = await this.saveOrConflict(ent);
+    let savedVehicle: Vehicle;
+    try {
+      savedVehicle = await this.saveOrConflict(ent);
+    } catch (error) {
+      // Dos peticiones con la misma clave a la vez: la BD deja pasar una y
+      // rechaza la otra (según el índice que se revise primero, como patente
+      // repetida o como clave repetida); esa devuelve el vehículo de la ganadora.
+      const replay =
+        idempotency && error instanceof ConflictException
+          ? await this.findIdempotentReplay(
+              organizationId,
+              idempotency,
+              bodyHash,
+              scope,
+            )
+          : null;
+      if (replay) {
+        return { entity: replay, replayed: true };
+      }
+      throw error;
+    }
+    // La clave es un dato interno: no viaja en la respuesta.
+    savedVehicle.idempotencyKey = undefined;
+    savedVehicle.idempotencyActorId = undefined;
+    savedVehicle.idempotencyBodyHash = undefined;
 
     this.logger.log(
       `Vehículo ${savedVehicle.id} (${maskPlate(savedVehicle.plate)}) registrado`,
@@ -183,12 +278,57 @@ export class VehiclesService {
         ownerWithFamily,
         savedVehicle,
         NotificationType.VEHICLE_REGISTERED,
-        'Vehículo Registrado',
+        'Vehículo registrado',
         'registrado',
+        savedVehicle.organizationId,
       );
     }
 
-    return savedVehicle;
+    return { entity: savedVehicle, replayed: false };
+  }
+
+  /**
+   * El vehículo que ese autor registró con esa clave en el condominio, o
+   * `null` si no hay. Responder una repetición es una lectura, así que aplica
+   * las mismas reglas que `GET /vehicles/:id` (`findOneForActorOrFail`):
+   *  - si ya no está en el condominio o alcance por familia de quien repite
+   *    (p. ej. lo reasignaron a otra familia): 409 con el mismo mensaje que un
+   *    registro eliminado, sin revelar nada más;
+   *  - registrado hace más de 24 h: 409, no se devuelve ni se registra otro;
+   *  - con otros datos que el primer intento: 422.
+   */
+  private async findIdempotentReplay(
+    organizationId: string | null,
+    idempotency: IdempotencyContext,
+    bodyHash: string | null,
+    scope: FamilyScope | null,
+  ): Promise<Vehicle | null> {
+    const stored = await this.repo.findOne({
+      where: {
+        organizationId: organizationId ?? IsNull(),
+        idempotencyActorId: idempotency.actorId,
+        idempotencyKey: idempotency.key,
+      },
+      // La huella es `select: false`: solo se lee aquí, nunca viaja en respuestas.
+      select: { id: true, createdAt: true, idempotencyBodyHash: true },
+    });
+    if (!stored) {
+      return null;
+    }
+    let vehicle: Vehicle;
+    try {
+      vehicle = await this.findOneForActorOrFail(stored.id, scope);
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        throw new ConflictException(IDEMPOTENT_RECORD_DELETED_MESSAGE);
+      }
+      throw error;
+    }
+    assertReplayNotExpired(stored.createdAt);
+    if (bodyHash !== null) {
+      assertSameBody(stored.idempotencyBodyHash, bodyHash);
+    }
+    return vehicle;
   }
 
   /**
@@ -252,7 +392,10 @@ export class VehiclesService {
     // Corrección P5 (QA R2): la patente es la identidad del vehículo ante el
     // portón; desde la familia no se cambia (se borra y se registra de nuevo,
     // sujeto a que el vehículo esté activo, ver `remove`).
-    if (dto.plate !== undefined && dto.plate !== vehicle.plate) {
+    if (
+      dto.plate !== undefined &&
+      normalizeChileanPlate(dto.plate) !== normalizeChileanPlate(vehicle.plate)
+    ) {
       throw new ForbiddenException(
         'No puedes cambiar la patente de un vehículo: elimínalo y regístralo de nuevo',
       );
@@ -282,8 +425,17 @@ export class VehiclesService {
     const vehicle = await this.findOneForActorOrFail(id, scope);
     this.assertNoPrivilegeEscalation(vehicle, dto, scope);
 
-    // Update fields
-    if (dto.plate !== undefined) vehicle.plate = dto.plate;
+    // Update fields. A family-scoped actor NEVER rewrites the stored plate:
+    // `assertNoPrivilegeEscalation` already rejected a different plate, so a
+    // resend of the same plate in another spelling is ignored (a legacy
+    // "KJ-TR42" stays as is). Only the administration may rewrite it.
+    let historyAnchorMoves = false;
+    if (dto.plate !== undefined && !scope) {
+      historyAnchorMoves =
+        normalizeChileanPlate(dto.plate) !==
+        normalizeChileanPlate(vehicle.plate);
+      vehicle.plate = dto.plate;
+    }
     if (dto.brand !== undefined) vehicle.brand = dto.brand ?? null;
     if (dto.model !== undefined) vehicle.model = dto.model ?? null;
     if (dto.color !== undefined) vehicle.color = dto.color ?? null;
@@ -299,6 +451,9 @@ export class VehiclesService {
     // cargada y TypeORM la prioriza sobre la columna `ownerId` al guardar:
     // se reemplazan ambas, si no el cambio de propietario se ignoraba.
     if (dto.ownerId !== undefined) {
+      if ((dto.ownerId || null) !== vehicle.ownerId) {
+        historyAnchorMoves = true;
+      }
       if (dto.ownerId) {
         // P5.C: el propietario nuevo, del alcance por familia del actor.
         await this.assertOwnerInFamilyScope(dto.ownerId, scope);
@@ -320,6 +475,11 @@ export class VehiclesService {
       }
     }
 
+    if (historyAnchorMoves) {
+      // New owner or new plate: what happened before is not theirs to see.
+      vehicle.scopeSince = new Date();
+    }
+
     const savedVehicle = await this.saveOrConflict(vehicle);
 
     this.logger.log(
@@ -335,8 +495,9 @@ export class VehiclesService {
         ownerWithFamily,
         savedVehicle,
         NotificationType.VEHICLE_UPDATED,
-        'Vehículo Actualizado',
+        'Vehículo actualizado',
         'actualizado',
+        savedVehicle.organizationId,
       );
     }
 
@@ -395,8 +556,9 @@ export class VehiclesService {
         ownerWithFamily,
         vehicleData,
         NotificationType.VEHICLE_REMOVED,
-        'Vehículo Eliminado',
+        'Vehículo eliminado',
         'eliminado',
+        vehicle.organizationId,
       );
     }
 
@@ -404,7 +566,10 @@ export class VehiclesService {
   }
 
   /**
-   * Notifica al propietario y su familia sobre una acción en un vehículo
+   * Avisa (`vehicle.changed`) al propietario y a su familia de una acción sobre
+   * un vehículo: dos textos (al propietario "tu vehículo...", a la familia
+   * "X ... el vehículo"). Mejor esfuerzo: la tubería no lanza. La patente va
+   * enmascarada (el aviso se guarda 90 días); el detalle se ve en Vehículos.
    */
   private async notifyVehicleAction(
     owner: User,
@@ -412,50 +577,40 @@ export class VehiclesService {
     type: NotificationType,
     title: string,
     action: string,
+    organizationId: string | null,
   ) {
+    const maskedPlate = maskPlate(vehicle.plate);
     const vehicleDesc =
       vehicle.brand && vehicle.model
-        ? `${vehicle.brand} ${vehicle.model} (${vehicle.plate})`
-        : `patente ${vehicle.plate}`;
+        ? `${vehicle.brand} ${vehicle.model} (${maskedPlate})`
+        : `patente ${maskedPlate}`;
 
-    // Notificar al propietario
-    await this.notificationsService.create({
-      recipientId: owner.id,
-      type,
+    // Al propietario
+    await this.notificationsService.notify({
+      eventKey: 'vehicle.changed',
+      legacyType: type,
+      recipients: { organizationId, userIds: [owner.id] },
       title,
-      message: `Tu vehículo ${vehicleDesc} ha sido ${action} exitosamente`,
-      priority: NotificationPriority.NORMAL,
-      data: {
-        vehicleId: vehicle.id,
-        plate: vehicle.plate,
-        brand: vehicle.brand,
-        model: vehicle.model,
-        color: vehicle.color,
-        year: vehicle.year,
-      },
+      message: `Tu vehículo ${vehicleDesc} fue ${action}.`,
+      data: { vehicleId: vehicle.id, plate: maskedPlate },
     });
 
-    // Notificar a la familia si existe
+    // A la familia, si existe
     if (owner.family?.members) {
-      const familyMembers = owner.family.members.filter(
-        (m) => m.id !== owner.id,
-      );
-
-      for (const member of familyMembers) {
-        await this.notificationsService.create({
-          recipientId: member.id,
-          type,
-          title: `Vehículo ${action.charAt(0).toUpperCase() + action.slice(1)} en la Familia`,
-          message: `${owner.name} ha ${action} el vehículo ${vehicleDesc}`,
-          priority: NotificationPriority.NORMAL,
+      const familyMemberIds = owner.family.members
+        .filter((member) => member.id !== owner.id)
+        .map((member) => member.id);
+      if (familyMemberIds.length > 0) {
+        await this.notificationsService.notify({
+          eventKey: 'vehicle.changed',
+          legacyType: type,
+          recipients: { organizationId, userIds: familyMemberIds },
+          title: `${title} en tu familia`,
+          message: `${owner.name} ${action === 'eliminado' ? 'eliminó' : action === 'registrado' ? 'registró' : 'actualizó'} el vehículo ${vehicleDesc}.`,
           data: {
             vehicleId: vehicle.id,
-            plate: vehicle.plate,
-            brand: vehicle.brand,
-            model: vehicle.model,
+            plate: maskedPlate,
             ownerId: owner.id,
-            ownerName: owner.name,
-            familyId: owner.family.id,
           },
         });
       }
@@ -495,8 +650,14 @@ export class VehiclesService {
     plate: string,
     scope: FamilyScope | null,
   ): Promise<Vehicle> {
-    const vehicle = await this.findByPlate(plate);
-    const notFoundMessage = `No se encontró un vehículo con patente ${plate}`;
+    // The gate stores and compares plates normalised: "kj-tr 42" finds KJTR42.
+    // An empty or over-long result cannot match any vehicle (no query needed).
+    const normalized = normalizeChileanPlate(plate.slice(0, MAX_SEARCH_LENGTH));
+    const notFoundMessage = `No se encontró un vehículo con patente ${normalized}`;
+    const vehicle =
+      normalized.length > 0 && normalized.length <= VEHICLE_PLATE_MAX_LENGTH
+        ? await this.findByPlate(normalized)
+        : null;
     if (!vehicle) {
       throw new NotFoundException(notFoundMessage);
     }
@@ -505,31 +666,189 @@ export class VehiclesService {
   }
 
   /**
-   * `GET /vehicles`: vehículos del condominio del actor (super-admin: todos).
-   *
-   * Fase 4 · P5.C: con `scope` (actor sin `condominium.view-all`), solo los
-   * suyos y los de su familia; sin familia, solo los suyos. El filtro se SUMA
-   * al de tenant (`andWhere`). Reemplaza al `UserFilterInterceptor`, que
-   * decidía "admin" por nombre de rol y dejaba SIN filtro a un no-admin sin
-   * familia.
+   * Base query of the list and the stats: vehicles of the actor's condominium
+   * (super-admin: all) and, Fase 4 · P5.C, with `scope` (actor without
+   * `condominium.view-all`) only their own and their family's; without a
+   * family, only their own. The family filter is ADDED to the tenant one
+   * (`andWhere`). It replaced the `UserFilterInterceptor`, which decided
+   * "admin" by role name and left a non-admin without family unfiltered.
    */
-  async listAll(scope: FamilyScope | null, limit = 100) {
+  private async scopedQuery(
+    scope: FamilyScope | null,
+  ): Promise<SelectQueryBuilder<Vehicle>> {
     const ctx = await this.tenantContext.getContext();
-    const query = this.repo
-      .createQueryBuilder('vehicle')
-      .leftJoinAndSelect('vehicle.owner', 'owner')
-      .orderBy('vehicle.createdAt', 'DESC')
-      .take(limit);
-
+    const query = this.repo.createQueryBuilder('vehicle');
     applyTenantFilter(query, 'vehicle', ctx);
-
     if (scope) {
-      query.andWhere('vehicle.ownerId IN (:...familyOwnerIds)', {
+      query.andWhere('vehicle."ownerId" IN (:...familyOwnerIds)', {
         familyOwnerIds: await this.familyOwnerIds(scope),
       });
     }
+    return query;
+  }
 
-    return query.getMany();
+  /**
+   * SQL condition of each list group, by access level. `service` is the
+   * complement: `servicio`, no level and any unrecognised value, since the
+   * gate treats all of them alike (the concierge decides).
+   */
+  private static groupCondition(group: VehicleGroup): string {
+    switch (group) {
+      case 'residents':
+        return 'vehicle."accessLevel" = :residentLevel';
+      case 'visits':
+        return 'vehicle."accessLevel" = :visitorLevel';
+      case 'service':
+        return '(vehicle."accessLevel" IS NULL OR vehicle."accessLevel" NOT IN (:residentLevel, :visitorLevel))';
+    }
+  }
+
+  private static readonly GROUP_PARAMETERS = {
+    residentLevel: VehicleAccessLevel.RESIDENT,
+    visitorLevel: VehicleAccessLevel.VISITOR,
+  };
+
+  /**
+   * Latest gate activity of the vehicle, as a correlated subquery over
+   * `vehicle_passages` (index `(organizationId, plate, lastSeenAt)`). With a
+   * family scope only passages since `vehicle.scopeSince` count, as in
+   * `VehicleActivityService`; a scope without family sees none (same policy
+   * as `DetectionsService.familyPlates`).
+   *
+   * Known limits (documented, accepted):
+   *  - it compares the plate AS STORED so the index is used: a legacy plate
+   *    the normalisation migration skipped (collision) sorts as "no passages"
+   *    even if it has some;
+   *  - it counts any passage, while `GET /vehicles/:id/passages` lists only
+   *    passages that produced an access attempt;
+   *  - offset pagination over this order can repeat or skip a row if passages
+   *    arrive between two page requests.
+   */
+  private static lastPassageSql(scope: FamilyScope | null): string {
+    if (scope && !scope.familyId) {
+      return 'NULL::timestamptz';
+    }
+    const since = scope ? ' AND p."lastSeenAt" >= vehicle."scopeSince"' : '';
+    return `(SELECT MAX(p."lastSeenAt") FROM "vehicle_passages" p WHERE p."organizationId" = vehicle."organizationId" AND p."plate" = vehicle."plate" AND p."anonymizedAt" IS NULL${since})`;
+  }
+
+  /**
+   * `GET /vehicles`: one page of vehicles `{ items, total }` with the filters
+   * of `ListVehiclesQueryDto`. The owner is joined (ManyToOne: no row
+   * multiplication, so `limit/offset` is safe, unlike `take/skip`, which
+   * breaks ordering by a computed column).
+   *
+   * Search is a literal "contains" (`containsPattern` escapes `%`, `_` and
+   * `\`) over the normalised plate, brand, model and owner name; the pattern
+   * is always a bound parameter.
+   *
+   * Groups count active AND inactive vehicles unless `active` is given, the
+   * same rule `stats` uses, so a tab's counter equals its list length.
+   */
+  async listPage(
+    query: ListVehiclesQueryDto,
+    scope: FamilyScope | null,
+  ): Promise<{ items: Vehicle[]; total: number }> {
+    const qb = (await this.scopedQuery(scope)).leftJoinAndSelect(
+      'vehicle.owner',
+      'owner',
+    );
+
+    if (query.group) {
+      qb.andWhere(
+        VehiclesService.groupCondition(query.group),
+        VehiclesService.GROUP_PARAMETERS,
+      );
+    }
+    if (query.active !== undefined) {
+      qb.andWhere('COALESCE(vehicle."active", true) = :activeFilter', {
+        activeFilter: query.active,
+      });
+    }
+
+    const text = containsPattern(query.search);
+    if (text) {
+      const plate = containsPattern(
+        normalizeChileanPlate((query.search ?? '').slice(0, MAX_SEARCH_LENGTH)),
+      );
+      qb.andWhere(
+        new Brackets((search) => {
+          search
+            .where('vehicle.brand ILIKE :searchText', { searchText: text })
+            .orWhere('vehicle.model ILIKE :searchText', { searchText: text })
+            .orWhere('owner.name ILIKE :searchText', { searchText: text });
+          if (plate) {
+            search.orWhere('vehicle.plate ILIKE :searchPlate', {
+              searchPlate: plate,
+            });
+          }
+        }),
+      );
+    }
+
+    const total = await qb.getCount();
+
+    switch (query.sort ?? DEFAULT_VEHICLE_SORT) {
+      case 'plate':
+        qb.orderBy('vehicle.plate', 'ASC');
+        break;
+      case 'recent':
+        qb.orderBy('vehicle.createdAt', 'DESC');
+        break;
+      case 'activity':
+        qb.addSelect(VehiclesService.lastPassageSql(scope), 'lastPassageAt');
+        qb.orderBy('"lastPassageAt"', 'DESC', 'NULLS LAST');
+        qb.addOrderBy('vehicle.createdAt', 'DESC');
+        break;
+    }
+    qb.addOrderBy('vehicle.id', 'DESC');
+
+    const items = await qb
+      .limit(
+        Math.min(query.limit ?? DEFAULT_VEHICLES_LIMIT, MAX_VEHICLES_LIMIT),
+      )
+      .offset(query.offset ?? 0)
+      .getMany();
+    return { items, total };
+  }
+
+  /**
+   * `GET /vehicles/stats`: counters for the list tabs, with the same scope as
+   * the list. Convention (kept in sync with `listPage`): the three groups count
+   * ALL vehicles of that level, active or not; `inactive` is a separate
+   * transversal counter (not a group), and `total` is every vehicle. So
+   * `residents + visits + service === total`, and `inactive` overlaps them.
+   */
+  async stats(scope: FamilyScope | null): Promise<VehicleStats> {
+    const row = await (
+      await this.scopedQuery(scope)
+    )
+      .select('COUNT(*)', 'total')
+      .addSelect(
+        `COUNT(*) FILTER (WHERE ${VehiclesService.groupCondition('residents')})`,
+        'residents',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE ${VehiclesService.groupCondition('visits')})`,
+        'visits',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE ${VehiclesService.groupCondition('service')})`,
+        'service',
+      )
+      .addSelect(
+        'COUNT(*) FILTER (WHERE COALESCE(vehicle."active", true) = false)',
+        'inactive',
+      )
+      .setParameters(VehiclesService.GROUP_PARAMETERS)
+      .getRawOne<Record<keyof VehicleStats, string>>();
+    return {
+      total: Number(row?.total ?? 0),
+      residents: Number(row?.residents ?? 0),
+      visits: Number(row?.visits ?? 0),
+      service: Number(row?.service ?? 0),
+      inactive: Number(row?.inactive ?? 0),
+    };
   }
 
   /**

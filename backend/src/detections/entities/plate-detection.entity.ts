@@ -18,6 +18,10 @@ import type { PassageDirectionSource } from '../vehicle-passage-direction';
 // `synchronize: false` evita que `migration:check` los reporte o los borre.
 @Index('IDX_plate_detections_retention_candidates', { synchronize: false })
 @Index('IDX_plate_detections_with_images', { synchronize: false })
+// Conteos y promedios por condominio y rango de fecha del dashboard (hoy/semana/mes,
+// confianza 24 h, tendencia): sin él Postgres recorre todas las detecciones del
+// condominio y filtra por `createdAt`.
+@Index('IDX_plate_detections_org_created_at', ['organizationId', 'createdAt'])
 export class PlateDetection {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -46,6 +50,20 @@ export class PlateDetection {
   @Column({ type: 'float', nullable: true })
   ocr_confidence: number | null;
 
+  // Claves en Cloudflare R2 (contracts/media-storage.json): recorte de la patente
+  // y cuadro completo anotado. NUNCA salen en una respuesta HTTP (flags
+  // `hasCrop`/`hasFrame`; las imágenes, en `GET /detections/plates/:id/crop|frame`).
+  @Column({ type: 'varchar', length: 512, nullable: true })
+  plateCropKey: string | null;
+
+  @Column({ type: 'varchar', length: 512, nullable: true })
+  fullFrameKey: string | null;
+
+  /**
+   * @deprecated LEGACY: ruta local del worker o URL de Cloudinary. Ya no se
+   * acepta ni se escribe; el traspaso la limpia (sin archivo accesible). Se
+   * elimina en un PR posterior.
+   */
   @Column({ type: 'varchar', length: 1024, nullable: true })
   full_frame_path: string | null;
 
@@ -53,6 +71,10 @@ export class PlateDetection {
   @Column({ type: 'jsonb', nullable: true })
   meta: {
     bbox?: number[];
+    /**
+     * @deprecated LEGACY: el recorte vive en R2 (`plateCropKey`). Ya no se
+     * escribe; el traspaso lo retira de `meta`.
+     */
     snapshot_jpeg_b64?: string;
     char_confidences?: any;
     char_conf_min?: number | null;
@@ -74,6 +96,12 @@ export class PlateDetection {
      * patente en claro en `meta`.
      */
     plate_variant_of_passage?: string;
+    /**
+     * Motivo por el que una cámara de acceso con sentido fijo no decidió esta
+     * lectura (el vehículo iba en el sentido contrario). Solo lo escribe el
+     * backend.
+     */
+    access_skipped_reason?: string;
     track?: {
       id: number;
       /** Id del track del VEHÍCULO (ByteTrack) en el worker; opcional. */

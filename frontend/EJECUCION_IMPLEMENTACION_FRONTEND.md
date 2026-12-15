@@ -1,3 +1,11 @@
+> **Aviso (rediseño de Notificaciones, 2026-12).** Las partes de este documento sobre avisos
+> (Desafío 4, `useNotifications`, `NotificationBell`, `VisitorApprovalDialog`,
+> `UnknownVehicleApprovalDialog`, `NotificationDetailModal`, `requiresAction`) describen el sistema
+> anterior y **ya no existen**. Hoy: centro de avisos en `src/components/notifications/` y
+> `src/views/NotificationsView.tsx`, respuestas con `ResponseCard`/`ResponseDialogs`, preferencias en
+> `/profile/notifications`, equipos en `/profile/notifications/devices`, avisos con la app cerrada en
+> `public/sw.js`. El contrato vigente está en `backend/src/notifications/README.md`.
+
 # Capítulo: Ejecución - Implementación del Frontend de la Aplicación Web
 
 ## 1. Introducción

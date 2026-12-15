@@ -14,6 +14,11 @@ import {
 } from 'typeorm';
 import { DetectionsService } from './detections.service';
 import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+} from './gate-safety.double';
+import { asMediaService, createMediaDouble } from './media.double';
+import {
   asPassagesService,
   createPassagesDouble,
 } from '../test-utils/passages.double';
@@ -27,6 +32,7 @@ import type { UsersService } from '../users/users.service';
 import type { HubGateway } from '../hub/hub.gateway';
 import type { DoorOpenAuditor } from '../hub/door-open-auditor';
 import type { VisitsService } from '../visits/visits.service';
+import type { AuditSearchRecorder } from '../audit/audit-search-recorder';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { AuthGuard } from '../auth/auth.guard';
@@ -34,6 +40,9 @@ import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { PERMISSIONS_KEY } from '../auth/decorators/permissions.decorator';
 import { handlerMetadata } from '../test-utils/handler-metadata';
 import type { FamilyScope, TenantActor } from '../common/tenant/tenant-actor';
+
+/** Request mínima de `listAttempts` (la auditoría de búsquedas lee ip y user-agent). */
+const REQUEST = { headers: {} };
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const CTX_A: TenantContext = { organizationId: ORG_A, isSuperAdmin: false };
@@ -60,7 +69,7 @@ function recordingQb(): RecordingQb {
     addSelectCalls: [],
     joins: [],
   };
-  for (const method of ['orderBy', 'take', 'update', 'set']) {
+  for (const method of ['orderBy', 'take', 'update', 'set', 'returning']) {
     qb[method] = jest.fn(() => qb);
   }
   for (const join of ['leftJoin', 'leftJoinAndSelect']) {
@@ -130,13 +139,18 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
       attemptsRepo as unknown as Repository<AccessAttempt>,
       {} as Repository<Camera>,
       vehiclesService as unknown as VehiclesService,
-      {} as NotificationsService,
+      {
+        notify: jest.fn().mockResolvedValue([]),
+        resolveByRef: jest.fn().mockResolvedValue(1),
+      } as unknown as NotificationsService,
       usersService as unknown as UsersService,
       {} as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
       {} as VisitsService,
+      asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(createPassagesDouble()),
+      asGateSafetyService(createGateSafetyDouble()),
     );
   });
 
@@ -158,10 +172,10 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
         { id: 'res-2' },
       ]);
       vehiclesService.findByOwnerIds.mockResolvedValue([
-        { plate: 'abcd12', createdAt: since1 },
-        { plate: 'WXYZ98', createdAt: since2 },
+        { plate: 'abcd12', scopeSince: since1 },
+        { plate: 'WXYZ98', scopeSince: since2 },
         // Misma patente registrada dos veces: cuenta la fecha más antigua.
-        { plate: 'ABCD12', createdAt: since2 },
+        { plate: 'ABCD12', scopeSince: since2 },
       ]);
 
       await service.listDetections(CTX_A, RESIDENT);
@@ -234,7 +248,7 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
     const since = new Date('2026-10-01T10:00:00Z');
     usersService.findByFamily.mockResolvedValue([{ id: 'res-1' }]);
     vehiclesService.findByOwnerIds.mockResolvedValue([
-      { plate: 'abcd12', createdAt: since },
+      { plate: 'abcd12', scopeSince: since },
     ]);
 
     await service.listAttempts(50, CTX_A, RESIDENT);
@@ -302,7 +316,11 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
   });
 
   describe('PATCH /detections/pending/:id/respond', () => {
-    const responder = { id: 'conserje-a', name: 'Conserje A' };
+    const responder = {
+      id: 'conserje-a',
+      name: 'Conserje A',
+      canOpenGate: true,
+    };
 
     it('intento de otro condominio -> 404 sin guardar nada', async () => {
       await expect(
@@ -374,7 +392,10 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
       ]);
       expect(qb.andWhereCalls).toEqual([
         ['decision = :pending', { pending: 'Pendiente' }],
-        ['("expiresAt" IS NULL OR "expiresAt" >= :now)', expect.anything()],
+        [
+          '("expiresAt" IS NOT NULL AND "expiresAt" >= :now)',
+          expect.anything(),
+        ],
         ['"organizationId" = :claimOrgId', { claimOrgId: ORG_A }],
       ]);
     });
@@ -454,7 +475,7 @@ describe('DetectionsService — aislamiento por condominio (P5.B)', () => {
 describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
   let plates: {
     listDetections: jest.Mock;
-    listAttempts: jest.Mock;
+    findAttemptsPage: jest.Mock;
     listPendingDetections: jest.Mock;
     checkPendingDetectionStatus: jest.Mock;
     respondToPendingDetection: jest.Mock;
@@ -464,7 +485,7 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
   beforeEach(() => {
     plates = {
       listDetections: jest.fn().mockResolvedValue([]),
-      listAttempts: jest.fn().mockResolvedValue([]),
+      findAttemptsPage: jest.fn().mockResolvedValue({ items: [], total: 0 }),
       listPendingDetections: jest.fn().mockResolvedValue([]),
       checkPendingDetectionStatus: jest.fn().mockResolvedValue({}),
       respondToPendingDetection: jest.fn().mockResolvedValue({}),
@@ -474,6 +495,9 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
       {
         getContext: () => Promise.resolve(CTX_A),
       } as unknown as TenantContextService,
+      {
+        recordAccessHistorySearch: jest.fn().mockResolvedValue(undefined),
+      } as unknown as AuditSearchRecorder,
     );
   });
 
@@ -488,11 +512,22 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
   }
 
   it('listados y respuesta reciben el TenantContext del actor', async () => {
-    const req = { user: { id: 'u-1', name: 'Conserje' } };
+    const req = {
+      user: {
+        id: 'u-1',
+        name: 'Conserje',
+        roles: [
+          {
+            name: 'Conserje',
+            permissions: [{ name: 'access.manual-open' }],
+          },
+        ],
+      },
+    };
     const concierge = actor(['detections.read', 'condominium.view-all'], null);
 
     await controller.listDetections(concierge);
-    await controller.listAttempts(concierge);
+    await controller.listAttempts(concierge, {}, REQUEST);
     await controller.listPendingDetections();
     await controller.checkPendingDetectionStatus(ATTEMPT_ID);
     await controller.respondToPendingDetection(ATTEMPT_ID, req, {
@@ -501,7 +536,7 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
 
     // Con condominium.view-all: sin alcance por familia (null).
     expect(plates.listDetections).toHaveBeenCalledWith(CTX_A, null);
-    expect(plates.listAttempts).toHaveBeenCalledWith(50, CTX_A, null);
+    expect(plates.findAttemptsPage).toHaveBeenCalledWith({}, CTX_A, null);
     expect(plates.listPendingDetections).toHaveBeenCalledWith(CTX_A);
     expect(plates.checkPendingDetectionStatus).toHaveBeenCalledWith(
       ATTEMPT_ID,
@@ -509,7 +544,29 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
     );
     expect(plates.respondToPendingDetection).toHaveBeenCalledWith(
       ATTEMPT_ID,
-      { id: 'u-1', name: 'Conserje' },
+      { id: 'u-1', name: 'Conserje', canOpenGate: true },
+      { decision: 'approved' },
+      CTX_A,
+    );
+  });
+
+  it('respond: canOpenGate es false sin access.manual-open y true para el super-admin', async () => {
+    const withoutPermission = {
+      user: {
+        id: 'u-2',
+        name: 'Seguridad',
+        roles: [
+          { name: 'Seguridad', permissions: [{ name: 'detections.approve' }] },
+        ],
+      },
+    };
+
+    await controller.respondToPendingDetection(ATTEMPT_ID, withoutPermission, {
+      decision: 'approved',
+    });
+    expect(plates.respondToPendingDetection).toHaveBeenLastCalledWith(
+      ATTEMPT_ID,
+      { id: 'u-2', name: 'Seguridad', canOpenGate: false },
       { decision: 'approved' },
       CTX_A,
     );
@@ -519,13 +576,13 @@ describe('DetectionsController — pasa el condominio del actor (P5.B)', () => {
     const resident = actor(['detections.read'], 'fam-1');
 
     await controller.listDetections(resident);
-    await controller.listAttempts(resident);
+    await controller.listAttempts(resident, {}, REQUEST);
 
     expect(plates.listDetections).toHaveBeenCalledWith(CTX_A, {
       userId: 'u-1',
       familyId: 'fam-1',
     });
-    expect(plates.listAttempts).toHaveBeenCalledWith(50, CTX_A, {
+    expect(plates.findAttemptsPage).toHaveBeenCalledWith({}, CTX_A, {
       userId: 'u-1',
       familyId: 'fam-1',
     });
@@ -586,18 +643,23 @@ describe('DetectionsService — SQL del claim de respond (P5.C)', () => {
       dataSource.getRepository(AccessAttempt),
       {} as Repository<Camera>,
       {} as VehiclesService,
-      {} as NotificationsService,
+      {
+        notify: jest.fn().mockResolvedValue([]),
+        resolveByRef: jest.fn().mockResolvedValue(1),
+      } as unknown as NotificationsService,
       {} as UsersService,
       {} as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
       {} as VisitsService,
+      asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(createPassagesDouble()),
+      asGateSafetyService(createGateSafetyDouble()),
     );
 
     await service.respondToPendingDetection(
       ATTEMPT_ID,
-      { id: 'conserje-a', name: 'Conserje A' },
+      { id: 'conserje-a', name: 'Conserje A', canOpenGate: true },
       { decision: 'approved' },
       CTX_A,
     );
@@ -608,7 +670,7 @@ describe('DetectionsService — SQL del claim de respond (P5.C)', () => {
     expect(sql).toMatch(/"decision" = :orm_param_[0-9]+/);
     expect(sql).toMatch(/"responded_by_id" = :orm_param_[0-9]+/);
     expect(sql).toContain(
-      'WHERE "id" = :attemptId AND "decision" = :pending AND ("expiresAt" IS NULL OR "expiresAt" >= :now) AND "organizationId" = :claimOrgId',
+      'WHERE "id" = :attemptId AND "decision" = :pending AND ("expiresAt" IS NOT NULL AND "expiresAt" >= :now) AND "organizationId" = :claimOrgId',
     );
     expect(params).toEqual(
       expect.objectContaining({

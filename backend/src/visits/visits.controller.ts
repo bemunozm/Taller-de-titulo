@@ -6,13 +6,16 @@ import {
   Patch,
   Param,
   Delete,
-  ParseUUIDPipe,
   Query,
   UseGuards,
   HttpCode,
   HttpStatus,
   Logger,
+  BadRequestException,
+  Req,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
+import { isShortCode, normalizeShortCode } from './visit-short-code';
 import {
   ApiTags,
   ApiOperation,
@@ -21,18 +24,32 @@ import {
   ApiBearerAuth,
   ApiParam,
   ApiBody,
+  ApiHeader,
   ApiUnauthorizedResponse,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
   ApiBadRequestResponse,
+  ApiConflictResponse,
 } from '@nestjs/swagger';
 import { VisitsService } from './visits.service';
+import { VisitRecentChecksService } from './visit-recent-checks.service';
+import { LookupVisitDto } from './dto/lookup-visit.dto';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
+import {
+  IdempotencyKey,
+  skipAuditOnReplay,
+} from '../common/idempotency/idempotency';
 import { CreateVisitDto } from './dto/create-visit.dto';
 import { UpdateVisitDto } from './dto/update-visit.dto';
 import { ValidateAccessDto } from './dto/validate-access.dto';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
+import {
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { visitAuditSnapshot } from '../audit/audit-snapshots';
 import { VisitStatus, VisitType } from './entities/visit.entity';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
@@ -58,7 +75,10 @@ import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
 export class VisitsController {
   private readonly logger = new Logger(VisitsController.name);
 
-  constructor(private readonly visitsService: VisitsService) {}
+  constructor(
+    private readonly visitsService: VisitsService,
+    private readonly recentChecksService: VisitRecentChecksService,
+  ) {}
 
   @Post()
   @RequirePermissions('visits.create')
@@ -68,11 +88,18 @@ export class VisitsController {
     entityType: 'Visit',
     description: 'Visita registrada en el sistema',
     captureResponse: true,
+    // Una repetición con `Idempotency-Key` no es una creación nueva.
+    allowSkip: true,
   })
   @ApiOperation({
     summary: 'Crear nueva visita (vehicular o peatonal)',
     description:
-      'Registra una nueva visita en el sistema. Para visitas peatonales se genera automáticamente un código QR para validación de acceso.',
+      'Registra una nueva visita en el sistema. Para visitas peatonales se genera automáticamente un código QR para validación de acceso. Acepta la cabecera opcional Idempotency-Key (UUID): repetir la petición con la misma clave devuelve la visita ya creada (201) sin crear otra.',
+  })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description: 'UUID que identifica este intento de creación',
   })
   @ApiBody({
     type: CreateVisitDto,
@@ -119,19 +146,33 @@ export class VisitsController {
       },
     },
   })
-  @ApiBadRequestResponse({ description: '❌ Datos inválidos o faltantes' })
+  @ApiBadRequestResponse({
+    description: '❌ Datos inválidos o faltantes, o Idempotency-Key inválida',
+  })
+  @ApiConflictResponse({
+    description:
+      '❌ La solicitud con esa Idempotency-Key ya se procesó y la visita fue eliminada',
+  })
   @ApiNotFoundResponse({ description: '❌ Anfitrión o familia no encontrados' })
   @ApiForbiddenResponse({
     description:
       '❌ No tiene permiso para crear visitas (requiere visits.create)',
   })
-  create(
+  async create(
     @Body() createVisitDto: CreateVisitDto,
     @CurrentActor() actor: TenantActor,
+    @IdempotencyKey() idempotencyKey: string | null,
+    @Req() request: AuditCaptureRequest,
   ) {
     // Fase 4 · P7.L: sin el nombre del visitante.
     this.logger.log(`👤 Creando nueva visita ${createVisitDto.type}`);
-    return this.visitsService.createForActor(createVisitDto, actor);
+    const result = await this.visitsService.createForActorIdempotent(
+      createVisitDto,
+      actor,
+      idempotencyKey,
+    );
+    skipAuditOnReplay(request, result);
+    return result.entity;
   }
 
   @Get()
@@ -243,8 +284,73 @@ export class VisitsController {
     return this.visitsService.findPendingForActor(actor);
   }
 
+  @Get('my-recent-checks')
+  @RequirePermissions('visits.validate-qr')
+  @ApiOperation({
+    summary: 'Mis últimos registros de entrada y salida',
+    description:
+      'Entradas y salidas EXITOSAS que registró el usuario autenticado en las últimas 12 horas, dentro de su condominio (máximo 20, la más reciente primero). Sale de la bitácora de auditoría.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '✅ Registros recientes del usuario',
+    schema: {
+      example: {
+        items: [
+          {
+            id: '5b6f6f55-2f0c-4a53-9e0a-3c8f4a7d9b11',
+            visitId: '123e4567-e89b-12d3-a456-426614174000',
+            visitorName: 'Juan Pérez',
+            kind: 'check-in',
+            at: '2026-12-05T15:00:00.000Z',
+          },
+        ],
+      },
+    },
+  })
+  @ApiForbiddenResponse({
+    description: '❌ No tiene permiso (requiere visits.validate-qr)',
+  })
+  myRecentChecks(@CurrentActor() actor: TenantActor) {
+    return this.recentChecksService.listForActor(actor);
+  }
+
+  @Post('lookup')
+  @RequirePermissions('visits.validate-qr')
+  // `@RateLimit` ARRIBA de `@RequirePermissions`: el throttler corre después
+  // de la autenticación y cuenta por usuario.
+  @RateLimit('visits-lookup')
+  @HttpCode(HttpStatus.OK)
+  // Sin `captureRequest`: el cuerpo lleva la credencial. El resultado queda
+  // registrado (éxito o fallo con su código) sin guardar el código.
+  @Auditable({
+    module: AuditModule.VISITS,
+    action: AuditAction.VISIT_QR_VALIDATE,
+    entityType: 'Visit',
+    description: 'Visita buscada por código',
+  })
+  @ApiOperation({
+    summary: 'Buscar visita por código (QR o código corto)',
+    description:
+      'Busca una visita por el código del QR o por el código corto escrito (con o sin guion). El código viaja en el cuerpo, no en la URL. Devuelve la misma visita que `GET /visits/qr/:qrCode`.',
+  })
+  @ApiBody({ type: LookupVisitDto })
+  @ApiResponse({ status: 200, description: '✅ Visita encontrada' })
+  @ApiBadRequestResponse({ description: '❌ Formato de código inválido' })
+  @ApiNotFoundResponse({
+    description: '❌ Visita no encontrada con el código proporcionado',
+  })
+  @ApiForbiddenResponse({
+    description: '❌ No tiene permiso (requiere visits.validate-qr)',
+  })
+  @ApiResponse({ status: 429, description: '❌ Demasiados intentos' })
+  lookup(@Body() dto: LookupVisitDto, @CurrentActor() actor: TenantActor) {
+    return this.visitsService.findByQRCodeForActor(dto.code, actor);
+  }
+
   @Get('qr/:qrCode')
   @RequirePermissions('visits.read')
+  @RateLimit('visits-lookup')
   @ApiOperation({
     summary: 'Buscar visita por código QR',
     description:
@@ -268,6 +374,10 @@ export class VisitsController {
       },
     },
   })
+  @ApiBadRequestResponse({
+    description:
+      '❌ El valor tiene forma de código corto (usar POST /visits/lookup)',
+  })
   @ApiNotFoundResponse({
     description: '❌ Visita no encontrada con ese código QR',
   })
@@ -278,6 +388,13 @@ export class VisitsController {
     @Param('qrCode') qrCode: string,
     @CurrentActor() actor: TenantActor,
   ) {
+    // El código corto es una credencial: no debe viajar en la URL (queda en
+    // registros de acceso y proxies). Se busca por `POST /visits/lookup`.
+    if (isShortCode(normalizeShortCode(qrCode))) {
+      throw new BadRequestException(
+        'El código corto no se acepta en la URL: use POST /visits/lookup',
+      );
+    }
     return this.visitsService.findByQRCodeForActor(qrCode, actor);
   }
 
@@ -321,13 +438,16 @@ export class VisitsController {
 
   @Post('validate')
   @RequirePermissions('visits.validate-qr')
+  // Mismo tope que el lookup: el identificador puede ser un código corto.
+  @RateLimit('visits-lookup')
   @HttpCode(HttpStatus.OK)
+  // Sin `captureRequest`: el cuerpo lleva la credencial (QR o código corto) y
+  // no debe quedar en claro en `audit_logs`.
   @Auditable({
     module: AuditModule.VISITS,
     action: AuditAction.VISIT_QR_VALIDATE,
     entityType: 'Visit',
     description: 'Acceso de visita validado',
-    captureRequest: true,
     captureResponse: true,
   })
   @ApiOperation({
@@ -410,7 +530,7 @@ export class VisitsController {
     description: '❌ No tiene permiso para ver visitas (requiere visits.read)',
   })
   findOne(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return this.visitsService.findOneForActor(id, actor);
@@ -425,6 +545,7 @@ export class VisitsController {
     description: 'Información de visita actualizada',
     captureOldValue: true,
     captureResponse: true,
+    snapshot: visitAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Actualizar datos de visita',
@@ -475,12 +596,18 @@ export class VisitsController {
     description:
       '❌ No tiene permiso para actualizar visitas (requiere visits.update)',
   })
-  update(
-    @Param('id', ParseUUIDPipe) id: string,
+  async update(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updateVisitDto: UpdateVisitDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`✏️ Actualizando visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.updateForActor(id, updateVisitDto, actor);
   }
 
@@ -492,7 +619,9 @@ export class VisitsController {
     action: AuditAction.VISIT_CHECK_IN,
     entityType: 'Visit',
     description: 'Entrada de visita registrada',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: visitAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Registrar entrada de visita',
@@ -529,11 +658,17 @@ export class VisitsController {
     description:
       '❌ No tiene permiso para registrar entradas (requiere visits.check-in)',
   })
-  checkIn(
-    @Param('id', ParseUUIDPipe) id: string,
+  async checkIn(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`🚪➡️ Registrando entrada de visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.checkInForActor(id, actor);
   }
 
@@ -545,7 +680,9 @@ export class VisitsController {
     action: AuditAction.VISIT_CHECK_OUT,
     entityType: 'Visit',
     description: 'Salida de visita registrada',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: visitAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Registrar salida de visita',
@@ -580,11 +717,17 @@ export class VisitsController {
     description:
       '❌ No tiene permiso para registrar salidas (requiere visits.check-out)',
   })
-  checkOut(
-    @Param('id', ParseUUIDPipe) id: string,
+  async checkOut(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`➡️🚪 Registrando salida de visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.checkOutForActor(id, actor);
   }
 
@@ -596,7 +739,9 @@ export class VisitsController {
     action: AuditAction.UPDATE,
     entityType: 'Visit',
     description: 'Visita cancelada',
+    captureOldValue: true,
     captureResponse: true,
+    snapshot: visitAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Cancelar visita programada',
@@ -630,11 +775,17 @@ export class VisitsController {
     description:
       '❌ No tiene permiso para cancelar visitas (requiere visits.update)',
   })
-  cancel(
-    @Param('id', ParseUUIDPipe) id: string,
+  async cancel(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`❌ Cancelando visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.cancelForActor(id, actor);
   }
 
@@ -650,7 +801,7 @@ export class VisitsController {
   @ApiOperation({
     summary: 'Eliminar visita',
     description:
-      'Elimina permanentemente un registro de visita del sistema. Puede ser eliminación física o soft delete según configuración.',
+      'Borrado lógico: la visita deja de aparecer en el historial y de servir para ingresar, pero la fila se conserva para la trazabilidad. Solo se pueden eliminar visitas terminadas (expirada, cancelada, rechazada, o con la ventana ya vencida) que nunca registraron un ingreso: una vigente o en curso, una completada o cualquiera con ingresos registrados responde 409 y se conserva en el historial.',
   })
   @ApiParam({
     name: 'id',
@@ -667,16 +818,28 @@ export class VisitsController {
       },
     },
   })
-  @ApiNotFoundResponse({ description: '❌ Visita no encontrada' })
+  @ApiNotFoundResponse({
+    description: '❌ Visita no encontrada (o ya eliminada)',
+  })
+  @ApiConflictResponse({
+    description:
+      '❌ La visita está vigente o en curso (se cancela, no se elimina) o tuvo ingresos registrados (se conserva en el historial)',
+  })
   @ApiForbiddenResponse({
     description:
       '❌ No tiene permiso para eliminar visitas (requiere visits.delete)',
   })
-  remove(
-    @Param('id', ParseUUIDPipe) id: string,
+  async remove(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
     this.logger.log(`🗑️ Eliminando visita ID: ${id}`);
+    await captureOldValue(
+      request,
+      () => this.visitsService.findOneForActor(id, actor),
+      visitAuditSnapshot,
+    );
     return this.visitsService.removeForActor(id, actor);
   }
 }

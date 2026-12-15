@@ -1,26 +1,81 @@
-import { ApiPropertyOptional, OmitType, PartialType } from '@nestjs/swagger';
-import { IsBoolean, IsOptional } from 'class-validator';
-import { CreateFamilyDto } from './create-family.dto';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import {
+  IsBoolean,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  IsUUID,
+  MaxLength,
+  ValidateIf,
+} from 'class-validator';
+import { TrimString } from '../../common/validation/trim-string.transform';
+import {
+  FAMILY_DESCRIPTION_MAX_LENGTH,
+  FAMILY_NAME_MAX_LENGTH,
+} from '../entities/family.entity';
 
 /**
- * Body de `PATCH /families/:id` (corrección P5, cyber B7 / QA). Antes el
- * controller tipaba el body como `Partial<CreateFamilyDto>`, sin metadata de
- * class-validator: no se validaba nada. Sin `organizationId` (una familia no
- * cambia de condominio; con `forbidNonWhitelisted`, enviarlo -> 400).
+ * Body de `PATCH /families/:id` (todo opcional). Sin `organizationId` (una
+ * familia no cambia de condominio; con `forbidNonWhitelisted`, enviarlo -> 400).
  *
- * `digitalConciergeEnabled` (QA A3): activa el Conserje Digital (IA del
- * citófono) para la unidad de la familia; antes ninguna API lo podía
- * cambiar. Como toda la ruta, exige `families.update`.
+ * `unitId: null` QUITA la unidad (y cierra la ocupación en el historial);
+ * `description: null` o "" la vacía. `name` y `active` no admiten `null`
+ * (por eso no se deriva de `PartialType(CreateFamilyDto)`, que marca todo con
+ * `IsOptional` y dejaría pasar `name: null`).
+ *
+ * `digitalConciergeEnabled: true` exige que la familia tenga unidad (en esta
+ * misma petición o ya asignada): si no, 409.
  */
-export class UpdateFamilyDto extends PartialType(
-  OmitType(CreateFamilyDto, ['organizationId'] as const),
-) {
+export class UpdateFamilyDto {
   @ApiPropertyOptional({
-    description:
-      'Conserje Digital (IA del citófono) habilitado para la familia. Requiere families.update.',
-    example: true,
+    description: 'Nombre de la familia (no vacío; no admite null)',
+    maxLength: FAMILY_NAME_MAX_LENGTH,
+  })
+  @ValidateIf((_dto: unknown, value: unknown) => value !== undefined)
+  @TrimString()
+  @IsString({ message: 'El nombre debe ser un texto' })
+  @IsNotEmpty({ message: 'El nombre es obligatorio' })
+  @MaxLength(FAMILY_NAME_MAX_LENGTH, {
+    message: `El nombre no puede superar los ${FAMILY_NAME_MAX_LENGTH} caracteres`,
+  })
+  name?: string;
+
+  @ApiPropertyOptional({
+    description: 'Descripción. `null` o "" la quita.',
+    maxLength: FAMILY_DESCRIPTION_MAX_LENGTH,
+    nullable: true,
   })
   @IsOptional()
-  @IsBoolean()
+  @TrimString()
+  @IsString()
+  @MaxLength(FAMILY_DESCRIPTION_MAX_LENGTH, {
+    message: `La descripción no puede superar los ${FAMILY_DESCRIPTION_MAX_LENGTH} caracteres`,
+  })
+  description?: string | null;
+
+  @ApiPropertyOptional({
+    description: 'Unidad donde vive. `null` la quita.',
+    format: 'uuid',
+    nullable: true,
+  })
+  @IsOptional()
+  @IsUUID()
+  unitId?: string | null;
+
+  @ApiPropertyOptional({
+    description:
+      'Desactivar (false) o reactivar (true). Reactivar exige una unidad disponible, activa y no eliminada (409).',
+  })
+  @ValidateIf((_dto: unknown, value: unknown) => value !== undefined)
+  @IsBoolean({ message: 'El estado activo debe ser verdadero o falso' })
+  active?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Conserje Digital (IA del citófono). Activarlo exige que la familia tenga unidad (409). Requiere families.update.',
+    example: true,
+  })
+  @ValidateIf((_dto: unknown, value: unknown) => value !== undefined)
+  @IsBoolean({ message: 'El conserje digital debe ser verdadero o falso' })
   digitalConciergeEnabled?: boolean;
 }

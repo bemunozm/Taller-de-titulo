@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import {
+  ILike,
   In,
   LessThan,
   Repository,
@@ -20,6 +21,10 @@ import {
 } from 'typeorm';
 import { AnomalyEvent } from './entities/anomaly-event.entity';
 import { Camera } from '../cameras/entities/camera.entity';
+import { loadCameraNames } from '../cameras/camera-names';
+import { DEFAULT_GUARDIAN_FACE_MODE } from '../cameras/guardian-face-mode';
+import { dateRangeFilter } from '../common/utils/date-range.util';
+import { containsPattern } from '../common/utils/like-pattern.util';
 import { VisionAnalysisService } from './services/vision-analysis.service';
 import { AiVisionBudget } from './services/ai-vision-budget';
 import { User } from '../users/entities/user.entity';
@@ -27,7 +32,9 @@ import {
   parseAiVisionDailyCap,
   parseAiVisionRatePerMinute,
 } from '../config/env.validation';
+import { createHash } from 'node:crypto';
 import { NotificationsGateway } from '../notifications/notifications.gateway';
+import { NotificationsService } from '../notifications/notifications.service';
 import {
   canViewWholeCondominium,
   type TenantActor,
@@ -40,6 +47,10 @@ import {
   type ListAnomaliesQueryDto,
 } from './dto/list-anomalies-query.dto';
 import type { UpdateAnomalyStatusDto } from './dto/update-anomaly-status.dto';
+import { MediaService, type MediaImage } from '../storage/media.service';
+import { decodeOptionalJpegBase64 } from '../storage/jpeg-image';
+import { anomalySnapshotKey } from '../storage/object-keys';
+import { loadSnapshotPresence } from '../storage/snapshot-presence';
 
 /**
  * Tipos de anomalía que emite el Guardián. Lista blanca en la ingesta: el
@@ -60,6 +71,16 @@ const AI_INTERRUPTED_REASONING = 'Análisis interrumpido. Evaluar manualmente.';
 export type AnomalyWithResolver = AnomalyEvent & {
   resolvedByName: string | null;
 };
+
+/**
+ * Detalle público (`GET /anomalies/:id`): la anomalía SIN `snapshotKey` ni
+ * `snapshotJpegB64` y con `hasSnapshot`. La foto se pide a
+ * `GET /anomalies/:id/snapshot` (contracts/media-storage.json).
+ */
+export type AnomalyDetail = Omit<
+  AnomalyWithResolver,
+  'snapshotKey' | 'snapshotJpegB64'
+> & { hasSnapshot: boolean; cameraName: string | null };
 
 /** Resultado de `updateStatus`: la fila y el estado que tenía antes. */
 export interface AnomalyStatusChange {
@@ -111,8 +132,15 @@ const ANOMALY_SUMMARY_SELECT: FindOptionsSelect<AnomalyEvent> = {
 };
 
 /** Resultado de `GET /anomalies`: página de anomalías (sin foto) y total filtrado. */
+/** Una anomalía del listado, con el nombre actual de su cámara. */
+export type AnomalyListItem = AnomalyEvent & {
+  cameraName: string | null;
+  /** Hay foto (clave de R2 o base64 heredado); la imagen no viaja en el listado. */
+  hasSnapshot: boolean;
+};
+
 export interface AnomalyPage {
-  items: AnomalyEvent[];
+  items: AnomalyListItem[];
   total: number;
 }
 
@@ -160,7 +188,9 @@ interface AnomalyIngest {
   cameraId: string;
   anomalyType: string;
   confidence: number;
+  /** Cuadro entrante: base64 (para la IA) y bytes (para R2). */
   snapshotJpegB64?: string;
+  snapshotBytes?: Buffer;
   durationSeconds?: number;
   trackId?: number;
 }
@@ -203,13 +233,21 @@ function parseAnomalyPayload(payload: AnomalyIngestPayload): AnomalyIngest {
     typeof payload.meta === 'object' && payload.meta !== null
       ? (payload.meta as Record<string, unknown>)
       : {};
+  // 400 si la imagen no es un JPEG en base64 válido o supera el tope.
+  const snapshotBytes = decodeOptionalJpegBase64(
+    meta.snapshot_jpeg_b64,
+    'meta.snapshot_jpeg_b64',
+  );
   return {
     // El worker manager usa un ID con sufijo '_guardia' para evitar
     // colisiones: se limpia para vincular el evento a la cámara real.
     cameraId: cameraId.replace('_guardia', ''),
     anomalyType,
     confidence,
-    snapshotJpegB64: optionalString(meta.snapshot_jpeg_b64),
+    snapshotBytes,
+    snapshotJpegB64: snapshotBytes
+      ? optionalString(meta.snapshot_jpeg_b64)
+      : undefined,
     // Las columnas son int: un valor fraccionario (4.2) rompía el INSERT con un 500.
     durationSeconds: optionalInteger(meta.duration_seconds),
     trackId: optionalInteger(meta.track_id),
@@ -238,10 +276,16 @@ export class AnomaliesService
     private readonly cameraRepository: Repository<Camera>,
     private readonly visionAnalysisService: VisionAnalysisService,
     private readonly notificationsGateway: NotificationsGateway,
+    private readonly media: MediaService,
     // Opcional: solo para resolver `resolvedByName` (nombre, sin email).
     @Optional()
     @InjectRepository(User)
     private readonly userRepository?: Repository<User>,
+    // Opcional y al final para no cambiar la forma de construir el servicio en
+    // los tests; en la app SIEMPRE está (NotificationsModule). Sin él el
+    // Guardián solo emite el evento en vivo, como antes.
+    @Optional()
+    private readonly notificationsService?: NotificationsService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -361,6 +405,11 @@ export class AnomaliesService
     if (query.status) filters.status = query.status;
     if (query.type) filters.anomalyType = query.type;
     if (query.cameraId) filters.cameraId = query.cameraId;
+    const timestamp = dateRangeFilter(query.from, query.to);
+    if (timestamp) filters.timestamp = timestamp;
+    // Búsqueda sobre el razonamiento de la IA: literal (comodines escapados) y acotada.
+    const searchPattern = containsPattern(query.search);
+    if (searchPattern) filters.aiReasoning = ILike(searchPattern);
 
     const [items, total] = await this.anomaliesRepository.findAndCount({
       select: ANOMALY_SUMMARY_SELECT,
@@ -372,21 +421,80 @@ export class AnomaliesService
       ),
       skip: query.offset ?? 0,
     });
-    return { items, total };
+    const [names, withSnapshot] = await Promise.all([
+      loadCameraNames(
+        this.cameraRepository,
+        items.map((item) => item.cameraId),
+      ),
+      // Consulta auxiliar solo por id: no se lee el base64 heredado.
+      loadSnapshotPresence(
+        this.anomaliesRepository,
+        items.map((item) => item.id),
+      ),
+    ]);
+    return {
+      items: items.map((item) => ({
+        ...item,
+        cameraName: names.get(item.cameraId) ?? null,
+        hasSnapshot: withSnapshot.has(item.id),
+      })),
+      total,
+    };
   }
 
   /**
-   * `GET /anomalies/:id` (Fase 4 · P6.R): una anomalía CON su foto
-   * (`snapshotJpegB64`), que el evento `security:anomaly_highlight` ya no
-   * lleva. Misma política que `GET /anomalies`: del condominio del actor
-   * (super-admin: de cualquiera) y solo para quien ve el condominio completo
-   * (`condominium.view-all`). Ajena, inexistente o sin ese permiso: 404 (no
-   * revela qué ids existen).
+   * `GET /anomalies/:id`: el detalle de una anomalía, SIN imagen: trae
+   * `hasSnapshot` y la foto se pide a `GET /anomalies/:id/snapshot` (ni el
+   * base64 legacy ni la clave de R2 salen en la respuesta). Misma política que
+   * `GET /anomalies`: del condominio del actor (super-admin: de cualquiera) y
+   * solo para quien ve el condominio completo (`condominium.view-all`).
+   * Ajena, inexistente o sin ese permiso: 404 (no revela qué ids existen).
    */
   async findOneForActor(
     id: string,
     actor: TenantActor,
-  ): Promise<AnomalyWithResolver> {
+  ): Promise<AnomalyDetail> {
+    const anomaly = await this.loadVisible(id, actor);
+    const { snapshotKey, snapshotJpegB64, ...rest } = anomaly;
+    return {
+      ...rest,
+      hasSnapshot: Boolean(snapshotKey) || Boolean(snapshotJpegB64),
+      resolvedByName: await this.resolverName(anomaly.resolvedById),
+      cameraName:
+        (await loadCameraNames(this.cameraRepository, [anomaly.cameraId])).get(
+          anomaly.cameraId,
+        ) ?? null,
+    };
+  }
+
+  /**
+   * `GET /anomalies/:id/snapshot`: los bytes de la foto, con EXACTAMENTE el
+   * mismo alcance que el detalle. Ajena, inexistente, sin permiso o sin
+   * imagen: `null` (el controller responde el mismo 404 en todos los casos).
+   * Durante la transición sirve el base64 legacy si aún no se movió a R2.
+   */
+  async findSnapshotForActor(
+    id: string,
+    actor: TenantActor,
+  ): Promise<MediaImage | null> {
+    const anomaly = await this.loadVisible(id, actor).catch(
+      (error: unknown) => {
+        if (error instanceof NotFoundException) return null;
+        throw error;
+      },
+    );
+    if (!anomaly) return null;
+    return await this.media.resolveImage({
+      key: anomaly.snapshotKey,
+      legacyBase64: anomaly.snapshotJpegB64,
+    });
+  }
+
+  /** La anomalía completa si el actor la ve (404 si no). */
+  private async loadVisible(
+    id: string,
+    actor: TenantActor,
+  ): Promise<AnomalyEvent> {
     if (!canViewWholeCondominium(actor)) {
       throw new NotFoundException('Anomalía no encontrada');
     }
@@ -396,9 +504,7 @@ export class AnomaliesService
     if (!anomaly) {
       throw new NotFoundException('Anomalía no encontrada');
     }
-    return Object.assign(anomaly, {
-      resolvedByName: await this.resolverName(anomaly.resolvedById),
-    });
+    return anomaly;
   }
 
   /**
@@ -440,6 +546,14 @@ export class AnomaliesService
     // el aviso). Se decide acá, de forma síncrona, si habrá análisis.
     const aiStatus = this.reserveAiAnalysis(ingest, keyOrganizationId);
 
+    // La clave se asigna de antemano y la foto sube a R2 EN SEGUNDO PLANO,
+    // después de guardar la fila: ni guardar ni avisar (WebSocket) esperan al
+    // bucket. Si R2 falla o tarda, `storeImage` la deja en la cola de respaldo;
+    // si ni la cola la acepta, la clave se vacía de la fila (`releaseSnapshotKey`).
+    const snapshotKey = ingest.snapshotBytes
+      ? anomalySnapshotKey(camera.organizationId, new Date())
+      : null;
+
     let saved: AnomalyEvent;
     try {
       const anomaly = this.anomaliesRepository.create({
@@ -447,7 +561,7 @@ export class AnomaliesService
         organizationId: camera.organizationId, // Tarea #19 (verificado = key, A2)
         anomalyType: ingest.anomalyType,
         confidence: ingest.confidence,
-        snapshotJpegB64: ingest.snapshotJpegB64,
+        snapshotKey,
         durationSeconds: ingest.durationSeconds,
         trackId: ingest.trackId,
         suspicionLevel: 'MEDIUM',
@@ -459,6 +573,13 @@ export class AnomaliesService
     } catch (error) {
       if (aiStatus === 'pending') this.aiInFlight -= 1; // libera el cupo
       throw error;
+    }
+    if (snapshotKey && ingest.snapshotBytes) {
+      void this.media.storeImageInBackground(
+        snapshotKey,
+        ingest.snapshotBytes,
+        () => this.releaseSnapshotKey(snapshotKey),
+      );
     }
 
     // Se lanza ANTES de emitir: así el cupo reservado nunca se pierde si la
@@ -501,7 +622,44 @@ export class AnomaliesService
       highlight,
     );
 
+    // Además del evento en vivo (que se pierde si nadie mira la pantalla), la
+    // alerta se GUARDA como aviso (`guardian.alert`) para portería y
+    // administración del condominio de la cámara. No bloquea al worker: sin
+    // `await` (`notify` no lanza) y con deduplicación por cámara y tipo, así un
+    // re-disparo del tracker no llena la bandeja. El texto no repite el
+    // razonamiento de la IA (texto libre): el detalle se ve por id.
+    void this.notificationsService?.notify({
+      eventKey: 'guardian.alert',
+      recipients: { organizationId: keyOrganizationId },
+      title: 'Alerta del Guardián',
+      message: `El Guardián detectó una situación sospechosa en la cámara "${camera.name}". Revísala.`,
+      data: {
+        anomalyId: saved.id,
+        cameraId: camera.id,
+        cameraName: camera.name,
+        anomalyType: saved.anomalyType,
+        // Para pedir la imagen (`GET /anomalies/:id/snapshot`) solo si existe.
+        hasSnapshot: Boolean(saved.snapshotKey || saved.snapshotJpegB64),
+      },
+      routeParams: { anomalyId: saved.id },
+      dedupe: {
+        key: `guardian:${createHash('sha256').update(`${camera.id}:${saved.anomalyType}`).digest('hex').slice(0, 32)}`,
+        windowSeconds: 60,
+      },
+    });
+
     return saved;
+  }
+
+  /**
+   * La foto no entró ni a R2 ni a la cola: la fila deja de prometerla. Solo si
+   * la fila sigue apuntando a ESA clave.
+   */
+  private async releaseSnapshotKey(key: string): Promise<void> {
+    await this.anomaliesRepository.update(
+      { snapshotKey: key },
+      { snapshotKey: null },
+    );
   }
 
   /**
@@ -669,6 +827,12 @@ export class AnomaliesService
         id: camera.id,
         enableGuardian: camera.enableGuardian,
         guardianZones: camera.guardianZones || [],
+        // Bitácora peatonal (contracts/pedestrian-passage.json): la línea de
+        // paso o null = la cámara no lleva bitácora.
+        passageLine: camera.guardianPassageLine ?? null,
+        // Módulo de rostro (contracts/pedestrian-passage.json): nivel por
+        // cámara; un registro anterior a la columna cuenta como `off`.
+        faceMode: camera.guardianFaceMode ?? DEFAULT_GUARDIAN_FACE_MODE,
       };
     } catch (error) {
       if (error instanceof HttpException) throw error;

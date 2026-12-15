@@ -35,6 +35,7 @@ import {
 } from '../anomalies/anomalies.service';
 import type { AnomalyEvent } from '../anomalies/entities/anomaly-event.entity';
 import type { Camera } from '../cameras/entities/camera.entity';
+import { createMediaServiceKit } from '../test-utils/media-service.fake';
 import type { VisionAnalysisService } from '../anomalies/services/vision-analysis.service';
 import {
   RawSocketIoClient,
@@ -46,7 +47,10 @@ const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
 const CAM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const COOKIE_NAME = 'vigilia_test_session';
-const SNAPSHOT_B64 = 'aGVsbG8tZm90by1kZWwtcGF0aW8=';
+// JPEG mínimo válido para el contrato (empieza con FFD8FF -> `/9j/`).
+const SNAPSHOT_B64 = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+]).toString('base64');
 
 const SECURITY_PERMISSIONS = ['detections.read', 'condominium.view-all'];
 
@@ -328,6 +332,81 @@ describe('NotificationsGateway — namespace / autenticado (servidor real)', () 
     });
   });
 
+  describe('presencia: ¿la app está visible? (presence:visible { visible })', () => {
+    const PRESENCE = 'presence:visible';
+    // Los mensajes del cliente llegan al servidor de forma asíncrona: se espera un instante.
+
+    it('una conexión nueva empieza NO visible; el cliente la marca visible y no visible', async () => {
+      const { client } = await connectAs('conserje-a');
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+
+      client.emit(PRESENCE, { visible: true });
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(true);
+
+      client.emit(PRESENCE, { visible: false });
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+    });
+
+    it('es por conexión: basta UNA visible; al desconectarse la visible se limpia', async () => {
+      const first = await connectAs('conserje-a');
+      const second = await connectAs('conserje-a');
+
+      first.client.emit(PRESENCE, { visible: true });
+      second.client.emit(PRESENCE, { visible: false });
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(true);
+
+      first.client.close();
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+    });
+
+    it('un cliente NO puede marcar presencia de otro usuario (la identidad sale del socket autenticado)', async () => {
+      const resident = await connectAs('residente-a');
+
+      resident.client.emit(PRESENCE, { visible: true, userId: 'conserje-a' });
+      resident.client.emit(PRESENCE, { userId: 'conserje-a', visible: true });
+      await sleep(150);
+      // Claves de más: se ignora el mensaje completo.
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+      expect(gateway.hasVisibleConnection('residente-a')).toBe(false);
+
+      // Un mensaje válido solo afecta a SU propio usuario.
+      resident.client.emit(PRESENCE, { visible: true });
+      await sleep(150);
+      expect(gateway.hasVisibleConnection('residente-a')).toBe(true);
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+    });
+
+    it.each([
+      ['texto', 'true'],
+      ['número', 1],
+      ['arreglo', [true]],
+      ['null', null],
+      ['visible no booleano', { visible: 'si' }],
+      ['vacío', {}],
+    ])('un cuerpo inválido (%s) se ignora', async (_label, body) => {
+      const { client } = await connectAs('conserje-a');
+
+      client.emit(PRESENCE, body);
+      await sleep(150);
+
+      expect(gateway.hasVisibleConnection('conserje-a')).toBe(false);
+    });
+
+    it('no existen otros mensajes del cliente: presencia no cambia las salas', async () => {
+      const { client, sid } = await connectAs('residente-a');
+      const before = [...(await serverSocket(sid)).rooms].sort();
+
+      client.emit(PRESENCE, { visible: true });
+      await flushTo(client, 'residente-a');
+
+      expect([...(await serverSocket(sid)).rooms].sort()).toEqual(before);
+    });
+  });
+
   it('sendToUser llega a TODOS los sockets del usuario y a nadie más', async () => {
     const first = await connectAs('conserje-a');
     const second = await connectAs('conserje-a');
@@ -386,6 +465,7 @@ describe('NotificationsGateway — namespace / autenticado (servidor real)', () 
             }),
         } as unknown as VisionAnalysisService,
         gateway,
+        createMediaServiceKit().media,
       );
     }
 
@@ -422,7 +502,9 @@ describe('NotificationsGateway — namespace / autenticado (servidor real)', () 
       expect(JSON.stringify(highlight)).not.toContain(SNAPSHOT_B64);
 
       // El resultado de la IA llega después, por el mismo feed y sin foto.
-      const updated = await conserjeA.client.waitForEvent(ANOMALY_UPDATED_EVENT);
+      const updated = await conserjeA.client.waitForEvent(
+        ANOMALY_UPDATED_EVENT,
+      );
       expect(updated).toEqual({
         anomalyId: 'anomaly-1',
         aiStatus: 'done',

@@ -5,13 +5,14 @@
     "useDefineForClassFields": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
-    "types": ["vite/client"],
+    "types": ["vite/client", "node"],
     "skipLibCheck": true,
     "baseUrl": "src",
     "paths": {
       "@/components/*": ["components/*"],
       "@/views/*": ["views/*"],
       "@/layouts/*": ["layouts/*"],
+      "@/navigation/*": ["navigation/*"],
       "@/hooks/*": ["hooks/*"],
       "@/context/*": ["context/*"],
       "@/utils/*": ["utils/*"],
@@ -20,6 +21,7 @@
       "@/helpers/*": ["helpers/*"],
       "@/api/*": ["api/*"],
       "@/services/*": ["services/*"],
+      "@/legal/*": ["legal/*"],
       "@/test/*": ["test/*"]
     },
 

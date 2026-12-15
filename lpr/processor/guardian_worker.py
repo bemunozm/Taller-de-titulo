@@ -7,6 +7,16 @@ tracks) viven en `guardian_pipeline.py` y `guardian_rules.py`, que comparte con
 * captura con reconexión y detección de stream congelado;
 * zonas del backend en un hilo daemon de fondo (la captura NUNCA espera al GET);
 * armado y POST de la anomalía (sin escribir nada a disco: Ley 21.719);
+* bitácora peatonal: si la cámara tiene `passageLine` muestrea más rápido y envía cada
+  paso (entrada/salida) a `POST /pedestrian-passages`, sin IA ni anomalía;
+* interlock del portón: si la cámara tiene una zona `gate-safety` informa al backend, desde un
+  hilo de fondo, si hay una persona en la puerta peatonal (`gate_safety.py`);
+* módulo de rostro (niveles `bestshot` y `shadow`): si el nivel efectivo (mínimo entre `LPR_FACE_MODE` y el
+  `faceMode` de la cámara) lo pide, un hilo PROPIO busca el mejor rostro de cada persona seguida
+  (`face_collector.py`) y el paso lo lleva como imagen aparte; nunca corre en el bucle de captura. En
+  `shadow`, además, al cerrar el paso se vectoriza y compara con la galería de enrolados
+  (`face_identity.py`, en el hilo de envío del paso y con presupuesto) y el resultado viaja como `identity`;
+  no se muestra ni decide nada;
 * heartbeat con métricas de rendimiento.
 """
 import concurrent.futures
@@ -14,16 +24,38 @@ import logging
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
 import requests  # noqa: F401  (los tests parchean `guardian_worker.requests.get`)
 
-from lpr.api.client import consumes_dedupe, fetch_camera_json, post_anomaly
+from lpr.api.client import (
+    consumes_dedupe,
+    fetch_camera_json,
+    passage_delivery_settled,
+    is_success,
+    post_anomaly,
+    post_gate_safety_presence,
+    post_pedestrian_passage,
+)
+from lpr.face.gallery import get_gallery_service
+from lpr.face.shared_models import get_shared_models
+from lpr.processor.face_collector import (
+    FACE_MODE_OFF,
+    FACE_MODE_SHADOW,
+    FaceCollector,
+    FaceShot,
+    FaceShots,
+    face_mode_at_least,
+    min_face_mode,
+    parse_face_mode,
+)
+from lpr.processor.face_identity import ShadowIdentifier
+from lpr.processor.gate_safety import GateSafetyMonitor, GateSafetyReporter
 from lpr.processor.guardian_pipeline import (
-    DEFAULT_IMGSZ,
     GuardianPipeline,
     MotionGate,
     effective_device,
@@ -33,14 +65,29 @@ from lpr.processor.guardian_rules import (
     AnomalyDecision,
     GuardianConfig,
     GuardianRules,
+    PassageDecision,
+    PassageEvent,
+    ZONE_GATE_SAFETY,
     max_gap_for_poll_interval,
     parse_guardian_zones,
 )
 from lpr.settings import settings
-from lpr.utils.capture import reconnect_capture
-from lpr.utils.images import frame_to_pil, pil_to_base64
+from lpr.utils.capture import failed_read_needs_reconnect, read_timed_out, reconnect_capture
+from lpr.utils.direction import DirectionLine
+from lpr.utils.images import encode_evidence_b64
 
 HEARTBEAT_SECONDS = 30.0
+# Si el hilo de envio de pasos ya tiene mas de N pasos pendientes (cada uno puede esperar el presupuesto de la
+# comparacion de rostro), los siguientes se envian SIN comparar: la comparacion nunca acumula retraso.
+MAX_PENDING_PASSAGES_FOR_IDENTITY = 3
+BACKLOG_WARN_INTERVAL_S = 60.0
+# Un cuadro idéntico durante más de esto en una cámara con zona gate-safety = stream congelado.
+GATE_FROZEN_FRAME_SECONDS = 4.0
+
+
+def frozen_gate_frame(is_repeat: bool, seconds_since_new_frame: float) -> bool:
+    """¿Este cuadro es una repetición congelada que no debe evaluarse para la puerta peatonal?"""
+    return bool(is_repeat) and seconds_since_new_frame > GATE_FROZEN_FRAME_SECONDS
 FIRST_ZONES_FETCH_TIMEOUT = 3.0
 # Refetch de zonas: nunca más seguido que esto (aunque la config diga menos).
 MIN_ZONES_REFETCH_SECONDS = 5.0
@@ -48,7 +95,32 @@ MIN_ZONES_REFETCH_SECONDS = 5.0
 ZONES_BACKOFF_BASE_SECONDS = 2.0
 
 
+@dataclass
+class _PendingPhoto:
+    """Mejor cuadro visto hasta ahora para un paso pendiente (una copia por paso)."""
+    decision: PassageDecision
+    frame: Optional[np.ndarray] = None
+    bbox: Optional[Tuple[float, float, float, float]] = None
+    conf: float = 0.0
+
+
 class GuardianWorker:
+    # Defaults de clase: los dobles de test sin `__init__` y el primer fetch no los pisan.
+    _passage_404_warned = False
+    _passages_pending = 0                      # pasos encolados o en envio (protegido por `_photos_lock`)
+    _backlog_warned_at = float('-inf')
+    _invalid_passage_raw: Any = None
+    _gate_reporter: Optional[GateSafetyReporter] = None
+    _gate_reset_requested = False
+    _gate_discard_sig: Any = None
+    # Módulo de rostro: nivel que el backend fijó a ESTA cámara y colector (perezoso).
+    _face_camera_mode = FACE_MODE_OFF
+    _face_collector: Optional[FaceCollector] = None
+    _invalid_face_mode_raw: Any = None
+    # Nivel `shadow`: comparador de rostros (perezoso) y si esta camara figura como dueña de la galería.
+    _shadow_identifier: Optional[ShadowIdentifier] = None
+    _gallery_wanted = False
+
     def __init__(self, cfg, model: Any = None, model_path: Optional[Path] = None,
                  rules: Optional[GuardianRules] = None, start_zones_thread: bool = True):
         self.cfg = cfg
@@ -64,16 +136,34 @@ class GuardianWorker:
         self.model = model
         self.rules = rules or GuardianRules(GuardianConfig(
             max_gap_seconds=max_gap_for_poll_interval(getattr(self.cfg, 'poll_interval', None))))
+        # Interlock del portón: el monitor decide la presencia; el reportero la informa al backend
+        # desde su propio hilo (se arranca con el primer cuadro de una cámara con zona gate-safety).
         self.pipeline = GuardianPipeline(
             model=self.model, rules=self.rules, gate=MotionGate(),
-            device=getattr(self.cfg, 'device', None), imgsz=DEFAULT_IMGSZ)
+            device=getattr(self.cfg, 'device', None), imgsz=int(settings.LPR_GUARDIAN_IMGSZ),
+            safety=GateSafetyMonitor(clear_seconds=float(settings.LPR_GATE_SAFETY_CLEAR_SECONDS)),
+            gate_min_overlap=float(settings.LPR_GATE_SAFETY_MIN_OVERLAP))
+        self._gate_reporter = GateSafetyReporter(
+            self._send_gate_presence, heartbeat_seconds=float(settings.LPR_GATE_SAFETY_HEARTBEAT_SECONDS),
+            name=str(getattr(self.cfg, 'camera_id', 'cam')))
 
         max_workers = int(settings.LPR_MAX_WORKERS)
+        # Parada cooperativa (ver `LprWorker.request_stop`) y prefijo de hilos por camara.
+        self._stop_event = threading.Event()
+        thread_prefix = f"frames-{getattr(cfg, 'camera_id', 'cam')}"
         try:
-            self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+            self.executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix=thread_prefix)
         except Exception:
             self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.processing_future = None
+        # Pasos pendientes de foto (passage_id -> mejor cuadro) y su hilo de envío: la
+        # codificación JPEG y el POST de un paso no frenan el procesado de cuadros ni las
+        # anomalías.
+        self._photos: Dict[int, _PendingPhoto] = {}
+        self._photos_lock = threading.Lock()
+        self._passage_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f'passage-{thread_prefix}')
 
         # Métricas del heartbeat. La captura y el hilo de proceso las tocan a la vez.
         self._stats_lock = threading.Lock()
@@ -136,18 +226,152 @@ class GuardianWorker:
         """Reemplaza zonas y toggle de una vez (el parseo ocurre ANTES de tocar
         el estado, así el hilo de frames nunca ve zonas a medias)."""
         enabled = data.get('enableGuardian') is not False  # solo un `false` explícito deshabilita
-        zones = parse_guardian_zones(data.get('guardianZones', []))
+        raw_zones = data.get('guardianZones', [])
+        zones = parse_guardian_zones(raw_zones)
+        self._check_gate_zone_discards(raw_zones, zones)
+        line = self._parse_passage_line(data.get('passageLine'))
         changed = self.rules.set_zones(zones)
+        if self.rules.set_passage_line(line):
+            logging.info('Línea de paso del Guardián de %s %s (muestreo a %.1f fps)', self.cfg.camera_id,
+                         'configurada' if line is not None else 'quitada', 1.0 / self._sampling_interval())
+        self._apply_sampling()
+        self._apply_face_mode(data.get('faceMode'))
         if enabled != self.guardian_enabled:
             self.guardian_enabled = enabled
             if not enabled:
                 logging.warning('Guardián deshabilitado en BD para %s — no se procesarán frames.',
                                 self.cfg.camera_id)
         if changed:
-            logging.info('Zonas del Guardián de %s actualizadas: %d (intrusión=%d, merodeo=%d)',
+            logging.info('Zonas del Guardián de %s actualizadas: %d (intrusión=%d, merodeo=%d, puerta-portón=%d)',
                          self.cfg.camera_id, len(zones),
                          sum(1 for z in zones if z.type == 'intrusion'),
-                         sum(1 for z in zones if z.type == 'loitering'))
+                         sum(1 for z in zones if z.type == 'loitering'),
+                         sum(1 for z in zones if z.type == ZONE_GATE_SAFETY))
+
+    @property
+    def face_mode(self) -> str:
+        """Nivel EFECTIVO del módulo de rostro: el mínimo entre el techo global (`LPR_FACE_MODE`) y el
+        que el backend fijó a esta cámara."""
+        return min_face_mode(str(settings.LPR_FACE_MODE), self._face_camera_mode)
+
+    @property
+    def _face_wanted(self) -> bool:
+        """El rostro solo tiene finalidad si hay nivel efectivo `bestshot` Y línea de paso: sin línea nunca
+        se genera un paso, así que capturar rostros sería gastar CPU (y guardar biometría) sin destino."""
+        return self.face_mode != FACE_MODE_OFF and self.rules.passage_line is not None
+
+    def _apply_face_mode(self, raw: Any) -> None:
+        """`faceMode` del backend. Ausente = `off` (un backend viejo no lo manda); un valor que este
+        worker no conoce se trata como `off` con UN warning por valor (el refetch lo trae cada pocos
+        segundos). Al pasar a `off` se sueltan los candidatos."""
+        if raw is None:
+            mode = FACE_MODE_OFF
+            self._invalid_face_mode_raw = None
+        else:
+            mode = parse_face_mode(raw)
+            if mode is None:
+                if raw != self._invalid_face_mode_raw:
+                    logging.warning('faceMode desconocido para %s, se trata como off: %r', self.cfg.camera_id, raw)
+                self._invalid_face_mode_raw = raw
+                mode = FACE_MODE_OFF
+            else:
+                self._invalid_face_mode_raw = None
+        if mode != self._face_camera_mode:
+            logging.info('Modo de rostro de %s: %s -> %s (techo del worker: %s)', self.cfg.camera_id,
+                         self._face_camera_mode, mode, settings.LPR_FACE_MODE)
+        self._face_camera_mode = mode
+        if not self._face_wanted and self._face_collector is not None:
+            self._face_collector.reset()
+        self._sync_gallery()
+
+    @property
+    def _shadow_wanted(self) -> bool:
+        """Nivel efectivo `shadow` (con línea de paso): al cerrar el paso se compara el rostro con la galería."""
+        return self._face_wanted and face_mode_at_least(self.face_mode, FACE_MODE_SHADOW)
+
+    def _sync_gallery(self) -> None:
+        """Avisa al servicio de galería del proceso si ESTA cámara necesita la galería (una sola, compartida,
+        con un único hilo de refresco): corre solo mientras alguna cámara esté en `shadow`. Nunca lanza."""
+        wanted = self._shadow_wanted
+        if wanted == self._gallery_wanted:
+            return
+        try:
+            get_gallery_service().set_wanted(id(self), wanted, str(getattr(self.cfg, 'backend_url', '') or ''))
+            self._gallery_wanted = wanted
+        except Exception:
+            logging.exception('Error avisando a la galería de rostros de %s', self.cfg.camera_id)
+
+    def _shadow_identifier_or_create(self) -> ShadowIdentifier:
+        if self._shadow_identifier is None:
+            self._shadow_identifier = ShadowIdentifier(
+                lambda: get_shared_models(), lambda: get_gallery_service(),
+                threshold=float(settings.LPR_FACE_MATCH_THRESHOLD),
+                min_margin=float(settings.LPR_FACE_MATCH_MIN_MARGIN),
+                budget_seconds=float(settings.LPR_FACE_MATCH_BUDGET_SECONDS),
+                name=str(getattr(self.cfg, 'camera_id', 'cam')))
+        return self._shadow_identifier
+
+    def _face_collector_or_create(self) -> FaceCollector:
+        if self._face_collector is None:
+            self._face_collector = FaceCollector(
+                min_quality=float(settings.LPR_FACE_MIN_QUALITY),
+                head_fraction=float(settings.LPR_FACE_HEAD_FRACTION),
+                name=str(getattr(self.cfg, 'camera_id', 'cam')))
+        return self._face_collector
+
+    def _check_gate_zone_discards(self, raw_zones: Any, zones) -> None:
+        """Si el backend manda una zona `gate-safety` que este worker descarta por inválida, el
+        backend igual espera señal de esta cámara: se grita (ERROR, una vez por payload distinto)
+        en vez de callar. Mismas reglas de validez que `hasGateSafetyZone`
+        (contracts/guardian-zones.cases.json)."""
+        if not isinstance(raw_zones, (list, tuple)):
+            return
+        sent = sum(1 for item in raw_zones if isinstance(item, dict) and item.get('type') == ZONE_GATE_SAFETY)
+        kept = sum(1 for zone in zones if zone.type == ZONE_GATE_SAFETY)
+        if sent <= kept:
+            self._gate_discard_sig = None
+            return
+        signature = repr(raw_zones)
+        if signature != self._gate_discard_sig:
+            self._gate_discard_sig = signature
+            logging.error('[GATE-SAFETY] %s: %d zona(s) gate-safety DESCARTADA(S) por inválidas (polígono con menos '
+                          'de 3 puntos o con un punto no numérico). El backend sigue esperando señal de esta '
+                          'cámara: la apertura del portón quedará retenida hasta corregir la zona',
+                          self.cfg.camera_id, sent - kept)
+
+    def _parse_passage_line(self, raw: Any) -> Optional[DirectionLine]:
+        """`passageLine` del backend -> línea válida o None. Ausente/null = sin bitácora (un
+        backend viejo no la manda). Una línea inválida se ignora con UN warning por valor
+        (el refetch la trae cada pocos segundos): no tumba la cámara."""
+        if raw is None:
+            self._invalid_passage_raw = None
+            return None
+        line = DirectionLine.from_settings(raw)
+        if line is None and raw != self._invalid_passage_raw:
+            logging.warning('passageLine inválida para %s, se ignora (sin bitácora peatonal): %r',
+                            self.cfg.camera_id, raw)
+        self._invalid_passage_raw = None if line is not None else raw
+        return line
+
+    def _base_interval(self) -> float:
+        return float(getattr(self.cfg, 'poll_interval', None) or 1.0)
+
+    def _sampling_interval(self) -> float:
+        """Segundos entre cuadros muestreados: el de la cámara, o el de
+        `LPR_GUARDIAN_PASSAGE_FPS` si hay línea de paso, o el de `LPR_GATE_SAFETY_FPS` si hay una
+        zona `gate-safety` (la presencia debe medirse y confirmarse en segundos), cuando eso es más
+        rápido (nunca más lento)."""
+        interval = self._base_interval()
+        if self.rules.passage_line is not None:
+            interval = min(interval, 1.0 / float(settings.LPR_GUARDIAN_PASSAGE_FPS))
+        if getattr(self.rules, 'has_gate_safety', False):
+            interval = min(interval, 1.0 / float(settings.LPR_GATE_SAFETY_FPS))
+        return interval
+
+    def _apply_sampling(self) -> None:
+        """Mantiene la semántica temporal de las anomalías al cambiar la cadencia: `min_hits`
+        se escala por (cadencia base / cadencia efectiva). Lo demás ya está en segundos."""
+        self.rules.set_sampling_scale(self._base_interval() / self._sampling_interval())
 
     @staticmethod
     def _refetch_interval() -> float:
@@ -179,6 +403,10 @@ class GuardianWorker:
     # ------------------------------------------------------------------
     # Captura
     # ------------------------------------------------------------------
+    def request_stop(self) -> None:
+        """Pide que `start_capture_loop` termine. Seguro desde otro hilo."""
+        self._stop_event.set()
+
     def start_capture_loop(self, cap):
         last_frame_ts = 0
         last_successful_read_ts = time.time()
@@ -188,13 +416,19 @@ class GuardianWorker:
         stale_seconds = float(settings.LPR_STREAM_STALE_SECONDS)
         self._ensure_zones_thread()
         try:
-            while True:
+            while not self._stop_event.is_set():
+                read_started = time.time()
                 ret, frame = cap.read()
                 now = time.time()
-                if not ret:
+                # Una lectura que agotó el timeout es una conexión muerta aunque diga ret=True.
+                if not ret or read_timed_out(now - read_started):
                     consecutive_failures += 1
-                    logging.warning('Frame no recibido (%d/%d) - reconectando...', consecutive_failures, max_failures)
-                    if consecutive_failures >= max_failures:
+                    if ret:
+                        logging.warning('La lectura agotó el timeout (%.1f s) - reconectando...', now - read_started)
+                    else:
+                        logging.warning('Frame no recibido (%d/%d) - reconectando...', consecutive_failures, max_failures)
+                    if failed_read_needs_reconnect(
+                            consecutive_failures, now - read_started, now - last_successful_read_ts):
                         cap = reconnect_capture(self.cfg.rtsp_url, cap)
                         if cap is None:
                             logging.error(
@@ -205,6 +439,7 @@ class GuardianWorker:
                         consecutive_failures = 0
                         last_frame_sig = None
                         last_successful_read_ts = time.time()
+                        self._gate_reset_requested = True   # tras reconectar, la puerta se re-confirma
                     time.sleep(1)
                     continue
                 consecutive_failures = 0
@@ -216,6 +451,7 @@ class GuardianWorker:
                     sig = frame[::32, ::32].tobytes()
                 except Exception:
                     sig = None
+                previous_sig = last_frame_sig
                 if sig is None or sig != last_frame_sig:
                     last_frame_sig = sig
                     last_successful_read_ts = now
@@ -229,23 +465,48 @@ class GuardianWorker:
                         sys.exit(1)
                     last_frame_sig = None
                     last_successful_read_ts = time.time()
+                    self._gate_reset_requested = True
                     continue
 
                 self._maybe_heartbeat(now)
 
                 # Un FPS bajo es suficiente para tracking de personas/merodeo (ej: 2 a 5 FPS)
-                if now - last_frame_ts < self.cfg.poll_interval:
+                if now - last_frame_ts < self._sampling_interval():
                     time.sleep(0.005)
                     continue
                 last_frame_ts = now
 
+                # Interlock: un cuadro repetido durante varios segundos es un stream congelado, no
+                # una puerta libre. No se evalúa (sin latido de presencia) y, al reanudar, la puerta
+                # se re-confirma desde cero. Solo cámaras con zona gate-safety: el resto, igual que antes.
+                if getattr(self.rules, 'has_gate_safety', False) and frozen_gate_frame(
+                        sig is not None and sig == previous_sig, now - last_successful_read_ts):
+                    self._gate_reset_requested = True
+                    continue
                 self.submit_frame(frame)
         finally:
             self._stop_zones.set()
+            if self._gate_reporter is not None:
+                self._gate_reporter.stop()
             try:
                 self.executor.shutdown(wait=False)
             except Exception:
                 pass
+            self._flush_passages(wait=True)
+            if self._face_collector is not None:
+                self._face_collector.shutdown()
+            self._release_shadow()
+
+    def _release_shadow(self) -> None:
+        """Apagado: esta cámara deja de pedir la galería y se cierra su hilo de comparación."""
+        try:
+            if self._gallery_wanted:
+                get_gallery_service().set_wanted(id(self), False)
+                self._gallery_wanted = False
+            if self._shadow_identifier is not None:
+                self._shadow_identifier.shutdown()
+        except Exception:
+            logging.exception('Error liberando el módulo de rostro de %s', self.cfg.camera_id)
 
     def _maybe_heartbeat(self, now: float) -> None:
         elapsed = now - self.last_heartbeat
@@ -286,8 +547,16 @@ class GuardianWorker:
         # Respetar el toggle del backend: si el Guardián está deshabilitado
         # para esta cámara, no se procesa nada.
         if not self.guardian_enabled:
+            self._flush_passages()   # nada se procesará más: que los pasos pendientes no se pierdan
+            self._drop_gate_safety()   # deshabilitado: la presencia deja de informarse (backend: señal vencida)
             return
-        result = self.pipeline.process(frame, time.monotonic())
+        if self._gate_reset_requested:
+            self._gate_reset_requested = False
+            self._drop_gate_safety()   # reconexión / congelamiento: "libre" ya no vale, se re-confirma
+        now = time.monotonic()
+        result = self.pipeline.process(frame, now)
+        self._report_gate_safety(result)
+        self._offer_faces(frame, now, result)
         if result.ran_inference:
             with self._stats_lock:
                 self._inferences += 1
@@ -297,6 +566,244 @@ class GuardianWorker:
                           result.motion, result.retained)
         for decision in result.decisions:
             self._trigger_anomaly(frame, decision)
+        for event in result.passage_events:
+            self._on_passage_event(frame, event)
+
+    # -- módulo de rostro (nivel bestshot) ----------------------------------
+    def _offer_faces(self, frame: np.ndarray, now: float, result: Any) -> None:
+        """Ofrece el cuadro al colector de rostros. No espera: el trabajo va a su hilo propio y, si ese
+        hilo sigue ocupado, el cuadro se descarta para rostro. Un fallo aquí jamás afecta al resto.
+        Sin línea de paso no se ofrece nada (nunca habría paso al que adjuntar el rostro). Un cuadro sin
+        personas también se ofrece: así el colector expira los candidatos de tracks que nunca cruzaron."""
+        if not self._face_wanted:
+            return
+        tracks = getattr(result, 'person_tracks', None)
+        if tracks is None:
+            return
+        try:
+            self._face_collector_or_create().submit(frame, now, tracks)
+        except Exception:
+            logging.exception('Error ofreciendo el cuadro al módulo de rostro de %s', self.cfg.camera_id)
+
+    def _take_face(self, track_id: int) -> Optional[FaceShot]:
+        """El mejor rostro del track del paso (libera sus candidatos) o None. Solo con el nivel
+        efectivo `bestshot`; nunca lanza: sin rostro el paso se envía igual."""
+        collector = self._face_collector
+        if collector is None:
+            return None
+        try:
+            shot = collector.take(track_id)
+        except Exception:
+            logging.exception('Error leyendo el rostro del paso de %s', self.cfg.camera_id)
+            return None
+        return shot if self.face_mode != FACE_MODE_OFF else None
+
+    def _take_face_shots(self, track_id: int) -> FaceShots:
+        """Como `_take_face` pero con los recortes alineados de los candidatos (nivel `shadow`). Libera el track.
+        Nunca lanza: sin rostro el paso se envía igual (y sin `identity`)."""
+        collector = self._face_collector
+        if collector is None:
+            return FaceShots(best=None, aligned=[], detecting=False)
+        try:
+            shots = collector.take_shots(track_id)
+        except Exception:
+            logging.exception('Error leyendo el rostro del paso de %s', self.cfg.camera_id)
+            return FaceShots(best=None, aligned=[], detecting=False)
+        return shots if self.face_mode != FACE_MODE_OFF else FaceShots(best=None, aligned=[], detecting=False)
+
+    def _identity_backlogged(self) -> bool:
+        """True (con un aviso acotado) si el hilo de envio tiene mas de `MAX_PENDING_PASSAGES_FOR_IDENTITY` pasos
+        pendientes: este paso se envia sin comparar para no acumular retraso."""
+        with self._photos_lock:
+            pending = self._passages_pending
+        if pending <= MAX_PENDING_PASSAGES_FOR_IDENTITY:
+            return False
+        now = time.monotonic()
+        if now - self._backlog_warned_at >= BACKLOG_WARN_INTERVAL_S:
+            self._backlog_warned_at = now
+            logging.warning('[FACE] %s: %d pasos pendientes de envio: los pasos se envian sin comparar el rostro '
+                            'hasta que la cola baje', self.cfg.camera_id, pending)
+        return True
+
+    def _identify_passage(self, shots: FaceShots) -> Optional[Dict[str, Any]]:
+        """`identity` del paso (nivel `shadow`) o None. Corre en el hilo de envío del paso, con presupuesto
+        (`LPR_FACE_MATCH_BUDGET_SECONDS`); nunca lanza ni retrasa el paso más allá de él."""
+        try:
+            return self._shadow_identifier_or_create().identify(shots.aligned)
+        except Exception:
+            logging.exception('Error comparando el rostro del paso de %s', self.cfg.camera_id)
+            return None
+
+    # -- interlock del portón: presencia en la puerta peatonal --------------
+    def _report_gate_safety(self, result: Any) -> None:
+        """Cada cuadro procesado de una cámara con zona `gate-safety` actualiza el casillero del
+        reportero (no bloquea: el HTTP va en su hilo). Estado sin confirmar = no se informa nada;
+        sin zona = se suelta el estado."""
+        reporter = self._gate_reporter
+        if reporter is None:
+            return
+        if not getattr(result, 'gate_active', False):
+            reporter.clear()
+            return
+        state = getattr(result, 'gate_state', None)
+        if getattr(result, 'gate_changed', False):
+            logging.info('[GATE-SAFETY] %s: puerta peatonal %s', self.cfg.camera_id,
+                         'OCUPADA' if state else ('LIBRE' if state is False else 'sin confirmar (sin visión)'))
+        if state is not None:
+            reporter.report(state)
+
+    def _drop_gate_safety(self) -> None:
+        if self._gate_reporter is not None:
+            self._gate_reporter.clear()
+        safety = getattr(self.pipeline, 'safety', None)
+        if safety is not None:
+            safety.reset()   # al rehabilitarse, la puerta vuelve a "sin confirmar" y se re-confirma
+
+    def _send_gate_presence(self, occupied: bool, observed_at_ms: int) -> bool:
+        """Envío de UN reporte de presencia (lo llama el hilo del reportero). `cameraId` es el id
+        real de la cámara (sin el sufijo `_guardia` del manager), igual que las anomalías."""
+        payload = {
+            'cameraId': self.cfg.camera_id.replace('_guardia', ''),
+            'occupied': bool(occupied),
+            'observedAt': int(observed_at_ms),
+        }
+        status = post_gate_safety_presence(self.cfg.backend_url, payload, dry_run=self.cfg.dry_run)
+        return is_success(status)
+
+    def _snapshot_b64(self, frame: np.ndarray, bbox, label: str, what: str) -> Optional[str]:
+        """Contexto visual: el frame completo con la caja dibujada (JPEG HD en base64: resolución
+        nativa, calidad `LPR_EVIDENCE_JPEG_QUALITY`), para anomalías y pasos por igual. Solo en
+        memoria: nada se escribe a disco ni se sube desde aquí (el backend la guarda en R2). El
+        tope de tamaño del backend lo cuida `encode_evidence_b64` (calidad, luego resolución,
+        luego sin foto). Si falla el anotado se envía el recorte; sin `include_snapshot` no hay
+        foto."""
+        if not getattr(self.cfg, 'include_snapshot', True):
+            return None
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = bbox
+        x1c, y1c, x2c, y2c = max(0, int(x1)), max(0, int(y1)), min(w - 1, int(x2)), min(h - 1, int(y2))
+        try:
+            annotated = frame.copy()
+            cv2.rectangle(annotated, (x1c, y1c), (x2c, y2c), (0, 0, 255), 3)
+            cv2.putText(annotated, label, (x1c, max(20, y1c - 10)), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8, (0, 0, 255), 2)
+            return encode_evidence_b64(annotated, what)
+        except Exception:
+            logging.exception('Error anotando/convirtiendo el frame de %s; se envía el recorte', what)
+            try:
+                return encode_evidence_b64(frame[y1c:y2c, x1c:x2c], what)
+            except Exception:
+                logging.exception('Error convirtiendo el recorte a B64')
+        return None
+
+    # -- bitácora peatonal: mejor cuadro de la ventana --------------------
+    def _on_passage_event(self, frame: Optional[np.ndarray], event: PassageEvent) -> None:
+        """`candidate`: este cuadro es el mejor visto hasta ahora para el paso -> se guarda
+        UNA copia (reemplaza a la anterior; el tope de pendientes lo pone el motor).
+        `ready`: la ventana cerró -> se envía UNA vez con el mejor cuadro."""
+        pid = event.decision.passage_id
+        if event.kind == 'candidate':
+            keep = frame.copy() if frame is not None and getattr(self.cfg, 'include_snapshot', True) else None
+            with self._photos_lock:
+                self._photos[pid] = _PendingPhoto(event.decision, keep, event.bbox, event.conf)
+            return
+        with self._photos_lock:
+            photo = self._photos.pop(pid, None) or _PendingPhoto(event.decision)
+            self._passages_pending += 1
+        try:
+            fut = self._passage_executor.submit(self._send_passage, photo)
+        except RuntimeError:
+            # Ya se está apagando: el hilo de envío no acepta más; se envía aquí mismo.
+            try:
+                self._send_passage(photo)
+            finally:
+                self._passage_done()
+            return
+        fut.add_done_callback(self._on_passage_sent)
+
+    def _passage_done(self) -> None:
+        with self._photos_lock:
+            self._passages_pending = max(0, self._passages_pending - 1)
+
+    def _on_passage_sent(self, fut) -> None:
+        self._passage_done()
+        try:
+            fut.result()
+        except Exception:
+            logging.exception('Error enviando un paso de la bitácora peatonal')
+
+    def _flush_passages(self, wait: bool = False) -> None:
+        """Cierra las ventanas abiertas y envía los pasos pendientes (apagado / deshabilitado)."""
+        self.rules.flush_passages()
+        for event in self.rules.take_passage_events():
+            self._on_passage_event(None, event)
+        if wait:
+            try:
+                self._passage_executor.shutdown(wait=True)
+            except Exception:
+                logging.exception('Error esperando el envío de los pasos pendientes')
+
+    def _send_passage(self, photo: _PendingPhoto) -> None:
+        """Bitácora peatonal: un paso por la línea -> `POST /pedestrian-passages`. NUNCA por
+        `post_anomaly` (sin IA, sin notificación, sin identificar a la persona). `crossedAt` es
+        el instante del CRUCE; la foto es la del mejor cuadro de la ventana (su caja, no la
+        del cruce)."""
+        decision = photo.decision
+        try:
+            snapshot_b64 = None
+            if photo.frame is not None and photo.bbox is not None:
+                snapshot_b64 = self._snapshot_b64(
+                    photo.frame, photo.bbox, f'P-{decision.track_id} {decision.direction}', 'el paso')
+            photo.frame = None  # suelta la copia del cuadro cuanto antes
+        except Exception:
+            logging.exception('Error preparando la foto del paso: se envía sin foto')
+            snapshot_b64 = None
+        # El reloj de las reglas es monotónico: se traduce a hora real con el desfase actual.
+        crossed_at_ms = int((time.time() - (time.monotonic() - decision.crossed_at)) * 1000)
+        payload = {
+            'cameraId': self.cfg.camera_id.replace('_guardia', ''),
+            'direction': decision.direction,
+            'crossedAt': crossed_at_ms,
+            'trackId': decision.track_id if 0 <= decision.track_id <= 2147483647 else None,
+            'confidence': min(1.0, max(0.0, float(decision.conf))),
+            'snapshot_jpeg_b64': snapshot_b64,
+        }
+        shadow = self._shadow_wanted
+        if shadow:
+            shots = self._take_face_shots(decision.track_id)
+            face = shots.best
+        else:
+            shots, face = None, self._take_face(decision.track_id)
+        if face is not None:
+            payload['face_jpeg_b64'] = face.b64()
+            payload['face_quality'] = round(min(1.0, max(0.0, face.quality)), 4)
+        if shadow and shots is not None and shots.detecting and not self._identity_backlogged():
+            identity = self._identify_passage(shots)
+            if identity is not None:
+                payload['identity'] = identity
+        logging.info('[VIGILIA-BITACORA] PASO %s en %s. Tracker ID: %s', decision.direction,
+                     self.cfg.camera_id, decision.track_id)
+        status = post_pedestrian_passage(self.cfg.backend_url, payload, dry_run=self.cfg.dry_run)
+        if status == 404:
+            # Backend viejo sin el endpoint: se avisa UNA vez (no en cada paso) y se sigue.
+            if not self._passage_404_warned:
+                self._passage_404_warned = True
+                logging.warning('El backend no tiene POST /pedestrian-passages (404): los pasos de %s se '
+                                'descartan hasta que se actualice el backend', self.cfg.camera_id)
+            return
+        self._passage_404_warned = False
+        if not passage_delivery_settled(status):
+            # No llegó y puede resolverse solo (red, 5xx, 408): se devuelve el cooldown y el ancla
+            # previa. NO es un reenvío (el envío ocurre ~1,5 s después del cruce y ya no hay
+            # cuerpo que reenviar): si la persona sigue a la vista (<= 6 s del ancla) un cuadro
+            # posterior vuelve a detectar el cruce, con el instante de esa re-detección. Si ya
+            # no está, el paso se pierde.
+            self.rules.forget_passage(decision)
+            logging.warning('Paso %s de %s no entregado (estado %s): se re-detectará solo si la persona '
+                            'sigue a la vista; si no, se pierde', decision.direction, self.cfg.camera_id, status)
+        elif not (200 <= status < 300 or status == -2):
+            logging.warning('Paso %s de %s rechazado por el backend (estado %s): no se reintenta',
+                            decision.direction, self.cfg.camera_id, status)
 
     def _trigger_anomaly(self, frame: np.ndarray, decision: AnomalyDecision):
         h, w = frame.shape[:2]
@@ -304,23 +811,10 @@ class GuardianWorker:
         x1c, y1c, x2c, y2c = max(0, int(x1)), max(0, int(y1)), min(w - 1, int(x2)), min(h - 1, int(y2))
         anomaly_type = decision.type
 
-        # Contexto visual: el frame completo con la caja dibujada, para que la IA
-        # vea el entorno. Solo en memoria: nada se escribe a disco.
-        snapshot_b64 = None
-        if getattr(self.cfg, 'include_snapshot', True):
-            try:
-                annotated = frame.copy()
-                cv2.rectangle(annotated, (x1c, y1c), (x2c, y2c), (0, 0, 255), 3)
-                label = f'P-{decision.track_id} {anomaly_type} ({int(decision.duration_seconds)}s)'
-                cv2.putText(annotated, label, (x1c, max(20, y1c - 10)), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.8, (0, 0, 255), 2)
-                snapshot_b64 = pil_to_base64(frame_to_pil(annotated), quality=70)
-            except Exception:
-                logging.exception('Error anotando/convirtiendo el frame de la anomalía; se envía el recorte')
-                try:
-                    snapshot_b64 = pil_to_base64(frame_to_pil(frame[y1c:y2c, x1c:x2c]))
-                except Exception:
-                    logging.exception('Error convirtiendo el recorte a B64')
+        # Contexto visual para que la IA vea el entorno (ver `_snapshot_b64`).
+        snapshot_b64 = self._snapshot_b64(
+            frame, decision.bbox, f'P-{decision.track_id} {anomaly_type} ({int(decision.duration_seconds)}s)',
+            'la anomalía')
 
         meta = {
             'bbox': [x1c, y1c, x2c, y2c],

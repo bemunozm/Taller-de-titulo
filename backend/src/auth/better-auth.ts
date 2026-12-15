@@ -13,7 +13,6 @@ import { organization } from 'better-auth/plugins/organization';
 import { customSession } from 'better-auth/plugins/custom-session';
 import { apiKey } from '@better-auth/api-key';
 import { Pool } from 'pg';
-import * as nodemailer from 'nodemailer';
 import { hashPassword, checkPassword } from './utils/auth.util';
 import { CLIENT_IP_HEADER } from './middleware/client-ip.middleware';
 import { PASSWORD_RESET_SESSION_POLICY } from './password-reset.policy';
@@ -33,12 +32,24 @@ import {
   USER_DISABLED_LOOKUP_SQL,
   userDisabledFromRows,
 } from './disabled-user-session.policy';
+import { VERIFICATION_LINK_TTL_HOURS } from '../mail/templates/account-emails';
 import {
-  buildAccountVerificationEmailHtml,
-  buildOrganizationInvitationEmailHtml,
-  buildPasswordResetEmailHtml,
-  buildWelcomeAfterVerificationEmailHtml,
-} from './templates/better-auth-email.templates';
+  getDefaultMailSender,
+  sendMailOrThrow,
+  sendMailQuietly,
+} from '../mail/mail-sender';
+import type { MailKind, RenderedEmail } from '../mail/mail.types';
+import { publicSessionUser } from './session-user';
+import {
+  createSendResetPassword,
+  PASSWORD_RESET_LINK_TTL_HOURS,
+} from './reset-password-hook';
+import {
+  createAfterEmailVerification,
+  createSendVerificationEmail,
+  type VerificationHookDeps,
+} from './verification-email-hook';
+import { parseActivationLinkTtlHours } from '../config/env.validation';
 
 /**
  * Auth — Fase 0 "Auth robusta + Multi-tenant" (docs/modulos/auth-multitenant.md).
@@ -120,6 +131,12 @@ const backendBaseUrl =
   process.env.BETTER_AUTH_URL || `http://localhost:${process.env.PORT || 3000}`;
 const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
 const isProduction = process.env.NODE_ENV === 'production';
+// Vigencia del enlace de activación (validada al arrancar por `validateEnv`;
+// acá se interpreta con el mismo parser porque este archivo se construye antes
+// del contenedor de Nest).
+const activationLinkTtlHours = parseActivationLinkTtlHours(
+  process.env.ACTIVATION_LINK_TTL_HOURS,
+);
 
 // Tarea #21 (hardening): en producción, better-auth DEBE montar sobre HTTPS —
 // si no, las cookies de sesión con `secure: true` (ver `useSecureCookies`
@@ -154,55 +171,48 @@ interface RolePermissionRow {
 }
 
 /**
- * Transporter de nodemailer construido "a mano" (mismo motivo que el
- * `pg.Pool` de arriba: este archivo no tiene DI de Nest, así que no puede
- * inyectar `MailerService`). Mismos env vars que `MailerModule.forRootAsync`
- * en src/auth/auth.module.ts — se reusa la config SMTP existente, solo que
- * sin pasar por Nest.
+ * Envío de los correos de los hooks de better-auth. Este archivo no tiene DI
+ * de Nest (mismo motivo que el `pg.Pool` de arriba), así que usa el remitente
+ * del proceso (`getDefaultMailSender`, src/mail/mail-sender.ts): el MISMO
+ * transporte que usa `MailService`. Las plantillas son las de src/mail/.
  */
-let mailTransporter: nodemailer.Transporter | null = null;
-function getMailTransporter(): nodemailer.Transporter {
-  if (!mailTransporter) {
-    mailTransporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST,
-      port: process.env.SMTP_PORT
-        ? parseInt(process.env.SMTP_PORT, 10)
-        : undefined,
-      secure: false,
-      auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS,
-      },
-    });
-  }
-  return mailTransporter;
+const mailContext = { frontendUrl: frontendUrl.replace(/\/+$/, '') };
+
+/**
+ * Envía un correo de los hooks de better-auth sin relanzar el error: si SMTP
+ * no está configurado (dev) el flujo de auth (verificación/bienvenida) no debe
+ * romperse por eso. Se registra el tipo de correo y el resultado.
+ */
+async function sendAuthEmail(
+  kind: MailKind,
+  to: string,
+  email: RenderedEmail,
+): Promise<void> {
+  await sendMailQuietly(getDefaultMailSender(), kind, { to, ...email });
 }
 
 /**
- * Envía un email de los hooks de better-auth. No relanza el error: si SMTP no
- * está configurado (dev) el flujo de auth (verificación/reset) no debe
- * romperse por eso — se loguea y sigue ("best effort").
+ * Igual que `sendAuthEmail`, pero relanza el error SMTP (después de
+ * registrarlo). Lo usa el hook `sendResetPassword`: ahí el hook lo convierte en
+ * `markActivationEmailFailed()` (el envío de activación devuelve
+ * `activationEmailSent: false`) y better-auth descarta el error, así que
+ * "olvidé mi contraseña" responde igual y no revela nada.
  */
-async function sendAuthEmail(
+async function sendAuthEmailOrThrow(
+  kind: MailKind,
   to: string,
-  subject: string,
-  html: string,
+  email: RenderedEmail,
 ): Promise<void> {
-  try {
-    await getMailTransporter().sendMail({
-      from: 'UpTask <admin@uptask.com>',
-      to,
-      subject,
-      html,
-    });
-    logger.log(`Email "${subject}" enviado`);
-  } catch (error) {
-    logger.error(
-      `Error enviando email "${subject}"`,
-      error instanceof Error ? error.stack : String(error),
-    );
-  }
+  await sendMailOrThrow(getDefaultMailSender(), kind, { to, ...email });
 }
+
+/** Dependencias de los hooks de confirmación de correo (ver verification-email-hook.ts). */
+const verificationHookDeps: VerificationHookDeps = {
+  query: (sql, params) => pool.query(sql, [...params]),
+  sendEmail: sendAuthEmail,
+  mailContext,
+  logError: (message, detail) => logger.error(message, detail),
+};
 
 export const auth = betterAuth({
   basePath: BETTER_AUTH_BASE_PATH,
@@ -302,9 +312,19 @@ export const auth = betterAuth({
     // modelName por defecto ("user") ya apunta a la tabla que crea TypeORM.
     additionalFields: {
       rut: { type: 'string', required: true, unique: true },
-      phone: { type: 'string', required: true, unique: true },
+      // Opcional, igual que en los DTO de alta: una cuenta puede crearse sin
+      // teléfono (la columna es nullable y el unique admite varios NULL).
+      phone: { type: 'string', required: false, unique: true },
       age: { type: 'number', required: false },
-      profilePicture: { type: 'string', required: false },
+      // LEGACY (URL de Cloudinary): oculta en la sesión y no editable por el
+      // cliente. La foto vive en R2 (`profilePictureKey`) y se pide a
+      // `GET /users/:id/profile-picture`.
+      profilePicture: {
+        type: 'string',
+        required: false,
+        input: false,
+        returned: false,
+      },
     },
   },
   emailAndPassword: {
@@ -316,6 +336,12 @@ export const auth = betterAuth({
     // contraseña con el token del email cierra todas las sesiones del usuario
     // (ver password-reset.policy.ts).
     ...PASSWORD_RESET_SESSION_POLICY,
+    // Vigencia (segundos) de los enlaces de restablecimiento: 1 hora. Es una
+    // opción GLOBAL de better-auth (`requestPasswordReset` no admite otra por
+    // llamada), así que rige "olvidé mi contraseña". El enlace de ACTIVACIÓN de
+    // una cuenta nueva dura más (ACTIVATION_LINK_TTL_HOURS): el hook
+    // `sendResetPassword` extiende SOLO ese token (ver reset-password-hook.ts).
+    resetPasswordTokenExpiresIn: PASSWORD_RESET_LINK_TTL_HOURS * 60 * 60,
     // better-auth usa scrypt por defecto. Override a bcrypt reutilizando el
     // mismo hashing que el auth propio (src/auth/utils/auth.util.ts) para
     // mantener compatibilidad futura cuando se reconcilien los modelos de User.
@@ -329,48 +355,35 @@ export const auth = betterAuth({
     // activada) y UsersService.createAccountByAdmin (activación inicial),
     // todos vía `auth.api.requestPasswordReset`. `isNewAccount` distingue el
     // copy sin necesitar un hook separado (ver template).
-    sendResetPassword: async ({ user, url }) => {
-      const { rows } = await pool.query<{ exists: boolean }>(
-        `SELECT EXISTS(SELECT 1 FROM account WHERE "userId" = $1 AND "providerId" = 'credential') AS exists`,
-        [user.id],
-      );
-      const isNewAccount = !rows[0]?.exists;
-      const html = buildPasswordResetEmailHtml(user.name, url, isNewAccount);
-      const subject = isNewAccount
-        ? '🎉 Establece tu contraseña - Taller de Título'
-        : '🔐 Restablece tu contraseña - Taller de Título';
-      await sendAuthEmail(user.email, subject, html);
-    },
+    sendResetPassword: createSendResetPassword({
+      query: (sql, params) => pool.query(sql, [...params]),
+      sendEmail: sendAuthEmailOrThrow,
+      activationTtlHours: activationLinkTtlHours,
+      mailContext,
+      logError: (message, stack) => logger.error(message, stack),
+    }),
   },
   // Tarea #18: reemplaza los códigos de 6 dígitos propios de
   // confirm-account/request-code (AuthController) por la verificación nativa
   // de better-auth. `user.emailVerified` es la MISMA columna que ya leía el
   // login legacy (doc §12), así que ambos caminos quedan consistentes.
   emailVerification: {
-    sendVerificationEmail: async ({ user, url }) => {
-      const html = buildAccountVerificationEmailHtml(user.name, url);
-      await sendAuthEmail(
-        user.email,
-        '✨ Confirma tu cuenta - Taller de Título',
-        html,
-      );
-    },
+    // Vigencia (segundos) del enlace de confirmar cuenta. Es el default de
+    // better-auth (3600 s, verificado en 1.6.23); se fija acá para que el
+    // texto del correo ("válido por 1 hora") no dependa de una versión.
+    expiresIn: VERIFICATION_LINK_TTL_HOURS * 60 * 60,
+    // No espera al SMTP (ver verification-email-hook.ts): lo usa el endpoint
+    // público `request-code`. Elige el texto según la cuenta (nueva, en uso,
+    // cambio de correo hecho por la administración).
+    sendVerificationEmail: createSendVerificationEmail(verificationHookDeps),
     // Reemplaza el "email de bienvenida" que antes disparaba
     // AuthService.confirmAccount tras marcar el Token como usado. A
     // diferencia de la respuesta de `verifyEmail` (que en el caso normal NO
     // trae el usuario, solo `{status: true, user: null}`), este hook SÍ
     // recibe la fila actualizada.
-    afterEmailVerification: async (user) => {
-      const html = buildWelcomeAfterVerificationEmailHtml(
-        user.name,
-        frontendUrl,
-      );
-      await sendAuthEmail(
-        user.email,
-        '🎉 ¡Cuenta confirmada! - Taller de Título',
-        html,
-      );
-    },
+    // Solo en la PRIMERA confirmación de una cuenta nueva: confirmar la dirección
+    // nueva de una cuenta en uso (cambio de correo) no es una bienvenida.
+    afterEmailVerification: createAfterEmailVerification(verificationHookDeps),
   },
   plugins: [
     // Fase 4 · P4.B (ALTO-1, cyber N2): LISTA BLANCA de la superficie HTTP.
@@ -413,18 +426,16 @@ export const auth = betterAuth({
       // todas formas (plugin completo, por si un flujo futuro sí usa
       // `inviteMember` para reinvitar a alguien que ya tiene cuenta).
       invitationExpiresIn: 60 * 60 * 24 * 7, // 7 días
-      sendInvitationEmail: async (data) => {
-        const html = buildOrganizationInvitationEmailHtml(
-          data.email,
-          data.organization.name,
-          data.inviter?.user?.name || 'Un administrador',
-          `${frontendUrl}/auth/accept-invitation/${data.invitation.id}`,
+      // Sin correo: el enlace de aceptación (`/auth/accept-invitation/:id`)
+      // nunca existió en el frontend, y `inviteMember` es inalcanzable (la
+      // lista blanca HTTP no deja pasar `/organization/*` y ningún servicio
+      // llama a `auth.api.createInvitation`). Si algún día se llama, no se
+      // manda un enlace roto: solo queda constancia en el log.
+      sendInvitationEmail: () => {
+        logger.warn(
+          'Invitación de organización creada: no se envía correo (no hay pantalla de aceptación)',
         );
-        await sendAuthEmail(
-          data.email,
-          `Invitación a ${data.organization.name} - Taller de Título`,
-          html,
-        );
+        return Promise.resolve();
       },
     }),
     // service-token para el worker LPR (decisión cerrada, doc sección 10.3).
@@ -448,7 +459,7 @@ export const auth = betterAuth({
       const { rows } = await pool.query<RolePermissionRow>(
         `SELECT r.id AS role_id, r.name AS role_name, p.name AS permission_name
          FROM user_roles_role urr
-         INNER JOIN role r ON r.id = urr."roleId"
+         INNER JOIN role r ON r.id = urr."roleId" AND r."deletedAt" IS NULL
          LEFT JOIN role_permissions_permission rpp ON rpp."roleId" = r.id
          LEFT JOIN permission p ON p.id = rpp."permissionId"
          WHERE urr."userId" = $1`,
@@ -476,8 +487,19 @@ export const auth = betterAuth({
         new Set(roles.flatMap((r) => r.permissions)),
       );
 
+      // La foto de perfil vive en R2: ni la clave ni la URL legacy (Cloudinary)
+      // salen en la sesión; solo el flag `hasProfilePicture` (la imagen se pide
+      // a `GET /users/:id/profile-picture`).
+      const { rows: pictureRows } = await pool.query<{ has: boolean }>(
+        'SELECT ("profilePictureKey" IS NOT NULL) AS has FROM "user" WHERE id = $1',
+        [user.id],
+      );
       return {
-        user: { ...user, roles, permissions },
+        user: {
+          ...publicSessionUser(user, pictureRows[0]?.has === true),
+          roles,
+          permissions,
+        },
         session,
       };
     }),

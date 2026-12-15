@@ -1,8 +1,4 @@
-import type { ComponentProps } from 'react'
-import type { Badge } from '@/components/ui/Badge'
-
-/** Colores que acepta `<Badge>`; derivado del componente para no desalinearse. */
-export type AccessDecisionColor = NonNullable<ComponentProps<typeof Badge>['color']>
+import type { TraceTone } from './traceTone'
 
 /**
  * Valores que el backend guarda en `AccessAttempt.decision`
@@ -13,29 +9,32 @@ export const ACCESS_DECISIONS = ['Permitido', 'Denegado', 'Duplicado', 'Pendient
 export type AccessDecision = (typeof ACCESS_DECISIONS)[number]
 
 export interface AccessDecisionMeta {
+  /** Nombre que ve la persona (el valor del servidor no se muestra tal cual). */
   label: string
-  color: AccessDecisionColor
-  /** Explicación corta, para el `title` del badge. */
+  tone: TraceTone
+  /** Qué pasó con el paso, en una línea. */
   description: string
 }
 
 // `Record<AccessDecision, …>` obliga a declarar aquí cualquier decisión nueva.
 const ACCESS_DECISION_META: Record<AccessDecision, AccessDecisionMeta> = {
-  Permitido: { label: 'Permitido', color: 'green', description: 'Se autorizó el acceso' },
-  Denegado: { label: 'Denegado', color: 'red', description: 'Se rechazó el acceso' },
-  // Tono neutro: la lectura repite un paso ya registrado y nunca abre el portón.
-  Duplicado: {
-    label: 'Duplicado',
-    color: 'zinc',
-    description: 'Lectura repetida de un paso ya registrado; no abre el portón',
+  Permitido: { label: 'Permitido', tone: 'success', description: 'Patente conocida o con pase: el portón se abrió' },
+  Denegado: { label: 'Denegado', tone: 'danger', description: 'Nadie lo autorizó o alguien lo rechazó' },
+  Pendiente: {
+    label: 'Por aprobar',
+    tone: 'warning',
+    description: 'Patente desconocida esperando respuesta',
   },
-  Pendiente: { label: 'Pendiente', color: 'amber', description: 'Esperando la respuesta del conserje' },
-  Expirado: { label: 'Expirado', color: 'orange', description: 'Nadie respondió dentro del plazo' },
-  // Informativo (azul cielo): la cámara está en modo "solo registrar"; no autoriza ni niega nada.
+  Expirado: { label: 'Sin respuesta', tone: 'muted', description: 'Nadie respondió en 5 minutos' },
+  Duplicado: {
+    label: 'Repetido',
+    tone: 'muted',
+    description: 'Segunda lectura del mismo paso; no abre de nuevo',
+  },
   Registrado: {
-    label: 'Registrado',
-    color: 'sky',
-    description: 'Lectura guardada por una cámara en modo solo registrar; no abre el portón',
+    label: 'Solo registrado',
+    tone: 'accent',
+    description: 'Cámara en modo "solo registrar": no abre nada',
   },
 }
 
@@ -45,7 +44,7 @@ export function isAccessDecision(value: unknown): value is AccessDecision {
   return typeof value === 'string' && ACCESS_DECISION_SET.has(value)
 }
 
-/** Etiqueta, color y descripción; una decisión desconocida se muestra tal cual, en gris. */
+/** Etiqueta, tono y descripción; una decisión desconocida se muestra tal cual, en neutro. */
 export function getAccessDecisionMeta(decision: string | null | undefined): AccessDecisionMeta {
   if (isAccessDecision(decision)) {
     return ACCESS_DECISION_META[decision]
@@ -53,35 +52,36 @@ export function getAccessDecisionMeta(decision: string | null | undefined): Acce
 
   return {
     label: decision || 'Sin decisión',
-    color: 'zinc',
+    tone: 'muted',
     description: 'Decisión no reconocida',
   }
 }
 
-/** Cuenta intentos por decisión; las decisiones desconocidas no suman en ninguna. */
-export function countAccessDecisions(
-  attempts: ReadonlyArray<{ decision: string }>,
-): Record<AccessDecision, number> {
-  const counts = Object.fromEntries(ACCESS_DECISIONS.map((decision) => [decision, 0])) as Record<
-    AccessDecision,
-    number
-  >
-
-  for (const attempt of attempts) {
-    if (isAccessDecision(attempt.decision)) {
-      counts[attempt.decision] += 1
-    }
+/**
+ * Decisión que se muestra ahora: un intento `Pendiente` cuyo plazo ya pasó se
+ * ve como `Expirado` sin esperar a que el servidor lo cierre.
+ */
+export function getEffectiveDecision(
+  attempt: { decision: string; expiresAt?: string | null },
+  now: Date = new Date(),
+): string {
+  if (attempt.decision === 'Pendiente' && attempt.expiresAt) {
+    const expiresAt = new Date(attempt.expiresAt).getTime()
+    if (!Number.isNaN(expiresAt) && expiresAt <= now.getTime()) return 'Expirado'
   }
-
-  return counts
+  return attempt.decision
 }
 
-export type AttemptDirection = 'entry' | 'exit' | 'both'
+export type AttemptDirection = 'entry' | 'exit' | 'unknown'
 
 const DIRECTION_LABELS: Record<AttemptDirection, string> = {
   entry: 'Entrada',
   exit: 'Salida',
-  both: 'Ambas',
+  unknown: 'Sin determinar',
+}
+
+export function getDirectionLabel(direction: AttemptDirection): string {
+  return DIRECTION_LABELS[direction]
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -93,28 +93,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * (`passage.direction`, ya resuelta por prioridad entre cámaras); si es
  * `unknown` o no hay pasada, `detection.meta.direction` (la reporta el worker
  * LPR) y, por último, el sufijo de `method` (`Patente - Entrada|Salida`;
- * `Patente - Registro` no trae dirección).
- * Devuelve la etiqueta para mostrar, o `null` si no hay dirección conocida.
+ * `Patente - Registro` no trae dirección). Es independiente del método.
  */
-export function getAttemptDirectionLabel(attempt: {
+export function getAttemptDirection(attempt: {
   method?: string | null
   detection?: { meta?: unknown } | null
   passage?: { direction?: string | null } | null
-}): string | null {
+}): AttemptDirection {
   const fromPassage = attempt.passage?.direction
-  if (fromPassage === 'entry' || fromPassage === 'exit') {
-    return DIRECTION_LABELS[fromPassage]
-  }
+  if (fromPassage === 'entry' || fromPassage === 'exit') return fromPassage
 
   const meta = attempt.detection?.meta
   const fromMeta = isRecord(meta) ? meta.direction : undefined
-  if (fromMeta === 'entry' || fromMeta === 'exit' || fromMeta === 'both') {
-    return DIRECTION_LABELS[fromMeta]
-  }
+  if (fromMeta === 'entry' || fromMeta === 'exit') return fromMeta
 
   const suffix = attempt.method?.split(' - ')[1]?.trim()
-  if (suffix === 'Entrada' || suffix === 'Salida') {
-    return suffix
-  }
-  return null
+  if (suffix === 'Entrada') return 'entry'
+  if (suffix === 'Salida') return 'exit'
+  return 'unknown'
 }

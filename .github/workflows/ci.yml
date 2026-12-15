@@ -265,7 +265,7 @@ jobs:
 
   # Kit del relay de cámaras de la Raspberry Pi 3B (edge/camera-relay/README.md).
   # Python 3.11 = Raspberry Pi OS Bookworm; 3.13 = Trixie. El contract test
-  # corre contra el binario real de MediaMTX v1.15.2 (linux_amd64), descargado
+  # corre contra el binario real de MediaMTX v1.22.1 (linux_amd64), descargado
   # del release y verificado por SHA256 (el de arm64 lo fija install.sh).
   camera-relay:
     name: camera-relay (py${{ matrix.python }})
@@ -277,9 +277,9 @@ jobs:
         python: ['3.11', '3.13']
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
-      MEDIAMTX_VERSION: v1.15.2
-      # checksums.sha256 del release v1.15.2 (= digest del asset en la API de GitHub).
-      MEDIAMTX_SHA256_LINUX_AMD64: 8143486d886cc2d5c76f98d687cfb2ee6daf947fd45989c9322c0618057dcf5b
+      MEDIAMTX_VERSION: v1.22.1
+      # checksums.sha256 del release v1.22.1 (= digest del asset en la API de GitHub).
+      MEDIAMTX_SHA256_LINUX_AMD64: 654fefeaefacec7af6b439ab918cddef24189111a50a6df23ee29aa0c0c31d13
       # El contract test falla (no se salta) si falta el binario.
       VIGILIA_REQUIRE_CONTRACT: '1'
     steps:
@@ -297,7 +297,7 @@ jobs:
         run: python -m pip install -r edge/camera-relay/requirements-ci.txt
 
       # Solo el binario: el mediamtx.yml del tar trae todo abierto.
-      - name: MediaMTX v1.15.2 (linux_amd64, SHA256 verificado)
+      - name: MediaMTX v1.22.1 (linux_amd64, SHA256 verificado)
         run: |
           dir="$RUNNER_TEMP/mediamtx"
           mkdir -p "$dir"

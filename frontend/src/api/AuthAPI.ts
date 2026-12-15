@@ -1,6 +1,6 @@
 import api, { authApi } from "@/lib/axios";
 import { isAxiosError } from "axios";
-import { RATE_LIMIT_MESSAGE, getUserFacingErrorMessage, isRateLimitError, toApiError } from "@/helpers/httpErrors";
+import { ApiError, RATE_LIMIT_MESSAGE, getUserFacingErrorMessage, isRateLimitError, toApiError } from "@/helpers/httpErrors";
 import { userSchema } from "@/types/index";
 import type { CheckPasswordForm, ConfirmToken, ForgotPasswordForm, NewPasswordForm, RequestConfirmationCodeForm, UserLoginForm } from "@/types/index";
 
@@ -111,7 +111,8 @@ export async function getUser() {
         throw new Error('Error al validar los datos del usuario')
     } catch (error) {
         if(isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
+            // ApiError conserva el status: useAuth no reintenta un 401/403 (visitante sin sesión).
+            throw new ApiError(error.response.data.message, error.response.status)
         }
         throw error
     }
@@ -148,10 +149,8 @@ export async function updateCurrentUserPassword(formData: { current_password: st
         const { data } = await api.post<string>(url, formData)
         return data
     } catch (error) {
-        if(isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al actualizar la contraseña')
+        // 429 (contador de contraseñas incorrectas): conserva el mensaje del servidor y `retryAfterSeconds`.
+        throw toApiError(error, 'Error al actualizar la contraseña', {}, { keepRateLimitMessage: true })
     }
 }
 
@@ -185,5 +184,38 @@ export async function deleteProfilePicture() {
             throw new Error(error.response.data.message)
         }
         throw new Error('Error al eliminar la imagen de perfil')
+    }
+}
+
+/** Las dos versiones que se aceptan juntas: la política de privacidad y los términos de uso. */
+export interface AcceptedLegalVersions {
+    privacy: string
+    /** Solo si la sesión informa `currentTermsVersion`: un backend anterior a los términos no la conoce y no la recibe. */
+    terms?: string | undefined
+}
+
+/**
+ * Registra que la persona leyó la política de privacidad y aceptó los términos de uso, en esas versiones
+ * (idempotente). El servidor solo acepta las vigentes (`currentPrivacyPolicyVersion` y `currentTermsVersion` de
+ * `GET /auth/user`): con otra responde 400.
+ */
+export async function acceptPrivacyPolicy({ privacy, terms }: AcceptedLegalVersions): Promise<void> {
+    try {
+        await api.post('/auth/onboarding/accept-privacy', terms === undefined ? { version: privacy } : { version: privacy, termsVersion: terms })
+    } catch (error) {
+        throw toApiError(error, 'No pudimos registrar tu aceptación. Inténtalo de nuevo.', {
+            400: 'Esas versiones de la política o de los términos ya no son las vigentes.',
+        })
+    }
+}
+
+/** Marca el onboarding como terminado (idempotente). 409 si la política no fue aceptada o la aceptada ya no es la vigente. */
+export async function completeOnboarding(): Promise<void> {
+    try {
+        await api.post('/auth/onboarding/complete')
+    } catch (error) {
+        throw toApiError(error, 'No pudimos terminar la configuración. Inténtalo de nuevo.', {
+            409: 'Antes de terminar tienes que aceptar la versión vigente de la política de privacidad.',
+        })
     }
 }

@@ -7,8 +7,9 @@ import {
   Param,
   Delete,
   UseGuards,
-  ParseUUIDPipe,
+  Req,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiTags,
   ApiOperation,
@@ -27,6 +28,11 @@ import { UpdatePermissionDto } from './dto/update-permission.dto';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
+import {
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { permissionAuditSnapshot } from '../audit/audit-snapshots';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 import { CurrentTenant } from '../common/tenant/tenant-actor';
@@ -266,7 +272,7 @@ export class PermissionsController {
       },
     },
   })
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
+  findOne(@Param('id', ParseUuidLowercasePipe) id: string) {
     return this.permissionsService.findOne(id);
   }
 
@@ -279,6 +285,7 @@ export class PermissionsController {
     description: 'Permiso actualizado',
     captureOldValue: true,
     captureResponse: true,
+    snapshot: permissionAuditSnapshot,
   })
   @ApiOperation({
     summary: 'Actualizar permiso',
@@ -311,11 +318,17 @@ export class PermissionsController {
   @ApiNotFoundResponse({ description: 'Permiso no encontrado' })
   @ApiBadRequestResponse({ description: 'Datos inválidos' })
   @ApiBody({ type: UpdatePermissionDto })
-  update(
-    @Param('id', ParseUUIDPipe) id: string,
+  async update(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updatePermissionDto: UpdatePermissionDto,
     @CurrentTenant() tenant: TenantContext,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.permissionsService.findOne(id),
+      permissionAuditSnapshot,
+    );
     return this.permissionsService.update(id, updatePermissionDto, tenant);
   }
 
@@ -367,7 +380,7 @@ export class PermissionsController {
     },
   })
   remove(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentTenant() tenant: TenantContext,
   ) {
     return this.permissionsService.remove(id, tenant);

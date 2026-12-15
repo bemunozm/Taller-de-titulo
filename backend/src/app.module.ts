@@ -33,12 +33,20 @@ import { DigitalConciergeModule } from './digital-concierge/digital-concierge.mo
 import { AuditModule } from './audit/audit.module';
 import { LogsModule } from './logs/logs.module';
 import { DashboardModule } from './dashboard/dashboard.module';
+import { HomeModule } from './home/home.module';
 import { HubModule } from './hub/hub.module';
 import { AnomaliesModule } from './anomalies/anomalies.module';
+import { PedestrianPassagesModule } from './pedestrian-passages/pedestrian-passages.module';
+import { GateSafetyModule } from './gate-safety/gate-safety.module';
 import { TenantModule } from './common/tenant/tenant.module';
 import { OnboardingModule } from './onboarding/onboarding.module';
 import { AgentModule } from './agent/agent.module';
 import { PrivacyModule } from './privacy/privacy.module';
+import { BiometricsModule } from './biometrics/biometrics.module';
+import { StorageModule } from './storage/storage.module';
+import { HealthModule } from './health/health.module';
+import { MediaBackfillModule } from './media-backfill/media-backfill.module';
+import { FeedbackModule } from './feedback/feedback.module';
 
 @Module({
   imports: [
@@ -100,12 +108,27 @@ import { PrivacyModule } from './privacy/privacy.module';
     AuditModule,
     LogsModule,
     DashboardModule,
+    HomeModule,
     HubModule,
     AnomaliesModule,
+    // Bitácora peatonal del Guardián: tabla propia, fuera del canal de anomalías.
+    PedestrianPassagesModule,
+    // Interlock portón vehicular / puerta peatonal (señal de presencia del Guardián).
+    GateSafetyModule,
     OnboardingModule,
     AgentModule,
     // Fase 4 · P7.R: retención diaria y supresión (Ley 21.719).
     PrivacyModule,
+    // Consentimiento biométrico y enrolamiento del rostro del residente.
+    BiometricsModule,
+    // "Enviar comentarios": correo al equipo (contracts/feedback.json).
+    FeedbackModule,
+    // Cloudflare R2: TODAS las imágenes del sistema (contracts/media-storage.json).
+    StorageModule,
+    // Traspaso temporal de las imágenes legacy (BD/Cloudinary) a R2; se elimina con las columnas legacy.
+    MediaBackfillModule,
+    // GET /health (healthcheck del despliegue) y apagado ordenado del servidor HTTP.
+    HealthModule,
   ],
   controllers: [],
   providers: [DataInitializationService, ExpirationService],

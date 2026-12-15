@@ -28,6 +28,8 @@ interface FakeRequest {
   url: string;
   method: string;
   auditNewValue?: unknown;
+  auditSkip?: boolean;
+  auditActorId?: string;
 }
 
 /**
@@ -104,6 +106,44 @@ describe('AuditInterceptor — organizationId (Fase 4 · P5.A)', () => {
     expect(membership.getOrganizationIdForUser).not.toHaveBeenCalled();
   });
 
+  describe('omitQueryString: la ruta auditada no lleva la query string', () => {
+    function withConfig(extra: Partial<AuditableOptions>): AuditInterceptor {
+      return new AuditInterceptor(
+        { get: () => ({ ...CONFIG, ...extra }) } as unknown as Reflector,
+        auditService as unknown as AuditService,
+        membership as unknown as OrganizationMembershipService,
+      );
+    }
+
+    it('con omitQueryString guarda solo la ruta, en éxito y en error', async () => {
+      interceptor = withConfig({ omitQueryString: true });
+      const url = '/api/v1/biometrics/review/people?search=Maria%20Gonzalez';
+
+      const ok = await run(request({ url }));
+      expect((ok.metadata as { endpoint: string }).endpoint).toBe(
+        '/api/v1/biometrics/review/people',
+      );
+
+      auditService.log.mockClear();
+      const failed = await run(request({ url }), {
+        handle: () => throwError(() => new Error('falló')),
+      });
+      expect((failed.metadata as { endpoint: string }).endpoint).toBe(
+        '/api/v1/biometrics/review/people',
+      );
+    });
+
+    it('sin la opción conserva la query string (como siempre)', async () => {
+      interceptor = withConfig({});
+
+      const entry = await run(request({ url: '/api/v1/users?page=2' }));
+
+      expect((entry.metadata as { endpoint: string }).endpoint).toBe(
+        '/api/v1/users?page=2',
+      );
+    });
+  });
+
   it('auditNewValue del handler es el newValue (sin capturar la respuesta) y se sanea', async () => {
     const req = request();
     const entry = await run(req, {
@@ -118,6 +158,100 @@ describe('AuditInterceptor — organizationId (Fase 4 · P5.A)', () => {
       previousStatus: 'open',
     });
     expect(JSON.stringify(entry)).not.toContain('nota libre');
+  });
+
+  describe('auditSkip: el handler pide no registrar la operación', () => {
+    async function settle(): Promise<void> {
+      for (let i = 0; i < 5; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+
+    /** Interceptor cuyo handler declara `allowSkip: true`. */
+    function skippable(): AuditInterceptor {
+      return new AuditInterceptor(
+        { get: () => ({ ...CONFIG, allowSkip: true }) } as unknown as Reflector,
+        auditService as unknown as AuditService,
+        membership as unknown as OrganizationMembershipService,
+      );
+    }
+
+    it('SIN allowSkip el handler no puede silenciar la auditoría (éxito y error se registran igual)', async () => {
+      const ok = request();
+      await lastValueFrom(
+        interceptor.intercept(contextFor(ok), {
+          handle: () => {
+            ok.auditSkip = true;
+            return of({ id: 'target-1' });
+          },
+        }),
+      );
+      await settle();
+      expect(auditService.log).toHaveBeenCalledTimes(1);
+
+      const failing = request();
+      await lastValueFrom(
+        interceptor.intercept(contextFor(failing), {
+          handle: () => {
+            failing.auditSkip = true;
+            return throwError(() => new Error('falló'));
+          },
+        }),
+      ).catch(() => undefined);
+      await settle();
+      expect(auditService.log).toHaveBeenCalledTimes(2);
+    });
+
+    it('un éxito con auditSkip no se registra', async () => {
+      const req = request({
+        tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
+      });
+      await lastValueFrom(
+        skippable().intercept(contextFor(req), {
+          handle: () => {
+            req.auditSkip = true;
+            return of({ id: 'target-1' });
+          },
+        }),
+      );
+      await settle();
+
+      expect(auditService.log).not.toHaveBeenCalled();
+    });
+
+    it('un error con auditSkip tampoco se registra (rechazo esperado, p. ej. una foto descartada)', async () => {
+      const req = request({
+        tenantContext: { organizationId: ORG_A, isSuperAdmin: false },
+      });
+      await lastValueFrom(
+        skippable().intercept(contextFor(req), {
+          handle: () => {
+            req.auditSkip = true;
+            return throwError(() => new Error('rechazada'));
+          },
+        }),
+      ).catch(() => undefined);
+      await settle();
+
+      expect(auditService.log).not.toHaveBeenCalled();
+    });
+
+    it('sin auditSkip se sigue registrando el éxito y el error', async () => {
+      const ok = request();
+      await lastValueFrom(
+        interceptor.intercept(contextFor(ok), { handle: () => of({}) }),
+      );
+      await settle();
+      expect(auditService.log).toHaveBeenCalledTimes(1);
+
+      await lastValueFrom(
+        interceptor.intercept(contextFor(request()), {
+          handle: () => throwError(() => new Error('falló')),
+        }),
+      ).catch(() => undefined);
+      await settle();
+      expect(auditService.log).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('super-admin (sin condominio): organizationId null, sin buscar membresía', async () => {
@@ -140,6 +274,40 @@ describe('AuditInterceptor — organizationId (Fase 4 · P5.A)', () => {
     const entry = await run(request({ user: undefined }));
 
     expect(entry.organizationId).toBeNull();
+  });
+
+  describe('auditActorId: ruta pública que un token de un solo uso ya identificó', () => {
+    it('sin sesión, el autor es el que fijó el handler y su condominio sale de su membresía', async () => {
+      const req = request({ user: undefined });
+      const entry = await run(req, {
+        handle: () => {
+          req.auditActorId = 'user-9';
+          return of({ message: 'ok' });
+        },
+      });
+
+      expect(entry.userId).toBe('user-9');
+      expect(membership.getOrganizationIdForUser).toHaveBeenCalledWith(
+        'user-9',
+      );
+      expect(entry.organizationId).toBe(ORG_B);
+    });
+
+    it('sin fijarlo, la ruta pública sigue sin autor (como antes)', async () => {
+      const entry = await run(request({ user: undefined }));
+
+      expect(entry.userId).toBeUndefined();
+      expect(entry.organizationId).toBeNull();
+    });
+
+    it('un intento fallido que no llegó a identificar a nadie queda sin autor', async () => {
+      const entry = await run(request({ user: undefined }), {
+        handle: () => throwError(() => new Error('enlace inválido')),
+      });
+
+      expect(entry.userId).toBeUndefined();
+      expect(String(entry.description)).toContain('FAILED');
+    });
   });
 
   it('también lo estampa en el registro de una operación fallida', async () => {

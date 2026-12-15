@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 // Utilidad pura (zod + net): valida el env generado ANTES de lanzar la app.
@@ -127,7 +127,12 @@ export async function globalSetup(): Promise<void> {
       expectedApiKey: secrets.openAiApiKey,
     });
     resources.fakeOpenAi = fakeOpenAi;
-    const fakeSmtp = await startFakeSmtpServer();
+    // Los tests leen los correos de este archivo (una línea JSON por mensaje).
+    const mailFile = join(artifactsDir, 'mails.jsonl');
+    const fakeSmtp = await startFakeSmtpServer('127.0.0.1', {
+      onMessage: (mail) =>
+        appendFileSync(mailFile, `${JSON.stringify(mail)}\n`),
+    });
     resources.fakeSmtp = fakeSmtp;
 
     const port = await findFreePort();
@@ -204,6 +209,7 @@ export async function globalSetup(): Promise<void> {
       },
       artifactsDir,
       backendLogFile: backend.logFile,
+      mailFile,
     };
     writeRunState(resources.stateFile, state);
     process.env[E2E_STATE_FILE_ENV] = resources.stateFile;

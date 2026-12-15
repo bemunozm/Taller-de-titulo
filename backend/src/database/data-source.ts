@@ -8,7 +8,8 @@ import { buildTypeOrmOptions, readerFromEnv } from './typeorm-options';
 
 // `autoLoadEntities` es una opción de Nest que TypeORM ignora: el CLI descubre
 // las entidades con el glob `entities` de las mismas opciones.
-const options = buildTypeOrmOptions(readerFromEnv(process.env));
+// 'cli': sin topes de espera (una migración larga es legítima).
+const options = buildTypeOrmOptions(readerFromEnv(process.env), 'cli');
 
 // El CLI exige exactamente UNA instancia de DataSource exportada.
 export const AppDataSource = new DataSource(options);

@@ -29,14 +29,109 @@ export const CONDOMINIUM_VIEW_ALL_PERMISSION = 'condominium.view-all';
 export const PRIVACY_MANAGE_PERMISSION = 'privacy.manage';
 
 /**
+ * Enrolamiento facial PROPIO (`/biometrics/me/*`): dar o revocar el
+ * consentimiento biométrico y registrar o borrar las poses del propio rostro.
+ * Residente, Administrador y Desarrollador (el Administrador debe tenerlo para
+ * poder asignar el rol Residente: `RoleAssignmentPolicy`).
+ */
+export const BIOMETRICS_MANAGE_OWN_PERMISSION = 'biometrics.manage-own';
+
+/**
+ * Administración de la biometría del condominio (`/biometrics/users*`): ver
+ * quién tiene consentimiento vigente y revocar y purgar a pedido de la
+ * persona. Solo Administrador (y el super-admin, que tiene todos).
+ */
+export const BIOMETRICS_MANAGE_PERMISSION = 'biometrics.manage';
+
+/**
+ * Revisión de la identificación facial en sombra (`/biometrics/review/*`): ver
+ * a quién propuso el sistema en cada paso peatonal, confirmar o descartar a
+ * mano, y leer las métricas y los rostros duplicados entre cuentas. Solo
+ * Administrador (y el super-admin, que tiene todos). El Conserje NO lo tiene:
+ * el resultado de la identificación no llega a quien opera el acceso.
+ */
+export const BIOMETRICS_REVIEW_PERMISSION = 'biometrics.review';
+
+/**
  * Apertura manual del portón o la puerta peatonal desde la web
  * (`POST /access/manual-open`). Super Administrador (todos los permisos),
  * Administrador y Conserje; el Residente no.
  */
 export const MANUAL_OPEN_PERMISSION = 'access.manual-open';
 
+/**
+ * Recibir los avisos operativos de portería (vehículo esperando respuesta,
+ * vehículo no autorizado, portón que no abrió, alertas del Guardián...). Es el
+ * criterio de destinatarios 'personal de portería' del catálogo de avisos
+ * (carpeta `notifications/catalog`). No existe otro permiso que distinga al Conserje
+ * del Administrador (el Administrador tiene todo lo del Conserje), por eso es
+ * un permiso propio: el super-admin puede dárselo a un rol personalizado.
+ */
+export const NOTIFICATIONS_RECEIVE_GATE_PERMISSION =
+  'notifications.receive-gate';
+
+/**
+ * Recibir los avisos de administración (vehículo de residente sin propietario,
+ * portón abierto a mano, cámara caída, alertas del Guardián...). Criterio de
+ * destinatarios 'administración' del catálogo de avisos. NO da acceso a nada
+ * más (ver los nombres de los demás destinatarios de un aviso depende de
+ * `users.read`, el criterio de administración que ya existía).
+ */
+export const NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION =
+  'notifications.receive-admin';
+
+/**
+ * Quién puede ver los NOMBRES de las demás personas que recibieron un aviso
+ * (`GET /notifications/:id`, `alsoReceivedBy.people`): quien ya puede ver a los
+ * usuarios del condominio. Sin él solo se informa cuántas.
+ */
+export const NOTIFICATION_RECIPIENTS_VIEW_PERMISSION = 'users.read';
+
+/**
+ * Permiso de AUDIENCIA exento de las reglas de no-escalamiento de roles
+ * (`RoleAssignmentPolicy`): SOLO `receive-gate`. Sin la excepción el
+ * Administrador no podría asignar el rol Conserje (tiene `receive-gate`, que el
+ * Administrador no tiene a propósito: no recibe los avisos de portería).
+ * `receive-admin` NO está exento: un rol que no lo tiene no puede dar a otros
+ * los avisos de administración.
+ */
+const AUDIENCE_PERMISSION_NAMES: ReadonlySet<string> = new Set([
+  NOTIFICATIONS_RECEIVE_GATE_PERMISSION,
+]);
+
+export function isAudiencePermission(name: string): boolean {
+  return AUDIENCE_PERMISSION_NAMES.has(name);
+}
+
 /** Prefijo de los permisos exclusivos de la plataforma (super-admin). */
 export const PLATFORM_PERMISSION_PREFIX = 'platform.';
+
+/** Módulo de los permisos exclusivos de la plataforma. */
+export const PLATFORM_PERMISSION_MODULE = 'platform';
+
+/** Permiso mínimo que hace falta para decidir si es de plataforma. */
+export interface PlatformPermissionCandidate {
+  name: string;
+  module?: string | null;
+}
+
+/**
+ * ¿Es un permiso exclusivo de la plataforma? Sí si su módulo es `platform` o
+ * su nombre empieza por `platform.`, sin distinguir mayúsculas ni espacios
+ * (`module` es texto libre: un permiso mal sembrado no debe escapar al veto).
+ * Única definición: la usan `RolesService` (veto al armar un rol) y
+ * `RoleAssignmentPolicy` (veto al asignarlo).
+ */
+export function isPlatformPermission(
+  permission: PlatformPermissionCandidate,
+): boolean {
+  const module = (permission.module ?? '').trim().toLowerCase();
+  const name = permission.name.trim().toLowerCase();
+  return (
+    module === PLATFORM_PERMISSION_MODULE ||
+    name.startsWith(PLATFORM_PERMISSION_PREFIX)
+  );
+}
 
 export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
   // ============================================
@@ -244,6 +339,13 @@ export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
     description: 'Remover miembros de familia',
     module: 'families',
     action: 'remove-member',
+  },
+  {
+    name: 'families.invite-own-member',
+    description:
+      'Solicitar sumar a un familiar a la propia familia (solo el titular del hogar; un administrador aprueba la solicitud)',
+    module: 'families',
+    action: 'invite-own-member',
   },
 
   // ============================================
@@ -520,6 +622,18 @@ export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
     module: 'notifications',
     action: 'delete',
   },
+  {
+    name: NOTIFICATIONS_RECEIVE_GATE_PERMISSION,
+    description: 'Recibir los avisos operativos de portería',
+    module: 'notifications',
+    action: 'receive-gate',
+  },
+  {
+    name: NOTIFICATIONS_RECEIVE_ADMIN_PERMISSION,
+    description: 'Recibir los avisos de administración del condominio',
+    module: 'notifications',
+    action: 'receive-admin',
+  },
 
   // ============================================
   // CONSERJE DIGITAL
@@ -660,6 +774,31 @@ export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
       'Ejercer derechos de los titulares: suprimir o anonimizar datos personales del condominio',
     module: 'privacy',
     action: 'manage',
+  },
+
+  // ============================================
+  // BIOMETRÍA (enrolamiento facial del residente)
+  // ============================================
+  {
+    name: BIOMETRICS_MANAGE_OWN_PERMISSION,
+    description:
+      'Dar o revocar el consentimiento biométrico propio y registrar o borrar las poses del propio rostro',
+    module: 'biometrics',
+    action: 'manage-own',
+  },
+  {
+    name: BIOMETRICS_MANAGE_PERMISSION,
+    description:
+      'Ver quién tiene consentimiento biométrico vigente en el condominio y revocarlo y purgarlo a pedido de la persona',
+    module: 'biometrics',
+    action: 'manage',
+  },
+  {
+    name: BIOMETRICS_REVIEW_PERMISSION,
+    description:
+      'Revisar la identificación facial en sombra: ver a quién propuso el sistema en cada paso peatonal, confirmarlo o descartarlo a mano, y ver las métricas y los rostros duplicados entre cuentas',
+    module: 'biometrics',
+    action: 'review',
   },
 ];
 

@@ -47,6 +47,14 @@ constexpr uint64_t ROLLBACK_DEADLINE_MS = 5ULL * 60ULL * 1000ULL;
 // `hub:connected` reboots once (relay forced off first). Measured on the 64-bit
 // uptime, so it fires at most every 6 h and never in a fast loop.
 constexpr uint64_t NO_BACKEND_REBOOT_MS = 6ULL * 60ULL * 60ULL * 1000ULL;
+// Level-2 link recovery: if the backend is still unreachable after this long
+// (counted from the last Ready or from boot) the module restarts. The threshold
+// doubles for every consecutive restart caused by this (5 min, 10, 20, 40 ...), capped
+// at NO_BACKEND_REBOOT_MS, so a Raspberry that is really off does not cause a
+// fast reboot loop. The streak lives in RTC memory (no flash wear).
+constexpr uint64_t LINK_REBOOT_BASE_MS = 5ULL * 60ULL * 1000ULL;
+constexpr uint32_t LINK_REBOOT_STREAK_MAX = 31;
+constexpr uint32_t LINK_RTC_MAGIC = 0x4C4B5254;  // "LKRT"
 // A heartbeat acknowledgement only re-syncs the clock if it came back this fast
 // (the server stamp is placed at the middle of the round trip).
 constexpr uint64_t MAX_SYNC_RTT_MS = 3000;
@@ -70,6 +78,38 @@ gate::SerialConsole console;
 
 gate::ServerClock serverClock;
 gate::CommandGuard commandGuard;
+
+// Consecutive restarts caused by an unreachable backend. RTC_NOINIT survives
+// software, panic and watchdog resets; a power-up leaves garbage, which the magic
+// + check word turns into 0.
+struct LinkRtcState {
+  uint32_t magic;
+  uint32_t streak;
+  uint32_t check;
+};
+RTC_NOINIT_ATTR LinkRtcState linkRtc;
+
+uint32_t linkRebootStreak() {
+  if (linkRtc.magic != LINK_RTC_MAGIC || linkRtc.check != (linkRtc.magic ^ linkRtc.streak ^ 0xA5A5A5A5u) ||
+      linkRtc.streak > LINK_REBOOT_STREAK_MAX) {
+    return 0;
+  }
+  return linkRtc.streak;
+}
+
+void setLinkRebootStreak(uint32_t streak) {
+  linkRtc.magic = LINK_RTC_MAGIC;
+  linkRtc.streak = streak;
+  linkRtc.check = LINK_RTC_MAGIC ^ streak ^ 0xA5A5A5A5u;
+}
+
+uint64_t linkRebootThresholdMs(uint32_t streak) {
+  uint64_t threshold = LINK_REBOOT_BASE_MS;
+  for (uint32_t i = 0; i < streak && threshold < NO_BACKEND_REBOOT_MS; ++i) {
+    threshold *= 2;
+  }
+  return threshold < NO_BACKEND_REBOOT_MS ? threshold : NO_BACKEND_REBOOT_MS;
+}
 
 bool provisioned = false;
 // True only on the first boot after an OTA, while the image is pending verify.
@@ -244,6 +284,11 @@ void sendHeartbeat() {
   body["versionFloor"] = gate::versionFloor();  // "" until a OTA was confirmed.
   const esp_partition_t* nextSlot = esp_ota_get_next_update_partition(nullptr);
   body["otaSlotBytes"] = (nextSlot != nullptr) ? nextSlot->size : 0u;  // 0x1E0000 on the current table.
+  body["wifiRecoveries"] = hub.wifiRecoveries();
+  body["radioResetFailed"] = hub.radioResetFailed();
+  body["linkRebootStreak"] = linkRebootStreak();
+  body["lastScanCount"] = hub.lastScanCount();
+  body["lastDisconnectReason"] = hub.lastDisconnectReason();
   body["cfgStorage"] = gate::configStorageName();
   body["cfgSource"] = gate::configSourceName();  // Where this boot's provisioning was loaded from.
   body["cfgCopies"] = gate::configCopies();      // Complete copies after the boot repair (0, 1 or 2).
@@ -505,15 +550,37 @@ void onRebootCommand() {
   rebootRequested = true;
 }
 
+// After the link came back through a radio reset and/or a level-2 restart, tell
+// the backend how long it was down and what the radio saw; then clear the streak.
+void reportLinkRecovery(uint64_t wifiDownMs, bool wifiRecovered) {
+  const uint32_t streak = linkRebootStreak();
+  if (wifiRecovered || streak > 0) {
+    JsonDocument body;
+    // After a restart the previous outage is unknown: report the time since boot.
+    body["downMs"] = wifiRecovered ? wifiDownMs : uptimeMs();
+    body["wifiRecoveries"] = hub.wifiRecoveries();
+    body["linkRebootStreak"] = streak;
+    body["lastScanCount"] = hub.lastScanCount();
+    body["lastDisconnectReason"] = hub.lastDisconnectReason();
+    emitState("link_recovered", body);
+  }
+  if (streak > 0) {
+    setLinkRebootStreak(0);
+  }
+}
+
 void onHubEvent(const char* event, JsonVariantConst payload) {
   if (strcmp(event, "hub:connected") == 0) {
     syncClockFromConnected(payload);
     lastReadyUptimeMs = uptimeMs();
+    uint64_t wifiRecoveredDownMs = 0;
+    const bool wifiRecovered = hub.takeRecoveryReport(wifiRecoveredDownMs);
     if (!cryptoSelfTestOk) {
       emitRejection("crypto self-test failed", "crypto_selftest_failed", nullptr);
     }
     confirmPendingImage();
     sendOnline();
+    reportLinkRecovery(wifiRecoveredDownMs, wifiRecovered);
     sendHeartbeat();
   } else if (strcmp(event, "hub:door_open") == 0) {
     onDoorOpen(payload);
@@ -622,6 +689,10 @@ void printStatus(Print& out) {
   out.printf("link: %s, rssi %d dBm, free heap %lu, time synced: %s, last reset: %s, crypto self-test: %s\n",
              hub.stateName(), hub.rssi(), static_cast<unsigned long>(ESP.getFreeHeap()),
              serverClock.isSynced() ? "yes" : "no", resetReasonName(), cryptoSelfTestOk ? "ok" : "FAILED");
+  out.printf("radio resets that failed to return to STA: %lu\n", static_cast<unsigned long>(hub.radioResetFailed()));
+  out.printf("link recovery: radio resets %lu, restart streak %lu, last scan saw %d networks, last disconnect reason %lu\n",
+             static_cast<unsigned long>(hub.wifiRecoveries()), static_cast<unsigned long>(linkRebootStreak()),
+             hub.lastScanCount(), static_cast<unsigned long>(hub.lastDisconnectReason()));
   out.printf("local access (BOOT button, set/clear/pulse/reboot): %s\n", localAccessOpen() ? "OPEN" : "locked");
 }
 
@@ -652,7 +723,7 @@ void rollbackIfUnconfirmed() {
 }
 
 // Reboots a module that has been unable to register with the backend for
-// NO_BACKEND_REBOOT_MS. It never fires while a fresh OTA image awaits
+// the (escalating) threshold. It never fires while a fresh OTA image awaits
 // confirmation (any reboot then would roll the image back; the 5 min rollback
 // deadline owns that case) nor during an update.
 void rebootIfBackendUnreachable() {
@@ -660,10 +731,20 @@ void rebootIfBackendUnreachable() {
     lastReadyUptimeMs = uptimeMs();
     return;
   }
-  if (rollbackPending || otaRunning || uptimeMs() - lastReadyUptimeMs < NO_BACKEND_REBOOT_MS) {
+  // Not while the local access window is open: a technician at the box with the backend down
+  // must not lose the serial console (a software restart would not reopen the window).
+  if (rollbackPending || otaRunning || localAccessOpen()) {
     return;
   }
-  Serial.println("[gate] no backend for 6 h: restarting to recover the link");
+  const uint32_t streak = linkRebootStreak();
+  const uint64_t threshold = linkRebootThresholdMs(streak);
+  if (uptimeMs() - lastReadyUptimeMs < threshold) {
+    return;
+  }
+  // threshold == NO_BACKEND_REBOOT_MS (6 h) is the final safety net.
+  setLinkRebootStreak(streak < LINK_REBOOT_STREAK_MAX ? streak + 1 : streak);
+  Serial.printf("[gate] no backend for %lu min: restarting to recover the link (streak %lu)\n",
+                static_cast<unsigned long>(threshold / 60000ULL), static_cast<unsigned long>(streak + 1));
   Serial.flush();
   relay.forceOff();
   ESP.restart();
@@ -713,6 +794,9 @@ void setup() {
   // watchdog and brownout resets do not.
   const esp_reset_reason_t reason = esp_reset_reason();
   bootAllowsLocalAccess = (reason == ESP_RST_POWERON || reason == ESP_RST_EXT);
+  if (reason == ESP_RST_POWERON) {
+    setLinkRebootStreak(0);  // RTC memory is garbage after a power-up.
+  }
   // A non-pending image whose version floor was not stored (power loss between
   // confirming and writing) repairs it at the first hub:connected.
   floorWritePending = !rollbackPending;

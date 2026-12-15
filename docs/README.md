@@ -14,6 +14,7 @@ Su objetivo es dejar registrado el **enfoque, la arquitectura, el plan por fases
 | [04-plan-por-fases.md](04-plan-por-fases.md) | Plan de mejora priorizado en fases, con entregables y criterios |
 | [05-decisiones-tecnicas.md](05-decisiones-tecnicas.md) | Decisiones abiertas (framework del agente, visión, auth/multi-tenant, cloud vs edge, cámaras) |
 | [06-bitacora.md](06-bitacora.md) | Registro cronológico de conversaciones y decisiones |
+| [modulos/biometria.md](modulos/biometria.md) | Consentimiento biométrico y enrolamiento del rostro del residente: modelo, reglas de purga, despliegue |
 
 ## Cómo usar esta carpeta
 

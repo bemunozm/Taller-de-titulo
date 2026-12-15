@@ -52,6 +52,18 @@ const PLATFORM_ROLE: AssignableRole = {
   name: 'Operador de hubs',
   permissionNames: ['platform.manage-hubs'],
 };
+/** Permiso sembrado con módulo "platform" pero sin el prefijo en el nombre. */
+const PLATFORM_BY_MODULE_ROLE: AssignableRole = {
+  id: 'r-platform-module',
+  name: 'Operador por módulo',
+  permissionNames: ['hubs.manage'],
+  platformPermissionNames: ['hubs.manage'],
+};
+const PLATFORM_UPPERCASE_ROLE: AssignableRole = {
+  id: 'r-platform-upper',
+  name: 'Operador en mayúsculas',
+  permissionNames: ['Platform.manage-hubs'],
+};
 const SUPERSET_ROLE: AssignableRole = {
   id: 'r-superset',
   name: 'Más que admin',
@@ -119,6 +131,22 @@ describe('RoleAssignmentPolicy (Fase 4 · P5, D10)', () => {
       ADMIN_A,
       USER_OF_A,
       [PLATFORM_ROLE],
+      true,
+      'platform-permission',
+    ],
+    [
+      'admin -> rol con un permiso de plataforma por MÓDULO (nombre sin el prefijo)',
+      ADMIN_A,
+      USER_OF_A,
+      [PLATFORM_BY_MODULE_ROLE],
+      true,
+      'platform-permission',
+    ],
+    [
+      'admin -> rol con prefijo "Platform." en mayúsculas (sin platformPermissionNames)',
+      ADMIN_A,
+      USER_OF_A,
+      [PLATFORM_UPPERCASE_ROLE],
       true,
       'platform-permission',
     ],
@@ -311,6 +339,170 @@ describe('RoleAssignmentPolicy con los DEFAULT_ROLES reales (corrección P5)', (
     );
   });
 
+  describe('biometrics.manage-own / biometrics.manage (enrolamiento facial)', () => {
+    it.each(['Residente', 'Administrador', 'Desarrollador'])(
+      '%s tiene biometrics.manage-own',
+      (name) => {
+        expect(roleByName.get(name)?.permissions).toContain(
+          'biometrics.manage-own',
+        );
+      },
+    );
+
+    it('biometrics.manage solo lo tiene el Administrador (no el Residente, el Conserje, Seguridad ni el Desarrollador)', () => {
+      const holders = DEFAULT_ROLES.filter((role) =>
+        role.permissions.includes('biometrics.manage'),
+      ).map((role) => role.name);
+      expect(holders).toEqual(['Administrador']);
+    });
+
+    it('el Administrador, que asigna el rol Residente, tiene todos sus permisos (también el biométrico): sigue pudiendo asignarlo', () => {
+      const missing = (roleByName.get('Residente')?.permissions ?? []).filter(
+        (permission) => !ADMIN_REAL.permissionNames.has(permission),
+      );
+      expect(missing).toEqual([]);
+      expect(decisionFor('Residente')).toEqual({ allowed: true });
+    });
+
+    it('un actor sin biometrics.manage-own NO puede asignar el rol Residente (la política exige el permiso del rol)', () => {
+      const actor: PolicyActor = {
+        ...ADMIN_REAL,
+        permissionNames: new Set(
+          (administrador?.permissions ?? []).filter(
+            (permission) => permission !== 'biometrics.manage-own',
+          ),
+        ),
+      };
+
+      expect(
+        evaluateRoleAssignment({
+          actor,
+          target: NEW_ACCOUNT_IN_A,
+          rolesToGrant: [assignable('Residente')],
+          changesRoles: true,
+        }),
+      ).toEqual(
+        expect.objectContaining({
+          allowed: false,
+          reason: 'permissions-not-subset',
+        }),
+      );
+    });
+
+    it('el Administrador sigue sin poder asignar al Desarrollador por otros permisos que le faltan, no por el biométrico', () => {
+      const missing = (
+        roleByName.get('Desarrollador')?.permissions ?? []
+      ).filter((permission) => !ADMIN_REAL.permissionNames.has(permission));
+      expect(missing).not.toContain('biometrics.manage-own');
+      expect(missing.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('families.invite-own-member (aprobar una invitación asigna el rol Residente)', () => {
+    it.each(['Residente', 'Administrador', 'Desarrollador'])(
+      '%s tiene el permiso',
+      (name) => {
+        expect(roleByName.get(name)?.permissions).toContain(
+          'families.invite-own-member',
+        );
+      },
+    );
+
+    it('el permiso nuevo NO es lo que le impide al Desarrollador asignar Residente (hoy ya le faltan otros permisos del rol)', () => {
+      const desarrollador = new Set(
+        roleByName.get('Desarrollador')?.permissions,
+      );
+      const missing = (roleByName.get('Residente')?.permissions ?? []).filter(
+        (permission) => !desarrollador.has(permission),
+      );
+
+      expect(missing).not.toContain('families.invite-own-member');
+      // Informativo: si algún día se le dan los demás permisos, el de invitar ya no estorba.
+      expect(missing.length).toBeGreaterThan(0);
+    });
+
+    it('un actor sin el permiso NO puede asignar el rol Residente (la política se aplica al administrador que aprueba)', () => {
+      const actor: PolicyActor = {
+        ...ADMIN_REAL,
+        permissionNames: new Set(
+          (administrador?.permissions ?? []).filter(
+            (permission) => permission !== 'families.invite-own-member',
+          ),
+        ),
+      };
+
+      expect(
+        evaluateRoleAssignment({
+          actor,
+          target: NEW_ACCOUNT_IN_A,
+          rolesToGrant: [assignable('Residente')],
+          changesRoles: true,
+        }),
+      ).toEqual(
+        expect.objectContaining({
+          allowed: false,
+          reason: 'permissions-not-subset',
+        }),
+      );
+    });
+  });
+
+  describe('permisos de audiencia de avisos: solo receive-gate está exento', () => {
+    // Un sub-administrador sin `receive-admin` (con lo demás del Administrador).
+    const withoutReceiveAdmin: PolicyActor = {
+      ...ADMIN_REAL,
+      permissionNames: new Set(
+        (administrador?.permissions ?? []).filter(
+          (name) => name !== 'notifications.receive-admin',
+        ),
+      ),
+    };
+    const customRole = (permissions: string[]): AssignableRole => ({
+      id: 'role-custom',
+      name: 'Personalizado',
+      permissionNames: permissions,
+    });
+    const grant = (actor: PolicyActor, role: AssignableRole) =>
+      evaluateRoleAssignment({
+        actor,
+        target: NEW_ACCOUNT_IN_A,
+        rolesToGrant: [role],
+        changesRoles: true,
+      });
+
+    it('puede dar un rol con receive-gate aunque no lo tenga (el Administrador asigna Conserje)', () => {
+      expect(
+        grant(
+          ADMIN_REAL,
+          customRole(['visits.read', 'notifications.receive-gate']),
+        ),
+      ).toEqual({ allowed: true });
+    });
+
+    it('NO puede dar un rol con receive-admin si no lo tiene', () => {
+      expect(
+        grant(
+          withoutReceiveAdmin,
+          customRole(['visits.read', 'notifications.receive-admin']),
+        ),
+      ).toEqual(
+        expect.objectContaining({
+          allowed: false,
+          reason: 'permissions-not-subset',
+        }),
+      );
+    });
+
+    it('con receive-admin sí puede darlo (el Administrador real lo tiene)', () => {
+      expect(
+        grant(
+          ADMIN_REAL,
+          customRole(['visits.read', 'notifications.receive-admin']),
+        ),
+      ).toEqual({ allowed: true });
+    });
+  });
+
   describe('evaluateTargetHierarchy (corrección P5, cyber N1)', () => {
     const developer = roleByName.get('Desarrollador');
     const DEVELOPER: PolicyActor = {
@@ -336,6 +528,25 @@ describe('RoleAssignmentPolicy con los DEFAULT_ROLES reales (corrección P5)', (
     it('el Desarrollador NO opera sobre el Administrador (tiene permisos que él no tiene)', () => {
       expect(
         evaluateTargetHierarchy(DEVELOPER, target('Administrador')),
+      ).toEqual(
+        expect.objectContaining({
+          allowed: false,
+          reason: 'target-outranks-actor',
+        }),
+      );
+    });
+
+    it('un destino con un permiso de plataforma por módulo supera a cualquiera que no sea super-admin', () => {
+      const superActor: PolicyActor = {
+        ...DEVELOPER,
+        permissionNames: new Set(['hubs.manage', 'visits.read']),
+      };
+
+      expect(
+        evaluateTargetHierarchy(superActor, {
+          userId: 'target',
+          roles: [PLATFORM_BY_MODULE_ROLE],
+        }),
       ).toEqual(
         expect.objectContaining({
           allowed: false,
@@ -370,5 +581,29 @@ describe('RoleAssignmentPolicy con los DEFAULT_ROLES reales (corrección P5)', (
     expect(roleByName.get('Residente')?.permissions).not.toContain(
       CONDOMINIUM_VIEW_ALL_PERMISSION,
     );
+  });
+});
+
+describe('identidad con el UUID en mayúsculas (la política compara sin distinguir mayúsculas)', () => {
+  const OWN_ID = 'abcdef12-3456-4789-abcd-ef0123456789';
+  const actor: PolicyActor = { ...ADMIN_A, userId: OWN_ID };
+  const upperTarget: PolicyTarget = {
+    userId: OWN_ID.toUpperCase(),
+    organizationId: ORG_A,
+    isSuperAdmin: false,
+  };
+
+  it('self-role-change no se esquiva escribiendo el propio UUID en mayúsculas', () => {
+    expect(OWN_ID.toUpperCase()).not.toBe(OWN_ID);
+    expect(reasonOf(actor, upperTarget, [RESIDENT])).toBe('self-role-change');
+    expect(reasonOf(actor, upperTarget, [])).toBe('self-role-change');
+  });
+
+  it('evaluateTargetHierarchy reconoce al propio actor aunque el id venga en mayúsculas', () => {
+    const decision = evaluateTargetHierarchy(actor, {
+      userId: OWN_ID.toUpperCase(),
+      roles: [SUPER_ADMIN_ROLE],
+    });
+    expect(decision.allowed).toBe(true);
   });
 });

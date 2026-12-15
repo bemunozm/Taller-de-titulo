@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import type { AnomalyHighlight } from '@/helpers/securityAlerts'
 import { useLocation } from 'react-router-dom'
+import { imageBlob } from '@/test/imageBlob'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { GlobalSecurityNotifications } from './GlobalSecurityNotifications'
 
@@ -43,7 +44,16 @@ const webSocketServiceMock = vi.hoisted(() => ({
 }))
 vi.mock('@/services/WebSocketService', () => ({ webSocketService: webSocketServiceMock }))
 
-const SNAPSHOT_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD'
+/** Simula el backend: el detalle va por `/anomalies/:id` y los bytes de la foto por `/anomalies/:id/snapshot`. */
+function mockAnomalyApi(detail: Record<string, unknown> = { id: 'anom-1', hasSnapshot: true }): void {
+  apiMock.get.mockImplementation(async (path: string) =>
+    path.endsWith('/snapshot') ? { data: imageBlob() } : { data: detail },
+  )
+}
+
+function snapshotRequests(): string[] {
+  return apiMock.get.mock.calls.map(([path]) => String(path)).filter((path) => path.endsWith('/snapshot'))
+}
 
 function highlight(overrides: Partial<AnomalyHighlight> = {}): AnomalyHighlight {
   return {
@@ -80,7 +90,7 @@ beforeEach(() => {
   socketState.updateHandlers.clear()
   permissionsState.permissions = ['detections.read', 'condominium.view-all']
   permissionsState.isSuperAdmin = false
-  apiMock.get.mockResolvedValue({ data: { id: 'anom-1', snapshotJpegB64: SNAPSHOT_B64 } })
+  mockAnomalyApi()
 })
 
 describe('GlobalSecurityNotifications: security:anomaly_updated', () => {
@@ -166,7 +176,7 @@ describe('GlobalSecurityNotifications: montaje por permisos', () => {
 })
 
 describe('GlobalSecurityNotifications: aviso y foto', () => {
-  it('al llegar el aviso lo muestra y pide la foto por GET /anomalies/:id', async () => {
+  it('al llegar el aviso lo muestra, pide el detalle y luego la foto a su endpoint', async () => {
     renderWithProviders(<GlobalSecurityNotifications />)
 
     emitHighlight(highlight())
@@ -179,7 +189,8 @@ describe('GlobalSecurityNotifications: aviso y foto', () => {
     expect(apiMock.get).toHaveBeenCalledWith('/anomalies/anom-1')
 
     const photo = await screen.findByRole('img', { name: 'Captura de Acceso norte' })
-    expect(photo).toHaveAttribute('src', `data:image/jpeg;base64,${SNAPSHOT_B64}`)
+    expect(photo).toHaveAttribute('src', expect.stringMatching(/^blob:/))
+    expect(apiMock.get).toHaveBeenCalledWith('/anomalies/anom-1/snapshot', expect.objectContaining({ responseType: 'blob' }))
   })
 
   it('mientras llega la foto muestra un estado de carga', async () => {
@@ -203,13 +214,27 @@ describe('GlobalSecurityNotifications: aviso y foto', () => {
     expect(screen.queryByRole('img')).not.toBeInTheDocument()
   })
 
-  it('una anomalía sin foto muestra el aviso con "Sin foto disponible"', async () => {
-    apiMock.get.mockResolvedValue({ data: { id: 'anom-1', snapshotJpegB64: null } })
+  it('si falla solo la descarga de la foto, el aviso se muestra igual', async () => {
+    apiMock.get.mockImplementation(async (path: string) => {
+      if (path.endsWith('/snapshot')) throw httpError(500, {})
+      return { data: { id: 'anom-1', hasSnapshot: true } }
+    })
+    renderWithProviders(<GlobalSecurityNotifications />)
+
+    emitHighlight(highlight())
+
+    expect(await screen.findByText('No se pudo cargar la foto. Revísala en Trazabilidad.')).toBeInTheDocument()
+    expect(screen.getByText('Alerta crítica')).toBeInTheDocument()
+  })
+
+  it('una anomalía sin foto muestra el aviso con "Sin foto disponible" y no pide la imagen', async () => {
+    mockAnomalyApi({ id: 'anom-1', hasSnapshot: false })
     renderWithProviders(<GlobalSecurityNotifications />)
 
     emitHighlight(highlight({ severity: 'MEDIUM', type: 'loitering', cameraName: null }))
 
     expect(await screen.findByText('Sin foto disponible')).toBeInTheDocument()
+    expect(snapshotRequests()).toEqual([])
     expect(screen.getByText('Actividad sospechosa')).toBeInTheDocument()
     expect(screen.getByText('Merodeo prolongado')).toBeInTheDocument()
     // Sin nombre de cámara se muestra su id.

@@ -1,6 +1,7 @@
 import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import api from '@/lib/axios';
 import { KIOSK_VOICE_START_REQUEST_TIMEOUT_MS } from '@/helpers/kioskTimings';
+import { syncServerClockFrom } from '@/helpers/serverClock';
 import { kioskCredentialStore, type KioskCredential } from '@/services/kioskCredentialStore';
 
 export interface ToolExecutionResponse {
@@ -106,6 +107,45 @@ export interface RespondToVisitorResponse {
   entryRegistered: boolean;
 }
 
+/**
+ * `GET /concierge/session/:id/request` (solo sesión humana): lo que necesita quien debe responder el
+ * citófono para saber quién llama. Nunca trae RUT, teléfono ni motivo.
+ */
+export interface SessionRequestDetail {
+  sessionId: string;
+  visitId: string | null;
+  /** `false`: ya se respondió o venció. */
+  awaitingResponse: boolean;
+  visitorName: string;
+  /** Patente completa que declaró el visitante; `null` si no dio una. */
+  plate: string | null;
+  unitIdentifier: string | null;
+  requestedAt: string | null;
+  expiresAt: string | null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
+}
+
+/** Valida la respuesta del detalle de la solicitud; `null` si no sirve. */
+export function parseSessionRequest(raw: unknown): SessionRequestDetail | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const data = raw as Record<string, unknown>;
+  const sessionId = nonEmptyString(data.sessionId);
+  if (!sessionId) return null;
+  return {
+    sessionId,
+    visitId: nonEmptyString(data.visitId),
+    awaitingResponse: data.awaitingResponse !== false,
+    visitorName: nonEmptyString(data.visitorName) ?? 'Visitante',
+    plate: nonEmptyString(data.plate),
+    unitIdentifier: nonEmptyString(data.unitIdentifier),
+    requestedAt: nonEmptyString(data.requestedAt),
+    expiresAt: nonEmptyString(data.expiresAt),
+  };
+}
+
 export type KioskDeviceType = 'physical-hub' | 'web-kiosk';
 
 /** `GET /concierge/device` (solo `HubAuthGuard`). */
@@ -132,7 +172,12 @@ export type KioskQrDenialReason =
  */
 export type KioskQrRedeemResult =
   | { status: 'granted'; access: KioskQrAccess; doorOpened: boolean }
-  | { status: 'denied'; reason: KioskQrDenialReason };
+  | { status: 'denied'; reason: KioskQrDenialReason }
+  /** Demasiados códigos escritos mal seguidos: el teclado se pausa `retryAfterSeconds` (el QR sigue sirviendo). */
+  | { status: 'denied'; reason: 'too_many_attempts'; retryAfterSeconds: number };
+
+/** De dónde viene el código canjeado: leído por la cámara o escrito en el teclado del kiosko. */
+export type KioskQrSource = 'camera' | 'typed';
 
 /** Timeout de las requests del kiosko: sin red, el visitante no espera más que esto. */
 export const KIOSK_REQUEST_TIMEOUT_MS = 10_000;
@@ -174,11 +219,17 @@ function isKioskQrRedeemResult(value: unknown): value is KioskQrRedeemResult {
   if (typeof value !== 'object' || value === null) {
     return false;
   }
-  const { status, access, doorOpened, reason } = value as Record<string, unknown>;
+  const { status, access, doorOpened, reason, retryAfterSeconds } = value as Record<string, unknown>;
   if (status === 'granted') {
     return (access === 'pedestrian' || access === 'vehicular') && typeof doorOpened === 'boolean';
   }
-  return status === 'denied' && typeof reason === 'string' && KIOSK_QR_DENIAL_REASONS.includes(reason);
+  if (status !== 'denied' || typeof reason !== 'string') {
+    return false;
+  }
+  if (reason === 'too_many_attempts') {
+    return typeof retryAfterSeconds === 'number' && Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0;
+  }
+  return KIOSK_QR_DENIAL_REASONS.includes(reason);
 }
 
 function isKioskDeviceIdentity(value: unknown): value is KioskDeviceIdentity {
@@ -284,13 +335,15 @@ export class ConciergeAPI {
   /**
    * Canje del QR de una visita en el kiosko (apertura determinista, sin el
    * agente). El código es una credencial de acceso: no se registra en ningún
-   * lado. Un 429 y los errores de red los resuelve quien llama.
+   * lado. `qrCode` es el contenido del QR o el código corto de 8 caracteres;
+   * `source` dice cuál de los dos caminos lo trajo. Un 429 y los errores de
+   * red los resuelve quien llama.
    */
-  static async redeemVisitQr(qrCode: string): Promise<KioskQrRedeemResult> {
+  static async redeemVisitQr(qrCode: string, source?: KioskQrSource): Promise<KioskQrRedeemResult> {
     const data = await kioskRequest<unknown>({
       method: 'POST',
       url: '/concierge/qr/redeem',
-      data: { qrCode },
+      data: source ? { qrCode, source } : { qrCode },
     });
     if (!isKioskQrRedeemResult(data)) {
       throw new UnexpectedQrRedeemResponseError();
@@ -329,6 +382,15 @@ export class ConciergeAPI {
   static async checkSessionStatus(sessionId: string): Promise<SessionStatusResponse> {
     const response = await api.post<SessionStatusResponse>(sessionPath(sessionId, 'status'));
     return response.data;
+  }
+
+  /** Quién llama y a qué casa, para quien debe responder (cookie). Lanza si no se puede leer. */
+  static async getSessionRequest(sessionId: string): Promise<SessionRequestDetail> {
+    const response = await api.get<unknown>(sessionPath(sessionId, 'request'));
+    syncServerClockFrom(response.data);
+    const detail = parseSessionRequest(response.data);
+    if (!detail) throw new Error('Respuesta inválida del detalle de la solicitud');
+    return detail;
   }
 
   /**

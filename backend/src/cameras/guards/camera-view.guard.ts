@@ -12,6 +12,7 @@ import { TenantContextService } from '../../common/tenant/tenant-context.service
 import type { TenantContext } from '../../common/tenant/tenant-context.types';
 import { isInTenant } from '../../common/tenant/tenant-context.util';
 import type { Camera } from '../entities/camera.entity';
+import { isCameraAssignedToRoles, roleIdsOf } from '../camera-visibility';
 
 /** Cámara ya autorizada por `CameraViewGuard`, expuesta en `request.authorizedCamera`. */
 export interface AuthorizedCamera {
@@ -38,12 +39,6 @@ export function isCameraInActorTenant(
   ctx: TenantContext,
 ): boolean {
   return isInTenant(camera.organizationId, ctx);
-}
-
-function roleIdsOf(user: CameraViewRequest['user']): string[] {
-  return (user?.roles ?? []).map((role) =>
-    typeof role === 'string' ? role : role.id,
-  );
 }
 
 /**
@@ -105,8 +100,7 @@ export class CameraViewGuard implements CanActivate {
     if (userRoleIds.length === 0) {
       throw new ForbiddenException('Usuario sin roles asignados');
     }
-    const cameraRoleIds = (camera.roles ?? []).map((role) => role.id);
-    if (!userRoleIds.some((roleId) => cameraRoleIds.includes(roleId))) {
+    if (!isCameraAssignedToRoles(camera, userRoleIds)) {
       throw new ForbiddenException(
         'No tiene permisos para ver la cámara solicitada',
       );

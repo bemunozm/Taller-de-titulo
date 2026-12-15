@@ -1,5 +1,6 @@
 import {
   IsArray,
+  IsBoolean,
   IsEmail,
   IsNotEmpty,
   IsNumber,
@@ -43,13 +44,15 @@ export class CreateCondominiumMemberDto {
   email: string;
 
   @ApiProperty({
-    description: 'Teléfono del usuario (formato chileno, máx 15 caracteres)',
+    description:
+      'Teléfono del usuario (formato chileno, máx 15 caracteres). Opcional.',
     example: '+56987654321',
+    required: false,
   })
   @IsString()
   @MaxLength(15)
-  @IsNotEmpty()
-  phone: string;
+  @IsOptional()
+  phone?: string;
 
   @ApiProperty({
     description: 'Edad del usuario',
@@ -79,4 +82,13 @@ export class CreateCondominiumMemberDto {
   @IsUUID('all')
   @IsOptional()
   familyId?: string;
+
+  @ApiProperty({
+    description:
+      'Deja a la persona como titular del hogar de su familia (exige `familyId`).',
+    required: false,
+  })
+  @IsBoolean()
+  @IsOptional()
+  isHouseholdHead?: boolean;
 }

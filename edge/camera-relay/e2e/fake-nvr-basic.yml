@@ -37,6 +37,8 @@ rtmp: no
 hls: no
 webrtc: no
 srt: no
+# MoQ viene activado por defecto desde v1.18 y los dos NVR falsos chocarían en :8892.
+moq: no
 
 paths:
   Streaming/Channels/102:

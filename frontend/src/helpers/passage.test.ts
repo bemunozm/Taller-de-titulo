@@ -1,16 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { parseAttemptPassage, type AttemptPassage } from '@/types/passage'
-import {
-  countPassageCameras,
-  getDirectionSourceLabel,
-  getPassageDirectionLabel,
-  resolveCameraName,
-  sightingImageSource,
-  sortedSightings,
-} from './passage'
-import { resolveDetectionImage } from './detectionImage'
-
-const SNAPSHOT_B64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/'
+import { getDirectionSourceLabel, getPassageDirectionLabel, sortedSightings } from './passage'
 
 const RAW_PASSAGE = {
   id: 'pas-1',
@@ -26,8 +16,8 @@ const RAW_PASSAGE = {
       at: '2026-10-21T12:00:08.000Z',
       direction: 'unknown',
       directionSource: 'none',
-      full_frame_path: null,
-      snapshot_jpeg_b64: SNAPSHOT_B64,
+      hasCrop: true,
+      hasFrame: false,
     },
     {
       detectionId: 'det-1',
@@ -35,8 +25,8 @@ const RAW_PASSAGE = {
       at: '2026-10-21T12:00:00.000Z',
       direction: 'exit',
       directionSource: 'line',
-      full_frame_path: 'https://cdn.example.cl/frames/1.jpg',
-      snapshot_jpeg_b64: null,
+      hasCrop: false,
+      hasFrame: true,
     },
   ],
 }
@@ -100,36 +90,27 @@ describe('avistamientos', () => {
     expect(passage.sightings.map((s) => s.detectionId)).toEqual(['det-2', 'det-1'])
   })
 
-  it('se adaptan a resolveDetectionImage sin duplicar la validación', () => {
-    const [first, second] = sortedSightings(passage)
-
-    expect(resolveDetectionImage(sightingImageSource(first!))).toEqual({
-      fullFrameUrl: 'https://cdn.example.cl/frames/1.jpg',
-      snapshotDataUrl: null,
-    })
-    expect(resolveDetectionImage(sightingImageSource(second!))).toEqual({
-      fullFrameUrl: null,
-      snapshotDataUrl: `data:image/jpeg;base64,${SNAPSHOT_B64}`,
-    })
-  })
-
-  it('resuelve el nombre de cámara y cae al id si no está en la lista', () => {
-    const cameras = [{ id: 'cam-a', name: 'Portón HD' }, { id: 'cam-c', name: '', location: 'Acceso sur' }]
-
-    expect(resolveCameraName('cam-a', cameras)).toBe('Portón HD')
-    expect(resolveCameraName('cam-c', cameras)).toBe('Acceso sur')
-    expect(resolveCameraName('cam-z', cameras)).toBe('cam-z')
-  })
-
-  it('cuenta cámaras distintas, no avistamientos', () => {
-    const sameCamera = parseAttemptPassage({
+  it('un avistamiento de un backend sin flags (ni campos antiguos) no tiene imágenes', () => {
+    const legacy = parseAttemptPassage({
       ...RAW_PASSAGE,
-      sightings: [RAW_PASSAGE.sightings[0], { ...RAW_PASSAGE.sightings[0], detectionId: 'det-3' }],
+      sightings: [{ ...RAW_PASSAGE.sightings[0], hasCrop: undefined, hasFrame: undefined, full_frame_path: 'https://x/y.jpg' }],
+    })
+    const sighting = legacy?.sightings[0]
+
+    expect(sighting).toMatchObject({ hasCrop: false, hasFrame: false })
+    expect(sighting).not.toHaveProperty('full_frame_path')
+  })
+
+  it('conserva el motivo por el que una cámara de acceso no decidió la lectura; sin él queda vacío', () => {
+    const passage = parseAttemptPassage({
+      ...RAW_PASSAGE,
+      sightings: [
+        { ...RAW_PASSAGE.sightings[0], accessSkippedReason: 'Cámara de salida: el vehículo venía entrando' },
+        RAW_PASSAGE.sightings[1],
+      ],
     })
 
-    expect(countPassageCameras(passage)).toBe(2)
-    expect(countPassageCameras(sameCamera)).toBe(1)
-    expect(countPassageCameras(parseAttemptPassage({ ...RAW_PASSAGE, sightings: [] }))).toBe(2)
-    expect(countPassageCameras(null)).toBe(0)
+    expect(passage?.sightings[0].accessSkippedReason).toBe('Cámara de salida: el vehículo venía entrando')
+    expect(passage?.sightings[1].accessSkippedReason).toBeFalsy()
   })
 })

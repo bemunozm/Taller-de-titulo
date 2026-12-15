@@ -44,6 +44,7 @@ describe('HubGateway', () => {
   let cache: HubCredentialCache;
   let eventAuditor: {
     recordDisplacement: jest.Mock;
+    recordLinkRecovered: jest.Mock;
     recordDoorOpenRejected: jest.Mock;
   };
   let middleware: (socket: HubSocket, next: (error?: Error) => void) => void;
@@ -159,6 +160,7 @@ describe('HubGateway', () => {
   beforeEach(async () => {
     eventAuditor = {
       recordDisplacement: jest.fn(),
+      recordLinkRecovered: jest.fn(),
       recordDoorOpenRejected: jest.fn(),
     };
     const module: TestingModule = await Test.createTestingModule({
@@ -1760,6 +1762,135 @@ describe('HubGateway', () => {
     });
   });
 
+  describe('diagnóstico de enlace WiFi', () => {
+    const RECOVERED = {
+      state: 'link_recovered',
+      downMs: 125_000,
+      wifiRecoveries: 3,
+      linkRebootStreak: 1,
+      lastScanCount: -1,
+      lastDisconnectReason: 201,
+    };
+
+    it('el heartbeat expone los campos y radioResetFailed>0 avisa UNA vez por conexión', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+        const hb = {
+          wifiRecoveries: 2,
+          radioResetFailed: 1,
+          linkRebootStreak: 0,
+          lastScanCount: -1,
+          lastDisconnectReason: 201,
+        };
+
+        gateway.handleHeartbeat(asHubSocket(socket), hb);
+        gateway.handleHeartbeat(asHubSocket(socket), hb);
+
+        expect(gateway.getHubTelemetry('gate-A')).toMatchObject(hb);
+        expect(
+          warn.mock.calls.filter(([m]) =>
+            String(m).includes('radioResetFailed'),
+          ),
+        ).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('radioResetFailed=0 no avisa', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+        gateway.handleHeartbeat(asHubSocket(socket), { radioResetFailed: 0 });
+        expect(
+          warn.mock.calls.some(([m]) => String(m).includes('radioResetFailed')),
+        ).toBe(false);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('link_recovered: warn legible y una fila de auditoría', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+
+        gateway.handleStateChange(asHubSocket(socket), RECOVERED);
+
+        const message = String(
+          warn.mock.calls.find(([m]) => String(m).includes('recuperó'))?.[0],
+        );
+        expect(message).toContain('gate-A');
+        expect(message).toContain('125 s');
+        expect(message).toContain('reinicios de radio=3');
+        expect(message).toContain('redes vistas=-1');
+        expect(eventAuditor.recordLinkRecovered).toHaveBeenCalledWith(
+          'gate-A',
+          ORG_A,
+          {
+            downMs: 125_000,
+            wifiRecoveries: 3,
+            linkRebootStreak: 1,
+            lastScanCount: -1,
+            lastDisconnectReason: 201,
+          },
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('limita la auditoría a una por hub cada 5 min (el warn sigue)', async () => {
+      jest.useFakeTimers({
+        now: Date.now(),
+        doNotFake: ['nextTick', 'setImmediate'],
+      });
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        const other = await connectHub('gate-B', ORG_A);
+        warn.mockClear();
+
+        gateway.handleStateChange(asHubSocket(socket), RECOVERED);
+        gateway.handleStateChange(asHubSocket(socket), RECOVERED);
+        gateway.handleStateChange(asHubSocket(other), RECOVERED);
+        expect(eventAuditor.recordLinkRecovered).toHaveBeenCalledTimes(2);
+        expect(
+          warn.mock.calls.filter(([m]) => String(m).includes('recuperó')),
+        ).toHaveLength(3);
+
+        jest.advanceTimersByTime(5 * 60_000 + 1);
+        gateway.handleStateChange(asHubSocket(socket), RECOVERED);
+        expect(eventAuditor.recordLinkRecovered).toHaveBeenCalledTimes(3);
+      } finally {
+        warn.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('link_recovered con campos inválidos no rompe y los marca n/a', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      try {
+        const socket = await connectHub('gate-A', ORG_A);
+        warn.mockClear();
+
+        gateway.handleStateChange(asHubSocket(socket), {
+          state: 'link_recovered',
+          downMs: 'x',
+          wifiRecoveries: -4,
+        });
+
+        expect(String(warn.mock.calls[0][0])).toContain('n/a s caído');
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
   describe('cfgStorage del heartbeat', () => {
     it.each(['legacy_table', 'error'])(
       '%s: warn UNA vez por conexión',
@@ -2196,6 +2327,93 @@ describe('HubGateway', () => {
 
       expect(socket.disconnect).not.toHaveBeenCalled();
       expect(gateway.isHubConnected('hub-A')).toBe(true);
+    });
+  });
+
+  describe('getConnectionState (estado público de conexión)', () => {
+    it('conectado: connected y since = la última vez que reportó', async () => {
+      await connectHub('hub-A', ORG_A);
+
+      const state = gateway.getConnectionState('hub-A');
+
+      expect(state.connected).toBe(true);
+      expect(state.since).toBeInstanceOf(Date);
+    });
+
+    it('nunca visto desde que arrancó el proceso: desconectado y sin fecha (null, no se inventa)', () => {
+      expect(gateway.getConnectionState('hub-nunca')).toEqual({
+        connected: false,
+        since: null,
+      });
+    });
+
+    it('al desconectarse el socket vigente: since pasa a ser cuándo se cayó', async () => {
+      const socket = await connectHub('hub-A', ORG_A);
+      const before = Date.now();
+
+      gateway.handleDisconnect(asHubSocket(socket));
+
+      const state = gateway.getConnectionState('hub-A');
+      expect(state.connected).toBe(false);
+      expect(state.since?.getTime()).toBeGreaterThanOrEqual(before);
+    });
+
+    it('la desconexión de un socket viejo (ya reemplazado) no marca caída', async () => {
+      const oldSocket = await connectHub(
+        'hub-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        'sock-old',
+      );
+      await connectHub('hub-A', ORG_A, HubType.PHYSICAL_HUB, 'sock-new');
+
+      gateway.handleDisconnect(asHubSocket(oldSocket));
+
+      expect(gateway.getConnectionState('hub-A').connected).toBe(true);
+    });
+
+    it('al reconectar se borra la fecha de caída: since vuelve a ser la última actividad', async () => {
+      const socket = await connectHub(
+        'hub-A',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        'sock-1',
+      );
+      gateway.handleDisconnect(asHubSocket(socket));
+      expect(gateway.getConnectionState('hub-A').connected).toBe(false);
+
+      await connectHub('hub-A', ORG_A, HubType.PHYSICAL_HUB, 'sock-2');
+      gateway.handleDisconnect(
+        asHubSocket(makeSocket('sock-viejo-sin-registro')),
+      );
+      const reconnected = gateway.getConnectionState('hub-A');
+
+      expect(reconnected.connected).toBe(true);
+      // Tras caerse de nuevo, la fecha es la de la NUEVA caída, no la anterior.
+      const firstDrop = Date.now();
+      gateway.disconnectHub('hub-A', 'prueba');
+      expect(
+        gateway.getConnectionState('hub-A').since?.getTime(),
+      ).toBeGreaterThanOrEqual(firstDrop);
+    });
+
+    it('un corte decidido por el servidor (rotar secret) también deja la fecha de caída', async () => {
+      await connectHub('hub-A', ORG_A);
+
+      gateway.disconnectHub('hub-A', 'secret rotado');
+
+      const state = gateway.getConnectionState('hub-A');
+      expect(state.connected).toBe(false);
+      expect(state.since).toBeInstanceOf(Date);
+    });
+
+    it('expone solo { connected, since }: nada de telemetría ni de red', async () => {
+      await connectHub('hub-A', ORG_A);
+
+      expect(Object.keys(gateway.getConnectionState('hub-A')).sort()).toEqual([
+        'connected',
+        'since',
+      ]);
     });
   });
 });

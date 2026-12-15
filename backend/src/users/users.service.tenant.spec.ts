@@ -10,7 +10,15 @@ import type { AuthService as BetterAuthService } from '@thallesp/nestjs-better-a
 import { QueryFailedError, type FindOperator, type Repository } from 'typeorm';
 import { ValidationPipe } from '@nestjs/common';
 import { UpdateUserDto } from './dto/update-user.dto';
+import type {
+  NotificationsService,
+  NotifyInput,
+} from '../notifications/notifications.service';
 import { UsersService } from './users.service';
+import { currentVerificationPurpose } from '../auth/verification-email-context';
+import { OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE } from '../auth/email-change.constants';
+import type { MailService } from '../mail/mail.service';
+import { MediaService } from '../storage/media.service';
 import {
   addSessionEndedListener,
   notifySessionDeleted,
@@ -114,11 +122,20 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
     isActiveMember: jest.Mock<Promise<boolean>, [string, string]>;
   };
   let requestPasswordReset: jest.Mock;
+  let sendVerificationEmail: jest.Mock;
+  /** Avisos por correo (MailService): nunca lanzan; se llaman DESPUÉS de confirmar la operación. */
+  let mail: {
+    accountDisabled: jest.Mock;
+    accountEnabled: jest.Mock;
+    emailChangedPrevious: jest.Mock;
+    emailChangeConfirmation: jest.Mock;
+  };
   /** Cierre de sesiones server-side de better-auth (corrección P5, cyber B2). */
   let deleteUserSessions: jest.Mock<Promise<void>, [string]>;
   let authContext: Promise<unknown>;
   let managerQuery: jest.Mock;
   let service: UsersService;
+  let notify: jest.Mock<Promise<unknown[]>, [NotifyInput]>;
   /** Pertenencia simulada: userId -> condominio. */
   let memberships: Record<string, string>;
 
@@ -128,11 +145,27 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
   }
 
   beforeEach(() => {
+    notify = jest.fn<Promise<unknown[]>, [NotifyInput]>().mockResolvedValue([]);
     memberships = {};
     managerQuery = jest.fn().mockResolvedValue([]);
     userRepository = Object.assign(createMockRepository<User>(), {
       restore: jest.fn().mockResolvedValue({ affected: 1 }),
-      manager: { query: managerQuery },
+      manager: {
+        query: managerQuery,
+        // Baja y limpieza del titular van en una transacción (con su propio `query`).
+        transaction: jest.fn(
+          (
+            work: (manager: {
+              query: jest.Mock;
+              getRepository: () => unknown;
+            }) => Promise<unknown>,
+          ) =>
+            work({
+              query: jest.fn().mockResolvedValue([]),
+              getRepository: () => userRepository,
+            }),
+        ),
+      },
     });
     userRepository.create.mockImplementation((data: Partial<User>) => ({
       ...data,
@@ -173,6 +206,13 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
         .mockResolvedValue(true),
     };
     requestPasswordReset = jest.fn().mockResolvedValue({ status: true });
+    sendVerificationEmail = jest.fn().mockResolvedValue({ status: true });
+    mail = {
+      accountDisabled: jest.fn().mockResolvedValue(undefined),
+      accountEnabled: jest.fn().mockResolvedValue(undefined),
+      emailChangedPrevious: jest.fn().mockResolvedValue(undefined),
+      emailChangeConfirmation: jest.fn().mockResolvedValue(undefined),
+    };
     deleteUserSessions = jest
       .fn<Promise<void>, [string]>()
       .mockResolvedValue(undefined);
@@ -184,12 +224,17 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       familyRepository as unknown as Repository<Family>,
       { get: jest.fn() } as unknown as ConfigService,
       {
-        api: { requestPasswordReset },
+        api: { requestPasswordReset, sendVerificationEmail },
         get instance() {
           return { $context: authContext };
         },
       } as unknown as BetterAuthService,
       membership as unknown as OrganizationMembershipService,
+      {
+        deleteImage: jest.fn().mockResolvedValue(true),
+      } as unknown as MediaService,
+      { notify } as unknown as NotificationsService,
+      mail as unknown as MailService,
     );
   });
 
@@ -451,6 +496,194 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
     });
   });
 
+  describe('findOneInActorScope (lectura del valor anterior de la auditoría)', () => {
+    it('admin de A no lee un usuario de B -> 404, sin cargarlo (no se lee otro condominio antes de autorizar)', async () => {
+      existingUser('user-b', ORG_B);
+
+      await expect(
+        service.findOneInActorScope('user-b', ADMIN_A),
+      ).rejects.toThrow(NotFoundException);
+      await expect(
+        service.findOneInActorScope('user-b', ADMIN_A, {
+          includeDisabled: true,
+        }),
+      ).rejects.toThrow(NotFoundException);
+      expect(userRepository.findOne).not.toHaveBeenCalled();
+    });
+
+    it('admin de A lee un usuario de A tal como está (sin proyección)', async () => {
+      const user = existingUser('user-a', ORG_A);
+
+      await expect(
+        service.findOneInActorScope('user-a', ADMIN_A),
+      ).resolves.toBe(user);
+    });
+
+    it('includeDisabled lee también la cuenta deshabilitada, acotada al condominio', async () => {
+      const user = existingUser('user-a', ORG_A);
+      userRepository.findOne.mockResolvedValue(user);
+
+      await expect(
+        service.findOneInActorScope('user-a', ADMIN_A, {
+          includeDisabled: true,
+        }),
+      ).resolves.toBe(user);
+      expect(userRepository.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({ withDeleted: true }),
+      );
+    });
+
+    it('includeDisabled sobre una cuenta que no existe -> 404', async () => {
+      userRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.findOneInActorScope('user-a', SUPER_ADMIN, {
+          includeDisabled: true,
+        }),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('sin condominium.view-all: solo a sí mismo', async () => {
+      existingUser('user-a', ORG_A);
+      const reader = adminOf(ORG_A, {
+        permissionNames: new Set(['users.read']),
+      });
+
+      await expect(
+        service.findOneInActorScope('user-a', reader),
+      ).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  describe('findProfilePictureKeyForActor (GET /users/:id/profile-picture)', () => {
+    const KEY = `users/${'a'.repeat(8)}-aaaa-aaaa-aaaa-${'a'.repeat(12)}/profile/x.jpg`;
+
+    function withKey(
+      id: string,
+      organizationId: string | null,
+      key: string | null,
+    ) {
+      const user = existingUser(id, organizationId);
+      user.profilePictureKey = key;
+      return user;
+    }
+
+    it('admin del mismo condominio obtiene la clave', async () => {
+      withKey('user-a', ORG_A, KEY);
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', ADMIN_A),
+      ).resolves.toBe(KEY);
+    });
+
+    it('el propio usuario sin view-all obtiene su clave', async () => {
+      withKey('user-a', ORG_A, KEY);
+      const self = adminOf(ORG_A, {
+        userId: 'user-a',
+        permissionNames: new Set(),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', self),
+      ).resolves.toBe(KEY);
+    });
+
+    it('usuario de OTRO condominio -> 404 sin consultar la clave', async () => {
+      withKey('user-b', ORG_B, KEY);
+      await expect(
+        service.findProfilePictureKeyForActor('user-b', ADMIN_A),
+      ).rejects.toThrow(NotFoundException);
+      expect(userRepository.findOne).not.toHaveBeenCalled();
+    });
+
+    it('sin view-all, la foto de otro -> 404', async () => {
+      withKey('user-a', ORG_A, KEY);
+      const reader = adminOf(ORG_A, {
+        permissionNames: new Set(['users.read']),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', reader),
+      ).rejects.toThrow(NotFoundException);
+    });
+
+    it('con view-all pero SIN users.read, la foto de otro -> 404 (la propia sí)', async () => {
+      withKey('user-a', ORG_A, KEY);
+      const viewer = adminOf(ORG_A, {
+        permissionNames: new Set(['condominium.view-all']),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', viewer),
+      ).rejects.toThrow(NotFoundException);
+      expect(userRepository.findOne).not.toHaveBeenCalled();
+
+      const self = adminOf(ORG_A, {
+        userId: 'user-a',
+        permissionNames: new Set(['condominium.view-all']),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', self),
+      ).resolves.toBe(KEY);
+    });
+
+    it('con view-all y users.read, la foto de otro sí', async () => {
+      withKey('user-a', ORG_A, KEY);
+      const viewer = adminOf(ORG_A, {
+        permissionNames: new Set(['condominium.view-all', 'users.read']),
+      });
+      await expect(
+        service.findProfilePictureKeyForActor('user-a', viewer),
+      ).resolves.toBe(KEY);
+    });
+
+    it('sin foto en R2 (clave null) -> 404 con el mismo mensaje que un ajeno', async () => {
+      withKey('user-a', ORG_A, null);
+      const noPhoto = await service
+        .findProfilePictureKeyForActor('user-a', ADMIN_A)
+        .catch((e: NotFoundException) => e);
+      withKey('user-b', ORG_B, KEY);
+      const foreign = await service
+        .findProfilePictureKeyForActor('user-b', ADMIN_A)
+        .catch((e: NotFoundException) => e);
+      expect(noPhoto).toBeInstanceOf(NotFoundException);
+      expect((noPhoto as Error).message.replace('user-a', 'X')).toBe(
+        (foreign as Error).message.replace('user-b', 'X'),
+      );
+    });
+
+    it('super-admin ve cualquiera', async () => {
+      withKey('user-b', ORG_B, KEY);
+      await expect(
+        service.findProfilePictureKeyForActor('user-b', SUPER_ADMIN),
+      ).resolves.toBe(KEY);
+    });
+  });
+
+  describe('User.toJSON (sin clave ni URL de la foto)', () => {
+    it('serializa hasProfilePicture y nunca profilePictureKey/profilePicture/image', () => {
+      const { User: UserEntity } = jest.requireActual<
+        typeof import('./entities/user.entity')
+      >('./entities/user.entity');
+      const user = Object.assign(new UserEntity(), {
+        id: 'u1',
+        name: 'Ana',
+        profilePictureKey: 'users/x/profile/y.jpg',
+        profilePicture: 'https://res.cloudinary.com/x/y.jpg',
+        image: 'https://img.example/z.jpg',
+      });
+      const json = JSON.parse(JSON.stringify(user)) as Record<string, unknown>;
+      expect(json.hasProfilePicture).toBe(true);
+      expect(json).not.toHaveProperty('profilePictureKey');
+      expect(json).not.toHaveProperty('profilePicture');
+      expect(json).not.toHaveProperty('image');
+      expect(JSON.stringify(user)).not.toMatch(
+        /cloudinary|profile\/y\.jpg|img\.example/,
+      );
+      (user as User).profilePictureKey = null;
+      expect(
+        (JSON.parse(JSON.stringify(user)) as Record<string, unknown>)
+          .hasProfilePicture,
+      ).toBe(false);
+    });
+  });
+
   describe('updateForActor (PATCH /users/:id)', () => {
     it('admin de A no edita un usuario de B -> 404 sin guardar', async () => {
       existingUser('user-b', ORG_B);
@@ -540,6 +773,94 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       );
       expect(userRepository.save).toHaveBeenCalled();
     });
+
+    describe('aviso de cambios de cuenta (account.changed)', () => {
+      it('cambio de rol de OTRA persona: le avisa a ella, en su condominio y sin avisar al autor', async () => {
+        existingUser('user-a', ORG_A, []);
+
+        await service.updateForActor(
+          'user-a',
+          { roleIds: [RESIDENT_ROLE.id] },
+          ADMIN_A,
+        );
+
+        expect(notify).toHaveBeenCalledTimes(1);
+        const [input] = notify.mock.calls[0];
+        expect(input.eventKey).toBe('account.changed');
+        expect(input.recipients).toEqual({
+          organizationId: ORG_A,
+          userIds: ['user-a'],
+          excludeUserIds: [ADMIN_A.userId],
+        });
+        expect(input.message).toContain(RESIDENT_ROLE.name);
+      });
+
+      it('cambio de familia de OTRA persona: avisa la familia nueva', async () => {
+        existingUser('user-a', ORG_A);
+        familyRepository.findOne.mockResolvedValue({
+          id: 'family-a',
+          name: 'Pérez',
+          organizationId: ORG_A,
+        });
+
+        await service.updateForActor(
+          'user-a',
+          { familyId: 'family-a' },
+          ADMIN_A,
+        );
+
+        expect(notify).toHaveBeenCalledTimes(1);
+        expect(notify.mock.calls[0][0].message).toContain('Pérez');
+      });
+
+      it('si la persona se cambia algo a sí misma no se le avisa', async () => {
+        existingUser('admin-a', ORG_A, [RESIDENT_ROLE]);
+
+        await service.updateForActor(
+          'admin-a',
+          { name: 'Otro nombre', roleIds: [RESIDENT_ROLE.id] },
+          ADMIN_A,
+        );
+
+        expect(notify).not.toHaveBeenCalled();
+      });
+
+      it('editar solo el nombre de otra persona no avisa nada', async () => {
+        existingUser('user-a', ORG_A);
+
+        await service.updateForActor('user-a', { name: 'Nuevo' }, ADMIN_A);
+
+        expect(notify).not.toHaveBeenCalled();
+      });
+
+      it('un fallo del aviso no rompe la edición ya guardada', async () => {
+        existingUser('user-a', ORG_A, []);
+        notify.mockRejectedValue(new Error('cae el aviso'));
+
+        await expect(
+          service.updateForActor(
+            'user-a',
+            { roleIds: [RESIDENT_ROLE.id] },
+            ADMIN_A,
+          ),
+        ).resolves.toBeDefined();
+        expect(userRepository.save).toHaveBeenCalled();
+      });
+
+      it('habilitar la cuenta de otra persona le avisa; no se avisa al deshabilitar (no podría leerlo)', async () => {
+        const disabled = existingUser('user-a', ORG_A);
+        disabled.deletedAt = new Date();
+
+        await service.enableForActor('user-a', ADMIN_A);
+        expect(notify).toHaveBeenCalledTimes(1);
+        expect(notify.mock.calls[0][0].recipients.userIds).toEqual(['user-a']);
+
+        notify.mockClear();
+        existingUser('user-a', ORG_A);
+        await service.disableForActor('user-a', ADMIN_A);
+        expect(notify).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe('removeForActor / disableForActor / enableForActor', () => {
@@ -580,7 +901,8 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       expect(userRepository.delete).not.toHaveBeenCalled();
 
       await service.removeForActor('root-member', SUPER_ADMIN);
-      expect(userRepository.delete).toHaveBeenCalledWith('root-member');
+      expect(userRepository.softDelete).toHaveBeenCalledWith('root-member');
+      expect(userRepository.delete).not.toHaveBeenCalled();
     });
 
     it('admin de A borra y deshabilita usuarios de A', async () => {
@@ -589,8 +911,134 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       await service.disableForActor('user-a', ADMIN_A);
       await service.removeForActor('user-a', ADMIN_A);
 
+      expect(userRepository.softDelete).toHaveBeenCalledTimes(2);
       expect(userRepository.softDelete).toHaveBeenCalledWith('user-a');
-      expect(userRepository.delete).toHaveBeenCalledWith('user-a');
+      // DELETE ya no borra la fila: es la misma baja lógica que disable.
+      expect(userRepository.delete).not.toHaveBeenCalled();
+    });
+
+    it('la baja guarda quién deshabilitó; habilitar lo limpia', async () => {
+      existingUser('user-a', ORG_A);
+      await service.removeForActor('user-a', ADMIN_A);
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'user-a' },
+        { deletedById: ADMIN_A.userId },
+      );
+
+      const disabled = existingUser('user-b', ORG_A);
+      disabled.deletedAt = new Date();
+      await service.enableForActor('user-b', ADMIN_A);
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'user-b' },
+        { deletedById: null },
+      );
+    });
+
+    describe('avisos por correo (deshabilitar / habilitar)', () => {
+      /** La cuenta alguna vez se activó (activatedAt, correo confirmado o contraseña). */
+      const accountIsActivated = (activated: boolean): void => {
+        managerQuery.mockImplementation((sql: string) =>
+          Promise.resolve(sql.includes('"activated"') ? [{ activated }] : []),
+        );
+      };
+
+      it('deshabilitar avisa a la dirección de la cuenta DESPUÉS de la baja, sin motivo', async () => {
+        existingUser('user-a', ORG_A);
+        accountIsActivated(true);
+
+        await service.disableForActor('user-a', ADMIN_A);
+
+        expect(mail.accountDisabled).toHaveBeenCalledTimes(1);
+        expect(mail.accountDisabled).toHaveBeenCalledWith({
+          email: 'user-a@x.cl',
+          name: 'user-a',
+        });
+        expect(
+          userRepository.softDelete.mock.invocationCallOrder[0],
+        ).toBeLessThan(mail.accountDisabled.mock.invocationCallOrder[0]);
+      });
+
+      it('una cuenta que nunca se activó (invitación pendiente) NO recibe "tu cuenta fue deshabilitada"', async () => {
+        existingUser('user-a', ORG_A);
+        accountIsActivated(false);
+
+        await service.disableForActor('user-a', ADMIN_A);
+
+        expect(userRepository.softDelete).toHaveBeenCalledWith('user-a');
+        expect(mail.accountDisabled).not.toHaveBeenCalled();
+      });
+
+      it('si no se puede saber si la cuenta se activó, la baja igual se completa y no se avisa', async () => {
+        existingUser('user-a', ORG_A);
+        managerQuery.mockImplementation((sql: string) =>
+          sql.includes('"activated"')
+            ? Promise.reject(new Error('db down'))
+            : Promise.resolve([]),
+        );
+
+        await expect(
+          service.disableForActor('user-a', ADMIN_A),
+        ).resolves.toEqual(expect.objectContaining({ affected: 1 }));
+
+        expect(mail.accountDisabled).not.toHaveBeenCalled();
+      });
+
+      it('si la baja falla (usuario fuera del alcance o transacción caída) no se envía nada', async () => {
+        accountIsActivated(true);
+        existingUser('user-b', ORG_B);
+        await expect(
+          service.disableForActor('user-b', ADMIN_A),
+        ).rejects.toThrow(NotFoundException);
+
+        existingUser('user-a', ORG_A);
+        userRepository.softDelete.mockRejectedValueOnce(new Error('db down'));
+        await expect(
+          service.disableForActor('user-a', ADMIN_A),
+        ).rejects.toThrow(InternalServerErrorException);
+
+        expect(mail.accountDisabled).not.toHaveBeenCalled();
+      });
+
+      it('habilitar avisa a la dirección de la cuenta DESPUÉS de restaurarla', async () => {
+        const disabled = existingUser('user-a', ORG_A);
+        disabled.deletedAt = new Date();
+        accountIsActivated(true);
+
+        await service.enableForActor('user-a', ADMIN_A);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(mail.accountEnabled).toHaveBeenCalledWith({
+          email: 'user-a@x.cl',
+          name: 'user-a',
+        });
+        expect(userRepository.restore.mock.invocationCallOrder[0]).toBeLessThan(
+          mail.accountEnabled.mock.invocationCallOrder[0],
+        );
+      });
+
+      it('habilitar una cuenta que nunca se activó NO manda "habilitada de nuevo"', async () => {
+        const disabled = existingUser('user-a', ORG_A);
+        disabled.deletedAt = new Date();
+        accountIsActivated(false);
+
+        await service.enableForActor('user-a', ADMIN_A);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(userRepository.restore).toHaveBeenCalledWith('user-a');
+        expect(mail.accountEnabled).not.toHaveBeenCalled();
+      });
+
+      it('si habilitar falla (ya estaba habilitada), no se envía nada', async () => {
+        existingUser('user-a', ORG_A);
+        accountIsActivated(true);
+
+        await expect(
+          service.enableForActor('user-a', ADMIN_A),
+        ).rejects.toThrow();
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(mail.accountEnabled).not.toHaveBeenCalled();
+      });
     });
 
     it('enable: usuario de B -> 404; usuario de A deshabilitado -> se habilita', async () => {
@@ -677,6 +1125,55 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       );
     });
 
+    it('deshabilitar borra los enlaces de restablecimiento/activación pendientes de la cuenta', async () => {
+      existingUser('user-a', ORG_A);
+
+      await service.disableForActor('user-a', ADMIN_A);
+
+      const call = managerQuery.mock.calls.find(([sql]: [string]) =>
+        sql.includes('DELETE FROM "verification"'),
+      ) as [string, string[]];
+      expect(call[0]).toContain(`"identifier" LIKE 'reset-password:%'`);
+      expect(call[1]).toEqual(['user-a']);
+      // Después del soft-delete.
+      const deleteIndex = managerQuery.mock.calls.findIndex(([sql]: [string]) =>
+        sql.includes('DELETE FROM "verification"'),
+      );
+      expect(
+        userRepository.softDelete.mock.invocationCallOrder[0],
+      ).toBeLessThan(managerQuery.mock.invocationCallOrder[deleteIndex]);
+    });
+
+    it('los enlaces se borran aunque no se puedan cerrar las sesiones; y un fallo del borrado no tumba la baja', async () => {
+      existingUser('user-a', ORG_A);
+      deleteUserSessions.mockRejectedValue(new Error('adapter down'));
+      managerQuery.mockImplementation((sql: string) =>
+        sql.includes('"verification"')
+          ? Promise.reject(new Error('db down'))
+          : Promise.resolve([]),
+      );
+
+      await expect(service.disableForActor('user-a', ADMIN_A)).resolves.toEqual(
+        expect.objectContaining({ affected: 1 }),
+      );
+
+      deleteUserSessions.mockRejectedValue(new Error('adapter down'));
+      managerQuery.mockReset();
+      managerQuery.mockImplementation((sql: string) =>
+        sql.includes('"session"')
+          ? Promise.reject(new Error('db down'))
+          : Promise.resolve([]),
+      );
+      await expect(service.disableForActor('user-a', ADMIN_A)).rejects.toThrow(
+        InternalServerErrorException,
+      );
+      expect(
+        managerQuery.mock.calls.some(([sql]: [string]) =>
+          sql.includes('DELETE FROM "verification"'),
+        ),
+      ).toBe(true);
+    });
+
     it('sin better-auth disponible: cierra las sesiones con SQL (sin hook; cae en la revalidación del socket)', async () => {
       existingUser('user-a', ORG_A);
       deleteUserSessions.mockRejectedValue(new Error('adapter down'));
@@ -707,6 +1204,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       const before = login('user-a');
       // El cierre al deshabilitar falla por completo: la sesión queda en la BD.
       deleteUserSessions.mockRejectedValueOnce(new Error('adapter down'));
+      managerQuery.mockImplementationOnce(() => Promise.resolve([]));
       managerQuery.mockRejectedValueOnce(new Error('db down'));
       await expect(service.disableForActor('user-a', ADMIN_A)).rejects.toThrow(
         InternalServerErrorException,
@@ -740,7 +1238,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       expect(userRepository.restore).not.toHaveBeenCalled();
     });
 
-    it('DELETE /users/:id: cierra las sesiones (revoked al gateway) ANTES de borrar', async () => {
+    it('DELETE /users/:id: da de baja (soft delete) y cierra las sesiones (revoked al gateway)', async () => {
       existingUser('user-a', ORG_A);
       const session = login('user-a');
 
@@ -750,9 +1248,10 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       expect(ended).toEqual([
         { sessionId: session, userId: 'user-a', reason: 'revoked' },
       ]);
-      expect(deleteUserSessions.mock.invocationCallOrder[0]).toBeLessThan(
-        userRepository.delete.mock.invocationCallOrder[0],
-      );
+      expect(
+        userRepository.softDelete.mock.invocationCallOrder[0],
+      ).toBeLessThan(deleteUserSessions.mock.invocationCallOrder[0]);
+      expect(userRepository.delete).not.toHaveBeenCalled();
     });
 
     it('DELETE de alguien fuera del alcance no toca sus sesiones', async () => {
@@ -865,28 +1364,13 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
     });
   });
 
-  it('P5.C: DELETE de un usuario con registros asociados (FK) -> 409 que sugiere deshabilitarlo, no 500', async () => {
+  it('DELETE de un usuario con registros asociados ya no es un 409: nunca borra la fila (la baja es lógica)', async () => {
     existingUser('user-a', ORG_A);
-    userRepository.delete.mockRejectedValueOnce(
-      new QueryFailedError(
-        'DELETE FROM "user"',
-        [],
-        Object.assign(new Error('fk'), { code: '23503' }),
-      ),
+
+    await expect(service.removeForActor('user-a', ADMIN_A)).resolves.toEqual(
+      expect.objectContaining({ affected: 1 }),
     );
-
-    const attempt = service.removeForActor('user-a', ADMIN_A);
-    await expect(attempt).rejects.toThrow(ConflictException);
-    await expect(attempt).rejects.toThrow(/Deshabilítalo/);
-  });
-
-  it('P5.C: otros errores del DELETE siguen siendo 500', async () => {
-    existingUser('user-a', ORG_A);
-    userRepository.delete.mockRejectedValueOnce(new Error('db down'));
-
-    await expect(service.removeForActor('user-a', ADMIN_A)).rejects.toThrow(
-      InternalServerErrorException,
-    );
+    expect(userRepository.delete).not.toHaveBeenCalled();
   });
 
   describe('corrección P5 (cyber B2): cambio de email de OTRO usuario', () => {
@@ -923,7 +1407,11 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
         }),
       );
       expect(deleteUserSessions).toHaveBeenCalledWith('user-a');
-      expect(managerQuery).not.toHaveBeenCalled();
+      // Las sesiones salieron por better-auth: ningún DELETE de session por SQL.
+      expect(managerQuery).not.toHaveBeenCalledWith(
+        'DELETE FROM "session" WHERE "userId" = $1',
+        expect.anything(),
+      );
     });
 
     it('si better-auth no está disponible, borra las filas de session', async () => {
@@ -957,21 +1445,162 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       ).rejects.toThrow(InternalServerErrorException);
     });
 
-    it('el mismo email (otra capitalización), otro campo o su propio email: no cierra sesiones', async () => {
+    it('el mismo email (otra capitalización), otro campo o el mismo email propio: no cierra sesiones', async () => {
       userWithEmail('user-a', 'antes@x.cl');
       await service.updateForActor('user-a', { email: 'ANTES@x.cl' }, ADMIN_A);
       await service.updateForActor('user-a', { name: 'Otro nombre' }, ADMIN_A);
       userWithEmail('admin-a', 'admin@x.cl');
-      await service.updateForActor(
-        'admin-a',
-        { email: 'nuevo-admin@x.cl' },
-        ADMIN_A,
-      );
+      await service.updateForActor('admin-a', { email: 'ADMIN@x.cl' }, ADMIN_A);
 
       expect(deleteUserSessions).not.toHaveBeenCalled();
       for (const [saved] of userRepository.save.mock.calls as Array<[User]>) {
         expect(saved.emailVerified).toBe(true);
       }
+    });
+
+    describe('avisos por correo del cambio de correo', () => {
+      const flush = (): Promise<void> =>
+        new Promise((resolve) => setImmediate(resolve));
+      const accountIsActivated = (activated: boolean): void => {
+        managerQuery.mockImplementation((sql: string) =>
+          Promise.resolve(sql.includes('"activated"') ? [{ activated }] : []),
+        );
+      };
+
+      it('el super-admin cambia el correo de una cuenta en uso: aviso al anterior (confirmado) y confirmación a la nueva con el texto de la administración', async () => {
+        userWithEmail('user-a', 'antes@x.cl');
+        accountIsActivated(true);
+        let purpose: string | undefined;
+        sendVerificationEmail.mockImplementation(() => {
+          purpose = currentVerificationPurpose();
+          return Promise.resolve({ status: true });
+        });
+
+        await service.updateForActor(
+          'user-a',
+          { email: 'despues@x.cl' },
+          SUPER_ADMIN,
+        );
+        await flush();
+
+        expect(mail.emailChangedPrevious).toHaveBeenCalledWith({
+          userId: 'user-a',
+          previousEmail: 'antes@x.cl',
+          newEmail: 'despues@x.cl',
+          name: 'user-a',
+          previousWasConfirmed: true,
+        });
+        expect(sendVerificationEmail).toHaveBeenCalledWith({
+          body: {
+            email: 'despues@x.cl',
+            callbackURL: 'http://localhost:5173/auth/confirm-account',
+          },
+        });
+        expect(purpose).toBe('administration');
+        expect(requestPasswordReset).not.toHaveBeenCalled();
+        expect(mail.emailChangeConfirmation).not.toHaveBeenCalled();
+        expect(userRepository.save.mock.invocationCallOrder[0]).toBeLessThan(
+          mail.emailChangedPrevious.mock.invocationCallOrder[0],
+        );
+      });
+
+      it('cuenta PENDIENTE de activar: el cambio borró su enlace, así que se reenvía la ACTIVACIÓN a la dirección nueva (no la confirmación)', async () => {
+        const user = userWithEmail('user-a', 'antes@x.cl');
+        user.emailVerified = false;
+        accountIsActivated(false);
+
+        await service.updateForActor(
+          'user-a',
+          { email: 'despues@x.cl' },
+          SUPER_ADMIN,
+        );
+        await flush();
+
+        expect(requestPasswordReset).toHaveBeenCalledWith({
+          body: expect.objectContaining({ email: 'despues@x.cl' }) as unknown,
+        });
+        expect(sendVerificationEmail).not.toHaveBeenCalled();
+        // La dirección anterior nunca se confirmó ni la cuenta se activó.
+        expect(mail.emailChangedPrevious).toHaveBeenCalledWith(
+          expect.objectContaining({ previousWasConfirmed: false }),
+        );
+      });
+
+      it('un fallo al pedir el enlace de confirmación no hace fallar el cambio', async () => {
+        userWithEmail('user-a', 'antes@x.cl');
+        accountIsActivated(true);
+        sendVerificationEmail.mockRejectedValue(new Error('smtp caído'));
+
+        await expect(
+          service.updateForActor(
+            'user-a',
+            { email: 'despues@x.cl' },
+            SUPER_ADMIN,
+          ),
+        ).resolves.toBeDefined();
+        await flush();
+
+        expect(mail.emailChangedPrevious).toHaveBeenCalledTimes(1);
+      });
+
+      it('la propia persona NO cambia su correo por PATCH /users/:id: 400 que apunta a Mi perfil, sin guardar, sin correos ni sesiones cerradas', async () => {
+        const user = userWithEmail('admin-a', 'admin@x.cl');
+        accountIsActivated(true);
+
+        for (const actor of [ADMIN_A, { ...SUPER_ADMIN, userId: 'admin-a' }]) {
+          const attempt = service.updateForActor(
+            'admin-a',
+            { email: 'nuevo-admin@x.cl' },
+            actor,
+          );
+          await expect(attempt).rejects.toBeInstanceOf(BadRequestException);
+          await expect(attempt).rejects.toThrow(
+            OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE,
+          );
+        }
+        await flush();
+
+        expect(userRepository.save).not.toHaveBeenCalled();
+        expect(user.email).toBe('admin@x.cl');
+        expect(mail.emailChangedPrevious).not.toHaveBeenCalled();
+        expect(mail.emailChangeConfirmation).not.toHaveBeenCalled();
+        expect(sendVerificationEmail).not.toHaveBeenCalled();
+        expect(deleteUserSessions).not.toHaveBeenCalled();
+      });
+
+      it('cambiar el correo de OTRA cuenta borra su cambio de correo propio pendiente', async () => {
+        userWithEmail('user-a', 'antes@x.cl');
+        accountIsActivated(true);
+
+        await service.updateForActor(
+          'user-a',
+          { email: 'despues@x.cl' },
+          SUPER_ADMIN,
+        );
+
+        expect(managerQuery).toHaveBeenCalledWith(
+          'DELETE FROM "pending_email_changes" WHERE "userId" = $1',
+          ['user-a'],
+        );
+      });
+
+      it('mismo correo (otra capitalización), otro campo o un 403: no se envía nada', async () => {
+        userWithEmail('user-a', 'antes@x.cl');
+        await service.updateForActor(
+          'user-a',
+          { email: 'ANTES@x.cl' },
+          ADMIN_A,
+        );
+        await service.updateForActor('user-a', { name: 'Otro' }, ADMIN_A);
+        await expect(
+          service.updateForActor('user-a', { email: 'otro@x.cl' }, ADMIN_A),
+        ).rejects.toThrow(ForbiddenException);
+        await flush();
+
+        expect(mail.emailChangedPrevious).not.toHaveBeenCalled();
+        expect(mail.emailChangeConfirmation).not.toHaveBeenCalled();
+        expect(sendVerificationEmail).not.toHaveBeenCalled();
+      });
     });
 
     it('UpdateUserDto ya no acepta emailVerified (400 con forbidNonWhitelisted)', async () => {
@@ -1190,7 +1819,7 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
 
         expect(userRepository.save).toHaveBeenCalled();
         expect(userRepository.softDelete).toHaveBeenCalledWith('target');
-        expect(userRepository.delete).toHaveBeenCalledWith('target');
+        expect(userRepository.delete).not.toHaveBeenCalled();
       },
     );
 
@@ -1228,6 +1857,125 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
     });
   });
 
+  describe('cambio de correo propio pendiente (pending_email_changes)', () => {
+    const DELETE_PENDING =
+      'DELETE FROM "pending_email_changes" WHERE "userId" = $1';
+
+    it('deshabilitar la cuenta borra su cambio de correo pendiente, aunque no se puedan cerrar las sesiones', async () => {
+      existingUser('user-a', ORG_A);
+      deleteUserSessions.mockRejectedValue(new Error('adapter down'));
+
+      await service.disableForActor('user-a', ADMIN_A);
+
+      expect(managerQuery).toHaveBeenCalledWith(DELETE_PENDING, ['user-a']);
+    });
+
+    it('clearPendingEmailChange no lanza si la base falla (la operación de quien llama ya está hecha)', async () => {
+      managerQuery.mockRejectedValue(new Error('db down'));
+
+      await expect(
+        service.clearPendingEmailChange('user-a'),
+      ).resolves.toBeUndefined();
+    });
+
+    describe('findPendingEmailChange', () => {
+      it('devuelve la dirección nueva y el vencimiento, y solo consulta los vigentes', async () => {
+        const expiresAt = new Date('2026-12-13T13:00:00.000Z');
+        managerQuery.mockResolvedValue([{ newEmail: 'n@x.cl', expiresAt }]);
+
+        await expect(service.findPendingEmailChange('user-a')).resolves.toEqual(
+          { newEmail: 'n@x.cl', expiresAt },
+        );
+
+        const [sql, params] = managerQuery.mock.calls[0] as [string, string[]];
+        expect(sql).toContain('"expiresAt" > now()');
+        expect(params).toEqual(['user-a']);
+      });
+
+      it('sin cambio pendiente (o vencido) devuelve null', async () => {
+        managerQuery.mockResolvedValue([]);
+
+        await expect(
+          service.findPendingEmailChange('user-a'),
+        ).resolves.toBeNull();
+      });
+
+      it('si la base falla devuelve null: GET /auth/user no se cae por esto', async () => {
+        managerQuery.mockRejectedValue(new Error('db down'));
+
+        await expect(
+          service.findPendingEmailChange('user-a'),
+        ).resolves.toBeNull();
+      });
+    });
+
+    describe('revokeSessionsExcept (cerrar las demás sesiones al confirmar)', () => {
+      const FAILURE = 'no se pudieron cerrar';
+      let listSessions: jest.Mock;
+      let deleteSessions: jest.Mock;
+
+      beforeEach(() => {
+        listSessions = jest
+          .fn()
+          .mockResolvedValue([
+            { token: 'tok-actual' },
+            { token: 'tok-laptop' },
+            { token: 'tok-celular' },
+          ]);
+        deleteSessions = jest.fn().mockResolvedValue(undefined);
+        authContext = Promise.resolve({
+          internalAdapter: { deleteUserSessions, listSessions, deleteSessions },
+        });
+      });
+
+      it('sin sesión que conservar cierra TODAS (API de better-auth)', async () => {
+        await service.revokeSessionsExcept('user-a', null, FAILURE);
+
+        expect(deleteUserSessions).toHaveBeenCalledWith('user-a');
+        expect(deleteSessions).not.toHaveBeenCalled();
+      });
+
+      it('con una sesión que conservar cierra todas las demás y NUNCA la conservada', async () => {
+        await service.revokeSessionsExcept('user-a', 'tok-actual', FAILURE);
+
+        expect(listSessions).toHaveBeenCalledWith('user-a');
+        expect(deleteSessions).toHaveBeenCalledWith([
+          'tok-laptop',
+          'tok-celular',
+        ]);
+        expect(deleteUserSessions).not.toHaveBeenCalled();
+      });
+
+      it('si la sesión conservada es la única, no borra nada', async () => {
+        listSessions.mockResolvedValue([{ token: 'tok-actual' }]);
+
+        await service.revokeSessionsExcept('user-a', 'tok-actual', FAILURE);
+
+        expect(deleteSessions).not.toHaveBeenCalled();
+      });
+
+      it('si better-auth falla, borra de la tabla session todas menos la conservada', async () => {
+        listSessions.mockRejectedValue(new Error('adapter down'));
+
+        await service.revokeSessionsExcept('user-a', 'tok-actual', FAILURE);
+
+        expect(managerQuery).toHaveBeenCalledWith(
+          'DELETE FROM "session" WHERE "userId" = $1 AND "token" <> $2',
+          ['user-a', 'tok-actual'],
+        );
+      });
+
+      it('si ninguna vía funciona: 500 con el mensaje indicado', async () => {
+        listSessions.mockRejectedValue(new Error('adapter down'));
+        managerQuery.mockRejectedValue(new Error('db down'));
+
+        await expect(
+          service.revokeSessionsExcept('user-a', 'tok-actual', FAILURE),
+        ).rejects.toThrow(FAILURE);
+      });
+    });
+  });
+
   it('isActiveMemberOfOrganization delega en las membresías', async () => {
     membership.isActiveMember.mockResolvedValue(false);
 
@@ -1235,5 +1983,72 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       service.isActiveMemberOfOrganization('user-a', ORG_A),
     ).resolves.toBe(false);
     expect(membership.isActiveMember).toHaveBeenCalledWith('user-a', ORG_A);
+  });
+
+  describe('identidad con el UUID de la URL en mayúsculas (Postgres lo resuelve igual)', () => {
+    /** UUID real con letras a-f: en mayúsculas difiere del de la sesión. */
+    const OWN_ID = 'abcdef12-3456-4789-abcd-ef0123456789';
+    const OWN_ID_UPPER = OWN_ID.toUpperCase();
+    const actorWithUuid = adminOf(ORG_A, { userId: OWN_ID });
+    const superWithUuid: TenantActor = { ...SUPER_ADMIN, userId: OWN_ID };
+
+    /** Como Postgres: el tipo uuid no distingue mayúsculas. */
+    function ownRow(roles: Role[] = [RESIDENT_ROLE]): User {
+      memberships[OWN_ID] = ORG_A;
+      memberships[OWN_ID_UPPER] = ORG_A; // la consulta real a Postgres tampoco distingue
+      const user = {
+        id: OWN_ID,
+        name: 'yo',
+        email: 'yo@x.cl',
+        emailVerified: true,
+        roles,
+      } as User;
+      userRepository.findOne.mockImplementation(
+        (options: { where: { id?: string } }) =>
+          Promise.resolve(
+            options.where.id?.toLowerCase() === OWN_ID ? user : null,
+          ),
+      );
+      return user;
+    }
+
+    it('el fixture sí cambia al subir a mayúsculas', () => {
+      expect(OWN_ID_UPPER).not.toBe(OWN_ID);
+    });
+
+    it('cambiar el PROPIO correo con el id en mayúsculas sigue siendo 400, incluso para el super-admin', async () => {
+      const user = ownRow();
+      for (const actor of [actorWithUuid, superWithUuid]) {
+        await expect(
+          service.updateForActor(OWN_ID_UPPER, { email: 'otro@x.cl' }, actor),
+        ).rejects.toThrow(OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE);
+      }
+      expect(user.email).toBe('yo@x.cl');
+      expect(userRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('cambiar sus PROPIOS roles con el id en mayúsculas sigue siendo 403 (self-role-change)', async () => {
+      ownRow([RESIDENT_ROLE]);
+
+      await expect(
+        service.updateForActor(OWN_ID_UPPER, { roleIds: [] }, actorWithUuid),
+      ).rejects.toThrow('No puedes cambiar tus propios roles');
+      expect(userRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('deshabilitar o borrar la PROPIA cuenta con el id en mayúsculas sigue siendo 403', async () => {
+      ownRow();
+
+      await expect(
+        service.disableForActor(OWN_ID_UPPER, actorWithUuid),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        service.removeForActor(OWN_ID_UPPER, superWithUuid),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        service.assertCanAnonymizeForActor(OWN_ID_UPPER, actorWithUuid),
+      ).rejects.toThrow(ForbiddenException);
+      expect(userRepository.softDelete).not.toHaveBeenCalled();
+    });
   });
 });

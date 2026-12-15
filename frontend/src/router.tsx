@@ -1,252 +1,94 @@
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+import { BrowserRouter, Navigate, Routes, Route } from "react-router-dom";
 import LoginView from "@/views/auth/LoginView";
 import ForgotPasswordView from "@/views/auth/ForgotPasswordView";
 import ConfirmAccountView from "@/views/auth/ConfirmAccountView";
 import NewPasswordView from "@/views/auth/NewPasswordView";
+import ConfirmEmailChangeView from "@/views/auth/ConfirmEmailChangeView";
 import { AuthLayout } from "@/layouts/AuthLayout";
 import RequestCodeView from "./views/auth/RequestCodeView";
 import { ProtectedRoute } from "@/components/auth/ProtectedRoute";
-import { Protected } from "@/components/auth/Protected";
 import { ForbiddenView } from "@/views/errors/ForbiddenView";
 import { NotFoundView } from "@/views/errors/NotFoundView";
-import TraceabilityView from "./views/TraceabilityView";
-import TraceabilityDetailView from "./views/TraceabilityDetailView";
-import AnomalyDetailView from "./views/AnomalyDetailView";
+import { TraceabilityView } from "./views/TraceabilityView";
 import { StackedLayout } from "./layouts/StackedLayout";
-import { Avatar } from "@/components/ui/Avatar";
-import {
-  Dropdown,
-  DropdownButton,
-  DropdownDivider,
-  DropdownItem,
-  DropdownLabel,
-  DropdownMenu,
-} from "@/components/ui/Dropdown";
-import {
-  ArrowRightStartOnRectangleIcon,
-  Cog8ToothIcon,
-  ShieldCheckIcon,
-  UserIcon,
-  LightBulbIcon,
-} from "@heroicons/react/16/solid";
-import { useNavigate } from 'react-router-dom'
-import { toast } from 'react-toastify'
-import { useAuth } from './hooks/useAuth'
-import { NotificationBell } from './components/NotificationBell'
+import { AppUpdateNotice } from './components/AppUpdateNotice'
 import { GlobalApprovalDialogs } from './components/GlobalApprovalDialogs'
 import { RealtimeConnection } from './components/RealtimeConnection'
-
-function UserAvatar() {
-  const { data: user } = useAuth()
-  
-  if (!user) {
-    return <Avatar src="/profile-photo.jpg" />
-  }
-  
-  if (user.profilePicture) {
-    return <Avatar src={user.profilePicture} alt={user.name} />
-  }
-  
-  return (
-    <Avatar 
-      initials={user.name.charAt(0).toUpperCase()} 
-      alt={user.name}
-    />
-  )
-}
-
-function LogoutItem() {
-  const navigate = useNavigate()
-  const { logout } = useAuth()
-  const handle = async () => {
-    try {
-      await logout()
-    } catch {
-      // ignore
-    }
-    toast.success('Cerraste sesión correctamente')
-    navigate('/auth/login')
-  }
-  return (
-    <DropdownItem onClick={handle}>
-      <ArrowRightStartOnRectangleIcon />
-      <DropdownLabel>Cerrar sesión</DropdownLabel>
-    </DropdownItem>
-  )
-}
-import {
-  Navbar,
-  NavbarItem,
-  NavbarSection,
-  NavbarSpacer,
-} from "@/components/ui/Navbar";
-import {
-  Sidebar,
-  SidebarBody,
-  SidebarHeader,
-  SidebarItem,
-  SidebarSection,
-} from "@/components/ui/Sidebar";
-import DashboardView from "./views/DashboardView";
-import ResidentDashboardView from "./views/ResidentDashboardView";
-import SettingsView from "./views/SettingsView";
-import NotificationTestView from "./views/NotificationTestView";
-import FamiliesView from "./views/FamiliesView";
+import { DashboardView } from "./views/DashboardView";
+import { ResidentDashboardView } from "./views/ResidentDashboardView";
+import { SettingsView } from "./views/SettingsView";
+import { SETTINGS_ENTRY_PERMISSIONS } from "@/helpers/settingsAccess";
+import { NotificationTestView } from "./views/NotificationTestView";
+import { NotificationsView } from "./views/NotificationsView";
+import { FamiliesView } from "./views/FamiliesView";
+import { FamiliesRedirect } from "./views/FamiliesRedirect";
 import { VehiclesView } from "./views/VehiclesView";
 import { VisitsView } from "./views/VisitsView";
 import { QRScannerView } from "./views/QRScannerView";
 import { DigitalConciergeView } from "./views/DigitalConciergeView";
 import { UsersView } from "./views/UsersView";
+import { UsersRedirect } from "./views/UsersRedirect";
 import { RolesView } from "./views/RolesView";
-import { CreateRoleView } from "./views/CreateRoleView";
-import MetricsView from "./views/MetricsView";
-import { EditRoleView } from "./views/EditRoleView";
-import CamerasSettingsView from "./views/CamerasSettingsView";
-import AuditLogsView from "./views/AuditLogsView";
-import SystemLogsView from "./views/SystemLogsView";
-import ProfileView from "./views/ProfileView";
-import UnitsView from "./views/UnitsView";
+import { RoleCreateRedirect, RoleEditRedirect, RolesRedirect } from "./views/RolesRedirects";
+import { MetricsView } from "./views/MetricsView";
+import { FaceReviewView } from "./views/FaceReviewView";
+import { FACE_REVIEW_PATH, FACE_REVIEW_PERMISSION } from "@/helpers/faceReviewView";
+import { CamerasSettingsView } from "./views/CamerasSettingsView";
+import { AuditLogsView } from './views/AuditLogsView'
+import { SystemLogsView } from './views/SystemLogsView'
+import { ProfileView } from "./views/ProfileView";
+import { NotificationSettingsView } from "./views/NotificationSettingsView";
+import { NotificationDevicesView } from "./views/NotificationDevicesView";
+import { PwaRuntime } from "./components/pwa/PwaRuntime";
+import { UnitsView } from "./views/UnitsView";
 import CamerasView from "./views/CamerasView";
-import { PrivacyPolicyView } from "./views/PrivacyPolicyView";
-import ShareFeedbackView from "./views/ShareFeedbackView";
-import LandingPage from "./views/LandingPage";
-import { PRIVACY_POLICY_ROUTE } from "@/helpers/privacyPolicy";
+import { LegalDocumentRoute, LegalIndexRoute } from "./views/LegalRoutes";
+import { MoreView } from "./views/MoreView";
+import { LEGAL_DOCUMENT_ROUTES, LEGAL_INDEX_ROUTE, type LegalDocumentSlug } from "@/legal/legalVersions";
+import { HomeRedirect } from "@/components/auth/HomeRedirect";
+import { RedirectIfSignedIn } from "@/components/auth/RedirectIfSignedIn";
+import { OnboardingGate } from "@/components/auth/OnboardingGate";
+import { WelcomeView } from "./views/WelcomeView";
+import { PolicyUpdateView } from "./views/PolicyUpdateView";
+import { LOGIN_PATH, ONBOARDING_PATH, POLICY_UPDATE_PATH } from "@/helpers/homePath";
 
 export default function Router() {
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/" element={<LandingPage />} />
+        {/* Raíz (start_url de la app instalada): con sesión al Inicio, sin sesión al login. No hay landing. */}
+        <Route path="/" element={<HomeRedirect />} />
+        {/* Enlaces y marcadores antiguos al login. */}
+        <Route path="/login" element={<Navigate to={LOGIN_PATH} replace />} />
 
         {/*
-          Política de privacidad: PÚBLICA (art. 14 ter, Ley 21.719). Va fuera
-          de StackedLayout, que redirige al login sin sesión.
+          Política de privacidad, términos y demás documentos legales: PÚBLICOS (art. 14 ter, Ley 21.719). Van
+          fuera de StackedLayout, que redirige al login sin sesión. La política conserva /privacy-policy.
         */}
-        <Route path={PRIVACY_POLICY_ROUTE} element={<PrivacyPolicyView />} />
+        <Route path={LEGAL_INDEX_ROUTE} element={<LegalIndexRoute />} />
+        {(Object.entries(LEGAL_DOCUMENT_ROUTES) as [LegalDocumentSlug, string][]).map(([slug, path]) => (
+          <Route key={slug} path={path} element={<LegalDocumentRoute slug={slug} />} />
+        ))}
+
+        {/*
+          Configuración guiada del residente: pantalla propia, sin el shell de navegación (que invita a
+          salirse a medias). `WelcomeView` exige sesión y redirige a quien ya la terminó.
+        */}
+        <Route path={ONBOARDING_PATH} element={<WelcomeView />} />
+
+        {/*
+          "La política cambió": pantalla propia, sin el shell. Exige sesión; la compuerta que manda aquí vive en
+          StackedLayout (PolicyAcceptanceGate), así que esta ruta no puede entrar en bucle consigo misma.
+        */}
+        <Route path={POLICY_UPDATE_PATH} element={<PolicyUpdateView />} />
         <Route
           element={
-            <StackedLayout
-              navbar={
-                <Navbar>
-                  <div className="max-lg:hidden px-4 py-2.5">
-                    <img 
-                      src="/logo-fondo-oscuro.png" 
-                      alt="Logo" 
-                      className="h-24 w-auto"
-                    />
-                  </div>
-                  <NavbarSection className="max-lg:hidden">
-                    <NavbarItem href="/">Inicio</NavbarItem>
-                  
-                    
-                    <Protected permission="vehicles.read">
-                      <NavbarItem href="/vehicles">Mis Vehículos</NavbarItem>
-                    </Protected>
-                    
-                    <Protected permission="visits.read">
-                      <NavbarItem href="/visits">Mis Visitas</NavbarItem>
-                    </Protected>
-                    
-                    <Protected permission="visits.validate-qr">
-                      <NavbarItem href="/qr-scanner">Escanear QR</NavbarItem>
-                    </Protected>
-                    
-                    <Protected anyPermission={['cameras.read', 'cameras.view-stream', 'streams.read']}>
-                      <NavbarItem href="/cameras">Cámaras</NavbarItem>
-                    </Protected>
-                    
-                    <Protected anyRole={['Administrador', 'Super Administrador']}>
-                      <NavbarItem href="/settings">Configuraciones</NavbarItem>
-                    </Protected>
-                  </NavbarSection>
-                  <NavbarSpacer />
-                  <NavbarSection>
-                    <NotificationBell />
-                    <Dropdown>
-                      <DropdownButton as={NavbarItem}>
-                        <UserAvatar />
-                      </DropdownButton>
-                      <DropdownMenu className="min-w-64" anchor="bottom end">
-                        <DropdownItem href="/my-profile">
-                          <UserIcon />
-                          <DropdownLabel>Mi perfil</DropdownLabel>
-                        </DropdownItem>
-                        <Protected anyRole={['Administrador', 'Super Administrador']}>
-                          <DropdownItem href="/settings">
-                            <Cog8ToothIcon />
-                            <DropdownLabel>Configuraciones</DropdownLabel>
-                          </DropdownItem>
-                        </Protected>
-                        <DropdownDivider />
-                        <DropdownItem href={PRIVACY_POLICY_ROUTE}>
-                          <ShieldCheckIcon />
-                          <DropdownLabel>Política de privacidad</DropdownLabel>
-                        </DropdownItem>
-                        <DropdownItem href="/share-feedback">
-                          <LightBulbIcon />
-                          <DropdownLabel>Enviar comentarios</DropdownLabel>
-                        </DropdownItem>
-                        <DropdownDivider />
-                        <LogoutItem />
-                      </DropdownMenu>
-                    </Dropdown>
-                  </NavbarSection>
-                </Navbar>
-              }
-              sidebar={
-                <Sidebar>
-                  <SidebarHeader>
-                    <div className="flex justify-center lg:justify-start">
-                      <SidebarItem href="/" className="lg:mb-2.5">
-                        <img 
-                          src="/logo-fondo-oscuro.png" 
-                          alt="Logo" 
-                          className="h-32 w-auto"
-                        />
-                      </SidebarItem>
-                    </div>
-                  </SidebarHeader>
-                  <SidebarBody>
-                    <SidebarSection>
-                      <SidebarItem href="/">Inicio</SidebarItem>
-                      
-                      <Protected permission="admin.dashboard">
-                        <SidebarItem href="/dashboard">Dashboard Admin</SidebarItem>
-                      </Protected>
-                      
-                      <Protected permission="admin.dashboard" anyRole={['Administrador', 'Super Administrador']}>
-                        <SidebarItem href="/metrics">Métricas</SidebarItem>
-                      </Protected>
-                      
-                      <Protected permission="vehicles.read">
-                        <SidebarItem href="/vehicles">Mis Vehículos</SidebarItem>
-                      </Protected>
-                      
-                      <Protected permission="visits.read">
-                        <SidebarItem href="/visits">Mis Visitas</SidebarItem>
-                      </Protected>
-                      
-                      <Protected permission="visits.validate-qr">
-                        <SidebarItem href="/qr-scanner">Escanear QR</SidebarItem>
-                      </Protected>
-                      
-                      <Protected anyPermission={['cameras.read', 'cameras.view-stream', 'streams.read']}>
-                        <SidebarItem href="/cameras">Cámaras</SidebarItem>
-                      </Protected>
-                      
-                      <Protected anyRole={['Administrador', 'Super Administrador']}>
-                        <SidebarItem href="/settings">Configuraciones</SidebarItem>
-                      </Protected>
-                    </SidebarSection>
-                  </SidebarBody>
-                </Sidebar>
-              }
-            />
+            <StackedLayout />
           }
         >
           {/* Rutas protegidas por permisos */}
           
-          {/* Dashboard Administrativo - Solo Admin y Conserje */}
+          {/* Inicio de Administración (permiso admin.dashboard: Administrador, Super Administrador, Desarrollador) */}
           <Route 
             path="/dashboard" 
             element={
@@ -256,20 +98,19 @@ export default function Router() {
             } 
           />
           
-          <Route 
-            path="/resident" 
-            element={<ResidentDashboardView />} 
-          />
-          
-          {/* Gestión de Familias */}
-          <Route 
-            path="/families" 
+          {/* Inicio del residente: sin permiso, accesible con sesión */}
+          <Route
+            path="/resident"
             element={
-              <ProtectedRoute permission="families.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
-                <FamiliesView />
-              </ProtectedRoute>
-            } 
+              <OnboardingGate>
+                <ResidentDashboardView />
+              </OnboardingGate>
+            }
           />
+
+          
+          {/* Gestión de Familias: la canónica es /settings/families (cualquiera con families.read la abre) */}
+          <Route path="/families" element={<FamiliesRedirect />} />
           <Route 
             path="/settings/families" 
             element={
@@ -283,9 +124,11 @@ export default function Router() {
           <Route 
             path="/vehicles" 
             element={
-              <ProtectedRoute permission="vehicles.read">
-                <VehiclesView />
-              </ProtectedRoute>
+              <OnboardingGate>
+                <ProtectedRoute permission="vehicles.read">
+                  <VehiclesView />
+                </ProtectedRoute>
+              </OnboardingGate>
             } 
           />
           
@@ -293,9 +136,11 @@ export default function Router() {
           <Route 
             path="/visits" 
             element={
-              <ProtectedRoute permission="visits.read">
-                <VisitsView />
-              </ProtectedRoute>
+              <OnboardingGate>
+                <ProtectedRoute permission="visits.read">
+                  <VisitsView />
+                </ProtectedRoute>
+              </OnboardingGate>
             } 
           />
           
@@ -308,17 +153,19 @@ export default function Router() {
               </ProtectedRoute>
             }
           />
-          {/* Antigua ruta de usuarios */}
+          {/* Reconocimiento en el acceso (en prueba): revisión a ciegas, resultados y duplicados */}
           <Route
-            path="/users"
+            path={FACE_REVIEW_PATH}
             element={
-              <ProtectedRoute allPermissions={['users.read', 'users.update']}>
-                <UsersView />
+              <ProtectedRoute permission={FACE_REVIEW_PERMISSION}>
+                <FaceReviewView />
               </ProtectedRoute>
             }
           />
+          {/* Antigua ruta de usuarios: la canónica es /settings/users */}
+          <Route path="/users" element={<UsersRedirect />} />
 
-          {/* Gestión de Roles: leer con roles.read; crear/editar solo el super-admin (P5 · D10) */}
+          {/* Gestión de Roles: leer con roles.read; crear, editar y eliminar solo el super-admin, dentro de la misma vista */}
           <Route
             path="/settings/roles"
             element={
@@ -327,47 +174,12 @@ export default function Router() {
               </ProtectedRoute>
             }
           />
-          <Route
-            path="/settings/roles/create"
-            element={
-              <ProtectedRoute superAdminOnly>
-                <CreateRoleView />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/settings/roles/edit/:id"
-            element={
-              <ProtectedRoute superAdminOnly>
-                <EditRoleView />
-              </ProtectedRoute>
-            }
-          />
-          {/* Antiguas rutas de roles: mismas reglas */}
-          <Route
-            path="/roles"
-            element={
-              <ProtectedRoute permission="roles.read">
-                <RolesView />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/roles/create"
-            element={
-              <ProtectedRoute superAdminOnly>
-                <CreateRoleView />
-              </ProtectedRoute>
-            }
-          />
-          <Route
-            path="/roles/edit/:id"
-            element={
-              <ProtectedRoute superAdminOnly>
-                <EditRoleView />
-              </ProtectedRoute>
-            }
-          />
+          {/* Antiguas rutas de roles: la vista es una sola y el formulario se abre sobre la lista */}
+          <Route path="/settings/roles/create" element={<RoleCreateRedirect />} />
+          <Route path="/settings/roles/edit/:id" element={<RoleEditRedirect />} />
+          <Route path="/roles" element={<RolesRedirect />} />
+          <Route path="/roles/create" element={<RoleCreateRedirect />} />
+          <Route path="/roles/edit/:id" element={<RoleEditRedirect />} />
           
           {/* Gestión de Unidades */}
           <Route 
@@ -399,15 +211,15 @@ export default function Router() {
             } 
           />
           
-          {/* Redirects de rutas antiguas de cámaras */}
-          <Route path="/conserje" element={<CamerasView />} />
-          <Route path="/residente" element={<CamerasView />} />
+          {/* Rutas antiguas de cámaras (nada las referencia): ahora redirigen a la vista protegida */}
+          <Route path="/conserje" element={<Navigate to="/cameras" replace />} />
+          <Route path="/residente" element={<Navigate to="/cameras" replace />} />
           
-          {/* Configuraciones - Solo Administradores */}
-          <Route 
-            path="/settings" 
+          {/* Configuración: entra quien tiene algún permiso de administración (no Conserje, Seguridad ni Residente) */}
+          <Route
+            path="/settings"
             element={
-              <ProtectedRoute anyRole={['Administrador', 'Super Administrador']}>
+              <ProtectedRoute anyPermission={[...SETTINGS_ENTRY_PERMISSIONS]}>
                 <SettingsView />
               </ProtectedRoute>
             } 
@@ -417,7 +229,7 @@ export default function Router() {
           <Route 
             path="/settings/cameras" 
             element={
-              <ProtectedRoute permission="cameras.read">
+              <ProtectedRoute permission="cameras.update">
                 <CamerasSettingsView />
               </ProtectedRoute>
             } 
@@ -453,9 +265,27 @@ export default function Router() {
             } 
           />
           
+          {/* Avisos de Mi perfil: qué me avisan y dónde recibo avisos (todos los usuarios autenticados) */}
+          <Route
+            path="/profile/notifications"
+            element={
+              <ProtectedRoute>
+                <NotificationSettingsView />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/profile/notifications/devices"
+            element={
+              <ProtectedRoute>
+                <NotificationDevicesView />
+              </ProtectedRoute>
+            }
+          />
+
           {/* Trazabilidad */}
-          <Route 
-            path="/traceability" 
+          <Route
+            path="/traceability"
             element={
               <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
                 <TraceabilityView />
@@ -466,7 +296,7 @@ export default function Router() {
             path="/traceability/:id" 
             element={
               <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
-                <TraceabilityDetailView />
+                <TraceabilityView routeTab="vehicles" />
               </ProtectedRoute>
             }
           />
@@ -475,7 +305,16 @@ export default function Router() {
             path="/traceability/anomalies/:id"
             element={
               <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
-                <AnomalyDetailView />
+                <TraceabilityView routeTab="alerts" />
+              </ProtectedRoute>
+            }
+          />
+          {/* Detalle de un paso peatonal: mismo permiso que la lista (GET /pedestrian-passages/:id exige detections.read) */}
+          <Route
+            path="/traceability/people/:id"
+            element={
+              <ProtectedRoute permission="detections.read" anyRole={['Administrador', 'Super Administrador', 'Conserje']}>
+                <TraceabilityView routeTab="people" />
               </ProtectedRoute>
             }
           />
@@ -490,18 +329,38 @@ export default function Router() {
             } 
           />
           
-          {/* Testing (sin protección) */}
-          <Route path="/notifications-test" element={<NotificationTestView />} />
-          
-          {/* Enviar Comentarios - Accesible para todos */}
-          <Route 
-            path="/share-feedback" 
+          {/* Centro de avisos: lista y detalle (?filter=&topic=&q=&item=). Todos los roles con sesión. */}
+          <Route
+            path="/notifications"
             element={
               <ProtectedRoute>
-                <ShareFeedbackView />
+                <NotificationsView />
               </ProtectedRoute>
-            } 
+            }
           />
+
+          {/* Prueba de avisos: solo quien puede crearlos (notifications.create) */}
+          <Route
+            path="/notifications-test"
+            element={
+              <ProtectedRoute permission="notifications.create">
+                <NotificationTestView />
+              </ProtectedRoute>
+            }
+          />
+          
+          {/* Menú "Más" del celular - Accesible para todos los usuarios autenticados */}
+          <Route
+            path="/more"
+            element={
+              <ProtectedRoute>
+                <MoreView />
+              </ProtectedRoute>
+            }
+          />
+
+          {/* Los comentarios ahora son un panel (menú de la cuenta): el enlace antiguo lleva al inicio. */}
+          <Route path="/share-feedback" element={<Navigate to="/" replace />} />
           
         </Route>
 
@@ -509,7 +368,14 @@ export default function Router() {
         <Route element={<AuthLayout />}>
           {" "}
           {/* Se envuelven todas las rutas anidadas en un layout*/}
-          <Route path="/auth/login" element={<LoginView />} />
+          <Route
+            path="/auth/login"
+            element={
+              <RedirectIfSignedIn>
+                <LoginView />
+              </RedirectIfSignedIn>
+            }
+          />
           <Route
             path="/auth/forgot-password"
             element={<ForgotPasswordView />}
@@ -519,8 +385,13 @@ export default function Router() {
             element={<ConfirmAccountView />}
           />
           <Route path="/auth/request-code" element={<RequestCodeView />} />
-          <Route path="/auth/new-password" element={<NewPasswordView />} />
         </Route>
+
+        {/* Crear o restablecer contraseña: su vista trae su propia página, sin el marco de iniciar sesión */}
+        <Route path="/auth/new-password" element={<NewPasswordView />} />
+
+        {/* Confirmar el correo nuevo: pública (el enlace puede abrirse en otro equipo, sin sesión) y con su propia página */}
+        <Route path="/auth/confirm-email-change" element={<ConfirmEmailChangeView />} />
 
         {/* Conserje Digital */}
           <Route 
@@ -540,6 +411,12 @@ export default function Router() {
 
       {/* Componentes globales para aprobaciones (no en el kiosko) */}
       <GlobalApprovalDialogs />
+
+      {/* Aviso de versión nueva y recarga al cambiar de ruta (no en el kiosko) */}
+      <AppUpdateNotice />
+
+      {/* Service worker de avisos, insignia del icono e invitación a activar avisos (no en el kiosko) */}
+      <PwaRuntime />
     </BrowserRouter>
   );
 }

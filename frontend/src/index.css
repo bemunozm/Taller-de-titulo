@@ -2,25 +2,329 @@
 @import url("https://fonts.googleapis.com/css2?family=Outfit:wght@100..900&family=Geist+Mono:wght@100..900&display=swap");
 
 /*
- * `dark:` sigue al tema del sistema, salvo en el kiosko: `useKioskDocumentMode`
- * le pone `kiosk-dark` al <html> (también cubre los diálogos, que se montan
- * fuera del árbol de la vista) y ahí el tema oscuro queda forzado.
+ * `dark:` depende de una clase en <html>, no de `prefers-color-scheme`:
+ * - `.dark`: tema oscuro resuelto por `useTheme` (preferencia del usuario o,
+ *   en modo "sistema", la del dispositivo). El script de `index.html` la pone
+ *   antes del primer render.
+ * - `.kiosk-dark`: `useKioskDocumentMode` la pone en <html> mientras el kiosko
+ *   está montado y fuerza el oscuro sin leer la preferencia del usuario.
+ * Ambas van en <html>, así que también cubren los diálogos, que se montan
+ * fuera del árbol de la vista.
  */
-@custom-variant dark {
-  @media (prefers-color-scheme: dark) {
-    @slot;
-  }
-  &:where(.kiosk-dark, .kiosk-dark *) {
-    @slot;
-  }
+@custom-variant dark (&:where(.dark, .dark *, .kiosk-dark, .kiosk-dark *));
+
+/*
+ * Tokens de color semánticos. Los valores viven en variables `--c-*` (claro en
+ * :root, oscuro en `.dark` y `.kiosk-dark`) y `@theme inline` las expone como
+ * utilidades: `bg-surface`, `text-fg-muted`, `border-border`, `bg-brand`, etc.
+ * Con `inline`, la utilidad apunta a la variable `--c-*`, por lo que cambia
+ * con la clase de <html> sin necesidad del prefijo `dark:`.
+ */
+:root {
+  --c-bg: #f4f7fa;
+  --c-surface: #ffffff;
+  --c-surface-2: #e6edf3;
+  --c-border: #d5dee7;
+  --c-fg: #0b1f33;
+  --c-fg-muted: #4a5b6e;
+  /* Relleno de acción primaria (blanco encima ≈4.8:1). El celeste del logo es `brand-light`, solo decorativo. */
+  --c-brand: #0a78ba;
+  --c-brand-hover: #0c86cf;
+  --c-brand-active: #086aa5;
+  --c-brand-fg: #ffffff;
+  --c-brand-light: #1fb6f2;
+  --c-accent: #0a6bae;
+  --c-selected: #e1f3fd;
+  --c-success: #1a8a4e;
+  --c-danger: #b4232c;
+  --c-warning: #8a5a00;
+  --c-video: #070d15;
+  /* Pase de visita: tarjeta oscura en ambos temas. */
+  --c-pass: #0a2540;
+  --c-pass-border: transparent;
+  /* Puntos de estado sobre el pase: el pase es oscuro en AMBOS temas, así que usan los tonos claros del tema oscuro
+     también en el claro. Fijos a propósito (no cambian con la clase de <html>): VisitStatusBadge es su único consumidor. */
+  --c-pass-tone-accent: #4cc7f8;
+  --c-pass-tone-success: #35d07f;
+  --c-pass-tone-warning: #f2b84b;
+  --c-pass-tone-danger: #f58a90;
+  --c-pass-tone-muted: #9db0c2;
+  --c-hairline: #e9eef3;
+  --c-shadow-card: 0 1px 2px rgba(11, 31, 51, 0.05), 0 10px 30px rgba(11, 31, 51, 0.07);
+  /* Series de gráfico (Métricas): se distinguen por luminosidad además de por tono. */
+  --c-chart-1: #0a78ba;
+  --c-chart-2: #9ad3f2;
+  --c-chart-3: #d99a1e;
+  --c-chart-4: #8a9bad;
+}
+
+.dark,
+.kiosk-dark {
+  --c-bg: #07121e;
+  --c-surface: #0e1c2b;
+  --c-surface-2: #182b3e;
+  --c-border: #243a50;
+  --c-fg: #eaf2f8;
+  --c-fg-muted: #9db0c2;
+  --c-accent: #4cc7f8;
+  --c-selected: #103450;
+  --c-success: #35d07f;
+  --c-danger: #f58a90;
+  --c-warning: #f2b84b;
+  --c-pass: #102f50;
+  --c-pass-border: rgba(255, 255, 255, 0.09);
+  --c-hairline: #182b3e;
+  --c-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px rgba(0, 0, 0, 0.25);
+  --c-chart-1: #4cc7f8;
+  --c-chart-2: #2b6d96;
+  --c-chart-3: #f2b84b;
+  --c-chart-4: #6f8398;
+}
+
+@theme inline {
+  --color-bg: var(--c-bg);
+  --color-surface: var(--c-surface);
+  --color-surface-2: var(--c-surface-2);
+  --color-border: var(--c-border);
+  --color-fg: var(--c-fg);
+  --color-fg-muted: var(--c-fg-muted);
+  --color-brand: var(--c-brand);
+  --color-brand-hover: var(--c-brand-hover);
+  --color-brand-active: var(--c-brand-active);
+  --color-brand-fg: var(--c-brand-fg);
+  --color-brand-light: var(--c-brand-light);
+  --color-accent: var(--c-accent);
+  --color-selected: var(--c-selected);
+  --color-success: var(--c-success);
+  --color-danger: var(--c-danger);
+  --color-warning: var(--c-warning);
+  --color-video: var(--c-video);
+  --color-pass: var(--c-pass);
+  --color-pass-border: var(--c-pass-border);
+  --color-pass-tone-accent: var(--c-pass-tone-accent);
+  --color-pass-tone-success: var(--c-pass-tone-success);
+  --color-pass-tone-warning: var(--c-pass-tone-warning);
+  --color-pass-tone-danger: var(--c-pass-tone-danger);
+  --color-pass-tone-muted: var(--c-pass-tone-muted);
+  --color-hairline: var(--c-hairline);
+  --shadow-card: var(--c-shadow-card);
+  --color-chart-1: var(--c-chart-1);
+  --color-chart-2: var(--c-chart-2);
+  --color-chart-3: var(--c-chart-3);
+  --color-chart-4: var(--c-chart-4);
 }
 
 @theme {
   --font-sans: 'Inter', sans-serif;
   --font-mono: 'Geist Mono', monospace;
+  /* Curvas de movimiento: salida rápida para entradas y respuesta a toques. */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  /* Hojas inferiores (BottomSheet): frena largo, como una hoja nativa. */
+  --ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  /* Fundido corto al cambiar de cámara con el puntero (vista de cámaras). */
+  --animate-camera-fade: camera-fade-in 150ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes camera-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  /* Cada paso de la configuración inicial entra con un fundido y 10 px de subida. */
+  --animate-step-in: step-in 260ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes step-in {
+    from {
+      opacity: 0;
+      translate: 0 10px;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  /*
+   * "Solicitud enviada": el círculo aparece (220 ms), el visto se dibuja (320 ms, 120 ms después) y el texto sube
+   * 8 px escalonado cada 60 ms (el escalón va en `animation-delay`). Solo `transform`, `opacity` y el trazo del
+   * visto; nada rebota. Se aplican siempre con `motion-safe:`: con "reducir movimiento" todo aparece en su lugar.
+   */
+  --animate-confirm-circle: confirm-circle 220ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  --animate-confirm-check: confirm-check 320ms cubic-bezier(0.23, 1, 0.32, 1) 120ms both;
+  --animate-confirm-rise: confirm-rise 260ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes confirm-circle {
+    from {
+      opacity: 0;
+      transform: scale(0.92);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @keyframes confirm-check {
+    from {
+      stroke-dashoffset: 1;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes confirm-rise {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  /*
+   * Detalle de un vehículo: en PC el panel entra con opacidad y 8 px de desplazamiento lateral; en
+   * celular la página entra desde la derecha. Usan `translate` (no `transform`) para no pisar otros
+   * transforms. Con "reducir movimiento" se usa solo `camera-fade`.
+   */
+  --animate-panel-in: panel-in 200ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  --animate-page-in: page-in 260ms cubic-bezier(0.32, 0.72, 0, 1) both;
+
+  @keyframes panel-in {
+    from {
+      opacity: 0;
+      translate: 8px 0;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  /* Campo de patente: cada carácter (y el visto de "Formato chileno") entra con opacidad y escala de 0,9 a 1. */
+  --animate-char-in: char-in 100ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes char-in {
+    from {
+      opacity: 0;
+      scale: 0.9;
+    }
+    to {
+      opacity: 1;
+      scale: 1;
+    }
+  }
+
+  /* Barras de Métricas: crecen desde la base al montarse (solo con `motion-safe:`). */
+  --animate-bar-rise: bar-rise 420ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes bar-rise {
+    from {
+      transform: scaleY(0);
+    }
+    to {
+      transform: scaleY(1);
+    }
+  }
+
+  @keyframes page-in {
+    from {
+      opacity: 0;
+      translate: 24px 0;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  /* Escáner QR: línea que barre el marco, hoja que sube y cuenta atrás del registro. */
+  --animate-scan-sweep: scan-sweep 2400ms cubic-bezier(0.77, 0, 0.175, 1) infinite alternate;
+  --animate-sheet-in: sheet-in 220ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  --animate-countdown-fill: countdown-fill 3000ms linear both;
+
+  @keyframes scan-sweep {
+    from {
+      transform: translateY(-100%);
+    }
+    to {
+      transform: translateY(0);
+    }
+  }
+
+  /*
+   * Usa la propiedad `translate` (no `transform`): con `fill-mode: both` una
+   * animación de `transform` taparía el `transform` en línea con que la hoja
+   * sigue al dedo (useSheetDrag).
+   */
+  @keyframes sheet-in {
+    from {
+      opacity: 0;
+      translate: 0 16px;
+    }
+    to {
+      opacity: 1;
+      translate: 0 0;
+    }
+  }
+
+  @keyframes countdown-fill {
+    from {
+      transform: scaleX(0);
+    }
+    to {
+      transform: scaleX(1);
+    }
+  }
+}
+
+/*
+ * Contenedor único de página (ver `PageContainer`): ancho máximo y márgenes
+ * laterales compartidos por el contenido, la barra superior y la cabecera móvil.
+ */
+:root {
+  --layout-max: 1680px;
+  --layout-gutter: 16px;
+}
+
+@media (min-width: 1024px) {
+  :root {
+    --layout-gutter: 24px;
+  }
+}
+
+@media (min-width: 1280px) {
+  :root {
+    --layout-gutter: 32px;
+  }
+}
+
+@utility page-container {
+  margin-inline: auto;
+  width: 100%;
+  max-width: var(--layout-max);
+  padding-inline: var(--layout-gutter);
 }
 
 @layer base {
+  /* Pinta también el rebote de scroll y las zonas fuera de #root con el fondo del tema. */
+  html {
+    background-color: var(--c-bg);
+    /* Reserva el carril del scrollbar clásico: su aparición no cambia el ancho útil ni las columnas del mosaico. */
+    scrollbar-gutter: stable;
+  }
+
+  /* El kiosko no muestra scrollbar: sin gutter para no dejar una franja vacía. */
+  html.kiosk-mode {
+    scrollbar-gutter: auto;
+  }
+
   .noise-bg {
     background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)'/%3E%3C/svg%3E");
     opacity: 0.05;
@@ -50,5 +354,59 @@
   html.kiosk-mode textarea {
     -webkit-user-select: text;
     user-select: text;
+  }
+}
+
+/*
+ * Documentos legales (/privacy-policy, /legal/*): al imprimir salen en blanco y negro, sin la cabecera, el índice
+ * ni los botones (llevan `print:hidden`), con las tablas con borde. Los carteles (/legal/avisos) van una sección
+ * por hoja. Útil para firmar los contratos y para imprimir los carteles del acceso.
+ */
+@media print {
+  .legal-page,
+  .legal-page * {
+    color: #000 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+  }
+
+  .legal-page {
+    font-size: 11pt;
+    background: #fff !important;
+  }
+
+  .legal-page table {
+    border-collapse: collapse;
+    width: 100%;
+  }
+
+  .legal-page th,
+  .legal-page td {
+    border: 1px solid #000;
+    padding: 0.3rem 0.5rem;
+  }
+
+  .legal-page h2,
+  .legal-page h3 {
+    break-after: avoid;
+  }
+
+  .legal-page tr,
+  .legal-page blockquote,
+  .legal-page li {
+    break-inside: avoid;
+  }
+
+  .legal-page [data-legal-pending] {
+    border: 1px dashed #000;
+  }
+
+  .legal-page blockquote {
+    border: 1px solid #000;
+    border-left-width: 4px;
+  }
+
+  .legal-print-sheets section + section {
+    break-before: page;
   }
 }

@@ -243,25 +243,27 @@ playbackTrustedProxies: []
 
 # Enable publishing and reading streams with the RTSP protocol.
 #
-# Vigilia (P6.M, D14): disabled. This is the RTSP *server* (clients reading or
-# publishing through MediaMTX on :8554). Pulling from the cameras is done by
-# the RTSP *source* client of each path ("source: rtsp://..." registered by the
-# backend, see "RTSP source" settings under pathDefaults), which does not
-# depend on this server and keeps working. lpr/ reads the cameras directly,
-# not through MediaMTX.
-rtsp: no
+# Vigilia: enabled ONLY so the vision workers (lpr/) read the cameras from this
+# MediaMTX instead of each one pulling from the relay: MediaMTX pulls every path
+# from the relay once ("source: rtsp://..." registered by the backend) and all
+# its readers share that single upstream connection. Readers are gated by the
+# HTTP auth: only the `vigilia-vision` user (WORKERS_READ_FROM_MEDIAMTX=true,
+# secret MEDIAMTX_VISION_SECRET), only action "read", only active-camera paths
+# (and their "<mount>__sub" companion). With the switch off nobody can read
+# over RTSP (the auth hook answers 401). Loopback only (127.0.0.1:8554).
+rtsp: yes
 # List of enabled RTSP transport protocols.
 # UDP is the most performant, but doesn't work when there's a NAT/firewall between
 # server and clients.
 # UDP-multicast allows to save bandwidth when clients are all in the same LAN.
 # TCP is the most versatile.
 # The handshake is always performed with TCP.
-rtspTransports: [udp, multicast, tcp]
+rtspTransports: [tcp]
 # Use secure protocol variants (RTSPS, TLS, SRTP).
 # Available values are "no", "strict", "optional".
 rtspEncryption: "no"
 # Address of the TCP/RTSP listener. This is needed only when encryption is "no" or "optional".
-rtspAddress: :8554
+rtspAddress: 127.0.0.1:8554
 # Address of the TCP/TLS/RTSPS listener. This is needed only when encryption is "strict" or "optional".
 rtspsAddress: :8322
 # Address of the UDP/RTP listener. This is needed only when "udp" is in rtspTransports.

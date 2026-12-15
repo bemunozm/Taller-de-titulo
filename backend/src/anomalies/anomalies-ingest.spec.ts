@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access -- matchers asimétricos de Jest y `mock.calls` son `any` */
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import type { Repository } from 'typeorm';
 import {
@@ -10,11 +11,22 @@ import type { AnomalyEvent } from './entities/anomaly-event.entity';
 import type { Camera } from '../cameras/entities/camera.entity';
 import type { VisionAnalysisService } from './services/vision-analysis.service';
 import type { NotificationsGateway } from '../notifications/notifications.gateway';
+import type { NotificationsService } from '../notifications/notifications.service';
+import type { MediaService } from '../storage/media.service';
+import { MediaService as RealMediaService } from '../storage/media.service';
+import { StorageService } from '../storage/storage.service';
+import { MemoryStorageDriver } from '../storage/memory-storage.driver';
+import type { MediaOutboxItem } from '../storage/entities/media-outbox-item.entity';
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
 const CAM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const CAM_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+/** JPEG mínimo válido en base64 (firma FFD8FF). */
+const JPEG = '/9j/AAAA';
+const KEY_PATTERN = new RegExp(
+  `^org/${ORG_A}/anomalies/\\d{4}/\\d{2}/\\d{2}/[0-9a-f-]{36}\\.jpg$`,
+);
 
 /**
  * Ingesta de anomalías del Guardián (`POST /anomalies`): A2 (condominio de la
@@ -29,6 +41,13 @@ describe('AnomaliesService.createAnomaly', () => {
   const analyzeAnomaly = jest.fn();
   const isAvailable = jest.fn();
   const sendToOrganizationSecurity = jest.fn();
+  const notify = jest.fn();
+  const storeImage = jest.fn();
+  const storeImageInBackground = jest.fn();
+  const media = {
+    storeImage,
+    storeImageInBackground,
+  } as unknown as MediaService;
   let service: AnomaliesService;
 
   /** Deja correr las promesas pendientes (el análisis es fire-and-forget). */
@@ -36,11 +55,21 @@ describe('AnomaliesService.createAnomaly', () => {
 
   beforeEach(() => {
     jest.resetAllMocks();
+    notify.mockResolvedValue([]);
     create.mockImplementation((data: Partial<AnomalyEvent>) => data);
     save.mockImplementation((data: Partial<AnomalyEvent>) =>
       Promise.resolve({ id: 'anomaly-1', timestamp: new Date(), ...data }),
     );
     isAvailable.mockReturnValue(true);
+    storeImage.mockResolvedValue('stored');
+    // Como `MediaService.storeImageInBackground`: sube sin esperar y, si ni R2 ni
+    // la cola la reciben (`dropped`), avisa para soltar la clave.
+    storeImageInBackground.mockImplementation(
+      (key: string, body: Buffer, onDropped: () => Promise<void>) =>
+        (storeImage(key, body) as Promise<string>).then((outcome) =>
+          outcome === 'dropped' ? onDropped() : undefined,
+        ),
+    );
     update.mockResolvedValue({ affected: 1 });
     anomalyFindOne.mockResolvedValue({
       id: 'anomaly-1',
@@ -60,6 +89,9 @@ describe('AnomaliesService.createAnomaly', () => {
       { findOne } as unknown as Repository<Camera>,
       { analyzeAnomaly, isAvailable } as unknown as VisionAnalysisService,
       { sendToOrganizationSecurity } as unknown as NotificationsGateway,
+      media,
+      undefined,
+      { notify } as unknown as NotificationsService,
     );
   });
 
@@ -69,7 +101,7 @@ describe('AnomaliesService.createAnomaly', () => {
       anomalyType: 'loitering',
       confidence: 0.9,
       meta: {
-        ...(withSnapshot ? { snapshot_jpeg_b64: 'aGVsbG8=' } : {}),
+        ...(withSnapshot ? { snapshot_jpeg_b64: JPEG } : {}),
         duration_seconds: 30,
       },
     };
@@ -233,11 +265,294 @@ describe('AnomaliesService.createAnomaly', () => {
       aiStatus: 'pending',
       status: 'open',
     });
-    expect(JSON.stringify(highlight)).not.toContain('aGVsbG8=');
-    // La foto sí queda guardada (se lee con GET /anomalies/:id).
+    expect(JSON.stringify(highlight)).not.toContain(JPEG);
+    // La foto va a R2 y la fila guarda SOLO la clave (se lee con GET /anomalies/:id/snapshot).
     expect(save).toHaveBeenCalledWith(
-      expect.objectContaining({ snapshotJpegB64: 'aGVsbG8=' }),
+      expect.objectContaining({
+        snapshotKey: expect.stringMatching(KEY_PATTERN),
+      }),
     );
+    expect(save.mock.calls[0][0]).not.toHaveProperty('snapshotJpegB64');
+  });
+
+  describe('la alerta del Guardián también se GUARDA como aviso (guardian.alert)', () => {
+    beforeEach(() => {
+      findOne.mockResolvedValue(CAMERA_A);
+      analyzeAnomaly.mockReturnValue(new Promise(() => undefined));
+    });
+
+    it('pide el aviso para portería y administración del condominio de la cámara, sin el razonamiento de la IA ni la foto', async () => {
+      await service.createAnomaly(payload('porton_guardia'), ORG_A);
+
+      expect(notify).toHaveBeenCalledTimes(1);
+      const [notice] = notify.mock.calls[0] as [Record<string, unknown>];
+      expect(notice).toMatchObject({
+        eventKey: 'guardian.alert',
+        recipients: { organizationId: ORG_A },
+        routeParams: { anomalyId: 'anomaly-1' },
+        data: {
+          anomalyId: 'anomaly-1',
+          cameraId: CAM_A,
+          cameraName: 'Portón',
+          anomalyType: 'loitering',
+        },
+      });
+      const text = JSON.stringify(notice);
+      expect(text).not.toContain('Sin evaluación de IA');
+      expect(text).not.toContain(JPEG);
+    });
+
+    it('el aviso lleva la referencia a la anomalía y si tiene imagen (para pedirla por el endpoint existente)', async () => {
+      await service.createAnomaly(payload('porton_guardia'), ORG_A);
+
+      const [withImage] = notify.mock.calls[0] as [
+        { data: Record<string, unknown> },
+      ];
+      expect(withImage.data).toMatchObject({
+        anomalyId: 'anomaly-1',
+        hasSnapshot: true,
+      });
+      // Nunca la foto ni su clave en el aviso.
+      expect(JSON.stringify(withImage)).not.toContain('snapshotKey');
+      expect(JSON.stringify(withImage)).not.toContain(JPEG);
+    });
+
+    it('sin imagen: hasSnapshot=false (el cliente no pide una foto que no existe)', async () => {
+      await service.createAnomaly(payload('porton_guardia', false), ORG_A);
+
+      const [withoutImage] = notify.mock.calls[0] as [
+        { data: Record<string, unknown> },
+      ];
+      expect(withoutImage.data).toMatchObject({ hasSnapshot: false });
+    });
+
+    it('deduplica por cámara y tipo en una ventana corta (un re-disparo del tracker no llena la bandeja)', async () => {
+      await service.createAnomaly(payload('porton_guardia'), ORG_A);
+      await service.createAnomaly(payload('porton_guardia'), ORG_A);
+
+      const keys = notify.mock.calls.map(
+        ([notice]) =>
+          (notice as { dedupe: { key: string; windowSeconds: number } }).dedupe,
+      );
+      expect(keys[0].key).toMatch(/^guardian:[0-9a-f]{32}$/);
+      expect(keys[0].key).toBe(keys[1].key);
+      expect(keys[0].windowSeconds).toBe(60);
+      // La clave no revela la cámara ni el tipo.
+      expect(keys[0].key).not.toContain(CAM_A);
+    });
+
+    it('no espera al aviso: una falla (o un cuelgue) no retrasa ni rompe la respuesta al worker', async () => {
+      notify.mockReturnValue(new Promise(() => undefined)); // nunca termina
+
+      await expect(
+        service.createAnomaly(payload('porton_guardia'), ORG_A),
+      ).resolves.toMatchObject({
+        id: 'anomaly-1',
+      });
+      expect(sendToOrganizationSecurity).toHaveBeenCalledTimes(1);
+    });
+
+    it('no se avisa nada si la cámara no es del condominio de la key', async () => {
+      findOne.mockResolvedValue({ id: CAM_B, organizationId: ORG_B });
+      await expect(
+        service.createAnomaly(payload(`${CAM_B}_guardia`), ORG_A),
+      ).rejects.toThrow();
+      expect(notify).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('imagen en R2 (contracts/media-storage.json)', () => {
+    beforeEach(() => {
+      findOne.mockResolvedValue(CAMERA_A);
+    });
+
+    it('sube el JPEG decodificado con la clave del contrato y guarda esa clave', async () => {
+      await service.createAnomaly(payload(CAM_A), ORG_A);
+      await flush();
+
+      expect(storeImage).toHaveBeenCalledTimes(1);
+      const [key, bytes] = storeImage.mock.calls[0] as [string, Buffer];
+      expect(key).toMatch(KEY_PATTERN);
+      expect(bytes.equals(Buffer.from(JPEG, 'base64'))).toBe(true);
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({ snapshotKey: key }),
+      );
+    });
+
+    it('sin imagen: no sube nada y guarda sin clave', async () => {
+      await service.createAnomaly(payload(CAM_A, false), ORG_A);
+
+      expect(storeImage).not.toHaveBeenCalled();
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({ snapshotKey: null }),
+      );
+    });
+
+    it('cola de respaldo llena (dropped): el registro se guarda y la clave se suelta (condicionada a esa clave)', async () => {
+      storeImage.mockResolvedValue('dropped');
+
+      await service.createAnomaly(payload(CAM_A), ORG_A);
+      await flush();
+
+      const [key] = storeImage.mock.calls[0] as [string];
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledWith(
+        { snapshotKey: key },
+        { snapshotKey: null },
+      );
+    });
+
+    it('la respuesta y el aviso NO esperan a R2: con R2 colgado createAnomaly responde y emite igual', async () => {
+      let release!: (outcome: string) => void;
+      storeImage.mockReturnValue(
+        new Promise<string>((resolve) => (release = resolve)),
+      );
+
+      await service.createAnomaly(payload(CAM_A), ORG_A);
+
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          snapshotKey: expect.stringMatching(KEY_PATTERN),
+        }),
+      );
+      expect(sendToOrganizationSecurity).toHaveBeenCalled();
+      release('stored');
+      await flush();
+      expect(update).not.toHaveBeenCalledWith(expect.anything(), {
+        snapshotKey: null,
+      });
+    });
+
+    it('si guardar falla no se sube nada (sin fila no hay objeto huérfano)', async () => {
+      save.mockRejectedValue(new Error('db down'));
+
+      await expect(
+        service.createAnomaly(payload(CAM_A), ORG_A),
+      ).rejects.toThrow('db down');
+      await flush();
+
+      expect(storeImage).not.toHaveBeenCalled();
+    });
+
+    it('imagen en la cola (queued): la clave se guarda igual', async () => {
+      storeImage.mockResolvedValue('queued');
+
+      await service.createAnomaly(payload(CAM_A), ORG_A);
+      await flush();
+
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          snapshotKey: expect.stringMatching(KEY_PATTERN),
+        }),
+      );
+    });
+
+    it.each([
+      ['con prefijo data:', `data:image/jpeg;base64,${JPEG}`],
+      ['no es JPEG', 'aGVsbG8='],
+      ['sobre el tope', `/9j/${'A'.repeat(3_000_000)}`],
+      ['no es texto', 12345],
+    ])(
+      'imagen inválida (%s) -> 400 sin subir, guardar ni analizar',
+      async (_n, bad) => {
+        await expect(
+          service.createAnomaly(
+            { ...payload(CAM_A), meta: { snapshot_jpeg_b64: bad } },
+            ORG_A,
+          ),
+        ).rejects.toThrow(BadRequestException);
+        expect(storeImage).not.toHaveBeenCalled();
+        expectNoSideEffects();
+      },
+    );
+
+    it('lectura INMEDIATA tras la ingesta con R2 lento: el snapshot se sirve (no 404) y luego sale de R2', async () => {
+      const driver = new MemoryStorageDriver();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      jest.spyOn(driver, 'put').mockImplementation(async (k, b, c) => {
+        await gate;
+        return MemoryStorageDriver.prototype.put.call(
+          driver,
+          k,
+          b,
+          c,
+        ) as Promise<void>;
+      });
+      const real = new RealMediaService(new StorageService(driver), {
+        findOne: () => Promise.resolve(null),
+      } as unknown as Repository<MediaOutboxItem>);
+      const slow = new AnomaliesService(
+        {
+          create,
+          save,
+          update,
+          findOne: anomalyFindOne,
+        } as unknown as Repository<AnomalyEvent>,
+        { findOne } as unknown as Repository<Camera>,
+        { analyzeAnomaly, isAvailable } as unknown as VisionAnalysisService,
+        { sendToOrganizationSecurity } as unknown as NotificationsGateway,
+        real,
+      );
+      analyzeAnomaly.mockResolvedValue(ANALYSIS);
+
+      await slow.createAnomaly(payload(CAM_A), ORG_A);
+      const { snapshotKey } = save.mock.calls[0][0] as { snapshotKey: string };
+      const image = await real.readImage(snapshotKey);
+
+      expect(driver.objects.size).toBe(0);
+      expect(image).not.toBeNull();
+      release();
+      await real.flushBackgroundUploads();
+      expect(driver.objects.has(snapshotKey)).toBe(true);
+      expect(await real.readImage(snapshotKey)).not.toBeNull();
+    });
+
+    it('R2 caído: el registro se guarda, la imagen queda en la cola y la IA recibe la imagen del request', async () => {
+      const driver = new MemoryStorageDriver();
+      driver.failing = true;
+      const insert = jest.fn().mockResolvedValue(undefined);
+      const builder = {
+        select: () => builder,
+        addSelect: () => builder,
+        getRawOne: () => Promise.resolve({ rows: '0', bytes: '0' }),
+      };
+      const real = new RealMediaService(new StorageService(driver), {
+        createQueryBuilder: () => builder,
+        insert,
+      } as unknown as Repository<MediaOutboxItem>);
+      const down = new AnomaliesService(
+        {
+          create,
+          save,
+          update,
+          findOne: anomalyFindOne,
+        } as unknown as Repository<AnomalyEvent>,
+        { findOne } as unknown as Repository<Camera>,
+        { analyzeAnomaly, isAvailable } as unknown as VisionAnalysisService,
+        { sendToOrganizationSecurity } as unknown as NotificationsGateway,
+        real,
+      );
+      analyzeAnomaly.mockResolvedValue(ANALYSIS);
+
+      const saved = await down.createAnomaly(payload(CAM_A), ORG_A);
+      await flush();
+
+      expect(saved.id).toBe('anomaly-1');
+      expect(insert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          objectKey: (save.mock.calls[0][0] as { snapshotKey: string })
+            .snapshotKey,
+          contentType: 'image/jpeg',
+        }),
+      );
+      expect(save.mock.calls[0][0]).toEqual(
+        expect.objectContaining({
+          snapshotKey: expect.stringMatching(KEY_PATTERN),
+        }),
+      );
+      expect(analyzeAnomaly).toHaveBeenCalledWith(JPEG, 'loitering');
+    });
   });
 
   describe('análisis de IA asíncrono', () => {
@@ -253,7 +568,7 @@ describe('AnomaliesService.createAnomaly', () => {
 
       // La ingesta ya respondió: el análisis sigue en vuelo y nada se actualizó.
       expect(saved.id).toBe('anomaly-1');
-      expect(analyzeAnomaly).toHaveBeenCalledWith('aGVsbG8=', 'loitering');
+      expect(analyzeAnomaly).toHaveBeenCalledWith(JPEG, 'loitering');
       expect(update).not.toHaveBeenCalled();
       expect(sendToOrganizationSecurity).toHaveBeenCalledTimes(1);
 
@@ -409,6 +724,7 @@ describe('AnomaliesService.createAnomaly', () => {
           { findOne } as unknown as Repository<Camera>,
           { analyzeAnomaly, isAvailable } as unknown as VisionAnalysisService,
           { sendToOrganizationSecurity } as unknown as NotificationsGateway,
+          media,
         );
       }
       const statuses = () =>

@@ -19,6 +19,7 @@ import { Logger, ValidationPipe } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { VigiliaIoAdapter } from './common/websocket/vigilia-io.adapter';
+import { armShutdownWatchdog } from './health/shutdown-watchdog';
 
 // Debe coincidir con el `basePath` configurado en src/auth/better-auth.ts.
 const BETTER_AUTH_BASE_PATH = '/api/auth';
@@ -242,6 +243,16 @@ async function bootstrap() {
   // Keep-alive más largo que el de Node para los módulos ESP32 (el porqué, en
   // `HTTP_KEEP_ALIVE_TIMEOUT_MS`, config/server-exposure.ts).
   applyHttpServerTimeouts(app.getHttpServer());
+
+  // Apagado ordenado: con SIGTERM/SIGINT (redespliegue, `docker stop`) Nest
+  // cierra los módulos y GracefulShutdownService (health/) deja terminar las
+  // peticiones en curso antes de cortar. Sin los hooks, Node (PID 1 del
+  // contenedor) ignoraría SIGTERM y Docker lo mataría a los 10 s a mitad de
+  // una petición. El vigilante fuerza la salida si el cierre se cuelga.
+  // El listener de señales va ANTES de los hooks de Nest: marca el apagado y deja
+  // de aceptar conexiones en el primer instante (los listeners corren en orden).
+  armShutdownWatchdog(undefined, app.getHttpServer());
+  app.enableShutdownHooks();
 
   const port = process.env.PORT ?? 3000;
   await app.listen(port, host);

@@ -1,5 +1,10 @@
 import {
   canSplitPassage,
+  contradictsFixedDirection,
+  directionMismatchReason,
+  LINE_CROSSING_REQUIRED_REASON,
+  lineCrossingBlockReason,
+  lineCrossingDirectionReason,
   methodForDirection,
   readDirection,
   shouldUpgradeDirection,
@@ -8,6 +13,7 @@ import {
   verifyReadingSource,
   type DirectionReading,
 } from './vehicle-passage-direction';
+import { emitsOnLineCrossing } from '../cameras/lpr-settings';
 
 const reading = (
   direction: DirectionReading['direction'],
@@ -298,5 +304,111 @@ describe('vehicle-passage-direction', () => {
         'Patente - Entrada',
       );
     });
+  });
+});
+
+describe('contradictsFixedDirection', () => {
+  it('pasada contraria medida por línea, movimiento o cámara de otra -> bloquea', () => {
+    for (const source of ['line', 'motion', 'camera'] as const) {
+      expect(contradictsFixedDirection('exit', reading('entry', source))).toBe(
+        true,
+      );
+      expect(contradictsFixedDirection('entry', reading('exit', source))).toBe(
+        true,
+      );
+    }
+  });
+
+  it('misma dirección, desconocida o sin sentido fijo -> no bloquea', () => {
+    expect(contradictsFixedDirection('exit', reading('exit', 'line'))).toBe(
+      false,
+    );
+    expect(contradictsFixedDirection('exit', reading('unknown', 'none'))).toBe(
+      false,
+    );
+    expect(contradictsFixedDirection(null, reading('entry', 'line'))).toBe(
+      false,
+    );
+  });
+
+  it('width (la fuente más débil) no bloquea una salida real', () => {
+    expect(contradictsFixedDirection('exit', reading('entry', 'width'))).toBe(
+      false,
+    );
+    expect(contradictsFixedDirection('exit', reading('entry', 'none'))).toBe(
+      false,
+    );
+  });
+});
+
+describe('directionMismatchReason', () => {
+  it('dice por qué la cámara solo registró', () => {
+    expect(directionMismatchReason('exit')).toContain(
+      'Cámara de salida: el vehículo venía entrando',
+    );
+    expect(directionMismatchReason('entry')).toContain(
+      'Cámara de entrada: el vehículo venía saliendo',
+    );
+  });
+});
+
+describe('lineCrossingBlockReason', () => {
+  it('cruce de línea en el sentido configurado: no bloquea', () => {
+    expect(lineCrossingBlockReason('exit', reading('exit', 'line'))).toBeNull();
+    expect(
+      lineCrossingBlockReason('entry', reading('entry', 'line')),
+    ).toBeNull();
+  });
+
+  it.each(['both', undefined, null, 'sideways'])(
+    'sentido %p: acepta cualquier cruce de línea',
+    (configured) => {
+      expect(
+        lineCrossingBlockReason(configured, reading('entry', 'line')),
+      ).toBeNull();
+      expect(
+        lineCrossingBlockReason(configured, reading('exit', 'line')),
+      ).toBeNull();
+    },
+  );
+
+  it.each(['camera', 'motion', 'width', 'none'] as const)(
+    'fuente %s no es un cruce: bloquea',
+    (source) => {
+      expect(lineCrossingBlockReason('exit', reading('exit', source))).toBe(
+        LINE_CROSSING_REQUIRED_REASON,
+      );
+    },
+  );
+
+  it('dirección desconocida aunque venga de line: bloquea', () => {
+    expect(lineCrossingBlockReason('both', reading('unknown', 'line'))).toBe(
+      LINE_CROSSING_REQUIRED_REASON,
+    );
+  });
+
+  it('cruce contrario al configurado: bloquea con el motivo del sentido', () => {
+    expect(lineCrossingBlockReason('entry', reading('exit', 'line'))).toBe(
+      lineCrossingDirectionReason('entry'),
+    );
+    expect(lineCrossingDirectionReason('entry')).toContain(
+      'el cruce fue de salida',
+    );
+    expect(lineCrossingDirectionReason('exit')).toContain(
+      'el cruce fue de entrada',
+    );
+  });
+});
+
+describe('emitsOnLineCrossing', () => {
+  it('solo el literal exacto activa el modo', () => {
+    expect(emitsOnLineCrossing({ emitOn: 'lineCrossing' })).toBe(true);
+    expect(emitsOnLineCrossing({ emitOn: 'read' })).toBe(false);
+    expect(emitsOnLineCrossing({})).toBe(false);
+    expect(emitsOnLineCrossing({ emitOn: 'LineCrossing' })).toBe(false);
+    expect(emitsOnLineCrossing(null)).toBe(false);
+    expect(emitsOnLineCrossing(undefined)).toBe(false);
+    expect(emitsOnLineCrossing('lineCrossing')).toBe(false);
+    expect(emitsOnLineCrossing(['lineCrossing'])).toBe(false);
   });
 });

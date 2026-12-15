@@ -20,11 +20,20 @@ import {
   scrubPiiInText,
 } from '../../common/privacy/pii-mask';
 import { redactPersonalData } from '../../common/privacy/pii-redaction';
+import { deriveEntityLabel, type EntityLabelHints } from '../entity-label';
+
+/** Ruta que se guarda en la auditoría: sin query string si la ruta lo pide (`omitQueryString`). */
+function endpointOf(url: string, config: AuditableOptions): string {
+  const path = config.omitQueryString === true ? url.split('?')[0] : url;
+  return scrubPiiInText(path);
+}
 
 /** Request tal como la usa la auditoría. */
 interface AuditedRequest {
   user?: { id?: string };
-  params?: { id?: string };
+  params?: { id?: string; hubId?: string };
+  /** Solo se lee `type` (apertura manual: vehicular | pedestrian). */
+  body?: { type?: unknown };
   headers: { 'user-agent'?: string };
   ip?: string;
   connection?: { remoteAddress?: string };
@@ -43,6 +52,26 @@ interface AuditedRequest {
    * está, tiene prioridad sobre `tenantContext.organizationId`.
    */
   auditOrganizationId?: string;
+  /**
+   * Entidad afectada cuando ni la respuesta (`id`) ni la ruta (`:id`) la
+   * traen (p. ej. una acción del usuario sobre su propia cuenta).
+   */
+  auditEntityId?: string;
+  /**
+   * Autor de la operación cuando la ruta es PÚBLICA (sin sesión) pero un token
+   * de un solo uso ya identificó a la cuenta (p. ej. confirmar el cambio de
+   * correo). Lo fija el handler DESPUÉS de validar el token; sin sesión, la
+   * bitácora no sabría de quién es la acción.
+   */
+  auditActorId?: string;
+  /**
+   * El handler pide NO registrar esta operación (ni como éxito ni como error):
+   * una acción idempotente que no cambió nada o un rechazo esperado y frecuente
+   * (p. ej. una foto que el análisis de rostro descarta) que solo sería ruido.
+   * Se fija ANTES de terminar el handler. Solo se respeta si el handler declara
+   * `@Auditable({ allowSkip: true })`; si no, se audita igual.
+   */
+  auditSkip?: boolean;
   /** Lo deja `TenantInterceptor` (o un guard de dispositivo) antes del handler. */
   tenantContext?: TenantContext;
 }
@@ -149,20 +178,24 @@ export class AuditInterceptor implements NestInterceptor {
     statusCode: number,
   ): Promise<void> {
     const { config, request } = audit;
+    if (request.auditSkip && config.allowSkip === true) {
+      return;
+    }
     try {
       await this.auditService.log({
         module: config.module,
         action: config.action,
-        userId: audit.userId,
+        userId: this.actorIdOf(audit),
         organizationId: await this.organizationIdOf(audit),
-        entityId: entityIdOf(response) ?? request.params?.id,
+        entityId:
+          request.auditEntityId ?? entityIdOf(response) ?? request.params?.id,
         entityType: config.entityType,
-        newValue:
-          request.auditNewValue !== undefined
-            ? this.sanitizeData(request.auditNewValue, config)
-            : config.captureResponse
-              ? this.sanitizeData(response, config)
-              : undefined,
+        entityLabel: this.entityLabelOf(audit, [
+          response,
+          request.auditNewValue,
+          request.oldValue,
+        ]),
+        newValue: this.newValueOf(audit, response),
         oldValue: config.captureOldValue
           ? this.sanitizeData(request.oldValue, config)
           : undefined,
@@ -170,7 +203,7 @@ export class AuditInterceptor implements NestInterceptor {
           ip: audit.ip,
           userAgent: audit.userAgent,
           // Fase 4 · P7.L: la URL puede traer una patente o un email.
-          endpoint: scrubPiiInText(request.url),
+          endpoint: endpointOf(request.url, config),
           method: request.method,
           statusCode,
           duration: Date.now() - audit.startTime,
@@ -192,19 +225,25 @@ export class AuditInterceptor implements NestInterceptor {
     error: unknown,
   ): Promise<void> {
     const { config, request } = audit;
+    if (request.auditSkip && config.allowSkip === true) {
+      return;
+    }
     try {
       await this.auditService.log({
         module: config.module,
         action: config.action,
-        userId: audit.userId,
+        userId: this.actorIdOf(audit),
         organizationId: await this.organizationIdOf(audit),
-        entityId: request.params?.id,
+        entityId: request.auditEntityId ?? request.params?.id,
         entityType: config.entityType,
+        // El estado anterior (si el handler alcanzó a capturarlo) rotula la
+        // entidad de un intento fallido; nunca se guarda como `oldValue`.
+        entityLabel: this.entityLabelOf(audit, [request.oldValue]),
         metadata: {
           ip: audit.ip,
           userAgent: audit.userAgent,
           // Fase 4 · P7.L: la URL puede traer una patente o un email.
-          endpoint: scrubPiiInText(request.url),
+          endpoint: endpointOf(request.url, config),
           method: request.method,
           statusCode: errorStatusOf(error),
           duration: Date.now() - audit.startTime,
@@ -239,10 +278,16 @@ export class AuditInterceptor implements NestInterceptor {
     if (context) {
       return context.organizationId;
     }
-    if (!audit.userId) {
+    const actorId = this.actorIdOf(audit);
+    if (!actorId) {
       return null;
     }
-    return this.membershipService.getOrganizationIdForUser(audit.userId);
+    return this.membershipService.getOrganizationIdForUser(actorId);
+  }
+
+  /** Quien hizo la operación: la sesión o, en una ruta pública, el que fijó el handler. */
+  private actorIdOf(audit: AuditRequestContext): string | undefined {
+    return audit.request.auditActorId ?? audit.userId;
   }
 
   /**
@@ -261,6 +306,46 @@ export class AuditInterceptor implements NestInterceptor {
     return isCatalogEntity(config)
       ? scrubPiiInText(message)
       : redactQuotedText(message);
+  }
+
+  /**
+   * `newValue` de la operación: lo que dejó el handler (`auditNewValue`) o,
+   * con `captureResponse`, la respuesta (reducida a la instantánea de la
+   * entidad si el decorador la declara). Siempre redactado.
+   */
+  private newValueOf(audit: AuditRequestContext, response: unknown): unknown {
+    const { config, request } = audit;
+    if (request.auditNewValue !== undefined) {
+      return this.sanitizeData(request.auditNewValue, config);
+    }
+    if (!config.captureResponse) {
+      return undefined;
+    }
+    const captured = config.snapshot
+      ? (config.snapshot(response) ?? response)
+      : response;
+    return this.sanitizeData(captured, config);
+  }
+
+  /**
+   * Rótulo legible de la entidad (ver `entity-label.ts`), calculado con los
+   * datos SIN redactar que ya tiene la request. Nunca rompe el registro.
+   */
+  private entityLabelOf(
+    audit: AuditRequestContext,
+    sources: readonly unknown[],
+  ): string | null {
+    const { config, request } = audit;
+    const hints: EntityLabelHints = {
+      hubId: request.params?.hubId,
+      accessType:
+        typeof request.body?.type === 'string' ? request.body.type : undefined,
+    };
+    try {
+      return deriveEntityLabel(config.entityType, sources, hints);
+    } catch {
+      return null;
+    }
   }
 
   private sanitizeData(data: unknown, config: AuditableOptions): unknown {

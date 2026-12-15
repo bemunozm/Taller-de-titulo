@@ -13,6 +13,9 @@ from typing import Callable, Optional
 
 DEFAULT_INTERVAL_SECONDS = 60.0
 WARN_RATIO = 0.8
+# Rest mode: with less ACTIVE time than this in the window the rate is not
+# meaningful (startup, a single short pass) and no WARNING is raised.
+MIN_ACTIVE_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,9 @@ class ThroughputReport:
     configured_fps: float
     effective_fps: float
     low: bool
+    # Rest mode: seconds the camera was ACTIVE in the window. `effective_fps` is then
+    # processed / active_seconds (frames are only offered while active).
+    active_seconds: Optional[float] = None
 
 
 class ThroughputMeter:
@@ -31,9 +37,12 @@ class ThroughputMeter:
     `dropped` = offered while busy, `processed` = frames whose processing finished."""
 
     def __init__(self, interval: float = DEFAULT_INTERVAL_SECONDS, warn_ratio: float = WARN_RATIO,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 min_active_seconds: float = MIN_ACTIVE_SECONDS) -> None:
         self.interval = float(interval)
         self.warn_ratio = float(warn_ratio)
+        self.min_active_seconds = float(min_active_seconds)
+        self._active_mark = 0.0
         self._clock = clock
         self._lock = threading.Lock()
         self._offered = 0
@@ -53,20 +62,35 @@ class ThroughputMeter:
         with self._lock:
             self._processed += 1
 
-    def poll(self, configured_fps: float) -> Optional[ThroughputReport]:
+    def poll(self, configured_fps: float, active_total: Optional[float] = None) -> Optional[ThroughputReport]:
         """Returns the report of the window and starts a new one once `interval`
-        elapsed; None before that (the common, near-free case)."""
+        elapsed; None before that (the common, near-free case).
+
+        `active_total` (rest mode): CUMULATIVE seconds the camera has been active. The
+        deficit is then measured over the active time of the window only: while at rest
+        no frame is offered and that is not a shortfall. The WARNING still needs
+        `min_active_seconds` of activity to mean anything."""
         now = self._clock()
         if now - self._since < self.interval:
             return None
         with self._lock:
             seconds = max(now - self._since, 1e-9)
-            effective = self._processed / seconds
             configured = float(configured_fps or 0.0)
+            active: Optional[float] = None
+            if active_total is not None:
+                active = max(0.0, float(active_total) - self._active_mark)
+                self._active_mark = float(active_total)
+            if active is None:
+                effective = self._processed / seconds
+                measurable = True
+            else:
+                effective = self._processed / active if active > 0 else 0.0
+                measurable = active >= self.min_active_seconds
             report = ThroughputReport(
                 seconds=seconds, offered=self._offered, processed=self._processed,
                 dropped=self._dropped, configured_fps=configured, effective_fps=effective,
-                low=configured > 0 and effective < self.warn_ratio * configured,
+                low=measurable and configured > 0 and effective < self.warn_ratio * configured,
+                active_seconds=active,
             )
             self._offered = self._processed = self._dropped = 0
             self._since = now
@@ -74,8 +98,11 @@ class ThroughputMeter:
 
 
 def format_report(report: ThroughputReport) -> str:
-    return ('Throughput %.0fs: offered=%d processed=%d dropped(busy)=%d effective=%.2f fps '
+    line = ('Throughput %.0fs: offered=%d processed=%d dropped(busy)=%d effective=%.2f fps '
             'configured=%.2f fps (%.0f%%)' % (
                 report.seconds, report.offered, report.processed, report.dropped,
                 report.effective_fps, report.configured_fps,
                 100.0 * report.effective_fps / report.configured_fps if report.configured_fps else 0.0))
+    if report.active_seconds is not None:
+        line += ' sobre %.0fs activos' % report.active_seconds
+    return line

@@ -8,7 +8,7 @@ import { Visit } from '../visits/entities/visit.entity';
 import { requiredString, rowsOf } from './sql-rows';
 
 /** Versión del formato del archivo (cambia si cambia la forma). */
-export const DATA_EXPORT_FORMAT_VERSION = 1;
+export const DATA_EXPORT_FORMAT_VERSION = 8;
 
 /**
  * Archivo que entrega `GET /auth/me/data-export` (Fase 4 · P7.R, Ley 21.719
@@ -23,7 +23,68 @@ export interface PersonalDataExport {
   family: ExportedFamily | null;
   vehicles: ExportedVehicle[];
   visitsHosted: ExportedVisit[];
+  /** Solicitudes de invitación que el titular pidió para su hogar. */
+  householdInvitations: ExportedHouseholdInvitation[];
   notifications: ExportedNotification[];
+  /** Consentimiento biométrico y poses del rostro registradas (sin vectores ni imágenes). */
+  biometrics: ExportedBiometrics;
+  /** Cambio de correo propio que espera confirmación (formatVersion 7); null si no hay uno vigente. */
+  pendingEmailChange: ExportedPendingEmailChange | null;
+}
+
+/**
+ * Cambio de correo pendiente y vigente del titular. La dirección nueva va
+ * COMPLETA (es dato de la propia persona, que la escribió); nunca el token ni
+ * su hash.
+ */
+export interface ExportedPendingEmailChange {
+  newEmail: string;
+  requestedAt: string;
+  expiresAt: string;
+}
+
+/**
+ * Datos biométricos del titular (formatVersion 5). El rastro: cuándo dio y
+ * revocó el consentimiento, con qué versión del texto, la evidencia que se
+ * guardó (IP, user-agent, edad al otorgar y declaración de mayoría de edad:
+ * son datos de la propia persona) y qué poses tiene registradas (pose, fecha
+ * y calidad). NUNCA el vector del rostro, el recorte ni la clave del objeto.
+ */
+export interface ExportedBiometrics {
+  /** Todos los consentimientos (vigente y revocados), del más nuevo al más antiguo. */
+  consents: Array<{
+    textVersion: string;
+    grantedAt: string;
+    revokedAt: string | null;
+    /** self | admin_on_request | account_disabled | erasure | text_changed | underage | inactive */
+    revokeReason: string | null;
+    /** Edad registrada en la cuenta al otorgar (null si no constaba). */
+    ageAtGrant: number | null;
+    /** Declaró ser mayor de 18 años al otorgar. */
+    adultDeclared: boolean;
+    /** IP de la request del consentimiento; null una vez vencido su plazo (RETENTION_BIOMETRIC_EVIDENCE_DAYS) o suprimida. */
+    ip: string | null;
+    /** User-agent de la request del consentimiento; mismo plazo que la IP. */
+    userAgent: string | null;
+  }>;
+  /** Poses ACTIVAS hoy (las purgadas no se listan). */
+  enrollments: Array<{
+    pose: string;
+    createdAt: string;
+    quality: number;
+  }>;
+  /**
+   * Pasos peatonales en que el sistema identificó a la persona o un
+   * administrador la confirmó (identificación en sombra). Solo sus propios
+   * cruces: fecha, cámara y resultado; sin datos de terceros, puntajes ni
+   * imágenes.
+   */
+  faceIdentifications: Array<{
+    crossedAt: string;
+    cameraName: string | null;
+    identifiedBySystem: boolean;
+    confirmedByAdministrator: boolean;
+  }>;
 }
 
 export interface ExportedProfile {
@@ -34,9 +95,22 @@ export interface ExportedProfile {
   rut: string | null;
   phone: string | null;
   age: number | null;
-  profilePicture: string | null;
+  /**
+   * Si el titular tiene foto de perfil. NO se exporta la clave del objeto ni
+   * una URL (la foto vive en un bucket privado y se pide con sesión a
+   * `GET /users/:id/profile-picture`).
+   */
+  hasProfilePicture: boolean;
   roles: string[];
   condominium: { id: string; name: string } | null;
+  /** Cuándo terminó el onboarding del residente (`null` si no lo ha hecho). */
+  onboardingCompletedAt: string | null;
+  /** Versión de la política de privacidad que aceptó y cuándo. */
+  privacyPolicyAcceptedVersion: string | null;
+  privacyPolicyAcceptedAt: string | null;
+  /** Versión de los términos de uso que aceptó y cuándo (formatVersion 8). */
+  termsAcceptedVersion: string | null;
+  termsAcceptedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -45,6 +119,8 @@ export interface ExportedFamily {
   id: string;
   name: string;
   description: string | null;
+  /** Si el titular es el titular del hogar de esta familia. */
+  isHouseholdHead: boolean;
   unit: {
     identifier: string;
     block: string | null;
@@ -82,6 +158,20 @@ export interface ExportedVisit {
   usedCount: number;
   createdAt: string;
   anonymized: boolean;
+}
+
+/**
+ * Solicitud de invitación que pidió el titular. Del invitado (tercero) va solo
+ * el nombre: nunca su RUT, correo ni teléfono.
+ */
+export interface ExportedHouseholdInvitation {
+  id: string;
+  /** Nombre del invitado (`null` si sus datos ya se depuraron). */
+  guestName: string | null;
+  status: string;
+  createdAt: string;
+  decidedAt: string | null;
+  rejectionReason: string | null;
 }
 
 /**
@@ -140,11 +230,22 @@ export class DataExportService {
     if (!user) {
       throw new NotFoundException('Usuario no encontrado');
     }
-    const [condominium, vehicles, visits, notifications] = await Promise.all([
+    const [
+      condominium,
+      vehicles,
+      visits,
+      invitations,
+      notifications,
+      biometrics,
+      pendingEmailChange,
+    ] = await Promise.all([
       this.findCondominium(userId),
       this.findVehicles(userId),
       this.findVisitsHosted(userId),
+      this.findHouseholdInvitations(userId),
       this.findNotifications(userId),
+      this.findBiometrics(userId),
+      this.findPendingEmailChange(userId),
     ]);
     return {
       formatVersion: DATA_EXPORT_FORMAT_VERSION,
@@ -153,7 +254,88 @@ export class DataExportService {
       family: toFamily(user),
       vehicles,
       visitsHosted: visits,
+      householdInvitations: invitations,
       notifications,
+      biometrics,
+      pendingEmailChange,
+    };
+  }
+
+  /** Cambio de correo pendiente y NO vencido; lista blanca de columnas (sin tokenHash). */
+  private async findPendingEmailChange(
+    userId: string,
+  ): Promise<ExportedPendingEmailChange | null> {
+    const [row] = rowsOf(
+      await this.dataSource.query(
+        `SELECT "newEmail", "createdAt", "expiresAt"
+           FROM "pending_email_changes"
+          WHERE "userId" = $1 AND "expiresAt" > now()`,
+        [userId],
+      ),
+    );
+    if (!row) {
+      return null;
+    }
+    return {
+      newEmail: requiredString(row.newEmail, 'newEmail'),
+      requestedAt: isoRequired(row.createdAt as Date),
+      expiresAt: isoRequired(row.expiresAt as Date),
+    };
+  }
+
+  /** Consentimientos y poses activas: lista blanca de columnas (sin `embedding` ni `photoKey`). */
+  private async findBiometrics(userId: string): Promise<ExportedBiometrics> {
+    const [consents, enrollments, identifications] = await Promise.all<unknown>(
+      [
+        this.dataSource.query(
+          `SELECT "textVersion", "grantedAt", "revokedAt", "revokeReason",
+                "ageAtGrant", "adultDeclared", "ip", "userAgent"
+           FROM "biometric_consents" WHERE "userId" = $1
+          ORDER BY "grantedAt" DESC, "id" DESC`,
+          [userId],
+        ),
+        this.dataSource.query(
+          `SELECT "pose", "createdAt", "quality"
+           FROM "face_enrollments" WHERE "userId" = $1 AND "deletedAt" IS NULL
+          ORDER BY "createdAt", "id"`,
+          [userId],
+        ),
+        this.dataSource.query(
+          `SELECT p."crossedAt", cam."name" AS "cameraName",
+                (f."matchedUserId" = $1) AS "identified",
+                (f."confirmedUserId" = $1) AS "confirmed"
+           FROM "face_identifications" f
+           JOIN "pedestrian_passages" p ON p."id" = f."passageId"
+           LEFT JOIN "camera" cam ON cam."id" = f."cameraId"
+          WHERE f."matchedUserId" = $1 OR f."confirmedUserId" = $1
+          ORDER BY p."crossedAt" DESC, f."id" DESC`,
+          [userId],
+        ),
+      ],
+    );
+    return {
+      consents: rowsOf(consents).map((row) => ({
+        textVersion: requiredString(row.textVersion, 'textVersion'),
+        grantedAt: isoRequired(row.grantedAt as Date),
+        revokedAt: iso(row.revokedAt as Date | null),
+        revokeReason:
+          typeof row.revokeReason === 'string' ? row.revokeReason : null,
+        ageAtGrant: typeof row.ageAtGrant === 'number' ? row.ageAtGrant : null,
+        adultDeclared: row.adultDeclared === true,
+        ip: typeof row.ip === 'string' ? row.ip : null,
+        userAgent: typeof row.userAgent === 'string' ? row.userAgent : null,
+      })),
+      enrollments: rowsOf(enrollments).map((row) => ({
+        pose: requiredString(row.pose, 'pose'),
+        createdAt: isoRequired(row.createdAt as Date),
+        quality: Number(row.quality),
+      })),
+      faceIdentifications: rowsOf(identifications).map((row) => ({
+        crossedAt: isoRequired(row.crossedAt as Date),
+        cameraName: typeof row.cameraName === 'string' ? row.cameraName : null,
+        identifiedBySystem: row.identified === true,
+        confirmedByAdministrator: row.confirmed === true,
+      })),
     };
   }
 
@@ -174,6 +356,29 @@ export class DataExportService {
       id: requiredString(row.id, 'id'),
       name: requiredString(row.name, 'name'),
     };
+  }
+
+  private async findHouseholdInvitations(
+    userId: string,
+  ): Promise<ExportedHouseholdInvitation[]> {
+    const rows = rowsOf(
+      await this.dataSource.query(
+        `SELECT "id", "name", "status", "createdAt", "decidedAt", "rejectionReason"
+           FROM "household_invitations"
+          WHERE "requestedById" = $1
+          ORDER BY "createdAt" DESC, "id" DESC`,
+        [userId],
+      ),
+    );
+    return rows.map((row) => ({
+      id: requiredString(row.id, 'id'),
+      guestName: typeof row.name === 'string' ? row.name : null,
+      status: requiredString(row.status, 'status'),
+      createdAt: isoRequired(row.createdAt as Date),
+      decidedAt: iso(row.decidedAt as Date | null),
+      rejectionReason:
+        typeof row.rejectionReason === 'string' ? row.rejectionReason : null,
+    }));
   }
 
   private async findVehicles(userId: string): Promise<ExportedVehicle[]> {
@@ -201,6 +406,10 @@ export class DataExportService {
       where: { host: { id: userId } },
       order: { createdAt: 'DESC' },
       loadEagerRelations: false,
+      // Borrado lógico: el titular puede haber "eliminado" la visita de su
+      // historial, pero el dato sigue almacenado hasta la retención y su
+      // derecho de acceso lo cubre.
+      withDeleted: true,
     });
     return visits.map((visit) => ({
       id: visit.id,
@@ -253,9 +462,14 @@ function toProfile(
     rut: user.rut,
     phone: user.phone,
     age: user.age ?? null,
-    profilePicture: user.profilePicture,
+    hasProfilePicture: Boolean(user.profilePictureKey || user.profilePicture),
     roles: (user.roles ?? []).map((role) => role.name).sort(),
     condominium,
+    onboardingCompletedAt: iso(user.onboardingCompletedAt),
+    privacyPolicyAcceptedVersion: user.privacyPolicyAcceptedVersion ?? null,
+    privacyPolicyAcceptedAt: iso(user.privacyPolicyAcceptedAt),
+    termsAcceptedVersion: user.termsAcceptedVersion ?? null,
+    termsAcceptedAt: iso(user.termsAcceptedAt),
     createdAt: isoRequired(user.createdAt),
     updatedAt: isoRequired(user.updatedAt),
   };
@@ -271,6 +485,7 @@ function toFamily(user: User): ExportedFamily | null {
     id: family.id,
     name: family.name,
     description: family.description,
+    isHouseholdHead: family.headUserId === user.id,
     unit: unit
       ? {
           identifier: unit.identifier,

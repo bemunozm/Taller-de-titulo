@@ -391,9 +391,10 @@ def worker_module(monkeypatch):
     return importlib.import_module('lpr.processor.worker')
 
 
-def make_worker(worker_module, tmp_path, url):
+def make_worker(worker_module, tmp_path, url, sub_url=None):
     cfg = WorkerConfig(camera_id='6f1c2a40-0000-4000-8000-000000000001', backend_url='http://b.test/api/v1/d',
-                       detections_dir=str(tmp_path), sample_fps=8.0, poll_interval=0.125, rtsp_url=url)
+                       detections_dir=str(tmp_path), sample_fps=8.0, poll_interval=0.125, rtsp_url=url,
+                       sub_rtsp_url=sub_url)
     return worker_module.LprWorker(cfg, lambda _f, _c: [], SimpleNamespace())
 
 
@@ -420,6 +421,55 @@ def test_worker_reposo_sin_sufijo_hd_cae_al_bucle_normal(worker_module, tmp_path
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton')
     assert w._rest_substream_url() is None
     w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_prefiere_el_sub_stream_explicito(worker_module, tmp_path, rest_env):
+    """Con los workers leyendo del MediaMTX central la URL principal ya no termina en "-hd":
+    el backend manda el sub explicito y manda sobre la derivacion."""
+    w = make_worker(worker_module, tmp_path, 'rtsp://u:p@mediamtx:8554/porton',
+                    sub_url='rtsp://u:p@mediamtx:8554/porton__sub')
+    assert w._rest_substream_url() == 'rtsp://u:p@mediamtx:8554/porton__sub'
+    w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_explicito_gana_incluso_si_la_url_si_es_derivable(worker_module, tmp_path, rest_env):
+    w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd', sub_url='rtsp://otro:8554/sub')
+    assert w._rest_substream_url() == 'rtsp://otro:8554/sub'
+    w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_sin_sub_explicito_sigue_derivando(worker_module, tmp_path, rest_env):
+    w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd', sub_url=None)
+    assert w._rest_substream_url() == 'rtsp://relay:8554/porton'
+    w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_explicito_sin_pyav_cae_al_bucle_normal(worker_module, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, 'LPR_REST_MODE', True)
+    monkeypatch.setattr('lpr.utils.stream_reader.av_available', lambda: False)
+    w = make_worker(worker_module, tmp_path, 'rtsp://m/porton', sub_url='rtsp://m/porton__sub')
+    assert w._rest_substream_url() is None
+    w.executor.shutdown(wait=False)
+
+
+def test_worker_reposo_apagado_ignora_el_sub_explicito(worker_module, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, 'LPR_REST_MODE', False)
+    w = make_worker(worker_module, tmp_path, 'rtsp://m/porton', sub_url='rtsp://m/porton__sub')
+    assert w._rest_substream_url() is None
+    w.executor.shutdown(wait=False)
+
+
+def test_config_del_worker_no_filtra_las_urls_en_el_repr():
+    cfg = WorkerConfig(camera_id='cam', rtsp_url='rtsp://u:clave@m/porton', sub_rtsp_url='rtsp://u:clave@m/porton__sub')
+    assert 'clave' not in repr(cfg) and 'clave' not in str(cfg)
+
+
+def test_build_worker_config_lleva_el_sub_stream():
+    from lpr.settings import build_worker_config
+    cfg = build_worker_config('rtsp://m/porton', 'cam-1', None, None, sub_rtsp_url='rtsp://m/porton__sub')
+    assert cfg.sub_rtsp_url == 'rtsp://m/porton__sub'
+    assert build_worker_config('rtsp://m/porton', 'cam-1', None, None).sub_rtsp_url is None
+    assert build_worker_config('rtsp://m/porton', 'cam-1', None, None, sub_rtsp_url='').sub_rtsp_url is None
 
 
 def test_worker_reposo_sin_pyav_cae_al_bucle_normal(worker_module, tmp_path, monkeypatch):
@@ -467,6 +517,7 @@ def test_start_capture_loop_reposo_sin_modelo_cae_al_bucle_viejo(worker_module, 
     assert Cap.released is False                      # no toco la captura
 
 
+@pytest.mark.usefixtures('sequential_pipeline')
 def test_submit_frame_bloqueante_espera_al_cuadro_en_curso(worker_module, tmp_path):
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd')
     gate = threading.Event()
@@ -509,9 +560,10 @@ def test_desactivar_libera_los_pendientes_y_para_el_hd(worker_module, tmp_path):
     calls = []
     w._rest = SimpleNamespace(hd=SimpleNamespace(deactivate=lambda: calls.append('hd-off'),
                                                  activate=lambda: calls.append('hd-on')))
-    w.flush_pending = lambda: calls.append('flush') or 2
+    w.flush_pending = lambda *_a: calls.append('flush') or 2
     w._rest_activate()
     w._rest_deactivate()
+    w._flush_future.result(3)                       # el vaciado corre en segundo plano
     assert calls == ['hd-on', 'hd-off', 'flush']
     w.executor.shutdown(wait=False)
 
@@ -982,7 +1034,7 @@ def test_h6_el_catchup_bloqueante_no_retiene_el_lock_de_reposo(worker_module, tm
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd')
     entered, release = threading.Event(), threading.Event()
 
-    def slow_submit(frame, now_ts=None, track_now=None, block=False):
+    def slow_submit(frame, now_ts=None, track_now=None, block=False, max_wait=None, activation=None):
         entered.set()
         release.wait(3)
 
@@ -1007,7 +1059,8 @@ def test_h8_el_puente_del_reloj_es_al_menos_dos_intervalos(worker_module, tmp_pa
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd')
     w.cfg = w.cfg.model_copy(update={'poll_interval': poll})
     seen = []
-    w.submit_frame = lambda frame, now_ts=None, track_now=None, block=False: seen.append((now_ts, track_now))
+    w.submit_frame = lambda frame, now_ts=None, track_now=None, block=False, max_wait=None, activation=None: seen.append(
+        (now_ts, track_now))
     rt = _hd_rt([(0.0, False), (1.5, False)])
     t = threading.Thread(target=w._rest_hd_loop, args=(rt,), daemon=True)
     t.start()
@@ -1036,7 +1089,8 @@ def test_h7_un_error_en_un_cuadro_no_tumba_el_bucle_del_sub_stream(worker_module
         return []
 
     sub.next_frames = next_frames
-    ctl = SimpleNamespace(tick=lambda: None, sub_decoded=0, poll_window=lambda: None, observe=lambda m: None)
+    ctl = SimpleNamespace(tick=lambda: None, sub_decoded=0, poll_window=lambda: None, observe=lambda m: None,
+                          set_idle_floor=lambda s: None, active_seconds=lambda: 0.0)
     rt = SimpleNamespace(hd=SimpleNamespace(failed=False), sub=sub, controller=ctl, change=None, sub_gate=None,
                          presence=None)
     with pytest.raises(SystemExit):
@@ -1050,7 +1104,7 @@ def test_hd_no_envia_un_cuadro_si_se_desactivo_justo_antes_del_submit(worker_mod
 
     w = make_worker(worker_module, tmp_path, 'rtsp://relay:8554/porton-hd')
     seen = []
-    w.submit_frame = lambda *a, **k: seen.append(1)
+    w._process_frame = lambda *a, **k: seen.append(1)   # submit_frame real: la conversion es perezosa
     rt = SimpleNamespace(hd=HdFake([]), stop=threading.Event(), controller=SimpleNamespace(hd_decoded=0))
 
     def image():

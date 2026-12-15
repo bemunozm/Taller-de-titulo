@@ -11,6 +11,9 @@ import { AuthModule } from 'src/auth/auth.module';
 import { UsersModule } from 'src/users/users.module';
 import { MediamtxSyncService } from './mediamtx-sync.service';
 import { LprAccessConfigWarner } from './lpr-access-config.warner';
+import { CameraStatusService } from './camera-status.service';
+import { PlateReaderMonitor } from './plate-reader-monitor.service';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
@@ -18,17 +21,26 @@ import { LprAccessConfigWarner } from './lpr-access-config.warner';
     MediamtxModule,
     AuthModule,
     UsersModule,
+    // Aviso `camera.down` (lector de patentes detenido).
+    NotificationsModule,
   ],
   controllers: [CamerasController],
   // Fase 4 · P6.M: MediamtxSyncService re-registra las cámaras al arrancar y
   // cuando MediaMTX se reinicia (sus paths viven en memoria).
   providers: [
     CamerasService,
+    CameraStatusService,
     CameraViewGuard,
     WorkerNotifierService,
     MediamtxSyncService,
     LprAccessConfigWarner,
+    PlateReaderMonitor,
   ],
-  exports: [CameraViewGuard, CamerasService, WorkerNotifierService],
+  exports: [
+    CameraViewGuard,
+    CamerasService,
+    WorkerNotifierService,
+    CameraStatusService,
+  ],
 })
 export class CamerasModule {}

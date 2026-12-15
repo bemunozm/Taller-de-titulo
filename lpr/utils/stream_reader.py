@@ -97,7 +97,12 @@ class AvSession:
         self.stream = streams[0]
         ctx = self.stream.codec_context
         if decode_threads > 0:
+            # Tope explicito de hilos del decoder: sin el, 'AUTO' abre un hilo por
+            # nucleo y el decode compite con la inferencia. Con 1 hilo no hay
+            # paralelismo posible; con mas, frame+slice (AUTO) acotado por `thread_count`.
             ctx.thread_count = decode_threads
+            if decode_threads > 1:
+                ctx.thread_type = 'AUTO'
         else:
             ctx.thread_type = 'AUTO'
         self._time_base = float(self.stream.time_base) if self.stream.time_base else None
@@ -179,6 +184,7 @@ class StreamReader:
         self._active = False
         self._activation = 0
         self._activation_head = 0
+        self._activation_head_ts: Optional[float] = None
         self._cursor: Optional[int] = None
         self._skip_until_key_after = -1
         self._dec_generation = -1
@@ -307,6 +313,7 @@ class StreamReader:
             self._activation += 1
             self._cursor = None            # se fija en el proximo next_frames (ultimo keyframe)
             self._activation_head = self.ring.next_seq
+            self._activation_head_ts = self.ring.newest_ts()
             self._active = True
             return self._activation
 
@@ -314,6 +321,21 @@ class StreamReader:
         with self._lock:
             self._active = False
             self._cursor = None
+
+    @property
+    def ring_seconds(self) -> float:
+        """Cobertura configurada del anillo (el atraso del consumidor debe quedar bajo esto)."""
+        return self.ring.max_seconds
+
+    @property
+    def activation_head_ts(self) -> Optional[float]:
+        """Hora del paquete mas nuevo del anillo al activar: los cuadros anteriores a
+        el son el catch-up; lo posterior es vivo."""
+        return self._activation_head_ts
+
+    def newest_ts(self) -> Optional[float]:
+        """Hora del paquete mas reciente demuxado (borde vivo del anillo)."""
+        return self.ring.newest_ts()
 
     def _resync(self, timeout: float) -> bool:
         """Posiciona el cursor en el ultimo keyframe y reinicia el decoder."""

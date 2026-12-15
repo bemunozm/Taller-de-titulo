@@ -11,15 +11,23 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
+from lpr.detector.runtime import ModelUnavailable
 from lpr.processor.vehicle_tracker import VEHICLE_CLASSES, _load_ultralytics_model, default_model_ref
 
 Box = Tuple[float, float, float, float]
+# El sub-stream tiene siempre la misma forma (640x360 -> red 384x640): multiplos de 32.
+PRESENCE_SHAPE_MULTIPLE = 32
+
+
+def _load_presence_model(model_ref: str) -> Any:
+    """Instancia PROPIA del modelo de vehiculos, sin estado de seguimiento (solo `predict`)."""
+    return _load_ultralytics_model(model_ref, multiple=PRESENCE_SHAPE_MULTIPLE, stateful=False)
 
 
 class VehicleBoxDetector:
     def __init__(self, model_ref: Optional[str] = None, device: Optional[str] = None, imgsz: int = 640,
                  conf: float = 0.3, classes: Sequence[int] = VEHICLE_CLASSES, model: Any = None,
-                 model_loader: Callable[[str], Any] = _load_ultralytics_model) -> None:
+                 model_loader: Callable[[str], Any] = _load_presence_model) -> None:
         self.device = device
         self.imgsz = int(imgsz)
         self.conf = float(conf)
@@ -45,6 +53,9 @@ class VehicleBoxDetector:
             kwargs['device'] = self.device
         try:
             results = self._model.predict(image, **kwargs)
+        except ModelUnavailable:
+            self.available = False  # el runtime ya registro el error UNA vez
+            return []
         except Exception:
             logging.exception('Fallo la deteccion de presencia en este cuadro')
             return []

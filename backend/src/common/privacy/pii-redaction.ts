@@ -80,6 +80,10 @@ const SECRET_KEYS: ReadonlySet<string> = new Set([
   'apikey',
   'key',
   'qrcode',
+  // Código corto escrito de una visita: la misma credencial que `qrCode`. El
+  // lookup (`POST /visits/lookup`) no registra su cuerpo; esto cubre la visita
+  // que viaja en las respuestas auditadas (check-in/out, validate).
+  'shortcode',
   'sourceurl',
   'encryptedsourceurl',
 ]);
@@ -140,8 +144,15 @@ const FIELD_RULES: ReadonlyMap<string, FieldRule> = new Map<string, FieldRule>([
     'photo',
     'avatar',
     'profilepicture',
+    // Claves de objeto de Cloudflare R2 (contracts/media-storage.json): nunca a la bitácora.
+    'profilepicturekey',
+    'snapshotkey',
+    'platecropkey',
+    'fullframekey',
+    'objectkey',
     'snapshot',
     'snapshotjpegb64',
+    'fullframejpegb64',
     'fullframepath',
     'qrdataurl',
     'transcript',

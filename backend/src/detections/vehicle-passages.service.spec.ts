@@ -342,6 +342,306 @@ describe('VehiclePassagesService', () => {
     });
   });
 
+  describe('claim: cámara de acceso con sentido fijo', () => {
+    type OtherReading = {
+      direction: 'entry' | 'exit';
+      source: DirectionReading['source'];
+    };
+    /** Lecturas de OTRAS cámaras en la pasada (lo que devuelve la consulta de origen). */
+    let others: OtherReading[];
+
+    beforeEach(() => {
+      others = [];
+      manager.query.mockImplementation((sql: string) =>
+        Promise.resolve(
+          sql.includes('"plate_detections"')
+            ? others.map((o) => ({ direction: o.direction, source: o.source }))
+            : [],
+        ),
+      );
+    });
+
+    const claimFixed = (
+      r: DirectionReading,
+      fixedDirection: 'entry' | 'exit' | null,
+    ): Promise<PassageClaim> =>
+      service.claim(detection(), r, { decidesAccess: true, fixedDirection });
+
+    const originQueries = (): Array<[string, unknown[]]> =>
+      (manager.query.mock.calls as Array<[string, unknown[]]>).filter(([sql]) =>
+        sql.includes('"plate_detections"'),
+      );
+
+    /** Pasada de solo registro (Portón HD) con la entrada medida por línea hace 37 s. */
+    const registerLed = (overrides: Partial<VehiclePassage> = {}) =>
+      passage({
+        decidesAccess: false,
+        direction: 'entry',
+        directionSource: 'line',
+        firstSeenAt: new Date(NOW - 37_000),
+        lastSeenAt: new Date(NOW - 36_000),
+        leaderClaimedAt: new Date(NOW - 37_000),
+        ...overrides,
+      });
+
+    const promotedUpdates = () =>
+      (manager.update.mock.calls as Array<[unknown, unknown, object]>).filter(
+        ([, , patch]) =>
+          (patch as { decidesAccess?: boolean }).decidesAccess === true,
+      );
+
+    it('INCIDENTE: la entrada la midió OTRA cámara -> la cámara de salida no promueve: evidencia con el motivo', async () => {
+      manager.find.mockResolvedValue([registerLed()]);
+      others = [{ direction: 'entry', source: 'line' }];
+
+      const result = await claimFixed(reading('exit', 'camera'), 'exit');
+
+      expect(result.kind).toBe('sighting');
+      expect(promotedUpdates()).toHaveLength(0);
+      expect(result.detection.passageId).toBe('passage-1');
+      expect(result.detection.meta?.access_skipped_reason).toContain(
+        'Cámara de salida: el vehículo venía entrando',
+      );
+      expect(result.passage.direction).toBe('entry');
+      // La consulta de origen excluye a ESTA cámara y a las variantes de OCR.
+      const [sql, params] = originQueries()[0];
+      expect(sql).toContain('d."cameraId" <> $2');
+      expect(sql).toContain('plate_variant_of_passage');
+      expect(params).toEqual(['passage-1', 'cam-1']);
+    });
+
+    it('la lectura bloqueada es evidencia pero NO desliza la ventana (sin lastSeenAt), y sí cuenta', async () => {
+      manager.find.mockResolvedValue([registerLed()]);
+      others = [{ direction: 'entry', source: 'line' }];
+
+      const result = await claimFixed(reading('exit', 'camera'), 'exit');
+
+      const [[, , patch]] = manager.update.mock.calls as Array<
+        [unknown, unknown, { lastSeenAt?: Date; direction?: string }]
+      >;
+      expect(patch).not.toHaveProperty('lastSeenAt');
+      expect(patch.direction).toBeUndefined();
+      expect(result.passage.sightingCount).toBe(2);
+      expect(result.passage.lastSeenAt).toEqual(new Date(NOW - 36_000));
+    });
+
+    it('una lectura NO bloqueada sigue deslizando la ventana', async () => {
+      manager.find.mockResolvedValue([registerLed()]);
+
+      await claimFixed(reading('exit', 'camera'), 'exit');
+
+      const patch = (
+        manager.update.mock.calls as Array<
+          [unknown, unknown, { lastSeenAt?: Date; sightingCount?: unknown }]
+        >
+      ).find(([, , p]) => p.sightingCount !== undefined)?.[2];
+      expect(patch?.lastSeenAt).toEqual(new Date(NOW));
+    });
+
+    it('cámara de entrada simétrica: salida medida por otra cámara -> evidencia', async () => {
+      manager.find.mockResolvedValue([registerLed({ direction: 'exit' })]);
+      others = [{ direction: 'exit', source: 'line' }];
+
+      const result = await claimFixed(reading('entry', 'camera'), 'entry');
+
+      expect(result.kind).toBe('sighting');
+      expect(result.detection.meta?.access_skipped_reason).toContain(
+        'Cámara de entrada: el vehículo venía saliendo',
+      );
+    });
+
+    it('una dirección fija de OTRA cámara (camera) también bloquea', async () => {
+      manager.find.mockResolvedValue([
+        registerLed({ directionSource: 'camera' }),
+      ]);
+      others = [{ direction: 'entry', source: 'camera' }];
+
+      const result = await claimFixed(reading('exit', 'camera'), 'exit');
+
+      expect(result.kind).toBe('sighting');
+    });
+
+    it('la entrada de la pasada viene SOLO de lecturas de esta cámara (sin otras): decide, no se bloquea a sí misma', async () => {
+      manager.find.mockResolvedValue([registerLed()]);
+      others = [];
+
+      const result = await claimFixed(reading('exit', 'camera'), 'exit');
+
+      expect(result).toMatchObject({ kind: 'leader', promoted: true });
+      expect(result.detection.meta?.access_skipped_reason).toBeUndefined();
+    });
+
+    it.each([
+      ['dirección débil (width) de otra cámara', 'entry', 'width'],
+      ['misma dirección de otra cámara', 'exit', 'line'],
+    ] as const)(
+      '%s: no bloquea (abre como hoy)',
+      async (_l, direction, source) => {
+        manager.find.mockResolvedValue([
+          registerLed({ direction, directionSource: source }),
+        ]);
+        others = [{ direction, source }];
+
+        const result = await claimFixed(reading('exit', 'camera'), 'exit');
+
+        expect(result).toMatchObject({ kind: 'leader', promoted: true });
+      },
+    );
+
+    it('direction both / sin definir (fixedDirection null): promueve y ni consulta el origen', async () => {
+      manager.find.mockResolvedValue([registerLed()]);
+      others = [{ direction: 'entry', source: 'line' }];
+
+      const result = await claimFixed(reading('exit', 'camera'), null);
+
+      expect(result).toMatchObject({ kind: 'leader', promoted: true });
+      expect(originQueries()).toHaveLength(0);
+    });
+
+    it('la medición propia de mayor prioridad corrige a la de otra cámara más débil: no hay contradicción', async () => {
+      manager.find.mockResolvedValue([
+        registerLed({ directionSource: 'camera' }),
+      ]);
+      others = [{ direction: 'entry', source: 'camera' }];
+
+      const result = await claimFixed(reading('exit', 'line'), 'exit');
+
+      expect(result).toMatchObject({ kind: 'leader', promoted: true });
+      expect(result.passage.direction).toBe('exit');
+    });
+
+    it('REVERSA: pasada de entrada con más de 15 s y salida medida por línea abre pasada nueva que decide', async () => {
+      manager.find.mockResolvedValue([registerLed()]);
+      others = [{ direction: 'entry', source: 'line' }];
+
+      const result = await claimFixed(reading('exit', 'line'), 'exit');
+
+      expect(result).toMatchObject({ kind: 'leader', promoted: false });
+      expect(manager.create).toHaveBeenCalledWith(
+        VehiclePassage,
+        expect.objectContaining({ direction: 'exit', decidesAccess: true }),
+      );
+    });
+
+    it('reversa antes de 15 s: la lectura contraria de esta cámara es evidencia y no decide', async () => {
+      manager.find.mockResolvedValue([
+        registerLed({ firstSeenAt: new Date(NOW - 5_000) }),
+      ]);
+      others = [{ direction: 'entry', source: 'line' }];
+
+      const result = await claimFixed(reading('exit', 'line'), 'exit');
+
+      expect(result.kind).toBe('sighting');
+    });
+
+    it('pasada NUEVA cuya propia línea dice "entrada" en una cámara de salida: decide igual (nunca la bloquea su propia medición)', async () => {
+      others = [{ direction: 'entry', source: 'line' }];
+
+      const result = await claimFixed(reading('entry', 'line'), 'exit');
+
+      expect(result).toMatchObject({ kind: 'leader', promoted: false });
+      expect(manager.create).toHaveBeenCalledWith(
+        VehiclePassage,
+        expect.objectContaining({ direction: 'entry', decidesAccess: true }),
+      );
+      expect(result.passage.decidesAccess).toBe(true);
+      expect(result.detection.meta?.access_skipped_reason).toBeUndefined();
+      expect(originQueries()).toHaveLength(0);
+    });
+
+    it('pasada NUEVA con la etiqueta fija propia: decide', async () => {
+      const result = await claimFixed(reading('exit', 'camera'), 'exit');
+
+      expect(result.passage.decidesAccess).toBe(true);
+    });
+
+    it('una cámara de acceso con sentido fijo nunca se suma como variante de OCR', async () => {
+      manager.find
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([passage({ plate: 'ABCD1Z' })]);
+
+      const result = await claimFixed(reading('entry', 'line'), 'exit');
+
+      expect(result).toMatchObject({ kind: 'leader', promoted: false });
+      expect(manager.find).toHaveBeenCalledTimes(1);
+      expect(result.detection.meta?.plate_variant_of_passage).toBeUndefined();
+    });
+
+    it('pasada huérfana contradicha por otra cámara: la toma sin decidir acceso', async () => {
+      manager.find.mockResolvedValue([
+        registerLed({
+          decidesAccess: true,
+          leaderClaimedAt: new Date(NOW - 60_000),
+        }),
+      ]);
+      manager.exists.mockResolvedValue(false);
+      others = [{ direction: 'entry', source: 'line' }];
+
+      const result = await claimFixed(reading('exit', 'camera'), 'exit');
+
+      expect(result).toMatchObject({ kind: 'leader', promoted: false });
+      expect(result.passage.decidesAccess).toBe(false);
+      expect(manager.update).toHaveBeenCalledWith(
+        VehiclePassage,
+        { id: 'passage-1' },
+        expect.objectContaining({ decidesAccess: false }),
+      );
+    });
+
+    describe('ventana deslizante con lecturas bloqueadas', () => {
+      /** Pasada en memoria: `find` respeta la ventana sobre `lastSeenAt`, `update` aplica el parche. */
+      function statefulPassage(): { current: VehiclePassage } {
+        const state = { current: registerLed() };
+        state.current.firstSeenAt = new Date(NOW);
+        state.current.lastSeenAt = new Date(NOW);
+        manager.find.mockImplementation(
+          (_target: unknown, options: { where: { lastSeenAt?: unknown } }) => {
+            const since = (
+              options.where.lastSeenAt as { value: Date }
+            ).value.getTime();
+            return Promise.resolve(
+              state.current.lastSeenAt.getTime() >= since
+                ? [state.current]
+                : [],
+            );
+          },
+        );
+        manager.update.mockImplementation(
+          (
+            _target: unknown,
+            _where: unknown,
+            patch: Partial<VehiclePassage>,
+          ) => {
+            if (patch.lastSeenAt) state.current.lastSeenAt = patch.lastSeenAt;
+            return Promise.resolve({ affected: 1 });
+          },
+        );
+        return state;
+      }
+
+      it('entrada por A en t0; B bloqueada en +30 s y +55 s NO la mantiene viva; B en +70 s abre pasada nueva que decide', async () => {
+        statefulPassage();
+        others = [{ direction: 'entry', source: 'line' }];
+
+        jest.setSystemTime(NOW + 30_000);
+        const at30 = await claimFixed(reading('exit', 'camera'), 'exit');
+        jest.setSystemTime(NOW + 55_000);
+        const at55 = await claimFixed(reading('exit', 'camera'), 'exit');
+        jest.setSystemTime(NOW + 70_000);
+        const at70 = await claimFixed(reading('exit', 'camera'), 'exit');
+
+        expect(at30.kind).toBe('sighting');
+        expect(at55.kind).toBe('sighting');
+        // Ventana de 60 s medida desde la última lectura NO bloqueada (t0).
+        expect(at70).toMatchObject({ kind: 'leader', promoted: false });
+        expect(manager.create).toHaveBeenCalledWith(
+          VehiclePassage,
+          expect.objectContaining({ direction: 'exit', decidesAccess: true }),
+        );
+      });
+    });
+  });
+
   describe('claim: pasada huérfana', () => {
     it('sin intento y con el líder tomado hace más de 30 s, la lectura toma el liderazgo', async () => {
       manager.find.mockResolvedValue([
@@ -570,6 +870,23 @@ describe('VehiclePassagesService', () => {
       expect(manager.save).toHaveBeenCalledTimes(1);
     });
 
+    it('promoción: la cámara que pidió la aprobación queda en el intento (conserva su primera detección)', async () => {
+      const registrado = existingAttempt('Registrado');
+      registrado.requestedByCameraId = null;
+      givenDb(passage({ direction: 'entry' }), registrado);
+
+      await service.saveAttempt(
+        attempt({
+          decision: 'Pendiente',
+          requestedByCameraId: 'camara-de-acceso',
+        }),
+        passage(),
+        { ...options, followsDirection: false },
+      );
+
+      expect(registrado.requestedByCameraId).toBe('camara-de-acceso');
+    });
+
     it.each(['Permitido', 'Denegado', 'Pendiente', 'Duplicado'])(
       'un intento ya %s (decisión de acceso) NO se sobrescribe, aunque el llamador sea el líder vigente',
       async (decision) => {
@@ -666,7 +983,7 @@ describe('VehiclePassagesService', () => {
       expect(dataSource.query).not.toHaveBeenCalled();
     });
 
-    it('arma la vista con las últimas N lecturas, sin recorte duplicado, y el sightingCount real', async () => {
+    it('arma la vista con las últimas N lecturas, con flags de imagen (sin base64 ni rutas), y el sightingCount real', async () => {
       passageRepo.find.mockResolvedValue([passage({ sightingCount: 25 })]);
       dataSource.query.mockResolvedValue([
         {
@@ -674,20 +991,21 @@ describe('VehiclePassagesService', () => {
           passageId: 'passage-1',
           cameraId: 'cam-a',
           createdAt: new Date(NOW - 3_000),
-          full_frame_path: 'https://cdn.example.invalid/f.jpg',
           direction: 'entry',
           source: 'line',
-          snapshot: null,
+          hasCrop: false,
+          hasFrame: true,
         },
         {
           id: 'd2',
           passageId: 'passage-1',
           cameraId: 'cam-b',
           createdAt: new Date(NOW - 1_000),
-          full_frame_path: null,
           direction: null,
           source: null,
-          snapshot: 'data:image/jpeg;base64,AAAA',
+          hasCrop: true,
+          hasFrame: false,
+          accessSkippedReason: 'Cámara de salida: el vehículo venía entrando',
         },
       ]);
 
@@ -706,7 +1024,12 @@ describe('VehiclePassagesService', () => {
       ]);
       expect(MAX_SIGHTINGS_PER_PASSAGE).toBe(10);
       expect(sql).toContain('row_number() OVER (PARTITION BY d."passageId"');
-      expect(sql).toContain(`'^https://'`);
+      // Sin base64, rutas ni claves en la consulta: solo flags.
+      expect(sql).toContain('"plateCropKey" IS NOT NULL');
+      expect(sql).toContain('"fullFrameKey" IS NOT NULL');
+      expect(sql).not.toContain('full_frame_path');
+      expect(sql).not.toMatch(/AS "snapshot"/);
+      expect(sql).toContain('d."meta" ->> \'access_skipped_reason\'');
       expect(view.passage).toMatchObject({
         id: 'passage-1',
         sightingCount: 25,
@@ -718,8 +1041,9 @@ describe('VehiclePassagesService', () => {
           at: new Date(NOW - 3_000).toISOString(),
           direction: 'entry',
           directionSource: 'line',
-          full_frame_path: 'https://cdn.example.invalid/f.jpg',
-          snapshot_jpeg_b64: null,
+          hasCrop: false,
+          hasFrame: true,
+          accessSkippedReason: null,
         },
         {
           detectionId: 'd2',
@@ -727,8 +1051,9 @@ describe('VehiclePassagesService', () => {
           at: new Date(NOW - 1_000).toISOString(),
           direction: 'unknown',
           directionSource: 'none',
-          full_frame_path: null,
-          snapshot_jpeg_b64: 'data:image/jpeg;base64,AAAA',
+          hasCrop: true,
+          hasFrame: false,
+          accessSkippedReason: 'Cámara de salida: el vehículo venía entrando',
         },
       ]);
       expect(none.passage).toBeNull();

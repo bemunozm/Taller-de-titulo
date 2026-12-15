@@ -33,6 +33,8 @@ export interface E2eRunState {
   fakeOpenAi: { url: string; ephemeralToken: string };
   artifactsDir: string;
   backendLogFile: string;
+  /** JSONL con los correos que capturó el sumidero SMTP (`CapturedMail`). */
+  mailFile?: string;
 }
 
 export function writeRunState(file: string, state: E2eRunState): void {

@@ -9,6 +9,7 @@ import type { AnomalyEvent } from './entities/anomaly-event.entity';
 import type { Camera } from '../cameras/entities/camera.entity';
 import type { VisionAnalysisService } from './services/vision-analysis.service';
 import type { NotificationsGateway } from '../notifications/notifications.gateway';
+import type { MediaService } from '../storage/media.service';
 
 const ORG_A = '11111111-1111-4111-8111-111111111111';
 
@@ -27,6 +28,7 @@ describe('AnomaliesService — barrido de pending huérfanos', () => {
       {} as Repository<Camera>,
       {} as VisionAnalysisService,
       { sendToOrganizationSecurity } as unknown as NotificationsGateway,
+      {} as MediaService,
     );
   });
 
@@ -55,7 +57,7 @@ describe('AnomaliesService — barrido de pending huérfanos', () => {
     >;
     expect(query.where.aiStatus).toBe('pending');
     expect(query.where.timestamp.type).toBe('lessThan');
-    expect((query.where.timestamp.value).getTime()).toBe(
+    expect(query.where.timestamp.value.getTime()).toBe(
       now.getTime() - AI_PENDING_MAX_AGE_MS,
     );
     expect(update).toHaveBeenCalledWith(

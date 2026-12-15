@@ -13,9 +13,13 @@ import { HubFirmwareController } from './hub-firmware.controller';
 import { HubFirmwareService } from './hub-firmware.service';
 import { DoorOpenAuditor } from './door-open-auditor';
 import { HubEventAuditor } from './hub-event-auditor';
+import { GateModuleMonitor } from './gate-module-monitor.service';
+import { AccessPointStatusService } from './access-point-status.service';
 import { AuditModule } from '../audit/audit.module';
 import { AuthModule } from '../auth/auth.module';
+import { GateSafetyModule } from '../gate-safety/gate-safety.module';
 import { UsersModule } from '../users/users.module';
+import { NotificationsModule } from '../notifications/notifications.module';
 
 @Module({
   imports: [
@@ -35,6 +39,10 @@ import { UsersModule } from '../users/users.module';
     AuthModule,
     // `DoorOpenAuditor`: auditoría de toda apertura física (`audit_logs`).
     AuditModule,
+    // Estado del interlock para anotarlo en la apertura manual (no la retiene).
+    GateSafetyModule,
+    // Aviso de apertura manual y del módulo sin conexión (`gate.manual-open`, `gate-module.offline`).
+    NotificationsModule,
   ],
   // `HubFirmwareController` (credenciales de máquina) aparte de `HubController`
   // (sesión humana + RBAC). Las rutas no se solapan (`hubs/firmware/:file`).
@@ -52,6 +60,8 @@ import { UsersModule } from '../users/users.module';
     HubCredentialCache,
     DoorOpenAuditor,
     HubEventAuditor,
+    GateModuleMonitor,
+    AccessPointStatusService,
   ],
   // Re-exporta `TypeOrmModule` (no solo `HubAuthGuard`): otros módulos que
   // usan `@UseGuards(HubAuthGuard)` por referencia de clase (p.ej.
@@ -69,6 +79,7 @@ import { UsersModule } from '../users/users.module';
     HubAuthFailureLimiter,
     HubCredentialCache,
     DoorOpenAuditor,
+    AccessPointStatusService,
   ],
 })
 export class HubModule {}

@@ -5,6 +5,7 @@ import { Repository } from 'typeorm';
 import { fromNodeHeaders } from 'better-auth/node';
 import { AuthService as BetterAuthService } from '@thallesp/nestjs-better-auth';
 import { User } from '../users/entities/user.entity';
+import { USER_SESSION_LOAD } from '../users/user-find-options';
 
 /**
  * Relaciones del `User` de la app que necesitan la autorización y el tenant:
@@ -102,7 +103,7 @@ export class BetterAuthSessionResolver {
   async loadSessionUser(userId: string): Promise<User | null> {
     return await this.userRepository.findOne({
       where: { id: userId },
-      relations: SESSION_USER_RELATIONS,
+      ...USER_SESSION_LOAD,
     });
   }
 

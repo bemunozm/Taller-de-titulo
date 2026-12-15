@@ -6,11 +6,13 @@ import {
   IsUUID,
   IsInt,
   Min,
+  Matches,
   Max,
   MaxLength,
 } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { VisitType } from '../entities/visit.entity';
+import { MAX_VISIT_USES } from '../visits.constants';
 
 /**
  * Sin `status` (Fase 4 · P3, D3): `PATCH /visits/:id` no cambia el estado.
@@ -100,13 +102,14 @@ export class UpdateVisitDto {
     description: 'Cantidad máxima de usos permitidos (null = ilimitado)',
     example: 5,
     minimum: 1,
-    maximum: 1000,
+    maximum: MAX_VISIT_USES,
+    nullable: true,
   })
   @IsOptional()
   @IsInt()
   @Min(1)
-  @Max(1000)
-  maxUses?: number;
+  @Max(MAX_VISIT_USES)
+  maxUses?: number | null;
 
   @ApiPropertyOptional({
     description: 'Patente del vehículo (para visitas vehiculares)',
@@ -116,6 +119,10 @@ export class UpdateVisitDto {
   @IsOptional()
   @IsString()
   @MaxLength(16)
+  // '' = quitar el vehículo (ver `UpdateVisitDto`/`buildEditPatch`).
+  @Matches(/^[A-Za-z0-9]*$/, {
+    message: 'vehiclePlate solo puede tener letras y números',
+  })
   vehiclePlate?: string;
 
   @ApiPropertyOptional({

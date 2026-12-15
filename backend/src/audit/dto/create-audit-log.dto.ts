@@ -4,6 +4,7 @@ import {
   IsString,
   IsObject,
   IsUUID,
+  MaxLength,
 } from 'class-validator';
 import { AuditAction, AuditModule } from '../entities/audit-log.entity';
 
@@ -31,13 +32,19 @@ export class CreateAuditLogDto {
   @IsString()
   entityType?: string;
 
+  /** Texto corto y legible de la entidad (ver `AuditLog.entityLabel`); sin nombres de personas. */
   @IsOptional()
-  @IsObject()
-  oldValue?: any;
+  @IsString()
+  @MaxLength(200)
+  entityLabel?: string | null;
 
   @IsOptional()
   @IsObject()
-  newValue?: any;
+  oldValue?: unknown;
+
+  @IsOptional()
+  @IsObject()
+  newValue?: unknown;
 
   @IsOptional()
   @IsObject()

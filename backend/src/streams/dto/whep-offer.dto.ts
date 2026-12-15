@@ -1,5 +1,15 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsString, IsNotEmpty, MaxLength } from 'class-validator';
+import {
+  IsString,
+  IsNotEmpty,
+  IsIn,
+  IsOptional,
+  MaxLength,
+} from 'class-validator';
+
+/** Calidad del stream: `main` (HD, el mount) o `sub` (sub-stream, `<mount>__sub`). */
+export const STREAM_QUALITIES = ['main', 'sub'] as const;
+export type StreamQuality = (typeof STREAM_QUALITIES)[number];
 
 export class WhepOfferDto {
   @ApiProperty({
@@ -23,4 +33,17 @@ export class WhepOfferDto {
     message: 'La oferta SDP no puede exceder los 200,000 caracteres',
   })
   offer: string;
+
+  @ApiProperty({
+    description:
+      "Calidad pedida. 'sub' usa el sub-stream si la cámara lo tiene y, si no, cae a 'main' sin error. La respuesta indica la calidad realmente servida.",
+    enum: STREAM_QUALITIES,
+    default: 'main',
+    required: false,
+  })
+  @IsOptional()
+  @IsIn(STREAM_QUALITIES, {
+    message: "La calidad debe ser 'main' o 'sub'",
+  })
+  quality?: StreamQuality;
 }

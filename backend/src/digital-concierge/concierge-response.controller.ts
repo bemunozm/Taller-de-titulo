@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Get,
   HttpCode,
   HttpStatus,
   Logger,
@@ -25,7 +26,10 @@ import {
   AuthorizedContextFactory,
   type AuthorizedContextRequest,
 } from '../agent/authorized-context.factory';
-import { DigitalConciergeService } from './services/digital-concierge.service';
+import {
+  DigitalConciergeService,
+  type ConciergeRequestDetail,
+} from './services/digital-concierge.service';
 import {
   RespondToVisitorDto,
   RespondToVisitorResponseDto,
@@ -57,6 +61,30 @@ export class ConciergeResponseController {
     private readonly conciergeService: DigitalConciergeService,
     private readonly authorizedContextFactory: AuthorizedContextFactory,
   ) {}
+
+  @Get('session/:sessionId/request')
+  @RateLimit('concierge-status')
+  @ApiOperation({
+    summary: 'Detalle de la solicitud de visita de una sesión del citófono',
+    description:
+      'Solo sesión humana. Para el aviso `intercom.call`: nombre del visitante, patente y unidad, sin RUT ni teléfono. Autoriza a los residentes notificados y a quien tiene "digital-concierge.manage" en el condominio.',
+  })
+  @ApiOkResponse({
+    description: 'Detalle de la solicitud (ConciergeRequestDetail)',
+  })
+  @ApiUnauthorizedResponse({ description: 'Sin sesión de usuario' })
+  @ApiForbiddenResponse({
+    description: 'El usuario no puede ver esta solicitud',
+  })
+  async requestDetail(
+    @Param('sessionId') sessionId: string,
+    @Req() req: HumanRequest,
+  ): Promise<ConciergeRequestDetail> {
+    const actor = toHumanConciergeActor(
+      this.authorizedContextFactory.fromRequest(req),
+    );
+    return await this.conciergeService.getRequestDetail(sessionId, actor);
+  }
 
   @Post('session/:sessionId/respond')
   @RateLimit('concierge-respond')

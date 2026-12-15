@@ -8,10 +8,14 @@ import {
   Param,
   Patch,
   Query,
-  ParseUUIDPipe,
   Req,
+  Res,
+  StreamableFile,
   UseGuards,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
+import type { Response } from 'express';
+import { imageResponse } from '../storage/send-image';
 import {
   ApiTags,
   ApiOperation,
@@ -75,18 +79,19 @@ export class AnomaliesController {
     return await this.anomaliesService.findAllForActor(actor, query);
   }
 
-  // Fase 4 · P6.R (D13): la foto de una anomalía. `security:anomaly_highlight`
-  // ya no la lleva; la vista del conserje la pide acá con su sesión.
+  // Detalle SIN imagen (contracts/media-storage.json): trae `hasSnapshot`; la
+  // foto se pide a `GET :id/snapshot`. `security:anomaly_highlight` tampoco la
+  // lleva.
   @Get(':id')
   @UseGuards(AuthGuard, AuthorizationGuard)
   @RequirePermissions('detections.read')
   @ApiBearerAuth('JWT-auth')
   @ApiOperation({
-    summary: 'Obtener una anomalía (con su foto)',
+    summary: 'Obtener una anomalía (sin la imagen)',
     description:
-      'Anomalía del condominio del usuario (super-admin: de cualquiera) con `snapshotJpegB64`. Requiere "detections.read" y "condominium.view-all"; ajena, inexistente o sin "condominium.view-all": 404.',
+      'Anomalía del condominio del usuario (super-admin: de cualquiera) con el flag `hasSnapshot` (la imagen NO viaja acá: se pide a `GET /anomalies/:id/snapshot`; tampoco salen la clave de R2 ni base64). Requiere "detections.read" y "condominium.view-all"; ajena, inexistente o sin "condominium.view-all": 404.',
   })
-  @ApiResponse({ status: 200, description: 'Anomalía con su snapshot' })
+  @ApiResponse({ status: 200, description: 'Anomalía con `hasSnapshot`' })
   @ApiUnauthorizedResponse({ description: 'Sesión inválida o ausente' })
   @ApiForbiddenResponse({
     description:
@@ -97,10 +102,40 @@ export class AnomaliesController {
       'La anomalía no existe, es de otro condominio o el usuario no ve el condominio completo',
   })
   async getAnomaly(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return await this.anomaliesService.findOneForActor(id, actor);
+  }
+
+  // La foto (bytes, image/jpeg) con la MISMA autorización y alcance que el
+  // detalle. Ajena, inexistente, sin permiso o sin imagen: el mismo 404.
+  @Get(':id/snapshot')
+  @UseGuards(AuthGuard, AuthorizationGuard)
+  @RequirePermissions('detections.read')
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Foto de una anomalía',
+    description:
+      'Bytes del cuadro completo anotado (image/jpeg, Cache-Control: private, no-store). Misma autorización que `GET /anomalies/:id` ("detections.read" y "condominium.view-all", acotado al condominio). Ajena, inexistente, sin permiso o sin imagen: 404.',
+  })
+  @ApiResponse({ status: 200, description: 'La imagen (image/jpeg)' })
+  @ApiUnauthorizedResponse({ description: 'Sesión inválida o ausente' })
+  @ApiForbiddenResponse({
+    description:
+      'No tiene permiso para ver detecciones (requiere detections.read)',
+  })
+  @ApiNotFoundResponse({
+    description:
+      'La anomalía no existe, es de otro condominio, el usuario no ve el condominio completo o no tiene imagen',
+  })
+  async getAnomalySnapshot(
+    @Param('id', ParseUuidLowercasePipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const image = await this.anomaliesService.findSnapshotForActor(id, actor);
+    return imageResponse(res, image, 'Anomalía no encontrada');
   }
 
   // Revisión de la anomalía (open | reviewed | dismissed | false_alarm). Va
@@ -115,7 +150,6 @@ export class AnomaliesController {
     entityType: 'AnomalyEvent',
     description: 'Revisión de una anomalía del Guardián',
     // La nota es texto libre (puede nombrar personas): no se copia a la bitácora.
-    captureRequest: false,
     captureResponse: false,
   })
   @ApiOperation({
@@ -133,7 +167,7 @@ export class AnomaliesController {
       'La anomalía no existe, es de otro condominio o el usuario no ve el condominio completo',
   })
   async updateAnomalyStatus(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() dto: UpdateAnomalyStatusDto,
     @CurrentActor() actor: TenantActor,
     // El interceptor de auditoría lee `auditNewValue` de la request.
@@ -190,7 +224,7 @@ export class AnomaliesController {
   @ApiOperation({
     summary: 'Zonas del Guardián Visual de una cámara',
     description:
-      'Requiere API key de servicio (header x-api-key); la cámara debe ser del condominio de la key.',
+      'Devuelve { id, enableGuardian, guardianZones, passageLine }; `passageLine` es la línea de paso de la bitácora peatonal (objeto) o null si la cámara no la lleva. Requiere API key de servicio (header x-api-key); la cámara debe ser del condominio de la key.',
   })
   @ApiResponse({ status: 200, description: 'Zonas de la cámara' })
   @ApiUnauthorizedResponse({

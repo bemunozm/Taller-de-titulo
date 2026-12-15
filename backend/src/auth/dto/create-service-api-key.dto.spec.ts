@@ -52,4 +52,24 @@ describe('CreateServiceApiKeyDto', () => {
     expect(property?.enum).toEqual([...SERVICE_API_KEY_DURATION_OPTIONS]);
     expect(property?.enum).not.toContain('never');
   });
+
+  it.each([
+    [undefined, true],
+    [true, true],
+    [false, true],
+    ['true', false],
+    [1, false],
+    ['si', false],
+  ])('faceGallery %p válido=%p (solo booleano)', async (faceGallery, valid) => {
+    const dto = plainToInstance(CreateServiceApiKeyDto, {
+      name: 'LPR',
+      faceGallery,
+    });
+
+    const errors = (await validate(dto)).filter(
+      (error) => error.property === 'faceGallery',
+    );
+
+    expect(errors.length === 0).toBe(valid);
+  });
 });

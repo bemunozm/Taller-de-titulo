@@ -35,14 +35,37 @@ export interface HubTelemetry {
   cryptoSelfTest?: boolean;
   /** Milisegundos desde el arranque. */
   uptime?: number;
+  /** Reinicios de la radio WiFi por pérdida de enlace desde el arranque. */
+  wifiRecoveries?: number;
+  /** Reinicios de la radio tras los cuales el modo no volvió a STA. */
+  radioResetFailed?: number;
+  /** Reinicios consecutivos del módulo por enlace caído (vuelve a 0 al recuperarlo). */
+  linkRebootStreak?: number;
+  /** Redes que vio el último escaneo; -1 = el escaneo falló. */
+  lastScanCount?: number;
+  /** `wifi_err_reason_t` de la última desconexión STA. */
+  lastDisconnectReason?: number;
   /** Cuándo la recibió el backend (epoch ms). */
   receivedAt: number;
+}
+
+/** Diagnóstico de `hub:stateChanged` con `state: "link_recovered"`. */
+export interface HubLinkRecovery {
+  /** Milisegundos que estuvo caído el enlace (tras un reinicio: el uptime). */
+  downMs?: number;
+  wifiRecoveries?: number;
+  linkRebootStreak?: number;
+  lastScanCount?: number;
+  lastDisconnectReason?: number;
 }
 
 const MAX_HEAP_BYTES = 16 * 1024 * 1024;
 const MAX_UPTIME_MS = 10 * 365 * 24 * 3_600_000;
 const MAX_SLOT_BYTES = 64 * 1024 * 1024;
 const MAX_STACK_BYTES = 1024 * 1024;
+const MAX_UINT32 = 4_294_967_295;
+const MAX_SCAN_COUNT = 10_000;
+const MAX_DISCONNECT_REASON = 65_535;
 const SEMVER_PATTERN = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
 const VERSION_PATTERN = /^[0-9A-Za-z.+-]{1,32}$/;
 const RESET_REASON_PATTERN = /^[0-9A-Za-z_ .-]{1,32}$/;
@@ -104,6 +127,49 @@ export function parseHubTelemetry(
     timeSynced: bool(field(data, 'timeSynced')),
     cryptoSelfTest: bool(field(data, 'cryptoSelfTest')),
     uptime: intInRange(field(data, 'uptime'), 0, MAX_UPTIME_MS),
+    ...parseLinkCounters(data),
     receivedAt,
+  };
+}
+
+/** Contadores de diagnóstico de enlace comunes al heartbeat y a `link_recovered`. */
+function parseLinkCounters(data: unknown): Omit<HubLinkRecovery, 'downMs'> & {
+  radioResetFailed?: number;
+} {
+  return {
+    wifiRecoveries: intInRange(field(data, 'wifiRecoveries'), 0, MAX_UINT32),
+    radioResetFailed: intInRange(
+      field(data, 'radioResetFailed'),
+      0,
+      MAX_UINT32,
+    ),
+    linkRebootStreak: intInRange(
+      field(data, 'linkRebootStreak'),
+      0,
+      MAX_UINT32,
+    ),
+    lastScanCount: intInRange(field(data, 'lastScanCount'), -1, MAX_SCAN_COUNT),
+    lastDisconnectReason: intInRange(
+      field(data, 'lastDisconnectReason'),
+      0,
+      MAX_DISCONNECT_REASON,
+    ),
+  };
+}
+
+/** Diagnóstico válido de un `link_recovered` (campos inválidos o ausentes: `undefined`). */
+export function parseLinkRecovery(data: unknown): HubLinkRecovery {
+  const {
+    wifiRecoveries,
+    linkRebootStreak,
+    lastScanCount,
+    lastDisconnectReason,
+  } = parseLinkCounters(data);
+  return {
+    downMs: intInRange(field(data, 'downMs'), 0, MAX_UPTIME_MS),
+    wifiRecoveries,
+    linkRebootStreak,
+    lastScanCount,
+    lastDisconnectReason,
   };
 }

@@ -1,5 +1,10 @@
 import { Role } from 'src/roles/entities/role.entity';
 import type { LprSettings } from '../lpr-settings';
+import type { GuardianPassageLine } from '../guardian-passage-line';
+import {
+	DEFAULT_GUARDIAN_FACE_MODE,
+	type GuardianFaceMode,
+} from '../guardian-face-mode';
 import {
 	guardianZonesTransformer,
 	type GuardianZoneConfig,
@@ -66,6 +71,19 @@ export class Camera {
 	})
 	guardianZones: GuardianZoneConfig[] | null;
 
+	// Línea de paso de la bitácora peatonal del Guardián (coordenadas
+	// normalizadas 0 a 1). `null` = la cámara no lleva bitácora. La valida
+	// `UpdateGuardianPassageLineDto` y la lee el worker en
+	// `GET /anomalies/cameras/:id/zones` (clave `passageLine`).
+	@Column({ type: 'jsonb', nullable: true })
+	guardianPassageLine: GuardianPassageLine | null;
+
+	// Nivel del modulo de rostro del Guardian (`off` | `bestshot`; ver
+	// `guardian-face-mode.ts`). Lo valida `UpdateGuardianFaceDto` y lo lee el
+	// worker en `GET /anomalies/cameras/:id/zones` (clave `faceMode`).
+	@Column({ type: 'varchar', length: 16, default: DEFAULT_GUARDIAN_FACE_MODE })
+	guardianFaceMode: GuardianFaceMode;
+
 	// Configuración de visión LPR por cámara (acción, dirección, zona, recorte,
 	// etc.). `null` = defaults del worker. La valida `UpdateLprSettingsDto` y la
 	// lee el worker por pull (`GET /workers/cameras/:id/lpr-settings`).
@@ -79,3 +97,27 @@ export class Camera {
 	@JoinTable({ name: 'camera_roles' })
 	roles: Role[];
 }
+
+/**
+ * `encryptedSourceUrl` es una credencial (RTSP con usuario y contraseña del
+ * NVR, cifrada) y NUNCA debe salir hacia un cliente. Toda serialización JSON de
+ * una `Camera` (respuestas HTTP, WebSocket, relaciones anidadas como
+ * `Role.cameras` o `PedestrianPassage.camera`, captura de auditoría) pasa por
+ * este `toJSON` y la omite. Las lecturas internas (`camera.encryptedSourceUrl`:
+ * descifrado para MediaMTX, workers, `source`, `has-source`) no cambian porque
+ * es una propiedad normal de la instancia. Las rutas que SI exponen la URL
+ * descifrada (`GET /cameras/:id/source`, workers) arman su propio objeto.
+ *
+ * Se instala en el prototipo y no como método de la clase para no cambiar el
+ * tipo `Camera` (los literales parciales de los specs seguirían compilando).
+ */
+Object.defineProperty(Camera.prototype, 'toJSON', {
+	value: function toJSON(this: Camera): Omit<Camera, 'encryptedSourceUrl'> {
+		const { encryptedSourceUrl, ...safe } = this;
+		void encryptedSourceUrl;
+		return safe;
+	},
+	enumerable: false,
+	writable: true,
+	configurable: true,
+});

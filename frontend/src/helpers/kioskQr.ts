@@ -1,7 +1,10 @@
 import type { KioskQrAccess, KioskQrDenialReason, KioskQrRedeemResult } from '@/api/ConciergeAPI'
 
-/** Mismo formato que valida el backend: alfanumérico de 8 a 64 caracteres, sin espacios. */
-export const KIOSK_QR_CODE_PATTERN = /^[A-Za-z0-9]{8,64}$/
+/**
+ * Mismo formato que valida el backend: alfanumérico de 8 a 64 caracteres, sin
+ * espacios; o el código corto agrupado (`K7MQ-2RX9`).
+ */
+export const KIOSK_QR_CODE_PATTERN = /^(?:[A-Za-z0-9]{8,64}|[A-Za-z0-9]{4}-[A-Za-z0-9]{4})$/
 
 /** Lo que el visitante ve tras acercar su código. */
 export type KioskQrOutcome =
@@ -9,6 +12,8 @@ export type KioskQrOutcome =
   | { kind: 'denied'; reason: KioskQrDenialReason }
   /** 429: demasiados canjes seguidos desde este dispositivo. */
   | { kind: 'rate-limited' }
+  /** Demasiados códigos escritos mal: el teclado queda en pausa ese tiempo. */
+  | { kind: 'too-many-attempts'; retryAfterSeconds: number }
   /** Sin red, timeout o respuesta inesperada: no se sabe si el código era válido. */
   | { kind: 'error' }
   | { kind: 'camera-error' }
@@ -22,9 +27,46 @@ export interface KioskQrMessage {
 }
 
 export function outcomeFromRedeemResult(result: KioskQrRedeemResult): KioskQrOutcome {
-  return result.status === 'granted'
-    ? { kind: 'granted', access: result.access, doorOpened: result.doorOpened }
-    : { kind: 'denied', reason: result.reason }
+  if (result.status === 'granted') {
+    return { kind: 'granted', access: result.access, doorOpened: result.doorOpened }
+  }
+  if (result.reason === 'too_many_attempts') {
+    return { kind: 'too-many-attempts', retryAfterSeconds: result.retryAfterSeconds }
+  }
+  return { kind: 'denied', reason: result.reason }
+}
+
+/** `48` como `0:48`, `75` como `1:15`. */
+export function formatCountdown(totalSeconds: number): string {
+  const seconds = Math.max(0, Math.ceil(totalSeconds))
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+/** Aviso del teclado en pausa; `remainingSeconds` baja cada segundo. */
+function describeTooManyAttempts(remainingSeconds: number): KioskQrMessage {
+  return {
+    tone: 'danger',
+    title: 'Demasiados intentos',
+    detail: `Podrás escribir de nuevo en ${formatCountdown(remainingSeconds)}. Mientras tanto puedes mostrar tu QR o llamar a la casa.`,
+  }
+}
+
+/**
+ * Un código escrito que el servidor rechaza: se queda en el teclado. El servidor no distingue "no existe" de
+ * "venció" o "aún no vale" para un código corto (así no revela si existe), y el texto tampoco.
+ */
+export const TYPED_CODE_NOT_FOUND_MESSAGE: KioskQrMessage = {
+  tone: 'danger',
+  title: 'Ese código no sirve',
+  detail: 'Revisa las letras o pídele un pase nuevo a quien visitas.',
+}
+
+/**
+ * ¿Tiene la forma de un código corto (8 alfanuméricos, o 4-4 con guion)? El servidor decide el tipo de
+ * respuesta y la pausa por intentos según esta forma, también cuando el código llega por la cámara.
+ */
+export function isShortCodeShape(code: string): boolean {
+  return /^(?:[A-Za-z0-9]{8}|[A-Za-z0-9]{4}-[A-Za-z0-9]{4})$/.test(code)
 }
 
 const DENIAL_MESSAGES: Record<KioskQrDenialReason, KioskQrMessage> = {
@@ -85,6 +127,8 @@ export function describeQrOutcome(outcome: KioskQrOutcome): KioskQrMessage {
         title: 'Espere un momento',
         detail: 'Hubo muchos intentos seguidos. Intente de nuevo en un minuto.',
       }
+    case 'too-many-attempts':
+      return describeTooManyAttempts(outcome.retryAfterSeconds)
     case 'error':
       return {
         tone: 'danger',

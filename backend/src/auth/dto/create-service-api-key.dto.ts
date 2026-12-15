@@ -1,4 +1,11 @@
-import { IsOptional, IsString, IsIn, IsUUID, MaxLength } from 'class-validator';
+import {
+  IsBoolean,
+  IsOptional,
+  IsString,
+  IsIn,
+  IsUUID,
+  MaxLength,
+} from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 /**
@@ -63,4 +70,14 @@ export class CreateServiceApiKeyDto {
   @IsOptional()
   @IsUUID()
   targetUserId?: string;
+
+  @ApiProperty({
+    description:
+      'Incluye el permiso `face:gallery`: la key puede bajar la galería de VECTORES de rostro (GET /workers/face-gallery), que es dato biométrico. Por defecto NO. Solo lo puede pedir el super-administrador (403 para los demás); queda en la auditoría de emisión.',
+    required: false,
+    default: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  faceGallery?: boolean;
 }

@@ -7,6 +7,7 @@ import { DataSource } from 'typeorm';
 import {
   ServiceApiKeyGuard,
   ServiceKeyRequest,
+  requireServiceKeyFaceGallery,
   requireServiceKeyOrganizationId,
 } from './service-api-key.guard';
 import {
@@ -186,6 +187,7 @@ describe('ServiceApiKeyGuard', () => {
         keyId: 'key-1',
         organizationId: ORG_A,
         ownerUserId: OWNER,
+        faceGallery: false,
       });
     });
 
@@ -257,10 +259,59 @@ describe('ServiceApiKeyGuard', () => {
         keyId: 'key-1',
         organizationId: ORG_A,
         ownerUserId: OWNER,
+        faceGallery: false,
       });
       expect(query).toHaveBeenCalledWith(
         expect.stringContaining('FROM member'),
         [OWNER, ORG_A],
+      );
+    });
+
+    it('faceGallery solo es true si la key trae face:[gallery] en sus permissions (server-only)', async () => {
+      verifyApiKey.mockResolvedValue(
+        verifiedKey({
+          permissions: { service: ['lpr'], org: [ORG_A], face: ['gallery'] },
+        }),
+      );
+      const request: ServiceKeyRequest = { headers: { 'x-api-key': 'good' } };
+
+      await guard.canActivate(contextFor(request));
+
+      expect(request.serviceKey?.faceGallery).toBe(true);
+      expect(() => requireServiceKeyFaceGallery(request)).not.toThrow();
+    });
+
+    it('una key sin face:gallery: requireServiceKeyFaceGallery responde 403 (y sigue siendo válida para lo demás)', async () => {
+      verifyApiKey.mockResolvedValue(verifiedKey());
+      const request: ServiceKeyRequest = { headers: { 'x-api-key': 'good' } };
+
+      await expect(guard.canActivate(contextFor(request))).resolves.toBe(true);
+
+      expect(() => requireServiceKeyFaceGallery(request)).toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it.each([
+      ['face con otra acción', { face: ['other'] }],
+      ['face vacío', { face: [] }],
+      ['face como texto', { face: 'gallery' }],
+    ])('%s no concede la galería', async (_n, extra) => {
+      verifyApiKey.mockResolvedValue(
+        verifiedKey({
+          permissions: { service: ['lpr'], org: [ORG_A], ...extra },
+        }),
+      );
+      const request: ServiceKeyRequest = { headers: { 'x-api-key': 'good' } };
+
+      await guard.canActivate(contextFor(request));
+
+      expect(request.serviceKey?.faceGallery).toBe(false);
+    });
+
+    it('requireServiceKeyFaceGallery sin guard (sin serviceKey): 403 fail-closed', () => {
+      expect(() => requireServiceKeyFaceGallery({})).toThrow(
+        ForbiddenException,
       );
     });
 

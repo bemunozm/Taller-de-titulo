@@ -1,7 +1,10 @@
 import {
+  IsBoolean,
   IsEmail,
   IsNotEmpty,
-  IsNumber,
+  IsInt,
+  Max,
+  Min,
   IsOptional,
   IsString,
   IsArray,
@@ -9,6 +12,7 @@ import {
   MaxLength,
 } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
+import { USER_AGE_MAX, USER_AGE_MIN } from './create-user.dto';
 
 export class CreateAccountByAdminDto {
   @ApiProperty({
@@ -63,7 +67,9 @@ export class CreateAccountByAdminDto {
     type: 'integer',
     required: false,
   })
-  @IsNumber({}, { message: 'La edad debe ser un número' })
+  @IsInt({ message: 'La edad debe ser un número entero' })
+  @Min(USER_AGE_MIN, { message: `La edad mínima es ${USER_AGE_MIN} años` })
+  @Max(USER_AGE_MAX, { message: `La edad máxima es ${USER_AGE_MAX} años` })
   @IsOptional()
   age?: number;
 
@@ -88,6 +94,17 @@ export class CreateAccountByAdminDto {
   @IsUUID('all', { message: 'El ID de familia debe ser un ID válido' })
   @IsOptional()
   familyId?: string;
+
+  @ApiProperty({
+    description:
+      'Deja a la persona como titular del hogar de su familia (reemplaza al titular anterior, si había). Exige `familyId`.',
+    example: true,
+    type: 'boolean',
+    required: false,
+  })
+  @IsBoolean({ message: 'isHouseholdHead debe ser verdadero o falso' })
+  @IsOptional()
+  isHouseholdHead?: boolean;
 
   @ApiProperty({
     description:

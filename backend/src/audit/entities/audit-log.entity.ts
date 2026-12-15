@@ -62,6 +62,37 @@ export enum AuditAction {
   DATA_EXPORT = 'DATA_EXPORT',
   DATA_ERASURE = 'DATA_ERASURE',
   RETENTION_SWEEP = 'RETENTION_SWEEP',
+
+  // Solicitudes de invitación del titular del hogar (aprobadas por un
+  // administrador). Al final, como los de privacidad: la migración
+  // ResidentOnboarding los agrega con ADD VALUE.
+  INVITATION_REQUEST = 'INVITATION_REQUEST',
+  INVITATION_APPROVE = 'INVITATION_APPROVE',
+  INVITATION_REJECT = 'INVITATION_REJECT',
+  INVITATION_CANCEL = 'INVITATION_CANCEL',
+  INVITATION_EXPIRE = 'INVITATION_EXPIRE',
+  // El titular del hogar reenvía el correo de activación de un familiar.
+  ACTIVATION_RESEND = 'ACTIVATION_RESEND',
+
+  // Enrolamiento facial del residente (módulo BIOMETRICS). Al final: la
+  // migración Biometrics los agrega con ADD VALUE.
+  CONSENT_GRANT = 'CONSENT_GRANT',
+  CONSENT_REVOKE = 'CONSENT_REVOKE',
+  FACE_ENROLL = 'FACE_ENROLL',
+  FACE_DELETE = 'FACE_DELETE',
+  /** Una persona superó el umbral de fotos rechazadas en la ventana (un solo registro por ventana). */
+  FACE_ENROLL_REJECTED_BURST = 'FACE_ENROLL_REJECTED_BURST',
+  /** Un administrador revisó (confirmó, descartó o marcó inutilizable) una identificación facial en sombra. */
+  FACE_IDENTIFICATION_REVIEW = 'FACE_IDENTIFICATION_REVIEW',
+
+  // Cambio del correo PROPIO con confirmación de la dirección nueva. Al final:
+  // la migración PendingEmailChange los agrega con ADD VALUE.
+  /** La persona pidió cambiar el correo de su cuenta (con su contraseña). */
+  EMAIL_CHANGE_REQUEST = 'EMAIL_CHANGE_REQUEST',
+  /** Se abrió el enlace de la dirección nueva y el correo de la cuenta cambió. */
+  EMAIL_CHANGE_CONFIRM = 'EMAIL_CHANGE_CONFIRM',
+  /** La persona canceló el cambio de correo pendiente. */
+  EMAIL_CHANGE_CANCEL = 'EMAIL_CHANGE_CANCEL',
 }
 
 export enum AuditModule {
@@ -80,6 +111,10 @@ export enum AuditModule {
   MEDIAMTX = 'MEDIAMTX',
   // Fase 4 · P7.R: exportación, supresión y retención de datos personales.
   PRIVACY = 'PRIVACY',
+  // Rediseño de Unidades: alta, edición, desactivación, eliminación lógica y restauración.
+  UNITS = 'UNITS',
+  // Consentimiento biométrico y enrolamiento facial del residente.
+  BIOMETRICS = 'BIOMETRICS',
 }
 
 @Entity('audit_logs')
@@ -120,11 +155,22 @@ export class AuditLog {
   @Column({ nullable: true })
   entityType: string; // Tipo de entidad (User, Camera, Visit, etc.)
 
-  @Column({ type: 'jsonb', nullable: true })
-  oldValue: any; // Estado anterior (para UPDATE/DELETE)
+  /**
+   * Texto corto y legible de la entidad afectada, fijado al escribir (nombre
+   * de cámara, rol o permiso; identificador de unidad; patente ENMASCARADA;
+   * ubicación del hub). Nunca nombres de personas: en User, Visit, Family y
+   * PersonalData queda nulo o un texto no personal (la unidad).
+   */
+  @Column({ type: 'varchar', length: 200, nullable: true })
+  entityLabel: string | null;
 
+  /** Estado anterior (instantánea acotada y redactada; UPDATE/DELETE). */
   @Column({ type: 'jsonb', nullable: true })
-  newValue: any; // Estado nuevo (para CREATE/UPDATE)
+  oldValue: unknown;
+
+  /** Estado nuevo (instantánea acotada y redactada; CREATE/UPDATE). */
+  @Column({ type: 'jsonb', nullable: true })
+  newValue: unknown;
 
   @Column({ type: 'jsonb', nullable: true })
   metadata: {

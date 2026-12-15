@@ -17,6 +17,8 @@ import { AuthGuard } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
+import { MailService } from '../mail/mail.service';
+import { EmailChangeService } from '../auth/email-change.service';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
 import {
   DataExportService,
@@ -25,7 +27,7 @@ import {
 
 function exportOf(userId: string): PersonalDataExport {
   return {
-    formatVersion: 1,
+    formatVersion: 8,
     generatedAt: '2026-10-09T15:30:00.000Z',
     user: {
       id: userId,
@@ -35,16 +37,24 @@ function exportOf(userId: string): PersonalDataExport {
       rut: '12.345.678-5',
       phone: '+56911111111',
       age: null,
-      profilePicture: null,
+      hasProfilePicture: false,
       roles: ['Residente'],
       condominium: null,
+      onboardingCompletedAt: null,
+      privacyPolicyAcceptedVersion: null,
+      privacyPolicyAcceptedAt: null,
+      termsAcceptedVersion: null,
+      termsAcceptedAt: null,
       createdAt: '2026-08-01T12:00:00.000Z',
       updatedAt: '2026-08-01T12:00:00.000Z',
     },
     family: null,
     vehicles: [],
     visitsHosted: [],
+    householdInvitations: [],
     notifications: [],
+    biometrics: { consents: [], enrollments: [], faceIdentifications: [] },
+    pendingEmailChange: null,
   };
 }
 
@@ -56,6 +66,7 @@ describe('GET /auth/me/data-export (Fase 4 · P7.R)', () => {
   let app: INestApplication<App>;
   let exportForUser: jest.Mock<Promise<PersonalDataExport>, [string]>;
   let auditLog: jest.Mock;
+  let dataExported: jest.Mock;
 
   const fakeAuthGuard = {
     canActivate(context: ExecutionContext): boolean {
@@ -77,12 +88,15 @@ describe('GET /auth/me/data-export (Fase 4 · P7.R)', () => {
       Promise.resolve(exportOf(userId)),
     );
     auditLog = jest.fn().mockResolvedValue(undefined);
+    dataExported = jest.fn().mockResolvedValue(undefined);
     const moduleRef = await Test.createTestingModule({
       imports: [ThrottlerModule.forRoot(THROTTLER_MODULE_OPTIONS)],
       controllers: [AuthController],
       providers: [
         { provide: AuthService, useValue: {} },
         { provide: DataExportService, useValue: { exportForUser } },
+        { provide: MailService, useValue: { dataExported } },
+        { provide: EmailChangeService, useValue: {} },
         { provide: AuditService, useValue: { log: auditLog } },
         {
           provide: OrganizationMembershipService,
@@ -135,6 +149,25 @@ describe('GET /auth/me/data-export (Fase 4 · P7.R)', () => {
   it('sin sesión: 401', async () => {
     expect((await download(null)).status).toBe(401);
     expect(exportForUser).not.toHaveBeenCalled();
+    expect(dataExported).not.toHaveBeenCalled();
+  });
+
+  it('aviso de seguridad por correo a quien descargó, DESPUÉS de armar la exportación', async () => {
+    await download('user-1');
+
+    expect(dataExported).toHaveBeenCalledTimes(1);
+    expect(dataExported).toHaveBeenCalledWith({ userId: 'user-1' });
+    expect(exportForUser.mock.invocationCallOrder[0]).toBeLessThan(
+      dataExported.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('si la exportación falla no se envía el aviso', async () => {
+    exportForUser.mockRejectedValueOnce(new Error('db down'));
+
+    expect((await download('user-1')).status).toBe(500);
+
+    expect(dataExported).not.toHaveBeenCalled();
   });
 
   it('se audita la descarga, sin guardar el contenido', async () => {

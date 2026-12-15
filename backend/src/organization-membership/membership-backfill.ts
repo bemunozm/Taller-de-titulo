@@ -154,7 +154,7 @@ const LOAD_CANDIDATES_SQL = `
             ORDER BY m."createdAt" ASC
          ) AS "membershipOrganizationIds"
     FROM "user" u
-    LEFT JOIN families f ON f.id = u."familyId"
+    LEFT JOIN families f ON f.id = u."familyId" AND f."deletedAt" IS NULL
     LEFT JOIN organization o ON o.id = f."organizationId"
    ORDER BY u."createdAt" ASC, u.id ASC`;
 

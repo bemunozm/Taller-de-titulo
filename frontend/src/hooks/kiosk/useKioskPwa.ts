@@ -14,13 +14,26 @@ interface UseKioskPwaOptions {
 
 /**
  * PWA mínima del kiosko, solo mientras la vista del kiosko está montada:
- * - inyecta `<link rel="manifest">` (así la app de administración no queda
- *   instalable como kiosko);
+ * - deja como manifest de la página el del kiosko. La app de gestión tiene el
+ *   suyo (`/manifest.webmanifest`, enlazado en index.html): mientras el kiosko
+ *   está montado ese enlace apunta al del kiosko, para que no se instale como la
+ *   app de gestión (el navegador solo usa UN manifest por página), y al salir
+ *   recupera el suyo. Sin un enlace previo, crea uno y lo retira al desmontar;
  * - registra `kiosk-sw.js` con alcance `/digital-concierge`, para que el
  *   kiosko recargue incluso sin red y muestre su pantalla "sin conexión".
  */
 export function useKioskPwa({ registerServiceWorker = import.meta.env.PROD }: UseKioskPwaOptions = {}): void {
   useEffect(() => {
+    const existing = document.head.querySelector<HTMLLinkElement>('link[rel="manifest"]')
+    if (existing) {
+      const previousHref = existing.getAttribute('href')
+      existing.setAttribute('href', KIOSK_MANIFEST_URL)
+      return () => {
+        if (previousHref === null) existing.removeAttribute('href')
+        else existing.setAttribute('href', previousHref)
+      }
+    }
+
     const link = document.createElement('link')
     link.rel = 'manifest'
     link.href = KIOSK_MANIFEST_URL

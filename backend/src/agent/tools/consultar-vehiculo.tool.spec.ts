@@ -53,6 +53,7 @@ describe('ConsultarVehiculoTool', () => {
       ownerId: 'user-1',
       createdAt: new Date(),
       updatedAt: new Date(),
+      scopeSince: new Date(),
       ...overrides,
     };
   }

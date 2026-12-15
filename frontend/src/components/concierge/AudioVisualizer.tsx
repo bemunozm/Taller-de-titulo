@@ -25,10 +25,10 @@ export function AudioVisualizer({ isActive, state = 'idle', compact = false }: A
     const bars = 60; // Más barras para una visualización más suave
     const barWidth = width / bars;
 
-    // Detectar si estamos en dark mode (el kiosko lo fuerza con `kiosk-dark`, sin importar el sistema)
-    const isDarkMode =
-      document.documentElement.classList.contains('kiosk-dark') ||
-      window.matchMedia('(prefers-color-scheme: dark)').matches;
+    // Detectar si estamos en dark mode: el kiosko lo fuerza con `kiosk-dark` y `useTheme`
+    // marca `dark` según la preferencia de la persona (misma lógica que el variant `dark:`).
+    const rootClasses = document.documentElement.classList;
+    const isDarkMode = rootClasses.contains('kiosk-dark') || rootClasses.contains('dark');
 
     // Colores según el estado
     const colors = {

@@ -125,7 +125,7 @@ describe('KioskQrMode: canje', () => {
     await decode('  ABCD1234  ')
 
     expect(redeem).toHaveBeenCalledTimes(1)
-    expect(redeem).toHaveBeenCalledWith('ABCD1234')
+    expect(redeem).toHaveBeenCalledWith('ABCD1234', 'camera')
     expect(camera.stop).toHaveBeenCalledTimes(1)
     expect(camera.clear).toHaveBeenCalledTimes(1)
     // El contenedor de la cámara se retira del documento.
@@ -220,6 +220,71 @@ describe('KioskQrMode: canje', () => {
 
     expect(screen.getByRole('heading', { name: 'No pudimos confirmar el código' })).toBeInTheDocument()
     expect(screen.queryByText('Bienvenido')).not.toBeInTheDocument()
+  })
+})
+
+describe('KioskQrMode: demasiados intentos por la cámara', () => {
+  async function triggerPause(retryAfterSeconds = 30) {
+    const redeem = vi
+      .spyOn(ConciergeAPI, 'redeemVisitQr')
+      .mockResolvedValueOnce({ status: 'denied', reason: 'too_many_attempts', retryAfterSeconds })
+    const opened = await openScanner()
+    await decode('K7MQ2RX9')
+    return { ...opened, redeem }
+  }
+
+  it('avisa con cuenta regresiva, enciende la cámara de nuevo y no sale al inicio ni muestra un resultado', async () => {
+    const { onExit } = await triggerPause()
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Demasiados intentos')
+    expect(screen.getByRole('alert')).toHaveTextContent('Podrás probar de nuevo en 0:30')
+    expect(screen.getByRole('heading', { name: 'Acerque su código QR' })).toBeVisible()
+    expect(camera.start).toHaveBeenCalledTimes(2)
+    await flush(KIOSK_QR_RESULT_MS)
+    expect(onExit).not.toHaveBeenCalled()
+  })
+
+  it('mientras dura la pausa el mismo código corto frente a la cámara no se reenvía, pero un QR largo sí', async () => {
+    const { redeem } = await triggerPause()
+    redeem.mockResolvedValue({ status: 'granted', access: 'pedestrian', doorOpened: true })
+
+    await decode('K7MQ2RX9')
+    await decode('K7MQ-2RX9')
+    expect(redeem).toHaveBeenCalledTimes(1)
+
+    await decode('ABCD1234EFGH5678')
+    expect(redeem).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('Bienvenido')).toBeInTheDocument()
+  })
+
+  it('al terminar la cuenta el aviso desaparece y el código corto vuelve a enviarse', async () => {
+    const { redeem } = await triggerPause(3)
+    redeem.mockResolvedValue({ status: 'granted', access: 'pedestrian', doorOpened: true })
+
+    await flush(3_000)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    await decode('K7MQ2RX9')
+    expect(redeem).toHaveBeenCalledTimes(2)
+  })
+
+  it('cada arranque de la cámara espera a que termine de apagarse el anterior', async () => {
+    let finishStop: () => void = () => undefined
+    camera.stop.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishStop = resolve
+        }),
+    )
+    await triggerPause()
+    expect(camera.start).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      finishStop()
+    })
+    await flush()
+
+    expect(camera.start).toHaveBeenCalledTimes(2)
   })
 })
 

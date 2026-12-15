@@ -59,6 +59,45 @@ describe('buildTypeOrmOptions', () => {
     expect(build({ ...baseEnv, DB_PORT: '' }).port).toBe(5432);
   });
 
+  describe('topes de espera de la conexión (lock, statement, idle in transaction)', () => {
+    it('el runtime aplica los defaults: lock 15 s, statement 60 s, idle in transaction 60 s', () => {
+      expect(build(baseEnv).extra).toEqual({
+        lock_timeout: 15_000,
+        statement_timeout: 60_000,
+        idle_in_transaction_session_timeout: 60_000,
+      });
+    });
+
+    it('el CLI de migraciones NO los aplica (una migración larga es legítima)', () => {
+      expect(buildTypeOrmOptions(readerFromEnv(baseEnv), 'cli').extra).toEqual(
+        {},
+      );
+    });
+
+    it('se configuran por env; 0 desactiva ese tope', () => {
+      expect(
+        build({
+          ...baseEnv,
+          DB_LOCK_TIMEOUT_MS: '5000',
+          DB_STATEMENT_TIMEOUT_MS: '0',
+          DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: ' 120000 ',
+        }).extra,
+      ).toEqual({
+        lock_timeout: 5000,
+        idle_in_transaction_session_timeout: 120_000,
+      });
+    });
+
+    it.each(['-1', '1.5', 'abc', '3600001', '1e3'])(
+      'un valor inválido (%s) falla al arrancar (fail-closed)',
+      (value) => {
+        expect(() => build({ ...baseEnv, DB_LOCK_TIMEOUT_MS: value })).toThrow(
+          /DB_LOCK_TIMEOUT_MS/,
+        );
+      },
+    );
+  });
+
   it('descubre las entidades por glob (mismo set en runtime y CLI)', () => {
     const [glob] = build(baseEnv).entities;
     expect(glob.replace(/\\/g, '/')).toMatch(/\/\*\*\/\*\.entity\.\{ts,js\}$/);

@@ -6,9 +6,16 @@ import {
   Patch,
   Param,
   Delete,
+  HttpCode,
+  HttpStatus,
+  Query,
   UseGuards,
-  ParseUUIDPipe,
+  Res,
+  Req,
+  StreamableFile,
 } from '@nestjs/common';
+import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
+import type { Response } from 'express';
 import {
   ApiTags,
   ApiOperation,
@@ -22,11 +29,22 @@ import {
   ApiBadRequestResponse,
 } from '@nestjs/swagger';
 import { UsersService } from './users.service';
+import { UsersQueryService } from './users-query.service';
+import { ListUsersQueryDto } from './dto/list-users-query.dto';
+import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
+import { MediaService } from '../storage/media.service';
+import { imageResponse } from '../storage/send-image';
 import { CreateAccountByAdminDto } from './dto/create-account-by-admin.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { AuthGuard } from '../auth/auth.guard';
 import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
+import {
+  captureNewValue,
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { userAuditSnapshot } from '../audit/audit-snapshots';
 import { Auditable } from '../audit/decorators/auditable.decorator';
 import { AuditModule, AuditAction } from '../audit/entities/audit-log.entity';
 import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
@@ -50,7 +68,11 @@ import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
   description: 'No tiene permisos suficientes para esta operación',
 })
 export class UsersController {
-  constructor(private readonly usersService: UsersService) {}
+  constructor(
+    private readonly usersService: UsersService,
+    private readonly usersQuery: UsersQueryService,
+    private readonly mediaService: MediaService,
+  ) {}
 
   @Post('create-by-admin')
   @RequirePermissions('users.create')
@@ -60,7 +82,8 @@ export class UsersController {
     entityType: 'User',
     description: 'Cuenta de usuario creada por administrador',
     captureResponse: true,
-    captureRequest: false,
+    // Solo con `isHouseholdHead`: el titular anterior de la familia.
+    captureOldValue: true,
   })
   @ApiOperation({
     summary: 'Crear cuenta de usuario por administrador',
@@ -110,23 +133,45 @@ export class UsersController {
   async createAccountByAdmin(
     @Body() createAccountByAdminDto: CreateAccountByAdminDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
-    const newUser = await this.usersService.createAccountByAdmin(
-      createAccountByAdminDto,
-      actor,
-    );
+    const { user, activationEmailSent, householdHead } =
+      await this.usersService.createAccountByAdminWithStatus(
+        createAccountByAdminDto,
+        actor,
+      );
+    if (householdHead) {
+      // Cambió el titular del hogar: se audita el titular anterior y el nuevo.
+      request.oldValue = {
+        householdHead: {
+          familyId: householdHead.familyId,
+          headUserId: householdHead.previousHeadUserId,
+        },
+      };
+      request.auditNewValue = {
+        user: userAuditSnapshot(user),
+        householdHead: {
+          familyId: householdHead.familyId,
+          headUserId: user.id,
+        },
+      };
+    }
     return {
-      message: 'Account created successfully. Email sent to user.',
-      user: newUser,
+      message: activationEmailSent
+        ? 'Account created successfully. Email sent to user.'
+        : 'Account created, but the activation email could not be sent. Use POST /users/:id/resend-activation.',
+      activationEmailSent,
+      user,
     };
   }
 
   @Get()
   @RequirePermissions('users.read')
   @ApiOperation({
-    summary: 'Obtener todos los usuarios',
+    summary:
+      'Listar usuarios (paginado, con búsqueda y filtros de estado y rol)',
     description:
-      'Super-admin: todos los usuarios. Con "condominium.view-all": los usuarios con membresía en su condominio. Sin él: solo el propio. Requiere permiso "users.read". Fase 4 · P5.C: con "users.update" (o super-admin) cada usuario va completo; sin él, cada usuario que no es el propio va como { id, name, family: { id, name } | null }.',
+      'Respuesta { items, total, counts, page, limit, view }. Super-admin: todos los usuarios. Con "condominium.view-all": los usuarios con membresía en su condominio. Sin él: solo el propio. Requiere permiso "users.read". Fase 4 · P5.C: con "users.update" (o super-admin) cada usuario va completo; sin él, cada usuario que no es el propio va como { id, name, family: { id, name } | null }.',
   })
   @ApiResponse({
     status: 200,
@@ -160,8 +205,55 @@ export class UsersController {
       },
     },
   })
-  findAll(@CurrentActor() actor: TenantActor) {
+  findAll(
+    @Query() query: ListUsersQueryDto,
+    @CurrentActor() actor: TenantActor,
+  ) {
+    return this.usersQuery.list(query, actor);
+  }
+
+  @Get('options')
+  @RequirePermissions('users.read')
+  @ApiOperation({
+    summary: 'Usuarios del alcance del actor, sin paginar (para selectores)',
+    description:
+      'Es el listado que antes devolvía GET /users: array completo, con el detalle si el actor tiene "users.update" o la proyección { id, name, family } si no. Lo usan los selectores de anfitrión y propietario. Requiere permiso "users.read".',
+  })
+  options(@CurrentActor() actor: TenantActor) {
     return this.usersService.findAllForActor(actor);
+  }
+
+  // Sin `@RequirePermissions`: el propio usuario ve su foto aunque no tenga
+  // `users.read`; el alcance sobre otros lo decide `assertVisibleToActor`.
+  @Get(':id/profile-picture')
+  @ApiOperation({
+    summary: 'Foto de perfil de un usuario',
+    description:
+      'Bytes de la foto (Cloudflare R2) con Cache-Control: private, no-store. Visible para el propio usuario y para quien ya puede ver a ese usuario en su condominio (mismo alcance que GET /users/:id). Ajeno, inexistente o sin foto: 404.',
+  })
+  @ApiParam({
+    name: 'id',
+    type: 'string',
+    description: 'ID del usuario (UUID)',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Imagen (image/jpeg, image/png o image/webp)',
+  })
+  @ApiNotFoundResponse({
+    description: 'Usuario no visible, inexistente o sin foto',
+  })
+  async getProfilePicture(
+    @Param('id', ParseUuidLowercasePipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    const key = await this.usersService.findProfilePictureKeyForActor(
+      id,
+      actor,
+    );
+    const image = await this.mediaService.readImage(key);
+    return imageResponse(res, image, `Usuario con ID ${id} no encontrado`);
   }
 
   @Get(':id')
@@ -209,13 +301,14 @@ export class UsersController {
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado' })
   findOne(
-    @Param('id', ParseUUIDPipe) id: string,
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
     return this.usersService.findOneForActor(id, actor);
   }
 
   @Patch(':id')
+  @RateLimit('users-update')
   @RequirePermissions('users.update')
   @Auditable({
     module: AuditModule.USERS,
@@ -259,12 +352,29 @@ export class UsersController {
   @ApiBadRequestResponse({
     description: 'Datos inválidos o RUT/email ya existe en otro usuario',
   })
-  update(
-    @Param('id', ParseUUIDPipe) id: string,
+  async update(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @Body() updateUserDto: UpdateUserDto,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
-    return this.usersService.updateForActor(id, updateUserDto, actor);
+    await captureOldValue(
+      request,
+      () => this.usersService.findOneInActorScope(id, actor),
+      userAuditSnapshot,
+    );
+    const result = await this.usersService.updateForActor(
+      id,
+      updateUserDto,
+      actor,
+    );
+    // La respuesta es `{ affected }`: el estado nuevo se lee de la cuenta.
+    await captureNewValue(
+      request,
+      () => this.usersService.findOneInActorScope(id, actor),
+      userAuditSnapshot,
+    );
+    return result;
   }
 
   @Delete(':id')
@@ -273,13 +383,13 @@ export class UsersController {
     module: AuditModule.USERS,
     action: AuditAction.DELETE,
     entityType: 'User',
-    description: 'Usuario eliminado del sistema',
+    description: 'Usuario deshabilitado (baja lógica) por DELETE',
     captureOldValue: true,
   })
   @ApiOperation({
-    summary: 'Eliminar usuario',
+    summary: 'Eliminar usuario (baja lógica)',
     description:
-      'Elimina definitivamente al usuario (para suspenderlo usar PATCH /:id/disable). Nadie se elimina a sí mismo; solo el super-admin elimina a otro super-admin (403). Si tiene registros asociados (visitas, vehículos...) responde 409: deshabilitarlo. Requiere permiso "users.delete".',
+      'Ya no borra la fila: es la misma baja lógica que PATCH /:id/disable (cuenta deshabilitada y sesiones cerradas), restaurable con PATCH /:id/enable hasta que la retención la anonimice. Nadie se elimina a sí mismo; solo el super-admin toca a otro super-admin (403). Requiere permiso "users.delete".',
   })
   @ApiParam({
     name: 'id',
@@ -293,24 +403,26 @@ export class UsersController {
     schema: {
       type: 'object',
       properties: {
+        message: { type: 'string' },
         affected: {
           type: 'number',
           example: 1,
-          description: 'Número de registros eliminados',
+          description: 'Cuentas deshabilitadas',
         },
       },
     },
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado o ya eliminado' })
-  @ApiResponse({
-    status: 409,
-    description:
-      'El usuario tiene registros asociados: deshabilitarlo (PATCH /:id/disable) en vez de eliminarlo',
-  })
-  remove(
-    @Param('id', ParseUUIDPipe) id: string,
+  async remove(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
+    await captureOldValue(
+      request,
+      () => this.usersService.findOneInActorScope(id, actor),
+      userAuditSnapshot,
+    );
     return this.usersService.removeForActor(id, actor);
   }
 
@@ -321,6 +433,7 @@ export class UsersController {
     action: AuditAction.UPDATE,
     entityType: 'User',
     description: 'Usuario deshabilitado temporalmente',
+    captureOldValue: true,
     captureResponse: true,
   })
   @ApiOperation({
@@ -344,11 +457,40 @@ export class UsersController {
     },
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado' })
-  disable(
-    @Param('id', ParseUUIDPipe) id: string,
+  async disable(
+    @Param('id', ParseUuidLowercasePipe) id: string,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    await this.captureAccountOldValue(request, id, actor);
+    const result = await this.usersService.disableForActor(id, actor);
+    // La respuesta es `{ message, affected }`: el estado nuevo se lee de la cuenta.
+    await this.captureAccountNewValue(request, id, actor);
+    return result;
+  }
+
+  @Post(':id/resend-activation')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit('users-resend-activation')
+  @RequirePermissions('users.update')
+  @Auditable({
+    module: AuditModule.USERS,
+    action: AuditAction.UPDATE,
+    entityType: 'User',
+    description: 'Correo de activación reenviado',
+    captureResponse: true,
+  })
+  @ApiOperation({
+    summary: 'Reenviar el correo de activación',
+    description:
+      'Solo para cuentas pendientes (creadas por un administrador y sin activar). Guarda activationEmailSentAt. 409 si ya está activa o deshabilitada, 429 si el último envío fue hace menos de 60 s (o por límite de la ruta), 503 si no se pudo enviar. Requiere permiso "users.update".',
+  })
+  @ApiParam({ name: 'id', description: 'ID único del usuario', type: String })
+  resendActivation(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
   ) {
-    return this.usersService.disableForActor(id, actor);
+    return this.usersService.resendActivationForActor(id, actor);
   }
 
   @Patch(':id/enable')
@@ -358,6 +500,7 @@ export class UsersController {
     action: AuditAction.UPDATE,
     entityType: 'User',
     description: 'Usuario habilitado nuevamente',
+    captureOldValue: true,
     captureResponse: true,
   })
   @ApiOperation({
@@ -379,10 +522,49 @@ export class UsersController {
   })
   @ApiNotFoundResponse({ description: 'Usuario no encontrado' })
   @ApiBadRequestResponse({ description: 'El usuario ya está habilitado' })
-  enable(
-    @Param('id', ParseUUIDPipe) id: string,
+  async enable(
+    @Param('id', ParseUuidLowercasePipe) id: string,
     @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
   ) {
-    return this.usersService.enableForActor(id, actor);
+    await this.captureAccountOldValue(request, id, actor);
+    const result = await this.usersService.enableForActor(id, actor);
+    await this.captureAccountNewValue(request, id, actor);
+    return result;
+  }
+
+  /**
+   * La cuenta tal como está (también deshabilitada: `findOne` la oculta),
+   * para el estado anterior/nuevo de deshabilitar y habilitar. Acotada al
+   * alcance del actor: una cuenta de otro condominio no se lee.
+   */
+  private loadAccountIncludingDisabled(id: string, actor: TenantActor) {
+    return this.usersService.findOneInActorScope(id, actor, {
+      includeDisabled: true,
+    });
+  }
+
+  private captureAccountOldValue(
+    request: AuditCaptureRequest,
+    id: string,
+    actor: TenantActor,
+  ): Promise<void> {
+    return captureOldValue(
+      request,
+      () => this.loadAccountIncludingDisabled(id, actor),
+      userAuditSnapshot,
+    );
+  }
+
+  private captureAccountNewValue(
+    request: AuditCaptureRequest,
+    id: string,
+    actor: TenantActor,
+  ): Promise<void> {
+    return captureNewValue(
+      request,
+      () => this.loadAccountIncludingDisabled(id, actor),
+      userAuditSnapshot,
+    );
   }
 }

@@ -1,9 +1,12 @@
 import { Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import {
+  ConnectedSocket,
+  MessageBody,
   OnGatewayConnection,
   OnGatewayDisconnect,
   OnGatewayInit,
+  SubscribeMessage,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
@@ -19,6 +22,11 @@ import {
 import { getUserPermissionNames } from '../auth/utils/permissions.util';
 import { CONDOMINIUM_VIEW_ALL_PERMISSION } from '../common/constants/default-permissions.constant';
 import { resolveTenantContext } from '../common/tenant/tenant-context.util';
+import {
+  PRESENCE_VISIBLE_EVENT,
+  PresenceRegistry,
+  parsePresencePayload,
+} from './notification-presence';
 
 /** Error del middleware de `/` ante un handshake sin sesión válida (genérico). */
 export const REALTIME_UNAUTHORIZED_ERROR = 'unauthorized';
@@ -149,7 +157,10 @@ export function roomsFor(identity: RealtimeUserIdentity): string[] {
  *    sesión dentro de `register`: no hay mensajes del cliente que procesar
  *    antes de conocer su identidad;
  *  - las salas las asigna el servidor (`user:<id>`, `session:<id>` y, según
- *    permisos, `org:<id>:security`); no hay handlers de mensajes del cliente;
+ *    permisos, `org:<id>:security`); el cliente no elige ninguna. El ÚNICO
+ *    mensaje que acepta es `presence:visible { visible: boolean }` (si la app
+ *    está visible en esa conexión), que solo afecta a la propia conexión: la
+ *    identidad sale del socket autenticado, nunca del cuerpo;
  *  - el socket se corta cuando su sesión vence (timer + revalidación cada
  *    ≤5 min) o termina (logout o revocación: hook `session.delete.after` de
  *    better-auth, ver session-ended-events.ts). Antes de cortarlo se le envía
@@ -176,6 +187,8 @@ export class NotificationsGateway
     { reason: SessionEndReason; endedAt: number }
   >();
   private removeSessionEndedListener: (() => void) | null = null;
+  /** Visibilidad de la app por conexión (ver `notification-presence.ts`). */
+  private readonly presence = new PresenceRegistry();
 
   constructor(
     private readonly sessionResolver: BetterAuthSessionResolver,
@@ -248,7 +261,31 @@ export class NotificationsGateway
 
   handleDisconnect(client: RealtimeSocket): void {
     this.clearRevalidation(client.id);
+    this.presence.remove(client.id);
     this.logger.log(`Socket ${client.id} desconectado`);
+  }
+
+  /**
+   * `presence:visible { visible }`: el cliente informa si la app está visible
+   * en ESTA conexión. Solo cuenta para el usuario autenticado del propio
+   * socket; un cuerpo inválido se ignora.
+   */
+  @SubscribeMessage(PRESENCE_VISIBLE_EVENT)
+  handlePresence(
+    @ConnectedSocket() client: RealtimeSocket,
+    @MessageBody() body: unknown,
+  ): void {
+    const identity = client.data.user;
+    const visible = parsePresencePayload(body);
+    if (!identity || visible === null || client.disconnected) {
+      return;
+    }
+    this.presence.setVisible(identity.userId, client.id, visible);
+  }
+
+  /** ¿El usuario tiene la app visible en alguna conexión de ESTE proceso ahora mismo? */
+  hasVisibleConnection(userId: string): boolean {
+    return this.presence.hasVisibleConnection(userId);
   }
 
   /** Evento a todos los sockets de un usuario (sala `user:<id>`). */

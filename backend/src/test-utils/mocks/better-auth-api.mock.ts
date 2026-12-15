@@ -28,3 +28,19 @@ export class APIError extends Error {
     this.name = 'APIError';
   }
 }
+
+/**
+ * Stand-in de `createEmailVerificationToken` (el real firma un JWT con jose,
+ * ESM-only): devuelve un token legible para que los specs comprueben que el
+ * enlace lleva la dirección y la vigencia correctas.
+ */
+export function createEmailVerificationToken(
+  secret: string,
+  email: string,
+  updateTo?: string,
+  expiresIn: number = 3600,
+): Promise<string> {
+  return Promise.resolve(
+    `mock-token(${secret}|${email.toLowerCase()}|${updateTo ?? ''}|${expiresIn})`,
+  );
+}

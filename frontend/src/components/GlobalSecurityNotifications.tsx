@@ -8,13 +8,14 @@ import { Alert, AlertActions, AlertBody, AlertDescription, AlertTitle } from '@/
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { getAnomaly } from '@/api/DetectionsAPI'
+import { AuthenticatedImage, type ImagePlaceholderState } from '@/components/media/AuthenticatedImage'
 import { anomalyDetailPath } from '@/helpers/anomaly'
+import { anomalySnapshotPath } from '@/helpers/mediaPaths'
 import { usePermissions } from '@/hooks/usePermissions'
 import { formatDateTime } from '@/helpers/index'
 import {
   anomalyTypeLabel,
   canReceiveSecurityAlerts,
-  toJpegDataUrl,
   type AnomalyHighlight,
   type AnomalySeverity,
 } from '@/helpers/securityAlerts'
@@ -195,8 +196,9 @@ interface AnomalySnapshotProps {
 }
 
 /**
- * Foto de la anomalía por `GET /anomalies/:id` (el aviso del socket no la
- * trae). Si no llega, el aviso se muestra igual.
+ * Foto de la anomalía. El aviso del socket no trae el flag `hasSnapshot`: se
+ * pide el detalle por id (`GET /anomalies/:id`) y, solo si hay foto, sus bytes
+ * (`GET /anomalies/:id/snapshot`). Si algo falla, el aviso se muestra igual.
  */
 function AnomalySnapshot({ anomalyId, cameraLabel, enabled }: AnomalySnapshotProps) {
   const { data, isPending, isError } = useQuery({
@@ -206,28 +208,38 @@ function AnomalySnapshot({ anomalyId, cameraLabel, enabled }: AnomalySnapshotPro
     retry: false,
     staleTime: Infinity,
   })
-  const imageSrc = toJpegDataUrl(data?.snapshotJpegB64)
+
+  const renderPlaceholder = ({ status }: ImagePlaceholderState) => {
+    const detailLoading = enabled && isPending && !isError
+    const message = isError
+      ? 'No se pudo cargar la foto. Revísala en Trazabilidad.'
+      : detailLoading || status === 'loading'
+        ? 'Cargando foto…'
+        : status === 'error'
+          ? 'No se pudo cargar la foto. Revísala en Trazabilidad.'
+          : 'Sin foto disponible'
+    return (
+      <div
+        role="status"
+        className={clsx(
+          'flex size-full flex-col items-center justify-center gap-2 text-sm text-zinc-400',
+          (detailLoading || status === 'loading') && 'motion-safe:animate-pulse',
+        )}
+      >
+        <PhotoIcon className="size-6 fill-zinc-600" aria-hidden="true" />
+        {message}
+      </div>
+    )
+  }
 
   return (
     <div className="relative aspect-video overflow-hidden rounded-xl bg-zinc-950 ring-1 ring-zinc-950/10 dark:ring-white/10">
-      {imageSrc ? (
-        <img src={imageSrc} alt={`Captura de ${cameraLabel}`} className="size-full object-contain" />
-      ) : (
-        <div
-          role="status"
-          className={clsx(
-            'flex size-full flex-col items-center justify-center gap-2 text-sm text-zinc-400',
-            isPending && !isError && 'motion-safe:animate-pulse',
-          )}
-        >
-          <PhotoIcon className="size-6 fill-zinc-600" aria-hidden="true" />
-          {isError
-            ? 'No se pudo cargar la foto. Revísala en Trazabilidad.'
-            : isPending
-              ? 'Cargando foto…'
-              : 'Sin foto disponible'}
-        </div>
-      )}
+      <AuthenticatedImage
+        path={anomalySnapshotPath(data)}
+        alt={`Captura de ${cameraLabel}`}
+        className="size-full object-contain"
+        renderPlaceholder={renderPlaceholder}
+      />
     </div>
   )
 }

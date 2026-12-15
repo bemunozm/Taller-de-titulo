@@ -2,6 +2,10 @@ import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { DashboardController } from './dashboard.controller';
 import { DashboardService } from './dashboard.service';
+import { DashboardMetricsService } from './metrics/metrics.service';
+import { AccessAttempt } from '../detections/entities/access-attempt.entity';
+import { PedestrianPassage } from '../pedestrian-passages/entities/pedestrian-passage.entity';
+import { AnomalyEvent } from '../anomalies/entities/anomaly-event.entity';
 import { PlateDetection } from '../detections/entities/plate-detection.entity';
 import { Visit } from '../visits/entities/visit.entity';
 import { Camera } from '../cameras/entities/camera.entity';
@@ -22,10 +26,13 @@ import { Vehicle } from '../vehicles/entities/vehicle.entity';
       AuditLog,
       SystemLog,
       Vehicle,
+      AccessAttempt,
+      PedestrianPassage,
+      AnomalyEvent,
     ]),
   ],
   controllers: [DashboardController],
-  providers: [DashboardService],
-  exports: [DashboardService],
+  providers: [DashboardService, DashboardMetricsService],
+  exports: [DashboardService, DashboardMetricsService],
 })
 export class DashboardModule {}

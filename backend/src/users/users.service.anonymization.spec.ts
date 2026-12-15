@@ -4,6 +4,7 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
+import type { NotificationsService } from '../notifications/notifications.service';
 import type { ConfigService } from '@nestjs/config';
 import type { AuthService as BetterAuthService } from '@thallesp/nestjs-better-auth';
 import type { Repository } from 'typeorm';
@@ -19,6 +20,8 @@ import {
   STAFF_ACCOUNT_ANONYMIZATION_FORBIDDEN,
   UsersService,
 } from './users.service';
+import type { MailService } from '../mail/mail.service';
+import { MediaService } from '../storage/media.service';
 
 const USER_ID = '2d7f8f57-4b8c-4b75-9f38-7dab5a5e2c03';
 const ORG_A = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
@@ -107,6 +110,17 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       {
         isMemberOfOrganization,
       } as unknown as OrganizationMembershipService,
+      {
+        deleteImage: jest.fn().mockResolvedValue(true),
+      } as unknown as MediaService,
+      {
+        notify: jest.fn().mockResolvedValue([]),
+      } as unknown as NotificationsService,
+      {
+        accountDisabled: jest.fn(),
+        accountEnabled: jest.fn(),
+        accountEmailChanged: jest.fn(),
+      } as unknown as MailService,
     );
   });
 
@@ -116,6 +130,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
         id: USER_ID,
         deletedAt: DISABLED_AT,
         anonymizedAt: null,
+        profilePictureKey: 'users/u/profile/p.jpg',
         profilePicture: 'https://res.cloudinary.com/x/image/upload/v1/p.jpg',
         image: null,
       });
@@ -124,6 +139,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
         id: USER_ID,
         disabled: true,
         anonymizedAt: null,
+        profilePictureKey: 'users/u/profile/p.jpg',
         profilePicture: 'https://res.cloudinary.com/x/image/upload/v1/p.jpg',
         image: null,
       });
@@ -176,6 +192,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
         age: null,
         image: null,
         profilePicture: null,
+        profilePictureKey: null,
       });
       expect(typeof values.anonymizedAt).toBe('function');
       expect((values.anonymizedAt as () => string)()).toBe(
@@ -189,6 +206,8 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
           'DELETE FROM "account" WHERE "userId" = $1',
           'DELETE FROM "session" WHERE "userId" = $1',
           'DELETE FROM "token" WHERE "userId" = $1',
+          // Un cambio de correo propio a medio confirmar guarda una dirección personal.
+          'DELETE FROM "pending_email_changes" WHERE "userId" = $1',
           'DELETE FROM "verification" WHERE "value" = $1 OR "identifier" = $2',
           'DELETE FROM "notifications" WHERE "recipientId" = $1',
           // Corrección P7 (QA B1): sus vehículos (la patente lo identifica),
@@ -210,6 +229,36 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       expect(verification?.[1]).toEqual([USER_ID, 'ana@example.com']);
     });
 
+    it('pone a NULL las claves de idempotencia que la persona envió (visitas y vehículos)', async () => {
+      await service.anonymizeDisabledUser(USER_ID, { keepPictures: false });
+
+      for (const table of ['visits', 'vehicles']) {
+        const cleanup = managerQuery.mock.calls.find(([sql]) =>
+          sql.startsWith(`UPDATE "${table}" SET "idempotencyKey" = NULL`),
+        );
+        expect(cleanup?.[0]).toBe(
+          `UPDATE "${table}" SET "idempotencyKey" = NULL, "idempotencyActorId" = NULL, "idempotencyBodyHash" = NULL WHERE "idempotencyActorId" = $1`,
+        );
+        expect(cleanup?.[1]).toEqual([USER_ID]);
+      }
+    });
+
+    it('devuelve "anonymized" solo a quien hace la transición; si bajo el lock ya estaba anonimizada, "already-anonymized" (no se avisa dos veces)', async () => {
+      await expect(
+        service.anonymizeDisabledUser(USER_ID, { keepPictures: false }),
+      ).resolves.toBe('anonymized');
+
+      lockedRow = {
+        deletedAt: DISABLED_AT,
+        anonymizedAt: new Date('2026-11-01T00:00:00Z'),
+        email: 'deleted+x@vigilia.invalid',
+        profilePictureKey: null,
+      };
+      await expect(
+        service.anonymizeDisabledUser(USER_ID, { keepPictures: false }),
+      ).resolves.toBe('already-anonymized');
+    });
+
     it('cierra las sesiones con better-auth ANTES de escribir (corta sus sockets)', async () => {
       await service.anonymizeDisabledUser(USER_ID, { keepPictures: false });
 
@@ -219,7 +268,45 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       );
     });
 
-    it('keepPictures: la foto se conserva (su archivo sigue en Cloudinary)', async () => {
+    it('con expectedKey: si bajo el lock la clave ya no es la leída, NO anonimiza y devuelve key-changed', async () => {
+      lockedRow = {
+        deletedAt: DISABLED_AT,
+        email: 'ana@example.com',
+        profilePictureKey: 'users/u/profile/nueva.jpg',
+      };
+
+      await expect(
+        service.anonymizeDisabledUser(USER_ID, {
+          keepPictures: false,
+          expectedKey: null,
+        }),
+      ).resolves.toBe('key-changed');
+
+      expect(managerUpdate).not.toHaveBeenCalled();
+      expect(
+        managerQuery.mock.calls.filter(([sql]) =>
+          String(sql).startsWith('DELETE'),
+        ),
+      ).toHaveLength(0);
+    });
+
+    it('con expectedKey igual a la clave bloqueada, anonimiza', async () => {
+      lockedRow = {
+        deletedAt: DISABLED_AT,
+        email: 'ana@example.com',
+        profilePictureKey: 'users/u/profile/k.jpg',
+      };
+
+      await expect(
+        service.anonymizeDisabledUser(USER_ID, {
+          keepPictures: false,
+          expectedKey: 'users/u/profile/k.jpg',
+        }),
+      ).resolves.toBe('anonymized');
+      expect(managerUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    it('keepPictures: la foto se conserva (su objeto sigue en R2)', async () => {
       await service.anonymizeDisabledUser(USER_ID, { keepPictures: true });
 
       const [, , values] = managerUpdate.mock.calls[0] as [
@@ -228,6 +315,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
         Record<string, unknown>,
       ];
       expect(values).not.toHaveProperty('profilePicture');
+      expect(values).not.toHaveProperty('profilePictureKey');
       expect(values).not.toHaveProperty('image');
       expect(values.rut).toBeNull();
     });
@@ -246,6 +334,7 @@ describe('UsersService — anonimización de cuentas deshabilitadas (Fase 4 · P
       );
       expect(deleteUserSessions).not.toHaveBeenCalled();
       expect(managerUpdate).not.toHaveBeenCalled();
+      expect(managerQuery).not.toHaveBeenCalled();
     });
 
     it('si la habilitan en paralelo (revalidación bajo el lock): 409 sin escribir', async () => {

@@ -1,13 +1,14 @@
 # /etc/systemd/system/vigilia-relay.service (lo instala install.sh)
 #
-# MediaMTX v1.15.2 como relay de cámaras: toma on-demand los streams del NVR y
+# MediaMTX v1.22.1 como relay de cámaras: toma on-demand los streams del NVR y
 # los sirve por RTSP en :8554 (solo alcanzable por Tailscale: UFW cierra eth0
 # salvo el 22), con la API en 127.0.0.1:9997. Config: /etc/vigilia-relay/
 # mediamtx.yml, generada por `vigilia-relay apply` (MediaMTX la recarga en
 # caliente).
 #
-# - Restart=always y no on-failure: ante una config inválida MediaMTX v1.15.2
-#   termina con código 0 (verificado), y on-failure no lo levantaría.
+# - Restart=always y no on-failure: ante una config inválida MediaMTX v1.22.1
+#   termina con código 0 al recargar en caliente (verificado; 1 al arrancar),
+#   y on-failure no lo levantaría.
 # - StartLimitIntervalSec=0: reintenta para siempre (en la conserjería nadie
 #   va a correr `systemctl reset-failed`).
 # - Sin WatchdogSec: MediaMTX no implementa sd_notify (lo mataría cada vez).

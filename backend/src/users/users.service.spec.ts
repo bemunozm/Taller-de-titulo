@@ -7,6 +7,9 @@ import {
   InternalServerErrorException,
 } from '@nestjs/common';
 import { UsersService } from './users.service';
+import { MediaService } from '../storage/media.service';
+import { MailService } from '../mail/mail.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { User } from './entities/user.entity';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { Role } from '../roles/entities/role.entity';
@@ -35,7 +38,10 @@ describe('UsersService', () => {
   /** Cierre de sesiones de better-auth (`revokeUserSessions`). */
   const deleteUserSessions = jest.fn().mockResolvedValue(undefined);
 
+  const media = { deleteImage: jest.fn<Promise<boolean>, [string]>() };
+
   beforeEach(async () => {
+    media.deleteImage.mockReset().mockResolvedValue(true);
     const mockRepository = createMockRepository<User>();
 
     const module: TestingModule = await Test.createTestingModule({
@@ -66,6 +72,9 @@ describe('UsersService', () => {
           },
         },
         { provide: OrganizationMembershipService, useValue: {} },
+        { provide: MediaService, useValue: media },
+        { provide: NotificationsService, useValue: { notify: jest.fn() } },
+        { provide: MailService, useValue: {} },
       ],
     }).compile();
 
@@ -109,7 +118,8 @@ describe('UsersService', () => {
       // Assert
       expect(repository.findOne).toHaveBeenCalledWith({
         where: { id: '1' },
-        relations: ['roles', 'roles.permissions', 'family'],
+        relations: ['roles', 'roles.permissions', 'family', 'family.unit'],
+        loadEagerRelations: false,
       });
       expect(result).toEqual(mockUser);
     });
@@ -207,54 +217,45 @@ describe('UsersService', () => {
     });
   });
 
-  describe('remove', () => {
-    it('should delete the user', async () => {
-      // Arrange
-      const deleteResult = { affected: 1, raw: {} };
-      repository.delete.mockResolvedValue(deleteResult);
+  describe('replaceProfilePictureKey (UPDATE condicionado a la clave leída)', () => {
+    it('con clave previa: WHERE profilePictureKey = esa clave; anula la URL legacy en el mismo UPDATE', async () => {
+      repository.update.mockResolvedValue({ affected: 1 });
 
-      // Act
-      const result = await service.remove('1');
-
-      // Assert
-      expect(repository.delete).toHaveBeenCalledWith('1');
-      expect(result).toEqual(deleteResult);
-    });
-
-    it('corrección P6: cierra las sesiones con better-auth ANTES de borrar (el hook corta el socket; la FK en cascada no)', async () => {
-      repository.delete.mockResolvedValue({ affected: 1, raw: {} });
-
-      await service.remove('1');
-
-      expect(deleteUserSessions).toHaveBeenCalledWith('1');
-      expect(deleteUserSessions.mock.invocationCallOrder[0]).toBeLessThan(
-        repository.delete.mock.invocationCallOrder[0],
-      );
-    });
-
-    it('corrección P6: si no se pueden cerrar las sesiones, no borra y responde 500', async () => {
-      deleteUserSessions.mockRejectedValueOnce(new Error('adapter down'));
-      (repository as unknown as { manager: { query: jest.Mock } }).manager = {
-        query: jest.fn().mockRejectedValue(new Error('db down')),
-      };
-
-      await expect(service.remove('1')).rejects.toThrow(
-        new InternalServerErrorException(
-          'No se pudieron cerrar las sesiones del usuario; no se eliminó. Vuelve a intentarlo.',
+      await expect(
+        service.replaceProfilePictureKey(
+          '1',
+          'users/u/profile/a.jpg',
+          'users/u/profile/b.jpg',
         ),
+      ).resolves.toBe(true);
+
+      expect(repository.update).toHaveBeenCalledWith(
+        { id: '1', profilePictureKey: 'users/u/profile/a.jpg' },
+        { profilePictureKey: 'users/u/profile/b.jpg', profilePicture: null },
       );
-      expect(repository.delete).not.toHaveBeenCalled();
     });
 
-    it('should throw NotFoundException when user to delete not found', async () => {
-      // Arrange
-      const deleteResult = { affected: 0, raw: {} };
-      repository.delete.mockResolvedValue(deleteResult);
+    it('sin clave previa usa IS NULL (TypeORM ignora null en un where)', async () => {
+      repository.update.mockResolvedValue({ affected: 1 });
 
-      // Act & Assert
-      await expect(service.remove('non-existent')).rejects.toThrow(
-        NotFoundException,
+      await service.replaceProfilePictureKey(
+        '1',
+        null,
+        'users/u/profile/b.jpg',
       );
+
+      const [criteria] = repository.update.mock.calls[0] as [
+        { profilePictureKey: { type: string } },
+      ];
+      expect(criteria.profilePictureKey.type).toBe('isNull');
+    });
+
+    it('si la fila cambió (0 filas afectadas) devuelve false', async () => {
+      repository.update.mockResolvedValue({ affected: 0 });
+
+      await expect(
+        service.replaceProfilePictureKey('1', 'users/u/profile/a.jpg', null),
+      ).resolves.toBe(false);
     });
   });
 });

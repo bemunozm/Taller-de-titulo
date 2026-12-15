@@ -57,6 +57,7 @@ describe('buildE2eEnv (harness e2e)', () => {
       OPENAI_BASE_URL: 'http://127.0.0.1:45001/v1',
       SMTP_HOST: '127.0.0.1',
       SMTP_PORT: '45002',
+      SMTP_REQUIRE_TLS: 'false',
       RETENTION_ENABLED: 'false',
       VISITOR_QR_SMS_ENABLED: 'false',
     });
@@ -65,7 +66,7 @@ describe('buildE2eEnv (harness e2e)', () => {
       'MEDIAMTX_AUTH_SECRET',
       'WORKER_MANAGER_URL',
       'WORKER_MANAGER_SECRET',
-      'CLOUDINARY_API_KEY',
+      'R2_ACCESS_KEY_ID',
       'SMTP_USER',
       'SMTP_PASS',
     ]) {

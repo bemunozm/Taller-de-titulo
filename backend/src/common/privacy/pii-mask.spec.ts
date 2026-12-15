@@ -3,6 +3,7 @@ import {
   REDACTED_VALUE,
   TRUNCATED_SUFFIX,
   maskEmail,
+  maskIp,
   maskPhone,
   maskPlate,
   maskRut,
@@ -89,6 +90,46 @@ describe('pii-mask', () => {
         expect(maskEmail(email)).toBe('***');
       },
     );
+  });
+
+  describe('maskIp: primer y último octeto (IPv4) o 2 grupos y el último (IPv6)', () => {
+    it.each([
+      ['190.12.34.56', '190.•••.•••.56'],
+      ['  10.0.0.1 ', '10.•••.•••.1'],
+      ['::ffff:190.12.34.56', '190.•••.•••.56'],
+      ['::ffff:10.0.0.1', '10.•••.•••.1'],
+      ['2800:a1:b2:c3:d4:e5:f6:77', '2800:a1:•••:77'],
+      ['::1', '…:…:•••:1'],
+    ])('%s -> %s', (ip, masked) => {
+      expect(maskIp(ip)).toBe(masked);
+    });
+
+    it.each([[undefined], [null], [''], ['   ']])(
+      'vacío (%j) -> null',
+      (ip) => {
+        expect(maskIp(ip)).toBeNull();
+      },
+    );
+
+    it('un texto que no es una IP no se devuelve tal cual', () => {
+      expect(maskIp('unknown')).toBe('***');
+    });
+
+    it('no deja el valor completo en ningún formato', () => {
+      for (const ip of [
+        '190.12.34.56',
+        '2800:a1:b2:c3:d4:e5:f6:77',
+        '::ffff:190.12.34.56',
+      ]) {
+        const masked = maskIp(ip) ?? '';
+        expect(masked).not.toContain('12.34');
+        expect(masked).not.toContain('b2:c3');
+      }
+    });
+
+    it('acota el largo antes de procesar', () => {
+      expect((maskIp('1'.repeat(10_000)) ?? '').length).toBeLessThan(100);
+    });
   });
 
   describe('scrubPiiInText', () => {

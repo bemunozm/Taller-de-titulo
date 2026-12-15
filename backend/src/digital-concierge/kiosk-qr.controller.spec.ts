@@ -137,6 +137,46 @@ describe('POST /concierge/qr/redeem', () => {
     expect(redeem).toHaveBeenCalledWith(
       { hubId: 'kiosk-1', organizationId: ORG },
       VALID_QR,
+      'camera',
+    );
+  });
+
+  it('source typed se pasa al servicio; sin source es camera', async () => {
+    await post(asHub('kiosk-1'), { qrCode: VALID_QR, source: 'typed' }).expect(
+      200,
+    );
+    expect(redeem).toHaveBeenLastCalledWith(
+      { hubId: 'kiosk-1', organizationId: ORG },
+      VALID_QR,
+      'typed',
+    );
+  });
+
+  it('pausa del código escrito -> 200 con too_many_attempts y retryAfterSeconds', async () => {
+    redeem.mockResolvedValue({
+      status: 'denied',
+      reason: 'too_many_attempts',
+      retryAfterSeconds: 42,
+    });
+
+    const response = await post(asHub('kiosk-1'), {
+      qrCode: VALID_QR,
+      source: 'typed',
+    }).expect(200);
+
+    expect(response.body).toEqual({
+      status: 'denied',
+      reason: 'too_many_attempts',
+      retryAfterSeconds: 42,
+    });
+  });
+
+  it('código corto con guion -> 200', async () => {
+    await post(asHub('kiosk-1'), { qrCode: 'K7M2-X9PQ' }).expect(200);
+    expect(redeem).toHaveBeenLastCalledWith(
+      expect.anything(),
+      'K7M2-X9PQ',
+      'camera',
     );
   });
 
@@ -192,7 +232,7 @@ describe('POST /concierge/qr/redeem', () => {
       ['corto (7)', { qrCode: 'abcdefg' }],
       ['largo (65)', { qrCode: 'a'.repeat(65) }],
       ['con espacios', { qrCode: 'abcd efgh1' }],
-      ['con guion', { qrCode: 'abcd-efgh1' }],
+      ['source desconocido', { qrCode: VALID_QR, source: 'voice' }],
       ['no alfanumérico', { qrCode: 'abcdefgh%1' }],
       ['número', { qrCode: 12345678 }],
       ['campo extra', { qrCode: VALID_QR, otro: 'x' }],

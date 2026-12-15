@@ -30,6 +30,16 @@ winner that flips after the emission only logs a warning). The emitted text is
 decided at emission time with every read accumulated so far, and a confirmed plate
 whose winner share is still low waits up to `vote_settle_seconds` for more reads.
 Reads without a vehicle keep the old behaviour (distance association + max gap).
+
+Emit on line crossing (`emit_on='lineCrossing'`, camera setting `emitOn`): meant for
+cameras that look at the street, where a plate read `confirm_reads` times is not
+proof that the car goes through the gate (parked or passing cars are read too). A
+confirmed track then emits ONLY when its vehicle CROSSED the direction line (source
+`line`; motion / camera / width / none do not count) in the configured `direction`
+(`both` and `unknown` accept either way). There is no direction timeout: it waits while
+the track lives, and a track that closes without a valid crossing is DISCARDED (never
+emitted, never reaches the dedupe cache or the image upload). No vehicle id = never
+emits; no valid line = never emits (fail-closed).
 """
 import logging
 import math
@@ -40,7 +50,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from lpr.utils.direction import (
     DIRECTION_BOTH, DIRECTION_ENTRY, DIRECTION_EXIT, DIRECTION_UNKNOWN, RESOLVED_SOURCES,
-    SOURCE_NONE, DirectionLine, PathPoint, resolve_direction,
+    SOURCE_LINE, SOURCE_NONE, DirectionLine, PathPoint, resolve_direction,
 )
 from lpr.utils.pii import mask_plate
 
@@ -49,10 +59,24 @@ Box = Tuple[float, float, float, float]
 # Max readings/widths kept per track (a parked car with a noisy OCR would grow forever).
 MAX_HISTORY = 200
 
+# Max raw ByteTrack ids sent in `meta.track.vehicle_ids`. The backend rejects longer
+# lists (and any unknown key) with a 400 that loses the plate: the shape of
+# `meta.track` is pinned for both sides in `contracts/plate-track-meta.json`.
+MAX_VEHICLE_RAW_IDS_META = 64
+
 # Winner share at which the text is considered settled (no settle wait).
 SETTLE_SHARE = 0.8
 # Post-emission winner flip that is worth a warning: share of the new winner.
 CORRECTION_MIN_SHARE = 0.6
+
+# `emit_on` value that requires the vehicle to cross the direction line to emit
+# (same literal as the `lprSettings.emitOn` contract; 'read' = emit when confirmed).
+EMIT_ON_LINE_CROSSING = 'lineCrossing'
+# Why a confirmed track was discarded in that mode (keys of `discarded_by_reason`).
+REASON_NO_VEHICLE = 'sin vehiculo'
+REASON_NO_LINE = 'sin linea valida'
+REASON_NO_CROSSING = 'sin cruce de linea'
+REASON_WRONG_WAY = 'cruce en sentido contrario'
 
 # Cameras configured as 'both' infer the direction; 'entry'/'exit' are fixed
 # (the DIRECTION_* constants live in `utils/direction.py` and are re-exported here).
@@ -123,7 +147,7 @@ class PlateEmission:
         if self.vehicle_id is not None:
             meta['vehicle_id'] = self.vehicle_id
             meta['vehicle_uid'] = self.vehicle_id
-            meta['vehicle_ids'] = list(self.vehicle_raw_ids)
+            meta['vehicle_ids'] = list(self.vehicle_raw_ids)[-MAX_VEHICLE_RAW_IDS_META:]
         return meta
 
 
@@ -211,6 +235,9 @@ class PlateTracker:
         # Decide the text with the reads up to the end of the settle window, ignoring
         # the ones that arrive during the direction wait (default: every read votes).
         freeze_text_after_settle: bool = False,
+        # 'read' (default) = emit once confirmed; 'lineCrossing' = also require that the
+        # vehicle crossed `direction_line` in the configured `direction` (see module doc).
+        emit_on: str = 'read',
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.confirm_reads = max(1, int(confirm_reads))
@@ -225,6 +252,11 @@ class PlateTracker:
         self.direction_line = direction_line
         self.vote_settle_seconds = max(0.0, float(vote_settle_seconds))
         self.freeze_text_after_settle = bool(freeze_text_after_settle)
+        self.emit_on = emit_on
+        self.require_line_crossing = emit_on == EMIT_ON_LINE_CROSSING
+        # Confirmed tracks dropped because their vehicle never crossed the line validly.
+        self.discarded_no_crossing = 0
+        self.discarded_by_reason: Dict[str, int] = {}
         self._frame_size: Optional[Tuple[int, int]] = None
         self._clock = clock
         self._tracks: List[_Track] = []
@@ -233,6 +265,18 @@ class PlateTracker:
     @property
     def active_tracks(self) -> int:
         return len(self._tracks)
+
+    @property
+    def unresolved_tracks(self) -> int:
+        """Open tracks that have NOT emitted yet (reads pending / waiting for direction):
+        `active_tracks` also counts the already emitted ones while their vehicle lives."""
+        return sum(1 for tr in self._tracks if not tr.done)
+
+    @property
+    def next_track_id(self) -> int:
+        """Id the next track will get: ids grow monotonically, so every track born from
+        now on has an id >= this value (see `flush(before_id=...)`)."""
+        return self._next_id
 
     def set_direction_line(self, line: Optional[DirectionLine]) -> None:
         """Changing the line does NOT rebuild the tracker (the voting state does
@@ -270,7 +314,12 @@ class PlateTracker:
                 open_tracks.append(tr)
             elif tr.pending is not None and not tr.done:
                 self._refresh_path(tr, paths, raw_ids)
-                emissions.append(self._finalize(tr))
+                problem = self._crossing_problem(tr) if self.require_line_crossing else None
+                if problem is not None:
+                    # Closed without a valid crossing: the plate is dropped, not emitted.
+                    self._discard(tr, problem)
+                else:
+                    emissions.append(self._finalize(tr))
         self._tracks = open_tracks
 
         claimed: set = set()  # a track takes at most one box per frame
@@ -334,10 +383,16 @@ class PlateTracker:
                 emissions.append(self._finalize(tr))
         return emissions
 
-    def flush(self) -> List[PlateEmission]:
+    def flush(self, before_id: Optional[int] = None) -> List[PlateEmission]:
         """Emit every confirmed plate still waiting for its direction (end of a
-        recorded clip; a live stream never needs it: tracks close on their own)."""
-        return [self._finalize(tr) for tr in self._tracks if tr.pending is not None and not tr.done]
+        recorded clip; a live stream never needs it: tracks close on their own).
+        `before_id`: only tracks with a smaller id (born before that `next_track_id`
+        snapshot); later ones keep waiting for their own direction / settle.
+        With `emit_on='lineCrossing'` only the tracks with a valid crossing are released:
+        the rest are NOT emitted (they are discarded when their track closes)."""
+        return [self._finalize(tr) for tr in self._tracks
+                if tr.pending is not None and not tr.done and (before_id is None or tr.id < before_id)
+                and (not self.require_line_crossing or self._crossing_problem(tr) is None)]
 
     def _is_open(self, track: _Track, t: float, alive: Optional[set]) -> bool:
         """A vehicle track lives as long as its vehicle; anything else, `max_gap_seconds`."""
@@ -414,15 +469,48 @@ class PlateTracker:
         enough, vehicle gone, or its deadline passed). Each wait is bounded, so the
         emission never comes later than the later of the two deadlines."""
         waited = t - track.pending_since
-        _direction, source = self._direction_of(track)
-        if not (source in RESOLVED_SOURCES or not self._should_wait(track)
-                or waited >= self.direction_wait_seconds):
-            return False
+        if self.require_line_crossing:
+            # No direction timeout: without a valid crossing it waits while the track lives.
+            if self._crossing_problem(track) is not None:
+                return False
+        else:
+            _direction, source = self._direction_of(track)
+            if not (source in RESOLVED_SOURCES or not self._should_wait(track)
+                    or waited >= self.direction_wait_seconds):
+                return False
         if track.settled and waited < self.vote_settle_seconds:
             vehicle_alive = alive is not None and track.vehicle_id in alive
             if vehicle_alive and self._current_share(track) < SETTLE_SHARE:
                 return False
         return True
+
+    def _crossing_problem(self, track: _Track) -> Optional[str]:
+        """Why the track may NOT emit in `lineCrossing` mode, or None when its vehicle
+        crossed the line in the configured direction. Only the measured crossing counts
+        (source `line`): motion / camera / width / none never do."""
+        if track.vehicle_id is None:
+            return REASON_NO_VEHICLE
+        if self.direction_line is None:
+            return REASON_NO_LINE
+        direction, source = self._direction_of(track)
+        if source != SOURCE_LINE:
+            return REASON_NO_CROSSING
+        if self.direction in (DIRECTION_ENTRY, DIRECTION_EXIT) and direction != self.direction:
+            return REASON_WRONG_WAY
+        return None
+
+    def _discard(self, track: _Track, reason: str) -> None:
+        """Drop a confirmed track that never crossed validly: nothing is emitted. The reason
+        is counted (`discarded_by_reason`, shown in the periodic throughput line). A parked or
+        passing car without a crossing is the normal case of this mode: DEBUG; the reasons that
+        point at a setup problem (no vehicle / no line / wrong way) are INFO."""
+        self.discarded_no_crossing += 1
+        self.discarded_by_reason[reason] = self.discarded_by_reason.get(reason, 0) + 1
+        winner = track.pending.text if track.pending is not None else ''
+        level = logging.DEBUG if reason == REASON_NO_CROSSING else logging.INFO
+        logging.log(level, 'patente %s descartada (vehiculo %s): %s [descartadas=%d]',
+                    mask_plate(winner), track.vehicle_id, reason, self.discarded_no_crossing)
+        track.pending, track.done, track.evidence = None, True, {}
 
     def _current_share(self, track: _Track) -> float:
         fresh = self._vote(track)

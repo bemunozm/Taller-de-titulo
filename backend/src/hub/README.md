@@ -616,7 +616,7 @@ SameSite=Lax. Con curl o Swagger:
 
 ### Telemetría del heartbeat
 
-Campos validados (tipo y rango; lo desconocido se ignora) y expuestos en `GET /hubs` y `GET /hubs/:hubId` como `telemetry`: `firmwareVersion`, `versionFloor` (semver; piso anti-rollback), `otaSlotBytes` (bytes), `cfgSource` (`cfg` \| `legacy`), `cfgCopies` (0 a 2; warn una vez por conexión si `cfgSource` es `legacy` o hay menos de 2 copias), `cfgStorage` (`ok` | `legacy_table` | `error`; warn una vez por conexión si no es `ok`: credenciales en una zona que el core puede borrar), `minStackFree` (bytes), `freeHeap`, `minFreeHeap`, `maxAllocHeap`, `rssi`, `resetReason`, `timeSynced`, `cryptoSelfTest`, `uptime`. Un `otaSlotBytes` menor que 0x1E0000 deja un warn (una vez por conexión: tabla de particiones antigua). `POST /hubs/:hubId/ota` responde 409 si la versión pedida no es mayor que `max(firmwareVersion, versionFloor)` reportados, indicando cuál lo impide.
+Campos validados (tipo y rango; lo desconocido se ignora) y expuestos en `GET /hubs` y `GET /hubs/:hubId` como `telemetry`: `firmwareVersion`, `versionFloor` (semver; piso anti-rollback), `otaSlotBytes` (bytes), `cfgSource` (`cfg` \| `legacy`), `cfgCopies` (0 a 2; warn una vez por conexión si `cfgSource` es `legacy` o hay menos de 2 copias), `cfgStorage` (`ok` | `legacy_table` | `error`; warn una vez por conexión si no es `ok`: credenciales en una zona que el core puede borrar), `minStackFree` (bytes), `freeHeap`, `minFreeHeap`, `maxAllocHeap`, `rssi`, `resetReason`, `timeSynced`, `cryptoSelfTest`, `uptime`. Diagnóstico de enlace WiFi (firmware 1.1.3, enteros; fuera de rango se ignoran): `wifiRecoveries` (reinicios de la radio desde el arranque), `radioResetFailed` (reinicios tras los que no volvió a STA; warn una vez por conexión si es > 0), `linkRebootStreak` (reinicios consecutivos del módulo por enlace caído; vuelve a 0 al recuperarlo), `lastScanCount` (redes del último escaneo; `-1` = el escaneo falló) y `lastDisconnectReason` (`wifi_err_reason_t` de la última desconexión). Un `otaSlotBytes` menor que 0x1E0000 deja un warn (una vez por conexión: tabla de particiones antigua). `POST /hubs/:hubId/ota` responde 409 si la versión pedida no es mayor que `max(firmwareVersion, versionFloor)` reportados, indicando cuál lo impide.
 
 ### Órdenes de apertura: "entregado" = "emitido"
 
@@ -629,6 +629,13 @@ razón); un `relay_pulsed` deja un log de orden ejecutada. Un `accessType`
 reportado distinto del registrado deja un warn de configuración inconsistente.
 Los desplazamientos repetidos de un hubId (≥3 en 10 min) dejan una fila
 `HubDisplacement` por ventana.
+
+`hub:stateChanged` con `state: "link_recovered"` (el módulo recuperó el WiFi tras
+reiniciar la radio o reiniciarse) trae `{downMs, wifiRecoveries, linkRebootStreak,
+lastScanCount, lastDisconnectReason}` (tras un reinicio, `downMs` es el uptime).
+Deja un `warn` legible (hubId, segundos caído y contadores) y una fila
+`audit_logs` `entityType: 'HubLinkRecovered'` (best-effort) como máximo una cada
+5 min por hub; el `warn` no se limita (sí el tope general de eventos por hub).
 
 ### Checklist de despliegue (sin migración de datos)
 

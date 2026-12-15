@@ -89,7 +89,8 @@ describe('AuthGuard', () => {
       expect(fromNodeHeaders).toHaveBeenCalledWith(request.headers);
       expect(findOne).toHaveBeenCalledWith({
         where: { id: 'user-1' },
-        relations: ['roles', 'roles.permissions', 'family'],
+        relations: ['roles', 'roles.permissions', 'family', 'family.unit'],
+        loadEagerRelations: false,
       });
       expect(request.user).toEqual(appUser);
     });

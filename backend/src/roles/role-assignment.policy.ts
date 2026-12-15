@@ -1,5 +1,9 @@
 import { ForbiddenException } from '@nestjs/common';
-import { PLATFORM_PERMISSION_PREFIX } from '../common/constants/default-permissions.constant';
+import { isSameId } from '../common/utils/same-id.util';
+import {
+  isAudiencePermission,
+  isPlatformPermission,
+} from '../common/constants/default-permissions.constant';
 import { PLATFORM_SUPER_ADMIN_ROLE } from '../common/tenant/tenant-context.types';
 
 /**
@@ -43,6 +47,19 @@ export interface AssignableRole {
   id: string;
   name: string;
   permissionNames: readonly string[];
+  /**
+   * Nombres de sus permisos de plataforma, según `isPlatformPermission` (módulo
+   * o prefijo). Si falta, se deducen del prefijo del nombre.
+   */
+  platformPermissionNames?: readonly string[];
+}
+
+/** Permisos de plataforma del rol (módulo o prefijo; ver `isPlatformPermission`). */
+function platformPermissionsOf(role: AssignableRole): readonly string[] {
+  return (
+    role.platformPermissionNames ??
+    role.permissionNames.filter((name) => isPlatformPermission({ name }))
+  );
 }
 
 export type RoleAssignmentDenialReason =
@@ -135,6 +152,19 @@ export function evaluateTargetUser(
   return ALLOWED;
 }
 
+/**
+ * ¿El rol tiene permisos que el actor no tiene? El de audiencia de portería
+ * (`notifications.receive-gate`) no cuenta (ver `isAudiencePermission`).
+ */
+function exceedsActorPermissions(
+  actor: PolicyActor,
+  role: AssignableRole,
+): boolean {
+  return role.permissionNames.some(
+    (name) => !isAudiencePermission(name) && !actor.permissionNames.has(name),
+  );
+}
+
 /** Reglas (a) y (b) sobre un rol: ¿el actor (no super-admin) puede otorgarlo? */
 function evaluateGrantableRole(
   actor: PolicyActor,
@@ -146,17 +176,13 @@ function evaluateGrantableRole(
       `No puedes asignar el rol "${PLATFORM_SUPER_ADMIN_ROLE}"`,
     );
   }
-  if (
-    role.permissionNames.some((name) =>
-      name.startsWith(PLATFORM_PERMISSION_PREFIX),
-    )
-  ) {
+  if (platformPermissionsOf(role).length > 0) {
     return deny(
       'platform-permission',
       `No puedes asignar el rol "${role.name}": tiene permisos de plataforma`,
     );
   }
-  if (role.permissionNames.some((name) => !actor.permissionNames.has(name))) {
+  if (exceedsActorPermissions(actor, role)) {
     return deny(
       'permissions-not-subset',
       `No puedes asignar el rol "${role.name}": tiene permisos que tú no tienes`,
@@ -178,17 +204,14 @@ export function evaluateTargetHierarchy(
   actor: PolicyActor,
   target: { userId: string; roles: readonly AssignableRole[] },
 ): PolicyDecision {
-  if (actor.isSuperAdmin || target.userId === actor.userId) {
+  if (actor.isSuperAdmin || isSameId(target.userId, actor.userId)) {
     return ALLOWED;
   }
   for (const role of target.roles) {
     const outranks =
       role.name === PLATFORM_SUPER_ADMIN_ROLE ||
-      role.permissionNames.some(
-        (name) =>
-          name.startsWith(PLATFORM_PERMISSION_PREFIX) ||
-          !actor.permissionNames.has(name),
-      );
+      platformPermissionsOf(role).length > 0 ||
+      exceedsActorPermissions(actor, role);
     if (outranks) {
       return deny(
         'target-outranks-actor',
@@ -213,11 +236,7 @@ export function evaluateRoleAssignment(
     return targetDecision;
   }
 
-  if (
-    changesRoles &&
-    target.userId !== null &&
-    target.userId === actor.userId
-  ) {
+  if (changesRoles && isSameId(target.userId, actor.userId)) {
     return deny('self-role-change', 'No puedes cambiar tus propios roles');
   }
 

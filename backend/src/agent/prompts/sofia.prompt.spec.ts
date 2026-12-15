@@ -176,13 +176,10 @@ describe('buildSofiaInstructions', () => {
    * el saludo, finalidad al pedir el RUT, nunca nombrar a los residentes y
    * una persona decide cuando Sofía no puede resolver o el acceso se niega.
    */
-  it('saludo natural: solo "Sofía", casa y nombre, sin aviso de IA ni de transcripción', () => {
-    const greeting = buildSofiaGreeting('15');
-    expect(greeting).toBe(
-      '¡Hola! Soy Sofía. Veo que vienes a la casa 15. ¿Me dices tu nombre, por favor?',
+  it('saludo con aviso de IA (texto exacto del doc legal 06 §D.1 + casa + nombre)', () => {
+    expect(buildSofiaGreeting('15')).toBe(
+      '¡Hola! Soy Sofía, la asistente virtual con inteligencia artificial del condominio. Proceso esta conversación solo para gestionar tu visita y no guardo el audio. El aviso de privacidad está en el acceso. Si prefieres, te comunico con una persona. Veo que deseas visitar la casa 15. ¿Cómo te llamas?',
     );
-    expect(greeting).not.toMatch(/inteligencia artificial/i);
-    expect(greeting).not.toMatch(/transcri/i);
   });
 
   describe.each([
@@ -199,26 +196,25 @@ describe('buildSofiaInstructions', () => {
       expect(prompt.indexOf(greeting)).toBeLessThan(step2);
     });
 
-    it('se presenta solo como Sofía, sin anunciar IA y nunca como "la conserje"', () => {
-      expect(prompt).toContain('Eres Sofía y atiendes a los visitantes');
+    it('no dice que transcribe y avisa que no guarda el audio y que puede pasar con una persona', () => {
+      expect(prompt).not.toContain('se transcribe');
+      expect(prompt).toContain('no guardo el audio');
+      expect(prompt).toContain('te comunico con una persona');
       expect(prompt).toContain(
-        'Preséntate solo como Sofía; nunca digas que eres "la conserje"',
+        'puede escribir a la administración del condominio',
+      );
+      expect(prompt).toContain('Si prefiere hablar con una persona');
+    });
+
+    it('se presenta como IA, nunca como "la conserje"', () => {
+      expect(prompt).toContain(
+        'Eres Sofía, la asistente virtual con inteligencia artificial',
       );
       expect(prompt).not.toMatch(/soy la conserje/i);
       expect(prompt).not.toContain('Eres Sofía, la conserje');
-      expect(prompt).not.toContain(
-        'Eres Sofía, la asistente virtual con inteligencia artificial',
-      );
-      expect(prompt).toContain('No anuncies que eres una inteligencia');
-      expect(prompt).toContain('hables de transcripciones o grabaciones');
-      expect(prompt).toContain('Nunca digas que eres\n  "la conserje"');
-    });
-
-    it('si preguntan directamente si es persona o máquina, responde con honestidad en una frase', () => {
       expect(prompt).toContain(
-        'Si el visitante te pregunta directamente si eres una persona o\n  una máquina, responde con honestidad y en una frase',
+        'Nunca digas que eres una\n  persona ni "la conserje"',
       );
-      expect(prompt).not.toMatch(/soy una persona/i);
     });
 
     it('al pedir el RUT dice la finalidad una vez; el teléfono no la repite', () => {
@@ -298,17 +294,16 @@ describe('buildSofiaVoiceInstructions (Live API, modelo de voz)', () => {
     // No promete lo que no sabe (p. ej. "no se graba").
     expect(VOICE).toContain('No afirmes ni niegues lo que no sabes');
     expect(VOICE).not.toMatch(/no se graba|no grabamos/i);
-    // Y sigue sin anunciarlo por iniciativa propia.
-    expect(VOICE).toContain('No anuncies por iniciativa propia');
+    // El saludo ya lleva el aviso: no se repite por iniciativa propia.
+    expect(VOICE).toContain('no lo repitas después por iniciativa propia');
   });
 
-  it('no anuncia IA ni transcripción, pero responde con honestidad si le preguntan directamente', () => {
-    expect(buildSofiaGreeting('A-303')).not.toMatch(/inteligencia artificial/i);
+  it('el aviso de IA va una sola vez en el saludo y responde con honestidad si le preguntan directamente', () => {
+    expect(buildSofiaGreeting('A-303')).toMatch(/inteligencia artificial/i);
     expect(VOICE).toContain('Preséntate solo como Sofía');
     expect(VOICE).toContain(
-      'No anuncies por iniciativa propia que eres una inteligencia artificial, un asistente virtual ni un sistema',
+      'El saludo inicial ya lleva el aviso de que eres una inteligencia artificial',
     );
-    expect(VOICE).toContain('el aviso de privacidad ya está en el acceso');
     expect(VOICE).toContain(
       'Si el visitante te pregunta directamente si eres una persona o una máquina, responde con honestidad en una frase',
     );

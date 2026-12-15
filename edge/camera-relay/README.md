@@ -4,7 +4,7 @@ Runbook del kit `edge/camera-relay/`. Una Raspberry Pi 3 Model B (1 GB) queda en
 la conserjería como **relay de video**:
 
 ```
-cámaras ──PoE──> NVR Hikvision ──LAN──> Pi (MediaMTX v1.15.2, on-demand) ──Tailscale──> PC de casa (VLC/ffplay)
+cámaras ──PoE──> NVR Hikvision ──LAN──> Pi (MediaMTX v1.22.1, on-demand) ──Tailscale──> PC de casa (VLC/ffplay)
 DS-7616NI-K2/16P     RTSP :554                RTSP :8554 (solo tailnet)                  (luego: VPS central)
 ```
 
@@ -438,7 +438,41 @@ journalctl -u vigilia-relay-update -f
   `/etc/vigilia-relay/iot-bridge.conf` el instalador no cambia nada. Si la Pi ya
   tiene el AP de los módulos armado a mano, **crea ese archivo antes** de
   actualizar (si no, `install.sh` aborta en vez de apagar el Wi-Fi).
-- Sin Internet en la Pi: deja `mediamtx_v1.15.2_linux_arm64.tar.gz` junto a
+- **0.5.0** sube MediaMTX de v1.15.2 a **v1.22.1**. La v1.15.2 dejaba dentro
+  del video los bytes de relleno RTP que manda el NVR Hikvision; con cuadros
+  clave de más de ~255 KB el relleno cae en medio del cuadro y la imagen se
+  rompe en la franja inferior (pasó con la cámara Exterior, 2026-12-10). Al
+  actualizar:
+  - `install.sh` primero comprueba que la config activa se puede migrar
+    (`vigilia-relay init --check`); si no, aborta **sin cambiar el binario** y
+    dice qué cámara corregir (p. ej. un `url:` con usuario y sin clave, que
+    v1.22.1 no carga);
+  - después cambia el binario, `init` **migra** `mediamtx.yml` al formato
+    nuevo sin cambiar su contenido (el anterior queda en `mediamtx.yml.prev`)
+    y el servicio se reinicia una vez: las cámaras se cortan uno o dos minutos.
+    Lo que hayas editado en `relay.env` o `cameras.conf` sin aplicar **no**
+    entra en vigor con la actualización;
+  - después corre `sudo vigilia-relay apply` y `sudo vigilia-relay status`, y
+    revisa el primer arranque:
+    `journalctl -u vigilia-relay -b | grep -i -E "not permitted|MoQ|deprecated"`
+    no debe mostrar nada;
+  - **para volver atrás**: `sudo systemctl stop vigilia-relay`, restaura la
+    config anterior (`sudo cp -p /etc/vigilia-relay/mediamtx.yml.prev
+    /etc/vigilia-relay/mediamtx.yml`, es la de 0.4.0) y reinstala el kit 0.4.0
+    completo con su `install.sh`. El `mediamtx.prev` solo no sirve, y sin
+    restaurar la config v1.15.2 no arranca: la nueva tiene claves que no
+    conoce.
+- **0.5.1** permite migrar un AP armado a mano cuya clave tiene menos de 24
+  caracteres (ver [Puente IoT](#puente-iot-opcional)). Sin otros cambios.
+- **0.5.2** corrige el perfil del AP: hasta la 0.5.1 el instalador lo
+  reescribía sin `pmf=1` (y lo reescribía de más, porque tomaba como diferencia
+  el `;` con que NetworkManager guarda `proto`, `pairwise` y `group`). El AP
+  seguía andando hasta el siguiente reinicio; al reiniciar, los módulos ESP32
+  ya no se asociaban y el portón quedaba sin red. Si instalaste 0.4.0–0.5.1
+  con el puente IoT, **actualiza antes de reiniciar la Pi**; si ya reiniciaste
+  y los módulos no vuelven:
+  `sudo nmcli connection modify vigilia-iot 802-11-wireless-security.pmf 1 && sudo nmcli connection down vigilia-iot; sudo nmcli connection up vigilia-iot`.
+- Sin Internet en la Pi: deja `mediamtx_v1.22.1_linux_arm64.tar.gz` junto a
   `install.sh`. Igual se verifican el SHA256 del tar y el del binario.
 
 ### Actualizar el sistema (mensual)
@@ -703,7 +737,7 @@ Qué instala `install.sh` cuando el archivo existe:
 
 | Pieza | Detalle |
 |---|---|
-| AP | Perfil NetworkManager `vigilia-iot` (modo `ap`, `ipv4.method shared`, WPA2-PSK/CCMP, `ap-isolation`, sin IPv6, autoconnect con prioridad). Un archivo `.nmconnection` 600 escrito sin pasar la clave por argumentos de proceso. |
+| AP | Perfil NetworkManager `vigilia-iot` (modo `ap`, `ipv4.method shared`, WPA2-PSK/CCMP, **`pmf=1`** (tramas de gestión protegidas desactivadas: con el valor por defecto los ESP32 no se asocian al AP de la Pi 3B), `ap-isolation`, sin IPv6, autoconnect con prioridad). Un archivo `.nmconnection` 600 escrito sin pasar la clave por argumentos de proceso. |
 | Puente | `vigilia-iot-nginx.service`: una instancia **propia** de nginx (`/etc/vigilia-iot-bridge/nginx.conf`), sin root, que escucha **solo** en `10.42.0.1:8080` (no en eth0 ni tailscale0). Reenvía `/socket.io/` (polling y WebSocket) y `/api/v1/hubs/firmware/`; el resto responde 404. Sobrescribe `X-Forwarded-For`/`X-Real-IP` con la IP real del módulo y quita las cabeceras de IP falsificables; `X-Hub-Id`/`X-Hub-Secret` pasan y **no se registran** (sin `access_log`). Con `https://` verifica el certificado contra las CA del sistema. Reintenta solo cada 5 s si el Wi-Fi tarda en dar la IP. El `nginx.service` de la distro queda apagado y enmascarado. |
 | Firewall | UFW: en `wlan0` solo 67/udp (DHCP) y el puerto del puente, más `route deny` explícito. Y `vigilia-iot-firewall.service`, una tabla nftables `inet vigilia_iot` (ver abajo). |
 | Wi-Fi | **No** se aplica `dtoverlay=disable-wifi` (Bluetooth sigue apagado) y la limpieza de perfiles Wi-Fi de `install.sh` conserva el de `vigilia-iot` (cualquier otro perfil Wi-Fi se sigue borrando). |
@@ -741,7 +775,7 @@ sudo bash /opt/vigilia-relay/install.sh
 |---|---|---|
 | `IOT_UPSTREAM` | — (obligatoria) | `http://100.x.y.z:3000` (Tailscale) o `https://api.tu-dominio.cl`. Solo `esquema://host[:puerto]`. **`http://` solo hacia una IP de Tailscale (100.64.0.0/10), privada (10/8, 172.16/12, 192.168/16), loopback o un nombre `*.ts.net`**; hacia cualquier otro host se exige `https://`, porque el secreto del módulo (`X-Hub-Secret`, también en el CONNECT de socket.io y en la descarga OTA) viajaría en claro. Esquema y host se normalizan a minúsculas. |
 | `IOT_SSID` | `Vigilia-IoT` | 1-32 caracteres `[A-Za-z0-9._-]`. |
-| `IOT_PSK_FILE` | `/etc/vigilia-relay/iot-psk` | 600 root, una línea de 24-63 caracteres. La clave **no** puede ir en este archivo. |
+| `IOT_PSK_FILE` | `/etc/vigilia-relay/iot-psk` | 600 root, una línea de 24-63 caracteres. Una clave de 8-23 solo se acepta si es **exactamente la del AP que ya existe** (los módulos están sellados con ella): se conserva con un aviso, y nunca se escribe en un AP nuevo ni con `FORCE`. La clave **no** puede ir en este archivo. |
 | `IOT_ADDRESS` | `10.42.0.1/24` | Red privada, prefijo /16-/29, sin solaparse con la de eth0. |
 | `IOT_LISTEN_PORT` | `8080` | 1024-65535. |
 | `IOT_IFACE` | `wlan0` | |
@@ -792,7 +826,9 @@ La Pi del condominio tiene hoy el AP `vigilia-iot`, el servicio `vigilia-iot-bri
    ```
 3. **`/etc/vigilia-relay/iot-bridge.conf`** con esos valores (`IOT_SSID`, `IOT_ADDRESS`,
    `IOT_UPSTREAM` = el destino del socat). Si algo no coincide, `install.sh` aborta
-   sin tocar nada.
+   sin tocar nada. La clave del AP del condominio tiene 20 caracteres, menos que
+   los 24 que se piden a un AP nuevo: desde la 0.5.1 se conserva (con un aviso)
+   porque es la del AP existente.
 4. **Actualiza el kit** ([Actualizar el kit](#actualizar-el-kit-remoto)) y corre `install.sh`. Orden:
    valida y prueba `nginx -t` y `nft -c` **sin tocar nada**; carga la tabla
    nftables; deja el AP como está; apaga y enmascara el `nginx.service` de la
@@ -912,6 +948,9 @@ fallar.
   aparezca (nginx reintenta cada 5 s); los módulos reconectan solos.
 - Un `restart` del AP (`nmcli connection down/up vigilia-iot`, `systemctl restart
   NetworkManager`) corta a los módulos unos segundos.
+- Si después de un reinicio el AP está arriba (`iw dev wlan0 info`) y ningún
+  módulo se asocia (`iw dev wlan0 station dump` vacío), revisa que el perfil
+  tenga `pmf=1`: `sudo grep pmf /etc/NetworkManager/system-connections/vigilia-iot.nmconnection`.
 - Sin `MemoryDenyWriteExecute` en la unidad de nginx (no se verificó con el nginx de
   la distro en la Pi); el resto del endurecimiento se probó con systemd real.
 
@@ -926,12 +965,12 @@ No viene instalado: en la conserjería, un botón al alcance invita a apagarla.
 
 ## Conocido
 
-- **MediaMTX v1.15.2 tiene avisos de seguridad publicados posteriores.** Con
-  esta configuración no son alcanzables: solo RTSP con auth, API en loopback
-  sin `any`, sin hooks `runOn*`, sin WebRTC/HLS/RTMP/SRT/playback/metrics. La
-  subida (a v1.21.2 o posterior) se hará **coordinada** con el MediaMTX central
-  del VPS. Mientras tanto: **no habilitar hooks (`runOn*`) ni exponer la API**
-  fuera de loopback.
+- **El MediaMTX central del VPS sigue en v1.15.2** (el relay ya está en
+  v1.22.1 desde el kit 0.5.0). Su subida queda pendiente y va por separado.
+  En el relay se mantiene la misma superficie: solo RTSP con auth, API en
+  loopback sin `any`, sin hooks `runOn*`, sin WebRTC/HLS/RTMP/SRT/MoQ/
+  playback/metrics. **No habilitar hooks (`runOn*`) ni exponer la API** fuera
+  de loopback.
 
 ## Referencia
 
@@ -984,19 +1023,28 @@ No viene instalado: en la conserjería, un botón al alcance invita a apagarla.
 | 10 | `follow-nvr`: no se encontró el NVR, o falta `NVR_MAC` |
 | 11 | `follow-nvr`: tope diario alcanzado (3 cambios de IP aplicados o 12 intentos) |
 
-**Hechos de MediaMTX v1.15.2 verificados con el binario**
+**Hechos de MediaMTX v1.22.1 verificados con el binario** (`tests/test_contract_mediamtx.py`)
 
 - Vigila su config y la recarga en caliente. **Descarta** los cambios que
   llegan menos de 1 s después de la recarga anterior, por eso `apply` espera.
-- Con una config inválida, **termina con código 0**: la unidad usa
-  `Restart=always`.
+- Con una config inválida **termina**: con código 0 si la recibe al recargar
+  en caliente y con código 1 si la encuentra al arrancar. La unidad usa
+  `Restart=always`, que cubre los dos.
 - La API devuelve `authInternalUsers[].ips` canónicas (agrega `/32`, IPv6 en
-  minúsculas) y **ordenadas como string**. El resto vuelve tal cual. `apply`
-  compara cada clave renderizada con esa normalización y revierte si no
-  coincide dentro del plazo.
-- Si rechaza una `source` (escape `%` inválido, carácter fuera del userinfo),
-  **imprime la URL con la clave**. Por eso `url:` se valida antes, con el
-  mismo criterio que el `url.Parse` de Go.
+  minúsculas) y **ordenadas como string**. `apply` compara cada clave
+  renderizada con esa normalización y revierte si no coincide dentro del plazo.
+- La API **oculta las claves**: `authInternalUsers[].pass` y el usuario y la
+  clave de cada `source` vuelven como `<redacted>`. Para verificar igual un
+  cambio que solo toca una clave, la config lleva su **huella** (SHA-256
+  truncado de toda la config) en `sysLogPrefix`, que la API devuelve tal cual
+  y que no se usa para registrar (los logs van solo a stdout).
+- **MoQ viene activado por defecto** (:8892 TCP/UDP y :8893 UDP en todas las
+  interfaces): la config lleva `moq: false`.
+- Una credencial rechazada recibe el 401 con demora (hasta ~4 s).
+- Si rechaza una `source`, **no carga y el servicio se cae** (v1.15.2 además
+  imprimía la URL con la clave; v1.22.1 ya no). Por eso `url:` se valida
+  antes: escapes `%` inválidos, caracteres fuera del userinfo y credenciales a
+  medias (clave sin usuario, o usuario sin clave).
 - Las claves de `authInternalUsers` solo admiten
   `A-Z 0-9 ! $ ( ) * + . ; < = > [ ] ^ _ - , @ # &`. Su parser Basic descarta
   las claves con `:`. Esto afecta al NVR falso, no al Hikvision.

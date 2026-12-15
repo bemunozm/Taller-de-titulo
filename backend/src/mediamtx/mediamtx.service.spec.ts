@@ -235,6 +235,84 @@ describe('MediamtxService — Control API (Fase 4 · P6.M)', () => {
     );
   });
 
+  describe('listPathReadiness: GET /v3/paths/list en una llamada', () => {
+    it('devuelve name -> ready con el Basic del backend', async () => {
+      get.mockReturnValue(
+        of({
+          status: 200,
+          data: {
+            pageCount: 1,
+            itemCount: 3,
+            items: [
+              { name: 'porton-a', ready: true, source: { type: 'rtspSource' } },
+              { name: 'porton-b', ready: false },
+              { name: 'sin-ready' },
+            ],
+          },
+        }),
+      );
+
+      const readiness = await service.listPathReadiness();
+
+      expect(readiness).toEqual(
+        new Map([
+          ['porton-a', true],
+          ['porton-b', false],
+          ['sin-ready', false],
+        ]),
+      );
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledWith(
+        expect.stringMatching(/\/v3\/paths\/list$/),
+        expect.objectContaining({
+          params: { page: 0, itemsPerPage: 500 },
+        }),
+      );
+      expect(headersOf(get).Authorization).toBe(EXPECTED_BASIC);
+    });
+
+    it('recorre todas las páginas', async () => {
+      get
+        .mockReturnValueOnce(
+          of({
+            status: 200,
+            data: { pageCount: 2, items: [{ name: 'a', ready: true }] },
+          }),
+        )
+        .mockReturnValueOnce(
+          of({
+            status: 200,
+            data: { pageCount: 2, items: [{ name: 'b', ready: false }] },
+          }),
+        );
+
+      const readiness = await service.listPathReadiness();
+
+      expect([...(readiness ?? [])]).toEqual([
+        ['a', true],
+        ['b', false],
+      ]);
+      expect(get).toHaveBeenCalledTimes(2);
+    });
+
+    it('MediaMTX caído, 401 o cuerpo inesperado: null, sin lanzar ni loguear el cuerpo', async () => {
+      get.mockReturnValueOnce(
+        throwError(() =>
+          axiosError(401, { error: `bad source ${CAMERA_SOURCE}` }),
+        ),
+      );
+      await expect(service.listPathReadiness()).resolves.toBeNull();
+
+      get.mockReturnValueOnce(of({ status: 200, data: 'no es JSON' }));
+      await expect(service.listPathReadiness()).resolves.toBeNull();
+
+      get.mockReturnValueOnce(of({ status: 200, data: { items: 'x' } }));
+      await expect(service.listPathReadiness()).resolves.toBeNull();
+
+      expect(everythingLogged()).not.toContain('Sup3rSecreta');
+    });
+  });
+
   it('sin MEDIAMTX_AUTH_SECRET no inventa credenciales (MediaMTX negará)', async () => {
     delete process.env.MEDIAMTX_AUTH_SECRET;
     const withoutSecret = new MediamtxService(

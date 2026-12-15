@@ -78,6 +78,35 @@ export function maskRut(rut: string | null | undefined): string {
   return /^\d{6,9}[\dK]$/.test(cleaned) ? `${MASK}-${cleaned.slice(-1)}` : MASK;
 }
 
+/** Largo máximo de una dirección IP que se enmascara (IPv6 completa: 39). */
+const MAX_IP_LENGTH = 64;
+const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const IPV4_MAPPED = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i;
+
+/**
+ * Dirección IP → deja ver de dónde vino sin entregarla entera: IPv4
+ * `190.•••.•••.12` (primer y último octeto); IPv6 `2800:a1:•••:1` (primeros dos
+ * grupos y el último); IPv4 mapeada (`::ffff:190.1.2.3`) como IPv4. Sin forma
+ * de IP → `***`. Mismo formato que `maskIp` del frontend (que sobre un valor ya
+ * enmascarado no cambia nada).
+ */
+export function maskIp(ip: string | null | undefined): string | null {
+  const text = (ip ?? '').trim().slice(0, MAX_IP_LENGTH);
+  if (!text) {
+    return null;
+  }
+  const candidate = IPV4_MAPPED.exec(text)?.[1] ?? text;
+  if (IPV4.test(candidate)) {
+    const octets = candidate.split('.');
+    return `${octets[0]}.•••.•••.${octets[3]}`;
+  }
+  if (text.includes(':')) {
+    const groups = text.split(':');
+    return `${groups[0] || '…'}:${groups[1] || '…'}:•••:${groups[groups.length - 1] || '…'}`;
+  }
+  return MASK;
+}
+
 /** Email → primera letra + `***` + `@dominio`. Sin forma de email → `***`. */
 export function maskEmail(email: string | null | undefined): string {
   const value = boundedValue(email).trim();

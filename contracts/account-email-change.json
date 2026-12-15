@@ -1,0 +1,168 @@
+{
+  "description": "Cambio del correo PROPIO de una cuenta con contrasena y confirmacion de la direccion nueva. Contrato compartido por el backend y el frontend; cada lado lo prueba contra este archivo (backend: backend/src/auth/email-change.contract.spec.ts). Modulo backend/src/auth (email-change.service.ts, auth.controller.ts); detalle y operacion en docs/modulos/correos.md. Todas las rutas cuelgan del prefijo global /api/v1.",
+  "constants": {
+    "linkTtlHours": 1,
+    "linkTtlNote": "El enlace del correo vence a la hora y es de UN solo uso. Pedir otro cambio reemplaza al anterior (el enlace viejo deja de servir).",
+    "confirmFrontendPath": "/auth/confirm-email-change",
+    "confirmFrontendUrl": "{FRONTEND_URL}/auth/confirm-email-change?token=<token de 43 caracteres base64url>",
+    "frontendPageRules": [
+      "La pagina es PUBLICA (no exige sesion): quien abre el enlace puede estar en otro equipo o sin sesion.",
+      "La pagina NO confirma al cargar: abrir el enlace (o un escaner de enlaces del correo que lo precargue) no debe cambiar nada. Al cargar, lee el token de la URL y lo QUITA de la barra (history.replaceState / navigate replace), como /auth/new-password, y muestra un boton explicito (p. ej. 'Confirmar este correo') con el texto 'Confirmar asocia esta direccion a una cuenta de Vigilia. Si no pediste este cambio, no confirmes: no pasara nada.'. SOLO tras ese clic hace POST /auth/email-change/confirm.",
+      "Si la respuesta trae sessionKept=true la sesion sigue abierta: refrescar GET /auth/user (el correo ya es el nuevo). Si sessionKept=false hay que iniciar sesion de nuevo con la DIRECCION NUEVA.",
+      "400 con el mensaje genérico: ofrecer volver a pedir el cambio desde Mi perfil (no distinguir vencido, usado ni inexistente: el servidor tampoco lo hace) y AGREGAR siempre la linea 'Si ya confirmaste, inicia sesion con la direccion nueva.' (si la respuesta 200 se perdio y la persona reintenta con el mismo token, el cambio ya se aplico pero el servidor responde el 400 generico porque el token es de un solo uso y NO se guarda gastado; asi no se debilita el uso unico).",
+      "429 (sin mensaje propio de la pagina): mostrar el mensaje del cuerpo o 'Demasiados intentos. Espera unos minutos.'."
+    ],
+    "maskedEmailFormat": "<primera letra>•••@<primera letra del dominio>•••<extension>, por ejemplo n•••@e•••.com (el punto de masa es U+2022). Se muestra tal cual: el frontend NUNCA recibe la direccion nueva completa.",
+    "requestLimits": {
+      "perAttempt": "Cada ruta conserva su politica de tasa propia (`auth-password`: 5 por 15 minutos por usuario, contador en memoria de la ruta; POST /auth/email-change, /auth/update-password y /auth/check-password).",
+      "wrongPassword": "ADEMAS hay UN contador de contrasenas incorrectas POR CUENTA, guardado en la base (tabla account_attempts, kind 'wrong-password'), compartido por POST /auth/email-change, POST /auth/update-password y POST /auth/check-password y por todas las instancias; sobrevive a reinicios. 5 contrasenas incorrectas en 15 minutos (ventana deslizante) -> las TRES rutas responden 429 con messages.passwordLocked (y retryAfterSeconds) sin siquiera verificar la contrasena, hasta que la mas antigua salga de la ventana. Un acierto NO borra los fallos previos (alternar rutas o intercalar aciertos no da intentos gratis) y tampoco gasta cupo. Solo cuentan las contrasenas incorrectas: un 401, un 500 o una contrasena correcta no cuentan.",
+      "perHour": "3 cambios pedidos con la contrasena correcta por hora por cuenta, tambien en la base (tabla account_attempts, kind 'email-change-request'): sobrevive a reinicios y vale para todas las instancias. El 4.o responde 429 con el mensaje tooManyRequests.",
+      "confirm": "POST /auth/email-change/confirm: 10 por 15 minutos por IP (politica `auth-email-change-confirm`).",
+      "pending": "GET y DELETE /auth/email-change: 60 por minuto por usuario (politica `auth-email-change-pending`).",
+      "mails": "Los correos que dispara cada pedido tienen ademas el tope por cuenta de 5 por hora de EmailChangeNoticeLimiter."
+    }
+  },
+  "messages": {
+    "requested": "Te enviamos un enlace de confirmación a la dirección nueva. Tu correo no cambia hasta que lo abras.",
+    "confirmed": "Tu correo se cambió. Desde ahora inicia sesión con la dirección nueva.",
+    "confirmedSessionsNotClosed": "Tu correo se cambió. Desde ahora inicia sesión con la dirección nueva. No se pudieron cerrar las demás sesiones abiertas. Cambia tu contraseña para cerrarlas.",
+    "cancelled": "Cancelamos el cambio de correo pendiente.",
+    "wrongPassword": "La contraseña no es correcta.",
+    "noPassword": "Tu cuenta aún no tiene contraseña. Actívala antes de cambiar el correo.",
+    "sameEmail": "La dirección nueva es la misma que tu correo actual.",
+    "nothingToCancel": "No había un cambio de correo pendiente.",
+    "passwordLocked": "Ingresaste una contraseña incorrecta demasiadas veces. Por seguridad, espera unos minutos antes de volver a intentarlo.",
+    "tooManyRequests": "Pediste demasiados cambios de correo. Inténtalo de nuevo más tarde.",
+    "invalidLink": "El enlace no es válido o ya venció. Pide el cambio de correo otra vez desde Mi perfil.",
+    "useEmailChangeRoute": "Para cambiar tu correo usa \"Cambiar correo\" en Mi perfil: se confirma con tu contraseña y con un enlace que enviamos a la dirección nueva."
+  },
+  "endpoints": {
+    "request": {
+      "endpoint": "POST /auth/email-change",
+      "auth": "sesion humana (cookie); no acepta API keys",
+      "rateLimit": "auth-password (5 por 15 min por usuario, por ruta) + contador compartido de contrasenas incorrectas (5 por 15 min por cuenta) + 3 pedidos por hora por cuenta (ambos en la base)",
+      "status": 200,
+      "body": {
+        "newEmail": "string, formato de correo, hasta 254 caracteres, SOLO caracteres ASCII (sin tildes ni la letra ñ ni otros caracteres no latinos, tampoco en el dominio); se guarda en minusculas. Un correo con caracteres no ASCII responde 400 de validacion (message: string[]).",
+        "currentPassword": "string no vacio, hasta 128 caracteres (la contrasena ACTUAL de la cuenta; sin largo minimo para que un 400 de validacion no se distinga de uno de contrasena)"
+      },
+      "bodyRules": "Campos desconocidos -> 400 (forbidNonWhitelisted). El correo de la cuenta NO cambia.",
+      "response": {
+        "message": "messages.requested",
+        "pendingEmail": "direccion nueva ENMASCARADA (constants.maskedEmailFormat)",
+        "pendingEmailExpiresAt": "ISO 8601 UTC; ahora + 1 hora"
+      },
+      "uniformResponse": "La respuesta es IDENTICA (mismas claves, mismo mensaje, mismo vencimiento) exista o no otra cuenta con esa direccion, incluidas las deshabilitadas o anonimizadas. Si existe, el pendiente se guarda igual pero NO se envia ningun enlace; confirmar falla con messages.invalidLink. Nunca hay 409.",
+      "sideEffects": [
+        "Reemplaza el cambio pendiente anterior, si habia.",
+        "Correo a la direccion NUEVA (si no pertenece a otra cuenta): 'Confirma este correo para tu cuenta de Vigilia', neutro, sin nombre; enlace constants.confirmFrontendUrl; dice 'Confirmar asocia esta dirección a una cuenta de Vigilia. Si no pediste este cambio, no confirmes: no pasará nada.'.",
+        "Correo a la direccion ACTUAL (solo si estaba confirmada o la cuenta ya se activo): 'Se pidió cambiar el correo de tu cuenta' con la nueva enmascarada, 'Si fuiste tú, abre el enlace que enviamos a la dirección nueva para terminar el cambio.' y 'Si no fuiste tú, cambia tu contraseña ahora'.",
+        "Los correos salen en segundo plano: la respuesta no espera al SMTP."
+      ],
+      "errors": {
+        "400": "validacion del cuerpo ({ statusCode, message: string[], error }); o { statusCode: 400, message: messages.wrongPassword | messages.noPassword | messages.sameEmail, error: 'Bad Request' }",
+        "401": "sin sesion",
+        "429": "uno de: cuerpo del throttler de la ruta (5 intentos por 15 minutos); { statusCode: 429, message: messages.passwordLocked, error: 'Too Many Requests', retryAfterSeconds: number } (contador compartido de contrasenas incorrectas); { statusCode: 429, message: messages.tooManyRequests, error: 'Too Many Requests', retryAfterSeconds: number } (3 pedidos por hora)"
+      },
+      "audit": "module AUTH, action EMAIL_CHANGE_REQUEST, entityType User, entityId = la cuenta; newValue { pendingEmail (enmascarada), pendingEmailExpiresAt }; NUNCA la direccion completa ni la contrasena. Los intentos fallidos (contrasena incorrecta) tambien quedan, con '- FAILED: ...' en la descripcion."
+    },
+    "pending": {
+      "endpoint": "GET /auth/email-change",
+      "auth": "sesion humana",
+      "rateLimit": "auth-email-change-pending",
+      "status": 200,
+      "response": {
+        "pendingEmail": "string enmascarado | null",
+        "pendingEmailExpiresAt": "ISO 8601 | null"
+      },
+      "rules": "Ambos null si no hay cambio pendiente o si ya vencio. Nunca devuelve el token ni la direccion completa.",
+      "errors": { "401": "sin sesion" }
+    },
+    "cancel": {
+      "endpoint": "DELETE /auth/email-change",
+      "auth": "sesion humana",
+      "rateLimit": "auth-email-change-pending",
+      "status": 200,
+      "response": { "message": "messages.cancelled si cancelled=true; messages.nothingToCancel si cancelled=false", "cancelled": "boolean (false si no habia cambio pendiente: idempotente, sigue siendo 200)" },
+      "rules": "El enlace enviado deja de servir. No hay correo de aviso.",
+      "errors": { "401": "sin sesion" },
+      "audit": "module AUTH, action EMAIL_CHANGE_CANCEL, entityType User. Si no habia nada que cancelar NO se audita."
+    },
+    "confirm": {
+      "endpoint": "POST /auth/email-change/confirm",
+      "auth": "PUBLICO (no exige sesion; si la request trae la cookie de la misma cuenta, esa sesion se conserva)",
+      "rateLimit": "auth-email-change-confirm (10 por 15 min por IP)",
+      "status": 200,
+      "body": { "token": "string no vacio, hasta 128 caracteres (el del enlace)" },
+      "response": {
+        "message": "messages.confirmed (o messages.confirmedSessionsNotClosed si otherSessionsRevoked es false)",
+        "email": "direccion nueva ENMASCARADA",
+        "sessionKept": "boolean: la request traia la sesion de ESTA cuenta y se conservo",
+        "otherSessionsRevoked": "boolean: se cerraron las demas sesiones (false solo si ni better-auth ni la base lo permitieron: el correo SI cambio y la respuesta lo avisa)"
+      },
+      "effects": [
+        "El correo de la cuenta pasa a la direccion confirmada y queda marcado como confirmado (emailVerified = true).",
+        "El token se consume (un solo uso) y el cambio pendiente se borra.",
+        "Se borran los enlaces de restablecimiento/activacion de contrasena pendientes de la cuenta.",
+        "Se cierran TODAS las sesiones de la cuenta salvo la de esta request cuando es de la misma cuenta (sessionKept).",
+        "Aviso 'El correo de tu cuenta cambió' a la direccion ANTERIOR (solo si estaba confirmada o la cuenta ya se activo), con la nueva enmascarada."
+      ],
+      "errors": {
+        "400": "{ statusCode: 400, message: messages.invalidLink, error: 'Bad Request' } para token inexistente, ya usado (incluido el reintento tras una respuesta 200 perdida), vencido, reemplazado o cancelado, cuenta deshabilitada/anonimizada, o direccion que paso a ser de otra cuenta (el servidor NO los distingue; el frontend agrega 'Si ya confirmaste, inicia sesion con la direccion nueva.'); o validacion del cuerpo (message: string[])",
+        "429": "10 por 15 minutos por IP"
+      },
+      "audit": "module AUTH, action EMAIL_CHANGE_CONFIRM, entityType User; el autor es la cuenta identificada por el token (no hay sesion); newValue { pendingEmail (enmascarada) }. El intento con un token invalido se audita sin autor, con '- FAILED: ...'."
+    }
+  },
+  "changesToExistingEndpoints": {
+    "GET /auth/user": {
+      "added": {
+        "pendingEmail": "string enmascarado; SOLO existe si hay un cambio pendiente vigente",
+        "pendingEmailExpiresAt": "ISO 8601; SOLO existe si hay un cambio pendiente vigente"
+      },
+      "rules": "Sin cambio pendiente las claves NO estan (ni null). `email` sigue siendo la direccion ACTUAL de la cuenta hasta que se confirme."
+    },
+    "POST /auth/profile": {
+      "body": "name, phone, age como siempre. `email` se sigue aceptando SOLO si es igual al actual (otra capitalizacion o espacios incluidos: no hace nada), para que el formulario del perfil pueda reenviarlo.",
+      "errors": {
+        "400": "{ statusCode: 400, message: messages.useEmailChangeRoute, error: 'Bad Request' } si `email` es distinto del actual. No se guarda NADA (ni el nombre ni los demas campos) y no se envia ningun correo."
+      },
+      "removed": "Ya no responde 409 por correo repetido (revelaba si una direccion tiene cuenta)."
+    },
+    "PATCH /users/:id": {
+      "rules": "Sobre la PROPIA cuenta (id = usuario de la sesion), un `email` distinto del actual responde 400 con messages.useEmailChangeRoute y no guarda nada, ni siquiera para el super-admin. Un email igual al actual, o cualquier otro campo, no cambia. Sobre OTRA cuenta no cambia nada: solo el super-admin cambia el correo ajeno (403 para el resto), el correo queda sin confirmar, se cierran las sesiones de esa cuenta y ahora tambien se borra su cambio de correo propio pendiente."
+    },
+    "POST /auth/update-password y POST /auth/reset-password": {
+      "rules": "Cambiar o restablecer la contrasena CANCELA el cambio de correo pendiente de la cuenta (el aviso 'Se pidió cambiar el correo' aconseja justamente cambiar la contrasena)."
+    },
+    "POST /auth/update-password y POST /auth/check-password": {
+      "rules": "Comparten con POST /auth/email-change el contador de contrasenas incorrectas por cuenta (constants.requestLimits.wrongPassword). La 6.a contrasena incorrecta en 15 minutos (o cualquier intento, correcto o no, estando bloqueada la cuenta) responde 429 { statusCode: 429, message: messages.passwordLocked, error: 'Too Many Requests', retryAfterSeconds: number }. El frontend debe mostrar ese mensaje y no reintentar antes de retryAfterSeconds."
+    },
+    "GET /auth/me/data-export": {
+      "added": { "pendingEmailChange": "{ newEmail (COMPLETA: es dato de la propia persona), requestedAt (ISO), expiresAt (ISO) } | null; solo un cambio pendiente VIGENTE; nunca el token ni su hash" },
+      "rules": "formatVersion pasa de 6 a 7."
+    }
+  },
+  "lifecycle": {
+    "clearedWhen": [
+      "se confirma (un solo uso)",
+      "la persona lo cancela",
+      "se pide otro (reemplaza)",
+      "la persona cambia o restablece su contrasena",
+      "la plataforma cambia el correo de esa cuenta",
+      "la cuenta se deshabilita o se anonimiza",
+      "vence (el barrido de retencion `pendingEmailChanges` borra las vencidas; hasta entonces un pendiente vencido no hace nada ni se muestra)"
+    ],
+    "whileAccountHasPending": "La cuenta sigue usando la direccion ANTERIOR para todo: iniciar sesion, 'olvide mi contrasena', avisos."
+  },
+  "auditActions": ["EMAIL_CHANGE_REQUEST", "EMAIL_CHANGE_CONFIRM", "EMAIL_CHANGE_CANCEL"],
+  "auditActionsNote": "Valores nuevos de AuditAction (enum de GET /audit/catalog; entran en el grupo `sessions`). El frontend debe agregar sus etiquetas ('pidio cambiar su correo', 'confirmo el cambio de su correo', 'cancelo el cambio de su correo').",
+  "storage": {
+    "table": "pending_email_changes",
+    "columns": "id, userId (unico), newEmail, tokenHash (SHA-256 hex, unico; el token NUNCA se guarda), expiresAt, createdAt",
+    "migration": "backend/src/migrations/1791810000000-PendingEmailChange.ts",
+    "attemptsTable": "account_attempts",
+    "attemptsColumns": "id, userId (FK a user, ON DELETE CASCADE), kind ('wrong-password' | 'email-change-request'), createdAt; una fila por intento, sin datos personales; las de mas de 1 dia se limpian solas",
+    "attemptsMigration": "backend/src/migrations/1791830000000-AccountAttempts.ts"
+  }
+}

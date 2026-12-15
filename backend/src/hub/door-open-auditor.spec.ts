@@ -54,6 +54,49 @@ describe('DoorOpenAuditor', () => {
     });
   });
 
+  it('recordHold: fila DoorOpenHold por detección, patente enmascarada, sin lanzar si la BD falla', async () => {
+    auditor.recordHold({
+      event: 'cancelled-timeout',
+      organizationId: 'org-1',
+      detectionId: 'det-1',
+      plate: 'ABCD12',
+      heldMs: 30000,
+    });
+    await flush();
+
+    expect(log).toHaveBeenCalledTimes(1);
+    const call = log.mock.calls[0][0] as {
+      newValue: unknown;
+      description: string;
+    };
+    expect(call).toMatchObject({
+      module: AuditModule.DIGITAL_CONCIERGE,
+      action: AuditAction.CREATE,
+      organizationId: 'org-1',
+      entityId: 'det-1',
+      entityType: 'DoorOpenHold',
+      newValue: {
+        event: 'cancelled-timeout',
+        source: 'lpr',
+        accessType: 'vehicular',
+        heldMs: 30000,
+      },
+    });
+    expect(JSON.stringify(call.newValue)).not.toContain('ABCD12');
+    expect(call.description).toContain('apertura cancelada');
+
+    log.mockRejectedValue(new Error('BD'));
+    expect(() =>
+      auditor.recordHold({
+        event: 'held',
+        organizationId: 'org-1',
+        detectionId: 'det-2',
+      }),
+    ).not.toThrow();
+    await flush();
+    expect(warn).toHaveBeenCalled();
+  });
+
   it('enmascara la patente: la patente en claro nunca llega a audit_logs', async () => {
     auditor.record(entry);
     await flush();

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { isValidChileanId, isValidRUT } from '@/helpers/index'
+import { isValidChileanId } from '@/helpers/index'
 
 // Define el esquema de un permiso
 // Sirve para validar los datos de un permiso antes de enviarlos al servidor o de mostrarlos en la aplicación
@@ -14,7 +14,6 @@ export const permissionSchema = z.object({
 
 // Define el tipo Permission que es el tipo inferido del esquema permissionSchema
 export type Permission = z.infer<typeof permissionSchema>
-export type PermissionFormData = Pick<Permission, 'name' | 'description' | 'module' | 'action'>
 
 // Define el esquema de un rol
 // Sirve para validar los datos de un rol antes de enviarlos al servidor o de mostrarlos en la aplicación
@@ -22,20 +21,16 @@ export type PermissionFormData = Pick<Permission, 'name' | 'description' | 'modu
 export const roleSchema = z.object({
     id: z.string().uuid(),
     name: z.string().max(100),
-    description: z.string().optional(),
+    // `GET /roles` entrega `null` cuando el rol no tiene descripción.
+    description: z.string().nullable().optional(),
     permissions: z.array(permissionSchema).optional(),
     // Rol de sistema (DEFAULT_ROLES del backend): inmutable por la API (403).
     isSystem: z.boolean().optional(),
 })
 
 // Define el tipo Role que es el tipo inferido del esquema roleSchema
+// (la forma completa de `GET /roles`, con conteos, es `RoleView` en `types/roles.ts`)
 export type Role = z.infer<typeof roleSchema>
-export type RoleFormData = Pick<Role, 'name' | 'description'> & {
-    permissionIds?: string[]
-}
-export type RoleUpdateData = Pick<Role, 'name' | 'description'> & {
-    permissionIds?: string[]
-}
 
 // Define el esquema de un token
 // Sirve para validar los datos de un token antes de enviarlos al servidor o de mostrarlos en la aplicación
@@ -115,8 +110,13 @@ export const userSchema = z.object({
     phone: z.string().max(15).nullable(),
     password: z.string().optional(), // Opcional porque no siempre se incluye en las respuestas
     age: z.number().int().positive().nullable().optional(),
-    profilePicture: z.string().nullable().optional(),
-    confirmed: z.boolean().default(false),
+    // La foto se pide a `GET /users/:id/profile-picture` solo si este flag es `true`
+    // (contracts/media-storage.json); el campo antiguo `profilePicture` (URL) se ignora.
+    hasProfilePicture: z.boolean().optional().catch(undefined),
+    /** Correo verificado (el dato real del servidor; `confirmed` no existe). */
+    emailVerified: z.boolean().optional().catch(undefined),
+    /** Estado de la cuenta; los resúmenes mínimos (sin `users.update`) no lo traen. */
+    status: z.enum(['active', 'pending', 'disabled', 'anonymized']).optional().catch(undefined),
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),
     deletedAt: z.string().transform((date) => new Date(date)).nullable(),
@@ -125,6 +125,26 @@ export const userSchema = z.object({
     roles: z.array(roleSchema).optional(),
     tokens: z.array(tokenSchema).optional(),
     family: familyBasicSchema.nullable().optional(),
+    // Onboarding del residente. Parseo tolerante: contra un backend antiguo el campo falta (`undefined`)
+    // y NO es lo mismo que `null` (onboarding pendiente): ver `needsOnboarding` en `homePath.ts`.
+    onboardingCompletedAt: z.string().nullable().optional().catch(undefined),
+    privacyPolicyAcceptedVersion: z.string().nullable().optional().catch(undefined),
+    privacyPolicyAcceptedAt: z.string().nullable().optional().catch(undefined),
+    /** La versión de la política que el servidor acepta hoy (`GET /auth/user`): es la que se acepta en el onboarding. */
+    currentPrivacyPolicyVersion: z.string().optional().catch(undefined),
+    /** Términos de uso: lo que aceptó la persona y la versión vigente según el servidor (`GET /auth/user`). */
+    termsAcceptedVersion: z.string().nullable().optional().catch(undefined),
+    termsAcceptedAt: z.string().nullable().optional().catch(undefined),
+    currentTermsVersion: z.string().optional().catch(undefined),
+    /** Titular del hogar: la persona que puede invitar a los demás miembros de su familia. */
+    isHouseholdHead: z.boolean().optional().catch(undefined),
+    familyId: z.string().nullable().optional().catch(undefined),
+    /**
+     * Cambio de correo propio pendiente (`GET /auth/user`): la dirección nueva ENMASCARADA y cuándo vence el enlace.
+     * Las claves solo existen si hay un pendiente vigente; `email` sigue siendo la dirección actual.
+     */
+    pendingEmail: z.string().optional().catch(undefined),
+    pendingEmailExpiresAt: z.string().optional().catch(undefined),
 })
 
 // Define el tipo User que es el tipo inferido del esquema userSchema
@@ -152,9 +172,12 @@ export interface UserUpdateData {
     name?: string
     email?: string
     rut?: string
-    phone?: string
+    /** `null` vacía el teléfono. */
+    phone?: string | null
+    /** `null` vacía la edad (16..100). */
     age?: number | null
     roleIds?: string[]
+    /** `null` quita la familia. */
     familyId?: string | null
 }
 export type UserLoginData = Pick<User, 'email' | 'password'>
@@ -196,23 +219,7 @@ export interface CondominiumOption {
 // Un <select> sin elección envía '': se acepta aquí y se limpia al enviar.
 export const optionalUuidField = z.union([z.literal(''), z.string().uuid()]).optional()
 
-// User Admin Form Data - Para creación de cuentas por admin
-export const userAdminFormSchema = z.object({
-    name: z.string().min(1, 'El nombre es obligatorio').max(100, 'El nombre no puede exceder 100 caracteres'),
-    email: z.string().email('Correo electrónico inválido'),
-    rut: z.string().min(1, 'El RUT es obligatorio').refine(
-        (val) => isValidRUT(val),
-        { message: 'Ingrese un RUT válido (Ej: 12345678-9)' }
-    ),
-    phone: z.string().max(15).optional(),
-    age: z.number().int().min(16, 'La edad mínima es 16 años').max(100, 'La edad máxima es 100 años').optional(),
-    roleIds: z.array(z.string().uuid()).min(1, 'Debe seleccionar al menos un rol'),
-    familyId: optionalUuidField,
-    // Solo lo usa el super-admin (el backend responde 403 a cualquier otro).
-    organizationId: optionalUuidField,
-})
-
-export type UserAdminFormData = z.infer<typeof userAdminFormSchema>
+// El formulario de alta/edición de usuarios vive en `@/helpers/userForm` (esquema y valores).
 
 /** Body de `POST /users/create-by-admin`. */
 export interface CreateUserByAdminPayload {
@@ -223,6 +230,8 @@ export interface CreateUserByAdminPayload {
     age?: number
     roleIds: string[]
     familyId?: string
+    /** Deja a la persona como titular del hogar; el servidor exige `familyId`. */
+    isHouseholdHead?: boolean
     /** Solo del super-admin; otro actor que lo envíe recibe 403. */
     organizationId?: string
 }
@@ -247,7 +256,9 @@ export type ZonePoint = z.infer<typeof zonePointSchema>
 // Zonas del Guardián: cada polígono lleva su tipo. Formato NUEVO
 // `{ points, type, loiterSeconds? }`; las filas viejas del backend pueden traer
 // el formato LEGACY (un arreglo de puntos), que se lee como `intrusion`.
-export const GUARDIAN_ZONE_TYPES = ['intrusion', 'loitering'] as const
+// `gate-safety`: área de la puerta peatonal que barre la hoja del portón; con una
+// persona dentro se retiene la apertura automática por patente. No genera alertas.
+export const GUARDIAN_ZONE_TYPES = ['intrusion', 'loitering', 'gate-safety'] as const
 export type GuardianZoneType = (typeof GUARDIAN_ZONE_TYPES)[number]
 
 /** Segundos de permanencia para el merodeo: mismo rango que el backend (5..600). */
@@ -290,6 +301,7 @@ export function parseGuardianZones(raw: unknown): GuardianZone[] {
         const { points, type, loiterSeconds } = item as { points?: unknown; type?: unknown; loiterSeconds?: unknown }
         const parsedPoints = z.array(zonePointSchema).min(ZONE_LIMITS.minPoints).max(ZONE_LIMITS.maxPoints).safeParse(points)
         if (!parsedPoints.success) return []
+        if (type === 'gate-safety') return [{ points: parsedPoints.data, type: 'gate-safety' }]
         if (type !== 'loitering') return [{ points: parsedPoints.data, type: 'intrusion' }]
         const seconds = typeof loiterSeconds === 'number' ? clampLoiterSeconds(loiterSeconds) : LOITER_SECONDS.default
         return [{ points: parsedPoints.data, type: 'loitering', loiterSeconds: seconds }]
@@ -298,11 +310,20 @@ export function parseGuardianZones(raw: unknown): GuardianZone[] {
 
 /** Cuerpo de `PATCH /cameras/:id/zones`: siempre el formato nuevo; `loiterSeconds` solo en merodeo. */
 export function serializeGuardianZones(zones: ReadonlyArray<GuardianZone>): GuardianZone[] {
-    return zones.map((zone) =>
-        zone.type === 'loitering'
-            ? { points: zone.points, type: 'loitering', loiterSeconds: clampLoiterSeconds(zone.loiterSeconds ?? LOITER_SECONDS.default) }
-            : { points: zone.points, type: 'intrusion' },
-    )
+    return zones.map((zone): GuardianZone => {
+        switch (zone.type) {
+            case 'loitering':
+                return {
+                    points: zone.points,
+                    type: 'loitering',
+                    loiterSeconds: clampLoiterSeconds(zone.loiterSeconds ?? LOITER_SECONDS.default),
+                }
+            case 'gate-safety':
+                return { points: zone.points, type: 'gate-safety' }
+            case 'intrusion':
+                return { points: zone.points, type: 'intrusion' }
+        }
+    })
 }
 
 // Línea de dirección del LPR (backend/src/cameras/lpr-settings.ts): coordenadas
@@ -335,6 +356,24 @@ export const directionLineSchema = z
         message: 'La línea de dirección es demasiado corta',
     })
 
+/**
+ * Nivel de rostro del Guardián por cámara (`Camera.guardianFaceMode`): `off`; `bestshot` (guarda el mejor recorte del
+ * rostro, sin identificar); `shadow` (además compara contra los rostros registrados, solo para revisión de la
+ * administración; no abre ni decide nada). Un valor desconocido se lee como `off`. Helpers de niveles: `helpers/guardianFaceMode.ts`.
+ */
+export const GUARDIAN_FACE_MODES = ['off', 'bestshot', 'shadow'] as const
+export type GuardianFaceMode = (typeof GUARDIAN_FACE_MODES)[number]
+export const guardianFaceModeSchema = z.enum(GUARDIAN_FACE_MODES).catch('off')
+
+/** Lee un `guardianFaceMode` venga como venga: ausente o desconocido = `off`. */
+export function parseGuardianFaceMode(raw: unknown): GuardianFaceMode {
+  return guardianFaceModeSchema.parse(raw)
+}
+
+/** Línea de paso de la bitácora peatonal (`Camera.guardianPassageLine`): misma forma y reglas que la línea de dirección; `exitSide` = lado que queda AFUERA. */
+export const passageLineSchema = directionLineSchema
+export const passageLineReadSchema = directionLineReadSchema
+
 export type DirectionLine = z.infer<typeof directionLineReadSchema>
 export type LprExitSide = (typeof LPR_EXIT_SIDES)[number]
 
@@ -342,6 +381,8 @@ export type LprExitSide = (typeof LPR_EXIT_SIDES)[number]
 // Todos los campos son opcionales: el worker mezcla lo presente sobre sus defaults.
 export const LPR_ACTIONS = ['register', 'access'] as const
 export const LPR_DIRECTIONS = ['entry', 'exit', 'both'] as const
+/** Cuándo emite la cámara: al leer la patente (default) o solo al cruzar la línea de sentido (exige `directionLine`). */
+export const LPR_EMIT_ON = ['read', 'lineCrossing'] as const
 export const LPR_DETECTOR_IMGSZ_VALUES = [640, 960, 1280, 1920] as const
 
 export const lprCropSettingsSchema = z.object({
@@ -355,6 +396,7 @@ export const lprCropSettingsSchema = z.object({
 const lprSettingsShape = {
     action: z.enum(LPR_ACTIONS).optional(),
     direction: z.enum(LPR_DIRECTIONS).optional(),
+    emitOn: z.enum(LPR_EMIT_ON).optional(),
     zone: zonePolygonsSchema.optional(),
     directionLine: directionLineReadSchema.optional(),
     detectorImgsz: z
@@ -403,6 +445,13 @@ export const lprSettingsRequestSchema = z
                 ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['crop', 'maxRatio'], message: 'maxRatio < minRatio' })
             }
         }
+        if (value.emitOn === 'lineCrossing' && value.directionLine === undefined) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ['emitOn'],
+                message: 'emitOn "lineCrossing" exige directionLine',
+            })
+        }
         if (
             value.action === 'access' &&
             value.confirmReads !== undefined &&
@@ -418,6 +467,7 @@ export const lprSettingsRequestSchema = z
 
 export type LprAction = (typeof LPR_ACTIONS)[number]
 export type LprDirection = (typeof LPR_DIRECTIONS)[number]
+export type LprEmitOn = (typeof LPR_EMIT_ON)[number]
 export type LprCropSettings = z.infer<typeof lprCropSettingsSchema>
 export type LprSettings = z.infer<typeof lprSettingsSchema>
 
@@ -445,7 +495,21 @@ export const cameraSchema = z.object({
     // roles may be present in populated responses
     roles: z.array(roleSchema).optional(),
     guardianZones: z.array(guardianZoneReadSchema).optional(),
+    // Línea de la bitácora peatonal; null/ausente = sin bitácora.
+    guardianPassageLine: directionLineReadSchema.nullish(),
+    // Nivel de rostro del Guardián; desconocido = off y ausente = undefined (léelo con parseGuardianFaceMode).
+    guardianFaceMode: guardianFaceModeSchema.optional(),
+    // Configuración de patentes de la cámara (solo con cameras.update); null/ausente = valores del lector.
+    lprSettings: lprSettingsSchema.nullish(),
+    // Condominio de la cámara; el nombre solo lo recibe el super administrador.
+    organizationId: z.string().nullish(),
+    organizationName: z.string().nullish(),
+    // La cámara tiene un sub-stream liviano para el mosaico; ausente (backend viejo) = no.
+    hasSubStream: z.boolean().optional(),
 })
+
+/** Calidad del video: `main` es la principal (puede ser HD) y `sub` la liviana del mosaico. */
+export type StreamQuality = 'main' | 'sub'
 
 export type Camera = z.infer<typeof cameraSchema>
 
@@ -455,12 +519,6 @@ export const createCameraSchema = z.object({
     location: z.string().max(200).optional(),
     // Plain source URL provided by client; backend will encrypt it
     sourceUrl: z.string().min(1).max(500),
-    // optional: whether the camera is active
-    active: z.boolean().optional(),
-    // optional: enable license plate recognition for this camera
-    enableLpr: z.boolean().optional(),
-    // optional: enable guardian mode for this camera
-    enableGuardian: z.boolean().optional(),
     // role IDs that will be associated to the camera
     roleIds: z.array(z.string().uuid()).optional(),
 })
@@ -471,213 +529,41 @@ export type CreateCameraFormData = z.infer<typeof createCameraSchema>
 export type CreateCameraPayload = CreateCameraFormData & OrganizationScoped
 
 export type UpdateCameraFormData = Partial<CreateCameraFormData> & {
+    // Desactivar / activar la cámara (el resto del formulario no lo toca)
+    active?: boolean
     // mountPath cannot be updated via API
     mountPath?: never
 }
 
-// Notification schemas and types
+// Unidades y familias del condominio: ver ./unitsFamilies
+export * from './unitsFamilies'
 
-export const notificationTypeSchema = z.enum([
-    // Visitas
-    'VISIT_CHECK_IN',
-    'VISIT_CHECK_OUT',
-    'VISIT_APPROVED',
-    'VISIT_REJECTED',
-    'VISIT_EXPIRING_SOON',
-    'VISIT_EXPIRED',
-    
-    // Conserje Digital
-    'VISITOR_ARRIVAL',
-    
-    // Acceso y Seguridad
-    'ACCESS_DENIED',
-    'VEHICLE_DETECTED',
-    'UNKNOWN_VEHICLE',
-    
-    // Vehículos
-    'VEHICLE_REGISTERED',
-    'VEHICLE_UPDATED',
-    'VEHICLE_REMOVED',
-    
-    // Sistema
-    'SYSTEM_ALERT',
-    'SYSTEM_INFO',
-    
-    // Familia
-    'FAMILY_UPDATE',
-    'FAMILY_INVITATION',
-    'FAMILY_MEMBER_ADDED',
-    'FAMILY_MEMBER_REMOVED',
-])
-
-export type NotificationType = z.infer<typeof notificationTypeSchema>
-
-export const notificationPrioritySchema = z.enum(['low', 'normal', 'high', 'urgent'])
-export type NotificationPriority = z.infer<typeof notificationPrioritySchema>
-
-export const notificationPayloadSchema = z.object({
-    title: z.string(),
-    message: z.string(),
-    type: notificationTypeSchema,
-    priority: notificationPrioritySchema.optional(),
-    timestamp: z.union([
-        z.string().transform((date) => new Date(date)),
-        z.date()
-    ]).optional(),
-    data: z.record(z.string(), z.unknown()).optional(),
-    requiresAction: z.boolean().optional(),
-})
-
-export type NotificationPayload = z.infer<typeof notificationPayloadSchema>
-
-export const notificationSchema = z.object({
-    id: z.string(),
-    payload: notificationPayloadSchema,
-    read: z.boolean().default(false),
-    receivedAt: z.union([
-        z.string().transform((date) => new Date(date)),
-        z.date()
-    ]),
-})
-
-export type AppNotification = z.infer<typeof notificationSchema>
-
-// Family schemas and types
-
-// Unit Schema
-export const unitSchema = z.object({
+// Familia embebida en una visita (con la unidad que muestra la lista de visitas).
+const visitUnitSchema = z.object({
     id: z.string().uuid(),
     organizationId: organizationIdSchema,
     block: z.string().max(16).nullable().optional(),
     number: z.string().max(16),
-    identifier: z.string().max(32),
+    identifier: z.string().max(40),
     floor: z.number().int().nullable().optional(),
-    type: z.string().max(32).nullable().optional(),
+    type: z.string().max(50).nullable().optional(),
     active: z.boolean().default(true),
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),
 })
 
-export type Unit = z.infer<typeof unitSchema>
-
-export const createUnitSchema = z.object({
-    block: z.string().max(16).optional(),
-    number: z.string().min(1, 'El número es requerido').max(16),
-    floor: z.number().int().optional().nullable().transform((val) => val ?? undefined),
-    type: z.string().max(32).optional(),
-    active: z.boolean().default(true).optional(),
-})
-
-export type CreateUnitFormData = z.infer<typeof createUnitSchema>
-export type UpdateUnitFormData = Partial<CreateUnitFormData>
-/** Body de `POST /units` (el super-admin indica el condominio). */
-export type CreateUnitPayload = CreateUnitFormData & OrganizationScoped
-
-export const createBulkUnitsSchema = z.object({
-    block: z.string().max(16).optional(),
-    numberFrom: z.number().int().min(1, 'El número inicial debe ser mayor a 0'),
-    numberTo: z.number().int().min(1, 'El número final debe ser mayor a 0'),
-    floor: z.number().int().optional(),
-    type: z.string().max(32).optional(),
-    active: z.boolean().default(true).optional(),
-    // Solo el super-admin (ver OrganizationScoped); se limpia al enviar.
-    organizationId: optionalUuidField,
-}).refine(data => data.numberFrom <= data.numberTo, {
-    message: 'El número inicial debe ser menor o igual al número final',
-    path: ['numberFrom'],
-})
-
-export type CreateBulkUnitsFormData = z.infer<typeof createBulkUnitsSchema>
-/** Body de `POST /units/bulk`. */
-export type CreateBulkUnitsPayload = Omit<CreateBulkUnitsFormData, 'organizationId'> & OrganizationScoped
-
-export const bulkUnitsResultSchema = z.object({
-    created: z.array(unitSchema),
-    skipped: z.array(z.string()),
-    total: z.number(),
-})
-
-export type BulkUnitsResult = z.infer<typeof bulkUnitsResultSchema>
-
-export const unitStatsSchema = z.object({
-    total: z.number(),
-    occupied: z.number(),
-    available: z.number(),
-    inactive: z.number(),
-})
-
-export type UnitStats = z.infer<typeof unitStatsSchema>
-
-// Family Schema actualizado para usar unit
-export const familySchema = z.object({
+const visitFamilySchema = z.object({
     id: z.string().uuid(),
     organizationId: organizationIdSchema,
     name: z.string().max(128),
     description: z.string().max(256).nullable().optional(),
-    unit: unitSchema.nullable().optional(),
+    unit: visitUnitSchema.nullable().optional(),
     active: z.boolean().default(true),
-    // Conserje Digital (IA del citófono) habilitado para la unidad de la familia.
     digitalConciergeEnabled: z.boolean().optional(),
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),
     members: z.array(embeddedUserSchema).optional(),
 })
-
-export type Family = z.infer<typeof familySchema>
-
-export const createFamilySchema = z.object({
-    name: z.string().min(1, 'El nombre es requerido').max(128),
-    description: z.string().max(256).optional(),
-    // '' = "Sin unidad asignada"; el formulario lo limpia antes de enviar.
-    unitId: optionalUuidField,
-    active: z.boolean().default(true).optional(),
-    // Solo el super-admin al crear (ver OrganizationScoped).
-    organizationId: optionalUuidField,
-    // Solo al editar y con families.update (no existe en CreateFamilyDto).
-    digitalConciergeEnabled: z.boolean().optional(),
-})
-
-export type CreateFamilyFormData = z.infer<typeof createFamilySchema>
-/** Body de `POST /families`. */
-export interface CreateFamilyPayload extends OrganizationScoped {
-    name: string
-    description?: string
-    unitId?: string
-    active?: boolean
-}
-/**
- * Body de `PATCH /families/:id` (`UpdateFamilyDto`): un campo extra o
- * `organizationId` → 400. `digitalConciergeEnabled` exige families.update.
- */
-export interface UpdateFamilyFormData {
-    name?: string
-    description?: string
-    unitId?: string
-    active?: boolean
-    digitalConciergeEnabled?: boolean
-}
-
-// Add/Remove members from family
-export const addMemberSchema = z.object({
-    userId: z.string().uuid('Debe seleccionar un usuario válido'),
-})
-
-export const addMembersSchema = z.object({
-    userIds: z.array(z.string().uuid()).min(1, 'Debe seleccionar al menos un usuario'),
-})
-
-export type AddMemberFormData = z.infer<typeof addMemberSchema>
-export type AddMembersFormData = z.infer<typeof addMembersSchema>
-
-// Available user (user without family)
-export const availableUserSchema = z.object({
-    id: z.string().uuid(),
-    name: z.string(),
-    email: z.string().email(),
-    rut: z.string().nullable().optional(),
-})
-
-export type AvailableUser = z.infer<typeof availableUserSchema>
 
 // Vehicle schemas and types
 
@@ -698,6 +584,85 @@ export const vehicleSchema = z.object({
 
 export type Vehicle = z.infer<typeof vehicleSchema>
 
+// Vista de vehículos (`GET /vehicles` paginado): suma el último paso, la casa del
+// propietario y si hay una visita vigente. Los valores por defecto toleran servidores
+// anteriores a esos campos.
+export const VEHICLE_PASSAGE_DIRECTIONS = ['entry', 'exit', 'unknown'] as const
+export type VehiclePassageDirection = (typeof VEHICLE_PASSAGE_DIRECTIONS)[number]
+const vehiclePassageDirectionSchema = z.enum(VEHICLE_PASSAGE_DIRECTIONS).catch('unknown')
+
+export const vehicleLastPassageSchema = z.object({
+    at: z.string(),
+    direction: vehiclePassageDirectionSchema,
+})
+export type VehicleLastPassage = z.infer<typeof vehicleLastPassageSchema>
+
+export const vehicleViewSchema = vehicleSchema.extend({
+    // Solo `{ id, name }`: quien tiene `users.update` recibe el usuario completo y la vista no lo usa.
+    owner: z.object({ id: z.string(), name: z.string() }).nullable().optional(),
+    ownerId: z.string().nullable().optional(),
+    lastPassage: vehicleLastPassageSchema.nullable().default(null),
+    household: z.string().nullable().default(null),
+    hasActiveVisit: z.boolean().default(false),
+})
+export type VehicleView = z.infer<typeof vehicleViewSchema>
+
+export const vehicleListSchema = z.object({
+    items: z.array(vehicleViewSchema),
+    total: z.number().int().nonnegative(),
+})
+export type VehicleList = z.infer<typeof vehicleListSchema>
+
+export const vehicleStatsSchema = z.object({
+    total: z.number().int().nonnegative(),
+    residents: z.number().int().nonnegative(),
+    visits: z.number().int().nonnegative(),
+    service: z.number().int().nonnegative(),
+    inactive: z.number().int().nonnegative(),
+})
+export type VehicleStats = z.infer<typeof vehicleStatsSchema>
+
+/** `activeVisit` solo llega a quien ve todo el condominio. */
+export const vehicleDetailSchema = vehicleViewSchema.extend({
+    activeVisit: z
+        .object({ id: z.string(), visitorName: z.string(), validUntil: z.string() })
+        .nullable()
+        .optional(),
+})
+export type VehicleDetail = z.infer<typeof vehicleDetailSchema>
+
+export const vehiclePassageSchema = z.object({
+    attemptId: z.string(),
+    at: z.string(),
+    direction: vehiclePassageDirectionSchema,
+    cameraName: z.string().nullable().default(null),
+    decision: z.string(),
+    // Motivo del intento (interlock del portón); un backend anterior no lo manda.
+    reason: z.string().nullable().default(null),
+})
+export type VehiclePassage = z.infer<typeof vehiclePassageSchema>
+
+export const vehiclePassagesSchema = z.object({
+    items: z.array(vehiclePassageSchema),
+    last30Days: z.number().int().nonnegative(),
+})
+export type VehiclePassages = z.infer<typeof vehiclePassagesSchema>
+
+export const VEHICLE_GROUPS = ['residents', 'visits', 'service'] as const
+export type VehicleGroup = (typeof VEHICLE_GROUPS)[number]
+export const VEHICLE_SORTS = ['activity', 'plate', 'recent'] as const
+export type VehicleSort = (typeof VEHICLE_SORTS)[number]
+
+/** Query de `GET /vehicles`: un parámetro vacío o desconocido es un 400, así que solo viajan los presentes. */
+export interface ListVehiclesParams {
+    limit?: number
+    offset?: number
+    search?: string
+    group?: VehicleGroup
+    active?: boolean
+    sort?: VehicleSort
+}
+
 // P5.C: `vehicleType` es solo la carrocería (descriptivo); `accessLevel` es lo
 // único que decide el portón. El backend rechaza (400) cualquier otro literal.
 export const VEHICLE_TYPES = ['auto', 'camioneta', 'moto', 'camion', 'otro'] as const
@@ -711,7 +676,9 @@ export type VehicleAccessLevel = z.infer<typeof vehicleAccessLevelSchema>
 export const createVehicleSchema = z.object({
     plate: z.string()
         .min(1, 'La patente es requerida')
-        .max(16)
+        // El servidor normaliza y exige entre 2 y 16 letras o números (no un formato chileno).
+        .min(2, 'La patente debe tener entre 2 y 16 letras o números')
+        .max(16, 'La patente debe tener entre 2 y 16 letras o números')
         .regex(/^[A-Z0-9]+$/, 'La patente solo puede contener letras y números')
         .transform(val => val.toUpperCase()),
     brand: z.string().max(128).optional(),
@@ -785,6 +752,8 @@ export const visitSchema = z.object({
     visitorPhone: z.string().max(15).nullable().optional(),
     reason: z.string().max(256).nullable().optional(),
     qrCode: z.string().max(64).nullable().optional(),
+    // Código corto para dictar (8 caracteres). Null si quien consulta no puede ver el código: misma regla que `qrCode`.
+    shortCode: z.string().max(8).nullable().optional(),
     maxUses: z.number().int().nullable().optional(), // null = ilimitado
     usedCount: z.number().int().default(0), // Contador de usos
     validFrom: z.string().transform((date) => new Date(date)),
@@ -794,17 +763,36 @@ export const visitSchema = z.object({
     createdAt: z.string().transform((date) => new Date(date)),
     updatedAt: z.string().transform((date) => new Date(date)),
     host: embeddedUserSchema.optional(),
-    family: familySchema.nullable().optional(),
+    family: visitFamilySchema.nullable().optional(),
     vehicle: vehicleSchema.nullable().optional(),
     // Patente de una solicitud sin `vehicle` aún (el backend lo crea al aprobar).
     requestedPlate: z.string().max(16).nullable().optional(),
+    // La visita nació como solicitud del citófono: la familia no la elimina.
+    requestedFromConcierge: z.boolean().optional(),
 })
 
 export type Visit = z.infer<typeof visitSchema>
 
+// Dígitos con un + opcional. El tope real son 15 caracteres CONTANDO el + (columna varchar(15) del backend, que
+// guarda el teléfono tal cual): un E.164 de 15 dígitos con + no cabe y se rechaza con un mensaje claro.
+const PHONE_PATTERN = /^\+?\d{8,15}$/
+
+function isParsableDate(value: string): boolean {
+    return !Number.isNaN(Date.parse(value))
+}
+
+/**
+ * Cuerpo de `POST /visits` y `PATCH /visits/:id`. Es la única fuente de
+ * validación del formulario de visitas (el resolver de react-hook-form ignora
+ * las reglas `validate` inline). `validFrom`/`validUntil` son instantes ISO 8601.
+ */
 export const createVisitSchema = z.object({
     type: visitTypeSchema,
-    visitorName: z.string().min(1, 'El nombre del visitante es requerido').max(128),
+    visitorName: z
+        .string()
+        .trim()
+        .min(1, 'Escribe el nombre de la visita')
+        .max(128, 'El nombre no puede tener más de 128 caracteres'),
     visitorRut: z.string().max(32).optional().refine(
         (val) => {
             // Si está vacío, es válido (campo opcional)
@@ -812,13 +800,25 @@ export const createVisitSchema = z.object({
             // Si tiene valor, debe ser un RUT o pasaporte válido
             return isValidChileanId(val)
         },
-        { message: 'Ingrese un RUT o pasaporte válido' }
+        { message: 'Ingresa un RUT o pasaporte válido' }
     ),
-    visitorPhone: z.string().max(15).optional(),
-    reason: z.string().max(256).optional(),
-    validFrom: z.string().min(1, 'La fecha de inicio es requerida'),
-    validUntil: z.string().min(1, 'La fecha de fin es requerida'),
-    hostId: z.string().uuid('Debe seleccionar un anfitrión'),
+    visitorPhone: z
+        .string()
+        .max(15, 'El teléfono puede tener hasta 15 caracteres, contando el +')
+        .optional()
+        .refine((val) => !val || val.trim() === '' || PHONE_PATTERN.test(val), {
+            message: 'Ingresa un teléfono válido',
+        }),
+    reason: z.string().max(256, 'El motivo no puede tener más de 256 caracteres').optional(),
+    validFrom: z
+        .string()
+        .min(1, 'Indica cuándo empieza la visita')
+        .refine(isParsableDate, { message: 'Indica una fecha de inicio válida' }),
+    validUntil: z
+        .string()
+        .min(1, 'Indica cuándo termina la visita')
+        .refine(isParsableDate, { message: 'Indica una fecha de término válida' }),
+    hostId: z.string().uuid('Elige quién recibe la visita'),
     familyId: z.string().uuid().optional(),
     maxUses: z.preprocess(
         (val) => {
@@ -828,26 +828,66 @@ export const createVisitSchema = z.object({
             }
             return val;
         },
-        z.number().int().min(1, 'Debe ser al menos 1').optional()
+        z
+            .number()
+            .int('Indica cuántas veces puede entrar (de 1 a 1000)')
+            .min(1, 'Indica cuántas veces puede entrar (de 1 a 1000)')
+            .max(1000, 'Indica cuántas veces puede entrar (de 1 a 1000)')
+            .optional()
     ),
     // Para visitas vehiculares
     vehiclePlate: z.string().max(16).optional(),
     vehicleBrand: z.string().max(128).optional(),
     vehicleModel: z.string().max(64).optional(),
     vehicleColor: z.string().max(32).optional(),
-}).refine(
-    (data) => {
-        // Si es visita vehicular, la patente es requerida
-        if (data.type === 'vehicular') {
-            return !!data.vehiclePlate && data.vehiclePlate.length > 0
+}).superRefine((data, ctx) => {
+    if (data.type === 'vehicular') {
+        const plate = (data.vehiclePlate ?? '').trim()
+        if (plate.length === 0) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'Ingresa la patente, por ejemplo KJTR42',
+                path: ['vehiclePlate'],
+            })
+        } else if (plate.length < 4) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'Faltan caracteres, por ejemplo KJTR42',
+                path: ['vehiclePlate'],
+            })
+        } else if (plate.length > 10) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: 'La patente tiene demasiados caracteres',
+                path: ['vehiclePlate'],
+            })
         }
-        return true
-    },
-    {
-        message: 'La patente es requerida para visitas vehiculares',
-        path: ['vehiclePlate'],
     }
-)
+
+    const start = Date.parse(data.validFrom)
+    const end = Date.parse(data.validUntil)
+    if (Number.isNaN(start) || Number.isNaN(end)) return
+
+    if (end <= start) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'La visita debe terminar después de su inicio',
+            path: ['validUntil'],
+        })
+        return
+    }
+
+    const limit = new Date(start)
+    limit.setFullYear(limit.getFullYear() + 1)
+    if (end > limit.getTime()) {
+        ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: 'La visita no puede durar más de un año',
+            path: ['validUntil'],
+        })
+    }
+})
 
 export type CreateVisitFormData = z.infer<typeof createVisitSchema>
-export type UpdateVisitFormData = Partial<CreateVisitFormData>
+/** `maxUses: null` quita el límite de ingresos (el DTO de edición lo acepta como "ilimitado"). */
+export type UpdateVisitFormData = Partial<Omit<CreateVisitFormData, 'maxUses'>> & { maxUses?: number | null }

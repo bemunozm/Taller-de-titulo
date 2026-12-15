@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { AxiosError, AxiosHeaders, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { DATA_EXPORT_RATE_LIMIT_MESSAGE, defaultDataExportFilename } from '@/api/PrivacyAPI'
-import { DATA_EXPORT_CONTENTS } from '@/helpers/privacyPolicy'
+import { DATA_EXPORT_CONTENTS, MISSING_PRIVACY_CONTACT_TEXT, RIGHTS_RESPONSE_DAYS } from '@/helpers/privacyPolicy'
 import { PrivacyDataSection } from './PrivacyDataSection'
 
 const apiMock = vi.hoisted(() => ({ get: vi.fn() }))
@@ -76,7 +76,7 @@ describe('PrivacyDataSection: "Descargar mis datos"', () => {
     const user = userEvent.setup()
     renderWithProviders(<PrivacyDataSection />)
 
-    await user.click(screen.getByRole('button', { name: 'Descargar mis datos' }))
+    await user.click(screen.getByRole('button', { name: /Descargar mis datos/ }))
 
     expect(await screen.findByRole('status')).toHaveTextContent('vigilia-mis-datos-2026-10-09.json')
     expect(apiMock.get).toHaveBeenCalledTimes(1)
@@ -95,7 +95,7 @@ describe('PrivacyDataSection: "Descargar mis datos"', () => {
     const user = userEvent.setup()
     renderWithProviders(<PrivacyDataSection />)
 
-    await user.click(screen.getByRole('button', { name: 'Descargar mis datos' }))
+    await user.click(screen.getByRole('button', { name: /Descargar mis datos/ }))
 
     await waitFor(() => expect(clickedLinks).toHaveLength(1))
     expect(clickedLinks[0].download).toBe(defaultDataExportFilename(new Date()))
@@ -107,13 +107,13 @@ describe('PrivacyDataSection: "Descargar mis datos"', () => {
     const user = userEvent.setup()
     renderWithProviders(<PrivacyDataSection />)
 
-    await user.click(screen.getByRole('button', { name: 'Descargar mis datos' }))
+    await user.click(screen.getByRole('button', { name: /Descargar mis datos/ }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent(DATA_EXPORT_RATE_LIMIT_MESSAGE)
     expect(screen.queryByText(/ThrottlerException|status code 429/)).not.toBeInTheDocument()
     expect(clickedLinks).toHaveLength(0)
     expect(URL.createObjectURL).not.toHaveBeenCalled()
-    expect(screen.getByRole('button', { name: 'Descargar mis datos' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /Descargar mis datos/ })).toBeEnabled()
   })
 
   it('otro error: muestra el mensaje del backend o uno claro por defecto', async () => {
@@ -121,7 +121,7 @@ describe('PrivacyDataSection: "Descargar mis datos"', () => {
     const user = userEvent.setup()
     renderWithProviders(<PrivacyDataSection />)
 
-    await user.click(screen.getByRole('button', { name: 'Descargar mis datos' }))
+    await user.click(screen.getByRole('button', { name: /Descargar mis datos/ }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('No se pudieron descargar tus datos')
     expect(clickedLinks).toHaveLength(0)
@@ -132,7 +132,7 @@ describe('PrivacyDataSection: "Descargar mis datos"', () => {
     const user = userEvent.setup()
     renderWithProviders(<PrivacyDataSection />)
 
-    await user.click(screen.getByRole('button', { name: 'Descargar mis datos' }))
+    await user.click(screen.getByRole('button', { name: /Descargar mis datos/ }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent('respuesta inesperada')
     expect(clickedLinks).toHaveLength(0)
@@ -150,11 +150,27 @@ describe('PrivacyDataSection: "Descargar mis datos"', () => {
 
     expect(screen.getByRole('link', { name: 'Leer la política de privacidad' })).toHaveAttribute(
       'href',
-      '/privacy-policy#derechos',
+      '/privacy-policy#tus-derechos-y-como-ejercerlos',
     )
-    expect(screen.getByRole('link', { name: 'privacidad@sanlorenzo.cl' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'Escribir a la administración' })).toHaveAttribute(
       'href',
       'mailto:privacidad@sanlorenzo.cl',
     )
+  })
+
+  it('"Tus otros derechos" dice el plazo y, sin correo de contacto, usa el texto de respaldo', () => {
+    vi.stubEnv('VITE_PRIVACY_CONTACT_EMAIL', '')
+    renderWithProviders(<PrivacyDataSection />)
+
+    expect(screen.getByRole('heading', { name: 'Tus otros derechos' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Escribir a la administración' })).not.toBeInTheDocument()
+    expect(screen.getByText(MISSING_PRIVACY_CONTACT_TEXT)).toBeInTheDocument()
+  })
+
+  it('con correo configurado anuncia que responden en hasta 30 días', () => {
+    vi.stubEnv('VITE_PRIVACY_CONTACT_EMAIL', 'privacidad@sanlorenzo.cl')
+    renderWithProviders(<PrivacyDataSection />)
+
+    expect(screen.getByText('Responden en hasta ' + RIGHTS_RESPONSE_DAYS + ' días.')).toBeInTheDocument()
   })
 })

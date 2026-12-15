@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, List
+from typing import Any, List, Optional
 import numpy as np
 import logging
 
@@ -55,14 +55,25 @@ def prediction_to_result(prediction: Any) -> OCRResult:
 
 
 class FastPlateOCR:
-    def __init__(self, model_name: str = 'cct-s-v1-global-model', device: str = 'cpu'):
+    def __init__(self, model_name: str = 'cct-s-v1-global-model', device: str = 'cpu',
+                 intra_op_threads: Optional[int] = None):
+        """`intra_op_threads`: tope de hilos de onnxruntime para esta instancia. Sin tope,
+        cada sesion abre un pool del tamaño de la maquina; con varias camaras en un mismo
+        proceso eso sobresuscribe la CPU (OMP_NUM_THREADS no lo limita). None = el
+        comportamiento de siempre."""
         try:
             import importlib
             mod = importlib.import_module('fast_plate_ocr')
             LicensePlateRecognizer = getattr(mod, 'LicensePlateRecognizer', None)
             if LicensePlateRecognizer is None:
                 raise ImportError('LicensePlateRecognizer no encontrada en fast_plate_ocr')
-            self._inst = LicensePlateRecognizer(model_name, device=device)
+            kwargs: dict = {'device': device}
+            if intra_op_threads:
+                import onnxruntime as ort
+                options = ort.SessionOptions()
+                options.intra_op_num_threads = int(intra_op_threads)
+                kwargs['sess_options'] = options
+            self._inst = LicensePlateRecognizer(model_name, **kwargs)
         except Exception as e:
             logging.exception('No se pudo inicializar fast-plate-ocr: %s', e)
             self._inst = None

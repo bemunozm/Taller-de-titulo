@@ -10,9 +10,11 @@ import {
   anonymizeDetectionsWith,
   DETECTION_HAS_PENDING_ATTEMPT_SQL,
   type AnonymizedDetections,
+  type ClearedDetectionKeys,
   type SqlExecutor,
 } from './retention.repository';
 import {
+  ANONYMIZE_HOUSEHOLD_INVITATION_SET_SQL,
   ANONYMIZE_SESSION_SET_SQL,
   anonymizeVisitSetSql,
   orphanVisitorVehicleSql,
@@ -23,6 +25,11 @@ import { MASKED_PLATE } from './privacy-identifiers';
 import { firstNumber, requiredString, rowsOf, stringOrNull } from './sql-rows';
 import type { SubjectErasureRequest } from './erasure-request';
 import { VehicleAccessLevel } from '../vehicles/vehicle-access';
+import { cancelPendingInvitations } from '../families/household-invitation-cancellation';
+import {
+  revokeAndPurgeBiometrics,
+  type PendingPhoto,
+} from '../biometrics/biometric-purge';
 
 /**
  * Qué parte de las coincidencias se pide: las que se pueden suprimir ya
@@ -44,7 +51,9 @@ export interface MatchedSession extends MatchedRecord {
 
 /** Detección que coincide con la patente. */
 export interface MatchedDetection extends MatchedRecord {
-  fullFramePath: string | null;
+  /** Claves de las imágenes en R2 (la supresión las borra por clave). */
+  plateCropKey: string | null;
+  fullFrameKey: string | null;
 }
 
 /** Vínculos de una notificación con registros (en `data`). */
@@ -76,7 +85,7 @@ export interface ErasureTransaction {
   ) => Promise<MatchedDetection[]>;
   anonymizeDetections: (
     ids: readonly string[],
-    clearedFrameIds: readonly string[],
+    cleared: ClearedDetectionKeys,
   ) => Promise<AnonymizedDetections>;
   /**
    * Enmascara SIEMPRE (sin la excepción de ventana de la retención) las
@@ -101,6 +110,28 @@ export interface ErasureTransaction {
     sessionKeys: readonly string[],
     limit: number,
   ) => Promise<number>;
+  /**
+   * Solicitudes de invitación del hogar (`household_invitations`) del
+   * condominio cuyo RUT coincide (solo solicitudes por RUT): cancela las
+   * pendientes (con su registro de auditoría de sistema) y depura los datos
+   * del invitado de todas; la fila se conserva. Devuelve cuántas depuró.
+   */
+  purgeHouseholdInvitations: (
+    request: SubjectErasureRequest,
+  ) => Promise<number>;
+  /**
+   * Biometría (módulo `biometrics`): solo solicitudes por RUT. Revoca el
+   * consentimiento vigente (`erasure`) y purga las poses de las cuentas del
+   * condominio con ese RUT, dentro de esta misma transacción. Los recortes en
+   * R2 los borra el servicio DESPUÉS de confirmar (`photos`).
+   */
+  purgeBiometrics: (request: SubjectErasureRequest) => Promise<{
+    consentsRevoked: number;
+    posesPurged: number;
+    photos: PendingPhoto[];
+    /** Cuentas alcanzadas (para barrer sus recortes huérfanos en R2). */
+    userIds: string[];
+  }>;
 }
 
 /**
@@ -152,6 +183,10 @@ function statusFilter(
 @Injectable()
 export class ErasureRepository {
   constructor(@InjectDataSource() private readonly dataSource: DataSource) {}
+
+  /** Ejecutor suelto, fuera de transacción (borrado de recortes tras confirmar). */
+  readonly execute: SqlExecutor = (sql, params) =>
+    this.dataSource.query(sql, params);
 
   /** Corre `work` en una transacción con las operaciones de la supresión. */
   async inTransaction<T>(
@@ -252,7 +287,7 @@ export function createErasureTransaction(
       }
       const rows = rowsOf(
         await execute(
-          `SELECT d."id", d."full_frame_path" AS "fullFramePath"
+          `SELECT d."id", d."plateCropKey", d."fullFrameKey"
            FROM "plate_detections" d
            WHERE d."organizationId" = $1 AND d."anonymizedAt" IS NULL
              AND (${plateKeySql('d."plate"')} = $2 OR ${plateKeySql('d."plate_raw"')} = $2
@@ -267,17 +302,18 @@ export function createErasureTransaction(
       );
       return rows.map((row) => ({
         id: requiredString(row.id, 'id'),
-        fullFramePath: stringOrNull(row.fullFramePath),
+        plateCropKey: stringOrNull(row.plateCropKey),
+        fullFrameKey: stringOrNull(row.fullFrameKey),
       }));
     },
 
-    async anonymizeDetections(detectionIds, clearedFrameIds) {
+    async anonymizeDetections(detectionIds, cleared) {
       if (detectionIds.length === 0) {
         return { detections: 0, accessAttempts: 0 };
       }
       // Supresión: las pasadas de las detecciones se enmascaran aunque estén
       // dentro de su ventana (el derecho del titular no espera).
-      return anonymizeDetectionsWith(execute, detectionIds, clearedFrameIds, {
+      return anonymizeDetectionsWith(execute, detectionIds, cleared, {
         ignorePassageWindow: true,
       });
     },
@@ -378,6 +414,55 @@ export function createErasureTransaction(
           limit,
         ],
       );
+    },
+
+    async purgeHouseholdInvitations(request) {
+      // Solo el RUT identifica a la persona en una solicitud (su patente no se pide).
+      if (request.kind !== 'rut') {
+        return 0;
+      }
+      await cancelPendingInvitations(
+        execute,
+        {
+          kind: 'rut',
+          organizationId: request.organizationId,
+          rutKey: request.key,
+        },
+        'privacy-purge',
+      );
+      return affected(
+        `WITH affected AS (
+           UPDATE "household_invitations" t SET ${ANONYMIZE_HOUSEHOLD_INVITATION_SET_SQL}
+           WHERE t."organizationId" = $1 AND ${rutKeySql('t."rut"')} = $2
+           RETURNING 1
+         ) SELECT count(*)::int AS "affected" FROM affected`,
+        [request.organizationId, request.key],
+      );
+    },
+
+    async purgeBiometrics(request) {
+      // Solo el RUT identifica a una cuenta (la patente no).
+      if (request.kind !== 'rut') {
+        return { consentsRevoked: 0, posesPurged: 0, photos: [], userIds: [] };
+      }
+      const userIds = await ids(
+        `SELECT DISTINCT c."userId" AS "id"
+           FROM "biometric_consents" c JOIN "user" u ON u."id" = c."userId"
+          WHERE c."organizationId" = $1 AND ${rutKeySql('u."rut"')} = $2`,
+        [request.organizationId, request.key],
+      );
+      const outcome = await revokeAndPurgeBiometrics(
+        execute,
+        userIds,
+        'erasure',
+        null,
+      );
+      return {
+        consentsRevoked: outcome.consentIds.length,
+        posesPurged: outcome.enrollmentsPurged,
+        photos: outcome.photos,
+        userIds: outcome.userIds,
+      };
     },
 
     async deletePendingActions(organizationId, sessionKeys, limit) {

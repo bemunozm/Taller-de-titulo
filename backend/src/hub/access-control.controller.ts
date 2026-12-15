@@ -28,7 +28,16 @@ import { MANUAL_OPEN_PERMISSION } from '../common/constants/default-permissions.
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import { ManualOpenDto } from './dto/manual-open.dto';
+import { GateSafetyService } from '../gate-safety/gate-safety.service';
+import type { GateSafetyStatus } from '../gate-safety/gate-safety.types';
 import { HubGateway } from './hub.gateway';
+import { NotificationsService } from '../notifications/notifications.service';
+import { doorLabelFor } from '../audit/entity-label';
+import { errorMessage } from '../common/utils/error-message.util';
+import type { DoorAccessType } from './hub-access-type';
+
+/** Dos aperturas seguidas de la misma persona al mismo acceso son un solo aviso. */
+const MANUAL_OPEN_DEDUPE_SECONDS = 30;
 
 /** Respuesta de la apertura manual. */
 export interface ManualOpenResult {
@@ -36,10 +45,15 @@ export interface ManualOpenResult {
   delivered: boolean;
   /** Cantidad de módulos/hubs físicos que recibieron la orden. */
   modules: number;
+  /**
+   * Estado crudo del interlock del portón al abrir (solo `vehicular`; aditivo,
+   * ausente si no se pudo leer). La apertura manual NUNCA espera al interlock.
+   */
+  gateSafety?: GateSafetyStatus;
 }
 
 interface ManualOpenRequest {
-  user?: { id: string } | null;
+  user?: { id: string; name?: string | null } | null;
   /** Lo lee `AuditInterceptor`: deja el tipo y el resultado en `audit_logs`. */
   auditNewValue?: unknown;
   /** Lo lee `AuditInterceptor`: condominio efectivo (el del super-admin que lo indicó). */
@@ -49,7 +63,7 @@ interface ManualOpenRequest {
 /**
  * Apertura manual del portón o la puerta peatonal desde la web. ACCIONA UN
  * RELÉ FÍSICO: solo sesión humana con `access.manual-open` (Super
- * Administrador, Administrador y Conserje), auditada y acotada por usuario.
+ * Administrador, Administrador, Conserje y Residente), auditada y acotada por usuario.
  * El condominio sale de la sesión; el super-admin (sin condominio propio) lo
  * indica en `organizationId` (debe existir). Un usuario normal que envíe otro
  * condominio recibe 403: no se ignora en silencio.
@@ -70,6 +84,8 @@ export class AccessControlController {
   constructor(
     private readonly hubGateway: HubGateway,
     private readonly tenantContext: TenantContextService,
+    private readonly gateSafety: GateSafetyService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   @Post('manual-open')
@@ -98,12 +114,22 @@ export class AccessControlController {
   ): Promise<ManualOpenResult> {
     const organizationId = await this.resolveOrganizationId(dto);
 
+    // Apertura de un humano: nunca espera al interlock; solo se anota su estado.
+    const gateSafety =
+      dto.type === 'vehicular'
+        ? await this.gateSafety.statusForHuman(organizationId)
+        : undefined;
+
     const commandId = randomUUID();
     const modules = this.hubGateway.sendDoorOpen(
       { hubId: null, organizationId },
       { type: dto.type, commandId },
     );
-    const result: ManualOpenResult = { delivered: modules > 0, modules };
+    const result: ManualOpenResult = {
+      delivered: modules > 0,
+      modules,
+      ...(gateSafety ? { gateSafety } : {}),
+    };
 
     // La fila de auditoría la escribe `AuditInterceptor` (con el usuario):
     // lleva el condominio EFECTIVO (el del super-admin que lo indicó) y el
@@ -113,7 +139,57 @@ export class AccessControlController {
     this.logger.log(
       `Apertura manual (${dto.type}) user=${req.user?.id ?? 'n/a'} org=${organizationId} módulos=${modules} commandId=${commandId}`,
     );
+
+    // Aviso a administración, sin esperar y sin poder romper la apertura (que
+    // ya salió hacia el módulo). Solo si la orden llegó a algún módulo.
+    if (result.delivered) {
+      void this.notifyManualOpen(
+        organizationId,
+        dto.type,
+        req.user ?? null,
+        commandId,
+      );
+    }
     return result;
+  }
+
+  /**
+   * Avisa `gate.manual-open` a administración: quién abrió y qué acceso. A la
+   * propia persona no se le avisa (`excludeUserIds`). Es el aviso de la
+   * apertura manual desde la web; aprobar un vehículo pendiente (flujo normal
+   * de portería, ya con su propio aviso y su auditoría) no pasa por acá.
+   */
+  private async notifyManualOpen(
+    organizationId: string,
+    type: DoorAccessType,
+    actor: { id: string; name?: string | null } | null,
+    commandId: string,
+  ): Promise<void> {
+    try {
+      const door = (doorLabelFor(type) ?? 'Acceso').toLowerCase();
+      const who = actor?.name?.trim() || 'Una persona';
+      await this.notificationsService.notify({
+        eventKey: 'gate.manual-open',
+        recipients: {
+          organizationId,
+          excludeUserIds: actor ? [actor.id] : [],
+        },
+        message: `${who} abrió a mano: ${door}, desde Vigilia.`,
+        data: {
+          accessType: type,
+          ...(actor ? { userId: actor.id } : {}),
+          commandId,
+        },
+        dedupe: {
+          key: `manual-open:${actor?.id ?? 'unknown'}:${type}`,
+          windowSeconds: MANUAL_OPEN_DEDUPE_SECONDS,
+        },
+      });
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo avisar la apertura manual (commandId=${commandId}): ${errorMessage(error)}`,
+      );
+    }
   }
 
   /**

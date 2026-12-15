@@ -2,7 +2,7 @@ import { Button } from '@/components/ui/Button'
 import { Heading } from '@/components/ui/Heading'
 import { Text } from '@/components/ui/Text'
 import { useNavigate, useLocation } from 'react-router-dom'
-import { ArrowLeftIcon } from '@heroicons/react/24/outline'
+import { ArrowLeftIcon, HomeIcon } from '@heroicons/react/24/outline'
 
 /**
  * Vista 404 - Página No Encontrada
@@ -52,10 +52,15 @@ export function NotFoundView() {
           )}
 
           {/* Acciones principales */}
-          <div className="mt-8">
+          <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+            {/* `/` lleva al Inicio con sesión y al login sin ella. */}
+            <Button href="/" color="white">
+              <HomeIcon className="h-5 w-5" />
+              Ir al inicio
+            </Button>
             <Button
               onClick={() => navigate(-1)}
-              color="white"
+              color="zinc"
             >
               <ArrowLeftIcon className="h-5 w-5" />
               Volver atrás

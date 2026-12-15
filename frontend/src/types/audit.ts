@@ -20,9 +20,13 @@ export const AuditModule = {
   MEDIAMTX: 'MEDIAMTX',
   // Fase 4 · P7.R: exportación, supresión y retención de datos personales.
   PRIVACY: 'PRIVACY',
-} as const;
+  // Unidades del condominio (crear, editar, desactivar, eliminar y restaurar).
+  UNITS: 'UNITS',
+  // Consentimiento biométrico y registro del rostro del residente.
+  BIOMETRICS: 'BIOMETRICS',
+} as const
 
-export type AuditModule = typeof AuditModule[keyof typeof AuditModule];
+export type AuditModule = (typeof AuditModule)[keyof typeof AuditModule]
 
 export const AuditAction = {
   // CRUD
@@ -72,13 +76,34 @@ export const AuditAction = {
   FAMILY_MEMBER_ADD: 'FAMILY_MEMBER_ADD',
   FAMILY_MEMBER_REMOVE: 'FAMILY_MEMBER_REMOVE',
 
+  // Solicitudes de invitación al hogar (el titular pide, la administración decide)
+  INVITATION_REQUEST: 'INVITATION_REQUEST',
+  INVITATION_APPROVE: 'INVITATION_APPROVE',
+  INVITATION_REJECT: 'INVITATION_REJECT',
+  INVITATION_CANCEL: 'INVITATION_CANCEL',
+  INVITATION_EXPIRE: 'INVITATION_EXPIRE',
+  ACTIVATION_RESEND: 'ACTIVATION_RESEND',
+
   // Privacidad (Fase 4 · P7.R, Ley 21.719)
   DATA_EXPORT: 'DATA_EXPORT',
   DATA_ERASURE: 'DATA_ERASURE',
   RETENTION_SWEEP: 'RETENTION_SWEEP',
-} as const;
 
-export type AuditAction = typeof AuditAction[keyof typeof AuditAction];
+  // Registro del rostro del residente (módulo BIOMETRICS)
+  CONSENT_GRANT: 'CONSENT_GRANT',
+  CONSENT_REVOKE: 'CONSENT_REVOKE',
+  FACE_ENROLL: 'FACE_ENROLL',
+  FACE_DELETE: 'FACE_DELETE',
+  FACE_ENROLL_REJECTED_BURST: 'FACE_ENROLL_REJECTED_BURST',
+  FACE_IDENTIFICATION_REVIEW: 'FACE_IDENTIFICATION_REVIEW',
+
+  // Cambio del correo propio con contraseña y confirmación de la dirección nueva (módulo AUTH)
+  EMAIL_CHANGE_REQUEST: 'EMAIL_CHANGE_REQUEST',
+  EMAIL_CHANGE_CONFIRM: 'EMAIL_CHANGE_CONFIRM',
+  EMAIL_CHANGE_CANCEL: 'EMAIL_CHANGE_CANCEL',
+} as const
+
+export type AuditAction = (typeof AuditAction)[keyof typeof AuditAction]
 
 export const AUDIT_MODULE_LABELS: Record<AuditModule, string> = {
   AUTH: 'Autenticación',
@@ -95,7 +120,9 @@ export const AUDIT_MODULE_LABELS: Record<AuditModule, string> = {
   DIGITAL_CONCIERGE: 'Conserje digital',
   MEDIAMTX: 'Servidor de video',
   PRIVACY: 'Privacidad',
-};
+  UNITS: 'Unidades',
+  BIOMETRICS: 'Reconocimiento facial',
+}
 
 export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   CREATE: 'Crear',
@@ -129,79 +156,202 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   VEHICLE_REVOKE: 'Revocar vehículo',
   FAMILY_MEMBER_ADD: 'Agregar miembro',
   FAMILY_MEMBER_REMOVE: 'Quitar miembro',
+  INVITATION_REQUEST: 'Solicitud de invitación',
+  INVITATION_APPROVE: 'Aprobación de invitación',
+  INVITATION_REJECT: 'Rechazo de invitación',
+  INVITATION_CANCEL: 'Cancelación de invitación',
+  INVITATION_EXPIRE: 'Vencimiento de invitación',
+  ACTIVATION_RESEND: 'Reenvío de activación',
   DATA_EXPORT: 'Exportación de datos personales',
   DATA_ERASURE: 'Supresión de datos personales',
   RETENTION_SWEEP: 'Limpieza por plazo de conservación',
-};
+  CONSENT_GRANT: 'Autorización de reconocimiento facial',
+  CONSENT_REVOKE: 'Revocación de autorización facial',
+  FACE_ENROLL: 'Registro de rostro',
+  FACE_DELETE: 'Borrado de toma de rostro',
+  FACE_ENROLL_REJECTED_BURST: 'Muchos intentos rechazados al registrar el rostro',
+  FACE_IDENTIFICATION_REVIEW: 'Revisión de identificación facial',
+  EMAIL_CHANGE_REQUEST: 'Pedido de cambio de correo',
+  EMAIL_CHANGE_CONFIRM: 'Confirmación de cambio de correo',
+  EMAIL_CHANGE_CANCEL: 'Cancelación de cambio de correo',
+}
 
 function isAuditModule(value: string): value is AuditModule {
-  return Object.prototype.hasOwnProperty.call(AUDIT_MODULE_LABELS, value);
+  return Object.prototype.hasOwnProperty.call(AUDIT_MODULE_LABELS, value)
 }
 
 function isAuditAction(value: string): value is AuditAction {
-  return Object.prototype.hasOwnProperty.call(AUDIT_ACTION_LABELS, value);
+  return Object.prototype.hasOwnProperty.call(AUDIT_ACTION_LABELS, value)
 }
 
 /** Etiqueta en español; un valor desconocido (backend más nuevo) se muestra legible. */
 export function getAuditModuleLabel(value: string): string {
-  return isAuditModule(value) ? AUDIT_MODULE_LABELS[value] : value.replace(/_/g, ' ');
+  return isAuditModule(value) ? AUDIT_MODULE_LABELS[value] : value.replace(/_/g, ' ')
 }
 
 export function getAuditActionLabel(value: string): string {
-  return isAuditAction(value) ? AUDIT_ACTION_LABELS[value] : value.replace(/_/g, ' ');
+  return isAuditAction(value) ? AUDIT_ACTION_LABELS[value] : value.replace(/_/g, ' ')
 }
 
-export interface AuditLog {
-  id: string;
-  module: AuditModule;
-  action: AuditAction;
-  /** `null` en acciones del sistema (p. ej. `RETENTION_SWEEP`) o de un usuario ya borrado. */
-  userId: string | null;
-  user?: {
-    id: string;
-    name: string;
-    email: string;
-  } | null;
-  entityId?: string;
-  entityType?: string;
-  oldValue?: Record<string, unknown>;
-  newValue?: Record<string, unknown>;
-  metadata?: {
-    ip?: string;
-    userAgent?: string;
-    endpoint?: string;
-    method?: string;
-    statusCode?: number;
-    duration?: number;
-  };
-  description?: string;
-  createdAt: string;
+/**
+ * Módulos con algún emisor hoy (verificado contra el backend). Es el respaldo si
+ * `GET /audit/catalog` no responde: `MEDIAMTX` nunca tendría filas. Igual a `EMITTED_AUDIT_MODULES` del backend.
+ */
+export const EMITTED_AUDIT_MODULES: ReadonlyArray<AuditModule> = [
+  AuditModule.AUTH,
+  AuditModule.USERS,
+  AuditModule.ROLES,
+  AuditModule.PERMISSIONS,
+  AuditModule.FAMILIES,
+  AuditModule.CAMERAS,
+  AuditModule.STREAMS,
+  AuditModule.VISITS,
+  AuditModule.VEHICLES,
+  AuditModule.DETECTIONS,
+  AuditModule.NOTIFICATIONS,
+  AuditModule.DIGITAL_CONCIERGE,
+  AuditModule.PRIVACY,
+  AuditModule.UNITS,
+  AuditModule.BIOMETRICS,
+]
+
+/**
+ * Acciones con algún emisor hoy (verificado contra el backend). Es el respaldo si `GET /audit/catalog`
+ * no responde: las otras 17 existen en el enum pero ninguna fila nueva las trae.
+ */
+export const EMITTED_AUDIT_ACTIONS: ReadonlyArray<AuditAction> = [
+  AuditAction.CREATE,
+  AuditAction.READ,
+  AuditAction.UPDATE,
+  AuditAction.DELETE,
+  AuditAction.LOGIN,
+  AuditAction.LOGOUT,
+  AuditAction.LOGIN_FAILED,
+  AuditAction.PASSWORD_CHANGE,
+  AuditAction.PASSWORD_RESET,
+  AuditAction.PERMISSION_GRANT,
+  AuditAction.CAMERA_REGISTER,
+  AuditAction.VISIT_QR_VALIDATE,
+  AuditAction.VISIT_CHECK_IN,
+  AuditAction.VISIT_CHECK_OUT,
+  AuditAction.DATA_EXPORT,
+  AuditAction.DATA_ERASURE,
+  AuditAction.RETENTION_SWEEP,
+  AuditAction.INVITATION_REQUEST,
+  AuditAction.INVITATION_APPROVE,
+  AuditAction.INVITATION_REJECT,
+  AuditAction.INVITATION_CANCEL,
+  AuditAction.INVITATION_EXPIRE,
+  AuditAction.ACTIVATION_RESEND,
+  AuditAction.CONSENT_GRANT,
+  AuditAction.CONSENT_REVOKE,
+  AuditAction.FACE_ENROLL,
+  AuditAction.FACE_DELETE,
+  AuditAction.FACE_ENROLL_REJECTED_BURST,
+  AuditAction.FACE_IDENTIFICATION_REVIEW,
+  AuditAction.EMAIL_CHANGE_REQUEST,
+  AuditAction.EMAIL_CHANGE_CONFIRM,
+  AuditAction.EMAIL_CHANGE_CANCEL,
+]
+
+/** Agrupaciones del listado (`GET /audit?kind=`). */
+export const AUDIT_KINDS = ['all', 'changes', 'gate', 'sessions', 'privacy'] as const
+export type AuditKind = (typeof AUDIT_KINDS)[number]
+
+export function isAuditKind(value: unknown): value is AuditKind {
+  return typeof value === 'string' && (AUDIT_KINDS as ReadonlyArray<string>).includes(value)
 }
 
-export interface AuditLogQuery {
-  module?: AuditModule;
-  action?: AuditAction;
-  userId?: string;
-  entityType?: string;
-  entityId?: string;
-  startDate?: string;
-  endDate?: string;
-  search?: string;
-  page?: number;
-  limit?: number;
+/** Quien hizo la acción: solo estos tres campos llegan del servidor. */
+export interface AuditActor {
+  id: string
+  name: string
+  email: string
 }
 
-export interface PaginatedAuditLogs {
-  data: AuditLog[];
-  total: number;
-  page: number;
-  limit: number;
-  totalPages: number;
+export interface AuditMetadata {
+  /** La IP llega ya enmascarada para quien no es super administrador: se muestra tal cual. */
+  ip?: string
+  userAgent?: string
+  requestId?: string
+  endpoint?: string
+  method?: string
+  statusCode?: number
+  duration?: number
 }
+
+export interface AuditLogRow {
+  id: string
+  organizationId: string | null
+  module: AuditModule
+  action: AuditAction
+  /** `null`: el sistema, el módulo del portón o un intento fallido. */
+  userId: string | null
+  user: AuditActor | null
+  /** Nombres de rol del actor; vacío si no hay actor. */
+  actorRoles: string[]
+  entityId: string | null
+  entityType: string | null
+  /** Texto legible de lo afectado ("Portón 1"); `null` en filas antiguas. Nunca lleva nombres de personas. */
+  entityLabel: string | null
+  oldValue: unknown
+  newValue: unknown
+  metadata: AuditMetadata | null
+  description: string | null
+  createdAt: string
+  /** Solo para el super administrador; `null` = fila sin condominio. */
+  organization?: { id: string; name: string } | null
+}
+
+export interface AuditPageMeta {
+  total: number
+  page: number
+  limit: number
+  totalPages: number
+}
+
+export interface AuditPage {
+  data: AuditLogRow[]
+  meta: AuditPageMeta
+}
+
+/** Filtros de `GET /audit`; `AuditStatsQuery` son los mismos sin paginación. */
+export interface AuditListQuery {
+  kind?: AuditKind
+  includeReads?: boolean
+  module?: string
+  action?: string
+  userId?: string
+  organizationId?: string
+  entityType?: string
+  entityId?: string
+  startDate?: string
+  endDate?: string
+  search?: string
+  page?: number
+  limit?: number
+}
+
+export type AuditStatsQuery = Omit<AuditListQuery, 'page' | 'limit'>
 
 export interface AuditStats {
-  totalLogs: number;
-  byAction: Record<string, number>;
-  byModule: Record<string, number>;
-  activeUsers: number;
+  totalLogs: number
+  people: number
+  manualOpenings: number
+  /** Solo el super administrador lo recibe; para el resto es `null` y no se muestra. */
+  failedLogins: number | null
+  moduleStats: Array<{ module: string; count: number }>
+  topUsers: Array<{ userId: string; name: string | null; email: string | null; count: number }>
+}
+
+export interface AuditPerson {
+  id: string
+  name: string
+}
+
+export interface AuditCatalog {
+  kinds: AuditKind[]
+  modules: Array<{ module: string; emitted: boolean }>
+  actions: Array<{ action: string; emitted: boolean }>
+  entityTypes: string[]
 }

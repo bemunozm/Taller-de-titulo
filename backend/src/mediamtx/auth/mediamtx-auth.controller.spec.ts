@@ -62,7 +62,7 @@ function findOneCamera(options: {
   return Promise.resolve(found ? { id: found.id } : null);
 }
 
-/** Cuerpo tal como lo manda MediaMTX v1.15.2 (verificado contra el binario). */
+/** Cuerpo tal como lo manda MediaMTX v1.22.1 (verificado contra el binario; incluye `userAgent`). */
 function mediamtxBody(
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
@@ -76,6 +76,7 @@ function mediamtxBody(
     protocol: 'webrtc',
     id: '9c32a201-1338-42f1-bca7-89d3cbda3fbe',
     query: '',
+    userAgent: '',
     ...overrides,
   };
 }
@@ -315,6 +316,9 @@ describe('isAllowedMediamtxCaller', () => {
     ['0:0:0:0:0:0:0:1', true],
     ['10.0.0.5', false],
     ['::ffff:10.0.0.5', false],
+    // IPv6 con zona: no es comparable; se niega sin lanzar.
+    ['fe80::1%eth0', false],
+    ['::1%lo', false],
   ])('socket %s -> %s', (remoteAddress, expected) => {
     expect(
       isAllowedMediamtxCaller(

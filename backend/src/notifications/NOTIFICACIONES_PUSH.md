@@ -1,5 +1,10 @@
 # Sistema de Notificaciones Push en Tiempo Real
 
+> **Rediseño de Notificaciones (catálogo, preferencias, avisos con la app
+> cerrada, avisos que piden respuesta): ver [`README.md`](./README.md).** Este
+> documento queda como referencia de la conexión por socket; sus ejemplos de
+> `create` y de tipos son históricos.
+
 > **Vigente desde Fase 4 · P6.R (D13) — reemplaza lo que este documento dice
 > sobre la conexión.** Ya no existen `register`, `join_room`/`leave_room`,
 > `broadcast`/`broadcastAlert` ni `isUserOnline`/`getOnlineUsers`.

@@ -1,162 +1,91 @@
 import api from '@/lib/axios'
-import { isAxiosError } from 'axios'
-import type { Unit, CreateUnitPayload, UpdateUnitFormData, UnitStats, CreateBulkUnitsPayload, BulkUnitsResult } from '@/types/index'
+import { toApiError } from '@/helpers/httpErrors'
+import type {
+  BulkUnitsResult,
+  CreateBulkUnitsPayload,
+  CreateUnitPayload,
+  ListUnitsParams,
+  Unit,
+  UnitDetail,
+  UnitPage,
+  UpdateUnitPayload,
+} from '@/types/index'
 
-// Obtener todas las unidades
-export async function getUnits(includeInactive = false) {
-    try {
-        const { data } = await api.get<Unit[]>('/units', {
-            params: { includeInactive },
-        })
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al obtener las unidades')
-    }
+/** Listado paginado en el servidor: búsqueda, estado y conteos (`GET /units`). */
+export async function listUnits(params: ListUnitsParams = {}): Promise<UnitPage> {
+  try {
+    const { data } = await api.get<UnitPage>('/units', { params })
+    return data
+  } catch (error) {
+    throw toApiError(error, 'No pudimos cargar las unidades.')
+  }
 }
 
-// Obtener una unidad por ID
-export async function getUnitById(id: string) {
-    try {
-        const { data } = await api.get<Unit>(`/units/${id}`)
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al obtener la unidad')
-    }
+/** Detalle con quién vive hoy y el historial de familias (`GET /units/:id`). */
+export async function getUnitById(id: string): Promise<UnitDetail> {
+  try {
+    const { data } = await api.get<UnitDetail>(`/units/${id}`)
+    return data
+  } catch (error) {
+    throw toApiError(error, 'No pudimos cargar la unidad.')
+  }
 }
 
-// Obtener unidad por identificador (ej: A-303)
-export async function getUnitByIdentifier(identifier: string) {
-    try {
-        const { data } = await api.get<Unit>(`/units/identifier/${identifier}`)
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al obtener la unidad')
-    }
+/** Unidades activas sin familia: las que se pueden asignar (`units.view-available`). */
+export async function getAvailableUnits(): Promise<Unit[]> {
+  try {
+    const { data } = await api.get<Unit[]>('/units/available')
+    return data
+  } catch (error) {
+    throw toApiError(error, 'No pudimos cargar las unidades disponibles.')
+  }
 }
 
-// Buscar unidades
-export async function searchUnits(term: string) {
-    try {
-        const { data } = await api.get<Unit[]>('/units/search', {
-            params: { term },
-        })
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al buscar unidades')
-    }
+/** Crea una unidad (super administrador: con `organizationId`). 409 si el identificador ya existe. */
+export async function createUnit(payload: CreateUnitPayload): Promise<Unit> {
+  try {
+    const { data } = await api.post<Unit>('/units', payload)
+    return data
+  } catch (error) {
+    throw toApiError(error, 'No pudimos crear la unidad.')
+  }
 }
 
-// Obtener unidades disponibles (sin familia activa)
-export async function getAvailableUnits() {
-    try {
-        const { data } = await api.get<Unit[]>('/units/available')
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al obtener unidades disponibles')
-    }
+/** Crea un rango de unidades; las que ya existían vuelven en `skipped`. */
+export async function createBulkUnits(payload: CreateBulkUnitsPayload): Promise<BulkUnitsResult> {
+  try {
+    const { data } = await api.post<BulkUnitsResult>('/units/bulk', payload)
+    return data
+  } catch (error) {
+    throw toApiError(error, 'No pudimos crear las unidades.')
+  }
 }
 
-// Obtener unidades por bloque
-export async function getUnitsByBlock(block: string) {
-    try {
-        const { data } = await api.get<Unit[]>(`/units/block/${block}`)
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al obtener unidades del bloque')
-    }
+/** Edita, desactiva (`active: false`) o activa una unidad. Desactivar una ocupada responde 409. */
+export async function updateUnit({ id, formData }: { id: string; formData: UpdateUnitPayload }): Promise<Unit> {
+  try {
+    const { data } = await api.patch<Unit>(`/units/${id}`, formData)
+    return data
+  } catch (error) {
+    throw toApiError(error, 'No pudimos guardar la unidad.')
+  }
 }
 
-// Obtener unidades por piso
-export async function getUnitsByFloor(floor: number) {
-    try {
-        const { data } = await api.get<Unit[]>(`/units/floor/${floor}`)
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al obtener unidades del piso')
-    }
+/** Borrado lógico: la unidad pasa a "Eliminadas" y se puede restaurar. 409 si vive una familia. */
+export async function deleteUnit(id: string): Promise<void> {
+  try {
+    await api.delete(`/units/${id}`)
+  } catch (error) {
+    throw toApiError(error, 'No pudimos eliminar la unidad.')
+  }
 }
 
-// Obtener estadísticas de unidades
-export async function getUnitStats() {
-    try {
-        const { data } = await api.get<UnitStats>('/units/stats')
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al obtener estadísticas')
-    }
-}
-
-// Crear una nueva unidad (super-admin: con `organizationId`)
-export async function createUnit(formData: CreateUnitPayload) {
-    try {
-        const { data } = await api.post<Unit>('/units', formData)
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al crear la unidad')
-    }
-}
-
-// Crear múltiples unidades en rango (super-admin: con `organizationId`)
-export async function createBulkUnits(formData: CreateBulkUnitsPayload) {
-    try {
-        const { data } = await api.post<BulkUnitsResult>('/units/bulk', formData)
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al crear las unidades')
-    }
-}
-
-// Actualizar una unidad
-export async function updateUnit({ id, formData }: { id: string; formData: UpdateUnitFormData }) {
-    try {
-        const { data } = await api.patch<Unit>(`/units/${id}`, formData)
-        return data
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al actualizar la unidad')
-    }
-}
-
-// Eliminar (desactivar) una unidad
-export async function deleteUnit(id: string) {
-    try {
-        await api.delete(`/units/${id}`)
-    } catch (error) {
-        if (isAxiosError(error) && error.response) {
-            throw new Error(error.response.data.message)
-        }
-        throw new Error('Error al eliminar la unidad')
-    }
+/** Vuelve a una unidad eliminada, sin familia. */
+export async function restoreUnit(id: string): Promise<Unit> {
+  try {
+    const { data } = await api.post<Unit>(`/units/${id}/restore`)
+    return data
+  } catch (error) {
+    throw toApiError(error, 'No pudimos restaurar la unidad.')
+  }
 }

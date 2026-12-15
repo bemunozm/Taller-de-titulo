@@ -12,10 +12,28 @@ inyectar (`model=`), asi que la logica (reproyeccion, trayectorias, TTL) se
 prueba con un doble. Si el modelo no carga, el tracker queda `available=False`,
 `update()` devuelve [] y la direccion cae a `width`/`none`: nunca tumba al worker.
 
+Runtime: el modelo es un `RuntimeModel` (`lpr/detector/runtime.py`; NCNN o torch). Cambiar
+de backend o de forma crea otra instancia de ultralytics y con ella un ByteTrack nuevo
+(ids crudos desde 1): `update()` lo detecta por `generation` y descarta sus ids de forma
+EXPLICITA, como `reset()`. Las mejoras torch -> NCNN solo se aplican sin vehiculos vivos.
+
 Ids canonicos: ByteTrack puede abrir un id NUEVO para el mismo vehiculo (oclusion,
 confianza baja de noche). `update()` reenlaza: si nace un id crudo cerca de uno
 perdido hace poco (`relink_seconds`), hereda su id CANONICO y la trayectoria sigue.
 Todo lo de afuera (asociacion de patentes, trayectorias, voto) usa ids canonicos.
+
+Hilos (pipeline de dos etapas, `LPR_PIPELINE_STAGES=2`): el hilo de la etapa V es el UNICO que
+llama a `update`/`sync_line`/`reconfigure`/`reset`; la etapa P (otro hilo) solo llama a
+`mark_consumed`. Todo el estado compartido (`_tracks`, `_canon`, `_owner`, `_consumed`) se toca bajo
+`_state_lock` (reentrante); la inferencia (`model.track`, lo caro) corre FUERA del lock, asi que
+`mark_consumed` nunca espera a la red. Reenlace de ids: un vehiculo nuevo solo puede heredar un canonico NO consumido, y `mark_consumed` de
+P llega despues de que V ya proceso el cuadro siguiente. Para que otro auto en la misma posicion no herede
+el id ya emitido (y no abra), `_canonicalize` llama a `relink_barrier` antes de buscar candidatos: V espera
+(con plazo, sin el lock) a que P termine los cuadros anteriores. Solo ocurre cuando hay un id nuevo Y un
+vehiculo perdido reenlazable, es decir, rara vez. Ventana residual: si P no termina dentro del plazo del
+worker, el reenlace sigue como antes (un cuadro de retraso).
+Quien necesite trayectorias en otro hilo debe pedirlas con
+`paths_snapshot()` (copias): `paths()` devuelve las listas vivas, que V sigue escribiendo.
 """
 import hashlib
 import logging
@@ -23,10 +41,13 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from lpr.detector.runtime import ModelUnavailable
+from lpr.settings import settings
 from lpr.utils.direction import DirectionLine, PathPoint
 
 Box = Tuple[float, float, float, float]
@@ -39,6 +60,9 @@ MAX_PATH_POINTS = 400
 # Segundos sin ver un track tras los cuales se olvida su trayectoria.
 DEFAULT_TTL_SECONDS = 10.0
 _LOCAL_MODEL = Path(__file__).resolve().parents[1] / 'yolo11n.pt'
+# La zona de deteccion la mueve el usuario y el recorte cambia de forma: las formas NCNN
+# del tracker se redondean a multiplos de 64 para acotar los exports (ver `shape_for`).
+TRACKER_SHAPE_MULTIPLE = 64
 # Configuracion propia de ByteTrack (umbrales explicitos) y su fallback de ultralytics.
 _TRACKER_TEMPLATE = Path(__file__).resolve().with_name('bytetrack_vigilia.yaml')
 FALLBACK_TRACKER = 'bytetrack.yaml'
@@ -60,11 +84,18 @@ def default_model_ref() -> str:
     return str(_LOCAL_MODEL)
 
 
-def _load_ultralytics_model(model_ref: str) -> Any:
+def _load_ultralytics_model(model_ref: str, *, multiple: int = TRACKER_SHAPE_MULTIPLE,
+                            stateful: bool = True, threads: Optional[int] = None) -> Any:
+    """Modelo de vehiculos: un `RuntimeModel` (NCNN o torch segun `LPR_RUNTIME`) sobre el
+    archivo local; un nombre sin archivo lo resuelve ultralytics como siempre (solo torch)."""
     # ultralytics auto-instala paquetes con pip en runtime salvo que se lo
     # impida; `lapx` ya esta declarado en requirements. Debe fijarse ANTES de
     # importarlo (lo lee al importar); `setdefault` respeta lo que defina el operador.
     os.environ.setdefault('YOLO_AUTOINSTALL', 'False')
+    if Path(model_ref).is_file():
+        from lpr.detector.runtime import open_model
+        return open_model(model_ref, multiple=multiple, stateful=stateful,
+                          threads=int(threads or settings.LPR_INFERENCE_THREADS))
     from ultralytics import YOLO  # perezoso: CI y tests no lo tienen
     return YOLO(model_ref)
 
@@ -179,10 +210,20 @@ class VehicleTracker:
         self._canon: Dict[int, int] = {}
         self._owner: Dict[int, int] = {}      # canonico -> id crudo que lo tiene hoy
         self._consumed: set = set()           # canonicos cuyo vehiculo ya emitio: no se heredan
+        self._state_lock = threading.RLock()  # ver "Hilos" arriba
+        # Pipeline de dos etapas: callable(sin argumentos) que bloquea (con plazo) hasta que la etapa P
+        # termine los cuadros ANTERIORES, para que sus `mark_consumed` esten registrados. `_canonicalize` lo
+        # llama justo antes de reenlazar ids (suelta `_state_lock` mientras espera). None = sin espera.
+        self.relink_barrier: Optional[Callable[[], Any]] = None
         self._counter = 0
         self._line_key: Optional[DirectionLine] = None
         self._model: Any = model
+        self._generation: Optional[int] = None  # `RuntimeModel.generation` visto en el ultimo cuadro
         self.available = model is not None
+        # Todas las cajas de vehiculo del ultimo `update` (cuadro completo), con o sin id de
+        # seguimiento: ByteTrack solo confirma ids para algunas; la busqueda de patentes por
+        # vehiculo (`LPR_PLATE_SEARCH`) las quiere todas. No altera el seguimiento.
+        self.last_boxes: List[Box] = []
         if model is None:
             ref = model_ref or default_model_ref()
             # Pesos SOLO desde un archivo local: pasarle a ultralytics un nombre que
@@ -200,6 +241,8 @@ class VehicleTracker:
                 # Degradacion segura: sin vehiculos las direcciones caen a width/none.
                 logging.exception('No se pudo cargar el modelo de vehiculos (%s): la direccion por '
                                   'linea queda desactivada en este worker', Path(ref).name)
+        if hasattr(self._model, 'set_switch_guard'):
+            self._model.set_switch_guard(self._no_live_tracks)
 
     # ------------------------------------------------------------------
     def tracker_config(self) -> str:
@@ -220,7 +263,9 @@ class VehicleTracker:
         completo). Devuelve `[(track_id, (x1, y1, x2, y2))]` en coordenadas del
         CUADRO COMPLETO, con ids CANONICOS, y agrega el punto a la trayectoria."""
         t = self._clock() if now is None else float(now)
-        self._expire(t)
+        with self._state_lock:
+            self._expire(t)
+        self.last_boxes = []
         if not self.available:
             return []
         kwargs: Dict[str, Any] = dict(classes=self.classes, persist=True, tracker=self.tracker_config(),
@@ -229,17 +274,32 @@ class VehicleTracker:
             kwargs['device'] = self.device
         try:
             results = self._model.track(image, **kwargs)
+        except ModelUnavailable:
+            # El runtime ya registro el error UNA vez: degradacion visible, no una traza por cuadro.
+            self.available = False
+            return []
         except Exception:
             # Un fallo puntual (OOM, frame raro) no tumba el worker: se pierde ese cuadro.
             logging.exception('Fallo el seguimiento de vehiculos en este cuadro')
             return []
+        with self._state_lock:  # la inferencia ya termino: de aqui en adelante solo se actualiza el estado
+            return self._ingest(results, offset, t)
+
+    def _ingest(self, results: Any, offset: Offset, t: float) -> List[Tuple[int, Box]]:
+        """Resultados de `model.track` -> ids canonicos, trayectorias y `last_boxes` (bajo `_state_lock`)."""
+        self._sync_generation()
         detections: List[Tuple[int, Box, Optional[int]]] = []
         if not results or getattr(results[0], 'boxes', None) is None:
             return []
         ox, oy = offset
         for box in results[0].boxes:
             if getattr(box, 'id', None) is None:
-                continue  # ByteTrack aun no confirma este objeto
+                try:  # sin id (ByteTrack aun no lo confirma): no se sigue, pero es un vehiculo
+                    ux1, uy1, ux2, uy2 = (float(v) for v in box.xyxy[0].tolist())
+                    self.last_boxes.append((ux1 + ox, uy1 + oy, ux2 + ox, uy2 + oy))
+                except Exception:
+                    logging.debug('Caja de vehiculo sin id ilegible', exc_info=True)
+                continue
             raw_id = int(box.id.item())
             x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
             cls = getattr(box, 'cls', None)
@@ -248,6 +308,7 @@ class VehicleTracker:
             except (TypeError, ValueError):
                 cls_id = None
             detections.append((raw_id, (x1 + ox, y1 + oy, x2 + ox, y2 + oy), cls_id))
+            self.last_boxes.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy))
         found: List[Tuple[int, Box]] = []
         for canonical, raw_id, frame_box, cls_id in self._canonicalize(detections, t):
             track = self._tracks.get(canonical)
@@ -268,6 +329,25 @@ class VehicleTracker:
             found.append((canonical, frame_box))
         return found
 
+    def _no_live_tracks(self) -> bool:
+        """Punto seguro para mejorar de torch a NCNN: no hay vehiculos seguidos vivos
+        (expiraron por el TTL), asi que perder el estado de ByteTrack no cuesta nada."""
+        with self._state_lock:
+            return not self._tracks
+
+    def _sync_generation(self) -> None:
+        """Si el modelo cambio de instancia (backend o forma), el ByteTrack nuevo reparte
+        ids crudos desde 1: mapearlos con `_canon` mezclaria vehiculos distintos. Se olvida
+        todo, igual que `reset()` (el contador canonico sigue: nunca se repite un id)."""
+        generation = getattr(self._model, 'generation', None)
+        if not isinstance(generation, int) or generation == self._generation:
+            return
+        if self._generation is not None:
+            logging.info('El modelo de vehiculos cambio de backend/forma (%s): se reinicia el seguimiento',
+                         getattr(self._model, 'describe', lambda: '?')())
+            self._clear_state()
+        self._generation = generation
+
     def _mint(self) -> int:
         """Id canonico fresco: contador monotonico, unico durante toda la vida del tracker."""
         self._counter += 1
@@ -276,8 +356,9 @@ class VehicleTracker:
     def mark_consumed(self, canonical: int) -> None:
         """El vehiculo ya emitio su patente: si se pierde, un id nuevo NO puede heredarlo
         (el auto que aparezca donde se fue ese no es el mismo, y en modo acceso no abriria)."""
-        if canonical in self._tracks:
-            self._consumed.add(canonical)
+        with self._state_lock:  # la etapa P lo llama mientras V actualiza: sin lock un `_expire` intercalado dejaria el id
+            if canonical in self._tracks:
+                self._consumed.add(canonical)
 
     def _canonicalize(self, detections: Sequence[Tuple[int, Box, Optional[int]]],
                       t: float) -> List[Tuple[int, int, Box, Optional[int]]]:
@@ -320,6 +401,7 @@ class VehicleTracker:
         pending = [d for d in detections if d[0] not in assigned]
         pairs: List[Tuple[float, int, int]] = []
         if self.relink_seconds > 0:
+            self._await_pending_consumed(pending, taken, t)
             lo, hi = RELINK_AREA_RATIO
             for raw_id, box, cls_id in pending:
                 area = _area(box)
@@ -357,36 +439,67 @@ class VehicleTracker:
             out.append((canonical, raw_id, box, cls_id))
         return out
 
+    def _await_pending_consumed(self, pending: Sequence[Any], taken: set, t: float) -> None:
+        """Si hay un id nuevo y algun vehiculo perdido reenlazable, espera la barrera (ver `relink_barrier`).
+        Se llama con `_state_lock` tomado UNA vez por este hilo: se suelta durante la espera para que
+        `mark_consumed` de la etapa P pueda registrar, y se retoma (V es el unico que escribe el estado)."""
+        barrier = self.relink_barrier
+        if barrier is None or not pending:
+            return
+        if not any(c not in taken and c not in self._consumed and t - lost.last_seen <= self.relink_seconds
+                   for c, lost in self._tracks.items()):
+            return
+        self._state_lock.release()
+        try:
+            barrier()
+        except Exception:
+            logging.exception('Fallo la espera previa al reenlace de vehiculos')
+        finally:
+            self._state_lock.acquire()
+
     def current(self, now: float) -> List[Tuple[int, Box]]:
         """Vehiculos vistos en el cuadro `now` (el ultimo `update`): `[(id canonico, caja)]`."""
-        return [(tid, tr.box) for tid, tr in self._tracks.items() if tr.last_seen == now]
+        with self._state_lock:
+            return [(tid, tr.box) for tid, tr in self._tracks.items() if tr.last_seen == now]
 
     def path(self, track_id: int) -> Sequence[PathPoint]:
-        track = self._tracks.get(track_id)
-        return track.points if track else ()
+        with self._state_lock:
+            track = self._tracks.get(track_id)
+            return track.points if track else ()
 
     def paths(self) -> Dict[int, Sequence[PathPoint]]:
         """Trayectorias por id canonico de los vehiculos VIVOS (no expirados por el TTL):
-        sus llaves son el conjunto "vivo" que usa el `PlateTracker`."""
-        return {tid: tr.points for tid, tr in self._tracks.items()}
+        sus llaves son el conjunto "vivo" que usa el `PlateTracker`. Las listas son las VIVAS
+        (el hilo de `update` las sigue escribiendo): otro hilo debe usar `paths_snapshot()`."""
+        with self._state_lock:
+            return {tid: tr.points for tid, tr in self._tracks.items()}
+
+    def paths_snapshot(self) -> Dict[int, List[PathPoint]]:
+        """Como `paths()` pero con COPIAS de las trayectorias: seguras de leer desde otro hilo
+        (la etapa P las consume mientras la etapa V ya procesa el cuadro siguiente)."""
+        with self._state_lock:
+            return {tid: list(tr.points) for tid, tr in self._tracks.items()}
 
     def raw_ids(self) -> Dict[int, Tuple[int, ...]]:
         """Ids crudos de ByteTrack por id canonico (telemetria)."""
-        return {tid: tuple(tr.raw_ids) for tid, tr in self._tracks.items()}
+        with self._state_lock:
+            return {tid: tuple(tr.raw_ids) for tid, tr in self._tracks.items()}
 
     def sync_line(self, line: Optional[DirectionLine]) -> None:
         """Si la linea de direccion cambia, las trayectorias acumuladas dejan de
         ser comparables con la linea nueva: se descartan (los ids de ByteTrack
         siguen; solo se reinicia el historial de puntos)."""
-        if line != self._line_key:
-            if self._line_key is not None or line is not None:
-                for track in self._tracks.values():
-                    track.points.clear()
-            self._line_key = line
+        with self._state_lock:
+            if line != self._line_key:
+                if self._line_key is not None or line is not None:
+                    for track in self._tracks.values():
+                        track.points.clear()
+                self._line_key = line
 
     def reset(self) -> None:
         """Olvida trayectorias y el estado interno de ByteTrack (otro clip/stream)."""
-        self._clear_state()
+        with self._state_lock:
+            self._clear_state()
         predictor = getattr(self._model, 'predictor', None)
         for tracker in getattr(predictor, 'trackers', None) or []:
             try:
@@ -415,7 +528,8 @@ class VehicleTracker:
         if self.track_buffer == old_buffer:
             return False
         self._tracker_ref = None
-        self._clear_state()
+        with self._state_lock:
+            self._clear_state()
         predictor = getattr(self._model, 'predictor', None)
         # En sitio y sin tocar los callbacks: borrar `predictor.trackers` haria que
         # `Model.track` registre otro par de callbacks y ByteTrack avanzaria 2 veces por

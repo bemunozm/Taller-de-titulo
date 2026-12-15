@@ -143,8 +143,11 @@ def test_frame_size_change_midstream_does_not_crash_and_zones_follow_the_new_siz
 # ----------------------------------------------------------------------------
 class FakeSubtractor:
     def apply(self, frame):
+        # Bloque de 30 px en (450, 450) de un cuadro de 1000 px, escalado al ancho real: la
+        # compuerta reduce los cuadros de mas de 640 px antes de pasarselos.
+        scale = frame.shape[1] / 1000.0
         mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-        mask[450:480, 450:480] = 255
+        mask[int(450 * scale):int(480 * scale), int(450 * scale):int(480 * scale)] = 255
         return mask
 
 

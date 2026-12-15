@@ -7,6 +7,8 @@ import { PERMISSIONS_KEY } from './decorators/permissions.decorator';
 import { User } from '../users/entities/user.entity';
 import { AuthService } from './auth.service';
 import { DataExportService } from '../privacy/data-export.service';
+import { MailService } from '../mail/mail.service';
+import { EmailChangeService } from './email-change.service';
 import { AuthGuard } from './auth.guard';
 import { AuthorizationGuard } from './guards/authorization.guard';
 import { VigiliaThrottlerGuard } from '../common/rate-limit/vigilia-throttler.guard';
@@ -34,6 +36,7 @@ describe('AuthController', () => {
   const updateCurrentUserPassword = jest.fn();
   const checkPassword = jest.fn();
   const revokeServiceApiKey = jest.fn();
+  const createServiceApiKey = jest.fn();
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -51,10 +54,18 @@ describe('AuthController', () => {
             updateCurrentUserPassword,
             checkPassword,
             revokeServiceApiKey,
+            createServiceApiKey,
           },
         },
         // Fase 4 · P7.R: `GET /auth/me/data-export` (privacy/data-export.http.spec.ts).
         { provide: DataExportService, useValue: { exportForUser: jest.fn() } },
+        // Avisos de seguridad por correo (mail/mail.service.spec.ts los prueba).
+        {
+          provide: MailService,
+          useValue: { dataExported: jest.fn(), passwordChanged: jest.fn() },
+        },
+        // Cambio del correo propio (email-change.http.spec.ts lo prueba).
+        { provide: EmailChangeService, useValue: {} },
       ],
     })
       .overrideGuard(AuthGuard)
@@ -72,7 +83,7 @@ describe('AuthController', () => {
   });
 
   /** Request de una sesión de better-auth (cookie) con un header de IP falso. */
-  function sessionRequest(): Request {
+  function sessionRequest(): Request & { user: User } {
     return {
       headers: {
         cookie: 'better-auth.session_token=abc',
@@ -80,7 +91,7 @@ describe('AuthController', () => {
       },
       ip: '10.0.0.7',
       user: { id: '1' },
-    } as unknown as Request;
+    } as unknown as Request & { user: User };
   }
 
   it('should be defined', () => {
@@ -226,11 +237,10 @@ describe('AuthController', () => {
         controller.updateCurrentUserPassword(sessionRequest(), res, dto),
       ).resolves.toBe('El password se modificó correctamente');
 
-      const [calledDto, headers] = updateCurrentUserPassword.mock.calls[0] as [
-        UpdateCurrentUserPasswordDto,
-        Headers,
-      ];
+      const [calledDto, headers, calledUserId] = updateCurrentUserPassword.mock
+        .calls[0] as [UpdateCurrentUserPasswordDto, Headers, string];
       expect(calledDto).toBe(dto);
+      expect(calledUserId).toBe('1');
       expect(headers.get('cookie')).toBe('better-auth.session_token=abc');
       expect(append).toHaveBeenCalledWith('Set-Cookie', [
         'better-auth.session_token=nuevo; Path=/; HttpOnly',
@@ -272,11 +282,34 @@ describe('AuthController', () => {
         expect.objectContaining({
           module: AuditModule.AUTH,
           action: AuditAction.PASSWORD_CHANGE,
-          captureRequest: false,
           captureResponse: false,
         }),
       );
     });
+  });
+
+  describe('createServiceApiKey: auditoría de emisión', () => {
+    const admin = { id: 'root-1', roles: [] } as unknown as User;
+
+    it.each([true, false])(
+      'deja en la auditoría de emisión si la llave incluye la galería de rostros (%s) sin tocar la respuesta',
+      async (faceGallery) => {
+        const created = { id: 'key-1', key: 'plain', faceGallery };
+        createServiceApiKey.mockResolvedValue(created);
+        const req: { user: User; auditNewValue?: unknown } = { user: admin };
+
+        const result = await controller.createServiceApiKey(
+          req as unknown as Parameters<
+            AuthController['createServiceApiKey']
+          >[0],
+          { name: 'LPR', faceGallery },
+        );
+
+        expect(result).toBe(created);
+        expect(req.auditNewValue).toEqual({ faceGallery });
+        expect(JSON.stringify(req.auditNewValue)).not.toContain('plain');
+      },
+    );
   });
 
   describe('revokeServiceApiKey', () => {

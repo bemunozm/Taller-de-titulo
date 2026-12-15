@@ -19,6 +19,11 @@ import {
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import { Auditable } from '../audit/decorators/auditable.decorator';
+import {
+  captureOldValue,
+  type AuditCaptureRequest,
+} from '../audit/audit-capture';
+import { hubChangesAuditSnapshot } from '../audit/audit-snapshots';
 import { AuditAction, AuditModule } from '../audit/entities/audit-log.entity';
 import { AuthGuard } from '../auth/auth.guard';
 import { BrowserSessionGuard } from '../common/http/browser-session.guard';
@@ -41,7 +46,7 @@ import { HubsService } from './hub.service';
  * `/units/ai-enabled`) ni con el handshake WS de `HubGateway`.
  */
 /** Lo que `HubController.pushConfig` deja para `AuditInterceptor`. */
-interface HubAuditRequest {
+interface HubAuditRequest extends AuditCaptureRequest {
   auditNewValue?: unknown;
 }
 
@@ -122,6 +127,7 @@ export class HubController {
     action: AuditAction.UPDATE,
     entityType: 'Hub',
     description: 'Actualización de un hub',
+    captureOldValue: true,
   })
   @ApiOperation({ summary: 'Actualizar un hub (super-admin)' })
   @ApiResponse({ status: 200, description: 'Hub actualizado' })
@@ -131,6 +137,16 @@ export class HubController {
     @Body() dto: UpdateHubDto,
     @Req() req: HubAuditRequest,
   ) {
+    // Valor actual de SOLO los campos que este cambio envía: es el `oldValue`
+    // con la misma forma que `{ hubId, changes }` del `newValue`.
+    const sentKeys = Object.entries(dto)
+      .filter(([, value]) => value !== undefined)
+      .map(([key]) => key);
+    await captureOldValue(
+      req,
+      () => this.hubsService.findByHubId(hubId),
+      hubChangesAuditSnapshot(sentKeys),
+    );
     const updated = await this.hubsService.update(hubId, dto);
     // Reversible (no se bloquea), pero queda auditado: desactivar o cambiar
     // el tipo/accessType deja a un módulo sin servicio. Solo los campos

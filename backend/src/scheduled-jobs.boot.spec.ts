@@ -50,6 +50,11 @@ const EXPECTED_CRON_JOBS = [
   'expiration.abandoned-concierge-sessions',
   'expiration.expiring-soon-visits',
   'privacy-retention',
+  'push-devices.inactive',
+  'monitor.plate-readers',
+  'monitor.gate-modules',
+  'monitor.system-errors',
+  'household-invitations.expire',
 ].sort();
 
 function secret(): string {

@@ -10,6 +10,9 @@ import {
   LOG_LEVEL_VALUES,
   normalizeIp,
   parseBooleanFlag,
+  parseGateSafetyMaxHoldMs,
+  parseGateSafetyOnNoSignal,
+  parseGateSafetyStaleMs,
   parseLprPassageFuzzySeconds,
   parseLprPassageOrphanSeconds,
   parseLprPassageReverseMinSeconds,
@@ -34,10 +37,21 @@ import { LOG_LEVEL_THRESHOLDS } from '../common/logging/log-levels';
 const validKey = Buffer.alloc(32, 7).toString('base64');
 const STRONG_WORKER_SECRET = 'Wm7Qz2Lp9Xv4Rt8Ks1Nc6Hd3Jf5Gb0YaUe';
 
+const R2_ENV = {
+  R2_ENDPOINT: 'https://0123456789abcdef.r2.cloudflarestorage.com',
+  R2_BUCKET: 'vigilia-media',
+  R2_ACCESS_KEY_ID: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+  R2_SECRET_ACCESS_KEY: 'k9Zq3Lw7Xp2Rt6Yb1Nc5Hd8Jf4Gs0AeUi7Vm3Qx',
+};
+
+/** R2 es obligatoria en producción y con URLs https: el env válido la trae. */
 function validEnv(
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
   return {
+    ...R2_ENV,
+    // Remitente: obligatorio en producción.
+    MAIL_FROM: 'Vigilia <no-reply@vigilia.test>',
     DB_HOST: 'localhost',
     DB_PORT: '5455',
     DB_USER: 'vigilia',
@@ -770,6 +784,10 @@ describe('Retención (Fase 4 · P7.R)', () => {
       RETENTION_AUDIT_DAYS: 365,
       RETENTION_SYSTEM_LOGS_DAYS: 30,
       RETENTION_DISABLED_USERS_DAYS: 30,
+      RETENTION_INVITATIONS_CLOSED_DAYS: 90,
+      RETENTION_INVITATIONS_APPROVED_DAYS: 30,
+      RETENTION_BIOMETRICS_INACTIVE_DAYS: 365,
+      RETENTION_BIOMETRIC_EVIDENCE_DAYS: 365,
     });
   });
 
@@ -790,7 +808,12 @@ describe('Retención (Fase 4 · P7.R)', () => {
     }
   });
 
-  it.each(NAMES)(
+  // La evidencia biométrica admite 0 (= se anula al revocar): el único plazo con mínimo 0.
+  const MIN_ZERO: readonly RetentionPeriodName[] = [
+    'RETENTION_BIOMETRIC_EVIDENCE_DAYS',
+  ];
+
+  it.each(NAMES.filter((name) => !MIN_ZERO.includes(name)))(
     '%s rechaza 0, negativos, decimales, texto y más que el máximo',
     (name) => {
       const { maxDays } = RETENTION_PERIODS[name];
@@ -810,6 +833,26 @@ describe('Retención (Fase 4 · P7.R)', () => {
       }
     },
   );
+
+  it('RETENTION_BIOMETRIC_EVIDENCE_DAYS: acepta 0 (se anula al revocar), default 365, máximo 1825; rechaza negativos, decimales y texto', () => {
+    const name = 'RETENTION_BIOMETRIC_EVIDENCE_DAYS';
+    for (const value of ['0', '1', '365', ' 1825 ']) {
+      expect(() => validateEnv(validEnv({ [name]: value }))).not.toThrow();
+    }
+    for (const value of ['-1', '1.5', 'abc', '1826']) {
+      expect(() => validateEnv(validEnv({ [name]: value }))).toThrow(
+        new RegExp(`${name}: debe ser un entero de días entre 0 y 1825`),
+      );
+    }
+    expect(parseRetentionDays(name, undefined)).toBe(365);
+    expect(parseRetentionDays(name, '  ')).toBe(365);
+    expect(parseRetentionDays(name, '0')).toBe(0);
+    expect(() => parseRetentionDays(name, '-1')).toThrow(new RegExp(name));
+    // Los demás plazos siguen sin aceptar 0.
+    expect(() => parseRetentionDays('RETENTION_IMAGES_DAYS', '0')).toThrow(
+      /entre 1 y 365/,
+    );
+  });
 
   it('los máximos son razonables (imágenes y logs hasta 1 año, auditoría hasta 10)', () => {
     expect(RETENTION_PERIODS.RETENTION_IMAGES_DAYS.maxDays).toBe(365);
@@ -904,6 +947,54 @@ describe('LOG_LEVEL (Fase 4 · P7)', () => {
       );
     },
   );
+});
+
+describe('GATE_SAFETY_* (interlock del portón)', () => {
+  it.each([
+    [
+      'GATE_SAFETY_STALE_MS',
+      ['1000', '5000', ' 60000 ', '', '  '],
+      ['999', '60001', '0', '-1', '1.5', '5s'],
+    ],
+    [
+      'GATE_SAFETY_MAX_HOLD_MS',
+      ['1000', '30000', '300000', ''],
+      ['999', '300001', 'x', '30 s'],
+    ],
+    [
+      'GATE_SAFETY_ON_NO_SIGNAL',
+      ['block', 'open', ''],
+      ['BLOCK', 'allow', 'true'],
+    ],
+  ])(
+    '%s: acepta lo válido y rechaza lo demás nombrando la variable',
+    (name, good, bad) => {
+      for (const value of good) {
+        expect(() => validateEnv(validEnv({ [name]: value }))).not.toThrow();
+      }
+      for (const value of bad) {
+        expect(() => validateEnv(validEnv({ [name]: value }))).toThrow(
+          new RegExp(name),
+        );
+      }
+    },
+  );
+
+  it('los parsers aplican los defaults y fallan ante un valor inválido', () => {
+    expect(parseGateSafetyStaleMs(undefined)).toBe(5000);
+    expect(parseGateSafetyStaleMs(' 2500 ')).toBe(2500);
+    expect(parseGateSafetyMaxHoldMs('')).toBe(30000);
+    expect(parseGateSafetyMaxHoldMs('45000')).toBe(45000);
+    expect(parseGateSafetyOnNoSignal(undefined)).toBe('block');
+    expect(parseGateSafetyOnNoSignal('open')).toBe('open');
+    expect(() => parseGateSafetyStaleMs('10')).toThrow(/GATE_SAFETY_STALE_MS/);
+    expect(() => parseGateSafetyMaxHoldMs('999999')).toThrow(
+      /GATE_SAFETY_MAX_HOLD_MS/,
+    );
+    expect(() => parseGateSafetyOnNoSignal('maybe')).toThrow(
+      /GATE_SAFETY_ON_NO_SIGNAL/,
+    );
+  });
 });
 
 describe('VISIT_ACTIVE_GRACE_HOURS (Fase 4 · P7, QA A1)', () => {
@@ -1104,6 +1195,595 @@ describe('HUB_FIRMWARE_PUBLIC_KEYS en producción (S4)', () => {
     expect(() =>
       validateEnv(validEnv({ HUB_FIRMWARE_DIR: '/fw' })),
     ).not.toThrow();
+  });
+});
+
+describe('Cloudflare R2 (contracts/media-storage.json -> config)', () => {
+  const prodWithout = (...names: string[]) => {
+    const env = validEnv({ NODE_ENV: 'production' });
+    names.forEach((name) => delete env[name]);
+    return env;
+  };
+
+  it('en producción, sin ninguna R2_* el backend no arranca y nombra las cuatro', () => {
+    expect(() => validateEnv(prodWithout(...Object.keys(R2_ENV)))).toThrow(
+      /R2_ENDPOINT[\s\S]*R2_BUCKET[\s\S]*R2_ACCESS_KEY_ID[\s\S]*R2_SECRET_ACCESS_KEY/,
+    );
+  });
+
+  it.each(Object.keys(R2_ENV))('todas o ninguna: falta solo %s', (name) => {
+    expect(() => validateEnv(prodWithout(name))).toThrow(
+      new RegExp(`${name}: es obligatoria`),
+    );
+    const dev = validEnv({ ...R2_ENV });
+    delete dev[name];
+    expect(() => validateEnv(dev)).toThrow(
+      new RegExp(`${name}: es obligatoria`),
+    );
+  });
+
+  const localOnly = (overrides: Record<string, unknown> = {}) => {
+    const env = validEnv({
+      FRONTEND_URL: 'http://localhost:5173',
+      BETTER_AUTH_URL: 'http://localhost:3000',
+      ...overrides,
+    });
+    Object.keys(R2_ENV).forEach((name) => delete env[name]);
+    return env;
+  };
+
+  it('fuera de producción y con URLs http, sin ninguna R2_* es válido (almacenamiento local)', () => {
+    expect(() => validateEnv(localOnly())).not.toThrow();
+    expect(() =>
+      validateEnv(localOnly({ NODE_ENV: 'development' })),
+    ).not.toThrow();
+  });
+
+  it('sin NODE_ENV=production pero con FRONTEND_URL o BETTER_AUTH_URL https, sin R2_* no arranca (parece un servidor real)', () => {
+    expect(() =>
+      validateEnv(localOnly({ FRONTEND_URL: 'https://app.vigilia.test' })),
+    ).toThrow(/R2_ENDPOINT: es obligatoria/);
+    expect(() =>
+      validateEnv(localOnly({ BETTER_AUTH_URL: 'https://api.vigilia.test' })),
+    ).toThrow(/R2_BUCKET: es obligatoria/);
+  });
+
+  it('con las cuatro es válido, también en producción', () => {
+    expect(() => validateEnv(validEnv({ ...R2_ENV }))).not.toThrow();
+    expect(() =>
+      validateEnv(validEnv({ NODE_ENV: 'production' })),
+    ).not.toThrow();
+  });
+
+  it('en producción el endpoint debe ser https', () => {
+    expect(() =>
+      validateEnv(
+        validEnv({ NODE_ENV: 'production', R2_ENDPOINT: 'http://r2.interno' }),
+      ),
+    ).toThrow(/R2_ENDPOINT: debe ser https:\/\/ en producción/);
+  });
+
+  it('un valor vacío cuenta como ausente y los placeholders se rechazan', () => {
+    expect(() =>
+      validateEnv(validEnv({ NODE_ENV: 'production', R2_BUCKET: '  ' })),
+    ).toThrow(/R2_BUCKET: es obligatoria/);
+    expect(() =>
+      validateEnv(
+        validEnv({ NODE_ENV: 'production', R2_SECRET_ACCESS_KEY: 'changeme' }),
+      ),
+    ).toThrow(/R2_SECRET_ACCESS_KEY/);
+  });
+
+  it('el mensaje de error no repite los secretos', () => {
+    try {
+      validateEnv(
+        validEnv({ NODE_ENV: 'production', R2_ENDPOINT: 'http://r2.interno' }),
+      );
+      throw new Error('debía fallar');
+    } catch (error) {
+      expect(String(error)).not.toContain(R2_ENV.R2_SECRET_ACCESS_KEY);
+      expect(String(error)).not.toContain(R2_ENV.R2_ACCESS_KEY_ID);
+    }
+  });
+
+  it('MEDIA_BACKFILL_ENABLED acepta true/false y rechaza otro valor', () => {
+    expect(() =>
+      validateEnv(validEnv({ MEDIA_BACKFILL_ENABLED: 'false' })),
+    ).not.toThrow();
+    expect(() =>
+      validateEnv(validEnv({ MEDIA_BACKFILL_ENABLED: 'quizas' })),
+    ).toThrow(/MEDIA_BACKFILL_ENABLED/);
+  });
+});
+
+/** Enrolamiento facial del residente: ninguna variable es obligatoria. */
+describe('FACE_ENROLLMENT_ENABLED y WORKER_FACE_TIMEOUT_MS (biometría)', () => {
+  it('en producción sin ninguna de las dos el backend arranca (nunca obligatorias)', () => {
+    const env = validEnv({ NODE_ENV: 'production' });
+    delete env.FACE_ENROLLMENT_ENABLED;
+    delete env.WORKER_FACE_TIMEOUT_MS;
+    expect(() => validateEnv(env)).not.toThrow();
+  });
+
+  it.each(['true', 'false'])('FACE_ENROLLMENT_ENABLED acepta %s', (value) => {
+    expect(() =>
+      validateEnv(validEnv({ FACE_ENROLLMENT_ENABLED: value })),
+    ).not.toThrow();
+  });
+
+  it.each(['quizas', 'TRUE', '1', 'yes'])(
+    'FACE_ENROLLMENT_ENABLED rechaza %s',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ FACE_ENROLLMENT_ENABLED: value })),
+      ).toThrow(/FACE_ENROLLMENT_ENABLED/);
+    },
+  );
+
+  it.each(['1000', '20000', '120000'])(
+    'WORKER_FACE_TIMEOUT_MS acepta %s',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ WORKER_FACE_TIMEOUT_MS: value })),
+      ).not.toThrow();
+    },
+  );
+
+  it.each(['999', '120001', '0', '-5', '20s', '1.5'])(
+    'WORKER_FACE_TIMEOUT_MS rechaza %s',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ WORKER_FACE_TIMEOUT_MS: value })),
+      ).toThrow(/WORKER_FACE_TIMEOUT_MS/);
+    },
+  );
+});
+
+/**
+ * Rediseño de Notificaciones: claves VAPID de los avisos con la app cerrada
+ * (Web Push). Las tres van juntas; sin ellas el canal queda desactivado.
+ */
+describe('VAPID_* (avisos con la app cerrada)', () => {
+  const PUBLIC_KEY = `B${'a'.repeat(86)}`;
+  const PRIVATE_KEY = 'b'.repeat(43);
+  const VAPID = {
+    VAPID_PUBLIC_KEY: PUBLIC_KEY,
+    VAPID_PRIVATE_KEY: PRIVATE_KEY,
+    VAPID_SUBJECT: 'mailto:avisos@vigilia.example.cl',
+  };
+
+  function issuesOf(env: Record<string, unknown>): string {
+    try {
+      validateEnv(env);
+      return '';
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+
+  it('son opcionales: sin ninguna el arranque es válido (canal desactivado)', () => {
+    expect(() => validateEnv(validEnv())).not.toThrow();
+    expect(() =>
+      validateEnv(
+        validEnv({
+          VAPID_PUBLIC_KEY: '',
+          VAPID_PRIVATE_KEY: ' ',
+          VAPID_SUBJECT: '',
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it('las tres juntas y bien formadas son válidas', () => {
+    expect(() => validateEnv(validEnv(VAPID))).not.toThrow();
+    expect(() =>
+      validateEnv(
+        validEnv({
+          ...VAPID,
+          VAPID_SUBJECT: 'https://vigilia.example.cl/contacto',
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it.each(['VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY', 'VAPID_SUBJECT'])(
+    'si falta %s pero hay otra, el arranque falla nombrando la variable que falta',
+    (missing) => {
+      const env = validEnv({ ...VAPID, [missing]: undefined });
+      const message = issuesOf(env);
+      expect(message).toContain(
+        `${missing}: es obligatoria cuando se define otra variable VAPID`,
+      );
+    },
+  );
+
+  it('rechaza claves con formato inválido sin imprimir su valor', () => {
+    const secretLooking = 'clave-privada-con-guiones_y_símbolos!';
+    const message = issuesOf(
+      validEnv({ ...VAPID, VAPID_PRIVATE_KEY: secretLooking }),
+    );
+    expect(message).toContain('VAPID_PRIVATE_KEY');
+    expect(message).toContain('43 caracteres');
+    expect(message).not.toContain(secretLooking);
+
+    expect(
+      issuesOf(validEnv({ ...VAPID, VAPID_PUBLIC_KEY: 'corta' })),
+    ).toContain('VAPID_PUBLIC_KEY');
+  });
+
+  it.each([
+    'avisos@vigilia.cl',
+    'mailto:sin-arroba.cl',
+    'mailto:a@b',
+    'http://vigilia.example.cl',
+    'https://localhost/contacto',
+    'https://127.0.0.1/contacto',
+    'https://user:pass@vigilia.example.cl',
+    'ftp://vigilia.example.cl',
+    `mailto:${'a'.repeat(300)}@x.cl`,
+  ])('el contacto %s no es válido (mailto: o URL https pública)', (subject) => {
+    expect(issuesOf(validEnv({ ...VAPID, VAPID_SUBJECT: subject }))).toContain(
+      'VAPID_SUBJECT',
+    );
+  });
+
+  it('backend/.env.example documenta las tres variables, vacías (sin claves reales)', () => {
+    const example = readFileSync(
+      join(__dirname, '..', '..', '.env.example'),
+      'utf8',
+    );
+    for (const name of [
+      'VAPID_PUBLIC_KEY',
+      'VAPID_PRIVATE_KEY',
+      'VAPID_SUBJECT',
+    ]) {
+      expect(example).toMatch(new RegExp(`^${name}=$`, 'm'));
+    }
+  });
+});
+
+describe('topes de espera de la conexión a Postgres (DB_*_TIMEOUT_MS)', () => {
+  const NAMES_MS = [
+    'DB_LOCK_TIMEOUT_MS',
+    'DB_STATEMENT_TIMEOUT_MS',
+    'DB_IDLE_IN_TRANSACTION_TIMEOUT_MS',
+  ] as const;
+
+  it('son opcionales (ausentes o vacíos)', () => {
+    expect(() => validateEnv(validEnv())).not.toThrow();
+    expect(() =>
+      validateEnv(
+        validEnv(Object.fromEntries(NAMES_MS.map((name) => [name, '  ']))),
+      ),
+    ).not.toThrow();
+  });
+
+  it.each(NAMES_MS)('%s acepta 0 (sin tope), un valor y el máximo', (name) => {
+    for (const value of ['0', '15000', '3600000']) {
+      expect(() => validateEnv(validEnv({ [name]: value }))).not.toThrow();
+    }
+  });
+
+  it.each(NAMES_MS)(
+    '%s rechaza negativos, decimales, texto y más del máximo',
+    (name) => {
+      for (const value of ['-1', '1.5', 'abc', '3600001']) {
+        expect(() => validateEnv(validEnv({ [name]: value }))).toThrow(name);
+      }
+    },
+  );
+});
+
+/**
+ * Workers de visión leyendo del MediaMTX central (WORKERS_READ_FROM_MEDIAMTX):
+ * el secreto del usuario `vigilia-vision` es obligatorio con el interruptor
+ * encendido y distinto del del backend.
+ */
+describe('WORKERS_READ_FROM_MEDIAMTX / MEDIAMTX_VISION_SECRET / MEDIAMTX_RTSP_URL', () => {
+  const AUTH_SECRET = 'Hq4Vt8Zm2Lc7Rx1Nw5Kp9Bd3Fs6Gy0JaTe';
+  const VISION_SECRET = 'Vq8Zt3Lm6Rx1Nw5Kp9Bd2Fs7Gy4JaTeUo';
+  const ON = {
+    WORKERS_READ_FROM_MEDIAMTX: 'true',
+    MEDIAMTX_AUTH_SECRET: AUTH_SECRET,
+    CAMERAS_REGISTER_IN_MEDIAMTX: 'true',
+    MEDIAMTX_VISION_ALLOWED_IPS: '172.30.0.20',
+  };
+
+  it('con el interruptor encendido MEDIAMTX_VISION_ALLOWED_IPS es obligatoria', () => {
+    const env = { ...ON, MEDIAMTX_VISION_SECRET: VISION_SECRET };
+    for (const value of [undefined, '', '   ']) {
+      expect(() =>
+        validateEnv(validEnv({ ...env, MEDIAMTX_VISION_ALLOWED_IPS: value })),
+      ).toThrow(
+        /MEDIAMTX_VISION_ALLOWED_IPS: es obligatoria cuando WORKERS_READ_FROM_MEDIAMTX=true/,
+      );
+    }
+    expect(() =>
+      validateEnv(
+        validEnv({ ...env, MEDIAMTX_VISION_ALLOWED_IPS: 'lpr.local' }),
+      ),
+    ).toThrow(/MEDIAMTX_VISION_ALLOWED_IPS: debe ser una lista de IPs/);
+    expect(() => validateEnv(validEnv(env))).not.toThrow();
+  });
+
+  it('apagado, MEDIAMTX_VISION_ALLOWED_IPS es opcional (pero si viene debe ser una lista de IPs)', () => {
+    expect(() => validateEnv(validEnv())).not.toThrow();
+    expect(() =>
+      validateEnv(validEnv({ MEDIAMTX_VISION_ALLOWED_IPS: '10.0.0.5, ::1' })),
+    ).not.toThrow();
+    expect(() =>
+      validateEnv(validEnv({ MEDIAMTX_VISION_ALLOWED_IPS: '10.0.0.0/24' })),
+    ).toThrow(/MEDIAMTX_VISION_ALLOWED_IPS/);
+  });
+
+  describe('en producción', () => {
+    const PROD = {
+      ...ON,
+      MEDIAMTX_VISION_SECRET: VISION_SECRET,
+      NODE_ENV: 'production',
+      MEDIAMTX_AUTH_ALLOWED_IPS: '172.30.0.10',
+    };
+
+    it('acepta la IP del contenedor lpr', () => {
+      expect(() => validateEnv(validEnv(PROD))).not.toThrow();
+    });
+
+    it.each([
+      '127.0.0.1',
+      '::1',
+      '127.0.0.5',
+      '172.30.0.20, 127.0.0.1',
+      '::ffff:127.0.0.1',
+    ])('rechaza loopback (%s)', (value) => {
+      expect(() =>
+        validateEnv(validEnv({ ...PROD, MEDIAMTX_VISION_ALLOWED_IPS: value })),
+      ).toThrow(/MEDIAMTX_VISION_ALLOWED_IPS: no puede incluir loopback/);
+    });
+
+    it('rechaza solaparse con MEDIAMTX_AUTH_ALLOWED_IPS (la IP de MediaMTX)', () => {
+      expect(() =>
+        validateEnv(
+          validEnv({
+            ...PROD,
+            MEDIAMTX_VISION_ALLOWED_IPS: '172.30.0.20, 172.30.0.10',
+          }),
+        ),
+      ).toThrow(
+        /MEDIAMTX_VISION_ALLOWED_IPS: no puede incluir ninguna IP de MEDIAMTX_AUTH_ALLOWED_IPS/,
+      );
+    });
+
+    it('sin MEDIAMTX_AUTH_ALLOWED_IPS el default es loopback: no se solapa con una IP de contenedor', () => {
+      const { MEDIAMTX_AUTH_ALLOWED_IPS: _omit, ...rest } = PROD;
+      void _omit;
+      expect(() => validateEnv(validEnv(rest))).not.toThrow();
+    });
+
+    it('fuera de producción sí se permite loopback (desarrollo)', () => {
+      expect(() =>
+        validateEnv(
+          validEnv({
+            ...PROD,
+            NODE_ENV: 'development',
+            MEDIAMTX_VISION_ALLOWED_IPS: '127.0.0.1',
+          }),
+        ),
+      ).not.toThrow();
+    });
+  });
+
+  it('apagado por defecto: nada de esto es obligatorio', () => {
+    expect(() => validateEnv(validEnv())).not.toThrow();
+    expect(() =>
+      validateEnv(
+        validEnv({
+          WORKERS_READ_FROM_MEDIAMTX: 'false',
+          MEDIAMTX_VISION_SECRET: '  ',
+          MEDIAMTX_RTSP_URL: ' ',
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it('encendido sin MEDIAMTX_VISION_SECRET: el arranque falla con un error claro', () => {
+    expect(() => validateEnv(validEnv(ON))).toThrow(
+      /MEDIAMTX_VISION_SECRET: es obligatoria cuando WORKERS_READ_FROM_MEDIAMTX=true/,
+    );
+    expect(() =>
+      validateEnv(validEnv({ ...ON, MEDIAMTX_VISION_SECRET: '   ' })),
+    ).toThrow(/MEDIAMTX_VISION_SECRET: es obligatoria/);
+  });
+
+  it('encendido con un secreto real y distinto: ok', () => {
+    expect(() =>
+      validateEnv(validEnv({ ...ON, MEDIAMTX_VISION_SECRET: VISION_SECRET })),
+    ).not.toThrow();
+  });
+
+  it('encendido con el MISMO secreto que MEDIAMTX_AUTH_SECRET: se rechaza', () => {
+    expect(() =>
+      validateEnv(validEnv({ ...ON, MEDIAMTX_VISION_SECRET: AUTH_SECRET })),
+    ).toThrow(
+      /MEDIAMTX_VISION_SECRET: debe ser distinta de MEDIAMTX_AUTH_SECRET/,
+    );
+  });
+
+  it.each([
+    [
+      'hex de 64 (openssl rand -hex 32)',
+      'a'.repeat(32) + '0123456789abcdef'.repeat(2),
+    ],
+    ['base64url', 'Vq8Zt3Lm6Rx1Nw5Kp9Bd2Fs7Gy4JaTe_-Uo'],
+  ])('MEDIAMTX_VISION_SECRET acepta %s', (_label, secret) => {
+    expect(() =>
+      validateEnv(validEnv({ ...ON, MEDIAMTX_VISION_SECRET: secret })),
+    ).not.toThrow();
+  });
+
+  it.each([
+    ['/', 'Vq8Zt3Lm6Rx1Nw5Kp9Bd2Fs7Gy4JaTe/Uo'],
+    ['+', 'Vq8Zt3Lm6Rx1Nw5Kp9Bd2Fs7Gy4JaTe+Uo'],
+    ['=', 'Vq8Zt3Lm6Rx1Nw5Kp9Bd2Fs7Gy4JaTeUo='],
+    ['@', 'Vq8Zt3Lm6Rx1Nw5Kp9Bd2Fs7Gy4JaTe@Uo'],
+    [':', 'Vq8Zt3Lm6Rx1Nw5Kp9Bd2Fs7Gy4JaTe:Uo'],
+    ['%', 'Vq8Zt3Lm6Rx1Nw5Kp9Bd2Fs7Gy4JaTe%Uo'],
+    ['espacio', 'Vq8Zt3Lm6Rx1Nw5Kp9Bd2Fs7 Gy4JaTeUo'],
+  ])(
+    'MEDIAMTX_VISION_SECRET rechaza el carácter %s sin imprimir el valor',
+    (_c, secret) => {
+      const message = captureError(() =>
+        validateEnv(validEnv({ ...ON, MEDIAMTX_VISION_SECRET: secret })),
+      );
+      expect(message).toMatch(
+        /MEDIAMTX_VISION_SECRET: .*\[A-Za-z0-9_-\]|MEDIAMTX_VISION_SECRET: solo puede tener/,
+      );
+      expect(message).toContain('openssl rand -hex 32');
+      expect(message).not.toContain(secret);
+    },
+  );
+
+  it('WORKERS_READ_FROM_MEDIAMTX=true exige CAMERAS_REGISTER_IN_MEDIAMTX=true', () => {
+    const env = { ...ON, MEDIAMTX_VISION_SECRET: VISION_SECRET };
+    for (const value of [undefined, 'false', '', 'no']) {
+      const overrides: Record<string, unknown> = { ...env };
+      if (value === undefined)
+        overrides.CAMERAS_REGISTER_IN_MEDIAMTX = undefined;
+      else overrides.CAMERAS_REGISTER_IN_MEDIAMTX = value;
+      expect(() => validateEnv(validEnv(overrides))).toThrow(
+        /CAMERAS_REGISTER_IN_MEDIAMTX: debe ser "true" cuando WORKERS_READ_FROM_MEDIAMTX=true/,
+      );
+    }
+    expect(() =>
+      validateEnv(validEnv({ ...env, CAMERAS_REGISTER_IN_MEDIAMTX: 'TRUE' })),
+    ).not.toThrow();
+  });
+
+  it('con el interruptor apagado no exige el registro automático', () => {
+    expect(() =>
+      validateEnv(
+        validEnv({
+          WORKERS_READ_FROM_MEDIAMTX: 'false',
+          CAMERAS_REGISTER_IN_MEDIAMTX: 'false',
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it('un secreto corto o de ejemplo se rechaza sin imprimirlo (aunque el interruptor esté apagado)', () => {
+    const weak = 'corto-pero-real-123';
+    const message = captureError(() =>
+      validateEnv(validEnv({ MEDIAMTX_VISION_SECRET: weak })),
+    );
+    expect(message).toMatch(/MEDIAMTX_VISION_SECRET: .*32 caracteres/);
+    expect(message).not.toContain(weak);
+    expect(() =>
+      validateEnv(
+        validEnv({
+          MEDIAMTX_VISION_SECRET:
+            'change-me-generate-with-openssl-rand-base64-32',
+        }),
+      ),
+    ).toThrow(/MEDIAMTX_VISION_SECRET: .*placeholder/);
+  });
+
+  it.each(['true', 'false'])(
+    'CAMERAS_PREVIEW_SUB_STREAM acepta %s',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ CAMERAS_PREVIEW_SUB_STREAM: value })),
+      ).not.toThrow();
+    },
+  );
+
+  it('CAMERAS_PREVIEW_SUB_STREAM es opcional (default true) y en blanco cuenta como ausente', () => {
+    expect(() => validateEnv(validEnv({}))).not.toThrow();
+    for (const value of [undefined, '', '   ']) {
+      expect(() =>
+        validateEnv(validEnv({ CAMERAS_PREVIEW_SUB_STREAM: value })),
+      ).not.toThrow();
+    }
+  });
+
+  it.each(['yes', '1', 'TRUE', 'on', 'si'])(
+    'CAMERAS_PREVIEW_SUB_STREAM rechaza %p',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ CAMERAS_PREVIEW_SUB_STREAM: value })),
+      ).toThrow(/CAMERAS_PREVIEW_SUB_STREAM: debe ser "true" o "false"/);
+    },
+  );
+
+  it('CAMERAS_PREVIEW_SUB_STREAM=true sin CAMERAS_REGISTER_IN_MEDIAMTX no hace fallar el arranque', () => {
+    expect(() =>
+      validateEnv(
+        validEnv({
+          CAMERAS_PREVIEW_SUB_STREAM: 'true',
+          CAMERAS_REGISTER_IN_MEDIAMTX: undefined,
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it('WORKERS_READ_FROM_MEDIAMTX solo acepta true o false', () => {
+    expect(() =>
+      validateEnv(validEnv({ WORKERS_READ_FROM_MEDIAMTX: 'yes' })),
+    ).toThrow(/WORKERS_READ_FROM_MEDIAMTX: debe ser "true" o "false"/);
+  });
+
+  it.each([
+    'rtsp://mediamtx:8554',
+    'rtsp://mediamtx:8554/',
+    'rtsp://127.0.0.1:8554',
+    'rtsp://mediamtx',
+  ])('MEDIAMTX_RTSP_URL acepta %s', (value) => {
+    expect(() =>
+      validateEnv(validEnv({ MEDIAMTX_RTSP_URL: value })),
+    ).not.toThrow();
+  });
+
+  it.each([
+    'mediamtx:8554',
+    'http://mediamtx:8554',
+    'rtsps://mediamtx:8322',
+    'rtsp://user:pass@mediamtx:8554',
+    'rtsp://user@mediamtx:8554',
+    'rtsp://mediamtx:8554/porton',
+    'rtsp://mediamtx:8554?x=1',
+    'rtsp://mediamtx:8554#frag',
+    'rtsp://',
+    'rtsp://media mtx:8554',
+  ])('MEDIAMTX_RTSP_URL rechaza %p', (value) => {
+    expect(() => validateEnv(validEnv({ MEDIAMTX_RTSP_URL: value }))).toThrow(
+      /MEDIAMTX_RTSP_URL/,
+    );
+  });
+});
+
+describe('normalizeIp con zona IPv6', () => {
+  it.each(['fe80::1%eth0', 'fe80::1%0', '::1%lo', ' FE80::1%eth0 '])(
+    '%p devuelve null (no lanza)',
+    (value) => {
+      expect(() => normalizeIp(value)).not.toThrow();
+      expect(normalizeIp(value)).toBeNull();
+    },
+  );
+
+  it('no cambia el resultado de los demás casos', () => {
+    expect(normalizeIp('127.0.0.1')).toBe('127.0.0.1');
+    expect(normalizeIp('::ffff:127.0.0.1')).toBe('127.0.0.1');
+    expect(normalizeIp('0:0:0:0:0:0:0:1')).toBe('::1');
+    expect(normalizeIp('FE80:0:0:0:0:0:0:1')).toBe('fe80::1');
+    expect(normalizeIp('mediamtx')).toBeNull();
+    expect(normalizeIp('')).toBeNull();
+  });
+
+  it('una IP con zona en una lista de IPs es un error de validación, no una excepción', () => {
+    expect(() =>
+      validateEnv(validEnv({ MEDIAMTX_AUTH_ALLOWED_IPS: 'fe80::1%eth0' })),
+    ).toThrow(/MEDIAMTX_AUTH_ALLOWED_IPS: debe ser una lista de IPs/);
+    expect(() => parseMediamtxAuthAllowedIps('fe80::1%eth0')).toThrow(
+      /lista de IPs/,
+    );
   });
 });
 

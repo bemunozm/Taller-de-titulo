@@ -9,6 +9,8 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
+import { IsIsoInstant } from '../../pedestrian-passages/dto/iso-instant';
+import { MAX_SEARCH_LENGTH } from '../../common/utils/like-pattern.util';
 import { ANOMALY_STATUSES, type AnomalyStatus } from '../anomaly-status';
 
 export const DEFAULT_ANOMALIES_LIMIT = 50;
@@ -37,6 +39,32 @@ export class ListAnomaliesQueryDto {
   @IsString()
   @MaxLength(255)
   cameraId?: string;
+
+  @ApiPropertyOptional({
+    description: 'Desde (inclusive), ISO 8601 con hora y zona',
+    example: '2026-12-04T00:00:00.000Z',
+  })
+  @IsOptional()
+  @IsIsoInstant()
+  from?: string;
+
+  @ApiPropertyOptional({
+    description: 'Hasta (inclusive), ISO 8601 con hora y zona',
+    example: '2026-12-04T23:59:59.999Z',
+  })
+  @IsOptional()
+  @IsIsoInstant()
+  to?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Texto a buscar en el razonamiento de la IA (literal, sin comodines; máx. 100 caracteres)',
+    maxLength: MAX_SEARCH_LENGTH,
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(MAX_SEARCH_LENGTH)
+  search?: string;
 
   @ApiPropertyOptional({
     minimum: 1,

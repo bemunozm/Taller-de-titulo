@@ -63,7 +63,7 @@ class FakeApi:
             raise vr.ApiAuthError("la API rechazó a vigilia-admin (401)")
         if path.startswith("/v3/config/global/get"):
             view = {key: value for key, value in config.items() if key not in ("paths", "pathDefaults")}
-            # Como MediaMTX v1.15.2 (verificado): ips canónicas y ordenadas como string.
+            # Como MediaMTX (verificado): ips canónicas y ordenadas como string.
             view["authInternalUsers"] = [
                 dict(user, ips=sorted(str(vr.ipaddress.ip_network(ip, strict=False)) for ip in user["ips"]))
                 for user in config["authInternalUsers"]
@@ -158,6 +158,99 @@ def test_init_creates_secrets_and_config_and_is_idempotent(harness: Harness) -> 
     assert "sin cambios" in harness.output
     assert secret not in harness.output
     assert_no_secret(harness.output)
+
+
+def legacy_config_text(harness: Harness) -> str:
+    """La config activa, como la dejó un kit anterior (MediaMTX v1.15.2):
+    otro encabezado, la clave vieja de CORS y sin `moq` ni huella."""
+    legacy = vr.parse_rendered_config(config_text(harness))
+    assert legacy is not None
+    del legacy["moq"], legacy[vr.FINGERPRINT_KEY]
+    legacy["apiAllowOrigin"] = "http://127.0.0.1"
+    text = vr.render_config_text(legacy).replace(f"para MediaMTX {vr.MEDIAMTX_VERSION}.", "para MediaMTX v1.15.2.")
+    assert vr.rendered_config_target(text) == "v1.15.2"
+    (harness.etc / vr.CONFIG_FILE).write_text(text, encoding="utf-8")
+    return text
+
+
+def test_init_migrates_a_config_generated_for_another_mediamtx_version(harness: Harness) -> None:
+    write_env(harness.etc, **nvr_env())
+    assert harness.run("init") == 0
+    current = config_text(harness)
+    assert vr.rendered_config_target(current) == vr.MEDIAMTX_VERSION
+    legacy_text = legacy_config_text(harness)
+
+    assert harness.run("init") == 0
+    assert "migrado a MediaMTX" in harness.output
+    assert config_text(harness) == current
+    assert (harness.etc / (vr.CONFIG_FILE + ".prev")).read_text(encoding="utf-8") == legacy_text
+    assert_no_secret(harness.output)
+    # Ya es de esta versión: no se vuelve a tocar.
+    assert harness.run("init") == 0
+    assert "sin cambios" in harness.output
+
+
+def test_init_migration_keeps_the_loaded_content_and_ignores_unapplied_edits(harness: Harness) -> None:
+    write_env(harness.etc, **nvr_env())
+    assert harness.run("init") == 0
+    current = config_text(harness)
+    legacy_config_text(harness)
+    # Alguien editó relay.env y cameras.conf y NO corrió apply: actualizar el
+    # kit no debe activar esos cambios (entrarían sin probe ni rollback).
+    write_env(harness.etc, **nvr_env(NVR_PASS="otra-clave-falsa-sin-aplicar"))
+    (harness.etc / vr.CAMERAS_FILE).write_text("nueva nvr:9\n", encoding="utf-8")
+    assert harness.run("init") == 0
+    assert config_text(harness) == current
+    # Tampoco depende de que relay.env esté bien: se migra lo ya cargado.
+    (harness.etc / "relay.env").write_text("ESTO NO ES UN ENV\n", encoding="utf-8")
+    legacy_config_text(harness)
+    assert harness.run("init") == 0
+    assert config_text(harness) == current
+
+
+def test_init_check_writes_nothing(harness: Harness) -> None:
+    assert harness.run("init", "--check") == 0  # instalación nueva: sin /etc todavía
+    assert "nada que migrar" in harness.output
+    write_env(harness.etc, **nvr_env())
+    assert harness.run("init") == 0
+    legacy_text = legacy_config_text(harness)
+    before = {p.name: p.read_bytes() for p in harness.etc.iterdir()}
+    assert harness.run("init", "--check") == 0
+    assert "se puede migrar" in harness.output
+    assert {p.name: p.read_bytes() for p in harness.etc.iterdir() if not p.name.startswith(".")} == {
+        name: data for name, data in before.items() if not name.startswith(".")
+    }
+    assert config_text(harness) == legacy_text
+
+
+def test_init_refuses_to_migrate_a_source_that_no_longer_loads(harness: Harness) -> None:
+    write_env(harness.etc, **nvr_env())
+    assert harness.run("init") == 0
+    legacy = vr.parse_rendered_config(legacy_config_text(harness))
+    assert legacy is not None
+    # Usuario sin clave: el kit 0.4.0 lo aceptaba y MediaMTX v1.22.1 no arranca con él.
+    legacy["paths"]["vieja"] = {"source": "rtsp://solo-usuario-falso@192.0.2.77/x"}
+    text = vr.render_config_text(legacy).replace(f"para MediaMTX {vr.MEDIAMTX_VERSION}.", "para MediaMTX v1.15.2.")
+    (harness.etc / vr.CONFIG_FILE).write_text(text, encoding="utf-8")
+    for args in (("init", "--check"), ("init",)):
+        assert harness.run(*args) != 0
+        assert "'vieja'" in harness.output and "ANTES de actualizar" in harness.output
+        assert "solo-usuario-falso" not in harness.output and "192.0.2.77" not in harness.output
+        assert_no_secret(harness.output)
+    assert config_text(harness) == text  # no se tocó
+
+
+def test_init_leaves_a_config_it_did_not_generate(harness: Harness) -> None:
+    write_env(harness.etc, **nvr_env())
+    assert harness.run("init") == 0
+    foreign = "# hecha a mano para MediaMTX v1.15.2.\nlogLevel: info\n"
+    (harness.etc / vr.CONFIG_FILE).write_text(foreign, encoding="utf-8")
+    assert vr.rendered_config_target(foreign) is None
+    assert harness.run("init") == 0
+    assert config_text(harness) == foreign
+    assert "sin cambios" in harness.output
+    # Se avisa: sin `moq: false`, MediaMTX v1.22.1 abre MoQ.
+    assert "no lo generó el kit" in harness.output and "MoQ" in harness.output
 
 
 # --- apply -----------------------------------------------------------------------

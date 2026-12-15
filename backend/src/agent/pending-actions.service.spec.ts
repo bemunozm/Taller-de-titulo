@@ -79,9 +79,7 @@ describe('PendingActionsService', () => {
     update: jest.Mock;
   };
   let toolRegistry: jest.Mocked<Pick<ToolRegistryService, 'get'>>;
-  let notificationsService: jest.Mocked<
-    Pick<NotificationsService, 'notifyByRoleForOrganization'>
-  >;
+  let notificationsService: jest.Mocked<Pick<NotificationsService, 'notify'>>;
   let logsService: jest.Mocked<Pick<LogsService, 'log'>>;
   let conciergeService: jest.Mocked<
     Pick<DigitalConciergeService, 'findSessionForTenant'>
@@ -175,7 +173,7 @@ describe('PendingActionsService', () => {
 
     toolRegistry = { get: jest.fn() };
     notificationsService = {
-      notifyByRoleForOrganization: jest.fn().mockResolvedValue([]),
+      notify: jest.fn().mockResolvedValue([]),
     };
     logsService = { log: jest.fn().mockResolvedValue(undefined) };
     conciergeService = {
@@ -208,18 +206,12 @@ describe('PendingActionsService', () => {
       expect(action.input).toEqual({ x: 'a' });
       // eslint-disable-next-line @typescript-eslint/unbound-method -- jest.fn() mock, no `this` binding involved
       expect(tool.execute).not.toHaveBeenCalled();
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledTimes(1);
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledWith(
-        'Conserje',
-        'condo-A',
-        expect.anything(),
-        expect.any(String),
-        expect.any(String),
-        expect.objectContaining({ requiresAction: true }),
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventKey: 'agent.action-pending',
+          recipients: { organizationId: 'condo-A' },
+        }),
       );
     });
   });
@@ -629,7 +621,7 @@ describe('PendingActionsService', () => {
   });
 
   describe('escalamiento y notificaciones tenant-scoped (FIX 4)', () => {
-    it('notifyEscalation pasa el tenantId de la acción a notifyByRoleForOrganization', async () => {
+    it('notifyEscalation pasa el tenantId de la acción a la tubería de avisos', async () => {
       const tool = makeTool();
       await service.create(
         tool,
@@ -637,15 +629,11 @@ describe('PendingActionsService', () => {
         { x: 'a' },
       );
 
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledWith(
-        'Conserje',
-        'condo-B',
-        expect.anything(),
-        expect.any(String),
-        expect.any(String),
-        expect.anything(),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventKey: 'agent.action-pending',
+          recipients: { organizationId: 'condo-B' },
+        }),
       );
     });
 
@@ -664,15 +652,11 @@ describe('PendingActionsService', () => {
         'user-1',
       );
 
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenLastCalledWith(
-        'Conserje',
-        'condo-B',
-        expect.anything(),
-        expect.any(String),
-        expect.any(String),
-        expect.anything(),
+      expect(notificationsService.notify).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          eventKey: 'agent.action-resolved',
+          recipients: { organizationId: 'condo-B' },
+        }),
       );
     });
   });

@@ -1,0 +1,395 @@
+# Vigilia production stack (ARM64 VPS, deployed by Dokploy from Git).
+# Dokploy attaches the Traefik labels / dokploy-network to frontend and backend
+# (domains are configured in Dokploy, not here) and writes the .env next to
+# this file. See deploy/README.md and deploy/.env.example.
+
+name: vigilia
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: ${DB_USER:-vigilia}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      POSTGRES_DB: ${DB_NAME:-vigilia}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - vigilia
+    logging: *default-logging
+
+  backend:
+    build:
+      context: ../backend
+    image: vigilia-backend:local
+    restart: unless-stopped
+    mem_limit: 768m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Published for the ESP32 gate modules (reached over Tailscale). Hetzner's
+    # firewall blocks 3000 from the internet; public traffic goes through
+    # Traefik (/api, /socket.io) instead.
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      TRUST_PROXY: "1"
+      # Database
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${DB_USER:-vigilia}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      DB_NAME: ${DB_NAME:-vigilia}
+      DB_SYNCHRONIZE: "false"
+      # Auth / URLs
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?BETTER_AUTH_SECRET is required}
+      BETTER_AUTH_URL: ${PUBLIC_URL:-https://vigilia.evonova.cl}
+      FRONTEND_URL: ${PUBLIC_URL:-https://vigilia.evonova.cl}
+      CAMERAS_ENCRYPTION_KEY: ${CAMERAS_ENCRYPTION_KEY:?CAMERAS_ENCRYPTION_KEY is required}
+      # AI
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?OPENAI_API_KEY is required}
+      AGENT_MODEL_PROVIDER: ${AGENT_MODEL_PROVIDER:-openai}
+      AGENT_MODEL_ID: ${AGENT_MODEL_ID:-gpt-4.1}
+      # Kiosk voice over the OpenAI Live API (all optional: empty = the
+      # backend applies its own default, see backend/.env.example and
+      # docs/modulos/kiosco-voz-gpt-live.md). The voice uses OPENAI_API_KEY.
+      OPENAI_LIVE_MODEL: ${OPENAI_LIVE_MODEL:-}
+      OPENAI_LIVE_VOICE: ${OPENAI_LIVE_VOICE:-}
+      OPENAI_LIVE_DELEGATE_MODEL: ${OPENAI_LIVE_DELEGATE_MODEL:-}
+      OPENAI_LIVE_MAX_CALL_SECONDS: ${OPENAI_LIVE_MAX_CALL_SECONDS:-}
+      OPENAI_LIVE_HANGUP_DELAY_MS: ${OPENAI_LIVE_HANGUP_DELAY_MS:-}
+      OPENAI_LIVE_RESIDENT_WAIT_SECONDS: ${OPENAI_LIVE_RESIDENT_WAIT_SECONDS:-}
+      OPENAI_LIVE_CONNECT_DEADLINE_SECONDS: ${OPENAI_LIVE_CONNECT_DEADLINE_SECONDS:-}
+      OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS: ${OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS:-}
+      OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS: ${OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS:-}
+      OPENAI_LIVE_DELEGATION_STALL_SECONDS: ${OPENAI_LIVE_DELEGATION_STALL_SECONDS:-}
+      # Mail (optional)
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      # TLS is mandatory by default (STARTTLS, or implicit TLS on port 465). Set to
+      # "false" only if the provider does not offer STARTTLS.
+      SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-true}
+      # Sender of every email ("Name <address@domain>"). Required: the backend
+      # refuses to start in production without it.
+      MAIL_FROM: ${MAIL_FROM:?MAIL_FROM is required}
+      # Optional: where in-app "Send feedback" messages go. Empty or invalid =
+      # the feature is off (the option is hidden in the app).
+      FEEDBACK_EMAIL_TO: ${FEEDBACK_EMAIL_TO:-}
+      # Cloudflare R2 (private bucket): ALL images the system generates
+      # (evidence photos, profile pictures). Required: the backend does not start
+      # without them (see contracts/media-storage.json).
+      R2_ENDPOINT: ${R2_ENDPOINT:?R2_ENDPOINT is required}
+      R2_BUCKET: ${R2_BUCKET:?R2_BUCKET is required}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:?R2_ACCESS_KEY_ID is required}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:?R2_SECRET_ACCESS_KEY is required}
+      # One-off move of legacy images (DB base64 / Cloudinary) to R2; idempotent.
+      MEDIA_BACKFILL_ENABLED: ${MEDIA_BACKFILL_ENABLED:-true}
+      # MediaMTX: the backend registers cameras via the Control API and proxies
+      # WHEP; MediaMTX calls back the backend auth hook from a fixed IP.
+      MEDIAMTX_URL: http://mediamtx:8889
+      MEDIAMTX_CONTROL_URL: http://mediamtx:9997
+      MEDIAMTX_AUTH_SECRET: ${MEDIAMTX_AUTH_SECRET:?MEDIAMTX_AUTH_SECRET is required}
+      MEDIAMTX_AUTH_ALLOWED_IPS: 172.30.0.10
+      # Vision workers (lpr) read the cameras from this MediaMTX over RTSP (each camera
+      # crosses the internet once) instead of pulling from the relay. Off by default.
+      # On: MEDIAMTX_VISION_SECRET is mandatory (>= 32 chars, different from
+      # MEDIAMTX_AUTH_SECRET) and the backend gives the workers rtsp://vigilia-vision:...
+      # URLs. Procedure and rollback: deploy/README.md.
+      WORKERS_READ_FROM_MEDIAMTX: ${WORKERS_READ_FROM_MEDIAMTX:-false}
+      MEDIAMTX_VISION_SECRET: ${MEDIAMTX_VISION_SECRET:-}
+      MEDIAMTX_RTSP_URL: rtsp://mediamtx:8554
+      # The app's camera mosaic watches the normal-quality sub-stream (`<mount>__sub`
+      # path in MediaMTX); HD is requested only when a single camera is opened. On by
+      # default; "false" makes every viewer use HD again. Needs CAMERAS_REGISTER_IN_MEDIAMTX.
+      CAMERAS_PREVIEW_SUB_STREAM: ${CAMERAS_PREVIEW_SUB_STREAM:-true}
+      # The hook only accepts the vision reader from the lpr container's fixed IP (below);
+      # it must not be MediaMTX's own IP (172.30.0.10) or loopback.
+      MEDIAMTX_VISION_ALLOWED_IPS: 172.30.0.20
+      CAMERAS_REGISTER_IN_MEDIAMTX: "true"
+      # Seconds during which readings of the same plate (any camera) are grouped into ONE
+      # vehicle passage. 120 instead of the backend's 60: a visitor waiting for the
+      # concierge's approval at the street cameras reached the gate camera 65 s later and
+      # was split into two passages (two approval requests for one car).
+      LPR_PASSAGE_WINDOW_SECONDS: ${LPR_PASSAGE_WINDOW_SECONDS:-120}
+      # LPR / Guardian manager
+      WORKER_MANAGER_URL: http://lpr:8000
+      WORKER_MANAGER_SECRET: ${WORKER_MANAGER_SECRET:?WORKER_MANAGER_SECRET is required}
+      # Resident face enrollment (biometrics module). Optional, off by default.
+      FACE_ENROLLMENT_ENABLED: ${FACE_ENROLLMENT_ENABLED:-false}
+      WORKER_FACE_TIMEOUT_MS: ${WORKER_FACE_TIMEOUT_MS:-30000}
+      FACE_ANALYSIS_MAX_CONCURRENT: ${FACE_ANALYSIS_MAX_CONCURRENT:-2}
+      RETENTION_BIOMETRICS_INACTIVE_DAYS: ${RETENTION_BIOMETRICS_INACTIVE_DAYS:-365}
+      RETENTION_BIOMETRIC_EVIDENCE_DAYS: ${RETENTION_BIOMETRIC_EVIDENCE_DAYS:-365}
+      # ESP32 OTA firmware (signature verification is mandatory in production
+      # when the directory is set).
+      HUB_FIRMWARE_DIR: /data/firmware
+      HUB_FIRMWARE_PUBLIC_KEYS: ${HUB_FIRMWARE_PUBLIC_KEYS:?HUB_FIRMWARE_PUBLIC_KEYS is required (P-256 public keys, hex)}
+      # Web Push (avisos con la app cerrada). The three go together; empty =
+      # channel disabled (notices still arrive inside Vigilia). Generate with
+      # `npm run vapid:generate` in backend/; VAPID_PRIVATE_KEY is a secret.
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      # Optional tuning
+      LOG_LEVEL: ${LOG_LEVEL:-}
+      RETENTION_ENABLED: ${RETENTION_ENABLED:-}
+      RETENTION_DRY_RUN: ${RETENTION_DRY_RUN:-}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
+    volumes:
+      - hub-firmware:/data/firmware
+    # Graceful shutdown: on SIGTERM the backend stops accepting connections and
+    # lets in-flight requests finish (up to 15 s; hard stop at 25 s, see
+    # backend/src/health). 30 s covers that plus closing the database pool.
+    stop_grace_period: 30s
+    # Same probe as the image's HEALTHCHECK: GET /api/v1/health answers 200 only
+    # when the process is serving and the database replies to a trivial query.
+    # node is already in the image (no wget/curl); the 60 s start period covers
+    # the migrations that docker-entrypoint.sh runs before the server boots.
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/v1/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks:
+      - vigilia
+    logging: *default-logging
+
+  frontend:
+    build:
+      context: ../frontend
+      args:
+        VITE_API_URL: ${PUBLIC_URL:-https://vigilia.evonova.cl}/api/v1
+        VITE_WS_URL: ${PUBLIC_URL:-https://vigilia.evonova.cl}
+        VITE_PRIVACY_CONTROLLER_NAME: ${VITE_PRIVACY_CONTROLLER_NAME:-}
+        VITE_PRIVACY_CONTACT_EMAIL: ${VITE_PRIVACY_CONTACT_EMAIL:-}
+        VITE_LEGAL_PARTIES: ${VITE_LEGAL_PARTIES:-}
+    image: vigilia-frontend:local
+    restart: unless-stopped
+    mem_limit: 64m
+    networks:
+      - vigilia
+    logging: *default-logging
+
+  mediamtx:
+    # 1.22.1 (same as the camera relay): 1.15.2 left the RTP padding of large
+    # Hikvision keyframes inside the video. deploy/mediamtx.yml must NOT carry the
+    # removed global `rtspUDPReadBufferSize` key: with it 1.22.1 deadlocks its
+    # Control API on the first paths/replace (reload). Verify the version after deploy.
+    image: bluenviron/mediamtx:${MEDIAMTX_VERSION:-1.22.1}
+    restart: unless-stopped
+    mem_limit: 256m
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+    # WebRTC media (ICE-UDP). Signaling (8889), the Control API (9997) and RTSP
+    # (8554, vision workers only) stay on the private network: do NOT publish them.
+    ports:
+      - "8189:8189/udp"
+    networks:
+      vigilia:
+        ipv4_address: 172.30.0.10
+    logging: *default-logging
+
+  lpr:
+    # Contract: implemented by lpr/Dockerfile (build context = repo root).
+    # Opt-in: enabled with COMPOSE_PROFILES=vision in the .env, so the core
+    # stack can be deployed (and stays up) without the vision workers.
+    profiles: ["vision"]
+    build:
+      context: ..
+      dockerfile: lpr/Dockerfile
+    image: vigilia-lpr:local
+    restart: unless-stopped
+    # One process per mode (patente / guardia) hosts every camera of that mode;
+    # measured ~3.1 GB for 4+4 HD cameras on the CAX21. Each EXTRA plate process
+    # (LPR_PLATE_HOST_GROUPS) loads its own models: budget ~1 GB more per extra process,
+    # hence 6g by default (4 plate cameras split in 2 processes + the Guardian).
+    mem_limit: ${LPR_MEM_LIMIT:-6g}
+    stop_grace_period: 30s
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      WORKER_BACKEND_URL: http://backend:3000/api/v1
+      # Informational only (lpr does not read it): it is here so that flipping the switch
+      # changes this service's config, which makes compose recreate the container and the
+      # workers reconcile with the new URLs from the backend at startup.
+      WORKERS_READ_FROM_MEDIAMTX: ${WORKERS_READ_FROM_MEDIAMTX:-false}
+      WORKER_MANAGER_SECRET: ${WORKER_MANAGER_SECRET:?WORKER_MANAGER_SECRET is required}
+      WORKER_MANAGER_HOST: 0.0.0.0
+      WORKER_MANAGER_PORT: "8000"
+      LPR_SERVICE_API_KEY: ${LPR_SERVICE_API_KEY:?LPR_SERVICE_API_KEY is required (issue it after the first admin exists, see README)}
+      # Counts CAMERAS (all modes), not processes, since one process hosts a mode.
+      LPR_MAX_PROCS: ${LPR_MAX_PROCS:-14}
+      LPR_MAX_WORKERS: ${LPR_MAX_WORKERS:-1}
+      # Compute threads per inference in EACH PLATE process (NCNN/torch/OpenCV/ONNX OCR; applies
+      # per process, so with LPR_PLATE_HOST_GROUPS every extra plate process gets this many too).
+      # Few cameras per plate process and, in rest mode, only the ones with motion infer: on the
+      # 4-vCPU Neoverse-N1 NCNN cuts the 1920 px plate detector from 450 ms (1 thread) to 285 ms
+      # (2) and the zone crop from 166 to 113 ms, which is what keeps the HD sampling rate up.
+      # Default 3 = measured on the 8-core VPS with 4.5 cores free: 2 plate processes x 3 threads
+      # fills them (a single plate process only used ~2.5 cores and each camera dropped 70-80 %
+      # of its frames as dropped(busy)). With ONE plate process (no groups) 3 threads is a
+      # little above the old 2; set LPR_INFERENCE_THREADS=2 to keep the old behaviour.
+      # The Guardian process hosts up to ~10 cameras inferring at once, so it keeps 1 thread
+      # (LPR_GUARDIAN_INFERENCE_THREADS): more only oversubscribes the CPU there.
+      LPR_INFERENCE_THREADS: ${LPR_INFERENCE_THREADS:-3}
+      # Plate cameras split across EXTRA plate processes: groups separated by ';', cameras in a
+      # group by ',' (camera id or mountPath). Example: "id1,id2" = one extra process with those
+      # two cameras; the rest stay in the default plate process. Empty = a single plate process.
+      # See docs/modulos/vision.md ("Varios procesos de patentes").
+      LPR_PLATE_HOST_GROUPS: ${LPR_PLATE_HOST_GROUPS:-}
+      LPR_GUARDIAN_INFERENCE_THREADS: ${LPR_GUARDIAN_INFERENCE_THREADS:-1}
+      # YOLO runtime: auto = NCNN when available (3-4x faster on CPU ARM, same boxes), torch if
+      # not; torch = the old behaviour; ncnn = fail loudly if it cannot be used. Exports of new
+      # input shapes are cached under /opt/vigilia/cache (pre-exported in the image for the
+      # common ones; do NOT mount a volume there) and built in the background while torch runs.
+      LPR_RUNTIME: ${LPR_RUNTIME:-auto}
+      LPR_MODEL_CACHE: ${LPR_MODEL_CACHE:-}
+      # Plate search: zone = whole detection-zone rectangle (as always); vehicle = only inside the
+      # vehicle boxes (+ margin), ~5x fewer pixels, falls back to the zone when it cannot help;
+      # shadow = publishes the zone result and compares the vehicle search (one INFO line per
+      # camera / 60 s). Each new NCNN canvas shape is a ~10 s background export (torch meanwhile).
+      LPR_PLATE_SEARCH: ${LPR_PLATE_SEARCH:-zone}
+      LPR_PLATE_SEARCH_MARGIN: ${LPR_PLATE_SEARCH_MARGIN:-0.15}
+      LPR_PLATE_SEARCH_FALLBACK_FRAMES: ${LPR_PLATE_SEARCH_FALLBACK_FRAMES:-3}
+      # vehicle: safety net, one full-zone frame every N seconds (frame time) even while the ROIs
+      # find plates (vehicles the vehicle model does not see); range (0, 5], it cannot be disabled.
+      LPR_PLATE_SEARCH_FULL_EVERY_SECONDS: ${LPR_PLATE_SEARCH_FULL_EVERY_SECONDS:-1.0}
+      # vehicle/shadow, when EVERY vehicle touching the zone is parked (stopped, no plate in its ROI):
+      # skip = that frame does not search plates (only the periodic full-zone frame above looks at the
+      # zone); zone = full-zone search on every such frame (the previous behaviour). Revert with
+      # LPR_PLATE_SEARCH_PARKED=zone, no code change. No effect with LPR_PLATE_SEARCH=zone.
+      LPR_PLATE_SEARCH_PARKED: ${LPR_PLATE_SEARCH_PARKED:-skip}
+      # Per-camera pipeline: 2 = vehicle stage (zone + vehicle tracking) and plate stage (search + OCR +
+      # vote + emission) in two threads, stage V of frame N+1 overlapping stage P of frame N (queue of 1,
+      # strict FIFO; a frame is dropped as "busy" when stage V is busy or the queue is full);
+      # 1 = one frame at a time (the previous behaviour). Revert with LPR_PIPELINE_STAGES=1, no code
+      # change. With 2 a camera can run two inferences at once: see LPR_INFERENCE_THREADS above and
+      # docs/modulos/vision.md ("Pipeline de dos etapas").
+      LPR_PIPELINE_STAGES: ${LPR_PIPELINE_STAGES:-2}
+      # Guardian YOLO input (longest side). 960 = what ran before; lowering it is faster but
+      # misses far-away people.
+      LPR_GUARDIAN_IMGSZ: ${LPR_GUARDIAN_IMGSZ:-960}
+      # Guardian sampling rate (fps) for a camera with a pedestrian "passage line" (pedestrian
+      # log): a person crosses the line in a few frames, 1 fps is not enough. Cameras without a
+      # line keep sampling as before. Raising it costs CPU only on those cameras.
+      LPR_GUARDIAN_PASSAGE_FPS: ${LPR_GUARDIAN_PASSAGE_FPS:-5}
+      # Gate interlock (a "gate-safety" zone on the pedestrian-door camera): seconds without
+      # people (with inference running) to declare the door clear, presence heartbeat period,
+      # minimum sampling fps, and the share of a person's box inside the zone that counts.
+      LPR_GATE_SAFETY_CLEAR_SECONDS: ${LPR_GATE_SAFETY_CLEAR_SECONDS:-2.0}
+      LPR_GATE_SAFETY_HEARTBEAT_SECONDS: ${LPR_GATE_SAFETY_HEARTBEAT_SECONDS:-1.0}
+      LPR_GATE_SAFETY_FPS: ${LPR_GATE_SAFETY_FPS:-2}
+      LPR_GATE_SAFETY_MIN_OVERLAP: ${LPR_GATE_SAFETY_MIN_OVERLAP:-0.15}
+      # Rest mode: watch the substream and only decode the HD stream on motion.
+      # Required on a CPU-only host (continuous 1920 px LPR does not fit).
+      LPR_REST_MODE: ${LPR_REST_MODE:-true}
+      # HD packet ring. The catch-up at activation is budgeted against it (never
+      # falls behind live): 8 s with a ~2 s GOP leaves room for several frames.
+      LPR_REST_RING_SECONDS: ${LPR_REST_RING_SECONDS:-8}
+      # A vehicle standing in the zone keeps the camera active up to this long
+      # after its last movement (a parked car must not hold the HD forever).
+      LPR_REST_MAX_ACTIVE_SECONDS: ${LPR_REST_MAX_ACTIVE_SECONDS:-90}
+      # HD decode threads per active camera (uncapped they fight the inference).
+      LPR_REST_HD_DECODE_THREADS: ${LPR_REST_HD_DECODE_THREADS:-2}
+      LPR_OCR_DEVICE: ${LPR_OCR_DEVICE:-cpu}
+      LPR_DETECTOR_IMGSZ: ${LPR_DETECTOR_IMGSZ:-640}
+      LPR_DRY_RUN: ${LPR_DRY_RUN:-false}
+      # Evidence photos go to the backend in the ingest POST (the backend stores
+      # them in R2): native resolution, this JPEG quality. The worker writes no
+      # evidence to disk and holds no storage credentials.
+      LPR_EVIDENCE_JPEG_QUALITY: ${LPR_EVIDENCE_JPEG_QUALITY:-90}
+      # Guardian face module (best shot of each person's face, attached to the pedestrian
+      # passage; it identifies nobody). LPR_FACE_MODE is the global CEILING: a camera runs at
+      # min(this, its own faceMode set from the backend). off = no worker loads face models.
+      # Levels: off < bestshot < shadow.
+      # The SCRFD weights are NON-COMMERCIAL licence: they are not in the image and are never
+      # downloaded; mount them read-only (see the volume below). Without them a worker with the
+      # face on logs ONE warning and sends the passages as before.
+      LPR_FACE_MODE: ${LPR_FACE_MODE:-off}
+      LPR_FACE_MODELS_DIR: ${LPR_FACE_MODELS_DIR:-/opt/vigilia/face-models}
+      LPR_FACE_THREADS: ${LPR_FACE_THREADS:-1}
+      # `shadow` level (compares the face with the enrolled gallery, attaches `identity` to the passage; shows
+      # and decides nothing). Gallery kept ONLY in memory, refreshed every REFETCH seconds (min 15) and emptied
+      # if it cannot be refreshed in MAX_AGE seconds. Threshold/margin are UNCALIBRATED estimates. All optional.
+      LPR_FACE_GALLERY_REFETCH_SECONDS: ${LPR_FACE_GALLERY_REFETCH_SECONDS:-60}
+      LPR_FACE_GALLERY_MAX_AGE_SECONDS: ${LPR_FACE_GALLERY_MAX_AGE_SECONDS:-900}
+      LPR_FACE_MATCH_THRESHOLD: ${LPR_FACE_MATCH_THRESHOLD:-0.35}
+      LPR_FACE_MATCH_MIN_MARGIN: ${LPR_FACE_MATCH_MIN_MARGIN:-0.05}
+      LPR_FACE_MATCH_BUDGET_SECONDS: ${LPR_FACE_MATCH_BUDGET_SECONDS:-3}
+      # OPTIONAL sha256 (64 hex) of the weight files. Empty = not verified (ONE log notice).
+      # Set and different from the file = the face module stays off in the worker (it keeps running).
+      LPR_FACE_DETECTOR_SHA256: ${LPR_FACE_DETECTOR_SHA256:-}
+      LPR_FACE_EMBEDDER_SHA256: ${LPR_FACE_EMBEDDER_SHA256:-}
+      # Face enrolment (POST /face/analyze on the manager): models load on the first request and are
+      # released after this many idle seconds; max size in bytes of the decoded JPEG.  Both optional.
+      LPR_FACE_ENROLL_IDLE_SECONDS: ${LPR_FACE_ENROLL_IDLE_SECONDS:-300}
+      LPR_FACE_ENROLL_MAX_IMAGE_BYTES: ${LPR_FACE_ENROLL_MAX_IMAGE_BYTES:-2200000}
+      # Admission of POST /face/analyze: simultaneous analyses, requests allowed to wait for a turn
+      # (beyond that: 429 at once), max wait for a turn / the service lock (503), and the total request
+      # budget (503; the backend timeout must be longer). All optional.
+      LPR_FACE_ENROLL_MAX_CONCURRENT: ${LPR_FACE_ENROLL_MAX_CONCURRENT:-1}
+      LPR_FACE_ENROLL_MAX_QUEUE: ${LPR_FACE_ENROLL_MAX_QUEUE:-2}
+      LPR_FACE_ENROLL_WAIT_SECONDS: ${LPR_FACE_ENROLL_WAIT_SECONDS:-15}
+      LPR_FACE_ENROLL_REQUEST_BUDGET_SECONDS: ${LPR_FACE_ENROLL_REQUEST_BUDGET_SECONDS:-25}
+      LOG_LEVEL: ${LPR_LOG_LEVEL:-INFO}
+    volumes:
+      # Legacy evidence volume: nothing is written here anymore. It stays mounted
+      # so the worker can delete the old files (plates in clear text) at startup;
+      # it can be removed in a later release.
+      - lpr-detections:/app/lpr/detecciones
+      - lpr-logs:/app/lpr/logs
+      # NCNN exports. A zone-specific shape is exported at runtime (~15 s, torch
+      # meanwhile): without this volume every redeploy would read its first
+      # vehicle slowly again. Docker seeds a new named volume with the shapes
+      # pre-exported in the image; entries are keyed by weights hash + shape, so
+      # an image with new weights simply exports what is missing.
+      - lpr-model-cache:/opt/vigilia/cache/vigilia-lpr/models
+      # OPTIONAL, read-only: directory with the face ONNX weights (scrfd_10g_bnkps.onnx).
+      # Unset = an empty named volume (the compose behaves exactly as before). To use the face
+      # module set LPR_FACE_MODELS_SOURCE to an absolute host path holding the files (bind
+      # mount) or fill the named volume once, and LPR_FACE_MODE=bestshot.
+      - ${LPR_FACE_MODELS_SOURCE:-lpr-face-models}:${LPR_FACE_MODELS_DIR:-/opt/vigilia/face-models}:ro
+    networks:
+      vigilia:
+        # Fixed: the backend's MEDIAMTX_VISION_ALLOWED_IPS trusts RTSP reads only from here.
+        ipv4_address: 172.30.0.20
+    logging: *default-logging
+
+networks:
+  vigilia:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  postgres-data:
+  hub-firmware:
+  lpr-detections:
+  lpr-logs:
+  lpr-model-cache:
+  lpr-face-models:

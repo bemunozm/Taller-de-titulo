@@ -12,6 +12,14 @@ if (!('ResizeObserver' in globalThis)) {
   }
 }
 
+// jsdom no implementa URL.createObjectURL/revokeObjectURL. Las pruebas de imágenes
+// (hook, vistas) los reemplazan por espías para verificar la revocación.
+if (typeof URL.createObjectURL !== 'function') {
+  let objectUrlCounter = 0
+  URL.createObjectURL = () => `blob:vigilia-test/${++objectUrlCounter}`
+  URL.revokeObjectURL = () => undefined
+}
+
 // Sin `globals: true`, Testing Library no registra su cleanup automatico.
 afterEach(() => {
   cleanup()

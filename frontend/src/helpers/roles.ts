@@ -1,3 +1,5 @@
+import { VIEW_ALL_PERMISSION } from '@/helpers/homePath'
+
 /**
  * Rol de plataforma. Es el mismo literal que usa el backend
  * (`PLATFORM_SUPER_ADMIN_ROLE`): ahí `isSuperAdmin` también se decide por el
@@ -97,4 +99,24 @@ export function canManageUserWithRoles(
   if (actor.isSuperAdmin) return true
   const byId = new Map(catalog.map((role) => [role.id, role]))
   return (targetRoles ?? []).every((role) => canAssignRole(byId.get(role.id) ?? role, actor))
+}
+
+/**
+ * ¿Los roles elegidos son solo de residente? Mismo criterio que `homePath`: un rol sin `condominium.view-all`
+ * (el personal sí lo tiene) lleva al panel del residente. Con roles todavía sin cargar, sin elegir o con el
+ * super administrador no se puede afirmar, así que devuelve `false`.
+ */
+export function isResidentRoleSelection(
+  roles: ReadonlyArray<AssignableRoleCandidate>,
+  roleIds: ReadonlyArray<string>,
+): boolean {
+  if (roleIds.length === 0) return false
+  const selected = roles.filter((role) => roleIds.includes(role.id))
+  if (selected.length !== roleIds.length) return false
+  return selected.every(
+    (role) =>
+      role.name !== SUPER_ADMIN_ROLE_NAME &&
+      role.permissions != null &&
+      !role.permissions.some((permission) => permission.name === VIEW_ALL_PERMISSION),
+  )
 }

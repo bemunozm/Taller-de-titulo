@@ -10,6 +10,7 @@ import {
 import type { PersistenceRepositoryMock } from '../test-utils/mock-repository';
 import {
   FindOperator,
+  IsNull,
   QueryFailedError,
   type DataSource,
   type Repository,
@@ -24,11 +25,11 @@ import { VehiclesService } from '../vehicles/vehicles.service';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { VehicleAccessLevel } from '../vehicles/vehicle-access';
 import { NotificationsService } from '../notifications/notifications.service';
-import { NotificationType } from '../notifications/entities/notification.entity';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { resolveTenantContext } from '../common/tenant/tenant-context.util';
 import type { User } from '../users/entities/user.entity';
+import { MAX_VISIT_WINDOW_MS } from './visits.constants';
 import { VisitEntryAlreadyRegisteredException } from './visit-entry-already-registered.exception';
 import { VisitExitAlreadyRegisteredException } from './visit-exit-already-registered.exception';
 
@@ -53,7 +54,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
   let vehiclesService: jest.Mocked<
     Pick<VehiclesService, 'findByPlate' | 'update' | 'create'>
   >;
-  let notificationsService: jest.Mocked<Pick<NotificationsService, 'create'>>;
+  let notificationsService: jest.Mocked<Pick<NotificationsService, 'notify'>>;
   let tenantContext: jest.Mocked<Pick<TenantContextService, 'getContext'>>;
 
   const buildHost = (organizationId: string | null): User =>
@@ -92,7 +93,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
       update: jest.fn(),
       create: jest.fn(),
     };
-    notificationsService = { create: jest.fn().mockResolvedValue({}) };
+    notificationsService = { notify: jest.fn().mockResolvedValue([]) };
     tenantContext = { getContext: jest.fn() };
 
     service = new VisitsService(
@@ -115,7 +116,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
         ForbiddenException,
       );
       expect(visitRepository.save).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('permite crear la visita cuando el host pertenece al mismo condominio que el creador', async () => {
@@ -164,7 +165,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
           expect(usersService.findOne).not.toHaveBeenCalled();
           expect(vehicleRepository.save).not.toHaveBeenCalled();
           expect(visitRepository.save).not.toHaveBeenCalled();
-          expect(notificationsService.create).not.toHaveBeenCalled();
+          expect(notificationsService.notify).not.toHaveBeenCalled();
         },
       );
 
@@ -264,6 +265,7 @@ describe('VisitsService — aislamiento cross-tenant por hostId', () => {
           organizationId: 'org-A',
           status: VisitStatus.PENDING,
           usedCount: 0,
+          deletedAt: IsNull(),
         },
         { host: { id: 'host-1' }, family: { id: 'family-1' } },
       );
@@ -472,7 +474,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
     save: jest.Mock;
   };
   let usersService: jest.Mocked<Pick<UsersService, 'findOne'>>;
-  let notificationsService: jest.Mocked<Pick<NotificationsService, 'create'>>;
+  let notificationsService: jest.Mocked<Pick<NotificationsService, 'notify'>>;
   let tenantContext: jest.Mocked<Pick<TenantContextService, 'getContext'>>;
   let service: VisitsService;
 
@@ -610,7 +612,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
     usersService = {
       findOne: jest.fn().mockResolvedValue(HOST),
     };
-    notificationsService = { create: jest.fn().mockResolvedValue({}) };
+    notificationsService = { notify: jest.fn().mockResolvedValue([]) };
     tenantContext = {
       getContext: jest
         .fn()
@@ -652,7 +654,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expect(visit.vehicle).toBeUndefined();
       expect(vehicleRepository.findOne).not.toHaveBeenCalled();
       expect(vehicleRepository.save).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('sin opciones (HTTP) nace PENDING, crea el Vehicle temporal y notifica al host', async () => {
@@ -668,9 +670,53 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           accessLevel: 'visitante',
         }),
       );
-      expect(notificationsService.create).toHaveBeenCalledWith(
-        expect.objectContaining({ type: NotificationType.VISIT_APPROVED }),
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({ eventKey: 'visit.created' }),
       );
+    });
+
+    it('marca la solicitud del conserje (requestedFromConcierge) y no la invitación HTTP', async () => {
+      const request = await service.create(
+        { ...vehicularDto, type: VisitType.PEDESTRIAN },
+        { initialStatus: VisitStatus.AWAITING_APPROVAL },
+      );
+      const invitation = await service.create({
+        ...vehicularDto,
+        type: VisitType.PEDESTRIAN,
+      });
+
+      expect(request.requestedFromConcierge).toBe(true);
+      expect(invitation.requestedFromConcierge).toBe(false);
+    });
+
+    describe('ventana de validez (máximo un año)', () => {
+      const from = new Date('2026-12-05T10:00:00.000Z');
+      const dtoWith = (until: Date): CreateVisitDto => ({
+        ...vehicularDto,
+        validFrom: from.toISOString(),
+        validUntil: until.toISOString(),
+      });
+
+      it('acepta exactamente un año', async () => {
+        const until = new Date(from.getTime() + MAX_VISIT_WINDOW_MS);
+        await expect(service.create(dtoWith(until))).resolves.toBeDefined();
+      });
+
+      it('rechaza más de un año con 400', async () => {
+        const until = new Date(from.getTime() + MAX_VISIT_WINDOW_MS + 1);
+        const attempt = service.create(dtoWith(until));
+        await expect(attempt).rejects.toThrow(BadRequestException);
+        await expect(attempt).rejects.toThrow(
+          'Una visita puede durar como máximo un año.',
+        );
+        expect(visitRepository.save).not.toHaveBeenCalled();
+      });
+
+      it('sigue exigiendo inicio anterior al fin', async () => {
+        await expect(service.create(dtoWith(from))).rejects.toThrow(
+          'La fecha de inicio debe ser anterior a la fecha de fin',
+        );
+      });
     });
   });
 
@@ -687,18 +733,20 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         {
           status: VisitStatus.PENDING,
           qrCode: expect.any(String) as string,
+          shortCode: expect.stringMatching(/^[2-9A-HJKMNP-Z]{8}$/) as string,
           respondedById: 'responder-1',
           respondedAt: expect.any(Date) as Date,
         },
       );
-      expect(notificationsService.create).toHaveBeenCalledWith(
+      expect(notificationsService.notify).toHaveBeenCalledWith(
         expect.objectContaining({
-          recipientId: 'host-1',
-          type: NotificationType.VISIT_APPROVED,
+          eventKey: 'visit.created',
+          recipients: expect.objectContaining({ hostId: 'host-1' }) as unknown,
         }),
       );
     });
@@ -718,7 +766,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expect(rejected).toHaveLength(1);
       expect(rejected[0].reason).toBeInstanceOf(ConflictException);
       expect(statusOf('visit-1')).toBe(VisitStatus.PENDING);
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
     });
 
     it.each([
@@ -735,7 +783,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           service.approve('visit-1', SCOPE, RESPONDER),
         ).rejects.toThrow(ConflictException);
         expect(statusOf('visit-1')).toBe(status);
-        expect(notificationsService.create).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
       },
     );
 
@@ -816,7 +864,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       await expect(
         service.approve('visit-1', SCOPE, RESPONDER),
       ).rejects.toThrow('unique_violation');
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('peatonal: no crea ningún Vehicle', async () => {
@@ -841,6 +889,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         {
           status: VisitStatus.DENIED,
@@ -859,8 +908,45 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           ConflictException,
         );
         expect(statusOf('visit-1')).toBe(status);
+        expect(notificationsService.notify).not.toHaveBeenCalled();
       },
     );
+
+    it('avisa visit.cancelled (quien la registró y portería) sin avisarle a quien rechazó', async () => {
+      seed(makeVisit());
+
+      await service.deny('visit-1', SCOPE, {
+        respondedById: 'resident-1',
+        hostId: 'resident-1',
+      });
+
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      const [input] = notificationsService.notify.mock.calls[0];
+      expect(input.eventKey).toBe('visit.cancelled');
+      expect(input.recipients).toEqual({
+        organizationId: ORG,
+        hostId: 'resident-1',
+        excludeUserIds: ['resident-1'],
+      });
+      expect(input.title).toBe('Visita rechazada');
+      expect(input.message).toContain('Visitante Test');
+      expect(input.data).toEqual({
+        visitId: 'visit-1',
+        type: VisitType.PEDESTRIAN,
+        status: VisitStatus.DENIED,
+      });
+      expect(input.routeParams).toEqual({ visitId: 'visit-1' });
+    });
+
+    it('un fallo del aviso no deshace el rechazo', async () => {
+      seed(makeVisit());
+      notificationsService.notify.mockRejectedValue(new Error('cae el aviso'));
+
+      await expect(service.deny('visit-1', SCOPE, RESPONDER)).resolves.toEqual(
+        expect.objectContaining({ status: VisitStatus.DENIED }),
+      );
+      expect(statusOf('visit-1')).toBe(VisitStatus.DENIED);
+    });
   });
 
   describe('checkIn', () => {
@@ -880,7 +966,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           ConflictException,
         );
         expect(visitRepository.update).not.toHaveBeenCalled();
-        expect(notificationsService.create).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
         expect(statusOf('visit-1')).toBe(status);
       },
     );
@@ -897,7 +983,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         expect(statusOf('visit-1')).toBe(VisitStatus.ACTIVE);
         expect(rows.get('visit-1')?.usedCount).toBe(usedBefore + 1);
         expect(visitRepository.update).toHaveBeenCalledWith(
-          { id: 'visit-1', status, usedCount: usedBefore },
+          { id: 'visit-1', status, usedCount: usedBefore, deletedAt: IsNull() },
           expect.objectContaining({
             status: VisitStatus.ACTIVE,
             usedCount: usedBefore + 1,
@@ -917,7 +1003,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         }),
       ).rejects.toThrow(ConflictException);
       expect(visitRepository.update).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('channel kiosk: el aviso al anfitrión indica el canal', async () => {
@@ -928,8 +1014,8 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         onlyFromStatus: VisitStatus.PENDING,
       });
 
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
-      const payload = JSON.stringify(notificationsService.create.mock.calls[0]);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      const payload = JSON.stringify(notificationsService.notify.mock.calls[0]);
       expect(payload).toContain('kiosco');
       expect(payload).toContain('"channel":"kiosk"');
     });
@@ -939,7 +1025,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
 
       await service.checkIn('visit-1');
 
-      const payload = JSON.stringify(notificationsService.create.mock.calls[0]);
+      const payload = JSON.stringify(notificationsService.notify.mock.calls[0]);
       expect(payload).not.toContain('kiosco');
       expect(payload).not.toContain('channel');
     });
@@ -1020,7 +1106,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         expect.objectContaining({ valid: false, message: 'Visita expirada' }),
       );
       expect(visitRepository.update).toHaveBeenCalledWith(
-        { id: 'visit-1', status: VisitStatus.PENDING },
+        { id: 'visit-1', status: VisitStatus.PENDING, deletedAt: IsNull() },
         { status: VisitStatus.EXPIRED },
       );
       expect(statusOf('visit-1')).toBe(VisitStatus.EXPIRED);
@@ -1104,7 +1190,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expect(error).toBeInstanceOf(VisitEntryAlreadyRegisteredException);
       expect(error).toBeInstanceOf(ConflictException);
       expect(visitRepository.update).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('check-in concurrente: el perdedor recibe 409 (entrada ya registrada) y solo se envía UNA notificación', async () => {
@@ -1125,7 +1211,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       );
       expect(rejected[0].reason).toBeInstanceOf(ConflictException);
       expect(rows.get('visit-1')?.usedCount).toBe(1);
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -1155,7 +1241,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
 
       expect(visit.status).toBe(VisitStatus.READY_FOR_REENTRY);
       expect(visitRepository.update).toHaveBeenCalledWith(
-        { id: 'visit-1', status: VisitStatus.ACTIVE },
+        { id: 'visit-1', status: VisitStatus.ACTIVE, deletedAt: IsNull() },
         expect.objectContaining({ status: VisitStatus.READY_FOR_REENTRY }),
       );
     });
@@ -1189,7 +1275,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       );
       expect(rejected[0].reason).toBeInstanceOf(ConflictException);
       expect(statusOf('visit-1')).toBe(VisitStatus.READY_FOR_REENTRY);
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
     });
 
     it.each([VisitStatus.READY_FOR_REENTRY, VisitStatus.COMPLETED])(
@@ -1222,7 +1308,143 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
 
       expect(error).toBeInstanceOf(ConflictException);
       expect(error).not.toBeInstanceOf(VisitExitAlreadyRegisteredException);
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('cancel: aviso visit.cancelled', () => {
+    it('avisa al anfitrión y a portería, sin avisarle a quien canceló', async () => {
+      seed(makeVisit({ status: VisitStatus.PENDING }));
+
+      await service.cancel('visit-1', 'host-1');
+
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      const [input] = notificationsService.notify.mock.calls[0];
+      expect(input.eventKey).toBe('visit.cancelled');
+      expect(input.recipients).toEqual({
+        organizationId: ORG,
+        hostId: 'host-1',
+        excludeUserIds: ['host-1'],
+      });
+      expect(input.title).toBe('Visita cancelada');
+      expect(input.message).toContain('Visitante Test');
+    });
+
+    it('cancelada por otra persona (portería): excluye a esa persona, el anfitrión sí recibe', async () => {
+      seed(makeVisit({ status: VisitStatus.PENDING }));
+
+      await service.cancel('visit-1', 'conserje-1');
+
+      const [input] = notificationsService.notify.mock.calls[0];
+      expect(input.recipients.hostId).toBe('host-1');
+      expect(input.recipients.excludeUserIds).toEqual(['conserje-1']);
+    });
+
+    describe('unidad (casa) en el aviso: portería necesita saber a cuál corresponde', () => {
+      const withUnit = (identifier: string | null) => {
+        const chain: unknown = new Proxy(
+          {},
+          {
+            get: (_target, property: string) =>
+              property === 'getRawOne'
+                ? () => Promise.resolve(identifier ? { identifier } : undefined)
+                : () => chain,
+          },
+        );
+        (
+          visitRepository.manager as unknown as {
+            createQueryBuilder: jest.Mock;
+          }
+        ).createQueryBuilder = jest.fn(() => chain);
+      };
+
+      it('la unidad del anfitrión va en el texto y en los datos', async () => {
+        withUnit('A-303');
+        seed(makeVisit({ status: VisitStatus.PENDING }));
+
+        await service.cancel('visit-1', 'conserje-1');
+
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.message).toContain('Visitante Test');
+        expect(input.message).toContain('Unidad A-303.');
+        expect(input.data).toMatchObject({
+          visitId: 'visit-1',
+          unitIdentifier: 'A-303',
+        });
+      });
+
+      it('sin unidad conocida el aviso sale igual, sin la frase', async () => {
+        withUnit(null);
+        seed(makeVisit({ status: VisitStatus.PENDING }));
+
+        await service.cancel('visit-1', 'conserje-1');
+
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.message).not.toContain('Unidad');
+        expect(input.data).not.toHaveProperty('unitIdentifier');
+      });
+
+      it('si la consulta de la unidad falla, el aviso igual se envía', async () => {
+        (
+          visitRepository.manager as unknown as {
+            createQueryBuilder: jest.Mock;
+          }
+        ).createQueryBuilder = jest.fn(() => {
+          throw new Error('db caída');
+        });
+        seed(makeVisit({ status: VisitStatus.PENDING }));
+
+        await service.cancel('visit-1', 'conserje-1');
+
+        expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      });
+
+      it('los avisos de visita que NO van a portería no llevan unidad ni consultan', async () => {
+        const lookup = jest.fn();
+        (
+          visitRepository.manager as unknown as {
+            createQueryBuilder: jest.Mock;
+          }
+        ).createQueryBuilder = lookup;
+        seed(
+          makeVisit({ status: VisitStatus.ACTIVE, usedCount: 1, maxUses: 1 }),
+        );
+
+        await service.checkOut('visit-1');
+
+        expect(lookup).not.toHaveBeenCalled();
+      });
+
+      it('al rechazar la solicitud del citófono usa la unidad de quien la rechazó (la solicitud aún no tiene anfitrión)', async () => {
+        withUnit('B-12');
+        seed(makeVisit());
+
+        await service.deny('visit-1', SCOPE, {
+          respondedById: 'resident-1',
+        });
+
+        const [input] = notificationsService.notify.mock.calls[0];
+        expect(input.message).toContain('Unidad B-12.');
+      });
+    });
+
+    it('un cancel que falla (409) no avisa nada', async () => {
+      seed(makeVisit({ status: VisitStatus.ACTIVE, usedCount: 1 }));
+
+      await expect(service.cancel('visit-1', 'host-1')).rejects.toThrow(
+        ConflictException,
+      );
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+
+    it('un fallo del aviso no deshace la cancelación', async () => {
+      seed(makeVisit({ status: VisitStatus.PENDING }));
+      notificationsService.notify.mockRejectedValue(new Error('cae el aviso'));
+
+      await expect(service.cancel('visit-1', 'host-1')).resolves.toEqual(
+        expect.objectContaining({ status: VisitStatus.CANCELLED }),
+      );
+      expect(statusOf('visit-1')).toBe(VisitStatus.CANCELLED);
     });
   });
 
@@ -1298,6 +1520,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           organizationId: ORG,
           status,
           usedCount,
+          deletedAt: IsNull(),
         });
         expect(patch).toEqual({
           visitorName: 'Nombre Nuevo',
@@ -1487,6 +1710,50 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       });
     });
 
+    describe('ventana de validez al editar (máximo un año)', () => {
+      it('rechaza extender validUntil a más de un año desde validFrom (400)', async () => {
+        const validFrom = new Date('2026-12-05T10:00:00.000Z');
+        seed(
+          makeVisit({
+            status: VisitStatus.PENDING,
+            validFrom,
+            validUntil: new Date(validFrom.getTime() + 3_600_000),
+          }),
+        );
+
+        const attempt = service.update('visit-1', {
+          validUntil: new Date(
+            validFrom.getTime() + MAX_VISIT_WINDOW_MS + 1,
+          ).toISOString(),
+        });
+
+        await expect(attempt).rejects.toThrow(BadRequestException);
+        await expect(attempt).rejects.toThrow(
+          'Una visita puede durar como máximo un año.',
+        );
+        expect(visitRepository.update).not.toHaveBeenCalled();
+      });
+
+      it('acepta una ventana de exactamente un año', async () => {
+        const validFrom = new Date('2026-12-05T10:00:00.000Z');
+        seed(
+          makeVisit({
+            status: VisitStatus.PENDING,
+            validFrom,
+            validUntil: new Date(validFrom.getTime() + 3_600_000),
+          }),
+        );
+
+        await expect(
+          service.update('visit-1', {
+            validUntil: new Date(
+              validFrom.getTime() + MAX_VISIT_WINDOW_MS,
+            ).toISOString(),
+          }),
+        ).resolves.toBeDefined();
+      });
+    });
+
     describe('maxUses vs usos registrados (QA N6)', () => {
       it('maxUses < usedCount -> 400 sin escribir', async () => {
         seed(
@@ -1528,7 +1795,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         );
 
         await service.update('visit-1', {
-          maxUses: null as unknown as number,
+          maxUses: null,
         });
 
         expect(rows.get('visit-1')?.maxUses).toBeNull();
@@ -1688,6 +1955,168 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
     });
   });
 
+  describe('código corto escrito (mismo ciclo de vida que el QR)', () => {
+    const pedestrianDto: CreateVisitDto = {
+      type: VisitType.PEDESTRIAN,
+      visitorName: 'Visitante Test',
+      validFrom: new Date().toISOString(),
+      validUntil: new Date(Date.now() + 3_600_000).toISOString(),
+      hostId: 'host-1',
+    };
+    const collision = (): Error =>
+      Object.assign(new Error('duplicate key'), {
+        code: '23505',
+        constraint: 'UQ_visits_shortCode',
+      });
+
+    it('create con AWAITING_APPROVAL no genera shortCode', async () => {
+      const visit = await service.create(pedestrianDto, {
+        initialStatus: VisitStatus.AWAITING_APPROVAL,
+      });
+
+      expect(visit.shortCode).toBeNull();
+    });
+
+    it('create directo en PENDING genera un shortCode del alfabeto', async () => {
+      const visit = await service.create(pedestrianDto);
+
+      expect(visit.shortCode).toMatch(/^[2-9A-HJKMNP-Z]{8}$/);
+    });
+
+    it('create reintenta con otro código ante una colisión del índice único', async () => {
+      visitRepository.save.mockRejectedValueOnce(collision());
+
+      const visit = await service.create(pedestrianDto);
+
+      expect(visitRepository.save).toHaveBeenCalledTimes(2);
+      expect(visit.shortCode).toMatch(/^[2-9A-HJKMNP-Z]{8}$/);
+    });
+
+    it('create se rinde tras los intentos máximos de colisión y relanza', async () => {
+      visitRepository.save.mockRejectedValue(collision());
+
+      await expect(service.create(pedestrianDto)).rejects.toThrow(
+        'duplicate key',
+      );
+      expect(visitRepository.save).toHaveBeenCalledTimes(5);
+    });
+
+    it('create NO reintenta ante otro error (p. ej. otra unicidad)', async () => {
+      visitRepository.save.mockRejectedValue(
+        Object.assign(new Error('otro'), {
+          code: '23505',
+          constraint: 'UQ_otra',
+        }),
+      );
+
+      await expect(service.create(pedestrianDto)).rejects.toThrow('otro');
+      expect(visitRepository.save).toHaveBeenCalledTimes(1);
+    });
+
+    it('approve asigna el shortCode en el mismo UPDATE del claim, dentro de la transacción', async () => {
+      seed(makeVisit({ qrCode: null, shortCode: null }));
+
+      const approved = await service.approve('visit-1', SCOPE, RESPONDER);
+
+      expect(approved.shortCode).toMatch(/^[2-9A-HJKMNP-Z]{8}$/);
+      const claim = writes.find(
+        (write) => write.patch.status === VisitStatus.PENDING,
+      );
+      expect(claim?.inTransaction).toBe(true);
+      expect(claim?.patch.shortCode).toBe(approved.shortCode);
+    });
+
+    it('approve reintenta la transacción completa con otro código ante una colisión', async () => {
+      seed(makeVisit({ qrCode: null, shortCode: null }));
+      visitRepository.update.mockRejectedValueOnce(collision());
+
+      const approved = await service.approve('visit-1', SCOPE, RESPONDER);
+
+      expect(visitRepository.manager.transaction).toHaveBeenCalledTimes(2);
+      expect(approved.status).toBe(VisitStatus.PENDING);
+      expect(approved.shortCode).toMatch(/^[2-9A-HJKMNP-Z]{8}$/);
+    });
+
+    it('un approve que pierde el claim (409) no deja ningún shortCode', async () => {
+      seed(
+        makeVisit({
+          status: VisitStatus.DENIED,
+          qrCode: null,
+          shortCode: null,
+        }),
+      );
+
+      await expect(
+        service.approve('visit-1', SCOPE, RESPONDER),
+      ).rejects.toThrow(ConflictException);
+      expect(rows.get('visit-1')?.shortCode).toBeNull();
+    });
+
+    describe('búsqueda unificada', () => {
+      beforeEach(() => {
+        seed(
+          makeVisit({
+            status: VisitStatus.PENDING,
+            qrCode: 'a1b2c3d4e5f60718293a4b5c6d7e8f9',
+            shortCode: 'K7M2X9PQ',
+          }),
+        );
+      });
+
+      it.each(['K7M2X9PQ', 'k7m2x9pq', 'K7M2-X9PQ', ' k7m2 x9pq '])(
+        'findByQRCode encuentra por código corto (%s)',
+        async (typed) => {
+          const found = await service.findByQRCode(typed);
+
+          expect(found.id).toBe('visit-1');
+        },
+      );
+
+      it('findByQRCode sigue encontrando por el QR largo (sin tocar mayúsculas)', async () => {
+        const found = await service.findByQRCode(
+          'a1b2c3d4e5f60718293a4b5c6d7e8f9',
+        );
+
+        expect(found.id).toBe('visit-1');
+      });
+
+      it('un código que no existe -> 404 con el mensaje nuevo', async () => {
+        await expect(service.findByQRCode('ZZZZZZZZ')).rejects.toThrow(
+          'Visita no encontrada con el código proporcionado',
+        );
+      });
+
+      it('un código corto de OTRO condominio no se encuentra', async () => {
+        tenantContext.getContext.mockResolvedValue({
+          organizationId: 'org-B',
+          isSuperAdmin: false,
+        });
+
+        await expect(service.findByQRCode('K7M2X9PQ')).rejects.toThrow(
+          NotFoundException,
+        );
+      });
+
+      it('validateAccess(qr) acepta el código corto igual que el QR', async () => {
+        const byShort = await service.validateAccess('K7M2-X9PQ', 'qr');
+        const byQr = await service.validateAccess(
+          'a1b2c3d4e5f60718293a4b5c6d7e8f9',
+          'qr',
+        );
+
+        expect(byShort.valid).toBe(true);
+        expect(byQr.valid).toBe(true);
+        expect(byShort.visit?.id).toBe(byQr.visit?.id);
+      });
+
+      it('validateAccess(qr) con un código desconocido -> inválido', async () => {
+        await expect(
+          service.validateAccess('ZZZZ-ZZZZ', 'qr'),
+        ).resolves.toEqual({ valid: false, message: 'Código QR no válido' });
+      });
+    });
+  });
+
   describe('approve: requestedPlate como fuente de verdad y anfitrión que respondió (seguridad M2 / M1)', () => {
     it('vehicular: usa requestedPlate aunque la visita tenga otro vehicle asociado', async () => {
       seed(
@@ -1734,6 +2163,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         expect.objectContaining({
           status: VisitStatus.PENDING,
@@ -1808,6 +2238,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         {
           status: VisitStatus.DENIED,
@@ -1867,7 +2298,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         service.approve('visit-1', SCOPE, RESPONDER),
       ).rejects.toThrow('lectura falló');
       expect(failedInTransaction).toBe(true);
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('findResolution: estado y quién respondió, acotado al tenant', async () => {
@@ -1910,6 +2341,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
           id: 'visit-1',
           organizationId: ORG,
           status: VisitStatus.AWAITING_APPROVAL,
+          deletedAt: IsNull(),
         },
         { status: VisitStatus.EXPIRED },
       );
@@ -1939,7 +2371,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
 
   describe('notificaciones best-effort (QA M2 / seguridad B3)', () => {
     beforeEach(() => {
-      notificationsService.create.mockRejectedValue(new Error('smtp caído'));
+      notificationsService.notify.mockRejectedValue(new Error('smtp caído'));
     });
 
     it('approve: la aprobación se confirma aunque falle la notificación', async () => {
@@ -1999,7 +2431,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
         expect.objectContaining({ valid: false, message: 'Visita expirada' }),
       );
       expect(statusOf('visit-1')).toBe(VisitStatus.EXPIRED);
-      expect(notificationsService.create).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -2022,14 +2454,21 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       warn.mockRestore();
     });
 
+    /**
+     * Sin anfitrión activo el aviso se pide SIN `hostId`: la tubería no le
+     * resuelve a nadie de su familia (los eventos solo de anfitrión no llegan
+     * a nadie; los que también van a portería, sí).
+     */
     function expectNotificationSkipped(): void {
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      for (const [notice] of notificationsService.notify.mock.calls) {
+        expect(notice.recipients.hostId).toBeNull();
+      }
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining('sin anfitrión activo'),
       );
     }
 
-    it('checkIn: la entrada queda registrada, sin excepción ni notificación', async () => {
+    it('checkIn: la entrada queda registrada, sin excepción ni aviso al anfitrión', async () => {
       seed(makeVisit({ status: VisitStatus.PENDING, host: disabledHost }));
 
       await expect(service.checkIn('visit-1')).resolves.toEqual(
@@ -2039,7 +2478,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expectNotificationSkipped();
     });
 
-    it('checkOut: la salida queda registrada, sin excepción ni notificación', async () => {
+    it('checkOut: la salida queda registrada, sin excepción ni aviso al anfitrión', async () => {
       seed(
         makeVisit({
           status: VisitStatus.ACTIVE,
@@ -2056,7 +2495,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expectNotificationSkipped();
     });
 
-    it('markExpired: queda EXPIRED, sin excepción ni notificación', async () => {
+    it('markExpired: queda EXPIRED, sin excepción ni aviso al anfitrión', async () => {
       seed(
         makeVisit({
           status: VisitStatus.PENDING,
@@ -2073,7 +2512,7 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expectNotificationSkipped();
     });
 
-    it('approve: la aprobación queda hecha, sin excepción ni notificación', async () => {
+    it('approve: la aprobación queda hecha, sin excepción ni aviso al anfitrión', async () => {
       seed(makeVisit({ host: disabledHost }));
 
       await expect(

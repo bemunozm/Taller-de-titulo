@@ -55,6 +55,13 @@ const TRIANGLE = [
 ];
 
 describe('UpdateGuardianZonesDto', () => {
+  it('acepta el tipo gate-safety (puerta peatonal junto al portón)', async () => {
+    const dto = await validate({
+      zones: [{ points: TRIANGLE, type: 'gate-safety' }],
+    });
+    expect(dto.zones[0].type).toBe('gate-safety');
+  });
+
   describe('acepta lo que envía el editor del frontend', () => {
     it('una zona triangular', async () => {
       const dto = await validate({ zones: [TRIANGLE] });

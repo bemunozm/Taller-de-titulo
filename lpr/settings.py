@@ -2,7 +2,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 from types import SimpleNamespace
 from pydantic import BaseModel, Field, field_validator
 
@@ -38,6 +38,12 @@ def is_placeholder_secret(value: str) -> bool:
     return any(pattern.search(normalized) for pattern in _PLACEHOLDER_PATTERNS)
 
 
+def _bad_face_mode(value: object) -> str:
+    logging.warning('[SETTINGS] LPR_FACE_MODE=%r is not valid (off | bestshot | shadow): the face module stays OFF',
+                    value)
+    return 'off'
+
+
 class Settings(BaseSettings):
     # Manager / backend
     # URL base de la API del backend, CON el prefijo global (p. ej.
@@ -65,13 +71,48 @@ class Settings(BaseSettings):
     LPR_SUPERVISOR_RESTART_WINDOW_SECONDS: float = Field(300.0, gt=0)
     LPR_SUPERVISOR_BACKOFF_BASE_SECONDS: float = Field(2.0, gt=0)
     LPR_SUPERVISOR_BACKOFF_MAX_SECONDS: float = Field(60.0, gt=0)
-    # Límite duro de procesos worker concurrentes que el manager acepta arrancar.
+    # Límite duro de CÁMARAS (workers) concurrentes que el manager acepta registrar,
+    # sumando los dos modos. Ya no cuenta procesos: hay UN proceso por modo
+    # (`patente` y `guardia`) y cada cámara es un hilo dentro de él (lpr/mode_host.py).
+    # El nombre se conserva por compatibilidad con .env/compose existentes.
     LPR_MAX_PROCS: int = Field(8, ge=1)
-    # Hilos del ThreadPoolExecutor DENTRO de cada proceso worker (no confundir
-    # con LPR_MAX_PROCS, que cuenta procesos). Declarada acá porque Settings
+    # Hilos del ThreadPoolExecutor DENTRO de cada worker de cámara (no confundir
+    # con LPR_MAX_PROCS, que cuenta cámaras). Declarada acá porque Settings
     # rechaza variables extra del .env; antes los workers la leían de os.environ
     # y ponerla en el .env impedía arrancar.
     LPR_MAX_WORKERS: int = Field(1, ge=1)
+    # Hilos de cálculo POR INFERENCIA (torch intra-op, OpenCV, BLAS/OpenMP y el
+    # intra-op de onnxruntime del OCR). Con varias cámaras infiriendo a la vez en el
+    # mismo proceso, dejar que cada llamada use varios núcleos solo sobresuscribe la
+    # CPU: con torch, medido en 4 vCPU Neoverse-N1 con 4 cámaras, 1 hilo da +35 % de fps
+    # totales que 2 o 4 (con NCNN en el proceso de patentes 2 hilos sí ayudan). Sube a 2+
+    # solo si hay pocas cámaras y núcleos de sobra. El manager lo exporta como
+    # OMP_NUM_THREADS/MKL_NUM_THREADS/OPENBLAS_NUM_THREADS al lanzar el proceso (sin
+    # pisar lo que defina el operador) y el proceso lo aplica a torch/OpenCV/ORT.
+    LPR_INFERENCE_THREADS: int = Field(1, ge=1, le=64)
+    # Lo mismo para el proceso del GUARDIAN (hasta ~10 camaras infiriendo a la vez en un
+    # proceso: ahi 1 hilo por inferencia es lo que escala). Va aparte de la anterior porque
+    # el modo patente puede usar 2 (pocas camaras, mas nucleos libres) sin afectar al Guardian.
+    LPR_GUARDIAN_INFERENCE_THREADS: int = Field(1, ge=1, le=64)
+    # Runtime de los YOLO (detector de patentes, vehiculos, Guardian):
+    #   auto  = NCNN si el paquete `ncnn` importa (en CPU, 2.5-4x mas rapido que torch con las
+    #           mismas cajas); si no, o con una GPU, torch. Si falta el export de una forma se
+    #           sigue con torch mientras se exporta en segundo plano.
+    #   torch = siempre torch (.pt), como antes.
+    #   ncnn  = siempre NCNN; falla ruidosamente si no esta el paquete o un export no se puede hacer.
+    LPR_RUNTIME: Literal['auto', 'torch', 'ncnn'] = 'auto'
+    # Directorio ESCRIBIBLE de los exports NCNN (clave: hash del .pt + forma). Vacio =
+    # $XDG_CACHE_HOME/vigilia-lpr/models (~/.cache/vigilia-lpr/models sin XDG).
+    LPR_MODEL_CACHE: Optional[str] = None
+    # Puerto base (loopback, NO se publica) del canal de control entre el manager y
+    # cada proceso por modo: patente = base, guardia = base + 1.
+    LPR_HOST_CONTROL_PORT_BASE: int = Field(8100, ge=1024, le=65000)
+    # Grupos de camaras de patentes por proceso ADICIONAL (ver lpr/host_shards.py): `a,b;c` =
+    # 2 procesos extra. Vacia = un solo proceso patente. Puertos de control: base+2, base+3...
+    LPR_PLATE_HOST_GROUPS: str = Field('', max_length=4096)
+    # Tiempo máximo (s) que un proceso por modo espera a que sus cámaras liberen las
+    # patentes pendientes al detenerse; el manager le da un margen extra antes de matarlo.
+    LPR_HOST_STOP_TIMEOUT_SECONDS: float = Field(8.0, gt=0, le=120)
 
     # LPR worker
     LPR_RTSP_URL: Optional[str] = None
@@ -92,6 +133,116 @@ class Settings(BaseSettings):
     # ultralytics y lo que corría en producción; el portón 1920x1080 necesita
     # 1920 para ver patentes de ~40-80 px (evaluación 2026-10-20).
     LPR_DETECTOR_IMGSZ: int = Field(640, ge=32, le=4096)
+    # Donde busca el detector la PATENTE en cada cuadro:
+    #   zone    = en todo el rectangulo de la zona de deteccion (lo de siempre).
+    #   vehicle = solo dentro de las cajas de los vehiculos (+ margen), a la misma escala por
+    #             pixel y con ~5x menos pixeles; sin vehiculos, ROI demasiado grande o varios
+    #             cuadros seguidos sin patente, ese cuadro usa la zona completa.
+    #   shadow  = publica lo de `zone` y ademas corre `vehicle` para comparar (una linea INFO
+    #             por camara cada 60 s; cuesta la suma de ambas busquedas).
+    LPR_PLATE_SEARCH: Literal['zone', 'vehicle', 'shadow'] = 'zone'
+    # Margen que se agrega a cada lado de la caja del vehiculo (fraccion de su ancho/alto, minimo
+    # 32 px) antes de buscar la patente, y cuadros seguidos sin ninguna patente (con vehiculos
+    # presentes) tras los cuales UN cuadro se busca en la zona completa.
+    LPR_PLATE_SEARCH_MARGIN: float = Field(0.15, ge=0, le=1)
+    LPR_PLATE_SEARCH_FALLBACK_FRAMES: int = Field(3, ge=1, le=100)
+    # Red de seguridad de `vehicle`: pasado este tiempo (segundos del cuadro) desde el ultimo
+    # cuadro de zona completa, el cuadro siguiente la usa aunque los ROI "funcionen" (motos o autos
+    # lejanos que el modelo de vehiculos no ve mientras otro vehiculo mantiene los ROI con patentes).
+    # NO se puede desactivar (gt=0): es la red de seguridad de `vehicle`.
+    LPR_PLATE_SEARCH_FULL_EVERY_SECONDS: float = Field(1.0, gt=0, le=5)
+    # Que hace `vehicle`/`shadow` cuando TODOS los vehiculos que tocan la zona estan estacionados
+    # (detenidos sin patente en su ROI):
+    #   skip = ese cuadro no busca patentes (lista vacia); solo la revision periodica de zona completa
+    #          (`LPR_PLATE_SEARCH_FULL_EVERY_SECONDS`) y el resto de las reglas siguen mirando la zona.
+    #   zone = zona completa en cada cuadro (el comportamiento anterior): sirve para volver atras sin codigo.
+    # Solo tiene efecto con `LPR_PLATE_SEARCH=vehicle|shadow`.
+    LPR_PLATE_SEARCH_PARKED: Literal['skip', 'zone'] = 'skip'
+    # Etapas del pipeline POR CAMARA de patentes:
+    #   2 = V (zona + seguimiento de vehiculos) y P (busqueda de patentes + OCR + voto + emision) corren
+    #       en dos hilos: V del cuadro N+1 mientras P procesa el N (cola de capacidad 1, orden FIFO).
+    #       Sube los fps efectivos cuando sobra CPU; ver docs/modulos/vision.md.
+    #   1 = un cuadro a la vez, secuencial (el comportamiento anterior): para volver atras sin codigo.
+    # Con 2, cada camara puede tener dos inferencias en vuelo: revisa `LPR_INFERENCE_THREADS`.
+    LPR_PIPELINE_STAGES: int = Field(2, ge=1, le=2)
+    # Lado mayor de entrada del YOLO del Guardian (personas). 960 = balance velocidad/alcance
+    # que corria hasta ahora; bajarlo acelera pero pierde personas lejanas.
+    LPR_GUARDIAN_IMGSZ: int = Field(960, ge=32, le=4096)
+    # Modulo de rostro del Guardian (`lpr/face/`): el worker Guardian lo usa en el nivel `bestshot`
+    # (`LPR_FACE_MODE` + `Camera.guardianFaceMode`; `processor/face_collector.py`) y
+    # `lpr/tools/face_replay.py` sirve para medir offline. Los pesos NO van al repo ni se
+    # descargan: se leen de LPR_FACE_MODELS_DIR (vacio = no configurado -> FaceModelsUnavailable
+    # al cargar). Nombres de archivo configurables; hilos de ONNX Runtime acotados (con varias
+    # camaras en el proceso, sin tope cada sesion abre un pool del tamano de la maquina).
+    LPR_FACE_MODELS_DIR: str = ''
+    LPR_FACE_DETECTOR_FILE: str = 'scrfd_10g_bnkps.onnx'
+    LPR_FACE_EMBEDDER_FILE: str = 'adaface_ir101_webface12m.onnx'
+    # sha256 (64 hex) OPCIONAL de cada archivo de pesos. Vacio = no se verifica (un aviso unico en
+    # el log). Definido y distinto del archivo = `FaceModelsUnavailable`: el rostro queda apagado en
+    # el worker, que sigue funcionando. Se calcula una vez por carga de pesos (por bloques).
+    LPR_FACE_DETECTOR_SHA256: str = ''
+    LPR_FACE_EMBEDDER_SHA256: str = ''
+    LPR_FACE_THREADS: int = Field(1, ge=1, le=64)
+    # Lado del letterbox cuadrado de entrada de SCRFD (multiplo de 32).
+    LPR_FACE_DETECTOR_SIZE: int = Field(640, ge=64, le=2048, multiple_of=32)
+    # Enrolamiento facial (`POST /face/analyze` del manager, `lpr/face/enroll_service.py`): los modelos
+    # se cargan en la primera peticion y se liberan tras este tiempo sin uso (RAM). Tope de la foto
+    # JPEG ya decodificada de base64 (se valida antes de decodificar).
+    LPR_FACE_ENROLL_IDLE_SECONDS: float = Field(300.0, ge=5.0, le=86400.0)
+    # Default 2_200_000 > 2 MiB (2_097_152, lo que acepta el backend): un archivo en el tope del backend
+    # nunca debe ser rechazado aqui (hay un test que lo exige).
+    LPR_FACE_ENROLL_MAX_IMAGE_BYTES: int = Field(2_200_000, ge=10_000, le=20_000_000)
+    # Admision: analisis simultaneos, peticiones que pueden esperar turno (mas alla: 429 inmediato),
+    # espera maxima por turno / candado del servicio (503) y plazo total de una peticion (503; el
+    # backend debe esperar al menos este tiempo + un margen antes de dar su propio timeout).
+    LPR_FACE_ENROLL_MAX_CONCURRENT: int = Field(1, ge=1, le=8)
+    LPR_FACE_ENROLL_MAX_QUEUE: int = Field(2, ge=0, le=32)
+    LPR_FACE_ENROLL_WAIT_SECONDS: float = Field(15.0, ge=0.5, le=300.0)
+    LPR_FACE_ENROLL_REQUEST_BUDGET_SECONDS: float = Field(25.0, ge=1.0, le=600.0)
+    # Nivel del modulo de rostro en este worker (Fase 2). Es el TECHO global: el nivel efectivo de
+    # una camara es el minimo entre este y el `faceMode` que el backend le fija. `off` (por
+    # defecto) = ningun worker carga modelos de rostro; `bestshot` = adjunta al paso peatonal la
+    # mejor foto del rostro (no identifica a nadie ni calcula vectores); `shadow` = ademas compara
+    # el rostro con la galeria de enrolados y adjunta el resultado al paso (no muestra ni decide nada).
+    LPR_FACE_MODE: Literal['off', 'bestshot', 'shadow'] = 'off'
+    # Calidad minima (0..1, `lpr/face/quality.py`) para que un rostro sea candidato a mejor foto.
+    LPR_FACE_MIN_QUALITY: float = Field(0.25, ge=0.0, le=1.0)
+    # Fraccion superior de la caja de la persona donde se busca el rostro (1 = cuerpo completo,
+    # lo medido en la Fase 1; menos = busca solo en la cabeza y el torso, mas barato).
+    LPR_FACE_HEAD_FRACTION: float = Field(1.0, gt=0.0, le=1.0)
+    # Nivel `shadow` (identificacion en sombra, `lpr/face/gallery.py` + `processor/face_identity.py`).
+    # Galeria de vectores de los enrolados: SOLO en memoria, un hilo por proceso la refresca cada
+    # `LPR_FACE_GALLERY_REFETCH_SECONDS` (minimo efectivo 15 s) y, si no logra refrescarla en
+    # `LPR_FACE_GALLERY_MAX_AGE_SECONDS`, se VACIA (falla cerrado: una persona revocada no debe seguir
+    # reconociendose). Umbral y margen son ESTIMACIONES SIN CALIBRAR (el unico dato real son seis
+    # recortes de una misma persona en esta camara, con similitudes entre 0,19 y 0,64): se calibran con
+    # `lpr/tools/face_replay.py`. El presupuesto acota cuanto puede retrasar el envio del paso la
+    # vectorizacion + comparacion (excedido: el paso se envia sin `identity`).
+    LPR_FACE_GALLERY_REFETCH_SECONDS: float = Field(60.0, gt=0.0, le=3600.0)
+    LPR_FACE_GALLERY_MAX_AGE_SECONDS: float = Field(900.0, ge=30.0, le=86400.0)
+    # Rangos = los del backend (`identity.threshold` / `identity.minMargin`: 0..1, ver
+    # `contracts/pedestrian-passage.json`); un test los compara. Un valor fuera de rango impide arrancar
+    # (validacion estricta, como el resto de numericos: no hay patron tolerante para ellos). Los defaults
+    # (0,35 / 0,05) difieren a proposito de `DEFAULT_THRESHOLD` / `DEFAULT_MIN_MARGIN` de `face/matcher.py`
+    # (0,45 / 0,08, conservadores para la herramienta offline `face_replay`): en sombra se prefiere medir
+    # mas candidatos para calibrar, y como no muestra ni decide nada un umbral laxo no tiene efecto operativo.
+    LPR_FACE_MATCH_THRESHOLD: float = Field(0.35, ge=0.0, le=1.0)
+    LPR_FACE_MATCH_MIN_MARGIN: float = Field(0.05, ge=0.0, le=1.0)
+    LPR_FACE_MATCH_BUDGET_SECONDS: float = Field(3.0, ge=0.1, le=30.0)
+    # Cuadros por segundo a los que muestrea el Guardian una camara que tiene "linea de paso"
+    # (bitacora peatonal): a 1 fps una persona cruza una linea en 1-2 cuadros y el cruce no es
+    # fiable. Sin linea la camara muestrea como siempre. Si la camara ya muestrea mas rapido,
+    # se respeta esa cadencia (nunca baja).
+    LPR_GUARDIAN_PASSAGE_FPS: float = Field(5.0, ge=1.0, le=15.0)
+    # Interlock del portón (zona "gate-safety" de la camara de la puerta peatonal): la presencia
+    # se informa al backend cada LPR_GATE_SAFETY_HEARTBEAT_SECONDS (y al instante en cada cambio);
+    # pasar a "libre" exige LPR_GATE_SAFETY_CLEAR_SECONDS sostenidos con inferencia y sin personas;
+    # la camara muestrea a >= LPR_GATE_SAFETY_FPS (nunca mas lento); una persona cuenta si sus pies o
+    # su centro caen en la zona o si al menos LPR_GATE_SAFETY_MIN_OVERLAP de su caja la toca.
+    LPR_GATE_SAFETY_CLEAR_SECONDS: float = Field(2.0, ge=0.5, le=30.0)
+    LPR_GATE_SAFETY_HEARTBEAT_SECONDS: float = Field(1.0, ge=0.5, le=2.0)
+    LPR_GATE_SAFETY_FPS: float = Field(2.0, ge=1.0, le=15.0)
+    LPR_GATE_SAFETY_MIN_OVERLAP: float = Field(0.15, gt=0.0, le=1.0)
     # Dispositivo del detector ("cpu", "cuda:0"...). None = automático de
     # ultralytics. Es del HOST (hardware), por eso es global y no por cámara.
     LPR_DEVICE: Optional[str] = None
@@ -135,9 +286,11 @@ class Settings(BaseSettings):
     LPR_DETECTOR_MODEL: str = 'morsetechlab/yolov11-license-plate-detection'
     LPR_OCR_MODEL: str = 'cct-s-v1-global-model'
     LPR_MIN_DET_CONF: float = 0.3
+    # El worker YA NO escribe evidencia a disco (todas las fotos viajan al backend, que las sube
+    # a R2). Este directorio solo se usa para BORRAR, una vez al arrancar el manager, los
+    # archivos que dejaron las versiones anteriores (JPG de detección, su .json con la patente
+    # en claro y los crops): ver `lpr/utils/retention.py`.
     LPR_DETECTIONS_DIR: str = './lpr/detecciones'
-    LPR_SAVE_CROPS_DIR: str = './lpr/detecciones/crops'
-    LPR_SAVE_FRAMES_DIR: str = './lpr/detecciones/frames'
     # OBSOLETOS desde el seguimiento + voto (sin efecto en el worker): LPR_DET_HIGH_CONF,
     # LPR_OCR_HIGH_CONF, LPR_MIN_CHAR_CONF_RATIO, LPR_DET_CONF_THRESHOLD,
     # LPR_OCR_CONF_THRESHOLD, LPR_CONFIRM_FRAMES, LPR_CONFIRM_SECONDS,
@@ -164,7 +317,13 @@ class Settings(BaseSettings):
     # plate regex may be empty in .env; treat empty as unset/None
     LPR_PLATE_REGEX: Optional[str] = None
     LPR_MIN_CHAR_CONF: float = Field(0.30, ge=0, le=1)
+    # False = el worker no envía ninguna imagen (ni el recorte ni el cuadro completo).
     LPR_INCLUDE_SNAPSHOT: bool = True
+    # Calidad JPEG de TODA la evidencia (cuadro completo y recorte de la patente, anomalías y
+    # pasos peatonales). Siempre a la resolución nativa del cuadro: no se reduce ni recomprime
+    # para ahorrar espacio. Solo baja si una imagen no cabe en el tope del backend
+    # (`lpr/utils/images.py`).
+    LPR_EVIDENCE_JPEG_QUALITY: int = Field(90, ge=50, le=100)
     # ÚNICA credencial del LPR contra el backend (Fase 4 · P2: se retiraron
     # WORKER_BACKEND_TOKEN y LPR_WORKER_TOKEN, que mandaban un Bearer JWT que
     # el backend ya no acepta). API key de servicio (plugin `apiKey` de
@@ -207,17 +366,30 @@ class Settings(BaseSettings):
     LPR_REST_RING_SECONDS: float = Field(5.0, ge=3, le=30)
     # Cuadros por segundo del chequeo de presencia sobre el sub-stream.
     LPR_REST_SUB_FPS: float = Field(2.0, gt=0, le=10)
+    # Tope (s) que un vehiculo QUIETO dentro de la zona (o una patente sin resolver)
+    # puede mantener activo el HD, contado desde el ultimo movimiento. Evita que un auto
+    # estacionado en la zona deje el HD decodificando para siempre. Si es menor que la
+    # ventana idle efectiva, rige esta. El movimiento nuevo siempre reactiva.
+    LPR_REST_MAX_ACTIVE_SECONDS: float = Field(90.0, gt=0, le=3600)
+    # Hilos del decoder del HD en modo reposo (compiten con la inferencia por los nucleos).
+    LPR_REST_HD_DECODE_THREADS: int = Field(2, ge=1, le=16)
 
     # Guardián — refetch periódico de zonas/config (Fase 3.C). Antes
     # `_fetch_zones()` solo corría en `__init__`: editar zonas o el toggle
     # `enableGuardian` en la UI no tenía efecto hasta reiniciar el proceso.
     LPR_ZONES_REFETCH_SECONDS: float = Field(60.0, gt=0)
 
-    # Retención de disco (Fase 3.C). Sin esto, detecciones/crops/frames
-    # crecen sin cota y llenan la SD de la Raspberry Pi.
-    LPR_RETENTION_DAYS: float = Field(7, ge=0)
-    LPR_RETENTION_MAX_MB: float = Field(2000, ge=0)
-    LPR_RETENTION_CHECK_INTERVAL_SECONDS: float = Field(3600.0, gt=0)
+    # OBSOLETOS desde que las fotos van a R2 por el backend (sin efecto en el worker): el worker
+    # ya no escribe evidencia a disco ni sube a Cloudinary, así que no hay retención de disco
+    # que configurar. LPR_SAVE_CROPS_DIR, LPR_SAVE_FRAMES_DIR, LPR_RETENTION_* y CLOUDINARY_*.
+    # Se declaran igual porque Settings rechaza variables extra del .env: quitarlas rompería el
+    # arranque de un .env existente. Se pueden borrar de los .env y de esta lista cuando ya no
+    # queden .env viejos.
+    LPR_SAVE_CROPS_DIR: Optional[str] = None
+    LPR_SAVE_FRAMES_DIR: Optional[str] = None
+    LPR_RETENTION_DAYS: Optional[float] = None
+    LPR_RETENTION_MAX_MB: Optional[float] = None
+    LPR_RETENTION_CHECK_INTERVAL_SECONDS: Optional[float] = None
 
     # Logging
     LOG_LEVEL: str = 'INFO'
@@ -226,14 +398,13 @@ class Settings(BaseSettings):
     LPR_LOG_MAX_BYTES: int = Field(10_000_000, gt=0)
     LPR_LOG_BACKUP_COUNT: int = Field(3, ge=0)
 
-    # Cloudinary
     CLOUDINARY_CLOUD_NAME: Optional[str] = None
     CLOUDINARY_API_KEY: Optional[str] = None
     CLOUDINARY_API_SECRET: Optional[str] = None
-    CLOUDINARY_UPLOAD: bool = False
-    CLOUDINARY_DELETE_LOCAL: bool = False
-    CLOUDINARY_UPLOAD_RETRIES: int = 3
-    CLOUDINARY_RETRY_BACKOFF: float = 1.0
+    CLOUDINARY_UPLOAD: Optional[bool] = None
+    CLOUDINARY_DELETE_LOCAL: Optional[bool] = None
+    CLOUDINARY_UPLOAD_RETRIES: Optional[int] = None
+    CLOUDINARY_RETRY_BACKOFF: Optional[float] = None
 
     class Config:
         # `LPR_ENV_FILE` permite apuntar a otro archivo (los tests lo fijan a uno
@@ -245,13 +416,56 @@ class Settings(BaseSettings):
         # inválido no debe terminar en logs.
         hide_input_in_errors = True
 
-    @field_validator('LPR_SAMPLE_FPS', 'LPR_POLL_INTERVAL', 'LPR_DEVICE', 'LPR_CROP_MAX_W', mode='before')
+    @field_validator('LPR_SAMPLE_FPS', 'LPR_POLL_INTERVAL', 'LPR_DEVICE', 'LPR_CROP_MAX_W', 'LPR_MODEL_CACHE',
+                     mode='before')
     @classmethod
     def _empty_is_unset(cls, value: object) -> object:
         # Un `.env` con `LPR_CROP_MAX_W=` (vacío) significa "sin configurar".
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator('LPR_PLATE_SEARCH', mode='before')
+    @classmethod
+    def _plate_search_default_when_empty(cls, value: object) -> object:
+        # `LPR_PLATE_SEARCH=` (vacio) = sin configurar = `zone`; otro valor desconocido SI falla.
+        if isinstance(value, str):
+            return value.strip().lower() or 'zone'
+        return value
+
+    @field_validator('LPR_PLATE_SEARCH_PARKED', mode='before')
+    @classmethod
+    def _plate_search_parked_default_when_empty(cls, value: object) -> object:
+        # Vacio = sin configurar = `skip`; otro valor desconocido SI falla (no se adivina una politica de seguridad).
+        if isinstance(value, str):
+            return value.strip().lower() or 'skip'
+        return value
+
+    @field_validator('LPR_PIPELINE_STAGES', mode='before')
+    @classmethod
+    def _pipeline_stages_default_when_empty(cls, value: object) -> object:
+        # Vacio = sin configurar = 2; otro valor distinto de 1 o 2 SI falla.
+        if isinstance(value, str):
+            return value.strip() or 2
+        return value
+
+    @field_validator('LPR_FACE_MODE', mode='before')
+    @classmethod
+    def _face_mode_is_forgiving(cls, value: object) -> object:
+        # Un tipeo en LPR_FACE_MODE no debe impedir que arranque ningun proceso del LPR (tambien el
+        # del porton): se normaliza (espacios/mayusculas) y un valor desconocido cae a `off`.
+        # Logica inline (no importa `processor.face_collector`: importaria `lpr.face` desde aqui).
+        if value is None:
+            return 'off'
+        mode = value.strip().lower() if isinstance(value, str) else value
+        if mode == '':
+            return 'off'
+        return mode if mode in ('off', 'bestshot', 'shadow') else _bad_face_mode(value)
+
+    @field_validator('LPR_RUNTIME', mode='before')
+    @classmethod
+    def _runtime_is_case_insensitive(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator('WORKER_MANAGER_SECRET', mode='before')
     @classmethod
@@ -296,8 +510,6 @@ class Settings(BaseSettings):
         # mutate self in-place (acceptable for settings bootstrap)
         try:
             self.LPR_DETECTIONS_DIR = _resolve(self.LPR_DETECTIONS_DIR)
-            self.LPR_SAVE_CROPS_DIR = _resolve(self.LPR_SAVE_CROPS_DIR)
-            self.LPR_SAVE_FRAMES_DIR = _resolve(self.LPR_SAVE_FRAMES_DIR)
         except Exception:
             # non-fatal: leave values as-is
             pass
@@ -315,7 +527,11 @@ import os
 
 class WorkerConfig(BaseModel):
     mode: str = Field('patente', min_length=1)
-    rtsp_url: Optional[str] = Field(None)
+    # lleva credenciales: nunca en el repr (un log del config no las filtra)
+    rtsp_url: Optional[str] = Field(None, repr=False)
+    # Sub-stream explicito del modo reposo (el backend lo manda con WORKERS_READ_FROM_MEDIAMTX);
+    # None = el worker lo deriva de `rtsp_url` (-hd -> sin sufijo), como siempre.
+    sub_rtsp_url: Optional[str] = Field(None, repr=False)
     camera_id: Optional[str] = Field(None, min_length=1)
     backend_url: Optional[str] = Field(None, min_length=1)
     # Segundos entre fotogramas muestreados (= 1 / sample_fps). Lo usa el bucle
@@ -330,9 +546,6 @@ class WorkerConfig(BaseModel):
     ocr_model: str = Field('cct-s-v1-global-model', min_length=1)
     min_det_conf: float = Field(0.3, ge=0, le=1)
     dry_run: bool = True
-    save_crops_dir: Optional[str] = Field('', description='path to save crop images')
-    save_frames_dir: Optional[str] = Field('', description='path to save frames')
-    detections_dir: str = Field('detecciones', min_length=1)
     min_crop_w: int = Field(30, ge=0)
     max_crop_w: Optional[int] = Field(None, ge=1)
     min_crop_h: int = Field(10, ge=0)
@@ -362,6 +575,11 @@ class WorkerConfig(BaseModel):
     # Linea de direccion normalizada 0-1 (contrato `lprSettings.directionLine`):
     # {'from': {'x','y'}, 'to': {'x','y'}, 'exitSide': 'left'|'right'}. None = sin linea.
     direction_line: Optional[Dict[str, Any]] = None
+    # Cuando emite una patente confirmada (contrato `lprSettings.emitOn`): 'read' = al
+    # confirmar la lectura (default, comportamiento historico); 'lineCrossing' = ademas
+    # el vehiculo debe haber CRUZADO `direction_line` en el sentido de `direction`.
+    # Fail-closed: 'lineCrossing' sin linea valida no emite nada (ver `PlateTracker`).
+    emit_on: str = Field('read', pattern='^(read|lineCrossing)$')
     # Fail-closed: zona de detección inválida y sin una válida previa. La cámara
     # no detecta nada (ver `apply_camera_settings`).
     detection_blocked: bool = False
@@ -381,7 +599,7 @@ def resolve_sample_fps(poll_interval_arg: Optional[float] = None) -> float:
     return 1.0
 
 
-def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backend_url: Optional[str], poll_interval: Optional[float], mode: str = 'patente') -> WorkerConfig:
+def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backend_url: Optional[str], poll_interval: Optional[float], mode: str = 'patente', sub_rtsp_url: Optional[str] = None) -> WorkerConfig:
     """Construye LprConfig a partir de los valores en `settings` y argumentos.
 
     Esta función mantiene la resolución de rutas relativas respecto al repo
@@ -402,6 +620,7 @@ def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backe
     cfg = WorkerConfig(
         mode=mode,
         rtsp_url=rtsp,
+        sub_rtsp_url=sub_rtsp_url or None,
         camera_id=cam,
         backend_url=backend,
         poll_interval=1.0 / fps,
@@ -416,9 +635,6 @@ def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backe
         ocr_model=(settings.LPR_OCR_MODEL or 'cct-s-v1-global-model'),
         min_det_conf=settings.LPR_MIN_DET_CONF or 0.3,
         dry_run=dry,
-        save_crops_dir=(settings.LPR_SAVE_CROPS_DIR or ''),
-        save_frames_dir=(settings.LPR_SAVE_FRAMES_DIR or ''),
-        detections_dir=(settings.LPR_DETECTIONS_DIR or 'detecciones'),
         min_crop_w=settings.LPR_CROP_MIN_W,
         max_crop_w=settings.LPR_CROP_MAX_W,
         min_crop_h=settings.LPR_CROP_MIN_H,
@@ -427,24 +643,6 @@ def build_worker_config(rtsp_url: Optional[str], camera_id: Optional[str], backe
         max_crop_ratio=settings.LPR_CROP_MAX_RATIO,
     )
 
-    pkg_dir = Path(__file__).parent
-    project_root = pkg_dir.parent
-
-    def _resolve_path(p: Optional[str]) -> Optional[str]:
-        if not p:
-            return p
-        path = Path(p)
-        if path.is_absolute():
-            return str(path)
-        s = str(p).lstrip('./\\')
-        first_part = Path(s).parts[0] if Path(s).parts else ''
-        if first_part == 'lpr':
-            return str((project_root / Path(s)).resolve())
-        return str((pkg_dir / Path(s)).resolve())
-
-    cfg.detections_dir = _resolve_path(settings.LPR_DETECTIONS_DIR or cfg.detections_dir)
-    cfg.save_crops_dir = _resolve_path(settings.LPR_SAVE_CROPS_DIR or cfg.save_crops_dir)
-    cfg.save_frames_dir = _resolve_path(settings.LPR_SAVE_FRAMES_DIR or cfg.save_frames_dir)
     return cfg
 
 
@@ -466,6 +664,9 @@ MAX_ZONE_POINTS = 100
 ZONE_INVALID_KEY = '_zone_invalid'
 # Idem para `directionLine` (se conserva la previa, como con la zona).
 DIRECTION_LINE_INVALID_KEY = '_direction_line_invalid'
+EMIT_ON_READ = 'read'
+EMIT_ON_LINE_CROSSING = 'lineCrossing'
+EMIT_ON_VALUES = (EMIT_ON_READ, EMIT_ON_LINE_CROSSING)
 
 
 def _as_int(value: Any) -> Optional[int]:
@@ -587,6 +788,15 @@ def camera_settings_updates(settings_dict: Optional[Mapping[str, Any]]) -> Dict[
             updates[DIRECTION_LINE_INVALID_KEY] = True
         else:
             updates['direction_line'] = line.to_settings()
+
+    emit_on = settings_dict.get('emitOn')
+    if emit_on is not None:
+        if emit_on in EMIT_ON_VALUES:
+            # 'lineCrossing' sin linea valida SE APLICA igual (fail-closed): el tracker no
+            # emite hasta recibir una linea; ignorarlo reabriria el guardado de autos de la calle.
+            updates['emit_on'] = emit_on
+        else:
+            warn('emitOn', emit_on)
 
     imgsz = settings_dict.get('detectorImgsz')
     if imgsz is not None:

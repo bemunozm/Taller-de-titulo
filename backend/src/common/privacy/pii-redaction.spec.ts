@@ -40,6 +40,20 @@ describe('redactPersonalData', () => {
     expect(isSecretKey('visitorName')).toBe(false);
   });
 
+  it('el código corto de una visita es una credencial, igual que el qrCode', () => {
+    expect(
+      redactPersonalData({
+        shortCode: 'K7M2X9PQ',
+        short_code: 'K7M2X9PQ',
+        visit: { qrCode: 'qr', shortCode: 'K7M2X9PQ' },
+      }),
+    ).toEqual({
+      shortCode: '[REDACTED]',
+      short_code: '[REDACTED]',
+      visit: { qrCode: '[REDACTED]', shortCode: '[REDACTED]' },
+    });
+  });
+
   it('compara las claves sin mayúsculas ni separadores', () => {
     expect(
       redactPersonalData({
@@ -316,5 +330,34 @@ describe('describeInputShape', () => {
     ['undefined', undefined, 'undefined'],
   ])('%s -> solo su tipo', (_case, value, type) => {
     expect(describeInputShape(value)).toEqual({ type });
+  });
+});
+
+describe('redactPersonalData: imágenes y claves de objeto (R2)', () => {
+  it('omite claves de objeto, URL legacy y base64 de imagen, también anidados (p. ej. POST /families)', () => {
+    const result = JSON.stringify(
+      redactPersonalData({
+        id: 'f1',
+        members: [
+          {
+            id: 'u1',
+            profilePictureKey: 'users/u1/profile/abc.jpg',
+            profilePicture: 'https://res.cloudinary.com/x/y.jpg',
+            image: 'https://res.cloudinary.com/x/y.jpg',
+          },
+        ],
+        detection: {
+          plateCropKey: 'org/o/plates/2026/12/04/a-crop.jpg',
+          fullFrameKey: 'org/o/plates/2026/12/04/a-frame.jpg',
+          snapshotKey: 'org/o/anomalies/2026/12/04/a.jpg',
+          meta: {
+            snapshot_jpeg_b64: '/9j/AAAA',
+            full_frame_jpeg_b64: '/9j/BBBB',
+          },
+        },
+      }),
+    );
+
+    expect(result).not.toMatch(/users\/u1|org\/o\/|cloudinary|\/9j\//);
   });
 });

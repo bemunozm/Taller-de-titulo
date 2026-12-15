@@ -2,10 +2,12 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import type { ConfigService } from '@nestjs/config';
 import { DataSource, FindOperator, type Repository } from 'typeorm';
 import { CamerasService } from './cameras.service';
 import { Camera } from './entities/camera.entity';
@@ -14,6 +16,12 @@ import { Role } from '../roles/entities/role.entity';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
 import { MediamtxService } from '../mediamtx/mediamtx.service';
+import {
+  CAMERA_ANALYSIS_FORBIDDEN_MESSAGE,
+  CAMERA_INACTIVE_REGISTER_REASON,
+  CAMERA_NEEDS_ROLE_MESSAGE,
+  CAMERA_REACTIVATE_FORBIDDEN_MESSAGE,
+} from './cameras.service';
 import { WorkerNotifierService } from '../workers/worker-notifier.service';
 import { createMockRepository } from '../test-utils/mock-repository';
 import { encryptString } from '../utils/crypto.util';
@@ -56,6 +64,14 @@ const ORG_A = '11111111-1111-4111-8111-111111111111';
 const ORG_B = '22222222-2222-4222-8222-222222222222';
 const CAM_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const CAM_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const ROLE_1 = 'rrrrrrrr-0000-4000-8000-000000000001';
+const ROLE_2 = 'rrrrrrrr-0000-4000-8000-000000000002';
+const KNOWN_ROLES = [ROLE_1, ROLE_2];
+/** Quien administra cámaras pero NO tiene `cameras.enable-ia` (p. ej. un Conserje con cameras.update). */
+const WITHOUT_ENABLE_IA = { permissionNames: new Set(['cameras.update']) };
+const WITH_ENABLE_IA = {
+  permissionNames: new Set(['cameras.update', 'cameras.enable-ia']),
+};
 const CTX_A: TenantContext = { organizationId: ORG_A, isSuperAdmin: false };
 const SUPER_ADMIN: TenantContext = { organizationId: null, isSuperAdmin: true };
 
@@ -92,7 +108,9 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
     registerCamera: jest.Mock;
     unregisterCamera: jest.Mock;
   };
+  let roleFindBy: jest.Mock;
   let service: CamerasService;
+  let faceFlag: string | undefined;
 
   beforeAll(() => {
     process.env.CAMERAS_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
@@ -118,6 +136,8 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
       enableLpr: false,
       enableGuardian: false,
       guardianZones: [],
+      guardianPassageLine: null,
+      guardianFaceMode: 'off',
       lprSettings: null,
       active: true,
       roles: [],
@@ -126,6 +146,7 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
   }
 
   beforeEach(() => {
+    faceFlag = 'true';
     rows = [
       camera({ id: CAM_A, organizationId: ORG_A, mountPath: 'cam-a' }),
       camera({
@@ -154,13 +175,22 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
       registerCamera: jest.fn().mockResolvedValue(undefined),
       unregisterCamera: jest.fn().mockResolvedValue(undefined),
     };
+    roleFindBy = jest.fn((options: { id: FindOperator<string[]> }) =>
+      Promise.resolve(
+        options.id.value
+          .filter((id) => KNOWN_ROLES.includes(id))
+          .map((id) => Object.assign(new Role(), { id })),
+      ),
+    );
     service = new CamerasService(
       repo as unknown as Repository<Camera>,
-      createMockRepository<Role>() as unknown as Repository<Role>,
+      { findBy: roleFindBy } as unknown as Repository<Role>,
       tenantContext as unknown as TenantContextService,
       mediamtx as unknown as MediamtxService,
       undefined,
       workerNotifier as unknown as WorkerNotifierService,
+      undefined,
+      { get: () => faceFlag } as unknown as ConfigService,
     );
   });
 
@@ -168,7 +198,11 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
     const SOURCE = 'rtsp://admin:clave@10.0.0.9/stream';
 
     it('del actor: la cámara queda en SU condominio', async () => {
-      await service.create({ name: 'Portón Norte', sourceUrl: SOURCE });
+      await service.create({
+        name: 'Portón Norte',
+        sourceUrl: SOURCE,
+        roleIds: [ROLE_1],
+      });
 
       expect(repo.save).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -185,7 +219,11 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
       });
 
       await expect(
-        service.create({ name: 'Portón', sourceUrl: SOURCE }),
+        service.create({
+          name: 'Portón',
+          sourceUrl: SOURCE,
+          roleIds: [ROLE_1],
+        }),
       ).rejects.toThrow(ForbiddenException);
       expect(repo.save).not.toHaveBeenCalled();
     });
@@ -195,6 +233,7 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
         service.create({
           name: 'Portón',
           sourceUrl: SOURCE,
+          roleIds: [ROLE_1],
           organizationId: ORG_B,
         }),
       ).rejects.toThrow(ForbiddenException);
@@ -205,13 +244,18 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
       tenantContext.getContext.mockResolvedValue(SUPER_ADMIN);
 
       await expect(
-        service.create({ name: 'Portón', sourceUrl: SOURCE }),
+        service.create({
+          name: 'Portón',
+          sourceUrl: SOURCE,
+          roleIds: [ROLE_1],
+        }),
       ).rejects.toThrow(BadRequestException);
       expect(repo.save).not.toHaveBeenCalled();
 
       await service.create({
         name: 'Portón',
         sourceUrl: SOURCE,
+        roleIds: [ROLE_1],
         organizationId: ORG_B,
       });
       expect(repo.save).toHaveBeenCalledWith(
@@ -367,6 +411,513 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
     });
   });
 
+  describe('permiso de análisis (cameras.enable-ia)', () => {
+    const SOURCE = 'rtsp://admin:clave@10.0.0.9/stream';
+    const baseDto = { name: 'Portón', sourceUrl: SOURCE, roleIds: [ROLE_1] };
+
+    it('crear: sin el permiso, encender patentes o Guardián -> 403 con mensaje claro y sin guardar', async () => {
+      for (const flag of ['enableLpr', 'enableGuardian'] as const) {
+        const attempt = service.create(
+          { ...baseDto, [flag]: true },
+          WITHOUT_ENABLE_IA,
+        );
+        await expect(attempt).rejects.toThrow(ForbiddenException);
+        await expect(attempt).rejects.toThrow(
+          CAMERA_ANALYSIS_FORBIDDEN_MESSAGE,
+        );
+      }
+      expect(repo.save).not.toHaveBeenCalled();
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+    });
+
+    it('crear: sin el permiso solo se acepta ausente o false', async () => {
+      await service.create(baseDto, WITHOUT_ENABLE_IA);
+      await service.create(
+        { ...baseDto, enableLpr: false, enableGuardian: false },
+        WITHOUT_ENABLE_IA,
+      );
+
+      expect(repo.save).toHaveBeenCalledTimes(2);
+    });
+
+    it('crear: con el permiso puede encenderlos', async () => {
+      await service.create({ ...baseDto, enableLpr: true }, WITH_ENABLE_IA);
+
+      expect(repo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ enableLpr: true }),
+      );
+      expect(workerNotifier.registerCamera).toHaveBeenCalled();
+    });
+
+    it('editar: sin el permiso, cambiar un flag (encender O apagar) -> 403 sin guardar ni avisar', async () => {
+      rows[0].enableGuardian = true;
+
+      await expect(
+        service.update(CAM_A, { enableLpr: true }, WITHOUT_ENABLE_IA),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        service.update(CAM_A, { enableGuardian: false }, WITHOUT_ENABLE_IA),
+      ).rejects.toThrow(CAMERA_ANALYSIS_FORBIDDEN_MESSAGE);
+
+      expect(repo.save).not.toHaveBeenCalled();
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+      expect(workerNotifier.unregisterCamera).not.toHaveBeenCalled();
+    });
+
+    it('editar: enviar el mismo valor que ya tiene la cámara no es un cambio', async () => {
+      rows[0].enableLpr = true;
+      rows[0].enableGuardian = false;
+
+      await expect(
+        service.update(
+          CAM_A,
+          { enableLpr: true, enableGuardian: false, location: 'Nueva' },
+          WITHOUT_ENABLE_IA,
+        ),
+      ).resolves.toBeDefined();
+      expect(repo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ location: 'Nueva' }),
+      );
+    });
+
+    it('editar: sin tocar los flags, o con el permiso, pasa', async () => {
+      await service.update(CAM_A, { location: 'Otra' }, WITHOUT_ENABLE_IA);
+      await service.update(CAM_A, { enableLpr: true }, WITH_ENABLE_IA);
+
+      expect(repo.save).toHaveBeenCalledTimes(2);
+      expect(workerNotifier.registerCamera).toHaveBeenCalledWith(
+        CAM_A,
+        expect.any(String),
+        'cam-a',
+      );
+    });
+  });
+
+  describe('roles: una cámara no puede quedar sin roles', () => {
+    const SOURCE = 'rtsp://admin:clave@10.0.0.9/stream';
+
+    it.each([[undefined], [[]]])(
+      'crear con roleIds=%j -> 400 con mensaje claro y sin guardar',
+      async (roleIds) => {
+        const attempt = service.create({
+          name: 'Portón',
+          sourceUrl: SOURCE,
+          roleIds: roleIds as unknown as string[],
+        });
+
+        await expect(attempt).rejects.toThrow(BadRequestException);
+        await expect(attempt).rejects.toThrow(CAMERA_NEEDS_ROLE_MESSAGE);
+        expect(repo.save).not.toHaveBeenCalled();
+      },
+    );
+
+    it('crear con un rol inexistente -> 400 sin guardar (la validación de existencia se mantiene)', async () => {
+      await expect(
+        service.create({
+          name: 'Portón',
+          sourceUrl: SOURCE,
+          roleIds: [ROLE_1, 'rrrrrrrr-0000-4000-8000-0000000000ff'],
+        }),
+      ).rejects.toThrow('Algunos roles no existen');
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('crear con roles válidos los asigna', async () => {
+      await service.create({
+        name: 'Portón',
+        sourceUrl: SOURCE,
+        roleIds: [ROLE_1, ROLE_2],
+      });
+
+      const saved = (repo.save.mock.calls as Array<[Camera]>)[0][0];
+      expect(saved.roles.map((role) => role.id)).toEqual([ROLE_1, ROLE_2]);
+    });
+
+    it('editar con roleIds vacío -> 400 sin guardar', async () => {
+      rows[0].roles = [Object.assign(new Role(), { id: ROLE_1 })];
+
+      const attempt = service.update(CAM_A, { roleIds: [] });
+
+      await expect(attempt).rejects.toThrow(BadRequestException);
+      await expect(attempt).rejects.toThrow(CAMERA_NEEDS_ROLE_MESSAGE);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('editar sin roleIds conserva los roles; con roleIds los reemplaza', async () => {
+      rows[0].roles = [Object.assign(new Role(), { id: ROLE_1 })];
+
+      await service.update(CAM_A, { location: 'Otra' });
+      expect(
+        (repo.save.mock.calls as Array<[Camera]>)[0][0].roles.map((r) => r.id),
+      ).toEqual([ROLE_1]);
+
+      await service.update(CAM_A, { roleIds: [ROLE_2] });
+      expect(
+        (repo.save.mock.calls as Array<[Camera]>)[1][0].roles.map((r) => r.id),
+      ).toEqual([ROLE_2]);
+    });
+
+    it('editar con un rol inexistente -> 400 sin guardar', async () => {
+      await expect(
+        service.update(CAM_A, {
+          roleIds: ['rrrrrrrr-0000-4000-8000-0000000000ff'],
+        }),
+      ).rejects.toThrow('Algunos roles no existen');
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('desactivar corta todo (PATCH active=false)', () => {
+    beforeEach(() => {
+      process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
+      process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
+    });
+    afterEach(() => {
+      delete process.env.CAMERAS_REGISTER_IN_MEDIAMTX;
+      delete process.env.CAMERAS_PREVIEW_SUB_STREAM;
+    });
+
+    it('activa -> inactiva: no re-registra, da de baja ambos workers y el path, y marca la cámara sin registrar', async () => {
+      rows[0].enableLpr = true;
+      rows[0].enableGuardian = true;
+
+      await service.update(CAM_A, { active: false });
+
+      const saved = (repo.save.mock.calls as Array<[Camera]>)[0][0];
+      expect(saved.active).toBe(false);
+      expect(saved.registeredInMediamtx).toBe(false);
+      expect(mediamtx.registerSource).not.toHaveBeenCalled();
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+      expect(workerNotifier.unregisterCamera).toHaveBeenCalledWith(CAM_A);
+      expect(workerNotifier.unregisterCamera).toHaveBeenCalledWith(
+        `${CAM_A}_guardia`,
+      );
+      expect(mediamtx.deregisterSource).toHaveBeenCalledWith('cam-a');
+    });
+
+    it('desactivar y renombrar a la vez: desregistra el path que estaba registrado', async () => {
+      await service.update(CAM_A, { active: false, name: 'Otro nombre' });
+
+      expect(mediamtx.deregisterSource).toHaveBeenCalledWith('cam-a');
+      expect(mediamtx.registerSource).not.toHaveBeenCalled();
+    });
+
+    it('si el manager o MediaMTX fallan al desactivar, igual guarda', async () => {
+      workerNotifier.unregisterCamera.mockRejectedValue(new Error('caído'));
+      mediamtx.deregisterSource.mockRejectedValue(new Error('caído'));
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+
+      await expect(
+        service.update(CAM_A, { active: false }),
+      ).resolves.toBeDefined();
+
+      expect(repo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ active: false }),
+      );
+      warn.mockRestore();
+    });
+
+    it('ya inactiva y sigue inactiva: edita sin tocar MediaMTX ni los workers', async () => {
+      rows[0].active = false;
+      rows[0].registeredInMediamtx = false;
+      rows[0].enableLpr = true;
+
+      await service.update(CAM_A, { location: 'Otra', name: 'Otro nombre' });
+
+      expect(repo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ location: 'Otra', active: false }),
+      );
+      expect(mediamtx.registerSource).not.toHaveBeenCalled();
+      expect(mediamtx.deregisterSource).not.toHaveBeenCalled();
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+      expect(workerNotifier.unregisterCamera).not.toHaveBeenCalled();
+    });
+
+    it('inactiva -> activa: el flujo normal la vuelve a registrar (MediaMTX y workers)', async () => {
+      rows[0].active = false;
+      rows[0].registeredInMediamtx = false;
+      rows[0].enableLpr = true;
+
+      await service.update(CAM_A, { active: true });
+
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        'cam-a',
+        'rtsp://admin:secreto@10.0.0.1/a',
+      );
+      expect(workerNotifier.registerCamera).toHaveBeenCalled();
+    });
+
+    it('sigue activa: se registra como siempre', async () => {
+      await service.update(CAM_A, { location: 'Otra' });
+
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        'cam-a',
+        'rtsp://admin:secreto@10.0.0.1/a',
+      );
+      expect(mediamtx.deregisterSource).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('mountPath solo cambia si el nombre cambió de verdad', () => {
+    beforeEach(() => {
+      process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
+      process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
+    });
+    afterEach(() => {
+      delete process.env.CAMERAS_REGISTER_IN_MEDIAMTX;
+      delete process.env.CAMERAS_PREVIEW_SUB_STREAM;
+    });
+
+    it('reenviar el mismo nombre no mueve el mountPath ni el path de MediaMTX', async () => {
+      // `cam-a` no es el slug de "Cámara" (`camara`): antes se regeneraba igual.
+      await service.update(CAM_A, { name: 'Cámara', location: 'Otra' });
+
+      const saved = (repo.save.mock.calls as Array<[Camera]>)[0][0];
+      expect(saved.mountPath).toBe('cam-a');
+      expect(mediamtx.deregisterSource).not.toHaveBeenCalled();
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        'cam-a',
+        expect.any(String),
+      );
+    });
+
+    it('sin name tampoco lo toca', async () => {
+      await service.update(CAM_A, { location: 'Otra' });
+
+      expect((repo.save.mock.calls as Array<[Camera]>)[0][0].mountPath).toBe(
+        'cam-a',
+      );
+    });
+
+    it('un nombre distinto regenera el mountPath y reubica el path en MediaMTX', async () => {
+      await service.update(CAM_A, { name: 'Portón Sur' });
+
+      const saved = (repo.save.mock.calls as Array<[Camera]>)[0][0];
+      expect(saved.mountPath).toBe('porton-sur');
+      expect(mediamtx.deregisterSource).toHaveBeenCalledWith('cam-a');
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        'porton-sur',
+        expect.any(String),
+      );
+    });
+  });
+
+  describe('cámara desactivada: registro manual y flags de análisis', () => {
+    beforeEach(() => {
+      rows[0].active = false;
+      rows[0].registeredInMediamtx = false;
+    });
+
+    it('POST :id/register: no registra el path ni avisa a workers y explica por qué', async () => {
+      rows[0].enableLpr = true;
+
+      await expect(
+        service.registerInMediamtxWithReason(CAM_A),
+      ).resolves.toEqual({
+        registered: false,
+        reason: CAMERA_INACTIVE_REGISTER_REASON,
+      });
+      await expect(service.registerInMediamtx(CAM_A)).resolves.toBe(false);
+
+      expect(mediamtx.registerSource).not.toHaveBeenCalled();
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('POST :id/register de una cámara activa sigue registrando', async () => {
+      rows[0].active = true;
+
+      await expect(
+        service.registerInMediamtxWithReason(CAM_A),
+      ).resolves.toEqual({ registered: true });
+      expect(mediamtx.registerSource).toHaveBeenCalled();
+    });
+
+    it('enable-lpr: guarda el valor pero NO registra el worker', async () => {
+      await service.updateLprStatus(CAM_A, true);
+
+      expect(repo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ enableLpr: true }),
+      );
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+    });
+
+    it('enable-guardian: guarda el valor pero NO registra el worker', async () => {
+      await service.updateGuardianStatus(CAM_A, true);
+
+      expect(repo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ enableGuardian: true }),
+      );
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+    });
+
+    it('apagar el análisis de una cámara desactivada sigue dando de baja el worker', async () => {
+      await service.updateLprStatus(CAM_A, false);
+      await service.updateGuardianStatus(CAM_A, false);
+
+      expect(workerNotifier.unregisterCamera).toHaveBeenCalledWith(CAM_A);
+      expect(workerNotifier.unregisterCamera).toHaveBeenCalledWith(
+        `${CAM_A}_guardia`,
+      );
+    });
+
+    it('en una cámara ACTIVA enable-lpr y enable-guardian registran como siempre', async () => {
+      rows[0].active = true;
+
+      await service.updateLprStatus(CAM_A, true);
+      await service.updateGuardianStatus(CAM_A, true);
+
+      expect(workerNotifier.registerCamera).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('reactivar una cámara (active false -> true)', () => {
+    beforeEach(() => {
+      rows[0].active = false;
+      rows[0].registeredInMediamtx = false;
+    });
+
+    it.each([
+      ['Patentes', { enableLpr: true }],
+      ['Guardián', { enableGuardian: true }],
+    ])(
+      'con %s encendido y sin cameras.enable-ia -> 403 con el mensaje claro y sin guardar',
+      async (_name, flags) => {
+        Object.assign(rows[0], flags);
+
+        const attempt = service.update(
+          CAM_A,
+          { active: true },
+          WITHOUT_ENABLE_IA,
+        );
+
+        await expect(attempt).rejects.toThrow(ForbiddenException);
+        await expect(attempt).rejects.toThrow(
+          CAMERA_REACTIVATE_FORBIDDEN_MESSAGE,
+        );
+        expect(repo.save).not.toHaveBeenCalled();
+        expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+      },
+    );
+
+    it('con el permiso, reactiva', async () => {
+      rows[0].enableLpr = true;
+
+      await service.update(CAM_A, { active: true }, WITH_ENABLE_IA);
+
+      expect(repo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ active: true }),
+      );
+      expect(workerNotifier.registerCamera).toHaveBeenCalled();
+    });
+
+    it('sin análisis encendido basta cameras.update', async () => {
+      await expect(
+        service.update(CAM_A, { active: true }, WITHOUT_ENABLE_IA),
+      ).resolves.toBeDefined();
+    });
+
+    it('desactivar solo pide cameras.update, aunque tenga análisis encendido', async () => {
+      rows[0].active = true;
+      rows[0].enableLpr = true;
+
+      await expect(
+        service.update(CAM_A, { active: false }, WITHOUT_ENABLE_IA),
+      ).resolves.toBeDefined();
+    });
+
+    it('seguir activa (active:true sobre una activa) con análisis no pide el permiso', async () => {
+      rows[0].active = true;
+      rows[0].enableLpr = true;
+
+      await expect(
+        service.update(
+          CAM_A,
+          { active: true, location: 'x' },
+          WITHOUT_ENABLE_IA,
+        ),
+      ).resolves.toBeDefined();
+    });
+  });
+
+  describe('reactivar con CAMERAS_STRICT_REGISTRATION=true', () => {
+    let queryRunner: {
+      connect: jest.Mock;
+      startTransaction: jest.Mock;
+      commitTransaction: jest.Mock;
+      rollbackTransaction: jest.Mock;
+      release: jest.Mock;
+      manager: { save: jest.Mock };
+    };
+    let strictService: CamerasService;
+
+    beforeEach(() => {
+      process.env.CAMERAS_REGISTER_IN_MEDIAMTX = 'true';
+      process.env.CAMERAS_PREVIEW_SUB_STREAM = 'false';
+      process.env.CAMERAS_STRICT_REGISTRATION = 'true';
+      queryRunner = {
+        connect: jest.fn().mockResolvedValue(undefined),
+        startTransaction: jest.fn().mockResolvedValue(undefined),
+        commitTransaction: jest.fn().mockResolvedValue(undefined),
+        rollbackTransaction: jest.fn().mockResolvedValue(undefined),
+        release: jest.fn().mockResolvedValue(undefined),
+        manager: { save: jest.fn((entity: Camera) => Promise.resolve(entity)) },
+      };
+      strictService = new CamerasService(
+        repo as unknown as Repository<Camera>,
+        { findBy: roleFindBy } as unknown as Repository<Role>,
+        tenantContext as unknown as TenantContextService,
+        mediamtx as unknown as MediamtxService,
+        {
+          createQueryRunner: () => queryRunner,
+        } as unknown as DataSource,
+        workerNotifier as unknown as WorkerNotifierService,
+      );
+      rows[0].active = false;
+      rows[0].registeredInMediamtx = false;
+      rows[0].enableLpr = true;
+      rows[0].enableGuardian = true;
+    });
+    afterEach(() => {
+      delete process.env.CAMERAS_REGISTER_IN_MEDIAMTX;
+      delete process.env.CAMERAS_PREVIEW_SUB_STREAM;
+      delete process.env.CAMERAS_STRICT_REGISTRATION;
+    });
+
+    it('registra el path en MediaMTX y avisa a los workers según los flags, sin cambio de fuente', async () => {
+      await strictService.update(CAM_A, { active: true });
+
+      expect(mediamtx.registerSource).toHaveBeenCalledWith(
+        'cam-a',
+        'rtsp://admin:secreto@10.0.0.1/a',
+      );
+      expect(queryRunner.manager.save).toHaveBeenCalledWith(
+        expect.objectContaining({ registeredInMediamtx: true }),
+      );
+      expect(workerNotifier.registerCamera).toHaveBeenCalledWith(
+        CAM_A,
+        expect.any(String),
+        'cam-a',
+      );
+      expect(workerNotifier.registerCamera).toHaveBeenCalledWith(
+        `${CAM_A}_guardia`,
+        expect.any(String),
+        'cam-a',
+        'guardia',
+      );
+    });
+
+    it('una edición que no reactiva ni cambia la fuente no vuelve a registrar el path', async () => {
+      rows[0].active = true;
+
+      await strictService.update(CAM_A, { location: 'Otra' });
+
+      expect(mediamtx.registerSource).not.toHaveBeenCalled();
+    });
+  });
+
   it('DELETE /cameras/:id de otro condominio -> 404 sin borrar', async () => {
     await expect(service.remove(CAM_B)).rejects.toThrow(NotFoundException);
     expect(repo.delete).not.toHaveBeenCalled();
@@ -518,6 +1069,219 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
         type: 'intrusion',
       },
     ]);
+  });
+
+  describe('guardianPassageLine (bitácora peatonal)', () => {
+    const LINE = {
+      from: { x: 0.3, y: 0.6 },
+      to: { x: 0.7, y: 0.6 },
+      exitSide: 'left',
+    } as const;
+
+    it('guarda la línea en SU cámara como JSON plano y devuelve lo guardado', async () => {
+      // Puntos con prototipo ajeno (como las instancias del DTO).
+      const point = Object.create({ heredado: 1 }) as { x: number; y: number };
+      point.x = 0.3;
+      point.y = 0.6;
+
+      const result = await service.updateGuardianPassageLine(CAM_A, {
+        ...LINE,
+        from: point,
+      });
+
+      const saved = (repo.save.mock.calls[0] as [Camera])[0];
+      expect(saved.id).toBe(CAM_A);
+      expect(saved.guardianPassageLine).toEqual(LINE);
+      expect(Object.getPrototypeOf(saved.guardianPassageLine?.from)).toBe(
+        Object.prototype,
+      );
+      expect(result).toEqual({
+        id: CAM_A,
+        name: 'Cámara',
+        guardianPassageLine: LINE,
+      });
+    });
+
+    it('null la quita (la cámara deja de llevar bitácora)', async () => {
+      rows[0].guardianPassageLine = { ...LINE };
+
+      const result = await service.updateGuardianPassageLine(CAM_A, null);
+
+      expect(
+        (repo.save.mock.calls[0] as [Camera])[0].guardianPassageLine,
+      ).toBeNull();
+      expect(result.guardianPassageLine).toBeNull();
+    });
+
+    it('no toca al worker manager ni a MediaMTX (el worker la recoge por pull)', async () => {
+      await service.updateGuardianPassageLine(CAM_A, { ...LINE });
+
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+      expect(workerNotifier.unregisterCamera).not.toHaveBeenCalled();
+      expect(mediamtx.registerSource).not.toHaveBeenCalled();
+    });
+
+    it('cámara de otro condominio o inexistente -> 404 sin guardar', async () => {
+      await expect(
+        service.updateGuardianPassageLine(CAM_B, { ...LINE }),
+      ).rejects.toThrow(NotFoundException);
+      await expect(
+        service.updateGuardianPassageLine('no-existe', null),
+      ).rejects.toThrow(NotFoundException);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('un fallo de la BD no filtra el detalle: 500 genérico', async () => {
+      const error = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      repo.save.mockRejectedValueOnce(new Error('conexión caída: secreto'));
+
+      await expect(
+        service.updateGuardianPassageLine(CAM_A, { ...LINE }),
+      ).rejects.toMatchObject({
+        message: 'Error al guardar la línea de paso',
+      });
+      error.mockRestore();
+    });
+
+    it('las lecturas de cámara incluyen guardianPassageLine (la entidad completa)', async () => {
+      rows[0].guardianPassageLine = { ...LINE };
+
+      const one = await service.findOne(CAM_A);
+
+      expect(one.guardianPassageLine).toEqual(LINE);
+    });
+  });
+
+  describe('guardianFaceMode (módulo de rostro del Guardián)', () => {
+    const WITH_MANAGE = {
+      permissionNames: new Set(['cameras.enable-ia', 'biometrics.manage']),
+    };
+    const WITHOUT_MANAGE = { permissionNames: new Set(['cameras.enable-ia']) };
+
+    it('shadow exige ADEMÁS biometrics.manage: sin él 403 y no cambia nada', async () => {
+      await expect(
+        service.updateGuardianFace(CAM_A, 'shadow', WITHOUT_MANAGE),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('shadow sin actor falla cerrado (403)', async () => {
+      await expect(
+        service.updateGuardianFace(CAM_A, 'shadow'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('shadow con el interruptor FACE_ENROLLMENT_ENABLED apagado (o sin definir): 409 y no cambia nada', async () => {
+      for (const flag of ['false', undefined]) {
+        faceFlag = flag;
+        await expect(
+          service.updateGuardianFace(CAM_A, 'shadow', WITH_MANAGE),
+        ).rejects.toBeInstanceOf(ConflictException);
+      }
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('con el interruptor apagado se puede bajar de shadow a bestshot/off', async () => {
+      faceFlag = 'false';
+      rows[0].guardianFaceMode = 'shadow';
+
+      await expect(
+        service.updateGuardianFace(CAM_A, 'bestshot', WITHOUT_MANAGE),
+      ).resolves.toMatchObject({ guardianFaceMode: 'bestshot' });
+    });
+
+    it('la falta de permiso (403) se responde antes que el interruptor apagado (409)', async () => {
+      faceFlag = 'false';
+
+      await expect(
+        service.updateGuardianFace(CAM_A, 'shadow', WITHOUT_MANAGE),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('shadow con biometrics.manage se guarda', async () => {
+      const result = await service.updateGuardianFace(
+        CAM_A,
+        'shadow',
+        WITH_MANAGE,
+      );
+
+      expect(result.guardianFaceMode).toBe('shadow');
+    });
+
+    it('bajar de shadow a bestshot u off solo exige lo de siempre (sin biometrics.manage) y no toca los resultados guardados', async () => {
+      rows[0].guardianFaceMode = 'shadow';
+
+      await expect(
+        service.updateGuardianFace(CAM_A, 'bestshot', WITHOUT_MANAGE),
+      ).resolves.toMatchObject({ guardianFaceMode: 'bestshot' });
+      await expect(
+        service.updateGuardianFace(CAM_A, 'off', WITHOUT_MANAGE),
+      ).resolves.toMatchObject({ guardianFaceMode: 'off' });
+    });
+
+    it('guarda el nivel en SU cámara y devuelve lo guardado', async () => {
+      const result = await service.updateGuardianFace(CAM_A, 'bestshot');
+
+      const saved = (repo.save.mock.calls[0] as [Camera])[0];
+      expect(saved.id).toBe(CAM_A);
+      expect(saved.guardianFaceMode).toBe('bestshot');
+      expect(result).toEqual({
+        id: CAM_A,
+        name: 'Cámara',
+        guardianFaceMode: 'bestshot',
+      });
+    });
+
+    it('off lo apaga de nuevo', async () => {
+      rows[0].guardianFaceMode = 'bestshot';
+
+      const result = await service.updateGuardianFace(CAM_A, 'off');
+
+      expect(result.guardianFaceMode).toBe('off');
+    });
+
+    it('no toca al worker manager ni a MediaMTX (el worker lo recoge por pull)', async () => {
+      await service.updateGuardianFace(CAM_A, 'bestshot');
+
+      expect(workerNotifier.registerCamera).not.toHaveBeenCalled();
+      expect(workerNotifier.unregisterCamera).not.toHaveBeenCalled();
+      expect(mediamtx.registerSource).not.toHaveBeenCalled();
+    });
+
+    it('cámara de otro condominio o inexistente -> 404 sin guardar', async () => {
+      await expect(
+        service.updateGuardianFace(CAM_B, 'bestshot'),
+      ).rejects.toThrow(NotFoundException);
+      await expect(
+        service.updateGuardianFace('no-existe', 'bestshot'),
+      ).rejects.toThrow(NotFoundException);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('un fallo de la BD no filtra el detalle: 500 genérico', async () => {
+      const error = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+      repo.save.mockRejectedValueOnce(new Error('conexión caída: secreto'));
+
+      await expect(
+        service.updateGuardianFace(CAM_A, 'bestshot'),
+      ).rejects.toMatchObject({
+        message: 'Error al guardar el nivel de rostro',
+      });
+      error.mockRestore();
+    });
+
+    it('las lecturas de cámara incluyen guardianFaceMode (la entidad completa)', async () => {
+      rows[0].guardianFaceMode = 'bestshot';
+
+      const one = await service.findOne(CAM_A);
+
+      expect(one.guardianFaceMode).toBe('bestshot');
+    });
   });
 
   describe('lprSettings (plan LPR por cámara, F2)', () => {

@@ -7,15 +7,22 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  type OnModuleDestroy,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { hasActiveVisitHost } from '../visits/visit-host';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, type SelectQueryBuilder } from 'typeorm';
+import { MediaService, type MediaImage } from '../storage/media.service';
+import { decodeOptionalJpegBase64 } from '../storage/jpeg-image';
+import { plateCropKey, plateFrameKey } from '../storage/object-keys';
+import { toDetectionView, withDetectionView } from './detection-view';
 import { PlateDetection } from './entities/plate-detection.entity';
 import { AccessAttempt } from './entities/access-attempt.entity';
 import { Camera } from '../cameras/entities/camera.entity';
+import { loadCameraNames } from '../cameras/camera-names';
+import { containsPattern } from '../common/utils/like-pattern.util';
 import { CreatePlateDetectionDto } from './dto/create-plate-detection.dto';
 import { CreateAccessAttemptDto } from './dto/create-access-attempt.dto';
 import { RespondPendingDetectionDto } from './dto/respond-pending-detection.dto';
@@ -24,12 +31,21 @@ import { VisitsService } from '../visits/visits.service';
 import { User } from '../users/entities/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UsersService } from '../users/users.service';
-import {
-  NotificationType,
-  NotificationPriority,
-} from '../notifications/entities/notification.entity';
 import { HubGateway } from '../hub/hub.gateway';
-import { DoorOpenAuditor } from '../hub/door-open-auditor';
+import {
+  DoorOpenAuditor,
+  type DoorOpenAuditEntry,
+} from '../hub/door-open-auditor';
+import { GateSafetyService } from '../gate-safety/gate-safety.service';
+import {
+  HELD_START_SUFFIX_PATTERN,
+  heldOpenOutcomeText,
+  approvalGateWarningText,
+  heldOpenStartText,
+  type GateSafetyStatus,
+  type HeldOpenOutcome,
+  type OpenDisposition,
+} from '../gate-safety/gate-safety.types';
 import {
   applyTenantFilter,
   scopeWhere,
@@ -50,26 +66,119 @@ import { VisitEntryAlreadyRegisteredException } from '../visits/visit-entry-alre
 import { VisitExitAlreadyRegisteredException } from '../visits/visit-exit-already-registered.exception';
 import { errorMessage } from '../common/utils/error-message.util';
 import { maskPlate } from '../common/privacy/pii-mask';
+import {
+  expirePendingAttempts,
+  fireAndForgetPendingAttemptsExpired,
+} from './pending-attempt-expiry';
 import { parseVisitExitCooldownMinutes } from '../config/env.validation';
 import {
   DUPLICATE_ACCESS_DECISION,
+  PENDING_DECISION_TTL_MINUTES,
   REGISTERED_ACCESS_DECISION,
   type AccessDecision,
 } from './access-decision';
+import {
+  DEFAULT_ATTEMPTS_LIMIT,
+  MAX_ATTEMPTS_LIMIT,
+  type AttemptStatsQueryDto,
+  type ListAttemptsQueryDto,
+} from './dto/list-attempts-query.dto';
 import { normalizeChileanPlate } from '../common/utils/chilean-format.util';
-import { isRegisterOnly } from '../cameras/lpr-settings';
+import {
+  emitsOnLineCrossing,
+  fixedAccessDirection,
+  isRegisterOnly,
+} from '../cameras/lpr-settings';
 import { VehiclePassage } from './entities/vehicle-passage.entity';
 import { VehiclePassagesService } from './vehicle-passages.service';
 import {
+  directionMismatchReason,
+  lineCrossingBlockReason,
   methodForDirection,
   readDirection,
   verifyReadingSource,
 } from './vehicle-passage-direction';
 
+/** Un solo aviso por vehículo de residente sin propietario cada 24 h (no en cada pasada). */
+const RESIDENT_WITHOUT_OWNER_DEDUPE_SECONDS = 24 * 60 * 60;
+
+/**
+ * Una misma patente no autorizada frente a la misma cámara y en el mismo
+ * sentido es UN aviso por ventana (el LPR la lee muchas veces).
+ */
+export const UNAUTHORIZED_DEDUPE_SECONDS = 120;
+
+/** Clave de dedupe de `vehicle.unauthorized`: cámara + hash de la patente (nunca la patente) + sentido. */
+export function unauthorizedDedupeKey(
+  cameraId: string | null,
+  plate: string,
+  isExit: boolean,
+): string {
+  const plateHash = createHash('sha256')
+    .update(plate.toUpperCase().replace(/[^A-Z0-9]/g, ''))
+    .digest('hex')
+    .slice(0, 24);
+  return `unauthorized:${cameraId ?? 'sin-camara'}:${isExit ? 'out' : 'in'}:${plateHash}`;
+}
+
 /** Usuario de la sesión que responde una detección pendiente. */
 export interface PendingDetectionResponder {
   id: string;
   name: string;
+  /**
+   * The actor may open the gate (`access.manual-open` or super-admin).
+   * Approving a pass opens the gate, so approving requires it.
+   */
+  canOpenGate: boolean;
+}
+
+/** 403 when a responder without the opening permission tries to approve. */
+export const APPROVE_WITHOUT_OPEN_PERMISSION_MESSAGE =
+  'Aprobar este paso abre el portón y tu cuenta no tiene el permiso de apertura manual (access.manual-open). Pide a un administrador que te lo asigne, o rechaza el paso.';
+
+/**
+ * Result of the physical gate order triggered by approving a pending pass.
+ * `modules` is how many physical hubs received the order; `opened` is
+ * `modules > 0` (delivery, not a confirmation from the firmware).
+ */
+export interface GateOpenResult {
+  opened: boolean;
+  modules: number;
+  /**
+   * Raw gate-safety interlock status when the order was issued (additive; absent
+   * if it could not be read). A human-triggered opening never waits for it.
+   */
+  gateSafety?: GateSafetyStatus;
+}
+
+/**
+ * Contract of `PATCH /detections/pending/:id/respond`. `gate` is ALWAYS
+ * present: an object when the pass was approved AND the gate was ordered,
+ * `null` when no order was issued (denied, or approved with `openGate: false`).
+ */
+export interface RespondPendingDetectionResult {
+  attempt: ReturnType<typeof withDetectionView<AccessAttempt>>;
+  decision: RespondPendingDetectionDto['decision'];
+  gate: GateOpenResult | null;
+}
+
+/**
+ * Camera whose reading asked for the concierge's approval, as the API shows
+ * it. `null` when the attempt did not request one (or predates the column).
+ * Differs from `detection.cameraName` when an access camera promoted a pass
+ * started by a register-only camera.
+ */
+export interface RequestedByCamera {
+  id: string;
+  name: string | null;
+}
+
+function requestedByCamera(
+  attempt: Pick<AccessAttempt, 'requestedByCameraId'>,
+  names: ReadonlyMap<string, string>,
+): RequestedByCamera | null {
+  const id = attempt.requestedByCameraId;
+  return id ? { id, name: names.get(id) ?? null } : null;
 }
 
 /** Motivo con el que escala una visita cuyo anfitrión ya no está activo. */
@@ -88,9 +197,42 @@ interface AccessOutcome {
   isExit: boolean;
 }
 
+/** Resultado de la subida de las dos imágenes de una detección. */
+type ImageUploads = Promise<{
+  cropKey: string | null;
+  frameKey: string | null;
+  cropOk: boolean;
+  frameOk: boolean;
+}>;
+
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/** Motivo del intento `Registrado` de una cámara desactivada o sin Patentes. */
+export const CAMERA_NOT_ANALYZING_REASON =
+  'Cámara desactivada o con Patentes apagado: no se evalúa acceso';
+
+/**
+ * ¿Esta cámara puede decidir acceso (y por tanto abrir el portón o promover
+ * una pasada)? Solo si está activa, tiene Patentes encendido y no es de solo
+ * registro. Es el único criterio: la ingesta no confía en que el manager haya
+ * dado de baja el worker de una cámara apagada.
+ */
+function cameraDecidesAccess(
+  camera: Pick<Camera, 'active' | 'enableLpr' | 'lprSettings'>,
+): boolean {
+  return (
+    camera.active === true &&
+    camera.enableLpr === true &&
+    !isRegisterOnly(camera.lprSettings)
+  );
+}
+
 @Injectable()
-export class DetectionsService {
+export class DetectionsService implements OnModuleDestroy {
   private readonly logger = new Logger(DetectionsService.name);
+  /** Subidas de imágenes en vuelo (no bloquean la decisión de acceso). */
+  private readonly inFlightUploads = new Set<Promise<void>>();
   /**
    * Espera tras el ingreso (o la salida) de una visita en la que el LPR no
    * registra el paso contrario (ms, VISIT_EXIT_COOLDOWN_MINUTES).
@@ -111,8 +253,10 @@ export class DetectionsService {
     private readonly doorOpenAuditor: DoorOpenAuditor,
     @Inject(forwardRef(() => VisitsService))
     private readonly visitsService: VisitsService,
+    private readonly media: MediaService,
     configService: ConfigService,
     private readonly passages: VehiclePassagesService,
+    private readonly gateSafety: GateSafetyService,
   ) {
     this.exitCooldownMs =
       parseVisitExitCooldownMinutes(
@@ -195,11 +339,15 @@ export class DetectionsService {
    * notificación de acceso y sin `sendDoorOpen`. Es la única salida de
    * `createDetection` para estas cámaras y se evalúa antes de cualquier efecto.
    */
-  private async registerOnly(saved: PlateDetection, passage: VehiclePassage) {
+  private async registerOnly(
+    saved: PlateDetection,
+    passage: VehiclePassage,
+    reason = 'Cámara en modo solo registro: no se evalúa acceso',
+  ) {
     const att = this.attemptsRepo.create({
       detection: saved,
       decision: REGISTERED_ACCESS_DECISION,
-      reason: 'Cámara en modo solo registro: no se evalúa acceso',
+      reason,
       // La dirección es la de la PASADA (la mejor fuente de todas las cámaras).
       method: methodForDirection(passage.direction, REGISTER_UNKNOWN_METHOD),
       residente: null,
@@ -251,7 +399,163 @@ export class DetectionsService {
     };
   }
 
+  /**
+   * `POST /detections/plates`. La respuesta sale SIN imágenes, rutas ni claves
+   * (`toDetectionView`): el worker solo mira el código HTTP y la detección
+   * embebida en el intento no debe arrastrar nada de R2.
+   */
   async createDetection(
+    input: CreatePlateDetectionDto,
+    keyOrganizationId: string,
+  ) {
+    const result = await this.ingestDetection(input, keyOrganizationId);
+    return {
+      ...result,
+      detection: toDetectionView(result.detection),
+      attempt: result.attempt ? withDetectionView(result.attempt) : null,
+    };
+  }
+
+  /**
+   * Valida las imágenes del worker (400 si no son JPEG base64 dentro del tope)
+   * y devuelve el DTO LIMPIO: sin `meta.snapshot_jpeg_b64`, sin
+   * `meta.full_frame_jpeg_b64` y sin `full_frame_path` (deprecado, ignorado
+   * a propósito: un worker anterior que aún lo manda no debe recibir 400).
+   */
+  private extractImages(dto: CreatePlateDetectionDto): {
+    clean: CreatePlateDetectionDto;
+    crop: Buffer | undefined;
+    frame: Buffer | undefined;
+  } {
+    const crop = decodeOptionalJpegBase64(
+      dto.meta?.snapshot_jpeg_b64,
+      'meta.snapshot_jpeg_b64',
+    );
+    const frame = decodeOptionalJpegBase64(
+      dto.meta?.full_frame_jpeg_b64,
+      'meta.full_frame_jpeg_b64',
+    );
+    const { full_frame_path: _ignoredLegacyPath, meta, ...rest } = dto;
+    void _ignoredLegacyPath;
+    if (!meta) {
+      return { clean: rest, crop, frame };
+    }
+    const {
+      snapshot_jpeg_b64: _crop,
+      full_frame_jpeg_b64: _frame,
+      ...cleanMeta
+    } = meta;
+    void _crop;
+    void _frame;
+    return { clean: { ...rest, meta: cleanMeta }, crop, frame };
+  }
+
+  /**
+   * Asigna AHORA las claves de R2 del recorte y del cuadro (quedan en la fila
+   * que `claim` persiste) y lanza la subida SIN esperarla: abrir el portón no
+   * puede depender de la latencia de R2 (la velocidad del LPR es prioridad).
+   * Si R2 falla o tarda, `MediaService.storeImage` deja la imagen en la cola de
+   * respaldo y la clave sigue valiendo. Solo si ni la cola la recibe
+   * (`dropped`) `settleImages` vacía esa clave de la fila. La promesa devuelta
+   * nunca rechaza.
+   */
+  private startImageUploads(
+    ent: PlateDetection,
+    crop: Buffer | undefined,
+    frame: Buffer | undefined,
+    organizationId: string,
+  ): ImageUploads {
+    const now = new Date();
+    ent.plateCropKey = crop ? plateCropKey(organizationId, now) : null;
+    ent.fullFrameKey = frame ? plateFrameKey(organizationId, now) : null;
+    const upload = async (
+      body: Buffer | undefined,
+      key: string | null,
+    ): Promise<boolean> => {
+      if (!body || !key) return true;
+      try {
+        return (await this.media.storeImage(key, body)) !== 'dropped';
+      } catch (error) {
+        this.logger.error(
+          `Falló la subida de una imagen: ${errorMessage(error)}`,
+        );
+        return false;
+      }
+    };
+    const done = Promise.all([
+      upload(crop, ent.plateCropKey),
+      upload(frame, ent.fullFrameKey),
+    ]).then(([cropOk, frameOk]) => ({
+      cropKey: ent.plateCropKey,
+      frameKey: ent.fullFrameKey,
+      cropOk,
+      frameOk,
+    }));
+    this.track(done.then(() => undefined));
+    return done;
+  }
+
+  /**
+   * Cuando la subida termina: si la cola tampoco aceptó una imagen, vacía su
+   * clave en la fila (condicionado a que siga siendo esa) para no prometer una
+   * imagen que no existe. En segundo plano; nunca rechaza.
+   */
+  private settleImages(uploads: ImageUploads, detectionId: string): void {
+    this.track(
+      uploads
+        .then(async (result) => {
+          if (!result.cropOk && result.cropKey) {
+            await this.detectionsRepo.update(
+              { id: detectionId, plateCropKey: result.cropKey },
+              { plateCropKey: null },
+            );
+          }
+          if (!result.frameOk && result.frameKey) {
+            await this.detectionsRepo.update(
+              { id: detectionId, fullFrameKey: result.frameKey },
+              { fullFrameKey: null },
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          this.logger.error(
+            `No se pudo reconciliar las imágenes de la detección ${detectionId}: ${errorMessage(error)}`,
+          );
+        }),
+    );
+  }
+
+  /** Si la ingesta falla tras lanzar la subida, no deja los objetos huérfanos. */
+  private discardImages(uploads: ImageUploads): void {
+    this.track(
+      uploads
+        .then(async (result) => {
+          const keys = [result.cropKey, result.frameKey].filter(
+            (key): key is string => typeof key === 'string',
+          );
+          await this.media.deleteImages(keys);
+        })
+        .catch(() => undefined),
+    );
+  }
+
+  private track(promise: Promise<void>): void {
+    this.inFlightUploads.add(promise);
+    void promise.finally(() => this.inFlightUploads.delete(promise));
+  }
+
+  /** Espera las subidas en vuelo (cierre ordenado y tests). */
+  async flushImageUploads(): Promise<void> {
+    while (this.inFlightUploads.size > 0) {
+      await Promise.all([...this.inFlightUploads]);
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.flushImageUploads();
+  }
+
+  private async ingestDetection(
     input: CreatePlateDetectionDto,
     keyOrganizationId: string,
   ) {
@@ -259,14 +563,18 @@ export class DetectionsService {
       input.cameraId,
       keyOrganizationId,
     );
-    const dto = this.normalizeIncomingPlate(input);
+    const normalized = this.normalizeIncomingPlate(input);
+    const { clean: dto, crop, frame } = this.extractImages(normalized);
 
-    // Mapear DTO a la entidad PlateDetection. Usamos el campo `meta` como JSONB
-    // para guardar bbox, snapshot y estadísticas de caracteres.
+    // Mapear DTO (ya sin imágenes) a la entidad PlateDetection. `meta` es JSONB
+    // y guarda bbox y estadísticas de caracteres; las imágenes viven en R2.
     const ent = this.detectionsRepo.create(dto);
     // Tarea #19 + A2: el condominio es el de la cámara, que ya se verificó
     // igual al de la API key.
     ent.organizationId = camera.organizationId;
+    // Las claves se asignan antes de `claim` (quedan en la fila que persiste) y
+    // la subida corre en paralelo: NO se espera antes de decidir el acceso.
+    const uploads = this.startImageUploads(ent, crop, frame, keyOrganizationId);
 
     // Pasadas (E6): ANTES de cualquier efecto, bajo el advisory lock de
     // (condominio, patente), se guarda la detección y se decide si es una
@@ -302,9 +610,17 @@ export class DetectionsService {
           : {}),
       };
     }
-    const claim = await this.passages.claim(ent, reading, {
-      decidesAccess: !isRegisterOnly(camera.lprSettings),
-    });
+    let claim: Awaited<ReturnType<VehiclePassagesService['claim']>>;
+    try {
+      claim = await this.passages.claim(ent, reading, {
+        decidesAccess: cameraDecidesAccess(camera),
+        fixedDirection: fixedAccessDirection(camera.lprSettings) ?? undefined,
+      });
+    } catch (error) {
+      this.discardImages(uploads);
+      throw error;
+    }
+    this.settleImages(uploads, claim.detection.id);
     if (claim.kind === 'sighting') {
       this.logger.log(
         `Detección ${claim.detection.id} (${maskPlate(dto.plate)}) agregada como evidencia de la pasada ${claim.passage.id}`,
@@ -355,9 +671,44 @@ export class DetectionsService {
     if (isRegisterOnly(camera.lprSettings)) {
       return this.registerOnly(saved, passage);
     }
+    // Una cámara desactivada, o con Patentes apagado, NUNCA decide acceso ni
+    // abre el portón, aunque su worker siga leyendo (reinicio, carrera con la
+    // baja del worker, ingesta directa con la API key): solo registra.
+    if (!cameraDecidesAccess(camera)) {
+      return this.registerOnly(saved, passage, CAMERA_NOT_ANALYZING_REASON);
+    }
+    // Cámara con `emitOn: 'lineCrossing'`: solo una lectura con cruce de línea
+    // verificado (fuente efectiva `line`, ya validada contra la configuración)
+    // y en el sentido configurado puede abrir. El worker ya descarta el resto;
+    // esto cubre a un worker desactualizado que emita sin exigir el cruce.
+    if (emitsOnLineCrossing(camera.lprSettings)) {
+      const effective = verifyReadingSource(
+        readDirection(saved.meta?.direction, saved.meta?.direction_source),
+        camera.lprSettings,
+      );
+      const blockReason = lineCrossingBlockReason(
+        camera.lprSettings?.direction,
+        effective,
+      );
+      if (blockReason !== null) {
+        return this.registerOnly(saved, passage, blockReason);
+      }
+    }
+    // Cámara de acceso con sentido fijo (`entry`/`exit`) a la que OTRAS cámaras
+    // le establecieron el sentido contrario en la pasada: `claim` ya la dejó
+    // sin decidir (`passage.decidesAccess = false`, p. ej. una pasada huérfana
+    // tomada sin promover). Solo registra, igual que una de solo registro.
+    const fixedDirection = fixedAccessDirection(camera.lprSettings);
+    if (fixedDirection !== null && !passage.decidesAccess) {
+      return this.registerOnly(
+        saved,
+        passage,
+        directionMismatchReason(fixedDirection),
+      );
+    }
 
     const pending = (reason: string) =>
-      this.createPendingDetectionForConcierge(saved, reason, passage);
+      this.createPendingDetectionForConcierge(saved, reason, passage, camera);
 
     // FIX aislamiento cross-tenant en la apertura física autónoma del portón
     // (rama feature/cierre-fases-1-2, hallazgo reportado): hasta acá, la
@@ -416,9 +767,18 @@ export class DetectionsService {
         // propietario sigue siendo miembro ACTIVO del condominio de la
         // cámara. Sin propietario, propietario deshabilitado o que dejó el
         // condominio -> lo decide el conserje (el portón no abre solo).
-        return await pending(
+        const escalated = await pending(
           'Vehículo de residente sin propietario activo en el condominio - requiere aprobación',
         );
+        // No es un "no autorizado": el vehículo SÍ es de un residente, lo que
+        // falló es que su propietario ya no está activo. Se avisa aparte a
+        // administración (portería ya recibe la espera de aprobación).
+        await this.notifyResidentWithoutOwner(
+          vehicle,
+          cameraOrganizationId,
+          escalated.attempt?.id,
+        );
+        return escalated;
       }
       if (accessRule === 'allow') {
         // Vehículo con nivel de acceso de residente y propietario activo
@@ -584,11 +944,13 @@ export class DetectionsService {
       await this.sendDetectionNotifications(
         dto.plate,
         decision,
-        reason,
         isExit,
         residente,
         vehicle,
         saved.organizationId,
+        savedAtt.id,
+        saved.id,
+        saved.cameraId,
       );
     }
 
@@ -598,30 +960,12 @@ export class DetectionsService {
       this.logger.log(
         `🚗 Placa autorizada (${maskPlate(dto.plate)}) detectada en la detección ${saved.id}. Enviando comando de apertura al Portón Vehicular...`,
       );
-      // Fase 1, Bloque A1.1 (H2): dirigido por el `organizationId` de la
-      // detección (`saved.organizationId`, tarea #19), nunca un broadcast
-      // global. Fase 4 · P4 (D7): `sendDoorOpen` entrega solo a los hubs
-      // FÍSICOS del condominio, nunca a un kiosko web.
-      const commandId = randomUUID();
-      const modules = this.hubGateway.sendDoorOpen(
-        { hubId: null, organizationId: saved.organizationId },
-        {
-          type: 'vehicular',
-          plate: dto.plate,
-          commandId,
-        },
-      );
-      // Auditoría best-effort de la apertura física (no la retrasa ni la
-      // impide; la patente se enmascara al guardarse).
-      this.doorOpenAuditor.record({
-        source: 'lpr',
-        accessType: 'vehicular',
-        organizationId: saved.organizationId,
-        modules,
-        commandId,
-        detectionId: saved.id,
-        plate: dto.plate,
-      });
+      // Interlock con la puerta peatonal (`gate-safety`): la hoja del portón
+      // corre hacia ella, así que si hay una persona en esa zona la apertura
+      // espera EN SEGUNDO PLANO (la respuesta al worker LPR, con timeout de
+      // 10 s, no la espera). Sin zona configurada, o con la puerta libre, se
+      // abre acá mismo como siempre.
+      await this.openGateWhenSafe(saved, savedAtt, dto.plate);
     }
 
     return {
@@ -631,6 +975,285 @@ export class DetectionsService {
       passage: this.passages.summarize(passage),
       deduplicated: false,
     };
+  }
+
+  /**
+   * Orders the vehicular gate to open (hubs of the condominium) and audits it.
+   * Shared by the automatic LPR opening and the concierge approval, so both
+   * use the same path. `sendDoorOpen` throwing propagates to the caller; the
+   * audit is best-effort (`record` never throws). Returns how many physical
+   * hubs received the order.
+   */
+  private orderVehicularOpen(
+    organizationId: string | null,
+    plate: string,
+    commandId: string,
+    audit: Pick<
+      DoorOpenAuditEntry,
+      'source' | 'detectionId' | 'userId' | 'attemptId' | 'gateSafetyStatus'
+    >,
+  ): number {
+    // Fase 1, Bloque A1.1 (H2): dirigido por el `organizationId` de la
+    // detección, nunca un broadcast global. Fase 4 · P4 (D7): `sendDoorOpen`
+    // entrega solo a los hubs FÍSICOS del condominio, nunca a un kiosko web.
+    const modules = this.hubGateway.sendDoorOpen(
+      { hubId: null, organizationId },
+      { type: 'vehicular', plate, commandId },
+    );
+    // Auditoría best-effort de la apertura física (no la retrasa ni la
+    // impide; la patente se enmascara al guardarse).
+    this.doorOpenAuditor.record({
+      ...audit,
+      accessType: 'vehicular',
+      organizationId,
+      modules,
+      commandId,
+      plate,
+    });
+    return modules;
+  }
+
+  /**
+   * Gate order after the concierge APPROVED a pending pass (the atomic claim
+   * was already won and persisted). Never throws: a failure to order or audit
+   * the opening does not undo the approval; it is logged and `opened` is false.
+   *
+   * A human-triggered opening NEVER waits for the gate-safety interlock: it
+   * opens at once and the raw interlock status is recorded (audit + result).
+   */
+  private async openGateForApproval(
+    attempt: AccessAttempt,
+    responder: PendingDetectionResponder,
+  ): Promise<GateOpenResult> {
+    // Only the attempt's own condominium: a legacy attempt without one opens
+    // nothing (no fallback to the detection's).
+    const organizationId = attempt.organizationId;
+    const plate = attempt.detection?.plate;
+    if (!organizationId || !plate) {
+      this.logger.warn(
+        `Aprobación ${attempt.id}: sin condominio o patente, no se ordena la apertura`,
+      );
+      return { opened: false, modules: 0 };
+    }
+    const gateSafety = await this.gateSafety.statusForHuman(organizationId);
+    const commandId = randomUUID();
+    const audit = {
+      source: 'lpr-approval' as const,
+      detectionId: attempt.detection?.id ?? null,
+      userId: responder.id,
+      attemptId: attempt.id,
+      gateSafetyStatus: gateSafety,
+    };
+    try {
+      const modules = this.orderVehicularOpen(
+        organizationId,
+        plate,
+        commandId,
+        audit,
+      );
+      return {
+        opened: modules > 0,
+        modules,
+        ...(gateSafety ? { gateSafety } : {}),
+      };
+    } catch (error) {
+      this.logger.error(
+        `No se pudo ordenar la apertura tras aprobar el intento ${attempt.id} (commandId=${commandId}): ${errorMessage(error)}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+      try {
+        this.doorOpenAuditor.record({
+          ...audit,
+          accessType: 'vehicular',
+          organizationId,
+          modules: 0,
+          commandId,
+          plate,
+        });
+      } catch (auditError) {
+        this.logger.warn(
+          `No se pudo auditar la apertura fallida (commandId=${commandId}): ${errorMessage(auditError)}`,
+        );
+      }
+      return {
+        opened: false,
+        modules: 0,
+        ...(gateSafety ? { gateSafety } : {}),
+      };
+    }
+  }
+
+  /**
+   * Abre el portón por una patente autorizada respetando el interlock de la
+   * puerta peatonal. Si tiene que esperar, deja el rastro: auditoría de cada
+   * etapa y el `reason` del intento (sin tocar su `decision`). No lanza: la
+   * decisión de acceso ya está guardada y la respuesta al worker no depende de
+   * este registro.
+   */
+  private async openGateWhenSafe(
+    saved: PlateDetection,
+    attempt: AccessAttempt,
+    plate: string,
+  ): Promise<void> {
+    // Cadena por intento: el texto final nunca se escribe antes que el inicial.
+    let written: Promise<void> = Promise.resolve();
+    let resolved = false;
+    // Si `open()` lanza en la rama inmediata es el mismo fallo que tenía la
+    // apertura directa: se propaga igual.
+    const disposition: OpenDisposition = await this.gateSafety.openWhenClear(
+      saved.organizationId,
+      () => {
+        const commandId = randomUUID();
+        this.orderVehicularOpen(saved.organizationId, plate, commandId, {
+          source: 'lpr',
+          detectionId: saved.id,
+        });
+        return commandId;
+      },
+      (outcome) => {
+        resolved = true;
+        written = written.then(() =>
+          this.recordHeldOpenOutcome(saved, attempt, plate, outcome),
+        );
+        return written;
+      },
+    );
+    if (disposition === 'opened') return;
+
+    const joined = disposition === 'joined';
+    this.doorOpenAuditor.recordHold({
+      event: joined ? 'joined' : 'held',
+      organizationId: saved.organizationId,
+      detectionId: saved.id,
+      plate,
+    });
+    if (!resolved) {
+      written = written.then(() =>
+        this.writeAttemptReason(attempt, heldOpenStartText(joined)),
+      );
+    }
+    await written;
+  }
+
+  /** Desenlace de una apertura retenida: auditoría, texto del intento y aviso. */
+  private async recordHeldOpenOutcome(
+    saved: PlateDetection,
+    attempt: AccessAttempt,
+    plate: string,
+    outcome: HeldOpenOutcome,
+  ): Promise<void> {
+    this.doorOpenAuditor.recordHold({
+      event: outcome.kind,
+      organizationId: saved.organizationId,
+      detectionId: saved.id,
+      plate,
+      heldMs: outcome.heldMs,
+      commandId: outcome.kind === 'released' ? outcome.commandId : undefined,
+    });
+
+    const text = heldOpenOutcomeText(outcome);
+    await this.writeAttemptReason(attempt, text, true);
+
+    if (outcome.kind === 'released') return;
+    await this.notifyGateOpenCancelled(saved.organizationId, plate, text);
+  }
+
+  /**
+   * Agrega `gateText` al FINAL del `reason` del intento con UN solo UPDATE
+   * atómico en SQL (`reason || ' - ' || texto`, acotado por id y condominio):
+   * no reescribe el valor desde una copia vieja, así que un cambio concurrente
+   * del `reason` no se pisa. Con `replaceStart`, si el `reason` termina en el
+   * sufijo de "retenida" que escribió esta misma retención, se quita en la
+   * misma sentencia antes de agregar el desenlace: queda exactamente UN sufijo
+   * del interlock al final (si otro texto se agregó después, el de inicio ya no
+   * es el último, no se toca y el desenlace se agrega igual). La columna es
+   * `text` (sin tope de largo).
+   */
+  private async writeAttemptReason(
+    attempt: AccessAttempt,
+    gateText: string,
+    replaceStart = false,
+  ): Promise<void> {
+    try {
+      const base = replaceStart
+        ? `regexp_replace(COALESCE("reason", ''), CAST(:strip AS text), '')`
+        : `COALESCE("reason", '')`;
+      const qb = this.attemptsRepo
+        .createQueryBuilder()
+        .update(AccessAttempt)
+        .set({
+          reason: () => `${base} || ' - ' || CAST(:suffix AS text)`,
+        })
+        .where('"id" = :attemptId', { attemptId: attempt.id });
+      if (attempt.organizationId) {
+        qb.andWhere('"organizationId" = :organizationId', {
+          organizationId: attempt.organizationId,
+        });
+      }
+      qb.setParameters({ suffix: gateText, strip: HELD_START_SUFFIX_PATTERN });
+      await qb.execute();
+    } catch (error) {
+      this.logger.error(
+        `No se pudo registrar el estado de la apertura en el intento ${attempt.id}: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Aviso al personal de portería del condominio de que una patente autorizada
+   * NO abrió el portón (evento `gate.not-opened`). No hay un evento propio en
+   * el feed de seguridad en tiempo real (`sendToOrganizationSecurity`), así que
+   * va por la tubería de avisos.
+   */
+  private async notifyGateOpenCancelled(
+    organizationId: string | null,
+    plate: string,
+    reason: string,
+  ): Promise<void> {
+    try {
+      await this.notificationsService.notify({
+        eventKey: 'gate.not-opened',
+        recipients: { organizationId },
+        title: 'Apertura automática del portón no realizada',
+        message: `El vehículo con patente ${maskPlate(plate)} estaba autorizado, pero el portón no se abrió. ${reason}.`,
+      });
+    } catch (error) {
+      this.logger.error(
+        `No se pudo avisar a portería de la apertura no realizada: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Avisa `vehicle.resident-without-owner` a administración. Como mucho UNO por
+   * vehículo cada 24 h (`dedupe`), para que no avise en cada pasada del mismo
+   * auto. Nunca lanza: la decisión de acceso ya está tomada.
+   */
+  private async notifyResidentWithoutOwner(
+    vehicle: Vehicle,
+    organizationId: string,
+    attemptId: string | undefined,
+  ): Promise<void> {
+    try {
+      await this.notificationsService.notify({
+        eventKey: 'vehicle.resident-without-owner',
+        recipients: { organizationId },
+        message: `El vehículo con patente ${maskPlate(vehicle.plate)} figura como de un residente, pero su propietario ya no está activo en el condominio. Revisa a quién pertenece.`,
+        data: {
+          vehicleId: vehicle.id,
+          plate: maskPlate(vehicle.plate),
+          ...(attemptId ? { attemptId } : {}),
+        },
+        dedupe: {
+          key: `resident-without-owner:${vehicle.id}`,
+          windowSeconds: RESIDENT_WITHOUT_OWNER_DEDUPE_SECONDS,
+        },
+      });
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo avisar el vehículo sin propietario ${vehicle.id}: ${errorMessage(error)}`,
+      );
+    }
   }
 
   /**
@@ -788,8 +1411,8 @@ export class DetectionsService {
   /**
    * Patentes (en mayúsculas) de los vehículos de la familia de un actor
    * acotado a su familia (Fase 4 · P5.C), con la fecha desde la que la
-   * familia puede ver su historial: el registro del vehículo (corrección P5,
-   * cyber M3). Sin familia, ninguna: un residente sin familia no ve
+   * familia puede ver su historial: `Vehicle.scopeSince` (registro del vehículo
+   * o último cambio de dueño/patente; corrección P5, cyber M3). Sin familia, ninguna: un residente sin familia no ve
    * detecciones. Si la familia registró dos veces la misma patente, cuenta la
    * fecha más antigua.
    */
@@ -808,7 +1431,9 @@ export class DetectionsService {
     const sinceByPlate = new Map<string, Date>();
     for (const vehicle of vehicles) {
       const plate = vehicle.plate.toUpperCase();
-      const since = vehicle.createdAt;
+      // `scopeSince` (not `createdAt`): it also moves when the owner or the
+      // plate changes, so a family never sees history from before it owned it.
+      const since = vehicle.scopeSince;
       const current = sinceByPlate.get(plate);
       if (!current || since < current) {
         sinceByPlate.set(plate, since);
@@ -875,7 +1500,7 @@ export class DetectionsService {
       return [];
     }
 
-    return query.getMany();
+    return (await query.getMany()).map(toDetectionView);
   }
 
   /**
@@ -904,7 +1529,8 @@ export class DetectionsService {
       // Referencia por id: TypeORM solo necesita la clave foránea.
       att.residente = { id: dto.residenteId } as User;
     }
-    return this.attemptsRepo.save(att);
+    // La detección cargada trae base64, claves de R2 y rutas: sale su vista pública.
+    return withDetectionView(await this.attemptsRepo.save(att));
   }
 
   /**
@@ -944,105 +1570,306 @@ export class DetectionsService {
     // Sin pasadas (p. ej. la tool del agente, que solo lee la decisión): se
     // evitan las dos consultas extra y `passage` va en `null`.
     if (options.withPassages === false) {
-      return attempts.map((attempt) => ({ ...attempt, passage: null }));
+      return attempts.map((attempt) => ({
+        ...withDetectionView(attempt),
+        passage: null,
+      }));
     }
     // Cada intento expone su pasada (dirección, fuente y últimas lecturas de
     // todas las cámaras); `passage: null` si es anterior a las pasadas.
-    return this.passages.attachPassages(attempts);
+    return (await this.passages.attachPassages(attempts)).map((attempt) =>
+      withDetectionView(attempt),
+    );
   }
 
   /**
-   * Enviar notificaciones de detección según el tipo de vehículo
-   * - Si es un vehículo de visita: notificar a la familia y al conserje
-   * - Cualquier otra detección: notificar solo al conserje
+   * `GET /detections/plates/attempts`: una página `{ items, total }` de
+   * intentos de acceso (del más nuevo al más antiguo) con filtros por
+   * decisión, cámara, rango de fechas y patente. Mismo alcance que
+   * `listAttempts`: condominio del actor y, sin `condominium.view-all`, solo
+   * las patentes de su familia. Cada intento trae el nombre de la cámara de su
+   * detección y de cada avistamiento de su pasada.
+   */
+  async findAttemptsPage(
+    query: ListAttemptsQueryDto,
+    tenantScope: TenantContext,
+    familyScope: FamilyScope | null = null,
+  ) {
+    const qb = this.attemptsRepo
+      .createQueryBuilder('attempt')
+      .leftJoinAndSelect('attempt.detection', 'detection')
+      .leftJoinAndSelect('attempt.residente', 'residente')
+      .leftJoinAndSelect('residente.family', 'family')
+      .orderBy('attempt.createdAt', 'DESC')
+      .addOrderBy('attempt.id', 'DESC')
+      .take(Math.min(query.limit ?? DEFAULT_ATTEMPTS_LIMIT, MAX_ATTEMPTS_LIMIT))
+      .skip(query.offset ?? 0);
+
+    applyTenantFilter(qb, 'attempt', tenantScope);
+    if (!(await this.restrictToFamilyPlates(qb, familyScope))) {
+      return { items: [], total: 0 };
+    }
+    this.applyAttemptRange(qb, query.from, query.to);
+    if (query.decision) {
+      qb.andWhere('attempt.decision = :decisionFilter', {
+        decisionFilter: query.decision,
+      });
+    }
+    if (query.cameraId) {
+      qb.andWhere('detection.cameraId IN (:...cameraRefs)', {
+        cameraRefs: await this.cameraReferences(query.cameraId),
+      });
+    }
+    // Patente: se normaliza (mayúsculas, sin espacios ni símbolos) y se acota
+    // antes de armar el patrón; los comodines de LIKE se escapan.
+    const plate = containsPattern(
+      normalizeChileanPlate((query.search ?? '').slice(0, 100)),
+    );
+    if (plate) {
+      qb.andWhere('UPPER(detection.plate) LIKE :plateSearch', {
+        plateSearch: plate,
+      });
+    }
+
+    const [attempts, total] = await qb.getManyAndCount();
+    return { items: await this.presentAttempts(attempts), total };
+  }
+
+  /**
+   * `GET /detections/plates/attempts/:id`: un intento con la misma forma que
+   * un item del listado y el MISMO alcance (condominio y familia). 404 si no
+   * existe o está fuera de alcance (no revela qué ids existen).
+   */
+  async findAttemptById(
+    id: string,
+    tenantScope: TenantContext,
+    familyScope: FamilyScope | null = null,
+  ) {
+    const qb = this.attemptsRepo
+      .createQueryBuilder('attempt')
+      .leftJoinAndSelect('attempt.detection', 'detection')
+      .leftJoinAndSelect('attempt.residente', 'residente')
+      .leftJoinAndSelect('residente.family', 'family')
+      .where('attempt.id = :attemptId', { attemptId: id });
+
+    applyTenantFilter(qb, 'attempt', tenantScope);
+    if (!(await this.restrictToFamilyPlates(qb, familyScope))) {
+      throw new NotFoundException('Intento de acceso no encontrado');
+    }
+    const attempt = await qb.getOne();
+    if (!attempt) {
+      throw new NotFoundException('Intento de acceso no encontrado');
+    }
+    return (await this.presentAttempts([attempt]))[0];
+  }
+
+  /**
+   * `GET /detections/plates/attempts/stats`: totales del rango con el mismo
+   * alcance que el listado. `pending` son los que esperan al conserje AHORA
+   * (los vencidos no cuentan: ya no se pueden responder).
+   * OJO: la LISTA (`listAttempts`) sí puede traer pendientes ya vencidos (el
+   * frontend los muestra como "Sin respuesta"), así que `stats.pending` puede ser
+   * menor que la cantidad de filas "Pendiente" de la lista.
+   */
+  async attemptStats(
+    query: AttemptStatsQueryDto,
+    tenantScope: TenantContext,
+    familyScope: FamilyScope | null = null,
+  ): Promise<{ total: number; denied: number; pending: number }> {
+    const qb = this.attemptsRepo
+      .createQueryBuilder('attempt')
+      .leftJoin('attempt.detection', 'detection')
+      .select('COUNT(*)', 'total')
+      .addSelect(
+        'COUNT(*) FILTER (WHERE attempt.decision = :deniedDecision)',
+        'denied',
+      )
+      .addSelect(
+        'COUNT(*) FILTER (WHERE attempt.decision = :pendingDecision AND (attempt."expiresAt" IS NULL OR attempt."expiresAt" >= :statsNow))',
+        'pending',
+      )
+      .setParameters({
+        deniedDecision: 'Denegado',
+        pendingDecision: 'Pendiente',
+        statsNow: new Date(),
+      });
+
+    applyTenantFilter(qb, 'attempt', tenantScope);
+    if (!(await this.restrictToFamilyPlates(qb, familyScope))) {
+      return { total: 0, denied: 0, pending: 0 };
+    }
+    this.applyAttemptRange(qb, query.from, query.to);
+
+    const row = await qb.getRawOne<{
+      total: string;
+      denied: string;
+      pending: string;
+    }>();
+    return {
+      total: Number(row?.total ?? 0),
+      denied: Number(row?.denied ?? 0),
+      pending: Number(row?.pending ?? 0),
+    };
+  }
+
+  /** Rango `[from, to]` (inclusivo) sobre la fecha del intento; 400 si está invertido. */
+  private applyAttemptRange<T extends object>(
+    qb: SelectQueryBuilder<T>,
+    from: string | undefined,
+    to: string | undefined,
+  ): void {
+    if (from && to && new Date(from).getTime() > new Date(to).getTime()) {
+      throw new BadRequestException('from no puede ser posterior a to');
+    }
+    if (from) {
+      qb.andWhere('attempt.createdAt >= :rangeFrom', {
+        rangeFrom: new Date(from),
+      });
+    }
+    if (to) {
+      qb.andWhere('attempt.createdAt <= :rangeTo', { rangeTo: new Date(to) });
+    }
+  }
+
+  /**
+   * Valores con los que las detecciones guardan una cámara: su id y, como el
+   * worker a veces manda el `mountPath` (con o sin `_guardia`), también ese.
+   */
+  private async cameraReferences(cameraId: string): Promise<string[]> {
+    const references = new Set([cameraId]);
+    if (UUID_PATTERN.test(cameraId)) {
+      const camera = await this.cameraRepository.findOne({
+        where: { id: cameraId },
+        select: { id: true, mountPath: true },
+      });
+      if (camera?.mountPath) {
+        references.add(camera.mountPath);
+        references.add(`${camera.mountPath}_guardia`);
+      }
+    }
+    return [...references];
+  }
+
+  /**
+   * Intentos como los ve la API de trazabilidad: pasada con sus avistamientos,
+   * detección en su vista pública y el nombre actual de cada cámara
+   * (`detection.cameraName` y `passage.sightings[].cameraName`; `null` si la
+   * cámara ya no existe).
+   */
+  private async presentAttempts(attempts: AccessAttempt[]) {
+    const views = (await this.passages.attachPassages(attempts)).map(
+      (attempt) => withDetectionView(attempt),
+    );
+    const references = views.flatMap((attempt) => [
+      ...(attempt.detection ? [attempt.detection.cameraId] : []),
+      ...(attempt.requestedByCameraId ? [attempt.requestedByCameraId] : []),
+      ...(attempt.passage?.sightings.map((s) => s.cameraId) ?? []),
+    ]);
+    const names = await loadCameraNames(this.cameraRepository, references);
+    return views.map((attempt) => ({
+      ...attempt,
+      requestedByCamera: requestedByCamera(attempt, names),
+      detection: attempt.detection
+        ? {
+            ...attempt.detection,
+            cameraName: names.get(attempt.detection.cameraId) ?? null,
+          }
+        : attempt.detection,
+      passage: attempt.passage
+        ? {
+            ...attempt.passage,
+            sightings: attempt.passage.sightings.map((sighting) => ({
+              ...sighting,
+              cameraName: names.get(sighting.cameraId) ?? null,
+            })),
+          }
+        : null,
+    }));
+  }
+
+  /**
+   * Avisos de una lectura de patente ya decidida:
+   *  - vehículo de visita con anfitrión: aviso al anfitrión
+   *    (`visit.vehicle-detected`);
+   *  - lectura permitida: `plate.read-allowed` al personal de portería
+   *    (viene APAGADO de fábrica: cada quien lo enciende);
+   *  - cualquier otra decisión: `vehicle.unauthorized` a portería y
+   *    administración.
    *
-   * Fix cross-tenant (mismo leak que `createPendingDetectionForConcierge`,
-   * cerrado en el mismo follow-up): notificar a los conserjes vía
-   * `notifyByRoleForOrganization` (filtra por la tabla `member`) en vez de
-   * `notifyByRole`, que ignora la organización y llegaba a los conserjes de
-   * TODOS los condominios en CADA detección de patente (no solo las
-   * pendientes). El aviso directo al host (`notificationsService.create` más
-   * abajo) no necesita este scoping: va a un `recipientId` puntual ya
-   * resuelto (el residente/host de la visita), no es un broadcast por rol.
+   * Los destinatarios los resuelve la tubería por permiso y SIEMPRE dentro del
+   * condominio de la cámara (cámara legacy sin condominio: no se avisa a
+   * nadie, fail-closed). El texto lleva la patente enmascarada y no repite el
+   * `reason` (puede traer el nombre del visitante): el detalle se ve en la
+   * trazabilidad del intento.
    */
   private async sendDetectionNotifications(
     plate: string,
     decision: string,
-    reason: string,
     isExit: boolean,
     residente: User | null,
     vehicle: Vehicle | null,
     organizationId: string | null,
+    attemptId: string,
+    detectionId: string,
+    cameraId: string | null,
   ) {
     try {
       const action = isExit ? 'salida' : 'entrada';
-      const actionCapitalized = isExit ? 'Salida' : 'Entrada';
-
-      // Determinar el tipo de notificación según la decisión
-      const notificationType =
-        decision === 'Permitido'
-          ? NotificationType.VEHICLE_DETECTED
-          : NotificationType.UNKNOWN_VEHICLE;
-
-      // Prioridad alta para accesos denegados, normal para permitidos
-      const priority =
-        decision === 'Permitido'
-          ? NotificationPriority.NORMAL
-          : NotificationPriority.HIGH;
+      const allowed = decision === 'Permitido';
+      const maskedPlate = maskPlate(plate);
 
       // Si el vehículo es de visitante y hay un residente (host) asociado
       // (P5.C: por su nivel de acceso; la carrocería no dice si es de visita)
       if (vehicle?.accessLevel === VehicleAccessLevel.VISITOR && residente) {
-        // Notificar solo al host (creador de la visita) — recipientId puntual,
-        // no un broadcast por rol, no requiere scoping por organización.
-        await this.notificationsService.create({
-          recipientId: residente.id,
-          type: notificationType,
-          title: `${actionCapitalized} de Visita Detectada`,
-          message: `Se detectó la ${action} del vehículo de visita con patente ${plate}. ${reason}`,
-          priority,
-          data: {
-            plate,
-            decision,
-            reason,
-            isExit,
-            detectionType: 'visit',
-          },
+        await this.notificationsService.notify({
+          eventKey: 'visit.vehicle-detected',
+          recipients: { organizationId, hostId: residente.id },
+          title: `${isExit ? 'Salida' : 'Entrada'} de tu visita detectada`,
+          message: `Se detectó la ${action} del vehículo de tu visita (patente ${maskedPlate}). ${allowed ? 'Se permitió el acceso.' : 'No se permitió el acceso.'}`,
+          data: { attemptId, detectionId, decision, isExit },
         });
-
         this.logger.log(
-          `Notificación de visita enviada al host para patente ${maskPlate(plate)}`,
+          `Aviso de visita enviado al host para patente ${maskedPlate}`,
         );
       }
 
-      // Notificar a los conserjes del MISMO condominio que la detección.
-      // Fail-closed en cámaras legacy sin organización asignada
-      // (organizationId === null, pre-tarea #19): en vez de dejar que
-      // `notifyByRoleForOrganization` compare "null === null" (que en teoría
-      // podría calzar con un conserje sin membresía registrada), se opta
-      // explícitamente por NO notificar a nadie — preferible a arriesgar un
-      // broadcast o un match accidental cross-tenant.
+      // Cámara legacy sin condominio (pre-tarea #19): no se avisa a nadie.
       if (organizationId === null) {
         this.logger.warn(
-          `Detección de patente ${maskPlate(plate)} sin organizationId (cámara legacy) — no se notifica a conserjes (fail-closed)`,
+          `Detección de patente ${maskedPlate} sin organizationId (cámara legacy) — no se avisa a portería (fail-closed)`,
         );
-      } else {
-        await this.notificationsService.notifyByRoleForOrganization(
-          'Conserje',
-          organizationId,
-          notificationType,
-          `Detección de Vehículo - ${actionCapitalized}`,
-          `Se detectó la ${action} del vehículo con patente ${plate}. Decisión: ${decision}. ${reason}`,
-          { priority },
-        );
-
-        this.logger.log(
-          `Notificación enviada a conserjes para detección ${maskPlate(plate)}`,
-        );
+        return;
       }
+
+      await this.notificationsService.notify({
+        eventKey: allowed ? 'plate.read-allowed' : 'vehicle.unauthorized',
+        recipients: { organizationId },
+        title: allowed
+          ? `Patente leída: ${isExit ? 'salida' : 'entrada'} permitida`
+          : `Vehículo no autorizado: ${action}`,
+        message: allowed
+          ? `Se leyó la patente ${maskedPlate} en la ${action}: acceso permitido.`
+          : `Un vehículo con patente ${maskedPlate} intentó la ${action} y no fue autorizado.`,
+        data: { attemptId, detectionId, decision, isExit },
+        routeParams: { attemptId },
+        // Un vehículo no autorizado frente a la cámara se lee muchas veces:
+        // misma patente + misma cámara (+ dirección) dentro de la ventana es
+        // UN aviso. La clave lleva un hash de la patente, nunca la patente.
+        ...(allowed
+          ? {}
+          : {
+              dedupe: {
+                key: unauthorizedDedupeKey(cameraId, plate, isExit),
+                windowSeconds: UNAUTHORIZED_DEDUPE_SECONDS,
+              },
+            }),
+      });
+      this.logger.log(
+        `Aviso enviado a portería por la detección ${maskedPlate}`,
+      );
     } catch (error) {
       this.logger.error(
-        `Error al enviar notificaciones de detección: ${errorMessage(error)}`,
+        `Error al enviar avisos de detección: ${errorMessage(error)}`,
         error instanceof Error ? error.stack : undefined,
       );
       // No lanzar el error para no interrumpir el flujo de detección
@@ -1056,6 +1883,7 @@ export class DetectionsService {
     detection: PlateDetection,
     reason: string,
     passage: VehiclePassage,
+    camera: Pick<Camera, 'id' | 'name'>,
   ) {
     // Fase 4 · P7.L: sin `reason` (puede traer el nombre del visitante) y con
     // la patente parcial.
@@ -1067,9 +1895,9 @@ export class DetectionsService {
     const t1 = detection.detectionTimestamp || detection.createdAt.getTime();
     const responseTimeMs = Date.now() - t1;
 
-    // Crear AccessAttempt con decisión "Pendiente" (expira en 5 minutos)
+    // Crear AccessAttempt con decisión "Pendiente" (expira en `PENDING_DECISION_TTL_MINUTES`)
     const expiresAt = new Date();
-    expiresAt.setMinutes(expiresAt.getMinutes() + 5);
+    expiresAt.setMinutes(expiresAt.getMinutes() + PENDING_DECISION_TTL_MINUTES);
 
     const attempt = this.attemptsRepo.create({
       detection,
@@ -1080,6 +1908,10 @@ export class DetectionsService {
       expiresAt,
       respondedBy: null,
       respondedAt: null,
+      // The camera whose reading asked for the decision (an access camera). If
+      // it promoted a pass started by a register-only camera, `detection`
+      // still points to that first reading; this field names the real asker.
+      requestedByCameraId: camera.id,
       responseTimeMs, // Tiempo hasta notificación al conserje
       organizationId: detection.organizationId, // Tarea #19: hereda de la detección
     });
@@ -1102,34 +1934,36 @@ export class DetectionsService {
       );
     }
 
-    // Fix cross-tenant (follow-up post-auditoría Fase 0/1): notificar SOLO a
-    // los conserjes del condominio de la detección (vía `notifyByRoleForOrganization`,
-    // que filtra por la tabla `member`) — antes se usaba `notifyByRole`, que
-    // notifica a TODOS los conserjes de la plataforma sin importar su
-    // organización, filtrando conserjes de otros condominios con la
-    // detección pendiente de otro.
-    const notifications =
-      await this.notificationsService.notifyByRoleForOrganization(
-        'Conserje',
-        detection.organizationId,
-        NotificationType.UNKNOWN_VEHICLE,
-        'Vehículo No Reconocido - Requiere Aprobación',
-        `Se detectó el vehículo con patente ${detection.plate}. ${reason}. Por favor, revisa y toma una decisión.`,
-        {
-          priority: NotificationPriority.HIGH,
-          data: {
-            attemptId: savedAttempt.id,
-            detectionId: detection.id,
-            plate: detection.plate,
-            reason,
-            expiresAt: expiresAt.toISOString(),
-            fullFramePath: detection.full_frame_path,
-            requiresAction: true,
-          },
-        },
-      );
+    // Aviso que PIDE RESPUESTA (`vehicle.pending`) al personal de portería del
+    // condominio de la detección (por permiso, nunca por nombre de rol; solo
+    // de ese condominio). La espera vence con el intento (`expiresAt`), y
+    // cuando UNO responde (`respondToPendingDetection`) el aviso queda
+    // resuelto para todos. Sin el `reason` (puede traer el nombre del
+    // visitante) ni la patente completa: el detalle se ve por id al abrirlo.
+    const notifications = await this.notificationsService.notify({
+      eventKey: 'vehicle.pending',
+      recipients: { organizationId: detection.organizationId },
+      title: 'Vehículo esperando respuesta',
+      message: `Hay un vehículo con patente ${maskPlate(detection.plate)} esperando en el portón. Revisa y decide si entra.`,
+      data: {
+        attemptId: savedAttempt.id,
+        detectionId: detection.id,
+        plate: maskPlate(detection.plate),
+        // Camera whose reading asked for the approval (the deciding one).
+        cameraId: camera.id,
+        cameraName: camera.name ?? null,
+        // Sin ruta ni clave: el cuadro se pide con `detectionId` a
+        // `GET /detections/plates/:id/frame` solo si `hasFrame`.
+        hasFrame: Boolean(detection.fullFrameKey),
+      },
+      routeParams: { attemptId: savedAttempt.id },
+      response: {
+        expiresAt,
+        ref: { type: 'detection-attempt', id: savedAttempt.id },
+      },
+    });
 
-    // Guardar el ID de la notificación (tomamos la primera ya que notifyByRole devuelve array)
+    // Guardar el ID de la notificación (tomamos la primera: hay una por destinatario)
     if (notifications && notifications.length > 0) {
       savedAttempt.notificationId = notifications[0].id;
       await this.attemptsRepo.save(savedAttempt);
@@ -1167,7 +2001,16 @@ export class DetectionsService {
     responder: PendingDetectionResponder,
     dto: RespondPendingDetectionDto,
     tenantScope: TenantContext,
-  ) {
+  ): Promise<RespondPendingDetectionResult> {
+    // Approving opens the gate: same permission as the manual opening. A
+    // denial only needs `detections.approve` (checked by the controller).
+    // `openGate` defaults to true and only matters when approving (ignored on
+    // a denial). Approving WITHOUT opening never touches the gate, so it only
+    // needs `detections.approve`.
+    const opensGate = dto.decision === 'approved' && dto.openGate !== false;
+    if (opensGate && !responder.canOpenGate) {
+      throw new ForbiddenException(APPROVE_WITHOUT_OPEN_PERMISSION_MESSAGE);
+    }
     const scopedWhere = scopeWhere({ id: attemptId }, tenantScope);
     const attempt = await this.attemptsRepo.findOne({
       where: scopedWhere,
@@ -1183,11 +2026,16 @@ export class DetectionsService {
     }
 
     const decision = dto.decision === 'approved' ? 'Permitido' : 'Denegado';
-    const finalReason =
-      dto.response ||
-      (dto.decision === 'approved'
-        ? 'Aprobado manualmente por conserje'
-        : 'Rechazado manualmente por conserje');
+    const approvedWithoutOpening =
+      dto.decision === 'approved' && dto.openGate === false;
+    const finalReason = approvedWithoutOpening
+      ? dto.response
+        ? `${dto.response} - Aprobado sin abrir el portón`
+        : 'Aprobado manualmente por conserje sin abrir el portón'
+      : dto.response ||
+        (dto.decision === 'approved'
+          ? 'Aprobado manualmente por conserje'
+          : 'Rechazado manualmente por conserje');
     const respondedAt = new Date();
 
     const claimed = await this.claimPendingAttempt(
@@ -1213,13 +2061,44 @@ export class DetectionsService {
     attempt.respondedBy = { id: responder.id, name: responder.name } as User;
     attempt.respondedAt = respondedAt;
 
+    // ORDEN: la decisión ya está guardada (el claim de arriba es el UPDATE que
+    // la persiste, y solo llega acá quien lo ganó) y RECIÉN ahora se resuelven
+    // los avisos. El primero que responde gana: el aviso queda resuelto para
+    // TODO el personal de portería (antes los demás lo seguían viendo
+    // pendiente). Si el aviso falla, la decisión no se pierde.
+    await this.notificationsService.resolveByRef(
+      { type: 'detection-attempt', id: attempt.id },
+      {
+        resolution: dto.decision === 'approved' ? 'approved' : 'rejected',
+        resolvedById: responder.id,
+      },
+    );
+
     this.logger.log(
       `✅ Detección ${attemptId} ${dto.decision === 'approved' ? 'aprobada' : 'rechazada'} por el usuario ${responder.id}`,
     );
 
+    // The decision is already persisted (claim won). Only an approval that won
+    // the claim and asked to open orders the gate; a denial or an approval
+    // with `openGate: false` never does and reports `gate: null` (no order
+    // was issued, unlike `{ opened: false }`, which means "no hub answered").
+    const gate = opensGate
+      ? await this.openGateForApproval(attempt, responder)
+      : null;
+    if (gate) {
+      const warning = approvalGateWarningText(gate.gateSafety);
+      if (warning) {
+        // The gate opened with a person at the door / no signal: leave it in
+        // the attempt's reason (stable prefix "Apertura con aviso").
+        await this.writeAttemptReason(attempt, warning);
+        attempt.reason = `${attempt.reason} - ${warning}`;
+      }
+    }
+
     return {
-      attempt,
+      attempt: withDetectionView(attempt),
       decision: dto.decision,
+      gate,
     };
   }
 
@@ -1251,7 +2130,8 @@ export class DetectionsService {
       .set(patch)
       .where('id = :attemptId', { attemptId: attempt.id })
       .andWhere('decision = :pending', { pending: 'Pendiente' })
-      .andWhere('("expiresAt" IS NULL OR "expiresAt" >= :now)', { now });
+      // A pending attempt without a deadline is never answerable.
+      .andWhere('("expiresAt" IS NOT NULL AND "expiresAt" >= :now)', { now });
     if (!tenantScope.isSuperAdmin) {
       query.andWhere('"organizationId" = :claimOrgId', {
         claimOrgId: attempt.organizationId,
@@ -1280,11 +2160,19 @@ export class DetectionsService {
     if (current.decision !== 'Pendiente') {
       throw this.alreadyProcessed(current.decision);
     }
-    if (current.expiresAt && now > current.expiresAt) {
-      await this.attemptsRepo.update(
+    if (!current.expiresAt || now > current.expiresAt) {
+      const expired = await this.attemptsRepo.update(
         { id: current.id, decision: 'Pendiente' },
         { decision: 'Expirado', reason: 'Tiempo de decisión expirado' },
       );
+      if (expired.affected) {
+        // Sin esperar: el aviso no demora la respuesta de error al conserje.
+        fireAndForgetPendingAttemptsExpired(
+          this.attemptsRepo,
+          this.notificationsService,
+          [current.id],
+        );
+      }
       throw new BadRequestException('Esta detección ha expirado');
     }
     throw new ConflictException(
@@ -1305,17 +2193,15 @@ export class DetectionsService {
   async listPendingDetections(tenantScope: TenantContext) {
     const now = new Date();
 
-    // Primero marcar las expiradas (global, ver docstring)
-    await this.attemptsRepo
-      .createQueryBuilder()
-      .update(AccessAttempt)
-      .set({
-        decision: 'Expirado',
-        reason: 'Tiempo de decisión expirado',
-      })
-      .where('decision = :decision', { decision: 'Pendiente' })
-      .andWhere('expiresAt < :now', { now })
-      .execute();
+    // Primero marcar las expiradas (global, ver docstring) y avisar de las
+    // que vencen ahora (`vehicle.pending-expired`, un solo aviso por intento).
+    // Es una lectura: los avisos de lo que vence ahora salen en segundo plano
+    // (`background`), no demoran el listado.
+    await expirePendingAttempts(this.attemptsRepo, this.notificationsService, {
+      now,
+      reason: 'Tiempo de decisión expirado',
+      background: true,
+    });
 
     // Luego obtener las que siguen pendientes, del condominio del actor
     const query = this.attemptsRepo
@@ -1328,7 +2214,55 @@ export class DetectionsService {
 
     applyTenantFilter(query, 'attempt', tenantScope);
 
-    return query.getMany();
+    const attempts = (await query.getMany()).map((attempt) =>
+      withDetectionView(attempt),
+    );
+    const names = await loadCameraNames(
+      this.cameraRepository,
+      attempts.flatMap((attempt) =>
+        attempt.requestedByCameraId ? [attempt.requestedByCameraId] : [],
+      ),
+    );
+    return attempts.map((attempt) => ({
+      ...attempt,
+      requestedByCamera: requestedByCamera(attempt, names),
+    }));
+  }
+
+  /**
+   * Imagen de una detección (`crop` = recorte de la patente, `frame` =
+   * cuadro completo). MISMO alcance que `listDetections`: condominio del
+   * actor (super-admin: todos) y, sin `condominium.view-all`, solo las
+   * patentes de los vehículos de su familia posteriores a su registro. Ajena,
+   * de otra familia, anonimizada, inexistente o sin imagen: `null` (el
+   * controller responde el mismo 404 en todos los casos).
+   */
+  async findDetectionImage(
+    id: string,
+    kind: 'crop' | 'frame',
+    tenantScope: TenantContext,
+    familyScope: FamilyScope | null,
+  ): Promise<MediaImage | null> {
+    const query = this.detectionsRepo
+      .createQueryBuilder('detection')
+      .where('detection.id = :detectionId', { detectionId: id })
+      .andWhere('detection.anonymizedAt IS NULL');
+    applyTenantFilter(query, 'detection', tenantScope);
+    if (!(await this.restrictToFamilyPlates(query, familyScope))) {
+      return null;
+    }
+    const detection = await query.getOne();
+    if (!detection) return null;
+    if (kind === 'frame') {
+      return detection.fullFrameKey
+        ? await this.media.readImage(detection.fullFrameKey)
+        : null;
+    }
+    // El recorte legacy (base64 en `meta`) se sirve hasta que el traspaso lo mueva.
+    return await this.media.resolveImage({
+      key: detection.plateCropKey,
+      legacyBase64: detection.meta?.snapshot_jpeg_b64 ?? null,
+    });
   }
 
   /**
@@ -1357,11 +2291,30 @@ export class DetectionsService {
     }
 
     if (attempt.expiresAt && new Date() > attempt.expiresAt) {
-      // Marcar como expirado
-      attempt.decision = 'Expirado';
-      attempt.reason = 'Tiempo de decisión expirado';
-      await this.attemptsRepo.save(attempt);
-      return { active: false, reason: 'Detección expirada' };
+      // Marcar como expirado SOLO si sigue pendiente: si un conserje respondió
+      // entre la lectura y este UPDATE, su decisión no se pisa ni se avisa un
+      // "el portón no se abrió" falso.
+      const expired = await this.attemptsRepo.update(
+        { id: attempt.id, decision: 'Pendiente' },
+        { decision: 'Expirado', reason: 'Tiempo de decisión expirado' },
+      );
+      if (expired.affected) {
+        fireAndForgetPendingAttemptsExpired(
+          this.attemptsRepo,
+          this.notificationsService,
+          [attempt.id],
+        );
+        return { active: false, reason: 'Detección expirada' };
+      }
+      const current = await this.attemptsRepo.findOne({
+        where: scopeWhere({ id: attempt.id }, tenantScope),
+      });
+      return {
+        active: false,
+        reason: current
+          ? `Intento ya procesado: ${current.decision}`
+          : 'Intento de acceso no encontrado',
+      };
     }
 
     return { active: true };

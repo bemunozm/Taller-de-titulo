@@ -18,3 +18,13 @@ import { LPR_MATCHABLE } from './visit-state-machine';
 export const NON_TERMINAL_VISIT_STATUSES: ReadonlySet<VisitStatus> = new Set(
   LPR_MATCHABLE,
 );
+
+/**
+ * Duración máxima de la ventana de una visita (`validUntil - validFrom`): un
+ * año. Sin tope, una visita podía quedar vigente décadas. La valida el
+ * servicio al crear y al editar.
+ */
+export const MAX_VISIT_WINDOW_MS = 365 * 24 * 60 * 60 * 1000;
+
+/** Máximo de usos (check-ins) que se puede fijar a una visita. */
+export const MAX_VISIT_USES = 1000;

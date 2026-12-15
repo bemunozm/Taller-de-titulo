@@ -36,12 +36,31 @@ function backendMessage(data: unknown): string | null {
 export class ApiError extends Error {
   readonly status: number | null
   readonly field: string | null
+  /** Segundos de espera que el servidor indica en un 429 (`Retry-After` o `retryAfterSeconds`), o `null`. */
+  readonly retryAfterSeconds: number | null
+  /**
+   * `true` solo si una petición HTTP no obtuvo respuesta (red caída, timeout, conexión cortada). Un `status`
+   * nulo no basta para saberlo: también lo llevan errores que nunca salieron a la red.
+   */
+  readonly networkFailure: boolean
+  /** Código de negocio estable que el backend manda en el cuerpo (p. ej. `LEGAL_VERSION_OUTDATED`), o `null`. */
+  readonly code: string | null
 
-  constructor(message: string, status: number | null, field: string | null = null) {
+  constructor(
+    message: string,
+    status: number | null,
+    field: string | null = null,
+    retryAfterSeconds: number | null = null,
+    networkFailure = false,
+    code: string | null = null,
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.field = field
+    this.retryAfterSeconds = retryAfterSeconds
+    this.networkFailure = networkFailure
+    this.code = code
   }
 }
 
@@ -53,28 +72,69 @@ function backendField(data: unknown): string | null {
   return typeof field === 'string' && field.trim() !== '' ? field : null
 }
 
+function backendCode(data: unknown): string | null {
+  if (!isRecord(data)) {
+    return null
+  }
+  const { code } = data
+  return typeof code === 'string' && code.trim() !== '' ? code : null
+}
+
+function toWaitSeconds(value: unknown): number | null {
+  const seconds = typeof value === 'string' ? Number(value.trim()) : value
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : null
+}
+
+/** Espera de un 429: la cabecera `Retry-After` en segundos, o `retryAfterSeconds` en el cuerpo. Una fecha HTTP no se interpreta. */
+function retryAfterOf(error: { response?: { headers?: unknown; data?: unknown } }): number | null {
+  const headers = error.response?.headers
+  if (isRecord(headers)) {
+    const fromHeader = toWaitSeconds(headers['retry-after'] ?? headers['Retry-After'])
+    if (fromHeader !== null) return fromHeader
+  }
+  const data = error.response?.data
+  return isRecord(data) ? toWaitSeconds(data.retryAfterSeconds) : null
+}
+
 /** Mensajes por código HTTP para cuando el backend no trae `message`. */
 export type StatusMessages = Partial<Record<number, string>>
 
+export interface ToApiErrorOptions {
+  /**
+   * Un 429 conserva el mensaje del servidor cuando es uno propio ("espera 60 segundos entre envíos") y no
+   * el texto técnico del limitador de la ruta ("ThrottlerException: Too Many Requests"), que sigue
+   * reemplazándose por `RATE_LIMIT_MESSAGE`.
+   */
+  keepRateLimitMessage?: boolean
+}
+
+const THROTTLER_TEXT = /throttler|too many requests/i
+
 /**
  * Normaliza cualquier error de una llamada a la API:
- * - 429 → `RATE_LIMIT_MESSAGE`;
+ * - 429 → `RATE_LIMIT_MESSAGE` (o el mensaje del servidor con `keepRateLimitMessage`);
  * - otro error HTTP → el `message` del backend; si no trae, el de
  *   `statusMessages` para ese código; si tampoco, `fallback`;
  * - error no HTTP → su `message`, si no `fallback`.
  */
-export function toApiError(error: unknown, fallback: string, statusMessages: StatusMessages = {}): ApiError {
+export function toApiError(
+  error: unknown,
+  fallback: string,
+  statusMessages: StatusMessages = {},
+  options: ToApiErrorOptions = {},
+): ApiError {
   if (error instanceof ApiError) {
     return error
   }
   if (isAxiosError(error)) {
     const status = error.response?.status ?? null
     if (status === 429) {
-      return new ApiError(RATE_LIMIT_MESSAGE, status)
+      const own = options.keepRateLimitMessage ? backendMessage(error.response?.data) : null
+      return new ApiError(own !== null && !THROTTLER_TEXT.test(own) ? own : RATE_LIMIT_MESSAGE, status, null, retryAfterOf(error))
     }
     const statusMessage = status === null ? undefined : statusMessages[status]
     const data: unknown = error.response?.data
-    return new ApiError(backendMessage(data) ?? statusMessage ?? fallback, status, backendField(data))
+    return new ApiError(backendMessage(data) ?? statusMessage ?? fallback, status, backendField(data), null, error.response === undefined, backendCode(data))
   }
   if (error instanceof Error && error.message.trim() !== '') {
     return new ApiError(error.message, null)

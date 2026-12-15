@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import { isIP } from 'net';
 import { z } from 'zod';
+import { MAX_DB_TIMEOUT_MS } from '../database/typeorm-options';
 import { firmwarePublicKeysIssue } from '../hub/hub-firmware-signature';
 
 /**
@@ -69,6 +70,22 @@ const strongSecret = realSecret.refine((value) => value.length >= 32, {
     'debe tener al menos 32 caracteres (genera uno con `openssl rand -base64 32`)',
 });
 
+/**
+ * Secreto del usuario `vigilia-vision`: viaja en el userinfo de una URL RTSP que
+ * libavformat (ffmpeg, PyAV, OpenCV) interpreta distinto de `new URL` con
+ * caracteres especiales (medido contra MediaMTX v1.15.2: toda lectura daba 401).
+ * Solo `[A-Za-z0-9_-]`, 32 o más: cubre `openssl rand -hex 32` y base64url.
+ */
+const urlSafeSecret = realSecret
+  .refine((value) => /^[A-Za-z0-9_-]+$/.test(value), {
+    message:
+      'solo puede tener letras, números, "_" y "-" (va dentro de una URL RTSP y otros caracteres no llegan intactos a MediaMTX); genera una con `openssl rand -hex 32`',
+  })
+  .refine((value) => value.length >= 32, {
+    message:
+      'debe tener al menos 32 caracteres (genera una con `openssl rand -hex 32`)',
+  });
+
 /** Variable opcional: un valor vacío o solo espacios cuenta como ausente. */
 function optionalNonBlank<T extends z.ZodType>(schema: T) {
   return z.preprocess(
@@ -118,6 +135,125 @@ const trustProxy = z
       ctx.addIssue({ code: 'custom', message: issue });
     }
   });
+
+/**
+ * MAIL_FROM: remitente de todos los correos (`Nombre <correo@dominio>` o solo
+ * `correo@dominio`). Opcional; sin ella se usa `DEFAULT_MAIL_FROM` (dirección
+ * de desarrollo que no existe: en producción se debe fijar la real).
+ */
+export const DEFAULT_MAIL_FROM = 'Vigilia <no-reply@vigilia.local>';
+const MAIL_FROM_MAX_LENGTH = 200;
+const MAIL_ADDRESS_PATTERN = /^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/;
+/** Caracteres de control (\p{Cc}, incluido NEL) y separadores de línea y de párrafo. */
+const MAIL_CONTROL_CHARACTERS = /[\p{Cc}\u0085\u2028\u2029]/u;
+const MAIL_NAMED_ADDRESS_PATTERN =
+  /^([^<>"\r\n@]{1,100}?)\s*<([^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+)>$/;
+
+function mailFromIssue(value: string): string | null {
+  const message =
+    'debe ser un correo válido o "Nombre <correo@dominio>" (sin saltos de línea)';
+  if (value.length > MAIL_FROM_MAX_LENGTH) {
+    return message;
+  }
+  if (MAIL_ADDRESS_PATTERN.test(value)) {
+    return null;
+  }
+  return MAIL_NAMED_ADDRESS_PATTERN.test(value) ? null : message;
+}
+
+const mailFrom = z
+  .string()
+  .trim()
+  .superRefine((value, ctx) => {
+    const issue = mailFromIssue(value);
+    if (issue) {
+      ctx.addIssue({ code: 'custom', message: issue });
+    }
+  });
+
+/**
+ * Interpreta MAIL_FROM. Ausente o vacío -> `DEFAULT_MAIL_FROM`. Un valor
+ * inválido lanza (fail-closed), aunque `validateEnv` ya lo haya rechazado.
+ */
+export function parseMailFrom(raw: string | undefined): string {
+  const value = raw?.trim() ?? '';
+  if (value === '') {
+    return DEFAULT_MAIL_FROM;
+  }
+  const issue = mailFromIssue(value);
+  if (issue) {
+    throw new Error(`MAIL_FROM: ${issue}`);
+  }
+  return value;
+}
+
+/**
+ * ¿Es una dirección de correo simple (`usuario@dominio.ext`, sin nombre, sin
+ * espacios, comillas ni saltos de línea) de hasta 254 caracteres? La usan el
+ * Reply-To del remitente SMTP y `FEEDBACK_EMAIL_TO`: nada que se pueda colar en
+ * un encabezado.
+ */
+export function isPlainMailAddress(value: string): boolean {
+  // El chequeo de largo DEBE ir antes de cualquier regex: acota el trabajo del patrón.
+  return (
+    value.length <= 254 &&
+    !MAIL_CONTROL_CHARACTERS.test(value) &&
+    MAIL_ADDRESS_PATTERN.test(value)
+  );
+}
+
+/**
+ * FEEDBACK_EMAIL_TO: dirección que recibe los comentarios de "Enviar
+ * comentarios". Opcional y TOLERANTE: vacía o inválida -> `null` (la función
+ * queda apagada y la opción no aparece), sin tumbar el arranque. Por eso el
+ * esquema acepta cualquier texto y la validez se decide acá, al usarla.
+ */
+export function parseFeedbackEmailTo(raw: string | undefined): string | null {
+  const value = raw?.trim() ?? '';
+  return value !== '' && isPlainMailAddress(value) ? value : null;
+}
+
+/**
+ * ACTIVATION_LINK_TTL_HOURS: vigencia del enlace de ACTIVACIÓN de una cuenta
+ * nueva (invitación aprobada o alta por un administrador). Opcional; default
+ * 168 h (una semana), entre 1 y 336. Solo rige ese enlace: better-auth tiene
+ * una vigencia global de 1 hora (`resetPasswordTokenExpiresIn`) que sigue
+ * valiendo para "olvidé mi contraseña", y el hook `sendResetPassword` extiende
+ * únicamente el token de una cuenta nueva (ver better-auth.ts).
+ */
+export const DEFAULT_ACTIVATION_LINK_TTL_HOURS = 168;
+export const MIN_ACTIVATION_LINK_TTL_HOURS = 1;
+export const MAX_ACTIVATION_LINK_TTL_HOURS = 336;
+
+export function parseActivationLinkTtlHours(raw: string | undefined): number {
+  return parseIntegerDuration(
+    'ACTIVATION_LINK_TTL_HOURS',
+    raw,
+    DEFAULT_ACTIVATION_LINK_TTL_HOURS,
+    MAX_ACTIVATION_LINK_TTL_HOURS,
+    'horas',
+    MIN_ACTIVATION_LINK_TTL_HOURS,
+  );
+}
+
+/**
+ * FAMILY_MAX_MEMBERS: tope de miembros por familia cuando el titular pide
+ * sumar a un familiar (`POST /families/mine/invitations`): cuentan los
+ * miembros vigentes (activos y pendientes de activación, no los deshabilitados)
+ * MÁS las solicitudes pendientes. Opcional; default 10.
+ */
+export const DEFAULT_FAMILY_MAX_MEMBERS = 10;
+export const MAX_FAMILY_MAX_MEMBERS = 100;
+
+export function parseFamilyMaxMembers(raw: string | undefined): number {
+  return parseIntegerDuration(
+    'FAMILY_MAX_MEMBERS',
+    raw,
+    DEFAULT_FAMILY_MAX_MEMBERS,
+    MAX_FAMILY_MAX_MEMBERS,
+    'miembros',
+  );
+}
 
 /**
  * VISIT_APPROVAL_TTL_MINUTES (Fase 4 · P3): minutos que una solicitud del
@@ -209,14 +345,42 @@ export const MAX_LPR_PASSAGE_ORPHAN_SECONDS = 600;
 export const DEFAULT_LPR_PASSAGE_FUZZY_SECONDS = 30;
 export const MAX_LPR_PASSAGE_FUZZY_SECONDS = 600;
 
+/**
+ * Interlock de seguridad del portón vehicular (módulo `gate-safety`). Solo
+ * actúa si una cámara con Guardián tiene una zona `gate-safety`; sin ella el
+ * portón abre como siempre.
+ *
+ * GATE_SAFETY_STALE_MS: ms sin recibir el reporte de presencia tras los que la
+ * señal de la cámara se considera caída (el worker reporta cada ~1 s).
+ * Opcional; default 5000, entre 1000 y 60000.
+ * GATE_SAFETY_MAX_HOLD_MS: ms máximos que una apertura automática espera a que
+ * la puerta peatonal quede libre; pasado el plazo se cancela. Opcional;
+ * default 30000, entre 1000 y 300000.
+ * GATE_SAFETY_ON_NO_SIGNAL: qué hacer si hay zona pero no hay señal fresca:
+ * `block` (default; se trata como persona presente: la apertura espera y al
+ * final se cancela) u `open` (se trata como puerta libre).
+ */
+export const DEFAULT_GATE_SAFETY_STALE_MS = 5000;
+export const MIN_GATE_SAFETY_STALE_MS = 1000;
+export const MAX_GATE_SAFETY_STALE_MS = 60000;
+export const DEFAULT_GATE_SAFETY_MAX_HOLD_MS = 30000;
+export const MIN_GATE_SAFETY_MAX_HOLD_MS = 1000;
+export const MAX_GATE_SAFETY_MAX_HOLD_MS = 300000;
+export const GATE_SAFETY_NO_SIGNAL_POLICIES = ['block', 'open'] as const;
+export type GateSafetyNoSignalPolicy =
+  (typeof GATE_SAFETY_NO_SIGNAL_POLICIES)[number];
+export const DEFAULT_GATE_SAFETY_ON_NO_SIGNAL: GateSafetyNoSignalPolicy =
+  'block';
+
 /** Unidad de una variable de duración entera (aparece en el mensaje de error). */
 type DurationUnit =
   | 'segundos'
-  | 'milisegundos'
   | 'minutos'
   | 'horas'
   | 'días'
-  | 'análisis';
+  | 'análisis'
+  | 'miembros'
+  | 'milisegundos';
 
 /**
  * Motivo por el que `value` (ya recortado y no vacío) no es un entero de
@@ -295,9 +459,37 @@ export const RETENTION_PERIODS = {
   RETENTION_AUDIT_DAYS: { defaultDays: 365, maxDays: 3650 },
   RETENTION_SYSTEM_LOGS_DAYS: { defaultDays: 30, maxDays: 365 },
   RETENTION_DISABLED_USERS_DAYS: { defaultDays: 30, maxDays: 1825 },
-} as const satisfies Record<string, { defaultDays: number; maxDays: number }>;
+  // Solicitudes de invitación del hogar (datos del invitado: RUT, nombre,
+  // correo, teléfono, edad y motivo del rechazo; la fila se conserva).
+  // Rechazadas, canceladas o vencidas: nadie las aprobó, no hay cuenta.
+  RETENTION_INVITATIONS_CLOSED_DAYS: { defaultDays: 90, maxDays: 1825 },
+  // Aprobadas: sus datos ya viven en la cuenta creada.
+  RETENTION_INVITATIONS_APPROVED_DAYS: { defaultDays: 30, maxDays: 1825 },
+  // Biometría (rostro): se revoca y purga a quien no registra actividad hace
+  // más de este plazo (ver `RetentionRepository.findInactiveBiometricConsents`).
+  RETENTION_BIOMETRICS_INACTIVE_DAYS: { defaultDays: 365, maxDays: 1825 },
+  // Biometría: evidencia del consentimiento (IP y user-agent) de un
+  // consentimiento YA REVOCADO; se conserva este plazo desde `revokedAt` y
+  // después se anula (la fila y el hash del texto se quedan). 0 = se anula al
+  // revocar. Un consentimiento vigente nunca se toca.
+  RETENTION_BIOMETRIC_EVIDENCE_DAYS: {
+    defaultDays: 365,
+    maxDays: 1825,
+    minDays: 0,
+  },
+} as const satisfies Record<
+  string,
+  { defaultDays: number; maxDays: number; minDays?: number }
+>;
 
 export type RetentionPeriodName = keyof typeof RETENTION_PERIODS;
+
+/** Plazo mínimo de un período (1 salvo que admita 0, como la evidencia biométrica). */
+function retentionMinDays(name: RetentionPeriodName): number {
+  const entry: { minDays?: number } & Record<string, unknown> =
+    RETENTION_PERIODS[name];
+  return entry.minDays ?? 1;
+}
 
 /**
  * Interpreta un plazo de retención (`RETENTION_*_DAYS`). Ausente o vacío ->
@@ -309,7 +501,14 @@ export function parseRetentionDays(
   raw: string | undefined,
 ): number {
   const { defaultDays, maxDays } = RETENTION_PERIODS[name];
-  return parseIntegerDuration(name, raw, defaultDays, maxDays, 'días');
+  return parseIntegerDuration(
+    name,
+    raw,
+    defaultDays,
+    maxDays,
+    'días',
+    retentionMinDays(name),
+  );
 }
 
 /**
@@ -386,8 +585,17 @@ export function normalizeIp(raw: string): string | null {
     return value;
   }
   if (family === 6) {
-    // El parser de URL comprime la IPv6 a su forma canónica.
-    return new URL(`http://[${value}]`).hostname.slice(1, -1);
+    // Una IPv6 con zona (`fe80::1%eth0`) no es una IP comparable (y `isIP` la
+    // acepta pero `new URL` lanza): no se reconoce como IP.
+    if (value.includes('%')) {
+      return null;
+    }
+    try {
+      // El parser de URL comprime la IPv6 a su forma canónica.
+      return new URL(`http://[${value}]`).hostname.slice(1, -1);
+    } catch {
+      return null;
+    }
   }
   return null;
 }
@@ -497,6 +705,24 @@ export function parseMediamtxAuthAllowedIps(
 }
 
 /**
+ * Interpreta MEDIAMTX_VISION_ALLOWED_IPS: IPs desde las que MediaMTX informa
+ * una lectura RTSP del lector de visión (la del contenedor lpr). Ausente o
+ * vacía -> loopback (desarrollo). Inválida lanza (fail-closed).
+ */
+export function parseMediamtxVisionAllowedIps(
+  raw: string | undefined,
+): ReadonlySet<string> {
+  const value = raw?.trim() ?? '';
+  const entries =
+    value === '' ? [...DEFAULT_MEDIAMTX_AUTH_ALLOWED_IPS] : listEntries(value);
+  const normalized = entries.map((entry) => normalizeIp(entry));
+  if (normalized.length === 0 || normalized.some((ip) => ip === null)) {
+    throw new Error(`MEDIAMTX_VISION_ALLOWED_IPS: ${IP_LIST_MESSAGE}`);
+  }
+  return new Set(normalized as string[]);
+}
+
+/**
  * OPENAI_API_BASE_URL (Fase 4 · P8): origen de la API de OpenAI para las
  * llamadas HTTP directas del backend (hoy, el token efímero de voz Realtime de
  * `RealtimeVoiceTokenService`). Default: la API oficial. Los e2e la apuntan a
@@ -563,6 +789,41 @@ export function parseOpenAiApiBaseUrl(raw: string | undefined): string {
   const url = new URL(value);
   return `${url.origin}${url.pathname}`.replace(/\/+$/, '');
 }
+
+/**
+ * `rtsp://host[:puerto]` (una barra final se tolera): sin credenciales, ruta,
+ * query ni fragmento. El backend le agrega `vigilia-vision:<secreto>@` y el
+ * mount para armar la URL de los workers (ver `worker-stream-url.ts`).
+ */
+const rtspBaseUrl = (name: string) =>
+  z
+    .string({ error: REQUIRED.message })
+    .trim()
+    .min(1, REQUIRED)
+    .refine(
+      (value) => {
+        if (/[\s?#@]/.test(value)) {
+          return false;
+        }
+        try {
+          const url = new URL(value);
+          return (
+            url.protocol === 'rtsp:' &&
+            url.hostname.length > 0 &&
+            url.username === '' &&
+            url.password === '' &&
+            (url.pathname === '' || url.pathname === '/') &&
+            url.search === '' &&
+            url.hash === ''
+          );
+        } catch {
+          return false;
+        }
+      },
+      {
+        message: `${name} debe ser rtsp://host[:puerto] (sin credenciales ni ruta)`,
+      },
+    );
 
 /**
  * Voz del kiosko con la Live API de OpenAI (docs/modulos/kiosco-voz-gpt-live.md).
@@ -792,6 +1053,63 @@ const httpUrl = (name: string) =>
       { message: `${name} debe ser una URL http(s) válida` },
     );
 
+/**
+ * VAPID (avisos con la app cerrada, Web Push): claves de un par ECDSA P-256 en
+ * base64url sin relleno (generadas con `npm run vapid:generate`). La pública
+ * mide 65 bytes (87 caracteres) y la privada 32 bytes (43). Los mensajes nunca
+ * incluyen el valor: la privada es un secreto.
+ */
+const VAPID_PUBLIC_KEY_PATTERN = /^[A-Za-z0-9_-]{87}$/;
+const VAPID_PRIVATE_KEY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const VAPID_SUBJECT_MESSAGE =
+  'debe ser un mailto: con un correo (mailto:avisos@tu-dominio.cl) o una URL https pública';
+const MAILTO_PATTERN = /^mailto:[^\s@:]{1,64}@[^\s@:]{1,190}\.[^\s@:]{1,20}$/;
+
+function vapidSubjectIssue(value: string): string | null {
+  if (value.length > 255) {
+    return VAPID_SUBJECT_MESSAGE;
+  }
+  if (value.startsWith('mailto:')) {
+    return MAILTO_PATTERN.test(value) ? null : VAPID_SUBJECT_MESSAGE;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return VAPID_SUBJECT_MESSAGE;
+  }
+  const host = url.hostname.toLowerCase();
+  const isLocal =
+    host === 'localhost' || host.endsWith('.localhost') || isIP(host) !== 0;
+  return url.protocol === 'https:' && !isLocal && url.username === ''
+    ? null
+    : VAPID_SUBJECT_MESSAGE;
+}
+
+const vapidPublicKey = z.string().trim().regex(VAPID_PUBLIC_KEY_PATTERN, {
+  message:
+    'debe ser una clave pública VAPID en base64url de 87 caracteres (genérala con "npm run vapid:generate")',
+});
+const vapidPrivateKey = z.string().trim().regex(VAPID_PRIVATE_KEY_PATTERN, {
+  message:
+    'debe ser una clave privada VAPID en base64url de 43 caracteres (genérala con "npm run vapid:generate")',
+});
+const vapidSubject = z
+  .string()
+  .trim()
+  .superRefine((value, ctx) => {
+    const issue = vapidSubjectIssue(value);
+    if (issue) {
+      ctx.addIssue({ code: 'custom', message: issue });
+    }
+  });
+
+const VAPID_VARIABLES = [
+  'VAPID_PUBLIC_KEY',
+  'VAPID_PRIVATE_KEY',
+  'VAPID_SUBJECT',
+] as const;
+
 const envFieldsSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).optional(),
 
@@ -836,6 +1154,58 @@ const envFieldsSchema = z.object({
   WORKER_MANAGER_URL: optionalNonBlank(z.string().trim()),
   WORKER_MANAGER_SECRET: optionalNonBlank(strongSecret),
 
+  // Enrolamiento facial del residente (módulo `biometrics`). NINGUNA es
+  // obligatoria: con el interruptor apagado (default) el módulo responde
+  // `enabled: false` y las escrituras 503. `WORKER_FACE_TIMEOUT_MS` es el
+  // timeout de `POST /face/analyze` del manager (default 30000).
+  FACE_ENROLLMENT_ENABLED: optionalNonBlank(booleanString),
+  WORKER_FACE_TIMEOUT_MS: optionalNonBlank(
+    integerDuration(120_000, 'milisegundos', 1_000),
+  ),
+  // Análisis de rostro simultáneos hacia el manager por proceso (default 2).
+  FACE_ANALYSIS_MAX_CONCURRENT: optionalNonBlank(
+    integerDuration(32, 'análisis', 1),
+  ),
+
+  // Cloudflare R2 (contracts/media-storage.json -> config): todas o ninguna;
+  // obligatorias en producción (regla cruzada en `envSchema`). Sin ellas, fuera
+  // de producción, un directorio local de desarrollo (`STORAGE_LOCAL_DIR`).
+  R2_ENDPOINT: optionalNonBlank(httpUrl('R2_ENDPOINT')),
+  R2_BUCKET: optionalNonBlank(requiredString),
+  R2_ACCESS_KEY_ID: optionalNonBlank(realSecret),
+  R2_SECRET_ACCESS_KEY: optionalNonBlank(realSecret),
+  STORAGE_LOCAL_DIR: optionalNonBlank(requiredString),
+  // Traspaso temporal de imágenes legacy a R2 (media-backfill); default true.
+  MEDIA_BACKFILL_ENABLED: optionalNonBlank(booleanString),
+
+  // Correo: remitente (obligatorio en producción) y vigencia del enlace de activación.
+  MAIL_FROM: optionalNonBlank(mailFrom),
+  // Destino de "Enviar comentarios" (opcional; vacío o inválido = función apagada).
+  FEEDBACK_EMAIL_TO: optionalNonBlank(z.string().trim()),
+  ACTIVATION_LINK_TTL_HOURS: optionalNonBlank(
+    integerDuration(
+      MAX_ACTIVATION_LINK_TTL_HOURS,
+      'horas',
+      MIN_ACTIVATION_LINK_TTL_HOURS,
+    ),
+  ),
+
+  // Topes de espera de la conexión a Postgres (0 = sin tope); ver typeorm-options.ts.
+  DB_LOCK_TIMEOUT_MS: optionalNonBlank(
+    integerDuration(MAX_DB_TIMEOUT_MS, 'milisegundos', 0),
+  ),
+  DB_STATEMENT_TIMEOUT_MS: optionalNonBlank(
+    integerDuration(MAX_DB_TIMEOUT_MS, 'milisegundos', 0),
+  ),
+  DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: optionalNonBlank(
+    integerDuration(MAX_DB_TIMEOUT_MS, 'milisegundos', 0),
+  ),
+
+  // Tope de miembros por familia al invitar el titular del hogar.
+  FAMILY_MAX_MEMBERS: optionalNonBlank(
+    integerDuration(MAX_FAMILY_MAX_MEMBERS, 'miembros'),
+  ),
+
   // Minutos que una solicitud del conserje digital espera aprobación.
   VISIT_APPROVAL_TTL_MINUTES: optionalNonBlank(
     integerDuration(MAX_VISIT_APPROVAL_TTL_MINUTES, 'minutos'),
@@ -852,6 +1222,27 @@ const envFieldsSchema = z.object({
   ),
   AI_VISION_DAILY_CAP: optionalNonBlank(
     integerDuration(MAX_AI_VISION_DAILY_CAP, 'análisis'),
+  ),
+
+  // Interlock del portón vehicular con la puerta peatonal (gate-safety).
+  GATE_SAFETY_STALE_MS: optionalNonBlank(
+    integerDuration(
+      MAX_GATE_SAFETY_STALE_MS,
+      'milisegundos',
+      MIN_GATE_SAFETY_STALE_MS,
+    ),
+  ),
+  GATE_SAFETY_MAX_HOLD_MS: optionalNonBlank(
+    integerDuration(
+      MAX_GATE_SAFETY_MAX_HOLD_MS,
+      'milisegundos',
+      MIN_GATE_SAFETY_MAX_HOLD_MS,
+    ),
+  ),
+  GATE_SAFETY_ON_NO_SIGNAL: optionalNonBlank(
+    z.enum(GATE_SAFETY_NO_SIGNAL_POLICIES, {
+      error: 'debe ser "block" o "open"',
+    }),
   ),
 
   // Directorio con los binarios de firmware OTA de los módulos ESP32
@@ -914,9 +1305,24 @@ const envFieldsSchema = z.object({
   MEDIAMTX_URL: optionalNonBlank(httpUrl('MEDIAMTX_URL')),
   CAMERAS_REGISTER_IN_MEDIAMTX: optionalNonBlank(z.string().trim()),
   MEDIAMTX_AUTH_SECRET: optionalNonBlank(strongSecret),
+  // Los workers de visión (lpr) leen del MediaMTX central en vez de la
+  // Raspberry: cada cámara cruza internet UNA vez. Apagado por defecto.
+  // MEDIAMTX_VISION_SECRET: contraseña del usuario `vigilia-vision` (solo lee
+  // por RTSP; distinta de MEDIAMTX_AUTH_SECRET). MEDIAMTX_RTSP_URL: dónde
+  // llegan los workers al MediaMTX (red interna; en prod rtsp://mediamtx:8554).
+  WORKERS_READ_FROM_MEDIAMTX: optionalNonBlank(booleanString),
+  // Vista previa en sub-stream: el mosaico de la app pide la calidad normal
+  // (`<mount>__sub`) y la HD solo al abrir una cámara sola. Default `true`;
+  // sin CAMERAS_REGISTER_IN_MEDIAMTX=true queda inerte (no falla el arranque).
+  CAMERAS_PREVIEW_SUB_STREAM: optionalNonBlank(booleanString),
+  MEDIAMTX_VISION_SECRET: optionalNonBlank(urlSafeSecret),
+  MEDIAMTX_RTSP_URL: optionalNonBlank(rtspBaseUrl('MEDIAMTX_RTSP_URL')),
   // IPs desde las que MediaMTX llama al endpoint interno de auth (default
   // loopback). Lista separada por comas.
   MEDIAMTX_AUTH_ALLOWED_IPS: optionalNonBlank(ipList),
+  // IPs de los lectores de visión (contenedor lpr) que el hook acepta para
+  // `vigilia-vision`. Default loopback (desarrollo).
+  MEDIAMTX_VISION_ALLOWED_IPS: optionalNonBlank(ipList),
 
   // Umbral del logger (Fase 4 · P7). El default por entorno lo resuelve
   // common/logging/log-levels.ts (P7.L).
@@ -988,6 +1394,19 @@ const envFieldsSchema = z.object({
   // de acceso). Apagado por defecto; ver common/services/sms.service.ts.
   VISITOR_QR_SMS_ENABLED: optionalNonBlank(booleanString),
 
+  // Cifrado del SMTP (mail/mail-sender.ts). Por defecto `true`: la conexión debe
+  // cifrarse (STARTTLS, o TLS implícito en el puerto 465) y si el servidor no
+  // lo ofrece el correo NO sale. `false` la desactiva (sumidero SMTP local de
+  // desarrollo y pruebas, o un proveedor que no ofrece STARTTLS).
+  SMTP_REQUIRE_TLS: optionalNonBlank(booleanString),
+
+  // Avisos con la app cerrada (Web Push con VAPID, sin Firebase). Las tres van
+  // juntas; sin ellas el canal queda DESACTIVADO (los avisos siguen llegando
+  // dentro de Vigilia). Ver notifications/README.md.
+  VAPID_PUBLIC_KEY: optionalNonBlank(vapidPublicKey),
+  VAPID_PRIVATE_KEY: optionalNonBlank(vapidPrivateKey),
+  VAPID_SUBJECT: optionalNonBlank(vapidSubject),
+
   // Retención (Fase 4 · P7.R): barrido diario de RetentionService.
   RETENTION_ENABLED: optionalNonBlank(booleanString),
   RETENTION_DRY_RUN: optionalNonBlank(booleanString),
@@ -1010,7 +1429,11 @@ function retentionPeriodFields(): Record<
 
 function optionalRetentionDays(name: RetentionPeriodName) {
   return optionalNonBlank(
-    integerDuration(RETENTION_PERIODS[name].maxDays, 'días'),
+    integerDuration(
+      RETENTION_PERIODS[name].maxDays,
+      'días',
+      retentionMinDays(name),
+    ),
   );
 }
 
@@ -1030,8 +1453,65 @@ function usesMediamtx(env: {
   );
 }
 
+/** Las cuatro variables de R2, en el orden del contrato. */
+const R2_VARIABLES = [
+  'R2_ENDPOINT',
+  'R2_BUCKET',
+  'R2_ACCESS_KEY_ID',
+  'R2_SECRET_ACCESS_KEY',
+] as const;
+
 /** Esquema completo: campos + reglas que cruzan variables. */
 export const envSchema = envFieldsSchema.superRefine((env, ctx) => {
+  // R2: todas o ninguna; en producción, todas (el backend no arranca sin ellas).
+  const missingR2 = R2_VARIABLES.filter((name) => env[name] === undefined);
+  const r2Partial =
+    missingR2.length > 0 && missingR2.length < R2_VARIABLES.length;
+  // Sin NODE_ENV=production pero con URLs https el servidor parece real: el
+  // driver local guardaría en /tmp y perdería las fotos al reiniciar.
+  const looksLikeRealServer =
+    (env.BETTER_AUTH_URL !== undefined && isHttpsUrl(env.BETTER_AUTH_URL)) ||
+    (env.FRONTEND_URL !== undefined && isHttpsUrl(env.FRONTEND_URL));
+  const r2RequiredButAbsent =
+    (env.NODE_ENV === 'production' || looksLikeRealServer) &&
+    missingR2.length === R2_VARIABLES.length;
+  if (r2Partial || r2RequiredButAbsent) {
+    for (const name of missingR2) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [name],
+        message: r2Partial
+          ? 'es obligatoria cuando se define otra variable de Cloudflare R2 (las cuatro R2_* van juntas)'
+          : 'es obligatoria en producción o con BETTER_AUTH_URL/FRONTEND_URL en https (Cloudflare R2: las imágenes no se guardan en otro lado)',
+      });
+    }
+  }
+  if (
+    env.NODE_ENV === 'production' &&
+    env.R2_ENDPOINT !== undefined &&
+    !isHttpsUrl(env.R2_ENDPOINT)
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['R2_ENDPOINT'],
+      message:
+        'debe ser https:// en producción (cada request lleva las credenciales de R2)',
+    });
+  }
+  // VAPID: las tres o ninguna (una clave sin su par rompería el envío en silencio).
+  const missingVapid = VAPID_VARIABLES.filter(
+    (name) => env[name] === undefined,
+  );
+  if (missingVapid.length > 0 && missingVapid.length < VAPID_VARIABLES.length) {
+    for (const name of missingVapid) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [name],
+        message:
+          'es obligatoria cuando se define otra variable VAPID (las tres VAPID_* van juntas; sin ellas los avisos con la app cerrada quedan desactivados)',
+      });
+    }
+  }
   if (env.WORKER_MANAGER_URL && !env.WORKER_MANAGER_SECRET) {
     ctx.addIssue({
       code: 'custom',
@@ -1046,6 +1526,81 @@ export const envSchema = envFieldsSchema.superRefine((env, ctx) => {
       path: ['MEDIAMTX_AUTH_SECRET'],
       message:
         'es obligatoria cuando MEDIAMTX_URL está definida o CAMERAS_REGISTER_IN_MEDIAMTX=true (genera una con `openssl rand -base64 32`)',
+    });
+  }
+  // Workers leyendo del MediaMTX central: sin su secreto los workers no
+  // podrían autenticarse (el hook niega) y el backend no debe caer a la URL de
+  // origen; y debe ser distinto del secreto del backend (si no, quien tenga la
+  // URL de un worker podría usar la Control API / WHEP).
+  if (env.WORKERS_READ_FROM_MEDIAMTX === 'true') {
+    // Sin el registro automático nadie crea los paths en MediaMTX (ni el
+    // `__sub`): los workers leerían paths inexistentes.
+    if (env.CAMERAS_REGISTER_IN_MEDIAMTX?.toLowerCase() !== 'true') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CAMERAS_REGISTER_IN_MEDIAMTX'],
+        message:
+          'debe ser "true" cuando WORKERS_READ_FROM_MEDIAMTX=true (si no, nadie registra en MediaMTX los paths que leen los workers)',
+      });
+    }
+    // Quién puede presentar las credenciales de visión: la IP del contenedor
+    // lpr, explícita. En producción no puede incluir loopback ni la IP de
+    // MediaMTX (MEDIAMTX_AUTH_ALLOWED_IPS): MediaMTX se leería a sí mismo
+    // (una cámara con origen en su propio RTSP) y reabriría la lectura cruzada.
+    if (env.MEDIAMTX_VISION_ALLOWED_IPS === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['MEDIAMTX_VISION_ALLOWED_IPS'],
+        message:
+          'es obligatoria cuando WORKERS_READ_FROM_MEDIAMTX=true (la IP del contenedor lpr en la red de MediaMTX, p. ej. 172.30.0.20)',
+      });
+    } else if (env.NODE_ENV === 'production') {
+      const visionIps = parseMediamtxVisionAllowedIps(
+        env.MEDIAMTX_VISION_ALLOWED_IPS,
+      );
+      const authIps = parseMediamtxAuthAllowedIps(
+        env.MEDIAMTX_AUTH_ALLOWED_IPS,
+      );
+      if ([...visionIps].some((ip) => isLoopbackHost(ip))) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['MEDIAMTX_VISION_ALLOWED_IPS'],
+          message:
+            'no puede incluir loopback en producción (usa la IP del contenedor lpr)',
+        });
+      }
+      if ([...visionIps].some((ip) => authIps.has(ip))) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['MEDIAMTX_VISION_ALLOWED_IPS'],
+          message:
+            'no puede incluir ninguna IP de MEDIAMTX_AUTH_ALLOWED_IPS (la de MediaMTX): se leería a sí mismo',
+        });
+      }
+    }
+    if (!env.MEDIAMTX_VISION_SECRET) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['MEDIAMTX_VISION_SECRET'],
+        message:
+          'es obligatoria cuando WORKERS_READ_FROM_MEDIAMTX=true (genera una con `openssl rand -hex 32`)',
+      });
+    } else if (env.MEDIAMTX_VISION_SECRET === env.MEDIAMTX_AUTH_SECRET) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['MEDIAMTX_VISION_SECRET'],
+        message: 'debe ser distinta de MEDIAMTX_AUTH_SECRET',
+      });
+    }
+  }
+  // Remitente de los correos: el default es una dirección de desarrollo que no
+  // entrega nada; en producción debe ser la dirección verificada del dominio.
+  if (env.NODE_ENV === 'production' && env.MAIL_FROM === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['MAIL_FROM'],
+      message:
+        'es obligatoria en producción (remitente de los correos de activación y avisos, p. ej. "Vigilia <no-reply@tu-dominio.cl>")',
     });
   }
   // Voz Live: reglas que cruzan variables (los campos inválidos ya se
@@ -1120,6 +1675,15 @@ export function envWarnings(env: ValidatedEnv): string[] {
   ];
 }
 
+/** Aviso (sin el valor) cuando `FEEDBACK_EMAIL_TO` tiene texto pero no es una dirección usable. */
+export const FEEDBACK_EMAIL_TO_INVALID_WARNING =
+  'FEEDBACK_EMAIL_TO no es una dirección válida; el envío de comentarios queda desactivado.';
+
+/** ¿Hay un valor en `FEEDBACK_EMAIL_TO` que no sirve? (vacío o ausente no cuenta). */
+export function feedbackEmailToIsInvalid(raw: string | undefined): boolean {
+  return (raw?.trim() ?? '') !== '' && parseFeedbackEmailTo(raw) === null;
+}
+
 const envLogger = new Logger('EnvValidation');
 
 /**
@@ -1143,6 +1707,9 @@ export function validateEnv(
   }
   for (const warning of envWarnings(result.data)) {
     envLogger.warn(warning);
+  }
+  if (feedbackEmailToIsInvalid(result.data.FEEDBACK_EMAIL_TO)) {
+    envLogger.warn(FEEDBACK_EMAIL_TO_INVALID_WARNING);
   }
   return config;
 }
@@ -1216,6 +1783,45 @@ export function parseAiVisionDailyCap(raw: string | undefined): number {
     MAX_AI_VISION_DAILY_CAP,
     'análisis',
   );
+}
+
+/** Interpreta GATE_SAFETY_STALE_MS (default 5000). Inválido lanza. */
+export function parseGateSafetyStaleMs(raw: string | undefined): number {
+  return parseIntegerDuration(
+    'GATE_SAFETY_STALE_MS',
+    raw,
+    DEFAULT_GATE_SAFETY_STALE_MS,
+    MAX_GATE_SAFETY_STALE_MS,
+    'milisegundos',
+    MIN_GATE_SAFETY_STALE_MS,
+  );
+}
+
+/** Interpreta GATE_SAFETY_MAX_HOLD_MS (default 30000). Inválido lanza. */
+export function parseGateSafetyMaxHoldMs(raw: string | undefined): number {
+  return parseIntegerDuration(
+    'GATE_SAFETY_MAX_HOLD_MS',
+    raw,
+    DEFAULT_GATE_SAFETY_MAX_HOLD_MS,
+    MAX_GATE_SAFETY_MAX_HOLD_MS,
+    'milisegundos',
+    MIN_GATE_SAFETY_MAX_HOLD_MS,
+  );
+}
+
+/** Interpreta GATE_SAFETY_ON_NO_SIGNAL (default `block`). Inválido lanza. */
+export function parseGateSafetyOnNoSignal(
+  raw: string | undefined,
+): GateSafetyNoSignalPolicy {
+  const value = raw?.trim() ?? '';
+  if (value === '') {
+    return DEFAULT_GATE_SAFETY_ON_NO_SIGNAL;
+  }
+  const policy = GATE_SAFETY_NO_SIGNAL_POLICIES.find((p) => p === value);
+  if (!policy) {
+    throw new Error('GATE_SAFETY_ON_NO_SIGNAL: debe ser "block" o "open"');
+  }
+  return policy;
 }
 
 /**

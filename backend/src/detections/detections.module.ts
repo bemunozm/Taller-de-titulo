@@ -12,6 +12,8 @@ import { VisitsModule } from '../visits/visits.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { UsersModule } from '../users/users.module';
 import { HubModule } from '../hub/hub.module';
+import { GateSafetyModule } from '../gate-safety/gate-safety.module';
+import { AuditModule } from '../audit/audit.module';
 
 @Module({
   imports: [
@@ -30,6 +32,10 @@ import { HubModule } from '../hub/hub.module';
     NotificationsModule,
     UsersModule,
     HubModule,
+    // Interlock con la puerta peatonal para la apertura automática por patente.
+    GateSafetyModule,
+    // Búsquedas en el historial de accesos (ver AuditSearchRecorder).
+    AuditModule,
     forwardRef(() => VisitsModule),
   ],
   providers: [DetectionsService, VehiclePassagesService],

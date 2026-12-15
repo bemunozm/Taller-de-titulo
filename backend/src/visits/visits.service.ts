@@ -1,3 +1,4 @@
+import { applyVisitFamilyScope } from './visit-family-scope';
 import {
   Injectable,
   NotFoundException,
@@ -9,6 +10,8 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import {
   Repository,
+  IsNull,
+  LessThan,
   MoreThan,
   FindOptionsWhere,
   type QueryDeepPartialEntity,
@@ -22,10 +25,33 @@ import { User } from '../users/entities/user.entity';
 import { FamiliesService } from '../families/families.service';
 import { VehiclesService } from '../vehicles/vehicles.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { NotificationType } from '../notifications/entities/notification.entity';
+import type { NotificationEventKey } from '../notifications/catalog/notification-catalog';
+import {
+  formatNoticeDateTime,
+  visitExpiredMessage,
+} from '../notifications/notification-format';
+import type { NotificationData } from '../notifications/entities/notification.entity';
+import { maskPlate } from '../common/privacy/pii-mask';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
 import { VehicleAccessLevel } from '../vehicles/vehicle-access';
-import { isUniqueViolation } from '../common/utils/unique-violation.util';
+import {
+  isUniqueViolation,
+  uniqueViolationConstraint,
+} from '../common/utils/unique-violation.util';
+import {
+  SHORT_CODE_MAX_ATTEMPTS,
+  generateShortCode,
+  isShortCode,
+  normalizeShortCode,
+} from './visit-short-code';
+import {
+  assertReplayNotExpired,
+  assertSameBody,
+  hashIdempotentBody,
+  IDEMPOTENT_RECORD_DELETED_MESSAGE,
+  type IdempotencyContext,
+  type IdempotentResult,
+} from '../common/idempotency/idempotency';
 import { TenantContextService } from '../common/tenant/tenant-context.service';
 import {
   scopeWhere,
@@ -49,10 +75,15 @@ import {
   assertTransition,
   canTransition,
   describeVisitStatus,
+  effectiveTerminalStatus,
+  isTerminalVisitStatus,
+  isVisitDeletable,
 } from './visit-state-machine';
+import { MAX_VISIT_WINDOW_MS } from './visits.constants';
 import { VisitEntryAlreadyRegisteredException } from './visit-entry-already-registered.exception';
 import { VisitExitAlreadyRegisteredException } from './visit-exit-already-registered.exception';
 import { errorMessage } from '../common/utils/error-message.util';
+import { findUnitIdentifierOfUsers } from '../units/unit-identifier.lookup';
 import * as crypto from 'crypto';
 
 /**
@@ -98,6 +129,27 @@ export interface TenantScopeOptions {
   organizationId?: string;
 }
 
+/** 404 de una búsqueda por código (QR largo o código corto). */
+export const VISIT_CODE_NOT_FOUND_MESSAGE =
+  'Visita no encontrada con el código proporcionado';
+
+/** Nombre del índice único del código corto (ver la entidad y la migración). */
+const SHORT_CODE_UNIQUE_INDEX = 'UQ_visits_shortCode';
+
+/**
+ * Condición de búsqueda para un código leído o tecleado: si, normalizado
+ * (mayúsculas, sin guion ni espacios), son 8 símbolos del alfabeto es un código
+ * corto; cualquier otra cosa se busca tal cual como `qrCode` (hash de 32).
+ */
+export function visitCodeCondition(
+  code: string,
+): { shortCode: string } | { qrCode: string } {
+  const normalized = normalizeShortCode(code);
+  return isShortCode(normalized)
+    ? { shortCode: normalized }
+    : { qrCode: code.trim() };
+}
+
 /** Estados con los que se puede crear una visita (Fase 4 · P3). */
 export type VisitInitialStatus =
   | VisitStatus.PENDING
@@ -125,6 +177,12 @@ export interface CreateVisitOptions {
    * él, el anfitrión debe ser el actor o un miembro de su familia (403 si no).
    */
   familyScope?: FamilyScope | null;
+  /**
+   * Creación idempotente (cabecera `Idempotency-Key` de `POST /visits`): si
+   * ese autor ya creó una visita con la clave en el condominio, `create` no
+   * crea otra y devuelve la existente. Sin esto, comportamiento de siempre.
+   */
+  idempotency?: IdempotencyContext;
 }
 
 /**
@@ -148,9 +206,6 @@ export interface ResolveRequestOptions {
   respondedById: string;
   hostId?: string;
 }
-
-/** Payload de `NotificationsService.create`. */
-type HostNotification = Parameters<NotificationsService['create']>[0];
 
 /** Datos del vehículo temporal de un visitante. */
 interface VisitorVehicleData {
@@ -186,6 +241,12 @@ const INVALID_STATUS_MESSAGES: Partial<Record<VisitStatus, string>> = {
   [VisitStatus.DENIED]: 'Visita rechazada',
   [VisitStatus.EXPIRED]: 'Visita expirada',
 };
+
+/** Avisos de visitas que llegan a portería: llevan la unidad (casa) en el texto y los datos. */
+const GATE_VISIT_EVENTS: ReadonlySet<NotificationEventKey> = new Set([
+  'visit.arrived',
+  'visit.cancelled',
+]);
 
 @Injectable()
 export class VisitsService {
@@ -252,13 +313,19 @@ export class VisitsService {
       // findByPlate/findByQRCode previamente scopeado, se re-verifica el
       // organizationId al cargar por id (p.ej. checkIn/checkOut del camino
       // LPR, ver DetectionsService).
-      return { id, organizationId: options.organizationId };
+      return {
+        id,
+        organizationId: options.organizationId,
+        deletedAt: IsNull(),
+      };
     }
     if (options?.skipTenantScope) {
-      return { id };
+      return { id, deletedAt: IsNull() };
     }
+    // `deletedAt: IsNull()` también en el `where` de las escrituras: `update`
+    // no aplica solo el filtro de borrado lógico.
     return scopeWhere<FindOptionsWhere<Visit>>(
-      { id },
+      { id, deletedAt: IsNull() },
       await this.tenantContext.getContext(),
     ) as FindOptionsWhere<Visit>;
   }
@@ -274,7 +341,7 @@ export class VisitsService {
     tenantScope: TenantScope,
   ): FindOptionsWhere<Visit> {
     return scopeWhere<FindOptionsWhere<Visit>>(
-      { id },
+      { id, deletedAt: IsNull() },
       {
         organizationId: tenantScope.tenantId,
         isSuperAdmin: tenantScope.isSuperAdmin,
@@ -316,6 +383,31 @@ export class VisitsService {
     throw new ConflictException(
       `No se puede ${action} la visita: está ${describeVisitStatus(current.status)}`,
     );
+  }
+
+  /**
+   * Ejecuta `work` con un código corto recién generado y lo repite con otro si
+   * el índice único lo rechaza (colisión: 1 en ~8,5e11, pero la unicidad es de
+   * la BD, no del azar). Acotado: tras `SHORT_CODE_MAX_ATTEMPTS` intentos
+   * relanza el error. Cualquier otro error pasa tal cual.
+   */
+  private async withUniqueShortCode<T>(
+    work: (shortCode: string) => Promise<T>,
+  ): Promise<T> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await work(generateShortCode());
+      } catch (error) {
+        const collision =
+          uniqueViolationConstraint(error) === SHORT_CODE_UNIQUE_INDEX;
+        if (!collision || attempt >= SHORT_CODE_MAX_ATTEMPTS) {
+          throw error;
+        }
+        this.logger.warn(
+          `Colisión de código corto de visita (intento ${attempt}); se reintenta`,
+        );
+      }
+    }
   }
 
   /**
@@ -529,7 +621,24 @@ export class VisitsService {
     createVisitDto: CreateVisitDto,
     options?: CreateVisitOptions,
   ): Promise<Visit> {
+    return (await this.createIdempotent(createVisitDto, options)).entity;
+  }
+
+  /**
+   * `create` que además informa si la visita ya existía (`replayed`): con
+   * `options.idempotency`, repetir la creación devuelve la visita creada la
+   * primera vez, sin crear otra, sin notificar de nuevo y sin tocar nada.
+   */
+  async createIdempotent(
+    createVisitDto: CreateVisitDto,
+    options?: CreateVisitOptions,
+  ): Promise<IdempotentResult<Visit>> {
     const { hostId, type, validFrom, validUntil } = createVisitDto;
+    const idempotency = options?.idempotency;
+    // Huella de lo que el cliente envió (el DTO ya validado), para detectar la
+    // misma clave con otros datos.
+    const bodyHash = idempotency ? hashIdempotentBody(createVisitDto) : null;
+    const familyScope = options?.familyScope ?? null;
     const initialStatus = options?.initialStatus ?? VisitStatus.PENDING;
     const awaitingApproval = initialStatus === VisitStatus.AWAITING_APPROVAL;
 
@@ -537,14 +646,24 @@ export class VisitsService {
     const from = new Date(validFrom);
     const until = new Date(validUntil);
 
-    if (from >= until) {
-      throw new BadRequestException(
-        'La fecha de inicio debe ser anterior a la fecha de fin',
-      );
-    }
+    this.assertValidWindow(from, until);
 
     // Condominio de la escritura ANTES de tocar nada (403 sin condominio).
     const scope = await this.resolveWriteScope(options?.organizationId);
+
+    // Repetición de una creación ya hecha: se responde antes de validar nada
+    // más (el anfitrión o la ventana pudieron cambiar desde la primera vez).
+    if (idempotency && scope.kind === 'organization') {
+      const replay = await this.findIdempotentReplay(
+        scope.organizationId,
+        idempotency,
+        bodyHash,
+        familyScope,
+      );
+      if (replay) {
+        return { entity: replay, replayed: true };
+      }
+    }
 
     // Validar que el anfitrión exista
     const host = await this.usersService.findOne(hostId);
@@ -577,17 +696,40 @@ export class VisitsService {
       maxUses:
         createVisitDto.maxUses !== undefined ? createVisitDto.maxUses : null,
       usedCount: 0,
+      requestedFromConcierge: awaitingApproval,
     });
 
     // El condominio de la visita es el de la escritura (explícito o del
     // usuario autenticado), nunca uno derivado de un contexto nulo. El
     // anfitrión ya se validó contra él.
-    visit.organizationId = this.visitOrganizationId(host, scope);
+    const visitOrganizationId = this.visitOrganizationId(host, scope);
+    visit.organizationId = visitOrganizationId;
+
+    if (idempotency) {
+      // El super-administrador no trae condominio hasta conocer al anfitrión.
+      if (scope.kind === 'platform') {
+        const replay = await this.findIdempotentReplay(
+          visitOrganizationId,
+          idempotency,
+          bodyHash,
+          familyScope,
+        );
+        if (replay) {
+          return { entity: replay, replayed: true };
+        }
+      }
+      visit.idempotencyKey = idempotency.key;
+      visit.idempotencyActorId = idempotency.actorId;
+      visit.idempotencyBodyHash = bodyHash;
+    }
 
     // Código QR único para las visitas autorizadas (peatonales y vehiculares;
     // en las vehiculares es el respaldo si el LPR falla). Una solicitud
     // AWAITING_APPROVAL no tiene QR (seguridad B1): `approve` lo genera.
     visit.qrCode = awaitingApproval ? null : this.generateQRCode();
+    // El código corto escrito comparte ciclo de vida con el QR: se asigna al
+    // guardar (`withUniqueShortCode` reintenta ante una colisión de unicidad).
+    visit.shortCode = null;
 
     // Si es visita vehicular, crear o asociar vehículo
     if (type === VisitType.VEHICULAR) {
@@ -616,25 +758,130 @@ export class VisitsService {
       }
     }
 
-    const savedVisit = await this.visitRepository.save(visit);
+    let savedVisit: Visit;
+    try {
+      savedVisit = awaitingApproval
+        ? await this.visitRepository.save(visit)
+        : await this.withUniqueShortCode((shortCode) => {
+            visit.shortCode = shortCode;
+            return this.visitRepository.save(visit);
+          });
+    } catch (error) {
+      // Dos peticiones con la misma clave a la vez: la BD deja pasar una y
+      // rechaza la otra por unicidad; esa devuelve la visita de la ganadora.
+      const replay =
+        idempotency && isUniqueViolation(error)
+          ? await this.findIdempotentReplay(
+              visitOrganizationId,
+              idempotency,
+              bodyHash,
+              familyScope,
+            )
+          : null;
+      if (replay) {
+        return { entity: replay, replayed: true };
+      }
+      throw error;
+    }
+    // La clave es un dato interno: no viaja en la respuesta.
+    savedVisit.idempotencyKey = undefined;
+    savedVisit.idempotencyActorId = undefined;
+    savedVisit.idempotencyBodyHash = undefined;
 
     if (!awaitingApproval) {
       // Notificar al host sobre la creación de la visita
-      await this.notifyHostBestEffort(savedVisit, 'la creación', {
-        type: NotificationType.VISIT_APPROVED,
-        title: 'Visita Creada',
-        message: `Has creado una visita ${type === VisitType.VEHICULAR ? 'vehicular' : 'peatonal'} para ${createVisitDto.visitorName}. Válida desde ${from.toLocaleString('es-CL')} hasta ${until.toLocaleString('es-CL')}.`,
+      await this.notifyVisitEvent(savedVisit, 'visit.created', {
+        message: `Se registró una visita ${type === VisitType.VEHICULAR ? 'vehicular' : 'peatonal'} para ${createVisitDto.visitorName}. Es válida desde ${formatNoticeDateTime(from)} hasta ${formatNoticeDateTime(until)}.`,
         data: {
           visitId: savedVisit.id,
-          visitorName: savedVisit.visitorName,
           type: savedVisit.type,
-          validFrom: savedVisit.validFrom,
-          validUntil: savedVisit.validUntil,
+          validFrom: savedVisit.validFrom.toISOString(),
+          validUntil: savedVisit.validUntil.toISOString(),
         },
       });
     }
 
-    return savedVisit;
+    return { entity: savedVisit, replayed: false };
+  }
+
+  /**
+   * La visita que ese autor creó con esa clave en el condominio, o `null` si
+   * no hay. Responder una repetición es una lectura, así que aplica las mismas
+   * reglas que `GET /visits/:id`:
+   *  - eliminada después (borrado lógico), o ya fuera del condominio o del
+   *    alcance por familia de quien repite: 409 con el mensaje del registro
+   *    eliminado, sin revelar nada más (devolverla mostraría una visita que la
+   *    persona ya no puede ver; crear otra desharía lo que se eliminó);
+   *  - creada hace más de 24 h: 409, no se devuelve ni se crea otra;
+   *  - con otros datos que el primer intento: 422.
+   */
+  private async findIdempotentReplay(
+    organizationId: string,
+    idempotency: IdempotencyContext,
+    bodyHash: string | null,
+    familyScope: FamilyScope | null,
+  ): Promise<Visit | null> {
+    const stored = await this.visitRepository.findOne({
+      where: {
+        organizationId,
+        idempotencyActorId: idempotency.actorId,
+        idempotencyKey: idempotency.key,
+      },
+      // La huella es `select: false`: solo se lee aquí, nunca viaja en respuestas.
+      select: {
+        id: true,
+        createdAt: true,
+        deletedAt: true,
+        idempotencyBodyHash: true,
+      },
+      withDeleted: true,
+    });
+    if (!stored) {
+      return null;
+    }
+    if (stored.deletedAt) {
+      throw new ConflictException(IDEMPOTENT_RECORD_DELETED_MESSAGE);
+    }
+    const visit = await this.loadVisibleReplay(stored.id, familyScope);
+    assertReplayNotExpired(stored.createdAt);
+    if (bodyHash !== null) {
+      assertSameBody(stored.idempotencyBodyHash, bodyHash);
+    }
+    return visit;
+  }
+
+  /** La visita de una repetición, con la misma visibilidad que `GET /visits/:id`; 409 si ya no la ve. */
+  private async loadVisibleReplay(
+    id: string,
+    familyScope: FamilyScope | null,
+  ): Promise<Visit> {
+    try {
+      const visit = await this.loadVisitEntity(id);
+      this.assertVisitInFamilyScope(visit, familyScope);
+      return visit;
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        throw new ConflictException(IDEMPOTENT_RECORD_DELETED_MESSAGE);
+      }
+      throw error;
+    }
+  }
+
+  /** Unidad de una persona para el texto del aviso; `null` si no se sabe (nunca lanza). */
+  async unitIdentifierOfUser(userId: string | null): Promise<string | null> {
+    if (!userId) {
+      return null;
+    }
+    try {
+      return await findUnitIdentifierOfUsers(this.visitRepository.manager, [
+        userId,
+      ]);
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo leer la unidad para el aviso de la visita: ${errorMessage(error)}`,
+      );
+      return null;
+    }
   }
 
   /**
@@ -647,23 +894,52 @@ export class VisitsService {
    * notificación se omite con un log: la transición ya está hecha y no debe
    * terminar en una excepción.
    */
-  private async notifyHostBestEffort(
+  private async notifyVisitEvent(
     visit: Visit,
-    event: string,
-    notification: Omit<HostNotification, 'recipientId'>,
+    eventKey: NotificationEventKey,
+    notice: {
+      message: string;
+      data: NotificationData;
+      title?: string;
+      /** Quien ejecutó la acción: no se le avisa de lo que él mismo hizo. */
+      excludeUserIds?: readonly string[];
+      /**
+       * Persona cuya unidad se nombra si la visita no tiene anfitrión (p. ej.
+       * el residente que rechazó la solicitud del citófono).
+       */
+      unitOfUserId?: string;
+    },
   ): Promise<void> {
-    const recipientId = this.hostIdOf(visit);
-    if (!recipientId) {
+    const hostId = this.hostIdOf(visit);
+    if (!hostId) {
+      // Sin anfitrión activo los destinatarios que dependen de él (él y su
+      // familia) no existen; los que no (portería) igual reciben el aviso.
       this.logger.warn(
-        `Visita ${visit.id} sin anfitrión activo: se omite la notificación de ${event}`,
+        `Visita ${visit.id} sin anfitrión activo: el aviso "${eventKey}" no le llega a nadie de su familia`,
       );
-      return;
     }
     try {
-      await this.notificationsService.create({ ...notification, recipientId });
+      // Portería (y administración) necesita saber a QUÉ CASA corresponde: la
+      // unidad va en el texto y en los datos del aviso DENTRO de Vigilia (el
+      // aviso externo con la app cerrada sigue genérico).
+      const unit = GATE_VISIT_EVENTS.has(eventKey)
+        ? await this.unitIdentifierOfUser(hostId ?? notice.unitOfUserId ?? null)
+        : null;
+      await this.notificationsService.notify({
+        eventKey,
+        recipients: {
+          organizationId: visit.organizationId,
+          hostId,
+          excludeUserIds: notice.excludeUserIds,
+        },
+        message: unit ? `${notice.message} Unidad ${unit}.` : notice.message,
+        title: notice.title,
+        data: unit ? { ...notice.data, unitIdentifier: unit } : notice.data,
+        routeParams: { visitId: visit.id },
+      });
     } catch (error) {
       this.logger.warn(
-        `No se pudo notificar ${event} de la visita ${visit.id}: ${errorMessage(error)}`,
+        `No se pudo avisar "${eventKey}" de la visita ${visit.id}: ${errorMessage(error)}`,
       );
     }
   }
@@ -695,8 +971,10 @@ export class VisitsService {
     tenantScope: TenantScope,
     options: ResolveRequestOptions,
   ): Promise<Visit> {
-    const approved = await this.visitRepository.manager.transaction(
-      async (manager) => {
+    // Una colisión del código corto aborta la transacción entera: se reintenta
+    // completa con otro código (la visita sigue en AWAITING_APPROVAL).
+    const approved = await this.withUniqueShortCode((shortCode) =>
+      this.visitRepository.manager.transaction(async (manager) => {
         const visits = manager.getRepository(Visit);
         await this.claimTransition(
           visits,
@@ -707,6 +985,7 @@ export class VisitsService {
           'aprobar',
           {
             qrCode: this.generateQRCode(),
+            shortCode,
             ...this.responderPatch(options),
           },
         );
@@ -723,19 +1002,17 @@ export class VisitsService {
         );
 
         return this.readResolvedRequest(visits, visitId, tenantScope);
-      },
+      }),
     );
 
-    await this.notifyHostBestEffort(approved, 'la aprobación', {
-      type: NotificationType.VISIT_APPROVED,
-      title: 'Visita Aprobada',
-      message: `Se aprobó la visita ${approved.type === VisitType.VEHICULAR ? 'vehicular' : 'peatonal'} de ${approved.visitorName}. Válida hasta ${approved.validUntil.toLocaleString('es-CL')}.`,
+    await this.notifyVisitEvent(approved, 'visit.created', {
+      title: 'Visita aprobada',
+      message: `Se aprobó la visita ${approved.type === VisitType.VEHICULAR ? 'vehicular' : 'peatonal'} de ${approved.visitorName}. Es válida hasta ${formatNoticeDateTime(approved.validUntil)}.`,
       data: {
         visitId: approved.id,
-        visitorName: approved.visitorName,
         type: approved.type,
-        validFrom: approved.validFrom,
-        validUntil: approved.validUntil,
+        validFrom: approved.validFrom.toISOString(),
+        validUntil: approved.validUntil.toISOString(),
       },
     });
 
@@ -795,19 +1072,36 @@ export class VisitsService {
   ): Promise<Visit> {
     // Fase 4 · P4 (M1): claim y relectura en la misma transacción, igual que
     // `approve`.
-    return this.visitRepository.manager.transaction(async (manager) => {
-      const visits = manager.getRepository(Visit);
-      await this.claimTransition(
-        visits,
-        visitId,
-        VisitStatus.AWAITING_APPROVAL,
-        VisitStatus.DENIED,
-        tenantScope,
-        'denegar',
-        this.responderPatch(options),
-      );
-      return this.readResolvedRequest(visits, visitId, tenantScope);
+    const denied = await this.visitRepository.manager.transaction(
+      async (manager) => {
+        const visits = manager.getRepository(Visit);
+        await this.claimTransition(
+          visits,
+          visitId,
+          VisitStatus.AWAITING_APPROVAL,
+          VisitStatus.DENIED,
+          tenantScope,
+          'denegar',
+          this.responderPatch(options),
+        );
+        return this.readResolvedRequest(visits, visitId, tenantScope);
+      },
+    );
+
+    // Después del commit y sin poder revertirlo: quien rechazó ya lo sabe.
+    await this.notifyVisitEvent(denied, 'visit.cancelled', {
+      title: 'Visita rechazada',
+      message: `Se rechazó la solicitud de visita de ${denied.visitorName}.`,
+      data: {
+        visitId: denied.id,
+        type: denied.type,
+        status: denied.status,
+      },
+      excludeUserIds: [options.respondedById],
+      unitOfUserId: options.respondedById,
     });
+
+    return denied;
   }
 
   /**
@@ -880,22 +1174,7 @@ export class VisitsService {
     query: SelectQueryBuilder<Visit>,
     familyScope: FamilyScope | null,
   ): void {
-    if (!familyScope) {
-      return;
-    }
-    if (familyScope.familyId) {
-      query.andWhere(
-        '(visit.familyId = :scopeFamilyId OR visit.hostId = :scopeUserId)',
-        {
-          scopeFamilyId: familyScope.familyId,
-          scopeUserId: familyScope.userId,
-        },
-      );
-      return;
-    }
-    query.andWhere('visit.hostId = :scopeUserId', {
-      scopeUserId: familyScope.userId,
-    });
+    applyVisitFamilyScope(query, 'visit', familyScope);
   }
 
   /**
@@ -978,7 +1257,9 @@ export class VisitsService {
         familyId: actor.familyId ?? null,
       })
     ) {
+      // El código corto es la misma credencial que el QR: misma regla.
       visit.qrCode = null;
+      visit.shortCode = null;
     }
     visit.host = optionalEmbeddedUserFor(visit.host, actor);
     if (visit.vehicle) {
@@ -1048,10 +1329,29 @@ export class VisitsService {
     dto: CreateVisitDto,
     actor: TenantActor,
   ): Promise<Visit> {
-    const created = await this.create(dto, {
+    return (await this.createForActorIdempotent(dto, actor, null)).entity;
+  }
+
+  /**
+   * `POST /visits` con `Idempotency-Key` opcional: `replayed` indica que la
+   * visita ya existía (misma respuesta que la creación; el controller lo usa
+   * para no auditarla como creación nueva).
+   */
+  async createForActorIdempotent(
+    dto: CreateVisitDto,
+    actor: TenantActor,
+    idempotencyKey: string | null,
+  ): Promise<IdempotentResult<Visit>> {
+    const result = await this.createIdempotent(dto, {
       familyScope: familyScopeOf(actor),
+      idempotency: idempotencyKey
+        ? { key: idempotencyKey, actorId: actor.userId }
+        : undefined,
     });
-    return this.presentForViewer(created, actor);
+    return {
+      entity: await this.presentForViewer(result.entity, actor),
+      replayed: result.replayed,
+    };
   }
 
   /** `GET /visits`. */
@@ -1082,16 +1382,16 @@ export class VisitsService {
     );
   }
 
-  /** `GET /visits/qr/:qrCode`. */
-  async findByQRCodeForActor(
-    qrCode: string,
-    actor: TenantActor,
-  ): Promise<Visit> {
-    const visit = await this.findByQRCode(qrCode);
+  /**
+   * `GET /visits/qr/:qrCode` y `POST /visits/lookup`: la visita de un código
+   * (QR largo o código corto escrito), tal como la ve el actor.
+   */
+  async findByQRCodeForActor(code: string, actor: TenantActor): Promise<Visit> {
+    const visit = await this.findByQRCode(code);
     this.assertVisitInFamilyScope(
       visit,
       familyScopeOf(actor),
-      'Visita no encontrada con el código QR proporcionado',
+      VISIT_CODE_NOT_FOUND_MESSAGE,
     );
     return this.presentForViewer(visit, actor);
   }
@@ -1134,13 +1434,13 @@ export class VisitsService {
   /** `POST /visits/:id/cancel`. */
   async cancelForActor(id: string, actor: TenantActor): Promise<Visit> {
     await this.loadVisitForActor(id, actor);
-    return this.presentForViewer(await this.cancel(id), actor);
+    return this.presentForViewer(await this.cancel(id, actor.userId), actor);
   }
 
   /** `DELETE /visits/:id`. */
   async removeForActor(id: string, actor: TenantActor): Promise<void> {
     await this.loadVisitForActor(id, actor);
-    await this.remove(id);
+    await this.remove(id, actor.userId);
   }
 
   /** `POST /visits/validate` (la visita va sin `qrCode` si no es de su familia). */
@@ -1246,19 +1546,21 @@ export class VisitsService {
 
   /**
    * Buscar visita por código QR (para TODAS las visitas: peatonales y vehiculares)
-   * Las visitas vehiculares también tienen QR como respaldo del LPR
+   * Las visitas vehiculares también tienen QR como respaldo del LPR.
+   *
+   * Acepta también el código corto escrito (con o sin guion, en cualquier
+   * caja): un valor de 8 símbolos del alfabeto se busca por `shortCode`; el
+   * resto, por `qrCode` (ver `visitCodeCondition`).
    */
-  async findByQRCode(qrCode: string): Promise<Visit> {
+  async findByQRCode(code: string): Promise<Visit> {
     const ctx = await this.tenantContext.getContext();
     const visit = await this.visitRepository.findOne({
-      where: scopeWhere({ qrCode }, ctx),
+      where: scopeWhere(visitCodeCondition(code), ctx),
       relations: ['host', 'family', 'vehicle'],
     });
 
     if (!visit) {
-      throw new NotFoundException(
-        'Visita no encontrada con el código QR proporcionado',
-      );
+      throw new NotFoundException(VISIT_CODE_NOT_FOUND_MESSAGE);
     }
 
     return visit;
@@ -1401,11 +1703,7 @@ export class VisitsService {
       dto.validUntil !== undefined
         ? new Date(dto.validUntil)
         : visit.validUntil;
-    if (validFrom >= validUntil) {
-      throw new BadRequestException(
-        'La fecha de inicio debe ser anterior a la fecha de fin',
-      );
-    }
+    this.assertValidWindow(validFrom, validUntil);
     if (dto.validFrom !== undefined) patch.validFrom = validFrom;
     if (dto.validUntil !== undefined) patch.validUntil = validUntil;
 
@@ -1455,6 +1753,24 @@ export class VisitsService {
     }
 
     return patch;
+  }
+
+  /**
+   * Ventana de validez: inicio anterior al fin y no más de un año
+   * (`MAX_VISIT_WINDOW_MS`). Vale para el camino HTTP y para el del conserje
+   * digital (su ventana es de horas).
+   */
+  private assertValidWindow(from: Date, until: Date): void {
+    if (from >= until) {
+      throw new BadRequestException(
+        'La fecha de inicio debe ser anterior a la fecha de fin',
+      );
+    }
+    if (until.getTime() - from.getTime() > MAX_VISIT_WINDOW_MS) {
+      throw new BadRequestException(
+        'Una visita puede durar como máximo un año.',
+      );
+    }
   }
 
   /**
@@ -1532,7 +1848,12 @@ export class VisitsService {
 
     const usedCount = visit.usedCount + 1;
     const claimed = await this.visitRepository.update(
-      { id: visit.id, status: visit.status, usedCount: visit.usedCount },
+      {
+        id: visit.id,
+        status: visit.status,
+        usedCount: visit.usedCount,
+        deletedAt: IsNull(),
+      },
       {
         status: VisitStatus.ACTIVE,
         usedCount,
@@ -1564,18 +1885,15 @@ export class VisitsService {
         ? ` (Uso ${visit.usedCount}/${visit.maxUses})`
         : '';
 
-    await this.notifyHostBestEffort(savedVisit, 'la entrada', {
-      type: NotificationType.VISIT_CHECK_IN,
-      title: 'Visita Arribó',
-      message: `${savedVisit.visitorName} ha llegado${usageInfo}. ${savedVisit.type === VisitType.VEHICULAR ? `Patente: ${savedVisit.vehicle?.plate || 'N/A'}` : 'Visita peatonal'}.${entry?.channel === 'kiosk' ? ' Ingresó con su código QR en el kiosco de la entrada.' : ''}`,
+    await this.notifyVisitEvent(savedVisit, 'visit.arrived', {
+      title: 'Llegó la visita',
+      message: `Llegó ${savedVisit.visitorName}${usageInfo}. ${savedVisit.type === VisitType.VEHICULAR ? `Patente: ${maskPlate(savedVisit.vehicle?.plate)}` : 'Visita peatonal'}.${entry?.channel === 'kiosk' ? ' Ingresó con su código QR en el kiosco de la entrada.' : ''}`,
       data: {
         visitId: savedVisit.id,
-        visitorName: savedVisit.visitorName,
-        entryTime: savedVisit.entryTime,
+        entryTime: savedVisit.entryTime?.toISOString() ?? null,
         type: savedVisit.type,
         usedCount: savedVisit.usedCount,
         maxUses: savedVisit.maxUses,
-        plate: savedVisit.vehicle?.plate,
         ...(entry?.channel ? { channel: entry.channel } : {}),
       },
     });
@@ -1617,7 +1935,7 @@ export class VisitsService {
 
     const exitTime = new Date();
     const claimed = await this.visitRepository.update(
-      { id: visit.id, status: VisitStatus.ACTIVE },
+      { id: visit.id, status: VisitStatus.ACTIVE, deletedAt: IsNull() },
       { status: nextStatus, exitTime },
     );
     if (!claimed.affected) {
@@ -1639,18 +1957,16 @@ export class VisitsService {
     // Notificar al host sobre la salida de la visita
     const statusInfo =
       savedVisit.status === VisitStatus.COMPLETED
-        ? 'Visita completada (sin usos disponibles).'
-        : 'Podrá reingresar si está dentro del período válido.';
+        ? 'Ya no le quedan ingresos.'
+        : 'Puede volver a ingresar mientras la visita siga vigente.';
 
-    await this.notifyHostBestEffort(savedVisit, 'la salida', {
-      type: NotificationType.VISIT_CHECK_OUT,
-      title: 'Visita Se Retiró',
-      message: `${savedVisit.visitorName} se ha retirado. ${statusInfo}`,
+    await this.notifyVisitEvent(savedVisit, 'visit.left', {
+      title: 'Se retiró la visita',
+      message: `Se retiró ${savedVisit.visitorName}. ${statusInfo}`,
       data: {
         visitId: savedVisit.id,
-        visitorName: savedVisit.visitorName,
-        entryTime: savedVisit.entryTime,
-        exitTime: savedVisit.exitTime,
+        entryTime: savedVisit.entryTime?.toISOString() ?? null,
+        exitTime: savedVisit.exitTime?.toISOString() ?? null,
         usedCount: savedVisit.usedCount,
         maxUses: savedVisit.maxUses,
         status: savedVisit.status,
@@ -1664,8 +1980,12 @@ export class VisitsService {
    * Cancelar una visita. Solo una visita programada sin usos (`PENDING`):
    * una solicitud sin aprobar se rechaza (`deny`), no se cancela. Todo
    * problema de estado responde 409 (QA B6).
+   *
+   * Avisa (`visit.cancelled`) a quien registró la visita y a portería, salvo a
+   * `cancelledById` (quien canceló). El aviso va después de confirmar y no
+   * puede deshacer la cancelación.
    */
-  async cancel(id: string): Promise<Visit> {
+  async cancel(id: string, cancelledById?: string): Promise<Visit> {
     const visit = await this.loadVisitEntity(id);
 
     if (!canTransition(visit.status, VisitStatus.CANCELLED)) {
@@ -1682,7 +2002,7 @@ export class VisitsService {
     }
 
     const claimed = await this.visitRepository.update(
-      { id: visit.id, status: visit.status },
+      { id: visit.id, status: visit.status, deletedAt: IsNull() },
       { status: VisitStatus.CANCELLED },
     );
     if (!claimed.affected) {
@@ -1692,15 +2012,91 @@ export class VisitsService {
     }
 
     visit.status = VisitStatus.CANCELLED;
+
+    await this.notifyVisitEvent(visit, 'visit.cancelled', {
+      title: 'Visita cancelada',
+      message: `Se canceló la visita de ${visit.visitorName}.`,
+      data: { visitId: visit.id, type: visit.type, status: visit.status },
+      excludeUserIds: cancelledById ? [cancelledById] : undefined,
+    });
+
     return visit;
   }
 
   /**
-   * Eliminar una visita
+   * Eliminar una visita (borrado lógico): la fila se conserva con `deletedAt`
+   * y `deletedById` (`null` si lo hace un proceso sin actor), y deja de
+   * aparecer en listados, búsquedas y validaciones de acceso.
+   *
+   * Solo una visita en estado terminal EFECTIVO (`effectiveTerminalStatus`,
+   * la misma regla que la UI): una vigente o `ACTIVE` responde 409 (se
+   * cancela, no se elimina). Si el estado aún no es terminal pero su ventana
+   * ya venció, se escribe en el mismo `UPDATE` el estado final que le daría el
+   * barrido de expiración: ese barrido no vuelve a tocar filas eliminadas, y
+   * la retención solo anonimiza visitas terminales.
+   *
+   * Una visita que tuvo al menos un ingreso (`usedCount > 0` o `entryTime`)
+   * tampoco se elimina (409): las entradas y salidas no dejan otro registro
+   * visible que la propia visita. La condición va también en el `UPDATE`
+   * (`usedCount = 0` y `entryTime IS NULL`), así un check-in concurrente no se
+   * oculta.
+   *
+   * `updatedAt` se conserva: la fecha de cierre de la retención
+   * (`VISIT_CLOSED_AT_SQL`) la usa y eliminar no debe alargar el plazo.
+   * Escritura condicionada al estado leído y a no estar eliminada: una
+   * segunda eliminación responde 404.
    */
-  async remove(id: string): Promise<void> {
-    const visit = await this.loadVisitEntity(id);
-    await this.visitRepository.remove(visit);
+  async remove(id: string, deletedById: string | null = null): Promise<void> {
+    const where = await this.visitWhere(id);
+    const visit = await this.findVisitOrFail(id, where);
+
+    const now = new Date();
+    const finalStatus = effectiveTerminalStatus(
+      visit.status,
+      visit.validUntil,
+      now,
+    );
+    if (!finalStatus) {
+      throw new ConflictException(
+        'Solo se pueden eliminar visitas terminadas. Para una visita vigente, cancélala.',
+      );
+    }
+    if (!isVisitDeletable(visit, now)) {
+      throw new ConflictException(
+        visit.requestedFromConcierge
+          ? 'Las solicitudes hechas desde el citófono se conservan en el historial.'
+          : 'Las visitas con ingresos registrados no se pueden eliminar. Se conservan en el historial.',
+      );
+    }
+
+    const result = await this.visitRepository.update(
+      {
+        ...where,
+        status: visit.status,
+        usedCount: 0,
+        entryTime: IsNull(),
+        // Misma lectura que `finalStatus`: si la visita estaba terminal solo
+        // por ventana vencida, una edición concurrente que la extendió
+        // (la reactivó) hace que este UPDATE no afecte filas.
+        ...(isTerminalVisitStatus(visit.status)
+          ? {}
+          : { validUntil: LessThan(now) }),
+      },
+      {
+        status: finalStatus,
+        deletedAt: now,
+        deletedById,
+        updatedAt: () => '"updatedAt"',
+      },
+    );
+    if (!result.affected) {
+      // Otra request la eliminó o la movió de estado entre la lectura y la
+      // escritura: se distingue releyendo (la eliminada ya no se ve).
+      await this.findVisitOrFail(id, where);
+      throw new ConflictException(
+        'La visita cambió mientras se eliminaba; vuelve a intentarlo',
+      );
+    }
   }
 
   /**
@@ -1787,7 +2183,7 @@ export class VisitsService {
     }
 
     const result = await this.visitRepository.update(
-      { id: visit.id, status: visit.status },
+      { id: visit.id, status: visit.status, deletedAt: IsNull() },
       { status: VisitStatus.EXPIRED },
     );
     if (!result.affected) {
@@ -1795,16 +2191,13 @@ export class VisitsService {
     }
     visit.status = VisitStatus.EXPIRED;
 
-    await this.notifyHostBestEffort(visit, 'la expiración', {
-      type: NotificationType.VISIT_EXPIRED,
-      title: 'Visita Expiró',
-      message: `La visita de ${visit.visitorName} ha expirado. Período válido hasta ${visit.validUntil.toLocaleString('es-CL')}.`,
+    await this.notifyVisitEvent(visit, 'visit.expired', {
+      title: 'Visita vencida',
+      message: visitExpiredMessage(visit.visitorName, visit.validUntil),
       data: {
         visitId: visit.id,
-        visitorName: visit.visitorName,
         type: visit.type,
-        validUntil: visit.validUntil,
-        plate: visit.vehicle?.plate,
+        validUntil: visit.validUntil.toISOString(),
       },
     });
   }

@@ -6,6 +6,7 @@ import {
   Logger,
   NotFoundException,
   InternalServerErrorException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -15,8 +16,19 @@ import { AuthService as BetterAuthServiceBase } from '@thallesp/nestjs-better-au
 import { APIError as BetterAuthAPIError } from 'better-auth/api';
 import type { auth } from './better-auth';
 import { UsersService } from 'src/users/users.service';
-import { userFieldConflict } from 'src/users/user-unique-conflict';
-import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
+import { MailService } from '../mail/mail.service';
+import { AccountAttemptsService } from './account-attempts.service';
+import { WRONG_PASSWORD_ATTEMPTS } from './account-attempts.constants';
+import { maskEmailForNotice } from '../mail/templates/format';
+import { OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE } from './email-change.constants';
+import { StorageService } from '../storage/storage.service';
+import { MediaService } from '../storage/media.service';
+import { profilePictureKey } from '../storage/object-keys';
+import { describe } from '../storage/storage.types';
+import {
+  declaredMimeMatches,
+  detectImageType,
+} from './utils/image-signature.util';
 import { User } from 'src/users/entities/user.entity';
 import {
   hasPlatformSuperAdminRole,
@@ -27,6 +39,8 @@ import {
   managesOrganization,
   type PolicyActor,
 } from 'src/roles/role-assignment.policy';
+import { CURRENT_PRIVACY_POLICY_VERSION } from '../privacy/privacy-policy-version';
+import { CURRENT_TERMS_VERSION } from '../privacy/terms-version';
 import { ConfirmAccountDto } from './dto/confirm-account.dto';
 import { RequestConfirmationCodeDto } from './dto/request-confirmation-code.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
@@ -71,6 +85,9 @@ const SERVICE_API_KEY_DURATIONS: Record<ServiceApiKeyDuration, number> = {
 };
 
 /** Mismo mensaje para una key inexistente y para una de otro condominio. */
+/** Tope de la foto de perfil (el mismo que el de multer en el controller). */
+export const PROFILE_PICTURE_MAX_BYTES = 5 * 1024 * 1024;
+
 const SERVICE_API_KEY_NOT_FOUND_MESSAGE = 'API key de servicio no encontrada';
 
 /** Resultado de revocar una API key de servicio. */
@@ -126,13 +143,33 @@ function isPlatformSuperAdmin(user: Pick<User, 'roles'>): boolean {
 // puntualmente en `betterAuthApi` de abajo.
 type BetterAuthApi = BetterAuthServiceBase<typeof auth>['api'];
 
+/**
+ * Piso de tiempo (ms) de `POST /auth/request-code`: el mismo que better-auth
+ * aplica cuando la cuenta pendiente existe (`MINIMUM_MS` de su endpoint
+ * `send-verification-email`). Una respuesta más rápida para "no existe" o
+ * "ya confirmada" delataría qué correos tienen cuenta.
+ */
+const REQUEST_CODE_MIN_MS = 500;
+
+/** Espera lo que falte para que hayan pasado `minMs` desde `startedAt`. */
+async function waitUntilElapsed(
+  startedAt: number,
+  minMs: number,
+): Promise<void> {
+  const remaining = minMs - (Date.now() - startedAt);
+  if (remaining > 0) {
+    await new Promise<void>((resolve) => setTimeout(resolve, remaining));
+  }
+}
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
 
   constructor(
     private readonly usersService: UsersService,
-    private readonly cloudinaryService: CloudinaryService,
+    private readonly storageService: StorageService,
+    private readonly mediaService: MediaService,
     private readonly configService: ConfigService,
     // Tarea #18: llamadas server-side a better-auth (sin `headers`/sesión)
     // para requestPasswordReset/resetPassword/verifyEmail/sendVerificationEmail
@@ -147,6 +184,11 @@ export class AuthService {
     // que ya usa el interceptor de tenant (tenant-context.util.ts).
     @InjectDataSource()
     private readonly dataSource: DataSource,
+    // Avisos de seguridad por correo (contraseña cambiada, correo cambiado),
+    // siempre DESPUÉS de confirmar la operación y sin lanzar.
+    private readonly mailService: MailService,
+    // Tope compartido de contraseñas incorrectas por cuenta (persistente).
+    private readonly accountAttempts: AccountAttemptsService,
   ) {}
 
   /** `.api` tipado con los plugins de nuestro `auth` (ver `BetterAuthApi` arriba) — solo para llamadas plugin-specific (createApiKey, updateApiKey). */
@@ -186,23 +228,31 @@ export class AuthService {
     }
   }
 
-  /** Tarea #18: dispara `emailVerification.sendVerificationEmail` de better-auth en vez del código propio de 6 dígitos. */
+  /**
+   * Tarea #18: dispara `emailVerification.sendVerificationEmail` de better-auth
+   * en vez del código propio de 6 dígitos.
+   *
+   * Responde SIEMPRE lo mismo (como `forgotPassword`): una cuenta inexistente,
+   * ya confirmada o con baja lógica no se distingue de una pendiente de
+   * confirmar, así que el endpoint público no sirve para averiguar si un
+   * correo tiene cuenta ni si la confirmó. Solo la cuenta pendiente recibe el
+   * enlace.
+   */
   async requestConfirmationCode(
     requestConfirmationCodeDto: RequestConfirmationCodeDto,
   ) {
+    const message =
+      'Si existe una cuenta pendiente de confirmar con ese correo, te enviamos un enlace de confirmación. Revisa tu correo.';
+    const startedAt = Date.now();
     try {
       const { email } = requestConfirmationCodeDto;
 
-      // Usuario existe (se mantiene el pre-check propio: a diferencia de
-      // forgot-password, esta operación no cambia credenciales, así que
-      // el mensaje específico sigue siendo la UX deseada acá).
       const user = await this.usersService.findByEmail(email);
-      if (!user) {
-        throw new NotFoundException('El Usuario no existe');
-      }
-
-      if (user.emailVerified) {
-        throw new BadRequestException('El Usuario ya está confirmado');
+      if (!user || user.emailVerified) {
+        // better-auth espera como mínimo REQUEST_CODE_MIN_MS cuando existe la
+        // cuenta pendiente; acá se iguala para que no se distinga por el tiempo.
+        await waitUntilElapsed(startedAt, REQUEST_CODE_MIN_MS);
+        return message;
       }
 
       await this.betterAuthService.api.sendVerificationEmail({
@@ -212,14 +262,12 @@ export class AuthService {
         },
       });
 
-      return 'Nuevo código de verificación enviado. Revisa tu email y completa la confirmación de tu cuenta.';
+      return message;
     } catch (error) {
-      if (
-        error instanceof NotFoundException ||
-        error instanceof BadRequestException
-      ) {
-        throw error;
-      }
+      this.logger.error(
+        'Error al solicitar el enlace de confirmación',
+        error instanceof Error ? error.stack : String(error),
+      );
       throw new InternalServerErrorException(
         'Error al solicitar código de confirmación',
       );
@@ -234,7 +282,16 @@ export class AuthService {
    * simula el trabajo y responde igual en ambos casos.
    */
   async forgotPassword(forgotPasswordDto: ForgotPasswordDto) {
+    const message =
+      'Si el correo existe en nuestro sistema, revisa tu email para restablecer tu contraseña de forma segura.';
     try {
+      // Una cuenta deshabilitada o anonimizada no recibe el correo, pero la
+      // respuesta es la MISMA (sin enumeración): better-auth no conoce la baja
+      // lógica y le enviaría un enlace que no debe poder usar.
+      if (await this.isDisabledAccountEmail(forgotPasswordDto.email)) {
+        return message;
+      }
+      await this.invalidateLinksOfUnactivatedAccount(forgotPasswordDto.email);
       await this.betterAuthService.api.requestPasswordReset({
         body: {
           email: forgotPasswordDto.email,
@@ -242,7 +299,7 @@ export class AuthService {
         },
       });
 
-      return 'Si el correo existe en nuestro sistema, revisa tu email para restablecer tu contraseña de forma segura.';
+      return message;
     } catch (error) {
       this.logger.error(
         'Error al solicitar el reset de contraseña',
@@ -252,6 +309,49 @@ export class AuthService {
         'Error al procesar recuperación de password',
       );
     }
+  }
+
+  /**
+   * Una cuenta que aún NO se activó (sin credencial) recibe, con "olvidé mi
+   * contraseña", un enlace nuevo con la vigencia de activación (7 días): los
+   * anteriores se invalidan antes, para que no se acumulen varios enlaces
+   * vivos. Una cuenta ya activada no se toca. De mejor esfuerzo y sin cambiar
+   * la respuesta (no revela si el correo existe).
+   */
+  private async invalidateLinksOfUnactivatedAccount(
+    email: string,
+  ): Promise<void> {
+    try {
+      const rows: Array<{ id: string }> =
+        await this.userRepository.manager.query(
+          `SELECT u."id" FROM "user" u
+            WHERE u."email" = $1 AND u."deletedAt" IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM "account" a
+                 WHERE a."userId" = u."id" AND a."providerId" = 'credential'
+              )`,
+          [email.trim().toLowerCase()],
+        );
+      for (const { id } of rows) {
+        await this.usersService.invalidateResetLinks(id);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `No se pudieron invalidar los enlaces anteriores: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /** ¿El correo es el de una cuenta con baja lógica (deshabilitada o anonimizada)? */
+  private async isDisabledAccountEmail(email: string): Promise<boolean> {
+    const user = await this.userRepository.findOne({
+      // better-auth guarda y busca el correo en minúsculas.
+      where: { email: email.trim().toLowerCase() },
+      withDeleted: true,
+      loadEagerRelations: false,
+      select: { id: true, deletedAt: true },
+    });
+    return Boolean(user?.deletedAt);
   }
 
   /**
@@ -309,6 +409,23 @@ export class AuthService {
       }
       const userId = verificationRows[0].value;
 
+      // Una cuenta deshabilitada (o anonimizada) no cambia su contraseña ni se
+      // marca activada con un enlace anterior a la baja: se trata como un
+      // token inválido (no revela el estado de la cuenta). Al deshabilitar se
+      // borran estos tokens; esta guarda cubre uno emitido en medio.
+      const owner = await this.userRepository.findOne({
+        where: { id: userId },
+        withDeleted: true,
+        loadEagerRelations: false,
+        select: { id: true, deletedAt: true, email: true, name: true },
+      });
+      if (!owner || owner.deletedAt) {
+        throw new NotFoundException('Token no válido');
+      }
+      // Activar una cuenta nueva (primera contraseña) no es "cambiar" la
+      // contraseña: solo un restablecimiento avisa por correo.
+      const hadPassword = await this.hasCredentialAccount(userId);
+
       try {
         await this.betterAuthService.api.resetPassword({
           body: { newPassword: password, token },
@@ -326,8 +443,20 @@ export class AuthService {
 
       await this.userRepository.update(
         { id: userId, emailVerified: false },
-        { emailVerified: true },
+        { emailVerified: true, activatedAt: new Date() },
       );
+      // Un cambio de correo propio pendiente se cancela: quien restablece la
+      // contraseña porque "no fue él" no debe dejar vivo el enlace de otro.
+      await this.usersService.clearPendingEmailChange(userId);
+
+      // Ya confirmado en la BD: aviso de seguridad sin demorar la respuesta
+      // (no lanza; un fallo del correo solo se registra).
+      if (hadPassword) {
+        void this.mailService.passwordChanged({
+          email: owner.email,
+          name: owner.name,
+        });
+      }
 
       return '¡Contraseña actualizada exitosamente! Ya puedes iniciar sesión con tu nueva contraseña.';
     } catch (error) {
@@ -347,10 +476,33 @@ export class AuthService {
     }
   }
 
+  /** ¿La cuenta ya tiene contraseña (cuenta `credential` de better-auth)? */
+  private async hasCredentialAccount(userId: string): Promise<boolean> {
+    const rows: Array<{ exists: boolean }> =
+      await this.userRepository.manager.query(
+        `SELECT EXISTS(SELECT 1 FROM "account" WHERE "userId" = $1 AND "providerId" = 'credential') AS exists`,
+        [userId],
+      );
+    return rows[0]?.exists === true;
+  }
+
   async getUser(userId: string) {
     try {
       const user = await this.usersService.findOne(userId);
-      return user;
+      // Cambio de correo propio pendiente (dirección enmascarada y vencimiento;
+      // nunca el token). Sin cambio pendiente, las claves no existen.
+      const pending = await this.usersService.findPendingEmailChange(userId);
+      // Versión vigente de la política: el frontend muestra esa (no una propia).
+      return Object.assign(user, {
+        currentPrivacyPolicyVersion: CURRENT_PRIVACY_POLICY_VERSION,
+        currentTermsVersion: CURRENT_TERMS_VERSION,
+        ...(pending
+          ? {
+              pendingEmail: maskEmailForNotice(pending.newEmail),
+              pendingEmailExpiresAt: pending.expiresAt.toISOString(),
+            }
+          : {}),
+      });
     } catch (error) {
       if (error instanceof NotFoundException) {
         throw error;
@@ -359,24 +511,43 @@ export class AuthService {
     }
   }
 
+  /** `POST /auth/onboarding/accept-privacy` (idempotente por versión). */
+  async acceptPrivacyPolicy(
+    userId: string,
+    version: string,
+    termsVersion: string,
+  ) {
+    return this.usersService.acceptPrivacyPolicy(userId, version, termsVersion);
+  }
+
+  /** `POST /auth/onboarding/complete` (409 sin política aceptada; idempotente). */
+  async completeOnboarding(userId: string) {
+    return this.usersService.completeOnboarding(userId);
+  }
+
+  /**
+   * `POST /auth/profile`: nombre, teléfono y edad. El CORREO ya no se cambia por
+   * acá (saltaría la contraseña y la confirmación de la dirección nueva): un
+   * `email` distinto del actual responde 400 y no se guarda nada; el mismo
+   * (otra capitalización incluida) es un no-op, para que el formulario del perfil
+   * pueda seguir enviándolo. El cambio del correo propio es `POST /auth/email-change`
+   * (`EmailChangeService`).
+   */
   async updateProfile(userId: string, updateProfileDto: UpdateProfileDto) {
     try {
       const { name, email, phone, age } = updateProfileDto;
 
-      // Validar email si se está actualizando
-      if (email) {
-        const userExists = await this.usersService.findByEmail(email);
-        if (userExists && userExists.id !== userId) {
-          // Corrección P5 (QA): 409 con el campo, igual que en /users.
-          throw userFieldConflict('email');
-        }
-      }
-
       const user = await this.usersService.findOne(userId);
+
+      if (
+        email !== undefined &&
+        email.trim().toLowerCase() !== (user.email ?? '').toLowerCase()
+      ) {
+        throw new BadRequestException(OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE);
+      }
 
       // Actualizar solo los campos que estén presentes
       if (name !== undefined) user.name = name;
-      if (email !== undefined) user.email = email.toLowerCase();
       if (phone !== undefined) user.phone = phone;
       if (age !== undefined) user.age = age;
 
@@ -405,6 +576,7 @@ export class AuthService {
   async updateCurrentUserPassword(
     updateCurrentUserPasswordDto: UpdateCurrentUserPasswordDto,
     headers: Headers,
+    userId: string,
   ): Promise<PasswordChangeResult> {
     const { current_password, password } = updateCurrentUserPasswordDto;
 
@@ -414,6 +586,7 @@ export class AuthService {
       const isCurrentCorrect = await this.verifyCurrentPassword(
         current_password,
         headers,
+        userId,
       );
       throw new BadRequestException(
         isCurrentCorrect
@@ -422,6 +595,13 @@ export class AuthService {
       );
     }
 
+    // Se reserva un intento ANTES de verificar (429 si la cuenta ya agotó sus
+    // contraseñas incorrectas) y se devuelve salvo que la actual sea incorrecta.
+    const attempt = await this.accountAttempts.reserve(
+      userId,
+      WRONG_PASSWORD_ATTEMPTS,
+    );
+    let wrongPassword = false;
     try {
       const { headers: responseHeaders } =
         await this.betterAuthService.api.changePassword({
@@ -434,6 +614,12 @@ export class AuthService {
           returnHeaders: true,
         });
 
+      // Cambiar la contraseña cancela un cambio de correo pendiente (el aviso de
+      // "se pidió cambiar tu correo" aconseja justamente esto).
+      await this.usersService.clearPendingEmailChange(userId);
+      // Ya cambiada: aviso de seguridad sin demorar la respuesta (no lanza).
+      void this.mailService.passwordChanged({ userId });
+
       return {
         message: 'El password se modificó correctamente',
         setCookieHeaders: responseHeaders.getSetCookie(),
@@ -442,6 +628,7 @@ export class AuthService {
       if (error instanceof BetterAuthAPIError) {
         const code = betterAuthErrorCode(error);
         if (code === 'INVALID_PASSWORD') {
+          wrongPassword = true;
           throw new BadRequestException('El Password Actual es incorrecto');
         }
         if (code === 'PASSWORD_TOO_SHORT' || code === 'PASSWORD_TOO_LONG') {
@@ -463,6 +650,10 @@ export class AuthService {
         error instanceof Error ? error.stack : String(error),
       );
       throw new InternalServerErrorException('Error al cambiar la contraseña');
+    } finally {
+      if (!wrongPassword) {
+        await attempt.release();
+      }
     }
   }
 
@@ -474,10 +665,12 @@ export class AuthService {
   async checkPassword(
     checkPasswordDto: CheckPasswordDto,
     headers: Headers,
+    userId: string,
   ): Promise<string> {
     const isCorrect = await this.verifyCurrentPassword(
       checkPasswordDto.password,
       headers,
+      userId,
     );
     if (!isCorrect) {
       throw new BadRequestException('Password Incorrecto');
@@ -485,11 +678,21 @@ export class AuthService {
     return 'Password Correcto';
   }
 
-  /** `true`/`false` según better-auth; cualquier otro fallo es 401 o 500. */
+  /**
+   * `true`/`false` según better-auth; cualquier otro fallo es 401 o 500. Reserva
+   * un intento del tope de contraseñas incorrectas (429 si está agotado) y solo
+   * lo conserva cuando la contraseña es incorrecta.
+   */
   private async verifyCurrentPassword(
     password: string,
     headers: Headers,
+    userId: string,
   ): Promise<boolean> {
+    const attempt = await this.accountAttempts.reserve(
+      userId,
+      WRONG_PASSWORD_ATTEMPTS,
+    );
+    let wrongPassword = false;
     try {
       await this.betterAuthService.api.verifyPassword({
         body: { password },
@@ -500,6 +703,7 @@ export class AuthService {
       if (error instanceof BetterAuthAPIError) {
         const code = betterAuthErrorCode(error);
         if (code === 'INVALID_PASSWORD') {
+          wrongPassword = true;
           return false;
         }
         if (code === 'UNAUTHORIZED') {
@@ -513,73 +717,93 @@ export class AuthService {
       throw new InternalServerErrorException(
         'Error al verificar la contraseña',
       );
+    } finally {
+      if (!wrongPassword) {
+        await attempt.release();
+      }
     }
   }
 
+  /**
+   * Sube la foto de perfil a Cloudflare R2 (`users/{userId}/profile/{uuid}.{ext}`).
+   * Valida el tipo REAL por firma de bytes (JPEG, PNG o WebP) y que coincida
+   * con el mimetype declarado. Es una acción del usuario: si R2 falla responde
+   * 503 y no cambia nada (no pasa por la cola de respaldo). Al reemplazar,
+   * borra el objeto anterior (best-effort: si falla se loguea y se conserva la
+   * nueva). La respuesta no lleva clave ni URL: solo `hasProfilePicture`.
+   */
   async uploadProfilePicture(userId: string, file: Express.Multer.File) {
-    try {
-      if (!file) {
-        throw new BadRequestException('No se proporcionó un archivo');
-      }
+    if (!file || !file.buffer) {
+      throw new BadRequestException('No se proporcionó un archivo');
+    }
+    if (file.size > PROFILE_PICTURE_MAX_BYTES) {
+      throw new BadRequestException('La imagen no puede exceder los 5MB');
+    }
+    const detected = detectImageType(file.buffer);
+    if (!detected || !declaredMimeMatches(file.mimetype, detected)) {
+      throw new BadRequestException(
+        'Solo se permiten imágenes JPG, PNG o WEBP',
+      );
+    }
 
-      // Validar tipo de archivo
-      const allowedTypes = [
-        'image/jpeg',
-        'image/png',
-        'image/jpg',
-        'image/webp',
-      ];
-      if (!allowedTypes.includes(file.mimetype)) {
-        throw new BadRequestException(
-          'Solo se permiten imágenes JPG, PNG o WEBP',
+    try {
+      const user = await this.usersService.findOne(userId);
+      const previousKey = user.profilePictureKey;
+      const newKey = profilePictureKey(userId, detected.extension);
+
+      try {
+        await this.storageService.put(
+          newKey,
+          file.buffer,
+          detected.contentType,
+        );
+      } catch (error) {
+        this.logger.error(
+          `R2 no disponible al subir una foto de perfil: ${describe(error)}`,
+        );
+        throw new ServiceUnavailableException(
+          'No se pudo guardar la imagen en este momento. Inténtalo de nuevo.',
         );
       }
 
-      // Validar tamaño (5MB máximo)
-      const maxSize = 5 * 1024 * 1024; // 5MB
-      if (file.size > maxSize) {
-        throw new BadRequestException('La imagen no puede exceder los 5MB');
+      let swapped: boolean;
+      try {
+        // UPDATE condicionado a la clave LEÍDA (doble clic: dos subidas leen la
+        // misma clave anterior y solo una gana). La URL legacy (Cloudinary) se
+        // anula en el mismo UPDATE: no hay SDK para borrarla; su archivo queda
+        // para limpieza manual.
+        swapped = await this.usersService.replaceProfilePictureKey(
+          userId,
+          previousKey,
+          newKey,
+        );
+      } catch (error) {
+        await this.mediaService.deleteImage(newKey);
+        throw error;
+      }
+      if (!swapped) {
+        // Otra subida (o un borrado) ganó entretanto: este objeto nunca llegó a
+        // referenciarse. Se borra y se responde con el estado actual.
+        await this.mediaService.deleteImage(newKey);
+        const current = await this.usersService.findOne(userId);
+        return { hasProfilePicture: Boolean(current.profilePictureKey) };
       }
 
-      // Obtener usuario para eliminar imagen anterior si existe
-      const user = await this.usersService.findOne(userId);
-
-      // Subir nueva imagen a Cloudinary
-      const result = await this.cloudinaryService.uploadImage(file);
-
-      // Eliminar imagen anterior de Cloudinary si existe
-      if (user.profilePicture) {
-        // Extraer public_id de la URL de Cloudinary
-        const urlParts = user.profilePicture.split('/');
-        const publicIdWithExtension = urlParts.slice(-2).join('/'); // folder/filename.ext
-        const publicId = publicIdWithExtension.split('.')[0]; // folder/filename
-
-        try {
-          await this.cloudinaryService.deleteImage(publicId);
-        } catch (error) {
-          // Si falla la eliminación, continuar (puede que la imagen ya no exista)
-          this.logger.error(
-            'Error al eliminar imagen anterior',
-            error instanceof Error ? error.stack : String(error),
+      if (previousKey) {
+        const removed = await this.mediaService.deleteImage(previousKey);
+        if (!removed) {
+          this.logger.warn(
+            'No se pudo borrar la foto de perfil anterior en R2 (queda huérfana)',
           );
         }
       }
-
-      // Actualizar usuario con nueva URL
-      await this.usersService.update(userId, {
-        profilePicture: result.secure_url,
-      });
-
-      return { url: result.secure_url };
+      return { hasProfilePicture: true };
     } catch (error) {
-      if (
-        error instanceof BadRequestException ||
-        error instanceof NotFoundException
-      ) {
+      if (error instanceof HttpException) {
         throw error;
       }
       this.logger.error(
-        'Error al subir imagen a Cloudinary',
+        'Error al subir la foto de perfil',
         error instanceof Error ? error.stack : String(error),
       );
       throw new InternalServerErrorException(
@@ -588,41 +812,41 @@ export class AuthService {
     }
   }
 
+  /**
+   * Borra la foto de perfil: el objeto en R2 y luego la referencia. Si el
+   * borrado remoto falla responde 503 y CONSERVA la referencia (para
+   * reintentar). Una foto legacy (URL de Cloudinary) solo se anula.
+   */
   async deleteProfilePicture(userId: string) {
     try {
       const user = await this.usersService.findOne(userId);
 
-      if (!user.profilePicture) {
+      if (!user.profilePictureKey && !user.profilePicture) {
         throw new BadRequestException('No hay foto de perfil para eliminar');
       }
 
-      // Extraer public_id de la URL de Cloudinary
-      const urlParts = user.profilePicture.split('/');
-      const publicIdWithExtension = urlParts.slice(-2).join('/'); // folder/filename.ext
-      const publicId = publicIdWithExtension.split('.')[0]; // folder/filename
-
-      // Eliminar imagen de Cloudinary
-      try {
-        await this.cloudinaryService.deleteImage(publicId);
-      } catch (error) {
-        this.logger.error(
-          'Error al eliminar imagen de Cloudinary',
-          error instanceof Error ? error.stack : String(error),
+      if (user.profilePictureKey) {
+        const removed = await this.mediaService.deleteImage(
+          user.profilePictureKey,
         );
-        // Continuar para eliminar de BD aunque falle en Cloudinary
+        if (!removed) {
+          throw new ServiceUnavailableException(
+            'No se pudo eliminar la imagen en este momento. Inténtalo de nuevo.',
+          );
+        }
       }
 
-      // Actualizar usuario para remover URL
-      await this.usersService.update(userId, {
-        profilePicture: null,
-      });
+      // Solo si la clave sigue siendo la que se borró: si una subida la cambió
+      // mientras tanto, esa foto nueva NO se toca.
+      await this.usersService.replaceProfilePictureKey(
+        userId,
+        user.profilePictureKey,
+        null,
+      );
 
       return 'Foto de perfil eliminada exitosamente';
     } catch (error) {
-      if (
-        error instanceof BadRequestException ||
-        error instanceof NotFoundException
-      ) {
+      if (error instanceof HttpException) {
         throw error;
       }
       this.logger.error(
@@ -674,6 +898,12 @@ export class AuthService {
         await this.assertCanAssignServiceApiKeyTo(requestingUser, targetUser);
       }
 
+      if (dto.faceGallery === true && !isPlatformSuperAdmin(requestingUser)) {
+        throw new ForbiddenException(
+          'Solo el super-administrador puede emitir una API key con acceso a la galería de rostros',
+        );
+      }
+
       const expiresIn =
         SERVICE_API_KEY_DURATIONS[
           dto.duration ?? DEFAULT_SERVICE_API_KEY_DURATION
@@ -697,7 +927,9 @@ export class AuthService {
           expiresIn,
           // Server-only (un cliente no puede fijarlos): el condominio
           // va en `permissions`, que es lo que lee ServiceApiKeyGuard.
-          permissions: buildServiceKeyPermissions(organizationId),
+          permissions: buildServiceKeyPermissions(organizationId, {
+            faceGallery: dto.faceGallery === true,
+          }),
           // Decisión de Benjamin (2026-10-08): sin el límite por key del
           // plugin (10 verificaciones / 24 h por defecto, ventana medida
           // desde el último request) el LPR no se corta en el request 11.
@@ -723,6 +955,7 @@ export class AuthService {
         ownerUserId: targetUserId,
         ownerEmail: targetUser.email,
         organizationId,
+        faceGallery: dto.faceGallery === true,
         expiresAt: result.expiresAt,
         createdAt: result.createdAt,
       };

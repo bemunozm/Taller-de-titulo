@@ -5,7 +5,9 @@ import {
   ConflictException,
   ForbiddenException,
   HttpException,
+  HttpStatus,
   InternalServerErrorException,
+  ServiceUnavailableException,
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -16,8 +18,14 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { User } from './entities/user.entity';
 import { Role } from '../roles/entities/role.entity';
 import { Family } from '../families/entities/family.entity';
-import { In, Raw, Repository } from 'typeorm';
+import { EntityManager, In, IsNull, Raw, Repository } from 'typeorm';
 import { OrganizationMembershipService } from '../organization-membership/organization-membership.service';
+import { MediaService } from '../storage/media.service';
+import { MailService } from '../mail/mail.service';
+import { scrubPiiInText } from '../common/privacy/pii-mask';
+import { runWithVerificationPurpose } from '../auth/verification-email-context';
+import { OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE } from '../auth/email-change.constants';
+import { NotificationsService } from '../notifications/notifications.service';
 import {
   canViewWholeCondominium,
   type TenantActor,
@@ -32,7 +40,6 @@ import {
   type AssignableRole,
   type PolicyTarget,
 } from '../roles/role-assignment.policy';
-import { isForeignKeyViolation } from '../common/utils/unique-violation.util';
 import { canSeeUserDetail } from './user-summary';
 import {
   userFieldConflict,
@@ -43,8 +50,35 @@ import {
   deletedUserEmail,
 } from '../privacy/privacy-identifiers';
 import { rowsOf } from '../privacy/sql-rows';
-import { CONDOMINIUM_VIEW_ALL_PERMISSION } from '../common/constants/default-permissions.constant';
+import {
+  CONDOMINIUM_VIEW_ALL_PERMISSION,
+  isPlatformPermission,
+} from '../common/constants/default-permissions.constant';
+import { activationRedirectUrl } from '../auth/activation-link';
 import { getUserPermissionNames } from '../auth/utils/permissions.util';
+import { isSameId } from '../common/utils/same-id.util';
+import {
+  USER_SESSION_LOAD,
+  USER_WITH_ROLE_PERMISSIONS,
+} from './user-find-options';
+import {
+  runWithActivationEmail,
+  type ActivationInviter,
+} from '../auth/activation-email-context';
+import { clearHeadOfUser, setFamilyHead } from '../families/family-head';
+import { purgeInvitationPersonalData } from '../families/household-invitation-privacy';
+import { CURRENT_PRIVACY_POLICY_VERSION } from '../privacy/privacy-policy-version';
+import {
+  CURRENT_TERMS_VERSION,
+  LEGAL_VERSION_OUTDATED_CODE,
+} from '../privacy/terms-version';
+import {
+  lockBiometricConsents,
+  releasePurgedPhotos,
+  revokeAndPurgeBiometrics,
+  type BiometricPurgeOutcome,
+} from '../biometrics/biometric-purge';
+import { MIN_ENROLLMENT_AGE } from '../biometrics/biometrics.constants';
 
 export { canSeeUserDetail, USERS_DETAIL_PERMISSION } from './user-summary';
 
@@ -67,6 +101,9 @@ export interface AnonymizationTarget {
   id: string;
   disabled: boolean;
   anonymizedAt: Date | null;
+  /** Clave de la foto en Cloudflare R2 (nunca sale en una respuesta). */
+  profilePictureKey: string | null;
+  /** LEGACY: URL de Cloudinary (solo se limpia; ya no se borra en remoto). */
   profilePicture: string | null;
   image: string | null;
 }
@@ -79,7 +116,10 @@ export interface AnonymizationTarget {
  * anonimizarlo.
  */
 export interface UserUpdateInput extends UpdateUserDto {
-  profilePicture?: string | null;
+  /** Clave de la foto en R2 (solo la escribe `AuthService`; nunca el cliente). */
+  profilePictureKey?: string | null;
+  /** LEGACY (URL de Cloudinary): solo se anula, ya no se escribe una URL. */
+  profilePicture?: null;
 }
 
 /**
@@ -95,11 +135,42 @@ export const STAFF_ACCOUNT_PERMISSIONS: readonly string[] = Object.freeze([
 export const STAFF_ACCOUNT_ANONYMIZATION_FORBIDDEN =
   'Solo la plataforma (super-admin) puede anonimizar una cuenta de personal del condominio';
 
+/** Tablas con columnas `idempotency*` (creación idempotente de visitas y vehículos). */
+const IDEMPOTENCY_TABLES = ['visits', 'vehicles'] as const;
+
 export const ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED =
   'Solo se anonimiza una cuenta deshabilitada: deshabilítala primero (PATCH /users/:id/disable)';
 
 export const ANONYMIZED_USER_CANNOT_BE_ENABLED =
   'La cuenta fue anonimizada (Ley 21.719) y no se puede volver a habilitar: crea una cuenta nueva';
+
+/** Espera mínima entre dos correos de activación a la misma cuenta. */
+export const ACTIVATION_RESEND_COOLDOWN_MS = 60_000;
+
+/** Topes de los reenvíos que hace el TITULAR a una cuenta de su hogar. */
+export const HOUSEHOLD_RESEND_WINDOW_LIMIT = 3;
+export const HOUSEHOLD_RESEND_WINDOW_HOURS = 24;
+export const HOUSEHOLD_RESEND_TOTAL_LIMIT = 5;
+
+/** Nombre del rol de sistema que reciben las cuentas de las invitaciones aprobadas del hogar. */
+export const RESIDENT_ROLE_NAME = 'Residente';
+
+/** Cuenta recién creada y lo que pasó con su correo y su titularidad. */
+export interface CreatedAccount {
+  user: User;
+  activationEmailSent: boolean;
+  /**
+   * Presente solo si la cuenta quedó como titular del hogar: la familia y el
+   * titular al que reemplazó (`null` si no había), para la auditoría.
+   */
+  householdHead: {
+    familyId: string;
+    previousHeadUserId: string | null;
+  } | null;
+}
+
+export const FAMILY_FULL_MESSAGE =
+  'La familia alcanzó el máximo de miembros. Pide a un administrador que amplíe el cupo o libera un lugar.';
 
 /** Usuario completo o su proyección mínima, según el actor. */
 export type UserView = User | UserDirectoryEntry;
@@ -126,6 +197,9 @@ function toAssignableRole(role: Role): AssignableRole {
     permissionNames: (role.permissions ?? []).map(
       (permission) => permission.name,
     ),
+    platformPermissionNames: (role.permissions ?? [])
+      .filter((permission) => isPlatformPermission(permission))
+      .map((permission) => permission.name),
   };
 }
 
@@ -163,6 +237,12 @@ export class UsersService {
     private readonly betterAuthService: BetterAuthService,
     // Fase 4 · P5 (D11): membresías de condominio (`member` de better-auth).
     private readonly membershipService: OrganizationMembershipService,
+    // Cloudflare R2: borra la foto de perfil al eliminar la cuenta.
+    private readonly media: MediaService,
+    // Avisos de cambios de cuenta (`account.changed`): rol, familia y habilitación.
+    private readonly notificationsService: NotificationsService,
+    // Avisos por correo de cambios de cuenta (siempre después de confirmar y sin lanzar).
+    private readonly mailService: MailService,
   ) {}
 
   //METODOS
@@ -183,14 +263,44 @@ export class UsersService {
     createAccountByAdminDto: CreateAccountByAdminDto,
     actor: TenantActor,
   ): Promise<User> {
+    const { user } = await this.createAccountByAdminWithStatus(
+      createAccountByAdminDto,
+      actor,
+    );
+    return user;
+  }
+
+  /**
+   * Igual que `createAccountByAdmin`, pero dice si el correo de activación
+   * salió: la cuenta se crea aunque el envío falle (`activationEmailSent:
+   * false`; se reenvía con `POST /users/:id/resend-activation`).
+   *
+   * Con `options.sendActivationEmail === false` NO envía el correo (devuelve
+   * `activationEmailSent: false`): el llamador lo envía después con
+   * `sendActivationEmail` cuando lo que debía quedar guardado junto con la
+   * cuenta ya se confirmó (aprobación de una invitación), y descarta la cuenta
+   * con `discardProvisionedAccount` si no se confirmó.
+   */
+  async createAccountByAdminWithStatus(
+    createAccountByAdminDto: CreateAccountByAdminDto,
+    actor: TenantActor,
+    invitedBy: (ActivationInviter & { userId: string }) | null = null,
+    options: { sendActivationEmail?: boolean } = {},
+  ): Promise<CreatedAccount> {
     try {
       const {
         organizationId: requestedOrganizationId,
         roleIds,
         familyId,
+        isHouseholdHead,
         ...accountData
       } = createAccountByAdminDto;
 
+      if (isHouseholdHead === true && !familyId) {
+        throw new BadRequestException(
+          'Para dejar a la persona como titular del hogar indica su familia (familyId)',
+        );
+      }
       const roles = await this.findRolesWithPermissions(roleIds ?? []);
       const organizationId = await this.resolveNewAccountOrganization(
         requestedOrganizationId,
@@ -207,26 +317,139 @@ export class UsersService {
         ? await this.findFamilyInOrganization(familyId, organizationId)
         : null;
 
-      const savedUser = await this.provisionAccount(accountData, roles, family);
-      if (organizationId) {
-        await this.addMembershipOrDiscard(savedUser, organizationId);
-      }
-      await this.sendActivationEmail(savedUser);
-      return savedUser;
+      return await this.finishAccountCreation({
+        accountData,
+        roles,
+        organizationId,
+        family,
+        makeHead: isHouseholdHead === true,
+        sendEmail: options.sendActivationEmail !== false,
+        // Invitación aprobada: el correo nombra al titular y la cuenta guarda
+        // quién la originó (`invitedByUserId`).
+        inviter: invitedBy
+          ? { name: invitedBy.name, condominiumName: invitedBy.condominiumName }
+          : null,
+        invitedByUserId: invitedBy?.userId ?? null,
+      });
     } catch (error) {
-      if (error instanceof HttpException) {
-        throw error;
-      }
-      const conflict = userUniqueConflictFrom(error);
-      if (conflict) {
-        throw conflict;
-      }
-      this.logger.error(
+      throw this.accountCreationFailure(
+        error,
         'Error al crear cuenta por admin',
+      );
+    }
+  }
+
+  /**
+   * Rol de sistema "Residente" (500 de configuración si falta) sin permisos de
+   * plataforma. Lo usa la aprobación de una invitación del hogar.
+   */
+  async findResidentRole(): Promise<Role> {
+    const role = await this.roleRepository.findOne({
+      where: { name: RESIDENT_ROLE_NAME },
+      relations: ['permissions'],
+    });
+    if (!role || toAssignableRole(role).platformPermissionNames?.length !== 0) {
+      this.logger.error(
+        `El rol de sistema "${RESIDENT_ROLE_NAME}" no existe o tiene permisos de plataforma`,
+      );
+      throw new InternalServerErrorException(
+        'El rol de residente no está disponible. Contacta a un administrador.',
+      );
+    }
+    return role;
+  }
+
+  /** Nombre del condominio (para el correo); `null` si no se pudo leer. */
+  async findOrganizationName(organizationId: string): Promise<string | null> {
+    try {
+      const rows = rowsOf(
+        await this.userRepository.manager.query(
+          'SELECT "name" FROM "organization" WHERE "id" = $1',
+          [organizationId],
+        ),
+      );
+      const name = rows[0]?.name;
+      return typeof name === 'string' && name.length > 0 ? name : null;
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo leer el nombre del condominio ${organizationId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Núcleo común del alta: usuario, membresía (con compensación), titularidad
+   * (si se pide) y, al final, el correo de activación. Cualquier paso que falle después de crear la cuenta la revierte.
+   */
+  private async finishAccountCreation(input: {
+    accountData: NewAccountData;
+    roles: Role[];
+    organizationId: string | null;
+    family: Family | null;
+    makeHead: boolean;
+    /** `false`: no envía el correo (lo hará el llamador tras confirmar lo suyo). */
+    sendEmail: boolean;
+    inviter: ActivationInviter | null;
+    invitedByUserId: string | null;
+  }): Promise<CreatedAccount> {
+    const { organizationId, family } = input;
+    const savedUser = await this.provisionAccount(
+      input.accountData,
+      input.roles,
+      family,
+      input.invitedByUserId,
+    );
+    if (organizationId) {
+      await this.addMembershipOrDiscard(savedUser, organizationId);
+    }
+    let householdHead: CreatedAccount['householdHead'] = null;
+    if (input.makeHead && family) {
+      householdHead = await this.makeHeadOrDiscard(savedUser, family.id);
+    }
+    const activationEmailSent = input.sendEmail
+      ? await this.sendActivationEmail(savedUser, input.inviter)
+      : false;
+    return { user: savedUser, activationEmailSent, householdHead };
+  }
+
+  /** Deja a la cuenta nueva como titular; si falla, borra la cuenta y responde 500. */
+  private async makeHeadOrDiscard(
+    user: User,
+    familyId: string,
+  ): Promise<NonNullable<CreatedAccount['householdHead']>> {
+    try {
+      const { previousHeadUserId } =
+        await this.userRepository.manager.transaction((manager) =>
+          setFamilyHead(manager, familyId, user.id),
+        );
+      return { familyId, previousHeadUserId };
+    } catch (error) {
+      this.logger.error(
+        `No se pudo dejar a la cuenta ${user.id} como titular de la familia ${familyId}; se revierte la cuenta`,
         error instanceof Error ? error.stack : String(error),
       );
-      throw new InternalServerErrorException('Error al crear la cuenta');
+      await this.discardProvisionedAccount(user.id);
+      throw new InternalServerErrorException(
+        'No fue posible dejar a la persona como titular del hogar. La cuenta no se creó; inténtalo de nuevo.',
+      );
     }
+  }
+
+  /** Traduce un fallo del alta: errores HTTP y conflictos pasan; el resto, 500 sin detalle. */
+  private accountCreationFailure(error: unknown, logMessage: string): Error {
+    if (error instanceof HttpException) {
+      return error;
+    }
+    const conflict = userUniqueConflictFrom(error);
+    if (conflict) {
+      return conflict;
+    }
+    this.logger.error(
+      logMessage,
+      error instanceof Error ? error.stack : String(error),
+    );
+    return new InternalServerErrorException('Error al crear la cuenta');
   }
 
   /**
@@ -239,6 +462,7 @@ export class UsersService {
     accountData: NewAccountData,
     roles: Role[],
     family: Family | null,
+    invitedByUserId: string | null = null,
   ): Promise<User> {
     const existingUser = await this.findByEmail(accountData.email);
     if (existingUser) {
@@ -257,6 +481,7 @@ export class UsersService {
     });
     newUser.roles = roles;
     newUser.family = family;
+    newUser.invitedByUserId = invitedByUserId;
 
     try {
       return await this.userRepository.save(newUser);
@@ -290,23 +515,51 @@ export class UsersService {
    * todavía) y manda el copy de bienvenida. No lanza: un fallo de envío no
    * aborta el alta (el usuario puede usar "olvidé mi contraseña").
    */
-  async sendActivationEmail(user: Pick<User, 'email'>): Promise<void> {
+  async sendActivationEmail(
+    user: Pick<User, 'email'> & { id?: string },
+    inviter: ActivationInviter | null = null,
+  ): Promise<boolean> {
     try {
+      // Un enlace nuevo invalida los anteriores de la cuenta (un reenvío no
+      // deja vivos correos viejos). Si no se puede invalidar, no se envía.
+      if (user.id) {
+        await this.invalidateResetLinks(user.id);
+      }
       const frontendUrl =
         this.configService.get<string>('FRONTEND_URL') ||
         'http://localhost:5173';
-      await this.betterAuthService.api.requestPasswordReset({
-        body: {
-          email: user.email,
-          redirectTo: `${frontendUrl}/auth/new-password`,
-        },
-      });
+      // `inviter` viaja al hook de correo de better-auth (que solo recibe
+      // `{ user, url, token }`) por AsyncLocalStorage: ver activation-email-context.
+      // El hook también avisa por ahí si el correo NO salió (better-auth
+      // descarta los errores del hook, no los propaga a `requestPasswordReset`).
+      const { delivered } = await runWithActivationEmail(inviter, () =>
+        this.betterAuthService.api.requestPasswordReset({
+          body: {
+            email: user.email,
+            redirectTo: activationRedirectUrl(frontendUrl),
+          },
+        }),
+      );
+      if (!delivered) {
+        this.logger.error(
+          'El correo de activación no salió (falló la extensión del enlace o el envío)',
+        );
+        return false;
+      }
     } catch (error) {
       this.logger.error(
         'Error al enviar email de activación de cuenta (better-auth)',
         error instanceof Error ? error.stack : String(error),
       );
+      return false;
     }
+    if (user.id) {
+      await this.userRepository.update(
+        { id: user.id },
+        { activationEmailSentAt: new Date() },
+      );
+    }
+    return true;
   }
 
   /** Roles por id con sus permisos; 400 si alguno no existe. */
@@ -439,7 +692,7 @@ export class UsersService {
     try {
       const user = await this.userRepository.findOne({
         where: { id },
-        relations: ['roles', 'roles.permissions', 'family'],
+        ...USER_SESSION_LOAD,
       });
       if (!user) {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
@@ -466,6 +719,61 @@ export class UsersService {
   }
 
   /**
+   * Recortes del rostro en R2 y objetos huérfanos del prefijo de la persona
+   * (nunca lanza; si falla, la retención reintenta).
+   */
+  private async releaseBiometrics(
+    outcome: BiometricPurgeOutcome | null,
+  ): Promise<void> {
+    if (!outcome) {
+      return;
+    }
+    await releasePurgedPhotos(
+      this.media,
+      (sql, params) => this.userRepository.manager.query(sql, params),
+      outcome.photos,
+      outcome.userIds,
+    );
+  }
+
+  /**
+   * Guarda al usuario. Si la edad que queda registrada es menor de 18, en la
+   * MISMA transacción se revoca el consentimiento biométrico y se purgan las
+   * poses (motivo `underage`); los recortes en R2 se borran después.
+   * `afterSave` corre dentro de la transacción (p. ej. la titularidad del hogar).
+   */
+  private async saveWithAgePolicy(
+    user: User,
+    afterSave?: (manager: EntityManager, saved: User) => Promise<void>,
+  ): Promise<User> {
+    const underage =
+      typeof user.age === 'number' && user.age < MIN_ENROLLMENT_AGE;
+    if (!underage && !afterSave) {
+      return this.userRepository.save(user);
+    }
+    let biometrics: BiometricPurgeOutcome | null = null;
+    const saved = await this.userRepository.manager.transaction(
+      async (manager) => {
+        const persisted = await manager.getRepository(User).save(user);
+        if (afterSave) {
+          await afterSave(manager, persisted);
+        }
+        if (underage) {
+          biometrics = await revokeAndPurgeBiometrics(
+            (sql, params) => manager.query(sql, params),
+            [user.id],
+            'underage',
+            null,
+          );
+        }
+        return persisted;
+      },
+    );
+    await this.releaseBiometrics(biometrics);
+    return saved;
+  }
+
+  /**
    * Actualiza el usuario. `options.resetEmailVerification` (corrección P5,
    * cyber B2): si otro actor le cambió el email, queda sin verificar.
    */
@@ -484,6 +792,8 @@ export class UsersService {
       if (!user) {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
       }
+
+      const emailBeforeUpdate = user.email;
 
       // Actualizar roles si se proporcionaron
       if (updateUserDto.roleIds !== undefined) {
@@ -525,7 +835,25 @@ export class UsersService {
       }
 
       // Guardar usuario actualizado
-      const updatedUser = await this.userRepository.save(user);
+      const updatedUser =
+        updateUserDto.familyId !== undefined
+          ? // Si cambió de familia (o quedó sin ella), deja de ser titular de la
+            // anterior: el cambio y la limpieza van en la MISMA transacción
+            // (nunca queda una familia con un titular que ya no es de ella).
+            await this.saveWithAgePolicy(user, (manager, saved) =>
+              clearHeadOfUser(manager, id, saved.family?.id ?? null),
+            )
+          : await this.saveWithAgePolicy(user);
+      if (
+        updateUserDto.email !== undefined &&
+        updateUserDto.email.toLowerCase() !==
+          (emailBeforeUpdate ?? '').toLowerCase()
+      ) {
+        // Los enlaces emitidos al correo anterior dejan de servir, y un cambio
+        // de correo propio pendiente (con otra dirección) ya no aplica.
+        await this.purgePendingResetTokens(id);
+        await this.clearPendingEmailChange(id);
+      }
       return updatedUser;
     } catch (error) {
       if (error instanceof HttpException) {
@@ -541,7 +869,7 @@ export class UsersService {
 
   async save(user: User) {
     try {
-      return await this.userRepository.save(user);
+      return await this.saveWithAgePolicy(user);
     } catch (error) {
       const conflict = userUniqueConflictFrom(error);
       if (conflict) {
@@ -591,6 +919,104 @@ export class UsersService {
     }
   }
 
+  /**
+   * Cierra las sesiones de la cuenta SALVO la de `keepSessionToken` (la que
+   * confirma el cambio de correo, si la hay). Sin token a conservar cierra todas.
+   * Mismo camino que `revokeUserSessions`: la API server-side de better-auth
+   * (corre los hooks de sesión: corta los sockets al instante) y, si falla, el
+   * borrado directo de `session`. Si las dos fallan, 500 con `failureMessage`.
+   */
+  async revokeSessionsExcept(
+    userId: string,
+    keepSessionToken: string | null,
+    failureMessage: string,
+  ): Promise<void> {
+    if (keepSessionToken === null) {
+      await this.revokeUserSessions(userId, failureMessage);
+      return;
+    }
+    try {
+      const context = await this.betterAuthService.instance.$context;
+      const sessions = await context.internalAdapter.listSessions(userId);
+      const tokens = sessions
+        .map((session) => session.token)
+        .filter((token) => token !== keepSessionToken);
+      if (tokens.length > 0) {
+        await context.internalAdapter.deleteSessions(tokens);
+      }
+      return;
+    } catch (error) {
+      this.logger.warn(
+        `No se pudieron cerrar las demás sesiones de ${userId} con better-auth; se borran de la tabla session: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    try {
+      await this.userRepository.manager.query(
+        'DELETE FROM "session" WHERE "userId" = $1 AND "token" <> $2',
+        [userId, keepSessionToken],
+      );
+    } catch (error) {
+      this.logger.error(
+        `No se pudieron cerrar las demás sesiones del usuario ${userId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      throw new InternalServerErrorException(failureMessage);
+    }
+  }
+
+  /**
+   * Cambio de correo PROPIO pendiente y vigente de la cuenta (dirección nueva SIN
+   * enmascarar: quien la muestra la enmascara). `null` si no hay o venció. No
+   * lanza: lo lee `GET /auth/user`, que no debe caerse por esto.
+   */
+  async findPendingEmailChange(
+    userId: string,
+  ): Promise<{ newEmail: string; expiresAt: Date } | null> {
+    try {
+      const [row] = rowsOf(
+        await this.userRepository.manager.query(
+          'SELECT "newEmail", "expiresAt" FROM "pending_email_changes" WHERE "userId" = $1 AND "expiresAt" > now()',
+          [userId],
+        ),
+      );
+      if (
+        !row ||
+        typeof row.newEmail !== 'string' ||
+        !(row.expiresAt instanceof Date)
+      ) {
+        return null;
+      }
+      return { newEmail: row.newEmail, expiresAt: row.expiresAt };
+    } catch (error) {
+      this.logger.error(
+        `No se pudo leer el cambio de correo pendiente de ${userId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Borra el cambio de correo PROPIO pendiente de la cuenta (`pending_email_changes`).
+   * No lanza: lo llaman flujos que ya confirmaron su operación (cambio de correo
+   * por la plataforma, baja de la cuenta). Si falla, el cambio pendiente igual
+   * queda inofensivo (confirmar revalida la cuenta y el barrido de retención lo
+   * borra al vencer), así que solo se registra.
+   */
+  async clearPendingEmailChange(userId: string): Promise<void> {
+    try {
+      await this.userRepository.manager.query(
+        'DELETE FROM "pending_email_changes" WHERE "userId" = $1',
+        [userId],
+      );
+    } catch (error) {
+      this.logger.error(
+        `No se pudo borrar el cambio de correo pendiente de ${userId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+  }
+
   async findOneWithFamily(id: string) {
     try {
       const user = await this.userRepository.findOne({
@@ -609,6 +1035,151 @@ export class UsersService {
         'Error al buscar usuario con familia',
       );
     }
+  }
+
+  /**
+   * `POST /auth/onboarding/accept-privacy`: guarda la versión de la política
+   * de privacidad Y la de los términos de uso, cada una con su fecha. SOLO
+   * acepta las versiones vigentes (`CURRENT_PRIVACY_POLICY_VERSION` y
+   * `CURRENT_TERMS_VERSION`; 400 con cualquier otra: el cliente no decide qué
+   * se acepta). Idempotente por par: una versión ya aceptada conserva su fecha
+   * original; si solo una cambió, solo esa se actualiza.
+   */
+  async acceptPrivacyPolicy(
+    userId: string,
+    version: string,
+    termsVersion: string,
+  ): Promise<{
+    version: string;
+    acceptedAt: Date;
+    termsVersion: string;
+    termsAcceptedAt: Date;
+  }> {
+    if (version !== CURRENT_PRIVACY_POLICY_VERSION) {
+      throw new BadRequestException({
+        statusCode: 400,
+        code: LEGAL_VERSION_OUTDATED_CODE,
+        message: `La versión vigente de la política de privacidad es la ${CURRENT_PRIVACY_POLICY_VERSION}`,
+        document: 'privacy',
+      });
+    }
+    if (termsVersion !== CURRENT_TERMS_VERSION) {
+      throw new BadRequestException({
+        statusCode: 400,
+        code: LEGAL_VERSION_OUTDATED_CODE,
+        message: `La versión vigente de los términos de uso es la ${CURRENT_TERMS_VERSION}`,
+        document: 'terms',
+      });
+    }
+    const user = await this.findOnboardingState(userId);
+    const now = new Date();
+    const policyAcceptedAt =
+      user.privacyPolicyAcceptedVersion === version
+        ? user.privacyPolicyAcceptedAt
+        : null;
+    const termsAcceptedAtBefore =
+      user.termsAcceptedVersion === termsVersion ? user.termsAcceptedAt : null;
+    const acceptedAt = policyAcceptedAt ?? now;
+    const termsAcceptedAt = termsAcceptedAtBefore ?? now;
+    const changes: Partial<
+      Pick<
+        User,
+        | 'privacyPolicyAcceptedVersion'
+        | 'privacyPolicyAcceptedAt'
+        | 'termsAcceptedVersion'
+        | 'termsAcceptedAt'
+      >
+    > = {
+      ...(policyAcceptedAt
+        ? {}
+        : {
+            privacyPolicyAcceptedVersion: version,
+            privacyPolicyAcceptedAt: acceptedAt,
+          }),
+      ...(termsAcceptedAtBefore
+        ? {}
+        : {
+            termsAcceptedVersion: termsVersion,
+            termsAcceptedAt,
+          }),
+    };
+    if (Object.keys(changes).length > 0) {
+      await this.userRepository.update({ id: userId }, changes);
+    }
+    return { version, acceptedAt, termsVersion, termsAcceptedAt };
+  }
+
+  /**
+   * `POST /auth/onboarding/complete`: exige la política VIGENTE aceptada (409 si no) y
+   * fija `onboardingCompletedAt` solo si estaba vacío (idempotente: la fecha
+   * original no se pisa).
+   */
+  async completeOnboarding(
+    userId: string,
+  ): Promise<{ onboardingCompletedAt: Date }> {
+    const user = await this.findOnboardingState(userId);
+    if (!user.privacyPolicyAcceptedAt) {
+      throw new ConflictException(
+        'Acepta la política de privacidad antes de terminar el onboarding',
+      );
+    }
+    if (user.privacyPolicyAcceptedVersion !== CURRENT_PRIVACY_POLICY_VERSION) {
+      throw new ConflictException(
+        `Acepta la versión vigente de la política de privacidad (${CURRENT_PRIVACY_POLICY_VERSION}) antes de terminar el onboarding`,
+      );
+    }
+    if (
+      !user.termsAcceptedAt ||
+      user.termsAcceptedVersion !== CURRENT_TERMS_VERSION
+    ) {
+      throw new ConflictException(
+        `Acepta la versión vigente de los términos de uso (${CURRENT_TERMS_VERSION}) antes de terminar el onboarding`,
+      );
+    }
+    if (user.onboardingCompletedAt) {
+      return { onboardingCompletedAt: user.onboardingCompletedAt };
+    }
+    const completedAt = new Date();
+    // Condicionado a que siga vacío: dos llamadas simultáneas dejan una sola fecha.
+    await this.userRepository.update(
+      { id: userId, onboardingCompletedAt: IsNull() },
+      { onboardingCompletedAt: completedAt },
+    );
+    const fresh = await this.findOnboardingState(userId);
+    return {
+      onboardingCompletedAt: fresh.onboardingCompletedAt ?? completedAt,
+    };
+  }
+
+  private async findOnboardingState(
+    userId: string,
+  ): Promise<
+    Pick<
+      User,
+      | 'id'
+      | 'onboardingCompletedAt'
+      | 'privacyPolicyAcceptedVersion'
+      | 'privacyPolicyAcceptedAt'
+      | 'termsAcceptedVersion'
+      | 'termsAcceptedAt'
+    >
+  > {
+    const user = await this.userRepository.findOne({
+      where: { id: userId },
+      loadEagerRelations: false,
+      select: {
+        id: true,
+        onboardingCompletedAt: true,
+        privacyPolicyAcceptedVersion: true,
+        privacyPolicyAcceptedAt: true,
+        termsAcceptedVersion: true,
+        termsAcceptedAt: true,
+      },
+    });
+    if (!user) {
+      throw userNotFound(userId);
+    }
+    return user;
   }
 
   async findByRole(roleName: string) {
@@ -639,41 +1210,6 @@ export class UsersService {
   }
 
   /**
-   * Borrado definitivo. Corrección P6: ANTES de borrar cierra todas las
-   * sesiones con better-auth, para que el hook de borrado de sesión corte sus
-   * sockets al instante (`revoked`). La FK `session.userId` es `ON DELETE
-   * CASCADE`: si solo se borrara el usuario, Postgres eliminaría las sesiones
-   * sin pasar por el hook y el socket seguiría hasta la revalidación (≤5 min).
-   * Si el borrado falla después (409 por registros asociados), el usuario
-   * sigue existiendo pero tiene que volver a iniciar sesión.
-   */
-  async remove(id: string) {
-    await this.revokeUserSessions(
-      id,
-      'No se pudieron cerrar las sesiones del usuario; no se eliminó. Vuelve a intentarlo.',
-    );
-    try {
-      const result = await this.userRepository.delete(id);
-      if (result.affected === 0) {
-        throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
-      }
-      return result;
-    } catch (error) {
-      if (error instanceof NotFoundException) {
-        throw error;
-      }
-      // Fase 4 · P5.C: un usuario con registros asociados (visitas como
-      // anfitrión, vehículos, auditoría...) no se puede borrar: antes 500.
-      if (isForeignKeyViolation(error)) {
-        throw new ConflictException(
-          'No se puede eliminar el usuario porque tiene registros asociados (visitas, vehículos u otros). Deshabilítalo en su lugar.',
-        );
-      }
-      throw new InternalServerErrorException('Error al eliminar el usuario');
-    }
-  }
-
-  /**
    * Deshabilita la cuenta (soft-delete) y cierra TODAS sus sesiones.
    *
    * Corrección P6 (cyber+QA): antes solo hacía el soft-delete; el socket de
@@ -684,19 +1220,47 @@ export class UsersService {
    * (la API y el WebSocket rechazan al usuario deshabilitado) y `enable` la
    * cierra igual.
    */
-  async disable(id: string) {
+  async disable(id: string, actorId: string | null = null) {
     let affected: number | undefined;
+    let biometricOutcome: BiometricPurgeOutcome | null = null;
+    // Dirección y nombre de la cuenta, leídos ANTES de la baja lógica (después
+    // ya no se resuelve por id): destinatario del aviso de deshabilitación. Solo
+    // si la cuenta alguna vez se activó: una invitación que nunca se aceptó no
+    // recibe "tu cuenta fue deshabilitada".
+    let noticeRecipient: { email: string; name: string } | null = null;
     try {
       const user = await this.userRepository.findOne({ where: { id } });
       if (!user) {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
       }
+      noticeRecipient = (await this.isAccountActivated(id).catch(() => false))
+        ? { email: user.email, name: user.name }
+        : null;
 
-      const result = await this.userRepository.softDelete(id);
-      if (result.affected === 0) {
-        throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
-      }
-      affected = result.affected;
+      // La baja, quién la hizo ("Deshabilitada el … por …"; se limpia al
+      // habilitar), la titularidad del hogar y la biometría (consentimiento
+      // revocado y poses purgadas) van en UNA transacción: la cuenta nunca
+      // queda deshabilitada y todavía como titular de su hogar o con su rostro
+      // registrado.
+      affected = await this.userRepository.manager.transaction(
+        async (manager) => {
+          const users = manager.getRepository(User);
+          const result = await users.softDelete(id);
+          if (result.affected === 0) {
+            throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
+          }
+          await users.update({ id }, { deletedById: actorId });
+          await clearHeadOfUser(manager, id);
+          const biometrics = await revokeAndPurgeBiometrics(
+            (sql, params) => manager.query(sql, params),
+            [id],
+            'account_disabled',
+            actorId,
+          );
+          biometricOutcome = biometrics;
+          return result.affected;
+        },
+      );
     } catch (error) {
       if (error instanceof NotFoundException) {
         throw error;
@@ -706,14 +1270,63 @@ export class UsersService {
       );
     }
 
-    await this.revokeUserSessions(
-      id,
-      'El usuario quedó deshabilitado, pero no se pudieron cerrar sus sesiones abiertas. No puede usarlas mientras esté deshabilitado y se cerrarán al volver a habilitarlo.',
-    );
+    // Recortes del rostro en R2 (nunca lanza; si falla, la retención reintenta).
+    await this.releaseBiometrics(biometricOutcome);
+
+    // Baja ya confirmada en la BD: aviso a la persona (neutro, sin motivo).
+    // No lanza ni demora la respuesta.
+    if (noticeRecipient) {
+      void this.mailService.accountDisabled(noticeRecipient);
+    }
+
+    try {
+      await this.revokeUserSessions(
+        id,
+        'El usuario quedó deshabilitado, pero no se pudieron cerrar sus sesiones abiertas. No puede usarlas mientras esté deshabilitado y se cerrarán al volver a habilitarlo.',
+      );
+    } finally {
+      // Aunque falle el cierre de sesiones, los enlaces pendientes se invalidan
+      // (y un cambio de correo propio a medio confirmar deja de existir).
+      await this.purgePendingResetTokens(id);
+      await this.clearPendingEmailChange(id);
+    }
     return {
       message: 'Usuario deshabilitado exitosamente',
       affected,
     };
+  }
+
+  /**
+   * Borra los enlaces pendientes de restablecimiento/activación de contraseña
+   * (`verification`, identifier `reset-password:<token>`, `value` = id del
+   * usuario). Lanza si la BD falla: lo usa `sendActivationEmail` (no enviar un
+   * enlace nuevo si no se pudieron invalidar los anteriores).
+   */
+  async invalidateResetLinks(userId: string): Promise<void> {
+    await this.userRepository.manager.query(
+      `DELETE FROM "verification" WHERE "value" = $1 AND "identifier" LIKE 'reset-password:%'`,
+      [userId],
+    );
+  }
+
+  /**
+   * Igual que `invalidateResetLinks` pero sin lanzar (se registra): una cuenta
+   * deshabilitada no debe poder activarse ni cambiar su clave con un enlace
+   * enviado antes de la baja, y quien cambia su correo no debe dejar vivo un
+   * enlace emitido al correo anterior. La baja o el cambio ya están hechos;
+   * `updatePasswordWithToken` rechaza además el token de una cuenta con baja.
+   * Al habilitarla se pide uno nuevo (`resend-activation` / "olvidé mi
+   * contraseña").
+   */
+  async purgePendingResetTokens(userId: string): Promise<void> {
+    try {
+      await this.invalidateResetLinks(userId);
+    } catch (error) {
+      this.logger.error(
+        `No se pudieron borrar los tokens de restablecimiento pendientes de ${userId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
   }
 
   async enable(id: string) {
@@ -751,6 +1364,7 @@ export class UsersService {
       if (result.affected === 0) {
         throw new NotFoundException(`Usuario con ID ${id} no encontrado`);
       }
+      await this.userRepository.update({ id }, { deletedById: null });
       return {
         message: 'Usuario habilitado exitosamente',
         affected: result.affected,
@@ -775,6 +1389,26 @@ export class UsersService {
   // de la baja y la supresión inmediata (`POST /privacy/erasure` con userId).
   // ===========================================================================
 
+  /**
+   * Cambia la clave de la foto de perfil SOLO si sigue siendo `expectedKey`
+   * (la que el llamador leyó): `UPDATE ... WHERE profilePictureKey IS NOT
+   * DISTINCT FROM expectedKey`. Así dos subidas simultáneas (doble clic) o una
+   * subida y un borrado no se pisan dejando un objeto huérfano en R2. La URL
+   * legacy (Cloudinary) se anula en el mismo UPDATE. `false` si la fila cambió
+   * (el llamador borra el objeto que no llegó a referenciarse).
+   */
+  async replaceProfilePictureKey(
+    id: string,
+    expectedKey: string | null,
+    newKey: string | null,
+  ): Promise<boolean> {
+    const result = await this.userRepository.update(
+      { id, profilePictureKey: expectedKey ?? IsNull() },
+      { profilePictureKey: newKey, profilePicture: null },
+    );
+    return (result.affected ?? 0) > 0;
+  }
+
   /** Estado de la cuenta para decidir si se anonimiza (incluye deshabilitadas). */
   async findAnonymizationTarget(id: string): Promise<AnonymizationTarget> {
     const user = await this.userRepository.findOne({
@@ -785,6 +1419,7 @@ export class UsersService {
         id: true,
         deletedAt: true,
         anonymizedAt: true,
+        profilePictureKey: true,
         profilePicture: true,
         image: true,
       },
@@ -796,16 +1431,38 @@ export class UsersService {
       id: user.id,
       disabled: Boolean(user.deletedAt),
       anonymizedAt: user.anonymizedAt ?? null,
+      profilePictureKey: user.profilePictureKey ?? null,
       profilePicture: user.profilePicture ?? null,
       image: user.image ?? null,
     };
   }
 
   /**
+   * Dirección y nombre de una cuenta (también deshabilitada) que todavía no
+   * está anonimizada, para avisarle que sus datos se eliminan. `null` si no
+   * existe o ya se anonimizó. El llamador la usa en memoria y NO la guarda: es
+   * la dirección que la anonimización borra.
+   */
+  async findErasureNoticeRecipient(
+    id: string,
+  ): Promise<{ email: string; name: string } | null> {
+    const user = await this.userRepository.findOne({
+      where: { id },
+      withDeleted: true,
+      loadEagerRelations: false,
+      select: { id: true, email: true, name: true, anonymizedAt: true },
+    });
+    if (!user || user.anonymizedAt) {
+      return null;
+    }
+    return { email: user.email, name: user.name };
+  }
+
+  /**
    * Anonimiza una cuenta DESHABILITADA (409 si está activa): nombre "Usuario
    * eliminado", email no entregable y único, RUT, teléfono y edad a null; las
-   * fotos a null salvo `keepPictures` (su archivo sigue en Cloudinary y se
-   * reintenta borrarlo). Borra sus credenciales (`account`), sesiones,
+   * fotos (clave de R2 y legacy) a null salvo `keepPictures` (su objeto en R2
+   * no se pudo borrar y se reintenta). Borra sus credenciales (`account`), sesiones,
    * tokens de 6 dígitos, verificaciones y notificaciones (copian datos de
    * visitantes) y sus VEHÍCULOS (la patente lo identifica; corrección P7, QA
    * B1): antes suelta `vehicleId` en las visitas que los usan. Las demás FK
@@ -818,8 +1475,17 @@ export class UsersService {
    */
   async anonymizeDisabledUser(
     id: string,
-    options: { keepPictures: boolean },
-  ): Promise<void> {
+    options: {
+      keepPictures: boolean;
+      /**
+       * Clave de la foto que el llamador LEYÓ y borró en R2. Bajo el lock de la
+       * fila se comprueba que siga siendo esa: si el traspaso (u otra subida) la
+       * cambió, NO se anonimiza (vaciarla dejaría huérfano el objeto nuevo) y
+       * devuelve `'key-changed'` para que el llamador relea y borre ese objeto.
+       */
+      expectedKey?: string | null;
+    },
+  ): Promise<'anonymized' | 'already-anonymized' | 'key-changed'> {
     const target = await this.findAnonymizationTarget(id);
     if (!target.disabled) {
       throw new ConflictException(ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED);
@@ -829,56 +1495,126 @@ export class UsersService {
       'No se pudieron cerrar las sesiones del usuario; no se anonimizó. Vuelve a intentarlo.',
     );
 
-    await this.userRepository.manager.transaction(async (manager) => {
-      const [locked] = rowsOf(
-        await manager.query(
-          'SELECT "deletedAt", "email" FROM "user" WHERE "id" = $1 FOR UPDATE',
+    let biometricOutcome: BiometricPurgeOutcome | null = null;
+    const outcome = await this.userRepository.manager.transaction(
+      async (manager) => {
+        // Orden de bloqueo del módulo de biometría: consentimiento ANTES que la
+        // fila de la persona (una subida bloquea el consentimiento y luego toma
+        // un KEY SHARE sobre `user`: al revés, las dos transacciones se
+        // interbloquean).
+        await lockBiometricConsents(
+          (sql, params) => manager.query(sql, params),
           [id],
-        ),
-      );
-      if (!locked) {
-        throw userNotFound(id);
-      }
-      // Revalidación bajo el lock: un `enable` concurrente gana.
-      if (locked.deletedAt === null || locked.deletedAt === undefined) {
-        throw new ConflictException(ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED);
-      }
-      const previousEmail =
-        typeof locked.email === 'string' ? locked.email : null;
+        );
+        const [locked] = rowsOf(
+          await manager.query(
+            'SELECT "deletedAt", "anonymizedAt", "email", "profilePictureKey" FROM "user" WHERE "id" = $1 FOR UPDATE',
+            [id],
+          ),
+        );
+        if (!locked) {
+          throw userNotFound(id);
+        }
+        // Revalidación bajo el lock: un `enable` concurrente gana.
+        if (locked.deletedAt === null || locked.deletedAt === undefined) {
+          throw new ConflictException(ONLY_DISABLED_USERS_CAN_BE_ANONYMIZED);
+        }
+        // Bajo el lock: solo QUIEN HACE la transición de "no anonimizada" a
+        // "anonimizada" avisa a la persona (dos llamadas simultáneas, p. ej. la
+        // retención y una supresión manual, no mandan dos correos).
+        const alreadyAnonymized =
+          locked.anonymizedAt !== null && locked.anonymizedAt !== undefined;
+        const previousEmail =
+          typeof locked.email === 'string' ? locked.email : null;
+        if (options.expectedKey !== undefined) {
+          const lockedKey =
+            typeof locked.profilePictureKey === 'string'
+              ? locked.profilePictureKey
+              : null;
+          if (lockedKey !== options.expectedKey) {
+            return 'key-changed' as const;
+          }
+        }
 
-      await manager.update(
-        User,
-        { id },
-        {
-          name: DELETED_USER_NAME,
-          email: deletedUserEmail(id),
-          emailVerified: false,
-          rut: null,
-          phone: null,
-          age: null,
-          ...(options.keepPictures
-            ? {}
-            : { image: null, profilePicture: null }),
-          anonymizedAt: () => 'COALESCE("anonymizedAt", now())',
-        },
-      );
-      await manager.query('DELETE FROM "account" WHERE "userId" = $1', [id]);
-      await manager.query('DELETE FROM "session" WHERE "userId" = $1', [id]);
-      await manager.query('DELETE FROM "token" WHERE "userId" = $1', [id]);
-      await manager.query(
-        'DELETE FROM "verification" WHERE "value" = $1 OR "identifier" = $2',
-        [id, previousEmail ?? deletedUserEmail(id)],
-      );
-      await manager.query(
-        'DELETE FROM "notifications" WHERE "recipientId" = $1',
-        [id],
-      );
-      await manager.query(
-        'UPDATE "visits" SET "vehicleId" = NULL WHERE "vehicleId" IN (SELECT "id" FROM "vehicles" WHERE "ownerId" = $1)',
-        [id],
-      );
-      await manager.query('DELETE FROM "vehicles" WHERE "ownerId" = $1', [id]);
-    });
+        await manager.update(
+          User,
+          { id },
+          {
+            name: DELETED_USER_NAME,
+            email: deletedUserEmail(id),
+            emailVerified: false,
+            rut: null,
+            phone: null,
+            age: null,
+            ...(options.keepPictures
+              ? {}
+              : {
+                  image: null,
+                  profilePicture: null,
+                  profilePictureKey: null,
+                }),
+            // El avance del onboarding y la aceptación de la política son datos
+            // de la persona: se borran junto con su identidad.
+            onboardingCompletedAt: null,
+            privacyPolicyAcceptedVersion: null,
+            privacyPolicyAcceptedAt: null,
+            termsAcceptedVersion: null,
+            termsAcceptedAt: null,
+            anonymizedAt: () => 'COALESCE("anonymizedAt", now())',
+          },
+        );
+        await clearHeadOfUser(manager, id);
+        // Los datos de terceros (o del propio invitado) de sus solicitudes de invitación.
+        await purgeInvitationPersonalData(manager, id);
+        // Biometría: al deshabilitar ya se purgó; esto la barre de nuevo por si
+        // algo quedó (idempotente, mismo orden de bloqueos que el servicio).
+        const biometrics = await revokeAndPurgeBiometrics(
+          (sql, params) => manager.query(sql, params),
+          [id],
+          'erasure',
+          null,
+        );
+        biometricOutcome = biometrics;
+        await manager.query('DELETE FROM "account" WHERE "userId" = $1', [id]);
+        await manager.query('DELETE FROM "session" WHERE "userId" = $1', [id]);
+        await manager.query('DELETE FROM "token" WHERE "userId" = $1', [id]);
+        // Un cambio de correo propio a medio confirmar guarda una dirección
+        // personal: se borra junto con la identidad.
+        await manager.query(
+          'DELETE FROM "pending_email_changes" WHERE "userId" = $1',
+          [id],
+        );
+        await manager.query(
+          'DELETE FROM "verification" WHERE "value" = $1 OR "identifier" = $2',
+          [id, previousEmail ?? deletedUserEmail(id)],
+        );
+        await manager.query(
+          'DELETE FROM "notifications" WHERE "recipientId" = $1',
+          [id],
+        );
+        await manager.query(
+          'UPDATE "visits" SET "vehicleId" = NULL WHERE "vehicleId" IN (SELECT "id" FROM "vehicles" WHERE "ownerId" = $1)',
+          [id],
+        );
+        await manager.query('DELETE FROM "vehicles" WHERE "ownerId" = $1', [
+          id,
+        ]);
+        // Claves de idempotencia que esta persona envió al crear visitas o
+        // vehículos (autor y huella del cuerpo): son datos suyos y ya no sirven.
+        for (const table of IDEMPOTENCY_TABLES) {
+          await manager.query(
+            `UPDATE "${table}" SET "idempotencyKey" = NULL, "idempotencyActorId" = NULL, "idempotencyBodyHash" = NULL WHERE "idempotencyActorId" = $1`,
+            [id],
+          );
+        }
+        return alreadyAnonymized
+          ? ('already-anonymized' as const)
+          : ('anonymized' as const);
+      },
+    );
+    // Recortes del rostro en R2 (nunca lanza; si falla, la retención reintenta).
+    await this.releaseBiometrics(biometricOutcome);
+    return outcome;
   }
 
   /**
@@ -899,7 +1635,7 @@ export class UsersService {
     }
     const target = await this.userRepository.findOne({
       where: { id },
-      relations: ['roles', 'roles.permissions'],
+      ...USER_WITH_ROLE_PERMISSIONS,
       withDeleted: true,
     });
     const permissions = new Set(getUserPermissionNames(target));
@@ -927,7 +1663,7 @@ export class UsersService {
    * no, `UserDirectoryEntry`.
    */
   private viewForActor(user: User, actor: TenantActor): UserView {
-    return canSeeUserDetail(actor) || user.id === actor.userId
+    return canSeeUserDetail(actor) || isSameId(user.id, actor.userId)
       ? user
       : toUserDirectoryEntry(user);
   }
@@ -982,6 +1718,61 @@ export class UsersService {
     }
   }
 
+  /**
+   * Clave de R2 de la foto de perfil de `id`, para `GET /users/:id/profile-picture`.
+   * MISMO alcance que `GET /users/:id` (`assertVisibleToActor`: el propio
+   * usuario, o quien ve el condominio completo y comparte condominio con él;
+   * super-admin: todos). Fuera de alcance, inexistente o sin foto en R2: el
+   * MISMO 404 (no revela cuál). La clave no sale del backend.
+   */
+  async findProfilePictureKeyForActor(
+    id: string,
+    actor: TenantActor,
+  ): Promise<string> {
+    // La foto de OTRO usuario exige `users.read` (como `GET /users/:id`): un rol
+    // con `condominium.view-all` pero sin `users.read` no la ve. 404, no 403:
+    // no revela si existe.
+    if (
+      !isSameId(id, actor.userId) &&
+      !actor.isSuperAdmin &&
+      !actor.permissionNames.has('users.read')
+    ) {
+      throw userNotFound(id);
+    }
+    await this.assertVisibleToActor(id, actor);
+    const user = await this.userRepository.findOne({
+      where: { id },
+      select: { id: true, profilePictureKey: true },
+      loadEagerRelations: false,
+    });
+    if (!user?.profilePictureKey) {
+      throw userNotFound(id);
+    }
+    return user.profilePictureKey;
+  }
+
+  /**
+   * La cuenta tal como está, solo si está dentro del alcance del actor (404 si
+   * no). Sin proyección: es para que la auditoría capture el estado anterior
+   * (la instantánea ya enmascara y omite lo personal). Con `includeDisabled`
+   * también lee las cuentas deshabilitadas.
+   */
+  async findOneInActorScope(
+    id: string,
+    actor: TenantActor,
+    options: { includeDisabled?: boolean } = {},
+  ): Promise<User> {
+    await this.assertVisibleToActor(id, actor);
+    if (options.includeDisabled) {
+      const [account] = await this.findAll(id);
+      if (!account) {
+        throw userNotFound(id);
+      }
+      return account;
+    }
+    return this.findOne(id);
+  }
+
   /** `GET /users/:id` (detalle o proyección mínima, ver `viewForActor`). */
   async findOneForActor(id: string, actor: TenantActor): Promise<UserView> {
     await this.assertVisibleToActor(id, actor);
@@ -1002,14 +1793,16 @@ export class UsersService {
     await this.assertVisibleToActor(id, actor);
     const target = await this.userRepository.findOne({
       where: { id },
-      relations: ['roles', 'roles.permissions'],
+      ...USER_WITH_ROLE_PERMISSIONS,
     });
     if (!target) {
       throw userNotFound(id);
     }
 
+    // Desde acá la identidad del destino es la de la FILA leída (siempre en
+    // minúsculas), no el parámetro crudo de la URL.
     const targetRef: PolicyTarget = {
-      userId: id,
+      userId: target.id,
       organizationId: await this.membershipService.getOrganizationIdForUser(id),
       isSuperAdmin: hasPlatformSuperAdminRole(target),
     };
@@ -1019,11 +1812,17 @@ export class UsersService {
     // Corrección P5 (residual de B2): el email de OTRO usuario solo lo cambia
     // la plataforma (el propio, desde el perfil). Cierra la toma de cuenta
     // entre pares (p. ej. dos Administradores: cambio de email + reset).
-    const changesOthersEmail =
-      id !== actor.userId &&
+    const changesEmail =
       updateUserDto.email !== undefined &&
       updateUserDto.email.toLowerCase() !== (target.email ?? '').toLowerCase();
-    if (changesOthersEmail && !actor.isSuperAdmin) {
+    // El correo PROPIO no se cambia por acá: saltaría la contraseña y la
+    // confirmación de la dirección nueva (cambio con sesión robada + "olvidé mi
+    // contraseña"). Se usa `POST /auth/email-change` (Mi perfil). Si el correo
+    // enviado es el mismo que el actual, no es un cambio y pasa.
+    if (changesEmail && isSameId(target.id, actor.userId)) {
+      throw new BadRequestException(OWN_EMAIL_CHANGE_VIA_PROFILE_MESSAGE);
+    }
+    if (changesEmail && !actor.isSuperAdmin) {
       throw new ForbiddenException(
         'Solo la plataforma (super-admin) puede cambiar el email de otro usuario',
       );
@@ -1050,37 +1849,435 @@ export class UsersService {
       );
     }
 
+    // Familia actual, solo si la petición la toca (el aviso dice si cambió).
+    const previousFamilyId =
+      updateUserDto.familyId !== undefined
+        ? ((
+            await this.userRepository.findOne({
+              where: { id },
+              relations: ['family'],
+            })
+          )?.family?.id ?? null)
+        : null;
+
     // Corrección P5 (cyber B2, toma de cuentas): si el super-admin cambia el
     // email de OTRO usuario, el email nuevo queda sin verificar y se cierran
     // todas las sesiones del usuario (el email es la identidad de login).
+    const previousEmail = target.email;
+    const previousWasConfirmed =
+      target.emailVerified === true || target.activatedAt != null;
     const updated = await this.update(id, updateUserDto, {
-      resetEmailVerification: changesOthersEmail,
+      resetEmailVerification: changesEmail,
     });
-    if (changesOthersEmail) {
+    // Cambio de correo de la plataforma (ya guardado): avisos y confirmación de
+    // la dirección nueva (ver `notifyEmailChanged`).
+    const newEmail = updated.email;
+    if (
+      updateUserDto.email !== undefined &&
+      newEmail.toLowerCase() !== (previousEmail ?? '').toLowerCase()
+    ) {
+      void this.notifyEmailChanged({
+        userId: target.id,
+        previousEmail,
+        newEmail,
+        name: updated.name,
+        previousWasConfirmed: previousWasConfirmed,
+      });
+    }
+    if (changesEmail) {
       await this.revokeUserSessions(id);
+    }
+
+    // Aviso a la persona afectada (después de guardar; no puede revertir nada).
+    const changes: string[] = [];
+    if (nextRoleIds !== undefined && !sameIdSet(currentRoleIds, nextRoleIds)) {
+      const roleNames = (updated.roles ?? []).map((role) => role.name);
+      changes.push(
+        roleNames.length > 0
+          ? `Tu rol ahora es: ${roleNames.join(', ')}.`
+          : 'Te quitaron tu rol.',
+      );
+    }
+    if (
+      updateUserDto.familyId !== undefined &&
+      (updateUserDto.familyId ?? null) !== previousFamilyId
+    ) {
+      changes.push(
+        updated.family
+          ? `Ahora perteneces a la familia "${updated.family.name}".`
+          : 'Ya no perteneces a una familia.',
+      );
+    }
+    if (changes.length > 0) {
+      await this.notifyAccountChange({
+        userId: target.id,
+        organizationId: targetRef.organizationId,
+        actorId: actor.userId,
+        message: changes.join(' '),
+        data: {
+          ...(updated.family ? { familyId: updated.family.id } : {}),
+        },
+      });
     }
     return updated;
   }
 
-  /** `DELETE /users/:id` (borrado definitivo). */
+  /**
+   * ¿La cuenta alguna vez se activó? Tiene `activatedAt`, el correo confirmado o
+   * ya definió su contraseña (una cuenta activada antes de existir
+   * `activatedAt` lo tiene en `NULL`). Una invitación que nunca se aceptó no.
+   */
+  private async isAccountActivated(userId: string): Promise<boolean> {
+    const rows = rowsOf(
+      await this.userRepository.manager.query(
+        `SELECT ("emailVerified" OR "activatedAt" IS NOT NULL OR EXISTS (
+            SELECT 1 FROM "account" a WHERE a."userId" = u."id" AND a."providerId" = 'credential'
+          )) AS "activated"
+          FROM "user" u WHERE u."id" = $1`,
+        [userId],
+      ),
+    );
+    return rows[0]?.activated === true;
+  }
+
+  /** Aviso de cuenta habilitada de nuevo (nunca lanza; solo cuentas que alguna vez se activaron). */
+  private async noticeAccountEnabled(id: string): Promise<void> {
+    try {
+      const user = await this.userRepository.findOne({
+        where: { id },
+        loadEagerRelations: false,
+        select: { id: true, email: true, name: true },
+      });
+      if (user && (await this.isAccountActivated(id))) {
+        await this.mailService.accountEnabled({
+          email: user.email,
+          name: user.name,
+        });
+      }
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo preparar el aviso de cuenta habilitada: ${scrubPiiInText(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
+  }
+
+  /**
+   * Correos de un cambio de correo YA GUARDADO. Nunca lanza (el cambio ya
+   * está hecho; un fallo solo se registra) y se llama con `void`.
+   *
+   *  - Al correo ANTERIOR: aviso, solo si estaba confirmado o la cuenta ya
+   *    estaba activada (`previousWasConfirmed`), con la dirección nueva
+   *    enmascarada.
+   *  - A la dirección NUEVA: si la cuenta estaba PENDIENTE de activar (el cambio
+   *    borró su enlace de activación) se reenvía la ACTIVACIÓN a la dirección
+   *    nueva; si ya estaba en uso, la confirmación "La administración actualizó
+   *    el correo de tu cuenta".
+   *
+   * Solo lo usa el cambio de la PLATAFORMA sobre otra cuenta: el cambio del
+   * correo propio tiene su flujo (`EmailChangeService`).
+   */
+  async notifyEmailChanged(input: {
+    userId: string;
+    previousEmail: string;
+    newEmail: string;
+    name: string;
+    previousWasConfirmed: boolean;
+  }): Promise<void> {
+    try {
+      void this.mailService.emailChangedPrevious({
+        userId: input.userId,
+        previousEmail: input.previousEmail,
+        newEmail: input.newEmail,
+        name: input.name,
+        previousWasConfirmed: input.previousWasConfirmed,
+      });
+      const frontendUrl =
+        this.configService.get<string>('FRONTEND_URL') ||
+        'http://localhost:5173';
+      const callbackURL = `${frontendUrl}/auth/confirm-account`;
+      if (!(await this.isAccountActivated(input.userId))) {
+        await this.sendActivationEmail({
+          id: input.userId,
+          email: input.newEmail,
+        });
+        return;
+      }
+      await runWithVerificationPurpose('administration', () =>
+        this.betterAuthService.api.sendVerificationEmail({
+          body: { email: input.newEmail, callbackURL },
+        }),
+      );
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo enviar la confirmación tras el cambio de correo: ${scrubPiiInText(error instanceof Error ? error.message : String(error))}`,
+      );
+    }
+  }
+
+  /**
+   * Avisa `account.changed` a la persona afectada por un cambio que hizo OTRA
+   * persona. Si se lo hizo ella misma (`actorId === userId`) no avisa. De
+   * mejor esfuerzo: el cambio ya está guardado y un fallo solo se registra.
+   */
+  private async notifyAccountChange(input: {
+    userId: string;
+    organizationId: string | null;
+    actorId: string;
+    title?: string;
+    message: string;
+    data?: Record<string, string>;
+  }): Promise<void> {
+    if (isSameId(input.userId, input.actorId)) {
+      return;
+    }
+    try {
+      await this.notificationsService.notify({
+        eventKey: 'account.changed',
+        recipients: {
+          organizationId: input.organizationId,
+          userIds: [input.userId],
+          excludeUserIds: [input.actorId],
+        },
+        title: input.title,
+        message: input.message,
+        data: input.data ?? {},
+      });
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo avisar el cambio de cuenta de ${input.userId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
+   * `DELETE /users/:id`: ya NO borra la fila. Es la misma baja lógica que
+   * `PATCH /users/:id/disable` (una sola implementación): la cuenta queda
+   * deshabilitada, sin sesiones, y se puede habilitar de nuevo hasta que la
+   * retención la anonimice (RETENTION_DISABLED_USERS_DAYS).
+   */
   async removeForActor(id: string, actor: TenantActor) {
-    await this.assertVisibleToActor(id, actor);
-    await this.assertCanDeactivate(id, actor, 'eliminar');
-    return this.remove(id);
+    return this.disableForActor(id, actor);
   }
 
   /** `PATCH /users/:id/disable`. */
   async disableForActor(id: string, actor: TenantActor) {
     await this.assertVisibleToActor(id, actor);
     await this.assertCanDeactivate(id, actor, 'deshabilitar');
-    return this.disable(id);
+    return this.disable(id, actor.userId);
+  }
+
+  /**
+   * `POST /users/:id/resend-activation`: reenvía el correo de activación de
+   * una cuenta `pending` (creada por un administrador y sin activar). Mismo
+   * alcance y jerarquía que habilitar. 409 si la cuenta ya está activa o está
+   * deshabilitada; 429 si el último envío fue hace menos de 60 s; 503 si
+   * better-auth no pudo enviarlo. Guarda `activationEmailSentAt`.
+   */
+  async resendActivationForActor(
+    id: string,
+    actor: TenantActor,
+  ): Promise<{
+    message: string;
+    activationEmailSent: true;
+    activationEmailSentAt: Date;
+  }> {
+    await this.assertVisibleToActor(id, actor);
+    await this.assertNotPlatformAccount(id, actor, 'reenviar la activación de');
+    const user = await this.userRepository.findOne({
+      where: { id },
+      withDeleted: true,
+    });
+    if (!user) {
+      throw userNotFound(id);
+    }
+    return this.resendActivationTo(user, null);
+  }
+
+  /**
+   * `POST /families/mine/members/:id/resend-activation`: el titular reenvía
+   * la activación a un miembro PENDIENTE de SU familia. Un usuario que no es de
+   * esa familia responde 404 igual que uno inexistente (no se revela si existe).
+   *
+   * Topes (429): 60 s entre envíos, `HOUSEHOLD_RESEND_WINDOW_LIMIT` por 24 h y
+   * `HOUSEHOLD_RESEND_TOTAL_LIMIT` en total por cuenta. El cupo se RESERVA con
+   * un UPDATE atómico antes de enviar (dos reenvíos simultáneos no lo superan)
+   * y se devuelve si el envío falla.
+   */
+  async resendHouseholdActivation(input: {
+    familyId: string;
+    organizationId: string | null;
+    userId: string;
+    head: { id: string; name: string };
+  }): Promise<{
+    message: string;
+    activationEmailSent: true;
+    activationEmailSentAt: Date;
+  }> {
+    const user = await this.userRepository.findOne({
+      where: { id: input.userId, family: { id: input.familyId } },
+      withDeleted: true,
+      loadEagerRelations: false,
+    });
+    if (!user) {
+      throw userNotFound(input.userId);
+    }
+    this.assertResendable(user);
+    await this.reserveHouseholdResend(user.id);
+    const condominiumName = input.organizationId
+      ? await this.findOrganizationName(input.organizationId)
+      : null;
+    try {
+      return await this.resendActivationTo(user, {
+        name: input.head.name,
+        condominiumName,
+      });
+    } catch (error) {
+      await this.releaseHouseholdResend(user.id);
+      throw error;
+    }
+  }
+
+  /** Reserva un cupo de reenvío del titular o responde 429 con el motivo. */
+  private async reserveHouseholdResend(userId: string): Promise<void> {
+    const windowInterval = `${HOUSEHOLD_RESEND_WINDOW_HOURS} hours`;
+    const rows = rowsOf(
+      await this.userRepository.manager.query(
+        `UPDATE "user" SET
+            "householdResendCount" = "householdResendCount" + 1,
+            "householdResendWindowCount" = CASE
+              WHEN "householdResendWindowStartedAt" IS NULL
+                OR "householdResendWindowStartedAt" <= now() - $2::interval
+              THEN 1 ELSE "householdResendWindowCount" + 1 END,
+            "householdResendWindowStartedAt" = CASE
+              WHEN "householdResendWindowStartedAt" IS NULL
+                OR "householdResendWindowStartedAt" <= now() - $2::interval
+              THEN now() ELSE "householdResendWindowStartedAt" END
+          WHERE "id" = $1
+            AND "householdResendCount" < $3
+            AND ("householdResendWindowStartedAt" IS NULL
+                 OR "householdResendWindowStartedAt" <= now() - $2::interval
+                 OR "householdResendWindowCount" < $4)
+            AND ("activationEmailSentAt" IS NULL
+                 OR "activationEmailSentAt" <= now() - make_interval(secs => $5))
+          RETURNING "id"`,
+        [
+          userId,
+          windowInterval,
+          HOUSEHOLD_RESEND_TOTAL_LIMIT,
+          HOUSEHOLD_RESEND_WINDOW_LIMIT,
+          ACTIVATION_RESEND_COOLDOWN_MS / 1000,
+        ],
+      ),
+    );
+    if (rows.length > 0) {
+      return;
+    }
+    const [state] = rowsOf(
+      await this.userRepository.manager.query(
+        `SELECT "householdResendCount" AS "total",
+                 ("householdResendWindowStartedAt" > now() - $2::interval) AS "inWindow",
+                 "householdResendWindowCount" AS "windowCount"
+            FROM "user" WHERE "id" = $1`,
+        [userId, windowInterval],
+      ),
+    );
+    if (Number(state?.total ?? 0) >= HOUSEHOLD_RESEND_TOTAL_LIMIT) {
+      throw new HttpException(
+        'Esta cuenta ya alcanzó el máximo de reenvíos de activación. Pide a un administrador que la reenvíe.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (
+      state?.inWindow === true &&
+      Number(state.windowCount ?? 0) >= HOUSEHOLD_RESEND_WINDOW_LIMIT
+    ) {
+      throw new HttpException(
+        `Ya reenviaste la activación ${HOUSEHOLD_RESEND_WINDOW_LIMIT} veces en las últimas ${HOUSEHOLD_RESEND_WINDOW_HOURS} horas. Inténtalo más tarde.`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    throw new HttpException(
+      'Ya se envió un correo de activación hace instantes. Espera un minuto antes de reenviarlo.',
+      HttpStatus.TOO_MANY_REQUESTS,
+    );
+  }
+
+  /** Devuelve el cupo reservado cuando el envío no salió (no consume el tope de la persona). */
+  private async releaseHouseholdResend(userId: string): Promise<void> {
+    try {
+      await this.userRepository.manager.query(
+        `UPDATE "user" SET
+            "householdResendCount" = GREATEST("householdResendCount" - 1, 0),
+            "householdResendWindowCount" = GREATEST("householdResendWindowCount" - 1, 0)
+          WHERE "id" = $1`,
+        [userId],
+      );
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo devolver el cupo de reenvío de ${userId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /** Solo cuentas pendientes: ni deshabilitadas ni activas. */
+  private assertResendable(user: User): void {
+    if (user.anonymizedAt || user.deletedAt) {
+      throw new ConflictException(
+        'La cuenta está deshabilitada: habilítala antes de reenviar la activación',
+      );
+    }
+    if (user.emailVerified) {
+      throw new ConflictException('La cuenta ya está activa');
+    }
+  }
+
+  /** Núcleo del reenvío: solo cuentas pendientes, con espera mínima entre envíos. */
+  private async resendActivationTo(
+    user: User,
+    inviter: ActivationInviter | null,
+  ): Promise<{
+    message: string;
+    activationEmailSent: true;
+    activationEmailSentAt: Date;
+  }> {
+    this.assertResendable(user);
+    const lastSent = user.activationEmailSentAt?.getTime() ?? 0;
+    if (Date.now() - lastSent < ACTIVATION_RESEND_COOLDOWN_MS) {
+      throw new HttpException(
+        'Ya se envió un correo de activación hace instantes. Espera un minuto antes de reenviarlo.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (!(await this.sendActivationEmail(user, inviter))) {
+      throw new ServiceUnavailableException(
+        'No se pudo enviar el correo de activación. Inténtalo de nuevo en unos minutos.',
+      );
+    }
+    return {
+      message: 'Correo de activación enviado',
+      activationEmailSent: true,
+      activationEmailSentAt: new Date(),
+    };
   }
 
   /** `PATCH /users/:id/enable`. */
   async enableForActor(id: string, actor: TenantActor) {
     await this.assertVisibleToActor(id, actor);
     await this.assertNotPlatformAccount(id, actor, 'habilitar');
-    return this.enable(id);
+    const result = await this.enable(id);
+    // Habilitada de nuevo: aviso por correo (no lanza ni demora la respuesta),
+    // solo si la cuenta alguna vez se activó.
+    void this.noticeAccountEnabled(id);
+    // Una cuenta deshabilitada no puede recibir avisos, así que solo se avisa
+    // la habilitación (la verá al volver a entrar).
+    await this.notifyAccountChange({
+      userId: id,
+      organizationId: await this.membershipService.getOrganizationIdForUser(id),
+      actorId: actor.userId,
+      title: 'Tu cuenta fue habilitada',
+      message: 'Un administrador volvió a habilitar tu cuenta.',
+    });
+    return result;
   }
 
   /**
@@ -1118,7 +2315,7 @@ export class UsersService {
       return;
     }
     if (!canViewWholeCondominium(actor)) {
-      if (id === actor.userId) {
+      if (isSameId(id, actor.userId)) {
         return;
       }
       throw userNotFound(id);
@@ -1145,7 +2342,7 @@ export class UsersService {
     actor: TenantActor,
     verb: string,
   ): Promise<void> {
-    if (id === actor.userId) {
+    if (isSameId(id, actor.userId)) {
       throw new ForbiddenException(`No puedes ${verb} tu propia cuenta`);
     }
     await this.assertNotPlatformAccount(id, actor, verb);
@@ -1161,7 +2358,7 @@ export class UsersService {
     }
     const target = await this.userRepository.findOne({
       where: { id },
-      relations: ['roles', 'roles.permissions'],
+      ...USER_WITH_ROLE_PERMISSIONS,
       withDeleted: true,
     });
     if (!target) {

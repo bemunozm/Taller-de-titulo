@@ -3,12 +3,27 @@ import { AgentController } from '../../agent/agent.controller';
 import { PendingActionsController } from '../../agent/pending-actions.controller';
 import { AuthController } from '../../auth/auth.controller';
 import { AuthGuard } from '../../auth/auth.guard';
+import { AuthorizationGuard } from '../../auth/guards/authorization.guard';
+import { CameraViewGuard } from '../../cameras/guards/camera-view.guard';
 import { ConciergeDeviceController } from '../../digital-concierge/concierge-device.controller';
 import { ConciergeResponseController } from '../../digital-concierge/concierge-response.controller';
 import { DigitalConciergeController } from '../../digital-concierge/digital-concierge.controller';
 import { MediamtxAuthController } from '../../mediamtx/auth/mediamtx-auth.controller';
+import { StreamsController } from '../../streams/streams.controller';
 import { AccessControlController } from '../../hub/access-control.controller';
+import { DetectionsController } from '../../detections/detections.controller';
 import { PrivacyController } from '../../privacy/privacy.controller';
+import { PedestrianPassagesController } from '../../pedestrian-passages/pedestrian-passages.controller';
+import { GateSafetyController } from '../../gate-safety/gate-safety.controller';
+import { UsersController } from '../../users/users.controller';
+import { VisitsController } from '../../visits/visits.controller';
+import { VehiclesController } from '../../vehicles/vehicles.controller';
+import { HomeController } from '../../home/home.controller';
+import { BiometricsController } from '../../biometrics/biometrics.controller';
+import { FaceGalleryController } from '../../biometrics/face-gallery.controller';
+import { FeedbackController } from '../../feedback/feedback.controller';
+import { FaceReviewController } from '../../biometrics/face-review.controller';
+import { ServiceApiKeyGuard } from '../../auth/guards/service-api-key.guard';
 import {
   DEFAULT_THROTTLER_NAME,
   RATE_LIMIT_POLICIES,
@@ -89,6 +104,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'concierge-session',
     ],
     [
+      'GET /concierge/session/:id/request',
+      ConciergeResponseController,
+      'requestDetail',
+      'concierge-status',
+    ],
+    [
       'POST /concierge/session/:id/respond',
       ConciergeResponseController,
       'respond',
@@ -138,6 +159,49 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'auth-public',
     ],
     [
+      'POST /auth/onboarding/accept-privacy',
+      AuthController,
+      'acceptPrivacy',
+      'auth-onboarding',
+    ],
+    [
+      'POST /auth/profile',
+      AuthController,
+      'updateProfile',
+      'auth-profile-update',
+    ],
+    [
+      'POST /auth/email-change',
+      AuthController,
+      'requestEmailChange',
+      'auth-password',
+    ],
+    [
+      'GET /auth/email-change',
+      AuthController,
+      'getPendingEmailChange',
+      'auth-email-change-pending',
+    ],
+    [
+      'DELETE /auth/email-change',
+      AuthController,
+      'cancelEmailChange',
+      'auth-email-change-pending',
+    ],
+    [
+      'POST /auth/email-change/confirm',
+      AuthController,
+      'confirmEmailChange',
+      'auth-email-change-confirm',
+    ],
+    ['PATCH /users/:id', UsersController, 'update', 'users-update'],
+    [
+      'POST /users/:id/resend-activation',
+      UsersController,
+      'resendActivation',
+      'users-resend-activation',
+    ],
+    [
       'POST /auth/validate-token',
       AuthController,
       'validateToken',
@@ -174,6 +238,157 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'manualOpen',
       'access-manual-open',
     ],
+    [
+      'PATCH /detections/pending/:id/respond',
+      DetectionsController,
+      'respondToPendingDetection',
+      'detection-approve',
+    ],
+    ['POST /streams/whep', StreamsController, 'whep', 'streams-whep'],
+    ['POST /visits/lookup', VisitsController, 'lookup', 'visits-lookup'],
+    ['GET /home/admin', HomeController, 'getAdmin', 'home-summary'],
+    ['GET /home/resident', HomeController, 'getResident', 'home-summary'],
+    ['GET /vehicles', VehiclesController, 'list', 'vehicles-read'],
+    ['GET /vehicles/stats', VehiclesController, 'stats', 'vehicles-read'],
+    [
+      'GET /vehicles/:id/passages',
+      VehiclesController,
+      'passages',
+      'vehicles-read',
+    ],
+    [
+      'GET /visits/qr/:qrCode',
+      VisitsController,
+      'findByQRCode',
+      'visits-lookup',
+    ],
+    [
+      'POST /visits/validate',
+      VisitsController,
+      'validateAccess',
+      'visits-lookup',
+    ],
+    [
+      'POST /pedestrian-passages',
+      PedestrianPassagesController,
+      'createPassage',
+      'pedestrian-passage-ingest',
+    ],
+    [
+      'GET /pedestrian-passages/:id/face',
+      PedestrianPassagesController,
+      'getPassageFace',
+      'pedestrian-passage-face-read',
+    ],
+    [
+      'GET /pedestrian-passages/:id/snapshot',
+      PedestrianPassagesController,
+      'getPassageSnapshot',
+      'pedestrian-passage-snapshot-read',
+    ],
+    [
+      'POST /gate-safety/presence',
+      GateSafetyController,
+      'reportPresence',
+      'gate-safety-presence',
+    ],
+    [
+      'GET /gate-safety/status',
+      GateSafetyController,
+      'getStatus',
+      'gate-safety-status',
+    ],
+    [
+      'GET /biometrics/me',
+      BiometricsController,
+      'getState',
+      'biometrics-state',
+    ],
+    [
+      'POST /biometrics/me/consent',
+      BiometricsController,
+      'grantConsent',
+      'biometrics-state',
+    ],
+    [
+      'DELETE /biometrics/me/consent',
+      BiometricsController,
+      'revokeConsent',
+      'biometrics-state',
+    ],
+    [
+      'POST /biometrics/me/enrollments',
+      BiometricsController,
+      'enroll',
+      'biometrics-enroll',
+    ],
+    [
+      'DELETE /biometrics/me/enrollments/:id',
+      BiometricsController,
+      'deleteEnrollment',
+      'biometrics-state',
+    ],
+    [
+      'GET /biometrics/me/enrollments/:id/image',
+      BiometricsController,
+      'getImage',
+      'biometrics-image-read',
+    ],
+    [
+      'GET /biometrics/users',
+      BiometricsController,
+      'listUsers',
+      'biometrics-admin',
+    ],
+    [
+      'DELETE /biometrics/users/:userId/consent',
+      BiometricsController,
+      'revokeForUser',
+      'biometrics-admin',
+    ],
+    [
+      'GET /biometrics/review/passages',
+      FaceReviewController,
+      'listPassages',
+      'biometrics-review',
+    ],
+    [
+      'GET /biometrics/review/metrics',
+      FaceReviewController,
+      'metrics',
+      'biometrics-review',
+    ],
+    [
+      'GET /biometrics/review/duplicates',
+      FaceReviewController,
+      'duplicates',
+      'biometrics-review-duplicates',
+    ],
+    [
+      'GET /biometrics/review/people',
+      FaceReviewController,
+      'people',
+      'biometrics-review-people',
+    ],
+    [
+      'GET /biometrics/review/passages/:passageId/proposal',
+      FaceReviewController,
+      'proposal',
+      'biometrics-review-proposal',
+    ],
+    [
+      'PUT /biometrics/review/passages/:passageId',
+      FaceReviewController,
+      'reviewPassage',
+      'biometrics-review',
+    ],
+    [
+      'GET /workers/face-gallery',
+      FaceGalleryController,
+      'getFaceGallery',
+      'face-gallery-read',
+    ],
+    ['POST /feedback', FeedbackController, 'send', 'feedback-send'],
   ];
 
   /** Controllers con rutas limitadas (y donde se buscan rutas sin declarar). */
@@ -183,13 +398,25 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     ConciergeDeviceController,
     AgentController,
     AuthController,
+    UsersController,
     PendingActionsController,
     MediamtxAuthController,
     PrivacyController,
     AccessControlController,
+    DetectionsController,
+    PedestrianPassagesController,
+    GateSafetyController,
+    StreamsController,
+    VisitsController,
+    VehiclesController,
+    HomeController,
+    BiometricsController,
+    FaceReviewController,
+    FaceGalleryController,
+    FeedbackController,
   ];
 
-  it('exactamente estas 22 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 62 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -208,7 +435,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(22);
+    expect(limited).toHaveLength(62);
   });
 
   it.each(ROUTES)(
@@ -227,7 +454,14 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     },
   );
 
-  it.each(['checkPassword', 'updateCurrentUserPassword', 'exportMyData'])(
+  it.each([
+    'checkPassword',
+    'updateCurrentUserPassword',
+    'exportMyData',
+    'requestEmailChange',
+    'getPendingEmailChange',
+    'cancelEmailChange',
+  ])(
     'AuthController.%s: AuthGuard corre ANTES del throttler (cuenta por usuario)',
     (method) => {
       const guards = methodGuards(handlerOf(AuthController, method));
@@ -251,11 +485,76 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'auth-password': { limit: 5, ttl: 15 * minute },
       'auth-public': { limit: 5, ttl: 15 * minute },
       'auth-token-validate': { limit: 20, ttl: 15 * minute },
-      'mediamtx-auth': { limit: 300, ttl: minute },
+      'auth-email-change-confirm': { limit: 10, ttl: 15 * minute },
+      'auth-email-change-pending': { limit: 60, ttl: minute },
+      'auth-onboarding': { limit: 20, ttl: 15 * minute },
+      'auth-profile-update': { limit: 20, ttl: 60 * minute },
+      'users-update': { limit: 60, ttl: 60 * minute },
+      'mediamtx-auth': { limit: 3000, ttl: minute },
+      'streams-whep': { limit: 120, ttl: minute },
       'privacy-data-export': { limit: 5, ttl: 60 * minute },
       'privacy-erasure': { limit: 20, ttl: 60 * minute },
       'access-manual-open': { limit: 6, ttl: minute },
+      'home-summary': { limit: 60, ttl: minute },
+      'detection-approve': { limit: 10, ttl: minute },
+      'pedestrian-passage-ingest': { limit: 60, ttl: minute },
+      'gate-safety-presence': { limit: 2400, ttl: minute },
+      'gate-safety-status': { limit: 300, ttl: minute },
+      'visits-lookup': { limit: 60, ttl: minute },
+      'vehicles-read': { limit: 120, ttl: minute },
+      'pedestrian-passage-face-read': { limit: 120, ttl: minute },
+      'pedestrian-passage-snapshot-read': { limit: 300, ttl: minute },
+      'users-resend-activation': { limit: 10, ttl: 15 * minute },
+      'notifications-test': { limit: 10, ttl: minute },
+      'notifications-push-register': { limit: 30, ttl: minute },
+      'notifications-push-test': { limit: 5, ttl: minute },
+      'notifications-push-release': { limit: 20, ttl: minute },
+      'household-invite': { limit: 10, ttl: 60 * minute },
+      'household-resend-activation': { limit: 10, ttl: 60 * minute },
+      'biometrics-enroll': { limit: 30, ttl: 10 * minute },
+      'biometrics-state': { limit: 60, ttl: minute },
+      'biometrics-image-read': { limit: 120, ttl: minute },
+      'biometrics-admin': { limit: 60, ttl: minute },
+      'biometrics-review': { limit: 60, ttl: minute },
+      'biometrics-review-duplicates': { limit: 6, ttl: minute },
+      'biometrics-review-people': { limit: 60, ttl: minute },
+      'biometrics-review-proposal': { limit: 120, ttl: minute },
+      'face-gallery-read': { limit: 30, ttl: minute },
+      'feedback-send': { limit: 5, ttl: 60 * minute },
     });
+  });
+
+  it('POST /streams/whep: AuthGuard, AuthorizationGuard (clase) y CameraViewGuard corren ANTES del throttler (cuenta por usuario)', () => {
+    const classGuards =
+      (Reflect.getMetadata(GUARDS_METADATA, StreamsController) as unknown[]) ??
+      [];
+
+    expect(classGuards).toEqual([AuthGuard, AuthorizationGuard]);
+    expect(methodGuards(handlerOf(StreamsController, 'whep'))).toEqual([
+      CameraViewGuard,
+      VigiliaThrottlerGuard,
+    ]);
+    expect(RATE_LIMIT_POLICIES['streams-whep']).toEqual({
+      limit: 120,
+      ttl: 60_000,
+    });
+    expect(rateLimitTracker({ user: { id: 'u1' }, ip: '10.0.0.1' })).toBe(
+      'user:u1',
+    );
+  });
+
+  it('mediamtx-auth queda muy por encima de streams-whep (un usuario no agota el contador compartido)', () => {
+    expect(RATE_LIMIT_POLICIES['mediamtx-auth'].limit).toBeGreaterThanOrEqual(
+      RATE_LIMIT_POLICIES['streams-whep'].limit * 10,
+    );
+  });
+
+  it('POST /pedestrian-passages: ServiceApiKeyGuard corre ANTES del throttler (cuenta por API key)', () => {
+    const guards = methodGuards(
+      handlerOf(PedestrianPassagesController, 'createPassage'),
+    );
+
+    expect(guards).toEqual([ServiceApiKeyGuard, VigiliaThrottlerGuard]);
   });
 
   it('un solo throttler registrado (default): no se apilan límites', () => {
@@ -279,6 +578,24 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       expect(rateLimitTracker({ user: { id: 'user-1' }, ip: '10.0.0.1' })).toBe(
         'user:user-1',
       );
+    });
+
+    it('API key de servicio verificada -> key:<keyId> (gana sobre la IP; el usuario y el hub, sobre la key)', () => {
+      expect(
+        rateLimitTracker({
+          serviceKey: { keyId: 'key-1', organizationId: 'o', ownerUserId: 'u' },
+          ip: '10.0.0.1',
+        }),
+      ).toBe('key:key-1');
+      expect(
+        rateLimitTracker({
+          serviceKey: { keyId: 'key-1' },
+          user: { id: 'user-1' },
+        }),
+      ).toBe('user:user-1');
+      expect(
+        rateLimitTracker({ serviceKey: { keyId: '' }, ip: '10.0.0.1' }),
+      ).toBe('ip:10.0.0.1');
     });
 
     it('sin identidad -> ip:<req.ip>', () => {

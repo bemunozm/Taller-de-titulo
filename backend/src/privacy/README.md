@@ -11,20 +11,25 @@ Diseño y plazos: `docs/modulos/privacidad-ley-21719.md` §3 (retención) y §4 
 
 | Categoría | Acción | Plazo |
 |---|---|---|
-| `detectionImages`, `anomalyImages` | Borra la imagen; la fila sigue. El frame de nuestro Cloudinary también se borra. | `RETENTION_IMAGES_DAYS`, o de inmediato si la detección ya está anonimizada |
+| `detectionImages`, `anomalyImages`, `pedestrianPassageImages` | Borra el objeto en Cloudflare R2 (recorte, cuadro completo, foto de anomalía o del paso) y luego limpia su clave; la fila sigue. Si el borrado remoto falla, la clave se conserva y el siguiente barrido reintenta. | `RETENTION_IMAGES_DAYS`, o de inmediato si la detección ya está anonimizada |
 | `visits`, `conciergeSessions` | Anonimiza. La visita suelta su vehículo (`vehicleId = NULL`). | `RETENTION_VISITS_DAYS` desde el cierre: `COALESCE(exitTime, LEAST(validUntil, updatedAt))` |
 | `visitorVehicles` | Borra los vehículos de visita sin dueño que ninguna visita usa. | `RETENTION_VISITS_DAYS` desde `updatedAt` |
 | `detections` | Anonimiza la patente, el residente y el motivo de sus intentos. | `RETENTION_ACCESS_LOG_DAYS` |
-| `anomalies`, `notifications`, `pendingActions` (todas), `auditLogs` | Borra. | Su `RETENTION_*_DAYS` |
-| `disabledUsers` | Anonimiza la cuenta, borra sus vehículos y la foto de Cloudinary. | `RETENTION_DISABLED_USERS_DAYS` desde la baja |
-| `systemLogs`, `authSessions`, `authVerifications`, `authRateLimits` | Borra (limpieza técnica). | `RETENTION_SYSTEM_LOGS_DAYS`, vencimiento propio y 1 día |
+| `householdInvitationsClosed`, `householdInvitationsApproved` | Anonimiza las solicitudes de invitación del hogar: RUT, nombre, correo, teléfono, edad y motivo del rechazo a NULL (la fila se conserva; nunca las pendientes). | `RETENTION_INVITATIONS_CLOSED_DAYS` (rechazadas, canceladas, vencidas) y `RETENTION_INVITATIONS_APPROVED_DAYS` (aprobadas), desde `decidedAt` |
+| `anomalies`, `pedestrianPassages` (bitácora peatonal), `notifications`, `pendingActions` (todas), `auditLogs` | Borra. | Su `RETENTION_*_DAYS` (los pasos peatonales usan `RETENTION_ANOMALIES_DAYS`) |
+| `disabledUsers` | Anonimiza la cuenta, borra sus vehículos y la foto de perfil en R2. | `RETENTION_DISABLED_USERS_DAYS` desde la baja |
+| `biometricsInactive` | Biometría: revoca el consentimiento (`inactive`) y purga vectores y recortes de quien no registra actividad (consentimiento, última pose en ese condominio o sesión viva) hace más del plazo; por condominio. Los recortes se borran en R2 en el acto; si falla, `faceEnrollmentsPurge` los reintenta. Dato personal: no corre con `RETENTION_ENABLED=false`. | `RETENTION_BIOMETRICS_INACTIVE_DAYS` (365) |
+| `faceIdentifications` | Identificación facial en sombra (entrega 3.C): borra los resultados guardados por paso (sin persona asociada si no hubo identificación; los de una persona que revoca se borran antes, en la propia revocación). Mismo plazo que la foto del paso: sin foto no se puede revisar. Dato personal: no corre con `RETENTION_ENABLED=false`. | `RETENTION_IMAGES_DAYS` (30) |
+| `biometricConsentEvidence` | Biometría: anula la IP y el user-agent (evidencia) de un consentimiento YA REVOCADO; la fila, `textVersion`, `textSha256`, `ageAtGrant`, las fechas y el motivo se conservan (no identifican por sí solos). Nunca toca un consentimiento vigente. Con plazo 0 o con supresión/anonimización se anula en el acto al revocar. Dato personal: no corre con `RETENTION_ENABLED=false`. | `RETENTION_BIOMETRIC_EVIDENCE_DAYS` (365, 0 a 1825) desde `revokedAt` |
+| `faceEnrollmentsPurge` | Biometría: reintenta el borrado en R2 del recorte de poses ya dadas de baja (el vector ya está anulado) y recién entonces vacía `photoKey` y fija `purgedAt`. Técnica: corre aunque `RETENTION_ENABLED=false`. | Poses con baja hace más de 10 minutos |
+| `systemLogs`, `authSessions`, `authVerifications`, `pendingEmailChanges`, `authRateLimits` | Borra (limpieza técnica). `pendingEmailChanges`: cambios de correo propio sin confirmar (guardan la dirección nueva) una vez vencido el enlace. | `RETENTION_SYSTEM_LOGS_DAYS`, vencimiento propio y 1 día |
 
 - `RETENTION_ENABLED=false` apaga **solo** las categorías de datos personales. La limpieza técnica corre siempre.
 - `RETENTION_DRY_RUN=true` solo cuenta, en todas las categorías.
 
-**Imágenes fuera de nuestro Cloudinary o de su carpeta:** solo se borra una imagen de nuestro cloud (`CLOUDINARY_CLOUD_NAME`) que esté en la carpeta de su categoría: `lpr-frames/` para los frames del LPR y `profile-pictures/` para las fotos de perfil. Si la URL es de otro cloud, de otro host o de otra carpeta, no se borra nada: la referencia se conserva y el log avisa. Hay que revisarlas a mano; corresponden a los conteos `imagesForeign` del resumen.
+**Dónde viven las imágenes:** todas son objetos de un bucket privado de Cloudflare R2 (D14, `contracts/media-storage.json`); la BD guarda solo la clave (`snapshotKey`, `plateCropKey`, `fullFrameKey`, `profilePictureKey`), que nunca se loguea ni sale en una respuesta. El borrado va por clave, no por URL. El **lifecycle del bucket** (borra bajo `org/` a los 120 días) es solo una red de seguridad para huérfanos: **no** es la retención, que aplica este módulo a los 30 días. Una imagen que aún esté en la cola de respaldo (`media_outbox`) se borra también de la cola.
 
-**Requisito del LPR:** si sube frames a Cloudinary (`CLOUDINARY_UPLOAD=true` en `lpr/.env`), tiene que usar **el mismo `CLOUDINARY_CLOUD_NAME` que el backend**. Si no, todos sus frames quedan como foráneos y nunca se borran. Desde la P7 los sube a la carpeta `lpr-frames/` (`lpr/storage/fs_storage.py`); los frames subidos antes, sin carpeta, también quedan como foráneos.
+**Imágenes viejas en Cloudinary:** el backend ya no usa Cloudinary. Las fotos de perfil se traspasan a R2 (`media-backfill`) y los frames del LPR que estuvieran allí no se borran automáticamente: quedan para **limpieza manual** desde la consola de Cloudinary.
 
 ### Disparo manual
 
@@ -48,7 +53,7 @@ El residente descarga sus datos desde su perfil. Es un JSON adjunto (`vigilia-mi
 
 ### Supresión u oposición: `POST /api/v1/privacy/erasure`
 
-La usa la administración, con el permiso `privacy.manage`. Límite: 20 por hora. El cuerpo lleva **exactamente uno** de `rut`, `plate` o `userId`. El super-admin agrega `organizationId` cuando usa `rut` o `plate`.
+La usa la administración, con el permiso `privacy.manage`. Límite: 20 por hora. El cuerpo lleva **exactamente uno** de `rut`, `plate` o `userId`. El super-admin agrega `organizationId` cuando usa `rut` o `plate`. Por **RUT** también depura las solicitudes de invitación del hogar de ese condominio con ese RUT (normalizado igual que el índice único): las pendientes se cancelan (con su registro de auditoría de sistema) y a todas se les pone en NULL RUT, nombre, correo, teléfono, edad y motivo del rechazo; la fila se conserva. El conteo va en `anonymized.invitations`. No hay criterio por teléfono.
 
 ```bash
 API=https://vigilia.example.cl
@@ -74,7 +79,7 @@ curl -b cookies.txt -H "Content-Type: application/json" -H "Origin: $FRONTEND_UR
 
 - **`skipped`**: registros vigentes que coinciden, por ejemplo una visita en curso. No se tocan. Hay que repetir el pedido cuando terminen.
 - **`complete: false`**: se procesó un lote de 500 filas por categoría. Repite el mismo pedido: es idempotente.
-- **`imagesPendingDeletion`**: imágenes de Cloudinary que borrará la próxima corrida de retención. Si se necesita ya, usa `node scripts/retention-run.js --apply`.
+- **`imagesPendingDeletion`**: imágenes (objetos en R2) que borrará la próxima corrida de retención. Si se necesita ya, usa `node scripts/retention-run.js --apply`.
 - **Por `userId`**: la cuenta debe estar **deshabilitada** antes (`PATCH /users/:id/disable`); si no, responde 409. Una cuenta de personal (Conserje, Seguridad, Administrador) solo la anonimiza el super-admin; para los demás responde 403. La respuesta trae `id` = `userId`, que la auditoría registra como `entityId`.
 - **Auditoría**: queda como `PRIVACY / DATA_ERASURE`, solo con los conteos. Nunca se guarda el RUT ni la patente en claro.
 - **Plazo legal**: 30 días corridos para responder al titular, prorrogables una vez por 30 días más.
@@ -83,3 +88,30 @@ curl -b cookies.txt -H "Content-Type: application/json" -H "Origin: $FRONTEND_UR
 
 - **B2, el nombre en `access_attempts.reason`:** el motivo de un intento de acceso puede llevar el nombre del residente (p. ej. "Residente X autorizado"). Se limpia solo en dos casos: al anonimizar la detección, a los `RETENTION_ACCESS_LOG_DAYS` (90 días), o con una supresión **por patente**. Una supresión por RUT o por usuario no lo toca, porque el intento no guarda el RUT. Para borrarlo antes, hay que pedir además la supresión por las patentes de la persona.
 - **Vehículos de residentes:** se borran al anonimizar la cuenta. La supresión por patente solo borra los vehículos **de visita** (sin dueño).
+
+---
+
+## 4. Despliegue del paquete legal (Ley 21.719: política 6.0, términos 1.0, consentimiento facial 2.0)
+
+Orden: variables de entorno -> backend -> migración
+`1791860000000-AddTermsAcceptance` (`npm run migration:run`; agrega
+`user.termsAcceptedVersion` y `user.termsAcceptedAt`, NULL, idempotente) ->
+frontend. Contrato: `contracts/resident-onboarding.json` (`deployment.legalPackage`).
+
+- **Ventana de frontend en caché (PWA).** El frontend viejo manda solo
+  `{ version }` a `POST /auth/onboarding/accept-privacy` y recibe 400 de
+  validación (falta `termsVersion`) hasta que la persona recargue. Es lo
+  esperado; `termsVersion` es obligatorio y no hay modo de compatibilidad.
+  Una versión desactualizada responde 400 con `code: 'LEGAL_VERSION_OUTDATED'`
+  y `document: 'privacy' | 'terms'`.
+- **Re-aceptación de residentes.** Al desplegar, quien ya terminó el onboarding
+  debe aceptar de nuevo la política 6.0 y los términos 1.0 (pantalla "La política
+  cambió"). El servidor no bloquea otras rutas por eso.
+- **Re-aceptación del consentimiento facial 2.0.** Quien tiene el rostro
+  registrado con la 1.1 debe aceptar la 2.0. Sus poses NO se borran y pasan al
+  consentimiento nuevo al aceptar, pero mientras tanto `enrolled` es false: sale
+  de la galería en sombra y los pasos pasados que le correspondían se muestran
+  como "no registrada". No se purga nada automáticamente.
+- **Retención en el correo de visitas.** El plazo que dice el correo del QR es el
+  efectivo (`RETENTION_VISITS_DAYS`), no un valor fijo.
+- **Límite de ritmo.** `accept-privacy`: 20 por 15 minutos por usuario (429).

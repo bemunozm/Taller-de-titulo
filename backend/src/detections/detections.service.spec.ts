@@ -1,7 +1,16 @@
 import type { Repository } from 'typeorm';
 import type { ConfigService } from '@nestjs/config';
 import type { PersistenceRepositoryMock } from '../test-utils/mock-repository';
-import { DetectionsService } from './detections.service';
+import {
+  DetectionsService,
+  UNAUTHORIZED_DEDUPE_SECONDS,
+  unauthorizedDedupeKey,
+} from './detections.service';
+import {
+  asGateSafetyService,
+  createGateSafetyDouble,
+} from './gate-safety.double';
+import { asMediaService, createMediaDouble } from './media.double';
 import {
   asPassagesService,
   createPassagesDouble,
@@ -11,7 +20,10 @@ import { AccessAttempt } from './entities/access-attempt.entity';
 import { Camera } from '../cameras/entities/camera.entity';
 import { CreatePlateDetectionDto } from './dto/create-plate-detection.dto';
 import { VehiclesService } from '../vehicles/vehicles.service';
-import { NotificationsService } from '../notifications/notifications.service';
+import {
+  NotificationsService,
+  type NotifyInput,
+} from '../notifications/notifications.service';
 import { UsersService } from '../users/users.service';
 import type { User } from '../users/entities/user.entity';
 import { HubGateway } from '../hub/hub.gateway';
@@ -31,6 +43,7 @@ import { Visit, VisitStatus, VisitType } from '../visits/entities/visit.entity';
 import type { FamiliesService } from '../families/families.service';
 import type { TenantContextService } from '../common/tenant/tenant-context.service';
 import { anyString } from '../test-utils/matchers';
+import { expectNoMediaLeak } from '../test-utils/no-media-leak';
 
 /** Sin VISIT_EXIT_COOLDOWN_MINUTES: la espera post-ingreso usa el default (5 min). */
 const noConfig = { get: () => undefined } as unknown as ConfigService;
@@ -83,7 +96,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
   let cameraRepository: jest.Mocked<Pick<Repository<Camera>, 'findOne'>>;
   let vehiclesService: jest.Mocked<Pick<VehiclesService, 'findByPlate'>>;
   let notificationsService: jest.Mocked<
-    Pick<NotificationsService, 'notifyByRoleForOrganization'>
+    Pick<NotificationsService, 'notify' | 'resolveByRef'>
   >;
   let usersService: jest.Mocked<
     Pick<UsersService, 'findOne' | 'isActiveMemberOfOrganization'>
@@ -125,14 +138,15 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
       findOne: jest.fn().mockResolvedValue({
         id: CAMERA_ID,
         organizationId: CAMERA_ORG_ID,
+        active: true,
+        enableLpr: true,
         lprSettings: { action: 'access' },
       }),
     };
     vehiclesService = { findByPlate: jest.fn() };
     notificationsService = {
-      notifyByRoleForOrganization: jest
-        .fn()
-        .mockResolvedValue([{ id: 'notif-1' } as Notification]),
+      notify: jest.fn().mockResolvedValue([{ id: 'notif-1' } as Notification]),
+      resolveByRef: jest.fn().mockResolvedValue(1),
     };
     usersService = {
       findOne: jest.fn(),
@@ -152,6 +166,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
       hubGateway as unknown as HubGateway,
       doorOpenAuditor as unknown as DoorOpenAuditor,
       visitsService as VisitsService,
+      asMediaService(createMediaDouble()),
       noConfig,
       asPassagesService(
         createPassagesDouble({
@@ -159,10 +174,11 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           saveAttempt: (attempt) => attemptsRepo.save(attempt),
         }),
       ),
+      asGateSafetyService(createGateSafetyDouble()),
     );
   });
 
-  it('notifica la detección pendiente vía notifyByRoleForOrganization, scopeada al tenant de la cámara', async () => {
+  it('avisa la detección pendiente por la tubería de avisos, scopeada al tenant de la cámara', async () => {
     // Vehículo existe pero inactivo -> rama que llama a
     // createPendingDetectionForConcierge directamente (detections.service.ts).
     vehiclesService.findByPlate.mockResolvedValue({
@@ -175,19 +191,17 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
 
     await service.createDetection(baseDto, CAMERA_ORG_ID);
 
-    expect(
-      notificationsService.notifyByRoleForOrganization,
-    ).toHaveBeenCalledWith(
-      'Conserje',
-      CAMERA_ORG_ID,
-      expect.anything(),
-      expect.any(String),
-      expect.any(String),
+    // La patente va enmascarada en el aviso (minimización de datos personales).
+    expect(notificationsService.notify).toHaveBeenCalledWith(
       expect.objectContaining({
+        eventKey: 'vehicle.pending',
+        recipients: { organizationId: CAMERA_ORG_ID },
         data: expect.objectContaining({
-          plate: 'ABCD12',
-          requiresAction: true,
+          plate: 'AB**12',
         }) as Record<string, unknown>,
+        response: expect.objectContaining({
+          ref: { type: 'detection-attempt', id: 'attempt-1' },
+        }) as unknown,
       }),
     );
     // El leak cross-tenant (fix): la notificación de detección PENDIENTE nunca
@@ -201,9 +215,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
       expect(detectionsRepo.save).not.toHaveBeenCalled();
       expect(attemptsRepo.create).not.toHaveBeenCalled();
       expect(vehiclesService.findByPlate).not.toHaveBeenCalled();
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
     }
 
@@ -264,6 +276,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
             .fn()
             .mockResolvedValue({ valid: false, message: 'no' }),
         } as unknown as VisitsService,
+        asMediaService(createMediaDouble()),
         noConfig,
         asPassagesService(
           createPassagesDouble({
@@ -271,6 +284,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
             saveAttempt: (attempt) => attemptsRepo.save(attempt),
           }),
         ),
+        asGateSafetyService(createGateSafetyDouble()),
       );
 
       await localService.createDetection(baseDto, CAMERA_ORG_ID);
@@ -293,6 +307,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           hubGateway as unknown as HubGateway,
           { record: jest.fn() } as unknown as DoorOpenAuditor,
           visitsService as VisitsService,
+          asMediaService(createMediaDouble()),
           noConfig,
           asPassagesService(
             createPassagesDouble({
@@ -300,6 +315,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
               saveAttempt: (attempt) => attemptsRepo.save(attempt),
             }),
           ),
+          asGateSafetyService(createGateSafetyDouble()),
         );
 
         await expect(
@@ -320,6 +336,10 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           organizationId: CAMERA_ORG_ID,
           createdAt: new Date(),
           detectionTimestamp: null,
+          plateCropKey: `org/${CAMERA_ORG_ID}/plates/2026/12/04/a-crop.jpg`,
+          fullFrameKey: `org/${CAMERA_ORG_ID}/plates/2026/12/04/a-frame.jpg`,
+          full_frame_path: '/data/lpr/frame.jpg',
+          meta: { snapshot_jpeg_b64: '/9j/AAAAAAAA' },
         } as unknown as PlateDetection;
         const attemptService = new DetectionsService(
           {
@@ -333,6 +353,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
           hubGateway as unknown as HubGateway,
           { record: jest.fn() } as unknown as DoorOpenAuditor,
           visitsService as VisitsService,
+          asMediaService(createMediaDouble()),
           noConfig,
           asPassagesService(
             createPassagesDouble({
@@ -340,12 +361,14 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
               saveAttempt: (attempt) => attemptsRepo.save(attempt),
             }),
           ),
+          asGateSafetyService(createGateSafetyDouble()),
         );
 
-        await attemptService.createAttempt(
+        const response = await attemptService.createAttempt(
           { detectionId: 'det-1', decision: 'Permitido' },
           CAMERA_ORG_ID,
         );
+        expectNoMediaLeak(response);
 
         expect(attemptsRepo.create).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -405,6 +428,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         hubGateway as unknown as HubGateway,
         doorOpenAuditor as unknown as DoorOpenAuditor,
         localVisitsService as unknown as VisitsService,
+        asMediaService(createMediaDouble()),
         noConfig,
         asPassagesService(
           createPassagesDouble({
@@ -412,6 +436,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
             saveAttempt: (attempt) => attemptsRepo.save(attempt),
           }),
         ),
+        asGateSafetyService(createGateSafetyDouble()),
       );
     });
 
@@ -709,7 +734,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
   });
 
   describe('sendDetectionNotifications (detección normal, no pendiente)', () => {
-    it('notifica a los conserjes vía notifyByRoleForOrganization, scopeada al tenant de la cámara', async () => {
+    it('avisa a portería por la tubería de avisos, scopeada al tenant de la cámara', async () => {
       // Vehículo residente activo -> decisión "Permitido" sin pasar por
       // visitsService, llega directo a sendDetectionNotifications.
       vehiclesService.findByPlate.mockResolvedValue({
@@ -717,20 +742,17 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
         active: true,
         vehicleType: 'auto',
         accessLevel: 'residente',
-        owner: null,
+        owner: { id: 'owner-1' },
       } as unknown as Vehicle);
 
       await service.createDetection(baseDto, CAMERA_ORG_ID);
 
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).toHaveBeenCalledWith(
-        'Conserje',
-        CAMERA_ORG_ID,
-        expect.anything(),
-        expect.any(String),
-        expect.any(String),
-        expect.anything(),
+      // Lectura permitida: `plate.read-allowed` (apagado de fábrica para cada usuario).
+      expect(notificationsService.notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          eventKey: 'plate.read-allowed',
+          recipients: { organizationId: CAMERA_ORG_ID },
+        }),
       );
     });
 
@@ -757,9 +779,7 @@ describe('DetectionsService — notificación de detección pendiente scopeada p
       expect(vehiclesService.findByPlate).not.toHaveBeenCalled();
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
       expect(attemptsRepo.create).not.toHaveBeenCalled();
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
   });
 });
@@ -787,7 +807,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
   let cameraRepository: jest.Mocked<Pick<Repository<Camera>, 'findOne'>>;
   let vehiclesService: jest.Mocked<Pick<VehiclesService, 'findByPlate'>>;
   let notificationsService: jest.Mocked<
-    Pick<NotificationsService, 'create' | 'notifyByRoleForOrganization'>
+    Pick<NotificationsService, 'notify' | 'resolveByRef'>
   >;
   let hubGateway: jest.Mocked<Pick<HubGateway, 'sendDoorOpen'>>;
   /** Membresía activa del propietario / anfitrión (corrección P5, cyber A1). */
@@ -810,6 +830,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       hubGateway as unknown as HubGateway,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
       visitsService as VisitsService,
+      asMediaService(createMediaDouble()),
       config,
       asPassagesService(
         createPassagesDouble({
@@ -817,6 +838,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
           saveAttempt: (attempt) => attemptsRepo.save(attempt),
         }),
       ),
+      asGateSafetyService(createGateSafetyDouble()),
     );
   }
 
@@ -868,6 +890,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       findOne: jest.fn().mockResolvedValue({
         id: CAMERA_ID,
         organizationId: ORG,
+        active: true,
+        enableLpr: true,
         lprSettings: { action: 'access' },
       }),
     };
@@ -876,10 +900,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       .fn<Promise<boolean>, [string, string]>()
       .mockResolvedValue(true);
     notificationsService = {
-      create: jest.fn().mockResolvedValue({}),
-      notifyByRoleForOrganization: jest
-        .fn()
-        .mockResolvedValue([{ id: 'notif-1' } as Notification]),
+      notify: jest.fn().mockResolvedValue([{ id: 'notif-1' } as Notification]),
+      resolveByRef: jest.fn().mockResolvedValue(1),
     };
     hubGateway = { sendDoorOpen: jest.fn().mockReturnValue(1) };
   });
@@ -1072,6 +1094,89 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
 
       expect(lastDecision()).toBe('Pendiente');
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
+    });
+
+    describe('aviso vehicle.resident-without-owner (se distingue de "no autorizado")', () => {
+      function ownerNotices(): NotifyInput[] {
+        return notificationsService.notify.mock.calls
+          .map(([input]) => input)
+          .filter(
+            (input) => input.eventKey === 'vehicle.resident-without-owner',
+          );
+      }
+
+      it('residente SIN propietario activo: avisa a administración (solo ellos), con la patente enmascarada y dedupe por vehículo', async () => {
+        residentVehicle('owner-1');
+        isActiveMember.mockResolvedValue(false);
+
+        await buildService(noVisits()).createDetection(dto, ORG);
+
+        const notices = ownerNotices();
+        expect(notices).toHaveLength(1);
+        const [notice] = notices;
+        expect(notice.recipients).toEqual({ organizationId: ORG });
+        expect(notice.message).toContain('AB**12');
+        expect(JSON.stringify(notice)).not.toContain(PLATE);
+        expect(notice.data).toMatchObject({
+          vehicleId: 'vehicle-1',
+          plate: 'AB**12',
+          attemptId: 'attempt-1',
+        });
+        expect(notice.dedupe).toEqual({
+          key: 'resident-without-owner:vehicle-1',
+          windowSeconds: 24 * 60 * 60,
+        });
+        // No se confunde con "no autorizado": ese aviso no sale en esta rama.
+        expect(
+          notificationsService.notify.mock.calls.some(
+            ([input]) => input.eventKey === 'vehicle.unauthorized',
+          ),
+        ).toBe(false);
+        // Portería sigue recibiendo la espera de aprobación (decide el conserje).
+        expect(
+          notificationsService.notify.mock.calls.some(
+            ([input]) => input.eventKey === 'vehicle.pending',
+          ),
+        ).toBe(true);
+      });
+
+      it('residente SIN propietario registrado: también avisa', async () => {
+        residentVehicle(null);
+
+        await buildService(noVisits()).createDetection(dto, ORG);
+
+        expect(ownerNotices()).toHaveLength(1);
+      });
+
+      it('residente con propietario activo: no avisa', async () => {
+        residentVehicle('owner-1');
+
+        await buildService(noVisits()).createDetection(dto, ORG);
+
+        expect(ownerNotices()).toHaveLength(0);
+      });
+
+      it('un vehículo sin autorización (patente desconocida) no dispara este aviso', async () => {
+        await buildService(noVisits()).createDetection(dto, ORG);
+
+        expect(ownerNotices()).toHaveLength(0);
+      });
+
+      it('un fallo del aviso no cambia la decisión: sigue en espera del conserje', async () => {
+        residentVehicle(null);
+        notificationsService.notify.mockImplementation(({ eventKey }) =>
+          eventKey === 'vehicle.resident-without-owner'
+            ? Promise.reject(new Error('cae el aviso'))
+            : Promise.resolve([{ id: 'notif-1' } as Notification]),
+        );
+
+        const result = await buildService(noVisits()).createDetection(dto, ORG);
+
+        expect(result).toEqual(
+          expect.objectContaining({ requiresApproval: true }),
+        );
+        expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
+      });
     });
 
     it.each([
@@ -1431,10 +1536,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       );
       expect((result as { isExit: boolean }).isExit).toBe(false);
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('vehículo VISITANTE registrado + ACTIVE dentro de la espera: también Duplicado', async () => {
@@ -1453,7 +1556,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       expect(lastDecision()).toBe('Duplicado');
       expect(visitsService.checkOut).not.toHaveBeenCalled();
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('ACTIVE fuera de la espera: checkOut normal, Permitido y door_open', async () => {
@@ -1630,10 +1733,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
         );
         expect((result as { isExit: boolean }).isExit).toBe(true);
         expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
-        expect(notificationsService.create).not.toHaveBeenCalled();
-        expect(
-          notificationsService.notifyByRoleForOrganization,
-        ).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
       });
 
       it('salida hace 5 min menos 1 ms: sigue en espera -> Duplicado', async () => {
@@ -1754,10 +1855,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
         expect.objectContaining({ requiresApproval: true }),
       );
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('vehículo VISITANTE registrado: también Duplicado, sin alertas ni apertura', async () => {
@@ -1775,10 +1874,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
 
       expect(lastDecision()).toBe('Duplicado');
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('dos lecturas simultáneas de la misma salida: abre UNA sola vez y la otra queda Duplicado', async () => {
@@ -1832,10 +1929,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
         expect.objectContaining({ requiresApproval: true }),
       );
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('vehículo VISITANTE registrado: también Duplicado, sin alertas ni apertura', async () => {
@@ -1853,7 +1948,7 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
 
       expect(lastDecision()).toBe('Duplicado');
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
     it('otro 409 del check-in (no "ya registrada") sigue el camino de error: nunca abre', async () => {
@@ -1930,11 +2025,17 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
       } as unknown as Vehicle;
     }
 
-    function cameraWith(lprSettings: unknown): void {
+    function cameraWith(
+      lprSettings: unknown,
+      state: { active?: boolean; enableLpr?: boolean } = {},
+    ): void {
       cameraRepository.findOne.mockResolvedValue({
         id: CAMERA_ID,
         organizationId: ORG,
+        active: true,
+        enableLpr: true,
         lprSettings,
+        ...state,
       } as unknown as Camera);
     }
 
@@ -1953,10 +2054,8 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
 
     function expectNoAccessEffects(visits: ReturnType<typeof visitsSpy>): void {
       expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
-      expect(
-        notificationsService.notifyByRoleForOrganization,
-      ).not.toHaveBeenCalled();
-      expect(notificationsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
       expect(visits.validateAccess).not.toHaveBeenCalled();
       expect(visits.checkIn).not.toHaveBeenCalled();
       expect(visits.checkOut).not.toHaveBeenCalled();
@@ -2012,6 +2111,44 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
         expect.objectContaining({ method: 'Patente - Registro' }),
       );
       expect(result).toEqual(expect.objectContaining({ isExit: false }));
+    });
+
+    it.each([
+      ['desactivada', { active: false }],
+      ['con Patentes apagado', { enableLpr: false }],
+      [
+        'desactivada y con Patentes apagado',
+        { active: false, enableLpr: false },
+      ],
+    ])(
+      'cámara en modo acceso %s: solo registra, NUNCA abre ni consulta ni notifica',
+      async (_name, state) => {
+        cameraWith({ action: 'access', direction: 'both' }, state);
+        vehiclesService.findByPlate.mockResolvedValue(activeResident());
+        const visits = visitsSpy();
+
+        const result = await buildService(visits).createDetection(dto, ORG);
+
+        expect(lastDecision()).toBe('Registrado');
+        expect(result).not.toHaveProperty('requiresApproval');
+        expect(attemptsRepo.create.mock.calls[0][0]).toEqual(
+          expect.objectContaining({
+            reason:
+              'Cámara desactivada o con Patentes apagado: no se evalúa acceso',
+          }),
+        );
+        expectNoAccessEffects(visits);
+      },
+    );
+
+    it('control: la misma cámara activa y con Patentes encendido sí abre', async () => {
+      cameraWith({ action: 'access', direction: 'both' });
+      vehiclesService.findByPlate.mockResolvedValue(activeResident());
+
+      await buildService(visitsSpy()).createDetection(dto, ORG);
+
+      expect(lastDecision()).toBe('Permitido');
+      expect(hubGateway.sendDoorOpen).toHaveBeenCalledTimes(1);
     });
 
     it('register con dirección entry -> Patente - Entrada', async () => {
@@ -2142,5 +2279,41 @@ describe('DetectionsService — LPR fail-closed (Fase 4 · P3, D4)', () => {
         expect(detectionsRepo.save).not.toHaveBeenCalled();
       });
     });
+  });
+});
+
+describe('vehicle.unauthorized: dedupe por patente + cámara (la lectura repetida no llena la bandeja ni el cupo)', () => {
+  it('la misma patente en la misma cámara y sentido da la MISMA clave, sin importar el formato', () => {
+    const key = unauthorizedDedupeKey('cam-1', 'AB-CD 12', false);
+
+    expect(unauthorizedDedupeKey('cam-1', 'abcd12', false)).toBe(key);
+    expect(unauthorizedDedupeKey('cam-1', 'ab•cd12', false)).toBe(key);
+  });
+
+  it.each([
+    ['otra patente', unauthorizedDedupeKey('cam-1', 'ZZZZ99', false)],
+    ['otra cámara', unauthorizedDedupeKey('cam-2', 'ABCD12', false)],
+    ['otro sentido', unauthorizedDedupeKey('cam-1', 'ABCD12', true)],
+  ])('%s da otra clave', (_label, other) => {
+    expect(other).not.toBe(unauthorizedDedupeKey('cam-1', 'ABCD12', false));
+  });
+
+  it('la clave NO lleva la patente (solo un hash) y cabe en la columna (128)', () => {
+    const key = unauthorizedDedupeKey(
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      'ABCD12',
+      false,
+    );
+
+    expect(key).not.toContain('ABCD12');
+    expect(key.length).toBeLessThanOrEqual(128);
+  });
+
+  it('una cámara sin id sigue dando una clave válida; la ventana es corta', () => {
+    expect(unauthorizedDedupeKey(null, 'ABCD12', false)).toContain(
+      'sin-camara',
+    );
+    expect(UNAUTHORIZED_DEDUPE_SECONDS).toBeGreaterThanOrEqual(60);
+    expect(UNAUTHORIZED_DEDUPE_SECONDS).toBeLessThanOrEqual(600);
   });
 });

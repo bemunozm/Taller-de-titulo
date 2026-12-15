@@ -12,6 +12,10 @@ describe('buildHttpCorsOptions', () => {
     expect(options.exposedHeaders).toEqual(['Content-Disposition']);
   });
 
+  it('permite la cabecera Idempotency-Key (si no, el navegador bloquea la petición cruzada)', () => {
+    expect(options.allowedHeaders).toContain('Idempotency-Key');
+  });
+
   it('permite la credencial del kiosko, pero no Authorization ni x-api-key', () => {
     expect(options.allowedHeaders).toEqual(
       expect.arrayContaining(['Content-Type', 'X-Hub-Id', 'X-Hub-Secret']),

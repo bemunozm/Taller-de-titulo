@@ -102,24 +102,6 @@ export function anomalyTypeLabel(type: string | null): string {
   return (type && ANOMALY_TYPE_LABELS.get(type.toLowerCase())) || 'Actividad anómala'
 }
 
-const DATA_URL_PREFIX = /^data:image\/[a-z]+;base64,/i
-const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/
-
-/**
- * `data:` URL de la foto JPEG en base64 de una anomalía, o `null` si el
- * valor no es base64 (sin foto o con un formato inesperado).
- */
-export function toJpegDataUrl(base64: string | null | undefined): string | null {
-  if (typeof base64 !== 'string') {
-    return null
-  }
-  const compact = base64.replace(DATA_URL_PREFIX, '').replace(/\s+/g, '')
-  if (compact === '' || !BASE64.test(compact)) {
-    return null
-  }
-  return `data:image/jpeg;base64,${compact}`
-}
-
 /** Cambio de una anomalía por WebSocket (`security:anomaly_updated`): resultado de la IA o nuevo estado. */
 export interface AnomalyUpdate {
   anomalyId: string

@@ -17,7 +17,7 @@
 #   apagados y unattended-upgrades (seguridad + Raspberry Pi, sin reinicio);
 # - usuarios de sistema vigilia-relay (MediaMTX) y vigilia-probe (ffprobe),
 #   ambos en /etc/cron.deny;
-# - el kit en /opt/vigilia-relay (conserva mediamtx.prev) y MediaMTX v1.15.2
+# - el kit en /opt/vigilia-relay (conserva mediamtx.prev) y MediaMTX v1.22.1
 #   con SHA256 fijado (solo el binario: el tar trae un mediamtx.yml con todo
 #   abierto);
 # - /etc/vigilia-relay, las unidades systemd y sshd (solo clave, solo el
@@ -49,13 +49,13 @@
 # =============================================================================
 set -euo pipefail
 
-MEDIAMTX_VERSION="v1.15.2"
+MEDIAMTX_VERSION="v1.22.1"
 MEDIAMTX_TARBALL="mediamtx_${MEDIAMTX_VERSION}_linux_arm64.tar.gz"
-# checksums.sha256 del release v1.15.2 (= digest del asset en la API de GitHub).
-MEDIAMTX_SHA256="c9ad9ae5f93c1a84a3a52055f630687498b98566e735b5177ed604fefa7072b5"
+# checksums.sha256 del release v1.22.1 (= digest del asset en la API de GitHub).
+MEDIAMTX_SHA256="8e87db9faa4f875a1edbae708cfc817ded30ea24a0a249a7f30ae46015d53bf7"
 # SHA256 del binario `mediamtx` dentro de ese tar: decide si ya está instalado
 # (un --version se puede falsificar; el hash no).
-MEDIAMTX_BINARY_SHA256="3785d687628169df5a1686b763af564e10050bf1a4cffc85e6b4e8d2d38c4be0"
+MEDIAMTX_BINARY_SHA256="f02bca188f6faef3e226fa2dcbe9bc0a472b00d479d4172a600b1c590ba89c4b"
 MEDIAMTX_URL="https://github.com/bluenviron/mediamtx/releases/download/${MEDIAMTX_VERSION}/${MEDIAMTX_TARBALL}"
 EXPECTED_ARCH="aarch64"
 EXPECTED_DPKG_ARCH="arm64"
@@ -570,6 +570,13 @@ install_mediamtx() {
         info "MediaMTX $MEDIAMTX_VERSION ya instalado (SHA256 del binario verificado)"
         return
     fi
+    # Antes de tocar el binario: la config activa tiene que poder migrarse a
+    # esta versión. Si no, se aborta con el binario anterior todavía en su
+    # lugar (el nuevo, con una config vieja, arrancaría con MoQ abierto o no
+    # arrancaría).
+    if [[ -x "$CLI" ]] && ! "$CLI" init --check; then
+        error "La config actual no se puede migrar a MediaMTX $MEDIAMTX_VERSION: no se cambió el binario"
+    fi
     temp_dir
     local tarball="$TEMP_DIR/$MEDIAMTX_TARBALL"
     if [[ -f "$KIT_DIR/$MEDIAMTX_TARBALL" ]]; then
@@ -617,9 +624,23 @@ configure_etc() {
             chmod 600 "$ETC_DIR/$file"
         fi
     done
-    local output
-    output="$("$CLI" init)"
+    # init comparte el lock con apply y follow-nvr (timer cada 5 min): si justo
+    # hay uno en curso (código 8), se espera en vez de abortar con el binario
+    # ya cambiado.
+    local output status attempt
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        status=0
+        output="$("$CLI" init)" || status=$?
+        if [[ $status -ne 8 ]]; then
+            break
+        fi
+        info "Otro comando de vigilia-relay está en curso: reintentando init ($attempt/12)"
+        sleep 5
+    done
     echo "  $output"
+    if [[ $status -ne 0 ]]; then
+        error "vigilia-relay init falló (código $status): revisa el mensaje de arriba y vuelve a correr install.sh"
+    fi
     if [[ "$output" != *"sin cambios"* ]]; then
         CHANGES=$((CHANGES + 1))
     fi
@@ -687,7 +708,11 @@ install_units() {
 IOT_KEYS=(IOT_SSID IOT_PSK_FILE IOT_ADDRESS IOT_LISTEN_PORT IOT_UPSTREAM IOT_CHANNEL IOT_COUNTRY IOT_IFACE)
 # Puertos que usa el kit: el puente no puede ocuparlos.
 IOT_RESERVED_PORTS=(8554 9997 41641)
+# Clave de un AP NUEVO: 24 a 63 caracteres.
 IOT_PSK_PATTERN='^[A-Za-z0-9._~+=@#%^&*()!,:;<>?/-]{24,63}$'
+# Clave de un AP que YA existe: cualquier largo válido de WPA2 (8 a 63). Los módulos ESP32 quedaron
+# sellados con ella y no se puede cambiar sin reflashearlos; solo se acepta si es la del perfil actual.
+IOT_PSK_PATTERN_EXISTING='^[A-Za-z0-9._~+=@#%^&*()!,:;<>?/-]{8,63}$'
 
 iot_reset_config() {
     IOT_SSID="Vigilia-IoT"
@@ -699,6 +724,7 @@ iot_reset_config() {
     IOT_COUNTRY=""
     IOT_IFACE="wlan0"
     IOT_PSK=""
+    IOT_PSK_SHORT=0
 }
 
 # Lee CLAVE=valor sin ejecutar nada (nunca `source`: el archivo es de root, pero es config, no código).
@@ -871,8 +897,9 @@ iot_validate_upstream() {
     fi
 }
 
-# La clave del AP: archivo 600 de root, una línea, 24 a 63 caracteres. Nunca se imprime ni se pasa
-# como argumento de un proceso (se escribe al archivo de NetworkManager con builtins).
+# La clave del AP: archivo 600 de root, una línea, 24 a 63 caracteres (8 a 63 si es la de un AP que
+# ya existe: lo decide iot_ap_plan). Nunca se imprime ni se pasa como argumento de un proceso (se
+# escribe al archivo de NetworkManager con builtins).
 iot_read_psk() {
     local file="$IOT_PSK_FILE" owner mode content
     if [[ "$file" != /* ]]; then
@@ -894,8 +921,13 @@ iot_read_psk() {
     if [[ "$content" == *$'\n'* ]]; then
         error "$file debe tener UNA sola línea (la clave)"
     fi
+    IOT_PSK_SHORT=0
     if [[ ! "$content" =~ $IOT_PSK_PATTERN ]]; then
-        error "La clave de $file no sirve: 24 a 63 caracteres de [A-Za-z0-9] y . _ ~ + = @ # % ^ & * ( ) ! , : ; < > ? / - (sin espacios, comillas ni barra invertida). No se muestra"
+        if [[ ! "$content" =~ $IOT_PSK_PATTERN_EXISTING ]]; then
+            error "La clave de $file no sirve: 24 a 63 caracteres de [A-Za-z0-9] y . _ ~ + = @ # % ^ & * ( ) ! , : ; < > ? / - (sin espacios, comillas ni barra invertida). No se muestra"
+        fi
+        # Menos de 24: solo vale si es la clave del AP que ya existe (iot_ap_plan).
+        IOT_PSK_SHORT=1
     fi
     IOT_PSK="$content"
 }
@@ -986,7 +1018,10 @@ iot_render_profile() {
         printf 'channel=%s\n' "$channel"
     fi
     printf 'ap-isolation=1\n\n'
-    printf '[wifi-security]\nkey-mgmt=wpa-psk\nproto=rsn\npairwise=ccmp\ngroup=ccmp\npsk=%s\n\n' "$IOT_PSK"
+    # pmf=1 (tramas de gestión protegidas DESACTIVADAS): con el valor por defecto de NetworkManager
+    # el AP de la Pi 3B (brcmfmac) las anuncia y los módulos ESP32 no logran asociarse. Sin esta
+    # línea el AP levanta bien y el portón queda sin red (pasó en el condominio, 2026-12-10).
+    printf '[wifi-security]\nkey-mgmt=wpa-psk\nproto=rsn\npairwise=ccmp\ngroup=ccmp\npmf=1\npsk=%s\n\n' "$IOT_PSK"
     printf '[ipv4]\nmethod=shared\naddress1=%s\n\n[ipv6]\nmethod=disabled\n\n[proxy]\n' "$IOT_ADDRESS"
 }
 
@@ -1017,12 +1052,15 @@ iot_profile_diff() {
     [[ "$value" == 100 ]] || IOT_DIFF_SOFT+=("autoconnect-priority")
     value="$(nm_keyfile_get "$file" interface-name connection || true)"
     [[ "$value" == "$IOT_IFACE" ]] || IOT_DIFF_SOFT+=("interface-name")
+    # NetworkManager escribe estas tres como listas ("rsn;"): el ';' final no es una diferencia.
     value="$(nm_keyfile_get "$file" proto wifi-security 802-11-wireless-security || true)"
-    [[ "$value" == rsn ]] || IOT_DIFF_SOFT+=("proto=rsn")
+    [[ "${value%;}" == rsn ]] || IOT_DIFF_SOFT+=("proto=rsn")
     value="$(nm_keyfile_get "$file" pairwise wifi-security 802-11-wireless-security || true)"
-    [[ "$value" == ccmp ]] || IOT_DIFF_SOFT+=("pairwise=ccmp")
+    [[ "${value%;}" == ccmp ]] || IOT_DIFF_SOFT+=("pairwise=ccmp")
     value="$(nm_keyfile_get "$file" group wifi-security 802-11-wireless-security || true)"
-    [[ "$value" == ccmp ]] || IOT_DIFF_SOFT+=("group=ccmp")
+    [[ "${value%;}" == ccmp ]] || IOT_DIFF_SOFT+=("group=ccmp")
+    value="$(nm_keyfile_get "$file" pmf wifi-security 802-11-wireless-security || true)"
+    [[ "$value" == 1 ]] || IOT_DIFF_SOFT+=("pmf=1")
     value="$(nm_keyfile_get "$file" method ipv6 || true)"
     [[ "$value" == disabled || "$value" == ignore ]] || IOT_DIFF_SOFT+=("ipv6")
     if [[ -n "$IOT_CHANNEL" ]]; then
@@ -1040,11 +1078,23 @@ join_by_comma() {
 
 # Plan del AP, SOLO lectura: si el perfil existe y difiere en algo crítico, aborta antes de tocar nada.
 iot_ap_plan() {
+    local current_psk
     IOT_AP_FILE="$(iot_find_profile)"
     IOT_DIFF_CRITICAL=()
     IOT_DIFF_SOFT=()
     if [[ -z "$IOT_AP_FILE" ]]; then
+        if [[ "$IOT_PSK_SHORT" == "1" ]]; then
+            error "La clave de $IOT_PSK_FILE tiene menos de 24 caracteres: para un AP nuevo se exigen 24 a 63. No se tocó nada"
+        fi
         return 0
+    fi
+    if [[ "$IOT_PSK_SHORT" == "1" ]]; then
+        # Una clave corta nunca se ESCRIBE en un AP (ni con FORCE): solo se conserva la que ya tiene.
+        current_psk="$(nm_keyfile_get "$IOT_AP_FILE" psk wifi-security 802-11-wireless-security || true)"
+        if [[ "$current_psk" != "$IOT_PSK" ]]; then
+            error "La clave de $IOT_PSK_FILE tiene menos de 24 caracteres y no es la del AP '$IOT_PROFILE' que ya existe: una clave de ese largo solo se acepta para conservar la actual. No se tocó nada"
+        fi
+        warn "La clave del AP '$IOT_PROFILE' tiene menos de 24 caracteres. Se conserva porque los módulos ESP32 están sellados con ella; al reflashearlos, usa una de 24 o más"
     fi
     iot_profile_diff "$IOT_AP_FILE"
     if ((${#IOT_DIFF_CRITICAL[@]} > 0)) && [[ "${VIGILIA_RELAY_IOT_FORCE:-0}" != "1" ]]; then

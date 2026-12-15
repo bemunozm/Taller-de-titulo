@@ -11,8 +11,15 @@ import {
 } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { UsersService } from '../users/users.service';
-import { CloudinaryService } from '../cloudinary/cloudinary.service';
-import { createMockRepository } from '../test-utils/mock-repository';
+import { StorageService } from '../storage/storage.service';
+import { MediaService } from '../storage/media.service';
+import { MailService } from '../mail/mail.service';
+import { AccountAttemptsService } from './account-attempts.service';
+import { InMemoryAccountAttempts } from '../test-utils/in-memory-account-attempts';
+import {
+  createMockRepository,
+  type MockRepository,
+} from '../test-utils/mock-repository';
 import { ConfirmAccountDto } from './dto/confirm-account.dto';
 import { RequestConfirmationCodeDto } from './dto/request-confirmation-code.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
@@ -55,7 +62,13 @@ describe('AuthService', () => {
   const dataSource = { query: jest.fn() };
   const findByEmail = jest.fn();
   const findOne = jest.fn();
+  const invalidateResetLinks = jest.fn();
+  const clearPendingEmailChange = jest.fn();
+  const findPendingEmailChange = jest.fn();
+  let attempts: InMemoryAccountAttempts;
   let service: AuthService;
+  let userRepository: MockRepository<User>;
+  const managerQuery = jest.fn();
 
   const mockUser: Partial<User> = {
     id: '1',
@@ -69,14 +82,32 @@ describe('AuthService', () => {
   };
 
   beforeEach(async () => {
+    attempts = new InMemoryAccountAttempts();
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AuthService,
         {
           provide: UsersService,
-          useValue: { findByEmail, findOne, save: jest.fn() },
+          useValue: {
+            findByEmail,
+            findOne,
+            save: jest.fn(),
+            invalidateResetLinks,
+            clearPendingEmailChange,
+            findPendingEmailChange,
+          },
         },
-        { provide: CloudinaryService, useValue: {} },
+        { provide: AccountAttemptsService, useValue: attempts },
+        { provide: StorageService, useValue: {} },
+        // Los avisos por correo se prueban en auth.service.mail.spec.ts.
+        {
+          provide: MailService,
+          useValue: {
+            passwordChanged: jest.fn(),
+            accountEmailChanged: jest.fn(),
+          },
+        },
+        { provide: MediaService, useValue: {} },
         { provide: ConfigService, useValue: { get: jest.fn() } },
         { provide: BetterAuthService, useValue: betterAuth },
         {
@@ -88,6 +119,8 @@ describe('AuthService', () => {
     }).compile();
 
     service = module.get<AuthService>(AuthService);
+    userRepository = module.get<MockRepository<User>>(getRepositoryToken(User));
+    Object.assign(userRepository, { manager: { query: managerQuery } });
     jest.clearAllMocks();
   });
 
@@ -132,6 +165,8 @@ describe('AuthService', () => {
 
   describe('requestConfirmationCode', () => {
     const dto: RequestConfirmationCodeDto = { email: 'test@example.com' };
+    const UNIFORM_MESSAGE =
+      'Si existe una cuenta pendiente de confirmar con ese correo, te enviamos un enlace de confirmación. Revisa tu correo.';
 
     it('should trigger the better-auth verification email', async () => {
       findByEmail.mockResolvedValue({ ...mockUser, emailVerified: false });
@@ -146,25 +181,29 @@ describe('AuthService', () => {
           callbackURL: `${FRONTEND_URL}/auth/confirm-account`,
         },
       });
-      expect(result).toBe(
-        'Nuevo código de verificación enviado. Revisa tu email y completa la confirmación de tu cuenta.',
-      );
+      expect(result).toBe(UNIFORM_MESSAGE);
     });
 
-    it('should throw NotFoundException when user does not exist', async () => {
-      findByEmail.mockResolvedValue(null);
+    it('responde IGUAL para cuenta inexistente, ya confirmada y pendiente (no revela si existe ni si está confirmada)', async () => {
+      betterAuth.api.sendVerificationEmail.mockResolvedValue({ status: true });
+      findByEmail.mockResolvedValueOnce(null);
+      const unknown = await service.requestConfirmationCode(dto);
+      findByEmail.mockResolvedValueOnce({ ...mockUser, emailVerified: true });
+      const verified = await service.requestConfirmationCode(dto);
+      findByEmail.mockResolvedValueOnce({ ...mockUser, emailVerified: false });
+      const pending = await service.requestConfirmationCode(dto);
 
-      await expect(service.requestConfirmationCode(dto)).rejects.toThrow(
-        new NotFoundException('El Usuario no existe'),
-      );
+      expect(unknown).toBe(UNIFORM_MESSAGE);
+      expect(verified).toBe(unknown);
+      expect(pending).toBe(unknown);
     });
 
-    it('should throw BadRequestException when user is already emailVerified', async () => {
-      findByEmail.mockResolvedValue({ ...mockUser, emailVerified: true });
+    it('solo la cuenta pendiente recibe el enlace: inexistente y confirmada no disparan ningún envío', async () => {
+      findByEmail.mockResolvedValueOnce(null);
+      await service.requestConfirmationCode(dto);
+      findByEmail.mockResolvedValueOnce({ ...mockUser, emailVerified: true });
+      await service.requestConfirmationCode(dto);
 
-      await expect(service.requestConfirmationCode(dto)).rejects.toThrow(
-        new BadRequestException('El Usuario ya está confirmado'),
-      );
       expect(betterAuth.api.sendVerificationEmail).not.toHaveBeenCalled();
     });
 
@@ -179,8 +218,179 @@ describe('AuthService', () => {
     });
   });
 
+  describe('getUser: cambio de correo pendiente', () => {
+    it('sin cambio pendiente no agrega claves (ni null)', async () => {
+      findOne.mockResolvedValue({ ...mockUser });
+      findPendingEmailChange.mockResolvedValue(null);
+
+      const user = await service.getUser('1');
+
+      expect(user).not.toHaveProperty('pendingEmail');
+      expect(user).not.toHaveProperty('pendingEmailExpiresAt');
+      expect(user.email).toBe('test@example.com');
+    });
+
+    it('con cambio pendiente: la dirección nueva ENMASCARADA y el vencimiento ISO; nunca la dirección completa ni el token', async () => {
+      findOne.mockResolvedValue({ ...mockUser });
+      findPendingEmailChange.mockResolvedValue({
+        newEmail: 'nuevo.correo@example.com',
+        expiresAt: new Date('2026-12-13T13:00:00.000Z'),
+      });
+
+      const user = await service.getUser('1');
+
+      expect(user).toEqual(
+        expect.objectContaining({
+          pendingEmail: 'n•••@e•••.com',
+          pendingEmailExpiresAt: '2026-12-13T13:00:00.000Z',
+          // La cuenta sigue usando la dirección anterior.
+          email: 'test@example.com',
+        }),
+      );
+      expect(JSON.stringify(user)).not.toContain('nuevo.correo');
+    });
+  });
+
+  describe('updatePasswordWithToken', () => {
+    const dto = { token: 'tok-1', password: 'Nueva-clave-1' };
+    const resetPassword = jest.fn();
+
+    beforeEach(() => {
+      Object.assign(betterAuth.api, { resetPassword });
+      resetPassword.mockResolvedValue({ status: true });
+      managerQuery.mockResolvedValue([{ value: 'u-1' }]);
+    });
+
+    it('cuenta pendiente: cambia la clave y la marca activada (flujo normal de activación)', async () => {
+      userRepository.findOne.mockResolvedValue({ id: 'u-1', deletedAt: null });
+      userRepository.update.mockResolvedValue({ affected: 1 });
+
+      await service.updatePasswordWithToken(dto);
+
+      expect(resetPassword).toHaveBeenCalledWith({
+        body: { newPassword: dto.password, token: dto.token },
+      });
+      expect(userRepository.update).toHaveBeenCalledWith(
+        { id: 'u-1', emailVerified: false },
+        { emailVerified: true, activatedAt: expect.any(Date) as Date },
+      );
+    });
+
+    it('cuenta deshabilitada: 404 "Token no válido", no cambia la clave ni marca activada ni verificada', async () => {
+      userRepository.findOne.mockResolvedValue({
+        id: 'u-1',
+        deletedAt: new Date(),
+      });
+
+      await expect(service.updatePasswordWithToken(dto)).rejects.toThrow(
+        new NotFoundException('Token no válido'),
+      );
+      expect(resetPassword).not.toHaveBeenCalled();
+      expect(userRepository.update).not.toHaveBeenCalled();
+      expect(
+        (userRepository.findOne.mock.calls[0] as [{ withDeleted: boolean }])[0]
+          .withDeleted,
+      ).toBe(true);
+    });
+
+    it('token de un usuario que ya no existe: 404', async () => {
+      userRepository.findOne.mockResolvedValue(null);
+
+      await expect(service.updatePasswordWithToken(dto)).rejects.toThrow(
+        NotFoundException,
+      );
+      expect(resetPassword).not.toHaveBeenCalled();
+    });
+  });
+
   describe('forgotPassword', () => {
     const dto: ForgotPasswordDto = { email: 'test@example.com' };
+
+    it('cuenta deshabilitada: NO se envía el correo y la respuesta externa es la misma', async () => {
+      betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });
+      userRepository.findOne.mockResolvedValueOnce(null);
+      const unknown = await service.forgotPassword(dto);
+      userRepository.findOne.mockResolvedValueOnce({
+        id: 'u-1',
+        deletedAt: new Date(),
+      });
+      betterAuth.api.requestPasswordReset.mockClear();
+
+      const disabled = await service.forgotPassword({
+        email: ' Test@Example.COM ',
+      });
+
+      expect(betterAuth.api.requestPasswordReset).not.toHaveBeenCalled();
+      expect(disabled).toBe(unknown);
+      const [lookup] = userRepository.findOne.mock.calls[1] as [
+        { where: { email: string }; withDeleted: boolean },
+      ];
+      expect(lookup.where.email).toBe('test@example.com');
+      expect(lookup.withDeleted).toBe(true);
+    });
+
+    describe('cuenta SIN activar (sin credencial): invalida los enlaces anteriores antes de emitir uno nuevo', () => {
+      it('invalida los anteriores ANTES de pedir el nuevo (no se acumulan enlaces de 7 días)', async () => {
+        const order: string[] = [];
+        managerQuery.mockResolvedValue([{ id: 'u-1' }]);
+        invalidateResetLinks.mockImplementation(() => {
+          order.push('invalidate');
+          return Promise.resolve();
+        });
+        betterAuth.api.requestPasswordReset.mockImplementation(() => {
+          order.push('request');
+          return Promise.resolve({ status: true });
+        });
+        userRepository.findOne.mockResolvedValueOnce(null);
+
+        await service.forgotPassword({ email: ' Test@Example.COM ' });
+
+        expect(order).toEqual(['invalidate', 'request']);
+        expect(invalidateResetLinks).toHaveBeenCalledWith('u-1');
+        const [sql, params] = managerQuery.mock.calls[0] as [string, unknown[]];
+        // Solo cuentas activas y SIN credencial.
+        expect(sql).toContain('"deletedAt" IS NULL');
+        expect(sql).toContain(`"providerId" = 'credential'`);
+        expect(sql).toContain('NOT EXISTS');
+        expect(params).toEqual(['test@example.com']);
+      });
+
+      it('cuenta ya activada o correo desconocido: no invalida nada (la consulta no devuelve filas)', async () => {
+        managerQuery.mockResolvedValue([]);
+        betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });
+        userRepository.findOne.mockResolvedValueOnce(null);
+
+        await service.forgotPassword(dto);
+
+        expect(invalidateResetLinks).not.toHaveBeenCalled();
+        expect(betterAuth.api.requestPasswordReset).toHaveBeenCalledTimes(1);
+      });
+
+      it('si no se pudieron invalidar, igual se pide el enlace y la respuesta es la misma (no revela nada)', async () => {
+        managerQuery.mockRejectedValue(new Error('db down'));
+        betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });
+        userRepository.findOne.mockResolvedValueOnce(null);
+
+        await expect(service.forgotPassword(dto)).resolves.toContain(
+          'Si el correo existe en nuestro sistema',
+        );
+        expect(betterAuth.api.requestPasswordReset).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it('cuenta habilitada o inexistente: se pide el restablecimiento como siempre', async () => {
+      betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });
+      userRepository.findOne.mockResolvedValueOnce({
+        id: 'u-1',
+        deletedAt: null,
+      });
+
+      await service.forgotPassword(dto);
+      userRepository.findOne.mockResolvedValueOnce(null);
+      await service.forgotPassword(dto);
+
+      expect(betterAuth.api.requestPasswordReset).toHaveBeenCalledTimes(2);
+    });
 
     it('should request the password reset through better-auth without checking the user', async () => {
       betterAuth.api.requestPasswordReset.mockResolvedValue({ status: true });
@@ -226,7 +436,11 @@ describe('AuthService', () => {
         response: { token: 'nuevo', user: { id: '1' } },
       });
 
-      const result = await service.updateCurrentUserPassword(dto, headers);
+      const result = await service.updateCurrentUserPassword(
+        dto,
+        headers,
+        'u-1',
+      );
 
       expect(betterAuth.api.changePassword).toHaveBeenCalledWith({
         body: {
@@ -249,7 +463,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(
         new BadRequestException('El Password Actual es incorrecto'),
       );
@@ -261,7 +475,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(BadRequestException);
     });
 
@@ -271,7 +485,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(/Olvidé mi contraseña/);
     });
 
@@ -281,7 +495,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(UnauthorizedException);
     });
 
@@ -289,7 +503,7 @@ describe('AuthService', () => {
       betterAuth.api.changePassword.mockRejectedValue(new Error('db down'));
 
       await expect(
-        service.updateCurrentUserPassword(dto, headers),
+        service.updateCurrentUserPassword(dto, headers, 'u-1'),
       ).rejects.toThrow(
         new InternalServerErrorException('Error al cambiar la contraseña'),
       );
@@ -302,6 +516,7 @@ describe('AuthService', () => {
         service.updateCurrentUserPassword(
           { current_password: 'misma-12345', password: 'misma-12345' },
           headers,
+          'u-1',
         ),
       ).rejects.toThrow(
         new BadRequestException(
@@ -324,6 +539,7 @@ describe('AuthService', () => {
         service.updateCurrentUserPassword(
           { current_password: 'misma-12345', password: 'misma-12345' },
           headers,
+          'u-1',
         ),
       ).rejects.toThrow(
         new BadRequestException('El Password Actual es incorrecto'),
@@ -339,7 +555,7 @@ describe('AuthService', () => {
       betterAuth.api.verifyPassword.mockResolvedValue({ status: true });
 
       await expect(
-        service.checkPassword({ password: 'secreta-123' }, headers),
+        service.checkPassword({ password: 'secreta-123' }, headers, 'u-1'),
       ).resolves.toBe('Password Correcto');
       expect(betterAuth.api.verifyPassword).toHaveBeenCalledWith({
         body: { password: 'secreta-123' },
@@ -353,7 +569,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.checkPassword({ password: 'otra-123' }, headers),
+        service.checkPassword({ password: 'otra-123' }, headers, 'u-1'),
       ).rejects.toThrow(new BadRequestException('Password Incorrecto'));
     });
 
@@ -363,7 +579,7 @@ describe('AuthService', () => {
       );
 
       await expect(
-        service.checkPassword({ password: 'secreta-123' }, headers),
+        service.checkPassword({ password: 'secreta-123' }, headers, 'u-1'),
       ).rejects.toThrow(UnauthorizedException);
     });
 
@@ -371,8 +587,104 @@ describe('AuthService', () => {
       betterAuth.api.verifyPassword.mockRejectedValue(new Error('boom'));
 
       await expect(
-        service.checkPassword({ password: 'secreta-123' }, headers),
+        service.checkPassword({ password: 'secreta-123' }, headers, 'u-1'),
       ).rejects.toThrow(InternalServerErrorException);
+    });
+  });
+
+  describe('contador compartido de contraseñas incorrectas (update-password y check-password)', () => {
+    const headers = new Headers({ cookie: 'better-auth.session_token=abc' });
+    const WRONG = { current_password: 'mal-123', password: 'nueva-12345' };
+    const WINDOW_MS = 15 * 60 * 1000;
+
+    function wrongEverywhere(): void {
+      betterAuth.api.verifyPassword.mockRejectedValue(
+        betterAuthError('BAD_REQUEST', 'INVALID_PASSWORD'),
+      );
+      betterAuth.api.changePassword.mockRejectedValue(
+        betterAuthError('BAD_REQUEST', 'INVALID_PASSWORD'),
+      );
+    }
+
+    it('5 fallos repartidos entre las DOS rutas bloquean ambas con 429 sin llegar a better-auth', async () => {
+      wrongEverywhere();
+      for (let i = 0; i < 3; i += 1) {
+        await expect(
+          service.updateCurrentUserPassword(WRONG, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      for (let i = 0; i < 2; i += 1) {
+        await expect(
+          service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      betterAuth.api.verifyPassword.mockClear();
+      betterAuth.api.changePassword.mockClear();
+
+      await expect(
+        service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+      ).rejects.toMatchObject({ status: 429 });
+      await expect(
+        service.updateCurrentUserPassword(WRONG, headers, 'u-1'),
+      ).rejects.toMatchObject({ status: 429 });
+      expect(betterAuth.api.verifyPassword).not.toHaveBeenCalled();
+      expect(betterAuth.api.changePassword).not.toHaveBeenCalled();
+    });
+
+    it('un acierto NO borra los fallos previos ni gasta cupo; con 5 fallos hasta la contraseña correcta recibe 429', async () => {
+      wrongEverywhere();
+      for (let i = 0; i < 4; i += 1) {
+        await expect(
+          service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      betterAuth.api.verifyPassword.mockResolvedValue({ status: true });
+      await expect(
+        service.checkPassword({ password: 'bien-123' }, headers, 'u-1'),
+      ).resolves.toBe('Password Correcto');
+      expect(attempts.count('u-1', 'wrong-password', WINDOW_MS)).toBe(4);
+
+      betterAuth.api.verifyPassword.mockRejectedValue(
+        betterAuthError('BAD_REQUEST', 'INVALID_PASSWORD'),
+      );
+      await expect(
+        service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      betterAuth.api.verifyPassword.mockResolvedValue({ status: true });
+      await expect(
+        service.checkPassword({ password: 'bien-123' }, headers, 'u-1'),
+      ).rejects.toMatchObject({ status: 429 });
+    });
+
+    it('un error nuestro (500) o un 401 no cuentan como fallo de la persona', async () => {
+      betterAuth.api.verifyPassword.mockRejectedValue(new Error('boom'));
+      for (let i = 0; i < 6; i += 1) {
+        await expect(
+          service.checkPassword({ password: 'x-12345' }, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(InternalServerErrorException);
+      }
+      expect(attempts.count('u-1', 'wrong-password', WINDOW_MS)).toBe(0);
+    });
+
+    it('cambiar la contraseña con éxito no deja cupo gastado', async () => {
+      betterAuth.api.changePassword.mockResolvedValue({
+        headers: new Headers(),
+        response: {},
+      });
+      await service.updateCurrentUserPassword(WRONG, headers, 'u-1');
+      expect(attempts.count('u-1', 'wrong-password', WINDOW_MS)).toBe(0);
+    });
+
+    it('el contador es por cuenta: otra cuenta no queda bloqueada', async () => {
+      wrongEverywhere();
+      for (let i = 0; i < 5; i += 1) {
+        await expect(
+          service.checkPassword({ password: 'mal-123' }, headers, 'u-1'),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+      await expect(
+        service.checkPassword({ password: 'mal-123' }, headers, 'u-2'),
+      ).rejects.toBeInstanceOf(BadRequestException);
     });
   });
 
@@ -427,6 +739,57 @@ describe('AuthService', () => {
       expect(body.metadata).not.toHaveProperty('organizationId');
       expect(body.metadata.createdBy).toBe('admin-1');
       expect(result.organizationId).toBe(orgA);
+    });
+
+    it('por defecto la key NO incluye la galería de rostros (permissions.face ausente)', async () => {
+      dataSource.query.mockResolvedValue([{ organizationId: orgA }]);
+
+      const result = await service.createServiceApiKey(requester, {
+        name: 'LPR',
+      });
+
+      expect(lastCreateCall().body.permissions).not.toHaveProperty('face');
+      expect(result.faceGallery).toBe(false);
+    });
+
+    it('un Administrador (no super-admin) que pide faceGallery: 403 y no emite ninguna key', async () => {
+      dataSource.query.mockResolvedValue([{ organizationId: orgA }]);
+
+      await expect(
+        service.createServiceApiKey(requester, {
+          name: 'LPR',
+          faceGallery: true,
+        }),
+      ).rejects.toThrow(ForbiddenException);
+      expect(betterAuth.api.createApiKey).not.toHaveBeenCalled();
+    });
+
+    it('el super-administrador puede emitir la key con face:[gallery] y la respuesta lo dice', async () => {
+      dataSource.query.mockResolvedValue([{ organizationId: orgA }]);
+
+      const result = await service.createServiceApiKey(superAdmin, {
+        name: 'LPR',
+        targetUserId: 'admin-1',
+        faceGallery: true,
+      });
+
+      expect(lastCreateCall().body.permissions).toEqual({
+        service: ['lpr'],
+        org: [orgA],
+        face: ['gallery'],
+      });
+      expect(result.faceGallery).toBe(true);
+    });
+
+    it('faceGallery: false explícito de un no super-admin es igual al default (no es 403)', async () => {
+      dataSource.query.mockResolvedValue([{ organizationId: orgA }]);
+
+      await expect(
+        service.createServiceApiKey(requester, {
+          name: 'LPR',
+          faceGallery: false,
+        }),
+      ).resolves.toMatchObject({ faceGallery: false });
     });
 
     it('emite la key SIN el límite por key del plugin (rateLimitEnabled: false)', async () => {

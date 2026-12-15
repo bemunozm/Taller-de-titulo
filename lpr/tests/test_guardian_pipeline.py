@@ -23,16 +23,24 @@ IN_ZONE = (480.0, 420.0, 520.0, 580.0)
 
 
 class FakeSubtractor:
-    """Devuelve una máscara con `motion_pixels` píxeles en blanco dentro de la zona del cuadro."""
+    """Devuelve una máscara con `motion_pixels` píxeles en blanco dentro de la zona del cuadro.
+
+    Las coordenadas y el tamaño son los de un cuadro de 1000 px de ancho, escalados al ancho
+    real del cuadro que recibe: la compuerta reduce los cuadros de más de 640 px antes de
+    pasárselo (y escala el umbral con el área), y el movimiento debe cruzarlo igual."""
 
     def __init__(self):
         self.motion_pixels = 0
+        self.seen_shapes = []
 
     def apply(self, frame):
+        self.seen_shapes.append(frame.shape[:2])
         mask = np.zeros(frame.shape[:2], dtype=np.uint8)
         if self.motion_pixels:
-            side = int(self.motion_pixels ** 0.5) + 1
-            mask[450:450 + side, 450:450 + side] = 255
+            scale = frame.shape[1] / 1000.0
+            side = max(1, int(round((int(self.motion_pixels ** 0.5) + 1) * scale)))
+            start = int(round(450 * scale))
+            mask[start:start + side, start:start + side] = 255
         return mask
 
 
@@ -275,3 +283,106 @@ def test_heartbeat_reports_and_resets_counters(guardian_module, monkeypatch, cap
     line = next(r.getMessage() for r in caplog.records if 'HEARTBEAT' in r.getMessage())
     assert 'cuda:0' in line and '25.0 ms' in line and 'captura 1.97 fps' in line
     assert (worker._reads, worker._inferences, worker._inference_ms) == (0, 0, 0.0)
+
+
+def test_request_stop_termina_el_bucle_de_captura(guardian_module, monkeypatch):
+    worker = make_worker(guardian_module, monkeypatch)
+    reads = []
+
+    class _Cap:
+        def read(self):
+            reads.append(1)
+            if len(reads) == 3:
+                worker.request_stop()
+            return True, np.zeros((48, 64, 3), dtype=np.uint8)
+
+    worker.start_capture_loop(_Cap())  # vuelve en vez de colgarse
+    assert len(reads) == 3
+
+
+def test_una_lectura_que_agota_el_timeout_reconecta_de_inmediato(guardian_module, monkeypatch):
+    """Tras reiniciar el relay la conexión queda muerta sin RST: `read()` bloquea hasta el
+    timeout. Antes hacían falta 15 timeouts seguidos (8 min con los 30 s que regían) para
+    reabrir el stream, y mientras tanto la puerta peatonal quedaba sin señal."""
+    monkeypatch.setattr(guardian_module.settings, 'LPR_STREAM_READ_TIMEOUT_MS', 40)
+    monkeypatch.setattr(guardian_module.settings, 'LPR_STREAM_MAX_READ_FAILURES', 15)
+    monkeypatch.setattr(guardian_module.settings, 'LPR_STREAM_STALE_SECONDS', 20.0)
+    real_sleep = guardian_module.time.sleep  # `time` es el módulo real: se guarda antes de anularlo
+    monkeypatch.setattr(guardian_module.time, 'sleep', lambda _s: None)
+    worker = make_worker(guardian_module, monkeypatch)
+
+    class DeadCap:
+        reads = 0
+
+        def read(self):
+            DeadCap.reads += 1
+            real_sleep(0.05)  # bloquea más que el timeout configurado
+            return False, None
+
+    class LiveCap:
+        def read(self):
+            worker.request_stop()
+            return True, np.zeros((48, 64, 3), dtype=np.uint8)
+
+    reconnects = []
+
+    def fake_reconnect(url, old):
+        reconnects.append((url, old))
+        return LiveCap()
+
+    monkeypatch.setattr(guardian_module, 'reconnect_capture', fake_reconnect)
+    dead = DeadCap()
+    worker.start_capture_loop(dead)
+    assert DeadCap.reads == 1  # un solo timeout, no quince
+    assert reconnects == [('rtsp://x', dead)]
+
+
+def test_un_fallo_rapido_de_lectura_no_reconecta(guardian_module, monkeypatch):
+    monkeypatch.setattr(guardian_module.settings, 'LPR_STREAM_READ_TIMEOUT_MS', 8000)
+    monkeypatch.setattr(guardian_module.settings, 'LPR_STREAM_MAX_READ_FAILURES', 15)
+    monkeypatch.setattr(guardian_module.settings, 'LPR_STREAM_STALE_SECONDS', 20.0)
+    monkeypatch.setattr(guardian_module.time, 'sleep', lambda _s: None)
+    worker = make_worker(guardian_module, monkeypatch)
+    reads = []
+
+    class FlakyCap:
+        def read(self):
+            reads.append(1)
+            if len(reads) <= 3:
+                return False, None  # cuadros perdidos: vuelve al instante
+            worker.request_stop()
+            return True, np.zeros((48, 64, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(guardian_module, 'reconnect_capture',
+                        lambda url, old: pytest.fail('no debe reconectar por fallos rápidos y aislados'))
+    worker.start_capture_loop(FlakyCap())
+    assert len(reads) == 4
+
+
+def test_una_lectura_lenta_que_dice_exito_tambien_reconecta(guardian_module, monkeypatch):
+    """Con la conexión muda OpenCV devuelve ret=True tras bloquearse el timeout entero (medido
+    con 4.11.0): esas lecturas no pueden contar como cuadros buenos."""
+    monkeypatch.setattr(guardian_module.settings, 'LPR_STREAM_READ_TIMEOUT_MS', 40)
+    real_sleep = guardian_module.time.sleep
+    monkeypatch.setattr(guardian_module.time, 'sleep', lambda _s: None)
+    worker = make_worker(guardian_module, monkeypatch)
+    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+
+    class MuteCap:
+        reads = 0
+
+        def read(self):
+            MuteCap.reads += 1
+            real_sleep(0.05)
+            return True, frame  # "éxito", pero tardó todo el timeout
+
+    class LiveCap:
+        def read(self):
+            worker.request_stop()
+            return True, frame
+
+    reconnects = []
+    monkeypatch.setattr(guardian_module, 'reconnect_capture', lambda url, old: reconnects.append(old) or LiveCap())
+    mute = MuteCap()
+    worker.start_capture_loop(mute)
+    assert MuteCap.reads == 1 and reconnects == [mute]
