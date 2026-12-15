@@ -22,6 +22,8 @@ import {
   SessionStatus,
 } from '../digital-concierge/entities/concierge-session.entity';
 import { HubGateway } from '../hub/hub.gateway';
+import { ConciergeEventRouter } from '../digital-concierge/virtual-access/concierge-event-router';
+import type { VisitorGateway } from '../digital-concierge/virtual-access/visitor.gateway';
 import type { AuthorizedContext } from './types/authorized-context.type';
 import type { VigiliaTool } from './types/vigilia-tool.type';
 
@@ -85,6 +87,7 @@ describe('PendingActionsService', () => {
     Pick<DigitalConciergeService, 'findSessionForTenant'>
   >;
   let hubGateway: jest.Mocked<Pick<HubGateway, 'sendVisitorResponse'>>;
+  let visitorGateway: jest.Mocked<Pick<VisitorGateway, 'sendVisitorResponse'>>;
   let idCounter: number;
 
   const baseCtx: AuthorizedContext = {
@@ -180,9 +183,12 @@ describe('PendingActionsService', () => {
       findSessionForTenant: jest.fn().mockResolvedValue(activeSession),
     };
     // Fase 4 · P4 (D7): el enrutamiento de visitor:response (solo al dueño de
-    // la sesión, sin caer al condominio) vive en HubGateway.sendVisitorResponse
-    // y se prueba en hub.gateway.spec.ts.
+    // la sesión, sin caer al condominio) lo decide el `ConciergeEventRouter`
+    // REAL sobre gateways falsos: dispositivo -> HubGateway, celular de un
+    // visitante -> VisitorGateway (salas en hub.gateway.spec.ts y
+    // visitor.gateway.spec.ts).
     hubGateway = { sendVisitorResponse: jest.fn().mockReturnValue(true) };
+    visitorGateway = { sendVisitorResponse: jest.fn().mockReturnValue(true) };
 
     service = new PendingActionsService(
       repo as unknown as Repository<PendingAction>,
@@ -190,7 +196,10 @@ describe('PendingActionsService', () => {
       notificationsService as unknown as NotificationsService,
       logsService as unknown as LogsService,
       conciergeService as unknown as DigitalConciergeService,
-      hubGateway as unknown as HubGateway,
+      new ConciergeEventRouter(
+        hubGateway as unknown as HubGateway,
+        visitorGateway as unknown as VisitorGateway,
+      ),
     );
   });
 
@@ -665,7 +674,8 @@ describe('PendingActionsService', () => {
    * `notifyVisitorLive` avisa al visitante que sigue en la llamada por el
    * MISMO canal que `DigitalConciergeService.respondToVisitor`
    * (`visitor:response:<sessionId>`). Fase 4 · P4: va por
-   * `HubGateway.sendVisitorResponse` (solo al dueño de la sesión) y todo
+   * `ConciergeEventRouter.sendVisitorResponse` (solo al dueño de la sesión:
+   * el dispositivo en `/hub` o el celular del visitante en `/visitor`) y todo
    * payload lleva `approved` y `entryRegistered`; `entryRegistered` es `true`
    * solo si la tool realmente abrió el acceso.
    */
@@ -689,6 +699,7 @@ describe('PendingActionsService', () => {
 
       const [target, payload] = lastVisitorResponse();
       expect(target).toBe(activeSession);
+      expect(visitorGateway.sendVisitorResponse).not.toHaveBeenCalled();
       expect(payload).toEqual(
         expect.objectContaining({
           approved: true,
@@ -764,6 +775,41 @@ describe('PendingActionsService', () => {
           outcome: 'rejected',
         }),
       );
+    });
+
+    it('sesión de un visitante (kiosco virtual): la respuesta va a la sala de su celular en /visitor, nunca al hub', async () => {
+      const visitorSession = {
+        ...activeSession,
+        hubId: 'virtual-hub-1',
+        visitorId: 'visitor-7',
+      } as ConciergeSession;
+      conciergeService.findSessionForTenant.mockResolvedValue(visitorSession);
+      const tool = makeTool();
+      const action = await service.create(tool, baseCtx, { x: 'a' });
+
+      await service.reject(
+        action.id,
+        { tenantId: 'condo-A', isSuperAdmin: false },
+        'user-1',
+      );
+
+      expect(visitorGateway.sendVisitorResponse).toHaveBeenCalledTimes(1);
+      expect(visitorGateway.sendVisitorResponse).toHaveBeenCalledWith(
+        {
+          kind: 'visitor',
+          hubId: 'virtual-hub-1',
+          visitorId: 'visitor-7',
+          organizationId: 'condo-A',
+        },
+        'session-1',
+        expect.objectContaining({
+          approved: false,
+          entryRegistered: false,
+          outcome: 'rejected',
+          pendingActionId: action.id,
+        }),
+      );
+      expect(hubGateway.sendVisitorResponse).not.toHaveBeenCalled();
     });
 
     it('acciones sin sessionId (canal de texto): approve()/reject() no emiten nada', async () => {

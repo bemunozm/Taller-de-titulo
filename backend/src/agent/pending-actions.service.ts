@@ -12,7 +12,7 @@ import {
   SessionStatus,
 } from '../digital-concierge/entities/concierge-session.entity';
 import { DigitalConciergeService } from '../digital-concierge/services/digital-concierge.service';
-import { HubGateway } from '../hub/hub.gateway';
+import { ConciergeEventRouter } from '../digital-concierge/virtual-access/concierge-event-router';
 import { LogsService } from '../logs/logs.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
@@ -119,11 +119,10 @@ export class PendingActionsService {
     // escritura ya usan este mismo servicio, ver finalizar-llamada.tool.ts) y
     // `DigitalConciergeModule` ya exporta `DigitalConciergeService`.
     private readonly conciergeService: DigitalConciergeService,
-    // Aviso en vivo al visitante (ver `notifyVisitorLive` más abajo): MISMO
-    // gateway que ya inyecta `AbrirAccesoTool` (`HubModule` ya exportado y
-    // disponible en `AgentModule`, ver agent.module.ts) — ningún cambio de
-    // wiring de módulos necesario.
-    private readonly hubGateway: HubGateway,
+    // Aviso en vivo al visitante (ver `notifyVisitorLive` más abajo): el mismo
+    // router que usa `DigitalConciergeService.respondToVisitor`, exportado por
+    // `VirtualAccessModule` (ya importado en `AgentModule`).
+    private readonly eventRouter: ConciergeEventRouter,
   ) {}
 
   /**
@@ -659,8 +658,10 @@ export class PendingActionsService {
    *
    * Reusa EXACTAMENTE el mismo canal/patrón que
    * `DigitalConciergeService.respondToVisitor` (`visitor:response:<sessionId>`,
-   * ver su docstring): `HubGateway.sendVisitorResponse` lo entrega SOLO al
-   * dispositivo dueño de la sesión, sin caer al condominio (Fase 4 · P4, D7).
+   * ver su docstring): `ConciergeEventRouter.sendVisitorResponse` lo entrega
+   * SOLO al dueño de la sesión, sin caer al condominio (Fase 4 · P4, D7): el
+   * dispositivo (`/hub`) o, si la sesión es de un visitante del kiosco
+   * virtual, la sala de su celular (`/visitor`).
    * NO se agrega un canal nuevo: es el
    * MISMO evento que ya escucha el cliente de voz
    * (`vigilia-hub/src/services/websocket-client.service.ts`), así que Sofía
@@ -698,7 +699,7 @@ export class PendingActionsService {
       // la orden), así el hub/kiosko nunca dice "pase" sin apertura.
       const approved = outcome === 'approved';
       const entryRegistered = approved && accessOpened;
-      this.hubGateway.sendVisitorResponse(session, {
+      this.eventRouter.sendVisitorResponse(session, {
         approved,
         entryRegistered,
         pendingActionId: action.id,
