@@ -8,11 +8,18 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Equal, IsNull, Or, Repository } from 'typeorm';
+import { Equal, IsNull, MoreThanOrEqual, Not, Or, Repository } from 'typeorm';
 import {
   ConciergeSession,
+  type ConciergeSessionSource,
   SessionStatus,
+  VIRTUAL_KIOSK_SESSION_SOURCE,
 } from '../entities/concierge-session.entity';
+import { ConciergeEventRouter } from '../virtual-access/concierge-event-router';
+import {
+  VIRTUAL_CALL_HOUSE_WINDOW_MS,
+  VIRTUAL_CALL_MAX_PER_HOUSE,
+} from '../virtual-access/virtual-call-limits';
 import { RealtimeVoiceTokenService } from './realtime-voice-token.service';
 import { UsersService } from '../../users/users.service';
 import { FamiliesService } from '../../families/families.service';
@@ -80,9 +87,26 @@ import { findUnitIdentifierOfUsers } from '../../units/unit-identifier.lookup';
  */
 export interface ConciergeSessionOrigin {
   hubId: string | null;
-  source: 'web' | 'hub';
+  source: ConciergeSessionSource;
   organizationId: string | null;
+  /** Virtual kiosk: visitor session (phone) that owns the session. */
+  visitorId?: string | null;
+  /** Virtual kiosk: family (house) the call is pinned to, when already resolved. */
+  targetFamilyId?: string | null;
+  /** Virtual kiosk, ambiguous house number: the families the call may later be pinned to. */
+  targetFamilyCandidates?: string[] | null;
+  /** Virtual kiosk: canonical code of that house (`Unit.identifier`). */
+  destinationHouse?: string | null;
 }
+
+/** Title of the resident notice when the call comes from the printed QR (virtual kiosk). */
+export const VIRTUAL_INTERCOM_CALL_TITLE = 'Llamada desde el QR del acceso';
+/** Appended to that notice: the printed QR does not prove presence. */
+export const VIRTUAL_INTERCOM_CALL_DISCLAIMER =
+  'Esto no confirma que la persona esté en la entrada.';
+/** Tool answer when a virtual call may not notify that house (pinned to another one, or over its cap). */
+export const VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE =
+  'No fue posible llamar a esa casa en este momento. Dile al visitante que pida ayuda en portería y finaliza la llamada.';
 
 /**
  * Datos parciales del visitante que `guardar_datos_visitante` (Fase 1,
@@ -206,6 +230,11 @@ export interface ConciergeRequestDetail {
   plate: string | null;
   /** Unidad (casa) a la que se llamó; `null` si no se sabe. */
   unitIdentifier: string | null;
+  /**
+   * Only present when the call came from the printed QR (a visitor's phone):
+   * it does NOT prove that the person is at the entrance.
+   */
+  channel?: typeof VIRTUAL_KIOSK_SESSION_SOURCE;
   requestedAt: string;
   /** Cuándo vence la solicitud (el mismo instante que el aviso). */
   expiresAt: string;
@@ -297,6 +326,8 @@ export class DigitalConciergeService {
     configService: ConfigService,
     /** Singleton: el estado compartido entre requests vive acá, no en esta instancia. */
     private readonly decisionBus: ResidentDecisionBus,
+    /** Singleton: delivers session events to their owner (device or visitor's phone). */
+    private readonly eventRouter: ConciergeEventRouter,
   ) {
     this.requestValidityMs =
       parseVisitConciergeValidityHours(
@@ -375,6 +406,12 @@ export class DigitalConciergeService {
       hubId: origin.hubId,
       source: origin.source,
       organizationId: origin.organizationId,
+      visitorId: origin.visitorId ?? null,
+      targetFamilyId: origin.targetFamilyId ?? null,
+      targetFamilyCandidates: origin.targetFamilyCandidates ?? null,
+      ...(origin.destinationHouse
+        ? { destinationHouse: origin.destinationHouse }
+        : {}),
     });
 
     await this.sessionRepository.save(session);
@@ -973,6 +1010,9 @@ export class DigitalConciergeService {
       visitorName: request.visitorName || 'Visitante',
       plate: request.requestedPlate ?? null,
       unitIdentifier,
+      ...(session.source === VIRTUAL_KIOSK_SESSION_SOURCE
+        ? { channel: VIRTUAL_KIOSK_SESSION_SOURCE }
+        : {}),
       requestedAt: request.createdAt.toISOString(),
       expiresAt: expiresAt.toISOString(),
       serverNow: now.toISOString(),
@@ -1017,11 +1057,139 @@ export class DigitalConciergeService {
     session: ConciergeSession,
     device: DeviceConciergeActor,
   ): boolean {
-    return (
-      session.hubId !== null &&
-      session.hubId === device.hubId &&
-      session.organizationId === device.organizationId
+    if (
+      session.hubId === null ||
+      session.hubId !== device.hubId ||
+      session.organizationId !== device.organizationId
+    ) {
+      return false;
+    }
+    // Virtual kiosk: every phone shares the `hubId`, so the owner is the
+    // visitor session. A visitor never operates a device session, a device
+    // never a visitor session, and a visitor never another visitor's.
+    const sessionVisitorId = session.visitorId ?? null;
+    const actorVisitorId = device.visitorId ?? null;
+    if (session.source === VIRTUAL_KIOSK_SESSION_SOURCE && !sessionVisitorId) {
+      return false;
+    }
+    return sessionVisitorId === actorVisitorId;
+  }
+
+  /**
+   * Calls a condominium received through the virtual kiosk since `since`.
+   * Only calls whose voice was ESTABLISHED (`voiceEstablishedAt`): a request
+   * that failed before reaching the provider (bad offer, upstream error,
+   * client gone) must not use up the cap of the whole condominium. Counted in
+   * the database so the daily cap survives restarts.
+   */
+  async countVirtualCallsSince(
+    organizationId: string,
+    since: Date,
+  ): Promise<number> {
+    return this.sessionRepository.count({
+      where: {
+        organizationId,
+        source: VIRTUAL_KIOSK_SESSION_SOURCE,
+        voiceEstablishedAt: Not(IsNull()),
+        createdAt: MoreThanOrEqual(since),
+      },
+    });
+  }
+
+  /**
+   * Marks the voice of a call as established (see `voiceEstablishedAt`): from
+   * here on it counts for the virtual kiosk caps.
+   */
+  async markVoiceEstablished(sessionId: string): Promise<void> {
+    await this.sessionRepository.update(
+      { sessionId },
+      { voiceEstablishedAt: new Date() },
     );
+  }
+
+  /**
+   * ESTABLISHED virtual kiosk calls pinned to one house (family) since
+   * `since`, optionally leaving out one session (the call that is asking).
+   */
+  async countVirtualCallsToFamilySince(
+    organizationId: string,
+    familyId: string,
+    since: Date,
+    excludeSessionId?: string,
+  ): Promise<number> {
+    return this.sessionRepository.count({
+      where: {
+        organizationId,
+        source: VIRTUAL_KIOSK_SESSION_SOURCE,
+        targetFamilyId: familyId,
+        voiceEstablishedAt: Not(IsNull()),
+        createdAt: MoreThanOrEqual(since),
+        ...(excludeSessionId ? { sessionId: Not(excludeSessionId) } : {}),
+      },
+    });
+  }
+
+  /**
+   * Virtual kiosk only: may this call notify these residents? They must all
+   * belong to ONE family, and it must be the house the call is pinned to. A
+   * call created for an ambiguous house number is pinned here, on its first
+   * notice, to one of the houses that matched that number
+   * (`targetFamilyCandidates`) and after checking the per-house cap. This is what keeps a caller from
+   * reaching another house by talking the agent into it, whatever the model
+   * does.
+   *
+   * @returns `true` if the notice must NOT go out.
+   */
+  private async isVirtualHouseBlocked(
+    session: ConciergeSession,
+    residents: readonly User[],
+    organizationId: string,
+  ): Promise<boolean> {
+    const familyIds = new Set(
+      residents.map((resident) => resident.family?.id ?? null),
+    );
+    const [familyId] = [...familyIds];
+    if (familyIds.size !== 1 || !familyId) {
+      this.logger.warn(
+        `Sesión ${session.sessionId}: aviso por la vía virtual a residentes de más de una casa; no se envía`,
+      );
+      return true;
+    }
+    if (session.targetFamilyId) {
+      if (session.targetFamilyId !== familyId) {
+        this.logger.warn(
+          `Sesión ${session.sessionId}: aviso por la vía virtual a una casa distinta de la marcada; no se envía`,
+        );
+        return true;
+      }
+      return false;
+    }
+    // Created with an ambiguous house number: only one of the houses that
+    // matched that number, never any other house of the condominium.
+    if (!(session.targetFamilyCandidates ?? []).includes(familyId)) {
+      this.logger.warn(
+        `Sesión ${session.sessionId}: aviso por la vía virtual a una casa que no estaba entre las candidatas del número marcado; no se envía`,
+      );
+      return true;
+    }
+    const calls = await this.countVirtualCallsToFamilySince(
+      organizationId,
+      familyId,
+      new Date(Date.now() - VIRTUAL_CALL_HOUSE_WINDOW_MS),
+      session.sessionId,
+    );
+    if (calls >= VIRTUAL_CALL_MAX_PER_HOUSE) {
+      this.logger.warn(
+        `Sesión ${session.sessionId}: tope de llamadas a la casa por la vía virtual alcanzado; no se envía el aviso`,
+      );
+      return true;
+    }
+    session.targetFamilyId = familyId;
+    await this.sessionRepository.update(
+      { id: session.id },
+      { targetFamilyId: familyId },
+    );
+    return false;
   }
 
   /**
@@ -1107,7 +1275,7 @@ export class DigitalConciergeService {
   ): void {
     let delivered = false;
     try {
-      delivered = this.hubGateway.sendVisitorResponse(session, {
+      delivered = this.eventRouter.sendVisitorResponse(session, {
         approved,
         entryRegistered,
         residentResponse: session.residentResponse,
@@ -1644,6 +1812,21 @@ export class DigitalConciergeService {
         );
       }
 
+      // Virtual kiosk: only the house this call is pinned to (and under its cap).
+      if (
+        session.source === VIRTUAL_KIOSK_SESSION_SOURCE &&
+        (await this.isVirtualHouseBlocked(
+          session,
+          validResidents,
+          organizationId,
+        ))
+      ) {
+        return {
+          notificado: false,
+          mensaje: VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE,
+        };
+      }
+
       // Guardar residentes notificados en la sesión
       session.residentsNotified = validResidents.map((r) => ({
         id: r.id,
@@ -1720,6 +1903,7 @@ export class DigitalConciergeService {
         validResidents.map((resident) => resident.id),
         session.sessionId,
         visit,
+        session.source,
       );
 
       this.logger.log(
@@ -1784,20 +1968,28 @@ export class DigitalConciergeService {
     residentIds: readonly string[],
     sessionId: string,
     request: Visit,
+    source?: ConciergeSessionSource,
   ): Promise<number> {
     const visitorName = request.visitorName || 'Visitante';
     const plate = request.requestedPlate
       ? maskPlate(request.requestedPlate)
       : null;
+    // Printed QR (visitor's phone): the resident must know the call does not
+    // prove that the person is at the entrance.
+    const virtual = source === VIRTUAL_KIOSK_SESSION_SOURCE;
+    const plateNote = plate ? ` (patente ${plate})` : '';
     const created = await this.notificationsService.notify({
       eventKey: 'intercom.call',
       recipients: { organizationId, userIds: residentIds },
-      title: 'Visitante en portería',
-      message: `${visitorName} está esperando en la entrada${plate ? ` (patente ${plate})` : ''}.`,
+      title: virtual ? VIRTUAL_INTERCOM_CALL_TITLE : 'Visitante en portería',
+      message: virtual
+        ? `${visitorName} llama desde el QR del acceso${plateNote}. ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}`
+        : `${visitorName} está esperando en la entrada${plateNote}.`,
       data: {
         sessionId,
         visitId: request.id,
         visitor: { name: visitorName, ...(plate ? { plate } : {}) },
+        ...(virtual ? { channel: VIRTUAL_KIOSK_SESSION_SOURCE } : {}),
       },
       routeParams: { sessionId },
       response: {
@@ -1866,6 +2058,7 @@ export class DigitalConciergeService {
         session.residentsNotified.map((resident) => resident.id),
         session.sessionId,
         request,
+        session.source,
       );
       if (created === 0) {
         return { reenviado: false, mensaje: RESEND_COOLDOWN_MESSAGE };

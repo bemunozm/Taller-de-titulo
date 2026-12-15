@@ -6,6 +6,8 @@ import type { CorsOptions } from '@nestjs/common/interfaces/external/cors-option
  *
  * - Sin `Authorization`: el JWT Bearer legacy se retiró en P2 y el frontend
  *   autentica con la cookie de sesión de better-auth (`credentials: true`).
+ * - `X-Visitor-Token` (kiosco virtual): la sesión del celular del visitante
+ *   para `POST /concierge/qr/redeem`; sin esto el preflight cruzado falla.
  * - `X-Hub-Id`/`X-Hub-Secret` (Fase 4 · P4, D6): el kiosko web manda su
  *   credencial de dispositivo desde el navegador. `x-api-key` no va: el LPR
  *   llama servidor a servidor, sin CORS.
@@ -27,6 +29,7 @@ export function buildHttpCorsOptions(origin: string): CorsOptions {
       'Origin',
       'X-Hub-Id',
       'X-Hub-Secret',
+      'X-Visitor-Token',
       'Idempotency-Key',
     ],
     exposedHeaders: ['Content-Disposition'],

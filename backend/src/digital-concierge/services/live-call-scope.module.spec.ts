@@ -22,6 +22,8 @@ import {
 import { LiveVoiceConfig } from '../live-voice.config';
 import { DigitalConciergeService } from './digital-concierge.service';
 import { LiveCallRegistry } from './live-call.registry';
+import { ConciergeEventRouter } from '../virtual-access/concierge-event-router';
+import { VisitorGateway } from '../virtual-access/visitor.gateway';
 import { LiveSessionCloser } from './live-session-closer';
 import { LiveSidebandService } from './live-sideband.service';
 import { RealtimeVoiceTokenService } from './realtime-voice-token.service';
@@ -183,6 +185,11 @@ describe('LiveCallRegistry / ResidentDecisionBus con providers request-scoped en
             }),
           },
         },
+        {
+          provide: VisitorGateway,
+          useValue: { onHubRevoked: jest.fn(() => jest.fn()) },
+        },
+        ConciergeEventRouter,
         { provide: DoorOpenAuditor, useValue: {} },
         { provide: SmsService, useValue: {} },
         { provide: QRCodeService, useValue: {} },

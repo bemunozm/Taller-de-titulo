@@ -20,6 +20,7 @@ import type {
 import { KioskQrService, type KioskRedeemer } from './kiosk-qr.service';
 import { KioskTypedCodeLimiter } from './kiosk-typed-code-limiter';
 import { anyString } from '../../test-utils/matchers';
+import { VirtualKioskLimiter } from '../virtual-access/virtual-kiosk-limiter';
 
 describe('KioskQrService', () => {
   const ORG = '11111111-1111-4111-8111-111111111111';
@@ -98,6 +99,7 @@ describe('KioskQrService', () => {
       notificationsService as unknown as NotificationsService,
       auditService as unknown as AuditService,
       limiter,
+      new VirtualKioskLimiter(),
     );
   });
 

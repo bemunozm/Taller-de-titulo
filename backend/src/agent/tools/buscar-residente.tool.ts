@@ -84,7 +84,12 @@ export class BuscarResidenteTool
    * Fase 4 · P4.B (D8): conversación con el visitante, disponible en todos
    * los canales con identidad (citófono físico, kiosko web y humano).
    */
-  readonly allowedChannels = ['physical-hub', 'web-kiosk', 'human'] as const;
+  readonly allowedChannels = [
+    'physical-hub',
+    'web-kiosk',
+    'virtual-kiosk',
+    'human',
+  ] as const;
 
   constructor(private readonly familiesService: FamiliesService) {}
 

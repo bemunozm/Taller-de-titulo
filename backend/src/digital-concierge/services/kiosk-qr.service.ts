@@ -25,6 +25,10 @@ import { QR_VALID } from '../../visits/visit-state-machine';
 import { isShortCode, normalizeShortCode } from '../../visits/visit-short-code';
 import { VisitsService } from '../../visits/visits.service';
 import {
+  VirtualKioskLimiter,
+  type VirtualRedeemThrottle,
+} from '../virtual-access/virtual-kiosk-limiter';
+import {
   KIOSK_TYPED_MAX_FAILURES,
   KioskTypedCodeLimiter,
 } from './kiosk-typed-code-limiter';
@@ -34,10 +38,21 @@ import type {
   RedeemQrResponse,
 } from '../dto/redeem-qr.dto';
 
-/** Hub (kiosko) que canjea: ya autenticado y validado como `web-kiosk`. */
+/**
+ * Quien canjea: un hub (kiosko) ya autenticado y validado como `web-kiosk`, o,
+ * con `virtual`, el celular de un visitante (hub `virtual-kiosk` + sesión de
+ * visitante). Los celulares comparten el `hubId` del condominio, por eso los
+ * límites de la vía virtual cuentan por IP y por condominio, no por hub.
+ */
 export interface KioskRedeemer {
   hubId: string;
   organizationId: string;
+  virtual?: {
+    /** Identifica la sesión de ESTE celular (para la fase de voz: una llamada activa por celular). */
+    visitorId: string;
+    /** IP del cliente (`req.ip`, respeta `TRUST_PROXY`). */
+    clientIp: string | undefined;
+  };
 }
 
 const DOOR_NOT_ORDERED_TITLE = 'Visita con QR sin apertura automática';
@@ -46,6 +61,17 @@ const DOOR_NOT_ORDERED_MESSAGE =
 
 const TYPED_PAUSE_TITLE = 'Códigos fallidos en el kiosco';
 const TYPED_PAUSE_MESSAGE = `Alguien probó ${KIOSK_TYPED_MAX_FAILURES} códigos de visita inválidos seguidos en el kiosco. Se pausó el ingreso por código escrito por un minuto (el código QR sigue funcionando). Revisa el kiosco.`;
+
+const VIRTUAL_FAILURES_TITLE = 'Códigos fallidos en el acceso virtual';
+const VIRTUAL_FAILURES_MESSAGE =
+  'Se registraron muchos códigos de visita inválidos desde celulares en el acceso virtual (QR impreso) en los últimos minutos. Los celulares que fallan varias veces seguidas quedan en pausa por un minuto; los demás siguen pudiendo ingresar su código. Si no lo esperabas, revisa el acceso y considera rotar el QR.';
+
+const VIRTUAL_FUSE_TITLE = 'Ingreso por código limitado en el acceso virtual';
+const VIRTUAL_FUSE_MESSAGE =
+  'Hubo tantos códigos de visita inválidos desde celulares en el acceso virtual (QR impreso) que el ingreso por código quedó limitado por momentos: algunos visitantes pueden recibir "demasiados intentos" durante un minuto. El kiosco y el citófono no cambian. Si no lo esperabas, revisa el acceso y considera rotar el QR.';
+
+/** Pausa que se informa cuando el fusible por condominio rechaza un canje. */
+const VIRTUAL_FUSE_RETRY_SECONDS = 60;
 
 /** Contexto de un canje: el `source` es solo informativo (lo declara el cliente). */
 interface RedeemAttempt {
@@ -84,13 +110,15 @@ export class KioskQrService {
     private readonly notificationsService: NotificationsService,
     private readonly auditService: AuditService,
     private readonly typedCodeLimiter: KioskTypedCodeLimiter,
+    private readonly virtualLimiter: VirtualKioskLimiter,
   ) {}
 
   /**
    * Canjea un código. La pausa por fallos seguidos (ver `KioskTypedCodeLimiter`)
    * la decide el SERVIDOR por la FORMA del valor: si, normalizado, parece un
    * código corto (8 símbolos), cuenta y respeta la pausa sin importar `source`
-   * (el cliente lo controla). Un QR real de 32 caracteres nunca se pausa. Con
+   * (el cliente lo controla). En el kiosko físico un QR real de 32 caracteres
+   * nunca se pausa; por la vía virtual la pausa por IP cuenta cualquier forma. Con
    * forma de código corto el rechazo es siempre `invalid` (salvo
    * `already_inside` y `too_many_attempts`); el motivo real queda en la auditoría.
    */
@@ -101,6 +129,9 @@ export class KioskQrService {
   ): Promise<RedeemQrResponse> {
     const shortShape = isShortCode(normalizeShortCode(qrCode));
     const attempt: RedeemAttempt = { source, concealReason: shortShape };
+    if (kiosk.virtual) {
+      return this.redeemVirtual(kiosk, kiosk.virtual, qrCode, attempt);
+    }
     if (!shortShape) {
       return this.attemptRedeem(kiosk, qrCode, attempt);
     }
@@ -147,6 +178,121 @@ export class KioskQrService {
     };
   }
 
+  /**
+   * Canje desde el celular de un visitante (kiosco virtual). Misma cadena que
+   * el kiosko (`attemptRedeem`) con límites propios (`VirtualKioskLimiter`),
+   * en este orden:
+   *  1. Pausa por `hubId + IP` (5 fallos seguidos -> 60 s), para cualquier
+   *     forma de código (corto o `qrCode` largo); nunca pausa a otras IP y una
+   *     IP en pausa no consume el fusible.
+   *  2. Fusible por condominio: cuenta solo canjes FALLIDOS; saturado, deja
+   *     pasar a las IP sin fallos hasta una reserva por minuto.
+   *  3. Un fallo cuenta para la alerta a portería POR CONDOMINIO (una por
+   *     ventana).
+   * Los rechazos de la pausa y del fusible no se auditan uno a uno: una fila
+   * por ventana, condominio y tipo. Acepta código corto o `qrCode` (misma
+   * credencial); las respuestas son las mismas genéricas de siempre (sin
+   * oráculo).
+   */
+  private async redeemVirtual(
+    kiosk: KioskRedeemer,
+    visitor: NonNullable<KioskRedeemer['virtual']>,
+    qrCode: string,
+    attempt: RedeemAttempt,
+  ): Promise<RedeemQrResponse> {
+    const { hubId, organizationId } = kiosk;
+
+    const remaining = this.virtualLimiter.typedRetryAfterSeconds(
+      hubId,
+      visitor.clientIp,
+    );
+    if (remaining > 0) {
+      await this.noteVirtualThrottle(kiosk, 'pause', attempt);
+      return {
+        status: 'denied',
+        reason: 'too_many_attempts',
+        retryAfterSeconds: remaining,
+      };
+    }
+
+    if (!this.virtualLimiter.allowRedeem(organizationId, visitor.clientIp)) {
+      await this.noteVirtualThrottle(kiosk, 'fuse', attempt);
+      return {
+        status: 'denied',
+        reason: 'too_many_attempts',
+        retryAfterSeconds: VIRTUAL_FUSE_RETRY_SECONDS,
+      };
+    }
+
+    const result = await this.attemptRedeem(kiosk, qrCode, attempt);
+    if (result.status === 'granted') {
+      this.virtualLimiter.recordTypedSuccess(hubId, visitor.clientIp);
+      return result;
+    }
+
+    // `already_inside` es un reintento legítimo del mismo visitante, no un código inválido.
+    if (result.reason === 'already_inside') {
+      return result;
+    }
+
+    this.virtualLimiter.recordRedeemFailure(organizationId, visitor.clientIp);
+    const { retryAfterSeconds } = this.virtualLimiter.recordTypedFailure(
+      hubId,
+      visitor.clientIp,
+    );
+    if (this.virtualLimiter.recordFailureAndShouldAlert(organizationId)) {
+      this.logger.warn(
+        `Condominio ${organizationId}: umbral de códigos fallidos por la vía virtual superado; se avisa a portería`,
+      );
+      await this.alertGateStaff(kiosk, 'kiosk.codes-blocked', {
+        title: VIRTUAL_FAILURES_TITLE,
+        message: VIRTUAL_FAILURES_MESSAGE,
+        data: { hubId },
+      });
+    }
+    if (retryAfterSeconds > 0) {
+      return {
+        status: 'denied',
+        reason: 'too_many_attempts',
+        retryAfterSeconds,
+      };
+    }
+    return result;
+  }
+
+  /**
+   * A virtual redeem refused by the pause or by the fuse, without looking at
+   * the code. At most ONE log line and ONE audit row per window, condominium
+   * and kind (plus one alert to the gate staff when it is the fuse): the audit
+   * table must not grow on demand from the internet.
+   */
+  private async noteVirtualThrottle(
+    kiosk: KioskRedeemer,
+    kind: VirtualRedeemThrottle,
+    attempt: RedeemAttempt,
+  ): Promise<void> {
+    if (!this.virtualLimiter.claimThrottleNotice(kiosk.organizationId, kind)) {
+      return;
+    }
+    this.logger.warn(
+      `Canje virtual del condominio ${kiosk.organizationId}: rechazos por ${kind === 'fuse' ? 'fusible por minuto' : 'pausa por IP'} (un registro por ventana)`,
+    );
+    await this.audit(
+      kiosk,
+      undefined,
+      'denied',
+      attempt.source,
+      'too_many_attempts',
+    );
+    if (kind === 'fuse') {
+      await this.alertGateStaff(kiosk, 'kiosk.codes-blocked', {
+        title: VIRTUAL_FUSE_TITLE,
+        message: VIRTUAL_FUSE_MESSAGE,
+        data: { hubId: kiosk.hubId },
+      });
+    }
+  }
+
   private async attemptRedeem(
     kiosk: KioskRedeemer,
     qrCode: string,
@@ -186,7 +332,10 @@ export class KioskQrService {
       await this.visitsService.checkIn(
         visit.id,
         { organizationId },
-        { channel: 'kiosk', onlyFromStatus: VisitStatus.PENDING },
+        {
+          channel: kiosk.virtual ? 'virtual-kiosk' : 'kiosk',
+          onlyFromStatus: VisitStatus.PENDING,
+        },
       );
     } catch (error) {
       if (error instanceof VisitEntryAlreadyRegisteredException) {
@@ -360,8 +509,14 @@ export class KioskQrService {
         organizationId: kiosk.organizationId,
         entityId: visitId,
         entityType: visitId ? 'Visit' : undefined,
+        // Con la vía virtual, quién (sesión del celular) y desde dónde (IP; la
+        // bitácora la enmascara para quien no es super administrador).
+        ...(kiosk.virtual?.clientIp
+          ? { metadata: { ip: kiosk.virtual.clientIp } }
+          : {}),
         newValue: {
-          source: 'kiosk',
+          source: kiosk.virtual ? 'virtual-kiosk' : 'kiosk',
+          ...(kiosk.virtual ? { visitorId: kiosk.virtual.visitorId } : {}),
           hubId: kiosk.hubId,
           // Informativo: lo declara el cliente, no decide ninguna regla.
           redeemSource: source,
@@ -371,7 +526,7 @@ export class KioskQrService {
           // Une esta fila con el `hub:door_open` que recibió el módulo.
           commandId,
         },
-        description: `Canje de QR en kiosko: ${result}`,
+        description: `Canje de QR en ${kiosk.virtual ? 'kiosco virtual' : 'kiosko'}: ${result}`,
       });
     } catch (error) {
       this.logger.warn(

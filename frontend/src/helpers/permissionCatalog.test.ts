@@ -15,7 +15,7 @@ import {
 } from './permissionCatalog'
 
 /**
- * Los 86 permisos que siembra el backend (`default-permissions.constant.ts`). Si el backend agrega uno,
+ * Los 87 permisos que siembra el backend (`default-permissions.constant.ts`). Si el backend agrega uno,
  * este test no falla por él (cae en "Técnico"); si el catálogo pierde uno de esta lista, sí.
  */
 const BACKEND_PERMISSION_NAMES = [
@@ -89,6 +89,7 @@ const BACKEND_PERMISSION_NAMES = [
   'notifications.delete',
   'digital-concierge.access',
   'digital-concierge.manage',
+  'digital-concierge.virtual-access',
   'tokens.create',
   'tokens.read',
   'tokens.update',
@@ -115,9 +116,9 @@ function permission(name: string, description = ''): Permission {
 const ALL = BACKEND_PERMISSION_NAMES.map((name) => permission(name, 'Descripción del servidor'))
 
 describe('permissionCatalog: cobertura de los permisos del backend', () => {
-  it('la lista del backend tiene 86 permisos distintos', () => {
-    expect(BACKEND_PERMISSION_NAMES).toHaveLength(86)
-    expect(new Set(BACKEND_PERMISSION_NAMES).size).toBe(86)
+  it('la lista del backend tiene 87 permisos distintos', () => {
+    expect(BACKEND_PERMISSION_NAMES).toHaveLength(87)
+    expect(new Set(BACKEND_PERMISSION_NAMES).size).toBe(87)
   })
 
   it('todos los permisos conocidos tienen una frase propia y un área', () => {
@@ -142,7 +143,7 @@ describe('permissionCatalog: cobertura de los permisos del backend', () => {
     }
   })
 
-  it('reparte los 86 sin perder ninguno en las ocho áreas del diseño', () => {
+  it('reparte los 87 sin perder ninguno en las ocho áreas del diseño', () => {
     const groups = groupPermissions(ALL)
     expect(groups.map((group) => group.area.label)).toEqual([
       'Portón y accesos',
@@ -154,9 +155,9 @@ describe('permissionCatalog: cobertura de los permisos del backend', () => {
       'Administración',
       'Técnico',
     ])
-    expect(groups.flatMap((group) => group.items)).toHaveLength(86)
+    expect(groups.flatMap((group) => group.items)).toHaveLength(87)
     expect(Object.fromEntries(groups.map((group) => [group.area.id, group.items.length]))).toEqual({
-      gate: 11,
+      gate: 12,
       visits: 9,
       vehicles: 4,
       cameras: 9,
@@ -196,8 +197,8 @@ describe('permissionCatalog: permisos de plataforma', () => {
   it('se ofrecen todos, o sin los de plataforma para armar un rol personalizado', () => {
     const count = (offerableOnly: boolean) =>
       groupPermissions(ALL, { offerableOnly }).reduce((total, group) => total + group.items.length, 0)
-    expect(count(false)).toBe(86)
-    expect(count(true)).toBe(84)
+    expect(count(false)).toBe(87)
+    expect(count(true)).toBe(85)
   })
 
   it('offerablePermissionIds descarta platform.*', () => {
@@ -258,7 +259,7 @@ describe('permissionCatalog: cobertura por área y búsqueda', () => {
     const held = new Set(['id-visits.read', 'id-visits.create', 'id-access.manual-open'])
     const coverage = areaCoverage(groups, held)
     expect(coverage.find((area) => area.areaId === 'visits')).toEqual({ areaId: 'visits', held: 2, total: 9 })
-    expect(coverage.find((area) => area.areaId === 'gate')).toEqual({ areaId: 'gate', held: 1, total: 11 })
+    expect(coverage.find((area) => area.areaId === 'gate')).toEqual({ areaId: 'gate', held: 1, total: 12 })
     expect(coverage.find((area) => area.areaId === 'cameras')).toEqual({ areaId: 'cameras', held: 0, total: 9 })
     expect(coverage).toHaveLength(PERMISSION_AREAS.length)
   })

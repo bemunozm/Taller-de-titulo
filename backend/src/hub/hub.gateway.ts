@@ -490,6 +490,17 @@ export class HubGateway
       return;
     }
 
+    // Defensa en profundidad: el kiosco virtual no es un dispositivo y el
+    // middleware ya lo rechaza (`verifyHubCredentials`); si aun así llegara
+    // acá, no se registra ni puede recibir órdenes.
+    if (identity.type === HubType.VIRTUAL_KIOSK) {
+      this.logger.warn(
+        `Socket ${client.id} con identidad de kiosco virtual en /hub: se desconecta`,
+      );
+      client.disconnect(true);
+      return;
+    }
+
     if (this.revocationCount(identity.hubId) !== client.data.authRevocation) {
       this.logger.warn(
         `Hub ${identity.hubId} revocado antes de registrar el socket ${client.id}: se desconecta`,

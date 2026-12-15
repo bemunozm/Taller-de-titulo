@@ -7,10 +7,17 @@ import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, UpdateDateCol
  * `web-kiosk` modela el totem web de `/digital-concierge` como el MISMO tipo
  * de credencial de máquina (mismo `secretHash`/`HubAuthGuard`) pero SIN
  * control de GPIO/relés — ver `Hub.config`.
+ *
+ * `virtual-kiosk` NO es un dispositivo: es la identidad PÚBLICA de un
+ * condominio para el QR impreso en el acceso (docs/modulos/kiosco-virtual.md).
+ * No tiene `secretHash` utilizable: nunca se autentica por `X-Hub-Secret` ni
+ * por el socket `/hub`, y no recibe `hub:door_open`. Solo se identifica por
+ * `publicAccessToken` (y las sesiones de visitante que de él nacen).
  */
 export enum HubType {
   PHYSICAL_HUB = 'physical-hub',
   WEB_KIOSK = 'web-kiosk',
+  VIRTUAL_KIOSK = 'virtual-kiosk',
 }
 
 @Entity({ name: 'hubs' })
@@ -48,6 +55,18 @@ export class Hub {
   // un fallback inseguro.
   @Column({ type: 'varchar', length: 255, nullable: true })
   secretHash: string | null;
+
+  // Solo `virtual-kiosk`: identificador PÚBLICO del condominio (128 bits,
+  // base64url) que va impreso en el QR de la entrada. Se guarda en claro a
+  // propósito (el administrador debe poder volver a ver el afiche); no es un
+  // secreto de dispositivo y no sirve en `HubAuthGuard`. `null` en el resto.
+  @Index('IDX_hubs_public_access_token', { unique: true })
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  publicAccessToken: string | null;
+
+  /** Última generación/rotación de `publicAccessToken`. */
+  @Column({ type: 'timestamptz', nullable: true })
+  publicAccessTokenRotatedAt: Date | null;
 
   @Column({ type: 'varchar', length: 256 })
   location: string; // "Edificio A - Panel de Calle"

@@ -7,6 +7,8 @@ import {
 } from './rate-limit.policies';
 import {
   RATE_LIMIT_MESSAGE_KEY,
+  RATE_LIMIT_VISITOR_ERROR_KEY,
+  type RateLimitVisitorError,
   VigiliaThrottlerGuard,
 } from './vigilia-throttler.guard';
 
@@ -23,7 +25,11 @@ import {
  */
 export function RateLimit(
   policy: RateLimitPolicyName,
-  options: { message?: string } = {},
+  options: {
+    message?: string;
+    /** 429 body for visitor sessions (virtual kiosk): same `code` as the route's other limits. */
+    visitorError?: RateLimitVisitorError;
+  } = {},
 ): MethodDecorator & ClassDecorator {
   const { limit, ttl } = RATE_LIMIT_POLICIES[policy];
   return applyDecorators(
@@ -32,6 +38,9 @@ export function RateLimit(
     // Mensaje propio del 429 (p. ej. en español); sin él, el del throttler.
     ...(options.message !== undefined
       ? [SetMetadata(RATE_LIMIT_MESSAGE_KEY, options.message)]
+      : []),
+    ...(options.visitorError !== undefined
+      ? [SetMetadata(RATE_LIMIT_VISITOR_ERROR_KEY, options.visitorError)]
       : []),
   );
 }

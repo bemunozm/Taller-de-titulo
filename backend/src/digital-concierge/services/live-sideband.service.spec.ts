@@ -15,6 +15,8 @@ import {
   type ResidentDecision,
 } from './resident-decision.bus';
 import type { LiveSessionCloser } from './live-session-closer';
+import { ConciergeEventRouter } from '../virtual-access/concierge-event-router';
+import type { VisitorGateway } from '../virtual-access/visitor.gateway';
 import { LiveSidebandService } from './live-sideband.service';
 import type { SidebandConnection } from './sideband-connection';
 
@@ -238,7 +240,10 @@ describe('LiveSidebandService', () => {
         return unsubscribeRevoked;
       }),
     } as unknown as HubGateway;
-    registry = new LiveCallRegistry(bus, hubGateway);
+    const visitorGateway = {
+      onHubRevoked: jest.fn(() => jest.fn()),
+    } as unknown as VisitorGateway;
+    registry = new LiveCallRegistry(bus, hubGateway, visitorGateway);
     service = new LiveSidebandService(
       config,
       { resolve, execute } as unknown as ToolDispatcherService,
@@ -246,7 +251,7 @@ describe('LiveSidebandService', () => {
         getAvailableFor: jest.fn(() => OFFERED_TOOLS.map((name) => ({ name }))),
       } as unknown as ToolRegistryService,
       conciergeService,
-      hubGateway,
+      new ConciergeEventRouter(hubGateway, visitorGateway),
       factory,
       { close: closerClose } as unknown as LiveSessionCloser,
       registry,
@@ -1577,7 +1582,11 @@ describe('LiveSidebandService', () => {
       registry.reserveDevice(HUB);
       registry.endForDevice(HUB);
       expect(() =>
-        registry.register({ hubId: HUB, conciergeSessionId: SESSION } as never),
+        registry.register({
+          hubId: HUB,
+          deviceKey: HUB,
+          conciergeSessionId: SESSION,
+        } as never),
       ).toThrow(ForbiddenException);
       expect(registry.has(SESSION)).toBe(false);
     });

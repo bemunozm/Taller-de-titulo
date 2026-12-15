@@ -26,6 +26,12 @@ describe('parseSessionRequest', () => {
     expect(parseSessionRequest(RAW)).toEqual(RAW)
   })
 
+  it('lee channel "virtual-kiosk" (llamada desde el QR) y descarta cualquier otro valor', () => {
+    expect(parseSessionRequest({ sessionId: 's-1', channel: 'virtual-kiosk' })?.channel).toBe('virtual-kiosk')
+    expect(parseSessionRequest({ sessionId: 's-1', channel: 'web-kiosk' })?.channel).toBeUndefined()
+    expect(parseSessionRequest({ sessionId: 's-1' })?.channel).toBeUndefined()
+  })
+
   it('una patente ausente es null y un nombre ausente es "Visitante"', () => {
     expect(parseSessionRequest({ sessionId: 's', plate: null, visitorName: '  ' })).toMatchObject({ plate: null, visitorName: 'Visitante' })
   })

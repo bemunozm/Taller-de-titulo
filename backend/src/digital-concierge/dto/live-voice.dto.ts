@@ -60,6 +60,36 @@ export interface CreateLiveVoiceSessionResponseDto {
   maxCallSeconds: number;
 }
 
+/**
+ * `code` of the error body of `POST /concierge/voice/sessions` when a VISITOR
+ * call (virtual kiosk) is rejected by a limit. The frontend tells the cases
+ * apart by this field, never by the message. `house_unavailable` is the SAME
+ * answer for an unknown house, a house without residents and a house over its
+ * cap (no oracle to enumerate houses).
+ */
+export const LIVE_VOICE_ERROR_CODES = {
+  /** 409: this phone already has a call in progress. */
+  CALL_ALREADY_ACTIVE: 'call_already_active',
+  /** 409: the condominium already has its maximum of simultaneous visitor calls. */
+  LINE_BUSY: 'line_busy',
+  /** 429: the condominium reached its daily cap of visitor calls. */
+  DAILY_LIMIT_REACHED: 'daily_limit_reached',
+  /** 409: that house cannot be called right now (cause not disclosed). */
+  HOUSE_UNAVAILABLE: 'house_unavailable',
+  /** 429: too many call starts from this IP. */
+  TOO_MANY_CALLS: 'too_many_calls',
+} as const;
+
+export type LiveVoiceErrorCode =
+  (typeof LIVE_VOICE_ERROR_CODES)[keyof typeof LIVE_VOICE_ERROR_CODES];
+
+/** Error body of a rejected visitor call. */
+export interface LiveVoiceErrorResponseDto {
+  statusCode: number;
+  message: string;
+  code: LiveVoiceErrorCode;
+}
+
 /** Nombre del evento de socket (canal del kiosko, solo al kiosko dueño de la llamada). */
 export const LIVE_VOICE_EVENT = 'concierge:voice_event';
 

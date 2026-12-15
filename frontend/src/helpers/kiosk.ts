@@ -1,8 +1,19 @@
 /** Ruta del kiosko del conserje digital: un dispositivo público, no una sesión humana. */
 export const KIOSK_ROUTE = '/digital-concierge'
 
+/** Kiosco virtual: página pública que abre el QR impreso en el celular del visitante (`/acceso/:accessToken`). */
+export const VISITOR_ACCESS_ROUTE = '/acceso'
+
+export function isVisitorAccessRoute(pathname: string): boolean {
+  return pathname === VISITOR_ACCESS_ROUTE || pathname.startsWith(`${VISITOR_ACCESS_ROUTE}/`)
+}
+
+/**
+ * ¿Superficie pública sin sesión humana (kiosko fijo o kiosco virtual)? Ahí no se montan el socket de la sesión,
+ * los diálogos de aprobación, el aviso de versión ni el service worker de avisos.
+ */
 export function isKioskRoute(pathname: string): boolean {
-  return pathname === KIOSK_ROUTE || pathname.startsWith(`${KIOSK_ROUTE}/`)
+  return pathname === KIOSK_ROUTE || pathname.startsWith(`${KIOSK_ROUTE}/`) || isVisitorAccessRoute(pathname)
 }
 
 /**
@@ -35,4 +46,11 @@ export function maskHubId(hubId: string): string {
     return HUB_ID_MASK
   }
   return `${HUB_ID_MASK}${trimmed.slice(-HUB_ID_VISIBLE_CHARS)}`
+}
+
+/** Qué entrada del bundle carga `main.tsx`: la mínima del visitante (`/acceso/<token>`) o la app completa. */
+export type AppEntry = 'visitor' | 'app'
+
+export function appEntryFor(pathname: string): AppEntry {
+  return pathname.startsWith(`${VISITOR_ACCESS_ROUTE}/`) ? 'visitor' : 'app'
 }

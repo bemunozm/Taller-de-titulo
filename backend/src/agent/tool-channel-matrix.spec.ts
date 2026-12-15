@@ -12,6 +12,7 @@ import { VisitsService } from '../visits/visits.service';
 import { AGENT_CHANNELS, type AgentChannel } from './agent-channel';
 import { PendingActionStatus } from './entities/pending-action.entity';
 import type { PendingActionsService } from './pending-actions.service';
+import { buildResponsesToolDefinitions } from './tool-definitions.util';
 import { ToolDispatcherService } from './tool-dispatcher.service';
 import { ToolRegistryService } from './tool-registry.service';
 import type { AuthorizedContext } from './types/authorized-context.type';
@@ -75,6 +76,10 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
 
   const physicalHub = (): AuthorizedContext => ctxFor('physical-hub', [ACCESS]);
   const kiosk = (): AuthorizedContext => ctxFor('web-kiosk', [ACCESS]);
+  /** A visitor's phone (virtual kiosk): baseline scope of a hub session. */
+  const virtualKiosk = (): AuthorizedContext =>
+    ctxFor('virtual-kiosk', [ACCESS]);
+  const OPENING_TOOLS = ['abrir_acceso'];
   /** Rol Seguridad: solo `digital-concierge.access`. */
   const humanWithoutManage = (): AuthorizedContext => ctxFor('human', [ACCESS]);
   /** Roles Conserje / Administrador: `access` + `manage`. */
@@ -170,7 +175,12 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
           { channels: [...t.allowedChannels].sort(), scopes: t.requiredScopes },
         ]),
     );
-    const everyChannel = ['human', 'physical-hub', 'web-kiosk'];
+    const everyChannel = [
+      'human',
+      'physical-hub',
+      'virtual-kiosk',
+      'web-kiosk',
+    ];
 
     expect(matrix).toEqual({
       buscar_residente: { channels: everyChannel, scopes: [ACCESS] },
@@ -179,7 +189,10 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
       reenviar_notificacion: { channels: everyChannel, scopes: [ACCESS] },
       finalizar_llamada: { channels: everyChannel, scopes: [ACCESS] },
       abrir_acceso: { channels: ['human', 'physical-hub'], scopes: [ACCESS] },
-      consultar_estado_solicitud: { channels: ['web-kiosk'], scopes: [ACCESS] },
+      consultar_estado_solicitud: {
+        channels: ['virtual-kiosk', 'web-kiosk'],
+        scopes: [ACCESS],
+      },
       consultar_vehiculo: { channels: ['human'], scopes: [MANAGE] },
       consultar_visitas: { channels: ['human'], scopes: [MANAGE] },
       consultar_accesos_recientes: { channels: ['human'], scopes: [MANAGE] },
@@ -218,9 +231,110 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
     it('canal unknown: ninguna tool, aunque traiga scopes', () => {
       expect(namesFor(ctxFor('unknown', [ACCESS, MANAGE]))).toEqual([]);
     });
+
+    it('kiosco virtual: EXACTAMENTE las tools del kiosko web', () => {
+      expect(namesFor(virtualKiosk())).toEqual(namesFor(kiosk()));
+      expect(namesFor(virtualKiosk())).toEqual([...BASE_TOOLS, ESTADO].sort());
+    });
+
+    it('kiosco virtual: cada tool declara virtual-kiosk si y solo si declara web-kiosk (no se pueden separar)', () => {
+      for (const candidate of registry.getAll()) {
+        expect([
+          candidate.name,
+          candidate.allowedChannels.includes('virtual-kiosk'),
+        ]).toEqual([
+          candidate.name,
+          candidate.allowedChannels.includes('web-kiosk'),
+        ]);
+      }
+    });
+
+    it('kiosco virtual: guardar_datos_visitante llega con el esquema reducido (sin telefono), el mismo del kiosko web', () => {
+      const offered = registry
+        .getAvailableFor(virtualKiosk())
+        .find((t) => t.name === 'guardar_datos_visitante');
+      const forKiosk = registry
+        .getAvailableFor(kiosk())
+        .find((t) => t.name === 'guardar_datos_visitante');
+
+      expect(offered).toBeDefined();
+      expect(offered).toBe(forKiosk);
+      const [definition] = buildResponsesToolDefinitions(
+        offered ? [offered] : [],
+      );
+      const serialized = JSON.stringify(definition);
+      expect(serialized).toContain('"nombre"');
+      expect(serialized).toContain('"rut"');
+      expect(serialized).toContain('"patente"');
+      expect(serialized).not.toContain('"telefono"');
+    });
+
+    it('kiosco virtual: ninguna tool de apertura se ofrece, ni con scopes de gestión', () => {
+      for (const scopes of [[ACCESS], [ACCESS, MANAGE]]) {
+        const offered = namesFor(ctxFor('virtual-kiosk', scopes));
+        for (const opening of OPENING_TOOLS) {
+          expect(offered).not.toContain(opening);
+        }
+        expect(offered).not.toEqual(expect.arrayContaining(CONSULTAS));
+      }
+    });
   });
 
   describe('ejecución (ToolDispatcherService)', () => {
+    it.each([
+      ['solo access', [ACCESS]],
+      ['access + manage', [ACCESS, MANAGE]],
+    ])(
+      'kiosco virtual (%s) -> abrir_acceso denegado por canal en el dispatcher: sin evaluar autonomía, sin escalar y auditado',
+      async (_label, scopes) => {
+        for (const opening of OPENING_TOOLS) {
+          await expect(
+            dispatcher.execute(tool(opening), ctxFor('virtual-kiosk', scopes), {
+              tipo: 'puerta',
+            }),
+          ).rejects.toThrow(ForbiddenException);
+        }
+
+        expect(conciergeService.findSessionForTenant).not.toHaveBeenCalled();
+        expect(pendingActionsService.create).not.toHaveBeenCalled();
+        const audit = lastAudit();
+        expect(audit.metadata).toEqual(
+          expect.objectContaining({
+            toolName: 'abrir_acceso',
+            channel: 'virtual-kiosk',
+            success: false,
+          }),
+        );
+        expect(audit.errorMessage).toContain('canal "virtual-kiosk"');
+      },
+    );
+
+    it('kiosco virtual -> las consultar_* de gestión también se niegan por canal', async () => {
+      for (const name of CONSULTAS) {
+        await expect(
+          dispatcher.execute(
+            tool(name),
+            ctxFor('virtual-kiosk', [ACCESS, MANAGE]),
+            {},
+          ),
+        ).rejects.toThrow(ForbiddenException);
+      }
+    });
+
+    it('kiosco virtual -> consultar_estado_solicitud se ejecuta (igual que el kiosko web)', async () => {
+      await expect(
+        dispatcher.execute(
+          tool('consultar_estado_solicitud'),
+          virtualKiosk(),
+          {},
+        ),
+      ).resolves.toEqual({
+        estado: 'aprobada',
+        accesoAbierto: false,
+        solicitudEnviada: true,
+      });
+    });
+
     it('kiosko -> abrir_acceso denegado por canal: sin evaluar autonomía, sin escalar y auditado', async () => {
       await expect(
         dispatcher.execute(tool('abrir_acceso'), kiosk(), { tipo: 'puerta' }),

@@ -6,7 +6,6 @@ import { ToolRegistryService } from '../../agent/tool-registry.service';
 import type { AuthorizedContext } from '../../agent/types/authorized-context.type';
 import { scrubPiiInText } from '../../common/privacy/pii-mask';
 import { errorMessage } from '../../common/utils/error-message.util';
-import { HubGateway } from '../../hub/hub.gateway';
 import type {
   LiveVoiceCallEndReason,
   LiveVoiceEvent,
@@ -19,11 +18,17 @@ import {
   buildResidentOutcomeContext,
   type ResidentOutcome,
 } from '../live-voice-outcome';
+import {
+  ConciergeEventRouter,
+  conciergeEventTargetOf,
+} from '../virtual-access/concierge-event-router';
 import { DigitalConciergeService } from './digital-concierge.service';
 import {
   type LiveCall,
+  liveCallDeviceKey,
   type LiveCallOwner,
   LiveCallRegistry,
+  type VisitorCallReservation,
 } from './live-call.registry';
 import { LiveSessionCloser } from './live-session-closer';
 import type { ResidentDecision } from './resident-decision.bus';
@@ -112,6 +117,8 @@ export interface AttachLiveCallInput {
   conciergeSessionId: string;
   liveSessionId: string;
   hubId: string;
+  /** Visitor session that owns the call (virtual kiosk); omitted for a fixed kiosk. */
+  visitorId?: string | null;
   organizationId: string | null;
   /** Contexto autorizado del kiosko, ya con `sessionId`. */
   ctx: AuthorizedContext;
@@ -152,7 +159,7 @@ export class LiveSidebandService implements LiveCallOwner {
     private readonly toolDispatcher: ToolDispatcherService,
     private readonly toolRegistry: ToolRegistryService,
     private readonly conciergeService: DigitalConciergeService,
-    private readonly hubGateway: HubGateway,
+    private readonly eventRouter: ConciergeEventRouter,
     @Inject(SIDEBAND_CONNECTION_FACTORY)
     private readonly connectionFactory: SidebandConnectionFactory,
     private readonly closer: LiveSessionCloser,
@@ -168,9 +175,20 @@ export class LiveSidebandService implements LiveCallOwner {
     return this.registry.reserveDevice(hubId);
   }
 
-  /** Libera el cupo si la llamada no llegó a engancharse (error al crear). */
-  releaseDevice(hubId: string): void {
-    this.registry.releaseDevice(hubId);
+  /**
+   * Reserves the call slot of a visitor's phone: one call per phone and a cap
+   * of simultaneous visitor calls per condominium (`LiveCallRegistry`).
+   */
+  reserveVisitor(hubId: string, visitorId: string): VisitorCallReservation {
+    return this.registry.reserveVisitor(hubId, visitorId);
+  }
+
+  /**
+   * Libera el cupo si la llamada no llegó a engancharse (error al crear).
+   * `deviceKey`: el `hubId` del kiosko o `liveCallDeviceKey(hubId, visitorId)`.
+   */
+  releaseDevice(deviceKey: string): void {
+    this.registry.releaseDevice(deviceKey);
   }
 
   /** ¿Hay una llamada activa para esa sesión? */
@@ -186,14 +204,22 @@ export class LiveSidebandService implements LiveCallOwner {
   attach(input: AttachLiveCallInput): void {
     // Revocado mientras solo tenía la reserva: no se engancha (el controller
     // cierra upstream y cancela la sesión al ver este error).
-    this.registry.assertNotRevoked(input.hubId);
+    const visitorId = input.visitorId ?? null;
+    const deviceKey = liveCallDeviceKey(input.hubId, visitorId);
+    this.registry.assertNotRevoked(deviceKey);
     const apiKey = this.config.apiKey;
     const call: Omit<LiveCall, 'connection'> = {
       conciergeSessionId: input.conciergeSessionId,
       liveSessionId: input.liveSessionId,
       hubId: input.hubId,
+      visitorId,
+      deviceKey,
       owner: this,
-      target: { hubId: input.hubId, organizationId: input.organizationId },
+      target: conciergeEventTargetOf({
+        hubId: input.hubId,
+        organizationId: input.organizationId,
+        visitorId,
+      }),
       ctx: input.ctx,
       pending: [],
       seenEventIds: new Set(),
@@ -239,7 +265,7 @@ export class LiveSidebandService implements LiveCallOwner {
       this.logger.error(
         `No se pudo abrir el sideband de la sesión ${input.conciergeSessionId}: ${errorMessage(error)}`,
       );
-      this.registry.clearDevice(input.hubId);
+      this.registry.clearDevice(deviceKey);
       throw error;
     }
 
@@ -1127,7 +1153,7 @@ export class LiveSidebandService implements LiveCallOwner {
 
   private emit(call: LiveCall, event: LiveVoiceEvent): void {
     try {
-      this.hubGateway.sendVoiceEvent(call.target, event);
+      this.eventRouter.sendVoiceEvent(call.target, event);
     } catch (error: unknown) {
       this.logger.error(
         `No se pudo emitir ${event.type} de la sesión ${call.conciergeSessionId}: ${errorMessage(error)}`,

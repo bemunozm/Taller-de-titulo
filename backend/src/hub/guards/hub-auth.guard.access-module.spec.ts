@@ -148,9 +148,11 @@ describe('HubAuthGuard — credencial de módulo de acceso (lista blanca)', () =
   );
 
   it('ConciergeAuthGuard (rutas de citófono) compone HubAuthGuard: el módulo recibe 403', async () => {
-    const concierge = new ConciergeAuthGuard(guard, {
-      canActivate: jest.fn(),
-    } as never);
+    const concierge = new ConciergeAuthGuard(
+      guard,
+      { canActivate: jest.fn() } as never,
+      { canActivate: jest.fn() } as never,
+    );
 
     await expect(
       concierge.canActivate(ctxFor(PlainController)),
@@ -205,6 +207,16 @@ describe('HubAuthGuard — credencial de módulo de acceso (lista blanca)', () =
       );
       expect(channelForHubType(HubType.PHYSICAL_HUB)).toBe('physical-hub');
       expect(channelForHubType(HubType.WEB_KIOSK)).toBe('web-kiosk');
+    });
+
+    it('el kiosco virtual obtiene su propio canal "virtual-kiosk" (mismas tools que el kiosko web, nunca abrir_acceso)', () => {
+      expect(channelForHubType(HubType.VIRTUAL_KIOSK)).toBe('virtual-kiosk');
+    });
+
+    it('un módulo de acceso sigue sin canal aunque su tipo fuera virtual-kiosk', () => {
+      expect(channelForHubType(HubType.VIRTUAL_KIOSK, 'vehicular')).toBe(
+        'unknown',
+      );
     });
   });
 });

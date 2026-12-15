@@ -20,6 +20,7 @@ import { LiveVoiceController } from './live-voice.controller';
 import type { DigitalConciergeService } from './services/digital-concierge.service';
 import type { LiveSidebandService } from './services/live-sideband.service';
 import type { LiveVoiceSessionService } from './services/live-voice-session.service';
+import type { VirtualCallAdmissionService } from './services/virtual-call-admission.service';
 
 const SDP = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n';
 
@@ -98,6 +99,11 @@ describe('LiveVoiceController', () => {
   let closeUpstream: jest.Mock;
   let end: jest.Mock;
   let fromRequest: jest.Mock;
+  let reserveVisitor: jest.Mock;
+  let admit: jest.Mock;
+  let reject: jest.Mock;
+  let recordStarted: jest.Mock;
+  let assertIpAllowed: jest.Mock;
   let controller: LiveVoiceController;
 
   const kioskReq = {
@@ -126,6 +132,14 @@ describe('LiveVoiceController', () => {
     closeUpstream = jest.fn().mockResolvedValue(undefined);
     end = jest.fn().mockResolvedValue(undefined);
     fromRequest = jest.fn().mockReturnValue(kioskCtx);
+    reserveVisitor = jest.fn().mockReturnValue('ok');
+    admit = jest.fn().mockResolvedValue({
+      targetFamilyId: 'family-1',
+      destinationHouse: 'A-303',
+    });
+    reject = jest.fn();
+    recordStarted = jest.fn().mockResolvedValue(undefined);
+    assertIpAllowed = jest.fn().mockResolvedValue(undefined);
     controller = new LiveVoiceController(
       {
         startVoiceSession,
@@ -136,6 +150,7 @@ describe('LiveVoiceController', () => {
       { start } as unknown as LiveVoiceSessionService,
       {
         reserveDevice,
+        reserveVisitor,
         releaseDevice,
         attach,
         closeUpstream,
@@ -143,6 +158,12 @@ describe('LiveVoiceController', () => {
       } as unknown as LiveSidebandService,
       { fromRequest },
       { values: { maxCallSeconds: 360 } } as unknown as LiveVoiceConfig,
+      {
+        admit,
+        reject,
+        recordStarted,
+        assertIpAllowed,
+      } as unknown as VirtualCallAdmissionService,
     );
     jest.spyOn(Logger.prototype, 'error').mockImplementation();
   });
@@ -286,6 +307,249 @@ describe('LiveVoiceController', () => {
       ).rejects.toThrow('db');
       expect(releaseDevice).toHaveBeenCalledWith('kiosk-1');
       expect(endSessionIfActive).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /concierge/voice/sessions con sesión de visitante (kiosco virtual)', () => {
+    const VK = 'vk-org-1';
+    const DEVICE_KEY = `${VK}:visitor-A`;
+    const visitorCtx: AuthorizedContext = {
+      ...kioskCtx,
+      channel: 'virtual-kiosk',
+    };
+    const visitorReq = {
+      hub: { hubId: VK, type: HubType.VIRTUAL_KIOSK, organizationId: 'org-1' },
+      tenantContext: { organizationId: 'org-1', isSuperAdmin: false },
+      visitor: { visitorId: 'visitor-A' },
+      ip: '203.0.113.7',
+    };
+    const caller = {
+      hubId: VK,
+      organizationId: 'org-1',
+      visitorId: 'visitor-A',
+      houseNumber: 'A-303',
+      clientIp: '203.0.113.7',
+    };
+
+    beforeEach(() => {
+      fromRequest.mockReturnValue(visitorCtx);
+      reject.mockImplementation((_request: unknown, reason: string) =>
+        Promise.resolve(new ConflictException(reason)),
+      );
+    });
+
+    it('reserva el cupo del CELULAR, admite, crea la sesión a su nombre y engancha con su visitorId', async () => {
+      const result = await controller.createSession(dto, visitorReq as never);
+
+      expect(result).toEqual({
+        sessionId: 'sess-1',
+        sdpAnswer: 'ANSWER',
+        maxCallSeconds: 360,
+      });
+      expect(reserveVisitor).toHaveBeenCalledWith(VK, 'visitor-A');
+      expect(reserveDevice).not.toHaveBeenCalled();
+      expect(admit).toHaveBeenCalledWith(caller);
+      // The body's socketId is ignored for a visitor: events go by visitorId.
+      expect(startVoiceSession).toHaveBeenCalledWith(undefined, {
+        hubId: VK,
+        source: 'virtual-kiosk',
+        organizationId: 'org-1',
+        visitorId: 'visitor-A',
+        targetFamilyId: 'family-1',
+        destinationHouse: 'A-303',
+      });
+      const expectedCtx = { ...visitorCtx, sessionId: 'sess-1' };
+      expect(start).toHaveBeenCalledWith({
+        houseNumber: 'A-303',
+        sdpOffer: SDP,
+        ctx: expectedCtx,
+      });
+      expect(attach).toHaveBeenCalledWith({
+        conciergeSessionId: 'sess-1',
+        liveSessionId: 'live_u2_x',
+        hubId: VK,
+        visitorId: 'visitor-A',
+        organizationId: 'org-1',
+        ctx: expectedCtx,
+        outcomeNonce: 'a1b2c3d4',
+      });
+      expect(recordStarted).toHaveBeenCalledWith(caller, 'sess-1');
+      expect(releaseDevice).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['device-busy', 'device_busy'],
+      ['line-busy', 'line_busy'],
+    ])(
+      'cupo %s -> el error de la admisión, sin reservar ni crear nada',
+      async (reservation, reason) => {
+        reserveVisitor.mockReturnValue(reservation);
+
+        await expect(
+          controller.createSession(dto, visitorReq as never),
+        ).rejects.toThrow(reason);
+
+        expect(reject).toHaveBeenCalledWith(caller, reason);
+        expect(admit).not.toHaveBeenCalled();
+        expect(startVoiceSession).not.toHaveBeenCalled();
+        expect(start).not.toHaveBeenCalled();
+        // Nothing was reserved by this request: nothing to release.
+        expect(releaseDevice).not.toHaveBeenCalled();
+      },
+    );
+
+    it('IP sobre su límite: 429 antes de reservar cupo, mirar la casa o crear nada', async () => {
+      assertIpAllowed.mockRejectedValue(
+        new ConflictException('too_many_calls'),
+      );
+
+      await expect(
+        controller.createSession(dto, visitorReq as never),
+      ).rejects.toThrow('too_many_calls');
+
+      expect(assertIpAllowed).toHaveBeenCalledWith(caller);
+      expect(reserveVisitor).not.toHaveBeenCalled();
+      expect(admit).not.toHaveBeenCalled();
+      expect(startVoiceSession).not.toHaveBeenCalled();
+      expect(releaseDevice).not.toHaveBeenCalled();
+    });
+
+    it('el kiosko fijo no pasa por los límites por IP de visitantes', async () => {
+      fromRequest.mockReturnValue(kioskCtx);
+
+      await controller.createSession(dto, kioskReq as never);
+
+      expect(assertIpAllowed).not.toHaveBeenCalled();
+    });
+
+    it('la admisión rechaza (tope diario o casa): libera el cupo del celular y no crea sesión', async () => {
+      admit.mockRejectedValue(new ConflictException('house_unavailable'));
+
+      await expect(
+        controller.createSession(dto, visitorReq as never),
+      ).rejects.toThrow('house_unavailable');
+
+      expect(releaseDevice).toHaveBeenCalledWith(DEVICE_KEY);
+      expect(startVoiceSession).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      expect(endSessionIfActive).not.toHaveBeenCalled();
+      expect(recordStarted).not.toHaveBeenCalled();
+    });
+
+    it('si OpenAI falla: libera el cupo del celular y cancela la sesión', async () => {
+      start.mockRejectedValue(new BadGatewayException('upstream'));
+
+      await expect(
+        controller.createSession(dto, visitorReq as never),
+      ).rejects.toBeInstanceOf(BadGatewayException);
+
+      expect(releaseDevice).toHaveBeenCalledWith(DEVICE_KEY);
+      expect(endSessionIfActive).toHaveBeenCalledWith(
+        'sess-1',
+        SessionStatus.CANCELLED,
+      );
+      expect(recordStarted).not.toHaveBeenCalled();
+    });
+
+    it('si falla el sideband: cierra upstream, libera el cupo del celular y cancela', async () => {
+      attach.mockImplementation(() => {
+        throw new Error('sin key');
+      });
+
+      await expect(
+        controller.createSession(dto, visitorReq as never),
+      ).rejects.toThrow('sin key');
+
+      expect(closeUpstream).toHaveBeenCalledWith('live_u2_x');
+      expect(releaseDevice).toHaveBeenCalledWith(DEVICE_KEY);
+      expect(endSessionIfActive).toHaveBeenCalledWith(
+        'sess-1',
+        SessionStatus.CANCELLED,
+      );
+    });
+
+    it('el celular se fue antes de la respuesta (pestaña cerrada, sin red): no engancha, cierra upstream y libera', async () => {
+      const listeners: Record<string, () => void> = {};
+      const res = {
+        writableFinished: false,
+        once: jest.fn((event: string, fn: () => void) => {
+          listeners[event] = fn;
+        }),
+        off: jest.fn(),
+      };
+      start.mockImplementation(() => {
+        listeners.close();
+        return Promise.resolve({
+          liveSessionId: 'live_u2_x',
+          sdpAnswer: 'ANSWER',
+          outcomeNonce: 'a1b2c3d4',
+        });
+      });
+
+      await expect(
+        controller.createSession(dto, { ...visitorReq, res } as never),
+      ).rejects.toBeInstanceOf(RequestTimeoutException);
+
+      expect(attach).not.toHaveBeenCalled();
+      expect(closeUpstream).toHaveBeenCalledWith('live_u2_x');
+      expect(releaseDevice).toHaveBeenCalledWith(DEVICE_KEY);
+      expect(endSessionIfActive).toHaveBeenCalledWith(
+        'sess-1',
+        SessionStatus.CANCELLED,
+      );
+    });
+
+    it.each([
+      ['sin req.visitor', { ...visitorReq, visitor: undefined }],
+      [
+        'sin condominio',
+        { ...visitorReq, hub: { ...visitorReq.hub, organizationId: null } },
+      ],
+    ])(
+      'canal virtual-kiosk %s -> 403 sin reservar nada',
+      async (_label, req) => {
+        await expect(
+          controller.createSession(dto, req as never),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+
+        expect(reserveVisitor).not.toHaveBeenCalled();
+        expect(reserveDevice).not.toHaveBeenCalled();
+        expect(admit).not.toHaveBeenCalled();
+      },
+    );
+
+    it('un kiosko fijo no pasa por la admisión de visitantes aunque mande un header de visitante falso', async () => {
+      fromRequest.mockReturnValue(kioskCtx);
+
+      await controller.createSession(dto, {
+        ...kioskReq,
+        visitor: { visitorId: 'visitor-A' },
+      } as never);
+
+      expect(reserveDevice).toHaveBeenCalledWith('kiosk-1');
+      expect(reserveVisitor).not.toHaveBeenCalled();
+      expect(admit).not.toHaveBeenCalled();
+    });
+
+    it('end: el visitante se valida como dueño con su visitorId', async () => {
+      await controller.endSession('sess-1', visitorReq as never);
+
+      expect(findSessionForDevice).toHaveBeenCalledWith('sess-1', {
+        kind: 'device',
+        hubId: VK,
+        organizationId: 'org-1',
+        visitorId: 'visitor-A',
+      });
+      expect(end).toHaveBeenCalledWith('sess-1', SessionStatus.COMPLETED);
+    });
+
+    it('end: la sesión de otro visitante -> 403 sin tocar el sideband', async () => {
+      findSessionForDevice.mockRejectedValue(new ForbiddenException());
+
+      await expect(
+        controller.endSession('sess-de-otro', visitorReq as never),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(end).not.toHaveBeenCalled();
     });
   });
 

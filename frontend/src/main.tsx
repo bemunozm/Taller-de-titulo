@@ -1,25 +1,36 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import Router from './router'
 import './index.css'
-import {
-  QueryClient,
-  QueryClientProvider,
-} from '@tanstack/react-query'
-import 'react-toastify/dist/ReactToastify.css';
 import { ThemeProvider } from '@/components/ThemeProvider'
-import { ThemedToastContainer } from '@/components/ThemedToastContainer'
+import { appEntryFor } from '@/helpers/kiosk'
 
-const queryClient = new QueryClient()
+/*
+ * Dos entradas, una sola descarga útil por dispositivo:
+ * - `/acceso/...` (el celular de un visitante, con datos móviles): solo la página del kiosco virtual.
+ * - todo lo demás: la app completa.
+ * La decisión es por la dirección al cargar; el resto se baja con `import()` para que cada una traiga solo lo suyo.
+ */
+const container = document.getElementById('root')!
+const root = createRoot(container)
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <ThemeProvider>
-      <QueryClientProvider client={queryClient}>
-        <Router />
-        <ThemedToastContainer />
-      </QueryClientProvider>
-    </ThemeProvider>
-  </StrictMode>,
-)
-// If you want to start measuring performance in your app, pass a function
+if (appEntryFor(window.location.pathname) === 'visitor') {
+  void import('./VisitorApp').then(({ VisitorApp }) => {
+    root.render(
+      <StrictMode>
+        <ThemeProvider>
+          <VisitorApp />
+        </ThemeProvider>
+      </StrictMode>,
+    )
+  })
+} else {
+  void import('./AppRoot').then(({ AppRoot }) => {
+    root.render(
+      <StrictMode>
+        <ThemeProvider>
+          <AppRoot />
+        </ThemeProvider>
+      </StrictMode>,
+    )
+  })
+}

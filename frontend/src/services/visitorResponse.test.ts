@@ -95,6 +95,12 @@ describe('parseVisitorArrivalData', () => {
     })
   })
 
+  it('lee el canal del kiosco virtual y descarta cualquier otro valor', () => {
+    expect(parseVisitorArrivalData({ sessionId: SESSION_ID, channel: 'virtual-kiosk' })?.channel).toBe('virtual-kiosk')
+    expect(parseVisitorArrivalData({ sessionId: SESSION_ID, channel: 'web-kiosk' })?.channel).toBeUndefined()
+    expect(parseVisitorArrivalData({ sessionId: SESSION_ID })?.channel).toBeUndefined()
+  })
+
   it('sin sessionId no es una solicitud respondible', () => {
     expect(parseVisitorArrivalData({ visitId: VISIT_ID })).toBeNull()
     expect(parseVisitorArrivalData(undefined)).toBeNull()

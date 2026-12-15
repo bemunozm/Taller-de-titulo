@@ -61,6 +61,11 @@ export interface LiveVoiceCallbacks {
   onError?: (code: string | null) => void;
   /** `session.closed` desde el servidor. */
   onSessionClosed?: () => void;
+  /**
+   * El navegador rechazó reproducir el audio remoto (política de reproducción automática): hace falta un toque.
+   * Opcional; el kiosko fijo no lo usa (su pantalla ya tuvo un toque y la reproducción no se bloquea).
+   */
+  onAudioPlaybackBlocked?: () => void;
 }
 
 export interface LiveVoiceOptions<T extends LiveVoiceNegotiation> {
@@ -72,6 +77,12 @@ export interface LiveVoiceOptions<T extends LiveVoiceNegotiation> {
   startTimeoutMs?: number;
   /** Aborta la conexión en curso (cierra peer y micrófono y rechaza de inmediato). */
   signal?: AbortSignal;
+  /**
+   * Elemento donde suena el agente. Por defecto se crea uno propio (kiosko fijo). El kiosco virtual pasa un
+   * `<audio playsInline>` de la página, activado en el toque de "Continuar": iOS Safari solo deja sonar sin
+   * otro gesto a un elemento que el usuario ya activó.
+   */
+  audio?: HTMLAudioElement;
 }
 
 export interface LiveVoiceConnection<T extends LiveVoiceNegotiation> {
@@ -131,7 +142,7 @@ export async function connectLiveVoice<T extends LiveVoiceNegotiation>(
   const { microphone, negotiate, callbacks = {}, startTimeoutMs = LIVE_VOICE_START_TIMEOUT_MS, signal } = options;
 
   const peer = new RTCPeerConnection();
-  const audio = new Audio();
+  const audio = options.audio ?? new Audio();
   audio.autoplay = true;
   let closed = false;
   let started = false;
@@ -255,7 +266,12 @@ export async function connectLiveVoice<T extends LiveVoiceNegotiation>(
   peer.ontrack = (trackEvent: RTCTrackEvent) => {
     audio.srcObject = trackEvent.streams[0] ?? new MediaStream([trackEvent.track]);
     // Sin gesto previo el navegador puede rechazar play(); el kiosko ya tuvo un toque.
-    void audio.play().catch(() => undefined);
+    void audio.play().catch((error: unknown) => {
+      // Solo el bloqueo por política; un `AbortError` (otra carga interrumpió esta) no es un bloqueo.
+      if (!closed && isRecord(error) && error.name === 'NotAllowedError') {
+        callbacks.onAudioPlaybackBlocked?.();
+      }
+    });
   };
 
   peer.onconnectionstatechange = () => {

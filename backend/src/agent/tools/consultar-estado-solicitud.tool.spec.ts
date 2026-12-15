@@ -47,10 +47,10 @@ describe('ConsultarEstadoSolicitudTool', () => {
     );
   });
 
-  it('es de solo lectura, solo del kiosko web, sin argumentos', () => {
+  it('es de solo lectura, solo de los kioskos (web y virtual), sin argumentos', () => {
     expect(tool.access).toBe('read');
     expect(tool.requiresApproval).toBe(false);
-    expect([...tool.allowedChannels]).toEqual(['web-kiosk']);
+    expect([...tool.allowedChannels]).toEqual(['web-kiosk', 'virtual-kiosk']);
     expect(tool.inputSchema.safeParse({}).success).toBe(true);
   });
 

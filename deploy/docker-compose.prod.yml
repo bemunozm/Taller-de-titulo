@@ -41,9 +41,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    # Published for the ESP32 gate modules (reached over Tailscale). Hetzner's
-    # firewall blocks 3000 from the internet; public traffic goes through
-    # Traefik (/api, /socket.io) instead.
+    # Published for the ESP32 gate modules (reached over Tailscale). The
+    # server's firewall blocks 3000 from the internet; public traffic goes
+    # through Traefik (/api, /socket.io) instead. Keep it that way: with
+    # TRUST_PROXY=1 a client reaching 3000 directly could forge its IP through
+    # X-Forwarded-For and bypass every per-IP limit.
     ports:
       - "3000:3000"
     environment:

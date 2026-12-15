@@ -141,6 +141,8 @@ export const DEFAULT_ROLES: RoleDefinition[] = [
       // Conserje Digital
       'digital-concierge.access',
       'digital-concierge.manage',
+      // Acceso virtual por QR impreso: SOLO el Administrador (no el Conserje).
+      'digital-concierge.virtual-access',
 
       // Panel administrativo
       'admin.dashboard',

@@ -34,6 +34,8 @@ import { EndSessionDto, EndSessionResponseDto } from './dto/end-session.dto';
 import type { AgentConfigResponseDto } from './dto/agent-config.dto';
 import { SessionStatusResponseDto } from './dto/session-status.dto';
 import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
+import { AllowVisitorSessions } from './virtual-access/allow-visitor-sessions.decorator';
+import type { AuthenticatedVisitor } from './virtual-access/visitor-session.guard';
 import { ExecuteToolPermissionGuard } from './guards/execute-tool-permission.guard';
 import { scrubPiiInText } from '../common/privacy/pii-mask';
 import { AuthenticatedHub } from '../hub/guards/hub-auth.guard';
@@ -45,7 +47,8 @@ import {
 } from './concierge-actor';
 
 /** `Request` de Express + los campos que los guards de transporte le agregan (mismo patrón que agent.controller.ts). */
-type ConciergeRequest = Request & AuthorizedContextRequest;
+type ConciergeRequest = Request &
+  AuthorizedContextRequest & { visitor?: AuthenticatedVisitor };
 
 /**
  * Fase 1, Bloque A1 (docs/modulos/agente-cerebro.md §7): TODAS las rutas de
@@ -350,15 +353,20 @@ export class DigitalConciergeController {
    *
    * `POST /concierge/session/:id/respond` ya no vive acá: es solo humano
    * (`ConciergeResponseController`, con `AuthGuard`).
+   *
+   * Virtual kiosk: a visitor's phone polls the status of ITS call (the only
+   * route of this controller open to visitor sessions). The owner is `hubId` +
+   * `visitorId`: another phone of the same condominium gets 403.
    */
   @Post('session/:sessionId/status')
+  @AllowVisitorSessions()
   @RateLimit('concierge-status')
   async getSessionStatus(
     @Param('sessionId') sessionId: string,
     @Req() req: ConciergeRequest,
   ): Promise<SessionStatusResponseDto> {
     const actor: ConciergeActor = req.hub
-      ? toDeviceConciergeActor(req.hub)
+      ? toDeviceConciergeActor(req.hub, req.visitor)
       : toHumanConciergeActor(this.authorizedContextFactory.fromRequest(req));
 
     return await this.conciergeService.getSessionStatus(sessionId, actor);

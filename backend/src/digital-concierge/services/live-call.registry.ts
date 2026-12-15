@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import type { AuthorizedContext } from '../../agent/types/authorized-context.type';
 import { errorMessage } from '../../common/utils/error-message.util';
-import { HubGateway, type HubRoutingTarget } from '../../hub/hub.gateway';
+import { HubGateway } from '../../hub/hub.gateway';
 import type { LiveVoiceCallEndReason } from '../dto/live-voice.dto';
 import type { SessionStatus } from '../entities/concierge-session.entity';
 import type { ResidentOutcome } from '../live-voice-outcome';
@@ -16,13 +16,36 @@ import {
   type ResidentDecision,
 } from './resident-decision.bus';
 import type { SidebandConnection } from './sideband-connection';
+import type { ConciergeEventTarget } from '../virtual-access/concierge-event-router';
+import { VIRTUAL_CALL_MAX_CONCURRENT_PER_HUB } from '../virtual-access/virtual-call-limits';
+import { VisitorGateway } from '../virtual-access/visitor.gateway';
+
+/**
+ * Key of the "one active call per device" slot: the `hubId` of a fixed kiosk,
+ * or `hubId:visitorId` for a visitor's phone (every phone of a condominium
+ * shares the `hubId` of its virtual kiosk). A `hubId` cannot contain ':'
+ * (`isValidHubId`), so a visitor key never collides with a device key.
+ */
+export function liveCallDeviceKey(
+  hubId: string,
+  visitorId?: string | null,
+): string {
+  return visitorId ? `${hubId}:${visitorId}` : hubId;
+}
+
+/** Result of reserving the call slot of a visitor's phone. */
+export type VisitorCallReservation = 'ok' | 'device-busy' | 'line-busy';
 
 /** Estado de una llamada Live con sideband activo. */
 export interface LiveCall {
   readonly conciergeSessionId: string;
   readonly liveSessionId: string;
   readonly hubId: string;
-  readonly target: HubRoutingTarget;
+  /** Visitor session that owns the call; `null` for a fixed kiosk. */
+  readonly visitorId: string | null;
+  /** Slot key (`liveCallDeviceKey`). */
+  readonly deviceKey: string;
+  readonly target: ConciergeEventTarget;
   readonly ctx: AuthorizedContext;
   readonly connection: SidebandConnection;
   /** Instancia de `LiveSidebandService` que creó la llamada y la gobierna. */
@@ -106,7 +129,7 @@ export interface LiveCallOwner {
 export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LiveCallRegistry.name);
   private readonly calls = new Map<string, LiveCall>();
-  /** `hubId` -> `conciergeSessionId` de su llamada (o '' mientras se reserva). */
+  /** Device key (`liveCallDeviceKey`) -> `conciergeSessionId` de su llamada (o '' mientras se reserva). */
   private readonly callByDevice = new Map<string, string>();
   /**
    * Kioskos revocados mientras solo tenían la reserva vacía (la llamada aún no
@@ -120,6 +143,7 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly decisionBus: ResidentDecisionBus,
     private readonly hubGateway: HubGateway,
+    private readonly visitorGateway: VisitorGateway,
   ) {}
 
   onModuleInit(): void {
@@ -127,9 +151,17 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
       this.dispatchDecision(decision),
     );
     // Rotar secret, desactivar o mover de condominio un kiosko corta su llamada.
-    this.unsubscribeRevocations = this.hubGateway.onHubRevoked((hubId) =>
+    const unsubscribeHub = this.hubGateway.onHubRevoked((hubId) =>
       this.endForDevice(hubId),
     );
+    // Rotating or disabling the printed poster cuts every visitor call of that hub.
+    const unsubscribeVisitor = this.visitorGateway.onHubRevoked((hubId) =>
+      this.endForDevice(hubId),
+    );
+    this.unsubscribeRevocations = () => {
+      unsubscribeHub();
+      unsubscribeVisitor();
+    };
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -150,27 +182,62 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
     );
   }
 
-  /** Reserva el cupo del kiosko (una llamada activa por dispositivo). Síncrono. */
-  reserveDevice(hubId: string): boolean {
-    if (this.callByDevice.has(hubId)) {
+  /**
+   * Reserva el cupo del kiosko (una llamada activa por dispositivo). Síncrono.
+   * `deviceKey` es el `hubId` de un kiosko fijo (ver `liveCallDeviceKey`).
+   */
+  reserveDevice(deviceKey: string): boolean {
+    if (this.callByDevice.has(deviceKey)) {
       return false;
     }
-    this.callByDevice.set(hubId, '');
+    this.callByDevice.set(deviceKey, '');
     return true;
   }
 
+  /**
+   * Reserves the slot of a visitor's phone. Synchronous (no races between two
+   * requests): one call per phone (`hubId:visitorId`) and at most
+   * `VIRTUAL_CALL_MAX_CONCURRENT_PER_HUB` visitor calls per condominium,
+   * counting reservations still being created. The slot is released by the
+   * same paths of a fixed kiosk (`releaseDevice`, `clearDevice`, `unregister`),
+   * so the concurrency count cannot leak on its own.
+   */
+  reserveVisitor(hubId: string, visitorId: string): VisitorCallReservation {
+    const deviceKey = liveCallDeviceKey(hubId, visitorId);
+    if (this.callByDevice.has(deviceKey)) {
+      return 'device-busy';
+    }
+    if (this.visitorCallCount(hubId) >= VIRTUAL_CALL_MAX_CONCURRENT_PER_HUB) {
+      return 'line-busy';
+    }
+    this.callByDevice.set(deviceKey, '');
+    return 'ok';
+  }
+
+  /** Visitor calls (active or being created) of a virtual hub. */
+  visitorCallCount(hubId: string): number {
+    const prefix = `${hubId}:`;
+    let count = 0;
+    for (const key of this.callByDevice.keys()) {
+      if (key.startsWith(prefix)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   /** Libera el cupo si la llamada no llegó a engancharse. */
-  releaseDevice(hubId: string): void {
-    if (this.callByDevice.get(hubId) === '') {
-      this.callByDevice.delete(hubId);
-      this.revokedReservations.delete(hubId);
+  releaseDevice(deviceKey: string): void {
+    if (this.callByDevice.get(deviceKey) === '') {
+      this.callByDevice.delete(deviceKey);
+      this.revokedReservations.delete(deviceKey);
     }
   }
 
   /** Quita una reserva o llamada del kiosko sin importar su estado. */
-  clearDevice(hubId: string): void {
-    this.callByDevice.delete(hubId);
-    this.revokedReservations.delete(hubId);
+  clearDevice(deviceKey: string): void {
+    this.callByDevice.delete(deviceKey);
+    this.revokedReservations.delete(deviceKey);
   }
 
   /**
@@ -178,9 +245,9 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
    * cupo: el caller (`attach`) no engancha la llamada y el controller cierra
    * upstream y cancela la sesión.
    */
-  assertNotRevoked(hubId: string): void {
-    if (this.revokedReservations.has(hubId)) {
-      this.clearDevice(hubId);
+  assertNotRevoked(deviceKey: string): void {
+    if (this.revokedReservations.has(deviceKey)) {
+      this.clearDevice(deviceKey);
       throw new ForbiddenException(
         'El kiosko fue revocado mientras se creaba la llamada de voz',
       );
@@ -188,16 +255,16 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
   }
 
   register(call: LiveCall): void {
-    this.assertNotRevoked(call.hubId);
+    this.assertNotRevoked(call.deviceKey);
     this.calls.set(call.conciergeSessionId, call);
-    this.callByDevice.set(call.hubId, call.conciergeSessionId);
+    this.callByDevice.set(call.deviceKey, call.conciergeSessionId);
   }
 
   /** Saca la llamada del registro (y libera el cupo si seguía siendo suyo). */
   unregister(call: LiveCall): void {
     this.calls.delete(call.conciergeSessionId);
-    if (this.callByDevice.get(call.hubId) === call.conciergeSessionId) {
-      this.callByDevice.delete(call.hubId);
+    if (this.callByDevice.get(call.deviceKey) === call.conciergeSessionId) {
+      this.callByDevice.delete(call.deviceKey);
     }
   }
 
@@ -213,22 +280,33 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
     return this.calls.size;
   }
 
+  /** Slots taken, reservations included (diagnostics and leak tests). */
+  get reservedSlots(): number {
+    return this.callByDevice.size;
+  }
+
   /**
    * Revocación del kiosko: corta la llamada activa. Si solo hay la reserva
    * vacía (la llamada aún se está creando), la marca revocada para que
    * `register`/`attach` falle y no quede una llamada viva de un kiosko revocado.
    */
   endForDevice(hubId: string): void {
-    const sessionId = this.callByDevice.get(hubId);
-    if (sessionId === '') {
-      this.revokedReservations.add(hubId);
-      return;
+    // The slot of the device itself plus every visitor slot of that hub
+    // (`hubId:visitorId`): revoking a virtual kiosk ends all its calls.
+    const prefix = `${hubId}:`;
+    for (const [deviceKey, sessionId] of [...this.callByDevice]) {
+      if (deviceKey !== hubId && !deviceKey.startsWith(prefix)) {
+        continue;
+      }
+      if (sessionId === '') {
+        this.revokedReservations.add(deviceKey);
+        continue;
+      }
+      const call = this.calls.get(sessionId);
+      if (call) {
+        this.safely(call, () => call.owner.handleDeviceRevoked(call));
+      }
     }
-    const call = sessionId ? this.calls.get(sessionId) : undefined;
-    if (!call) {
-      return;
-    }
-    this.safely(call, () => call.owner.handleDeviceRevoked(call));
   }
 
   private dispatchDecision(decision: ResidentDecision): void {

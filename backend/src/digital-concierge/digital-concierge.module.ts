@@ -10,6 +10,7 @@ import { LiveVoiceSessionService } from './services/live-voice-session.service';
 import { LiveSessionCloser } from './services/live-session-closer';
 import { LiveSidebandService } from './services/live-sideband.service';
 import { LiveCallRegistry } from './services/live-call.registry';
+import { VirtualCallAdmissionService } from './services/virtual-call-admission.service';
 import { ResidentDecisionBus } from './services/resident-decision.bus';
 import {
   createWsSidebandConnection,
@@ -32,6 +33,7 @@ import { AuthModule } from '../auth/auth.module';
 import { AgentModule } from '../agent/agent.module';
 import { AuditModule } from '../audit/audit.module';
 import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
+import { VirtualAccessModule } from './virtual-access/virtual-access.module';
 
 /**
  * `forwardRef(() => AgentModule)` (Fase 1, Bloque A2b —
@@ -56,6 +58,7 @@ import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
     HubModule, // Añadido HubModule — también provee HubAuthGuard
     AuditModule, // Canje de QR del kiosko: auditoría con actor de máquina
     AuthModule, // Fase 1, Bloque A1 — provee AuthGuard para ConciergeAuthGuard
+    VirtualAccessModule, // Kiosco virtual: VisitorSessionGuard, límites, socket `/visitor` y router de eventos
     forwardRef(() => AgentModule),
   ],
   // Fase 4 · P4: `/respond` (solo humano, AuthGuard) y `/device` (solo
@@ -64,7 +67,7 @@ import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
     DigitalConciergeController,
     ConciergeResponseController,
     ConciergeDeviceController,
-    KioskQrController, // canje de QR del kiosko (solo HubAuthGuard)
+    KioskQrController, // canje de QR: kiosko (HubAuthGuard) o visitante (VisitorSessionGuard)
     LiveVoiceController, // voz Live del kiosko (SDP + sideband)
   ],
   providers: [
@@ -80,6 +83,8 @@ import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
     LiveVoiceSessionService,
     LiveSidebandService,
     LiveSessionCloser,
+    // Visitor calls (virtual kiosk): database caps, house pinning, audit and alerts.
+    VirtualCallAdmissionService,
     // SINGLETONS (sin deps request-scoped): estado y suscripciones compartidos
     // entre las instancias por-request de DigitalConciergeService y
     // LiveSidebandService. Ver sus docstrings.

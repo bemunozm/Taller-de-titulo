@@ -16,6 +16,7 @@ function Harness() {
   const { qrRef, isBusy, download, share } = useVisitQrActions({
     filename: 'visita-abc12345',
     shareText: 'Pase de visita para Ana',
+    shortCode: null,
   })
   return (
     <>

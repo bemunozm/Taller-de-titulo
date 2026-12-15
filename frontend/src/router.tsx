@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { BrowserRouter, Navigate, Routes, Route } from "react-router-dom";
 import LoginView from "@/views/auth/LoginView";
 import ForgotPasswordView from "@/views/auth/ForgotPasswordView";
@@ -26,6 +27,8 @@ import { VehiclesView } from "./views/VehiclesView";
 import { VisitsView } from "./views/VisitsView";
 import { QRScannerView } from "./views/QRScannerView";
 import { DigitalConciergeView } from "./views/DigitalConciergeView";
+import { VirtualAccessView } from "./views/VirtualAccessView";
+import { VIRTUAL_ACCESS_PATH, VIRTUAL_ACCESS_PERMISSION } from "@/helpers/virtualAccess";
 import { UsersView } from "./views/UsersView";
 import { UsersRedirect } from "./views/UsersRedirect";
 import { RolesView } from "./views/RolesView";
@@ -51,6 +54,9 @@ import { OnboardingGate } from "@/components/auth/OnboardingGate";
 import { WelcomeView } from "./views/WelcomeView";
 import { PolicyUpdateView } from "./views/PolicyUpdateView";
 import { LOGIN_PATH, ONBOARDING_PATH, POLICY_UPDATE_PATH } from "@/helpers/homePath";
+
+// Kiosco virtual (celular del visitante): su propio chunk, aparte de las vistas de la app.
+const VirtualKioskView = lazy(() => import("./views/VirtualKioskView").then((module) => ({ default: module.VirtualKioskView })));
 
 export default function Router() {
   return (
@@ -235,6 +241,16 @@ export default function Router() {
             } 
           />
           
+          {/* Acceso por QR (afiche del kiosco virtual): solo el Administrador del condominio */}
+          <Route
+            path={VIRTUAL_ACCESS_PATH}
+            element={
+              <ProtectedRoute permission={VIRTUAL_ACCESS_PERMISSION}>
+                <VirtualAccessView />
+              </ProtectedRoute>
+            }
+          />
+
           {/* Auditoría */}
           <Route 
             path="/settings/audit" 
@@ -400,6 +416,20 @@ export default function Router() {
                 <DigitalConciergeView />
             } 
           />
+
+        {/*
+          Kiosco virtual: el QR impreso en el acceso abre esto en el celular del visitante. Pública, sin layout ni
+          guard. Como `/digital-concierge`, `isKioskRoute` cubre `/acceso`: no se monta el socket de la sesión, los
+          diálogos de aprobación, el aviso de versión ni el service worker de avisos.
+        */}
+        <Route
+          path="/acceso/:accessToken"
+          element={
+            <Suspense fallback={<div className="min-h-dvh bg-bg" />}>
+              <VirtualKioskView />
+            </Suspense>
+          }
+        />
 
         {/* Páginas de Error - Sin layout */}
         <Route path="/403" element={<ForbiddenView />} />

@@ -479,6 +479,64 @@ describe('HubsService', () => {
     });
   });
 
+  describe('kiosco virtual: solo se gestiona desde /concierge/virtual-access', () => {
+    const virtualHub = {
+      hubId: 'vk-001',
+      type: HubType.VIRTUAL_KIOSK,
+      organizationId: baseDto.organizationId,
+      active: true,
+      secretHash: null,
+      publicAccessToken: 'AbCdEfGhIjKlMnOpQrStUv',
+    } as Hub;
+
+    it('provision con type=virtual-kiosk -> 400 sin guardar', async () => {
+      hubRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.provision({ ...baseDto, type: HubType.VIRTUAL_KIOSK }),
+      ).rejects.toThrow(BadRequestException);
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- jest.fn() mock
+      expect(hubRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('update de un kiosco virtual (o convertir un hub en virtual) -> 409 sin guardar', async () => {
+      hubRepository.findOne.mockResolvedValue({ ...virtualHub });
+      await expect(service.update('vk-001', { active: false })).rejects.toThrow(
+        ConflictException,
+      );
+
+      hubRepository.findOne.mockResolvedValue({
+        hubId: 'hub-001',
+        type: HubType.PHYSICAL_HUB,
+      } as Hub);
+      await expect(
+        service.update('hub-001', { type: HubType.VIRTUAL_KIOSK }),
+      ).rejects.toThrow(ConflictException);
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- jest.fn() mock
+      expect(hubRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('rotateSecret -> 409: no tiene secret que rotar', async () => {
+      hubRepository.findOne.mockResolvedValue({ ...virtualHub });
+
+      await expect(service.rotateSecret('vk-001')).rejects.toThrow(
+        ConflictException,
+      );
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- jest.fn() mock
+      expect(hubRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('la vista pública nunca incluye publicAccessToken ni secretHash', async () => {
+      hubRepository.findOne.mockResolvedValue({ ...virtualHub });
+
+      const view = await service.findByHubId('vk-001');
+
+      expect(view).not.toHaveProperty('publicAccessToken');
+      expect(view).not.toHaveProperty('secretHash');
+      expect(JSON.stringify(view)).not.toContain('AbCdEfGhIjKlMnOpQrStUv');
+    });
+  });
+
   describe('findByHubId', () => {
     it('lanza NotFoundException si el hub no existe', async () => {
       hubRepository.findOne.mockResolvedValue(null);

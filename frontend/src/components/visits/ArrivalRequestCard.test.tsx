@@ -199,6 +199,45 @@ describe('ArrivalRequestCard', () => {
     expect(within(card).getByRole('button', { name: 'Dejar entrar' })).toBeEnabled()
   })
 
+  describe('llamada desde el QR del acceso (kiosco virtual)', () => {
+    it('con channel "virtual-kiosk" lo dice y advierte, ANTES de los botones de decisión', async () => {
+      notificationsMock.notifications = [arrivalNotification({ channel: 'virtual-kiosk' })]
+      mockBackend()
+      mockRequestDetail({ channel: 'virtual-kiosk' })
+      await renderReady()
+
+      const card = screen.getByRole('region', { name: 'Llamada desde el QR del acceso' })
+      const note = within(card).getByRole('note')
+      expect(note).toHaveTextContent('No confirma que la persona esté en la entrada')
+      expect(card).toHaveTextContent('Llamó hace 2 minutos')
+      const accept = within(card).getByRole('button', { name: 'Dejar entrar' })
+      // DOCUMENT_POSITION_FOLLOWING: el botón va después de la advertencia en el orden de lectura.
+      expect(note.compareDocumentPosition(accept) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    })
+
+    it('basta con que lo diga el aviso, aunque el detalle no se pueda pedir', async () => {
+      notificationsMock.notifications = [arrivalNotification({ channel: 'virtual-kiosk' })]
+      mockBackend()
+      apiMock.get.mockRejectedValue(new Error('sin red'))
+      await renderReady()
+
+      expect(screen.getByRole('region', { name: 'Llamada desde el QR del acceso' })).toHaveTextContent(
+        'No confirma que la persona esté en la entrada',
+      )
+    })
+
+    it('sin el campo todo queda como siempre: ni etiqueta ni advertencia', async () => {
+      mockBackend()
+      mockRequestDetail()
+      await renderReady()
+
+      const card = screen.getByRole('region', { name: 'Hay alguien en la entrada' })
+      expect(within(card).queryByRole('note')).not.toBeInTheDocument()
+      expect(card).not.toHaveTextContent('QR')
+      expect(card).not.toHaveTextContent('No confirma')
+    })
+  })
+
   it('si no se puede pedir el detalle, muestra la patente enmascarada tal cual y no la deforma', async () => {
     mockBackend()
     apiMock.get.mockRejectedValue(new Error('sin red'))

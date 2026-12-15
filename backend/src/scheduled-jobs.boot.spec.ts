@@ -176,4 +176,34 @@ describe('Arranque: crons registrados (Fase 4 · P7, QA A2)', () => {
       moduleRef.get(MediamtxSyncService, { strict: false }),
     ).not.toThrow();
   });
+
+  it('las llamadas del kiosco virtual: el socket /visitor, el registro, el router y el limitador son providers estáticos', () => {
+    // The `/visitor` gateway must be a singleton (Nest does not mount a
+    // request-scoped gateway) and so must everything holding shared state:
+    // the call slots, the event routing and the alert bookkeeping.
+    const { VisitorGateway } = jest.requireActual<
+      typeof import('./digital-concierge/virtual-access/visitor.gateway')
+    >('./digital-concierge/virtual-access/visitor.gateway');
+    const { ConciergeEventRouter } = jest.requireActual<
+      typeof import('./digital-concierge/virtual-access/concierge-event-router')
+    >('./digital-concierge/virtual-access/concierge-event-router');
+    const { VirtualCallLimiter } = jest.requireActual<
+      typeof import('./digital-concierge/virtual-access/virtual-call-limiter')
+    >('./digital-concierge/virtual-access/virtual-call-limiter');
+    const { LiveCallRegistry } = jest.requireActual<
+      typeof import('./digital-concierge/services/live-call.registry')
+    >('./digital-concierge/services/live-call.registry');
+
+    const gateway = moduleRef.get(VisitorGateway, { strict: false });
+    expect(gateway).toBeInstanceOf(VisitorGateway);
+    expect(
+      moduleRef.get(ConciergeEventRouter, { strict: false }),
+    ).toBeInstanceOf(ConciergeEventRouter);
+    expect(moduleRef.get(VirtualCallLimiter, { strict: false })).toBeInstanceOf(
+      VirtualCallLimiter,
+    );
+    expect(moduleRef.get(LiveCallRegistry, { strict: false })).toBeInstanceOf(
+      LiveCallRegistry,
+    );
+  });
 });

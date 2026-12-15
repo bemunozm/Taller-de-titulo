@@ -39,7 +39,7 @@ export class ConsultarEstadoSolicitudTool
   readonly access = 'read' as const;
   readonly requiresApproval = false;
   readonly requiredScopes = ['digital-concierge.access'];
-  readonly allowedChannels = ['web-kiosk'] as const;
+  readonly allowedChannels = ['web-kiosk', 'virtual-kiosk'] as const;
 
   constructor(private readonly conciergeService: DigitalConciergeService) {}
 
