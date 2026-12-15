@@ -2,6 +2,8 @@ import {
   CanActivate,
   ExecutionContext,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   UnauthorizedException,
@@ -19,6 +21,10 @@ import {
   VISITOR_TOKEN_HEADER,
   VisitorSessionTokens,
 } from './visitor-session-tokens';
+import {
+  VISITOR_SESSION_THROTTLED_MESSAGE,
+  VisitorSessionFailureLimiter,
+} from './visitor-session-failure-limiter';
 import {
   type VirtualHubState,
   VirtualHubStateCache,
@@ -45,6 +51,8 @@ export interface AuthenticatedVisitor {
 
 interface VisitorRequest {
   headers?: IncomingHttpHeaders;
+  ip?: string;
+  socket?: { remoteAddress?: string };
   hub?: AuthenticatedHub;
   tenantContext?: TenantContext;
   visitor?: AuthenticatedVisitor;
@@ -86,6 +94,7 @@ export class VisitorSessionGuard implements CanActivate {
     private readonly tokens: VisitorSessionTokens,
     private readonly stateCache: VirtualHubStateCache,
     private readonly reflector: Reflector,
+    private readonly failureLimiter: VisitorSessionFailureLimiter,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -98,6 +107,7 @@ export class VisitorSessionGuard implements CanActivate {
 
     const identity = await this.authenticate(raw);
     if (!identity) {
+      this.countFailure(request);
       throw new UnauthorizedException(VISITOR_UNAUTHORIZED_MESSAGE);
     }
 
@@ -137,7 +147,9 @@ export class VisitorSessionGuard implements CanActivate {
       claims.tokenFingerprint,
     );
     if (rejection) {
-      this.logger.warn(
+      // `debug`: a signed token of a rotated poster would otherwise write one
+      // line per request with no cap.
+      this.logger.debug(
         `Sesión de visitante rechazada (hubId=${claims.hubId}, motivo=${rejection})`,
       );
       return null;
@@ -148,6 +160,24 @@ export class VisitorSessionGuard implements CanActivate {
       visitorId: claims.visitorId,
       expiresAt: claims.exp * 1000,
     };
+  }
+
+  /**
+   * An invalid visitor token over HTTP counts as a failure of its client IP
+   * (same limiter of the session opening). An IP over the limit gets 429
+   * instead of 401 until its window slides. This runs only AFTER the token
+   * failed verification: a valid session is never blocked by the failures of
+   * other clients behind the same public IP.
+   */
+  private countFailure(request: VisitorRequest): void {
+    const ip = request.ip ?? request.socket?.remoteAddress;
+    if (this.failureLimiter.isBlocked(ip)) {
+      throw new HttpException(
+        VISITOR_SESSION_THROTTLED_MESSAGE,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    this.failureLimiter.recordFailure(ip);
   }
 
   private rejectionReason(

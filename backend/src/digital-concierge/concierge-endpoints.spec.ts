@@ -63,6 +63,7 @@ import {
 import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
 import { VirtualHubStateCache } from './virtual-access/virtual-hub-state-cache';
 import { VisitorSessionGuard } from './virtual-access/visitor-session.guard';
+import { VisitorSessionFailureLimiter } from './virtual-access/visitor-session-failure-limiter';
 import { VisitorSessionTokens } from './virtual-access/visitor-session-tokens';
 import { DigitalConciergeService } from './services/digital-concierge.service';
 import { ResidentDecisionBus } from './services/resident-decision.bus';
@@ -391,6 +392,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
         HubCredentialCache,
         ConciergeAuthGuard,
         VisitorSessionGuard,
+        VisitorSessionFailureLimiter,
         VirtualHubStateCache,
         { provide: VisitorSessionTokens, useValue: visitorTokens },
         AuthorizedContextFactory,

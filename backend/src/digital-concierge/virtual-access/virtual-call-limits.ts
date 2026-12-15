@@ -18,6 +18,11 @@ export const VIRTUAL_CALL_MAX_STARTS_PER_IP = 3;
  * low enough that the answers cannot be used to enumerate houses at speed.
  */
 export const VIRTUAL_CALL_MAX_REJECTIONS_PER_IP = 10;
+/**
+ * Calls a client IP (IPv6: its /64) may start per calendar day (Chile). It
+ * bounds how much of the condominium's daily cap one network can use.
+ */
+export const VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY = 6;
 /** Window of both per-IP limits. */
 export const VIRTUAL_CALL_IP_WINDOW_MS = 10 * 60_000;
 /** Client IPs with call attempts kept in memory (each counter). */

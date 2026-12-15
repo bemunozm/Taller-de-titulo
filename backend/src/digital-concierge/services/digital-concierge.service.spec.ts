@@ -3165,6 +3165,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
             organizationId: ORG,
             visitorId: 'visitor-A',
             targetFamilyId: FAMILY,
+            targetFamilyCandidates: null,
             destinationHouse: 'A-15',
             visitorSocketId: null,
           }),
@@ -3296,9 +3297,19 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
           where: {
             organizationId: ORG,
             source: 'virtual-kiosk',
+            voiceEstablishedAt: Not(IsNull()),
             createdAt: MoreThanOrEqual(since),
           },
         });
+      });
+
+      it('markVoiceEstablished: marca la sesión para que empiece a contar', async () => {
+        await service.markVoiceEstablished(SESSION_ID);
+
+        expect(sessionRepository.update).toHaveBeenCalledWith(
+          { sessionId: SESSION_ID },
+          { voiceEstablishedAt: expect.any(Date) as Date },
+        );
       });
 
       it('tope por casa: filtra por la familia fijada y puede excluir la sesión que pregunta', async () => {
@@ -3317,6 +3328,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
             organizationId: ORG,
             source: 'virtual-kiosk',
             targetFamilyId: FAMILY,
+            voiceEstablishedAt: Not(IsNull()),
             createdAt: MoreThanOrEqual(since),
           },
         });
@@ -3325,6 +3337,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
             organizationId: ORG,
             source: 'virtual-kiosk',
             targetFamilyId: FAMILY,
+            voiceEstablishedAt: Not(IsNull()),
             createdAt: MoreThanOrEqual(since),
             sessionId: Not(SESSION_ID),
           },
@@ -3388,7 +3401,10 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       it('casa ambigua al crear (sin fijar): se fija en el primer aviso si está bajo el tope', async () => {
         useResidents(resident('r1', FAMILY));
         count.mockResolvedValue(VIRTUAL_CALL_MAX_PER_HOUSE - 1);
-        const session = virtualSession({ targetFamilyId: null });
+        const session = virtualSession({
+          targetFamilyId: null,
+          targetFamilyCandidates: [OTHER_FAMILY, FAMILY],
+        });
 
         const result = await service.notifyResident(
           session,
@@ -3416,7 +3432,10 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       it(`casa ambigua al crear y ya con ${VIRTUAL_CALL_MAX_PER_HOUSE} llamadas en la ventana -> no avisa ni la fija`, async () => {
         useResidents(resident('r1', FAMILY));
         count.mockResolvedValue(VIRTUAL_CALL_MAX_PER_HOUSE);
-        const session = virtualSession({ targetFamilyId: null });
+        const session = virtualSession({
+          targetFamilyId: null,
+          targetFamilyCandidates: [FAMILY],
+        });
 
         const result = await service.notifyResident(
           session,
@@ -3432,6 +3451,37 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         expect(visitsService.create).not.toHaveBeenCalled();
         expect(notificationsService.notify).not.toHaveBeenCalled();
       });
+
+      it.each([
+        ['otra casa del condominio', ['family-a303', 'family-b303']],
+        ['sin candidatas guardadas', null],
+        ['lista vacía', []],
+      ])(
+        'casa ambigua al crear: una casa que NO estaba entre las candidatas del número marcado (%s) -> no avisa ni la fija',
+        async (_label, candidates) => {
+          useResidents(resident('r1', FAMILY));
+          const session = virtualSession({
+            targetFamilyId: null,
+            targetFamilyCandidates: candidates,
+          });
+
+          const result = await service.notifyResident(
+            session,
+            { residentes_ids: ['r1'] },
+            SCOPE,
+          );
+
+          expect(result).toEqual({
+            notificado: false,
+            mensaje: VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE,
+          });
+          expect(session.targetFamilyId).toBeNull();
+          expect(count).not.toHaveBeenCalled();
+          expect(visitsService.create).not.toHaveBeenCalled();
+          expect(notificationsService.notify).not.toHaveBeenCalled();
+          expect(sessionRepository.update).not.toHaveBeenCalled();
+        },
+      );
 
       it('una sesión de kiosko fijo no pasa por la regla (sin conteo ni casa fijada)', async () => {
         useResidents(resident('r9', OTHER_FAMILY));

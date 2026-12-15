@@ -6,6 +6,7 @@ import {
   VIRTUAL_CALL_IP_WINDOW_MS,
   VIRTUAL_CALL_MAX_REJECTIONS_PER_IP,
   VIRTUAL_CALL_MAX_STARTS_PER_IP,
+  VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY,
   VIRTUAL_CALL_MAX_TRACKED_IPS,
   VIRTUAL_CALL_LIMITER_MAX_ORGS,
   VIRTUAL_CALL_MAX_CONCURRENT_PER_HUB,
@@ -17,6 +18,7 @@ import {
 describe('VirtualCallLimiter (alertas de las llamadas por la vía virtual)', () => {
   const ORG = 'org-1';
   const T0 = 1_800_000_000_000;
+  const DAY_MS = 24 * 60 * 60_000;
   let limiter: VirtualCallLimiter;
 
   beforeEach(() => {
@@ -108,19 +110,116 @@ describe('VirtualCallLimiter (alertas de las llamadas por la vía virtual)', () 
       expect(limiter.isIpBlocked('2001:db8:1:2::1', T0)).toBe(false);
     });
 
-    it('memoria acotada: tope de IPs y purga por expiración', () => {
+    it('memoria acotada: tope de IPs y purga por expiración (el conteo diario, al cambiar de día)', () => {
       for (let i = 0; i < VIRTUAL_CALL_MAX_TRACKED_IPS + 100; i++) {
         const ip = `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`;
         limiter.tryConsumeStart(ip, T0);
         limiter.recordIpRejection(ip, T0);
+        limiter.claimBlockedNotice(ip, T0);
       }
+      // Four bounded per-IP maps: starts (window), starts (day), rejections
+      // and blocked notices.
       expect(limiter.size()).toBeLessThanOrEqual(
-        2 * VIRTUAL_CALL_MAX_TRACKED_IPS,
+        4 * VIRTUAL_CALL_MAX_TRACKED_IPS,
       );
 
       limiter.purge(T0 + VIRTUAL_CALL_IP_WINDOW_MS + 1);
+      // Same day: only the daily starts are left.
+      expect(limiter.size()).toBeLessThanOrEqual(VIRTUAL_CALL_MAX_TRACKED_IPS);
+
+      limiter.purge(T0 + DAY_MS);
 
       expect(limiter.size()).toBe(0);
+    });
+  });
+
+  describe(`tope diario por IP (${VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY} llamadas por día de Chile)`, () => {
+    const IP = '203.0.113.7';
+    // 2026-12-15 10:00 in Chile (UTC-3).
+    const MORNING = Date.parse('2026-12-15T13:00:00.000Z');
+    const STEP = VIRTUAL_CALL_IP_WINDOW_MS + 1;
+
+    /** Starts spaced past the short window, so only the daily cap applies. */
+    function startSpaced(ip: string, count: number, from: number): number {
+      let at = from;
+      for (let i = 0; i < count; i++) {
+        expect(limiter.tryConsumeStart(ip, at)).toBe(true);
+        at += STEP;
+      }
+      return at;
+    }
+
+    it('el valor documentado', () => {
+      expect(VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY).toBe(6);
+    });
+
+    it(`la ${VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY + 1}.ª llamada del día desde la misma IP no se concede y la IP queda bloqueada`, () => {
+      const at = startSpaced(
+        IP,
+        VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY,
+        MORNING,
+      );
+
+      expect(limiter.isIpBlocked(IP, at)).toBe(true);
+      expect(limiter.tryConsumeStart(IP, at)).toBe(false);
+      expect(limiter.isIpBlocked('203.0.113.8', at)).toBe(false);
+    });
+
+    it('el día que cuenta es el de Chile: a las 00:00 de Chile se recupera el cupo (no a las 00:00 UTC)', () => {
+      startSpaced(IP, VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY, MORNING);
+
+      // 2026-12-16 00:30 UTC is still the 15th in Chile.
+      expect(
+        limiter.isIpBlocked(IP, Date.parse('2026-12-16T00:30:00.000Z')),
+      ).toBe(true);
+      // 2026-12-16 03:00 UTC = 00:00 in Chile.
+      expect(
+        limiter.tryConsumeStart(IP, Date.parse('2026-12-16T03:00:00.000Z')),
+      ).toBe(true);
+    });
+
+    it('IPv6 cuenta por /64', () => {
+      startSpaced(
+        '2001:db8:5:5::1',
+        VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY,
+        MORNING,
+      );
+
+      expect(
+        limiter.isIpBlocked('2001:db8:5:5:ffff::9', MORNING + DAY_MS / 2),
+      ).toBe(true);
+    });
+
+    it('un inicio rechazado por el tope diario no suma', () => {
+      const at = startSpaced(
+        IP,
+        VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY,
+        MORNING,
+      );
+      for (let i = 0; i < 20; i++) {
+        limiter.tryConsumeStart(IP, at + i);
+      }
+
+      expect(
+        limiter.tryConsumeStart(IP, Date.parse('2026-12-16T03:00:00.000Z')),
+      ).toBe(true);
+    });
+  });
+
+  describe('aviso de IP bloqueada: uno por ventana e IP', () => {
+    it('solo el primero de la ventana; otra IP tiene el suyo; pasada la ventana, otro', () => {
+      expect(limiter.claimBlockedNotice('203.0.113.7', T0)).toBe(true);
+      expect(limiter.claimBlockedNotice('203.0.113.7', T0 + 1_000)).toBe(false);
+      expect(limiter.claimBlockedNotice('::ffff:203.0.113.7', T0 + 2_000)).toBe(
+        false,
+      );
+      expect(limiter.claimBlockedNotice('203.0.113.8', T0 + 1_000)).toBe(true);
+      expect(
+        limiter.claimBlockedNotice(
+          '203.0.113.7',
+          T0 + VIRTUAL_CALL_IP_WINDOW_MS,
+        ),
+      ).toBe(true);
     });
   });
 

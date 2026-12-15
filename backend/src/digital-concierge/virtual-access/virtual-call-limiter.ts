@@ -1,4 +1,5 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { startOfZonedDay } from '../../dashboard/metrics/metrics-time';
 import {
   clientIpKey,
   SlidingWindowCounter,
@@ -7,7 +8,9 @@ import {
   VIRTUAL_CALL_DAILY_ALERT_WINDOW_MS,
   VIRTUAL_CALL_IP_WINDOW_MS,
   VIRTUAL_CALL_MAX_REJECTIONS_PER_IP,
+  VIRTUAL_CALL_DAY_TIME_ZONE,
   VIRTUAL_CALL_MAX_STARTS_PER_IP,
+  VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY,
   VIRTUAL_CALL_MAX_TRACKED_IPS,
   VIRTUAL_CALL_LIMITER_MAX_ORGS,
   VIRTUAL_CALL_REJECTION_ALERT_THRESHOLD,
@@ -16,6 +19,12 @@ import {
 
 const CLEANUP_INTERVAL_MS = 60_000;
 
+interface DailyStarts {
+  /** Start of the calendar day (epoch ms) the count belongs to. */
+  day: number;
+  count: number;
+}
+
 /**
  * In-memory limits of the visitor voice calls (virtual kiosk):
  *
@@ -23,7 +32,10 @@ const CLEANUP_INTERVAL_MS = 60_000;
  *    same window: calls actually started (`VIRTUAL_CALL_MAX_STARTS_PER_IP`) and
  *    rejected attempts (`VIRTUAL_CALL_MAX_REJECTIONS_PER_IP`). They depend on
  *    the outcome of the attempt, which a throttler guard cannot know. An IP over
- *    either one is blocked until its window slides.
+ *    either one is blocked until its window slides. Plus a per-IP cap of calls
+ *    started per calendar day (`VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY`), so
+ *    one network cannot use up the condominium's daily cap. In memory: a
+ *    restart of the backend forgets these counts.
  *  - Alert bookkeeping per condominium: WHEN the gate staff is told, at most
  *    once per window. Alerts never block anyone.
  *
@@ -52,6 +64,8 @@ export class VirtualCallLimiter implements OnModuleDestroy {
     VIRTUAL_CALL_MAX_REJECTIONS_PER_IP,
     VIRTUAL_CALL_MAX_TRACKED_IPS,
   );
+  private readonly dailyStartsByIp = new Map<string, DailyStarts>();
+  private readonly lastBlockedNoticeAt = new Map<string, number>();
   private readonly lastRejectionAlertAt = new Map<string, number>();
   private readonly lastDailyAlertAt = new Map<string, number>();
   private readonly cleanupTimer: NodeJS.Timeout;
@@ -74,6 +88,7 @@ export class VirtualCallLimiter implements OnModuleDestroy {
   isIpBlocked(ip: string | undefined, now: number = Date.now()): boolean {
     const key = clientIpKey(ip);
     return (
+      this.dailyStarts(key, now) >= VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY ||
       this.startsByIp.count(key, now) >= VIRTUAL_CALL_MAX_STARTS_PER_IP ||
       this.rejectionsByIp.count(key, now) >= VIRTUAL_CALL_MAX_REJECTIONS_PER_IP
     );
@@ -86,10 +101,36 @@ export class VirtualCallLimiter implements OnModuleDestroy {
    */
   tryConsumeStart(ip: string | undefined, now: number = Date.now()): boolean {
     const key = clientIpKey(ip);
-    if (this.startsByIp.count(key, now) >= VIRTUAL_CALL_MAX_STARTS_PER_IP) {
+    const today = this.dailyStarts(key, now);
+    if (
+      today >= VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY ||
+      this.startsByIp.count(key, now) >= VIRTUAL_CALL_MAX_STARTS_PER_IP
+    ) {
       return false;
     }
     this.startsByIp.add(key, now);
+    this.dailyStartsByIp.delete(key);
+    this.dailyStartsByIp.set(key, { day: dayStart(now), count: today + 1 });
+    evictOldest(this.dailyStartsByIp, VIRTUAL_CALL_MAX_TRACKED_IPS);
+    return true;
+  }
+
+  /**
+   * `true` ONCE per window and IP: the caller may log and audit that a blocked
+   * IP keeps trying. Every other blocked attempt of that IP stays silent.
+   */
+  claimBlockedNotice(
+    ip: string | undefined,
+    now: number = Date.now(),
+  ): boolean {
+    const key = clientIpKey(ip);
+    const last = this.lastBlockedNoticeAt.get(key);
+    if (last !== undefined && now - last < VIRTUAL_CALL_IP_WINDOW_MS) {
+      return false;
+    }
+    this.lastBlockedNoticeAt.delete(key);
+    this.lastBlockedNoticeAt.set(key, now);
+    evictOldest(this.lastBlockedNoticeAt, VIRTUAL_CALL_MAX_TRACKED_IPS);
     return true;
   }
 
@@ -141,6 +182,8 @@ export class VirtualCallLimiter implements OnModuleDestroy {
       this.rejections.size() +
       this.startsByIp.size() +
       this.rejectionsByIp.size() +
+      this.dailyStartsByIp.size +
+      this.lastBlockedNoticeAt.size +
       this.lastRejectionAlertAt.size +
       this.lastDailyAlertAt.size
     );
@@ -150,6 +193,13 @@ export class VirtualCallLimiter implements OnModuleDestroy {
     this.rejections.purge(now);
     this.startsByIp.purge(now);
     this.rejectionsByIp.purge(now);
+    const today = dayStart(now);
+    for (const [key, entry] of [...this.dailyStartsByIp]) {
+      if (entry.day !== today) {
+        this.dailyStartsByIp.delete(key);
+      }
+    }
+    purgeOlderThan(this.lastBlockedNoticeAt, VIRTUAL_CALL_IP_WINDOW_MS, now);
     purgeOlderThan(
       this.lastRejectionAlertAt,
       VIRTUAL_CALL_REJECTION_ALERT_WINDOW_MS,
@@ -160,6 +210,12 @@ export class VirtualCallLimiter implements OnModuleDestroy {
       VIRTUAL_CALL_DAILY_ALERT_WINDOW_MS,
       now,
     );
+  }
+
+  /** Calls the IP started in the calendar day of `now`. */
+  private dailyStarts(key: string, now: number): number {
+    const entry = this.dailyStartsByIp.get(key);
+    return entry && entry.day === dayStart(now) ? entry.count : 0;
   }
 
   private claimAlert(
@@ -182,6 +238,20 @@ export class VirtualCallLimiter implements OnModuleDestroy {
       lastAlertAt.delete(oldest.value);
     }
     return true;
+  }
+}
+
+function dayStart(now: number): number {
+  return startOfZonedDay(new Date(now), VIRTUAL_CALL_DAY_TIME_ZONE).getTime();
+}
+
+function evictOldest<V>(map: Map<string, V>, maxKeys: number): void {
+  while (map.size > maxKeys) {
+    const oldest = map.keys().next();
+    if (oldest.done) {
+      return;
+    }
+    map.delete(oldest.value);
   }
 }
 

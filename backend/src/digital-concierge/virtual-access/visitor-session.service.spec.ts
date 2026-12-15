@@ -257,7 +257,7 @@ describe('VisitorSessionService', () => {
     );
   });
 
-  it('tras el máximo de fallos la IP recibe 429 incluso con un token válido', async () => {
+  it('tras el máximo de fallos la IP recibe 429 para tokens DESCONOCIDOS, pero el token válido sigue abriendo sesión (CGNAT)', async () => {
     for (let i = 0; i < VISITOR_SESSION_MAX_FAILURES_PER_IP; i += 1) {
       await expect(service.open('ZzYyXxWwVvUuTtSsRrQqPp', IP)).rejects.toThrow(
         NotFoundException,
@@ -265,23 +265,45 @@ describe('VisitorSessionService', () => {
     }
 
     const blocked = await service
-      .open(ACCESS_TOKEN, IP)
+      .open('ZzYyXxWwVvUuTtSsRrQqPp', IP)
       .catch((error: unknown) => error);
     expect(blocked).toBeInstanceOf(HttpException);
     expect((blocked as HttpException).getStatus()).toBe(429);
-    // Otra IP no se ve afectada.
+    // Whoever brings the valid token is never locked out by others' garbage.
+    await expect(service.open(ACCESS_TOKEN, IP)).resolves.toMatchObject({
+      condominium: { name: 'Condominio San Lorenzo' },
+    });
     await expect(
       service.open(ACCESS_TOKEN, '198.51.100.9'),
     ).resolves.toBeDefined();
   });
 
-  it('un acierto NO perdona los fallos previos de la IP', async () => {
-    for (let i = 0; i < VISITOR_SESSION_MAX_FAILURES_PER_IP - 1; i += 1) {
+  it('bloqueada, la IP sigue consultando el hub (misma ruta de código: tiempos similares) y un token deshabilitado también recibe 429', async () => {
+    for (let i = 0; i < VISITOR_SESSION_MAX_FAILURES_PER_IP; i += 1) {
+      await service.open('ZzYyXxWwVvUuTtSsRrQqPp', IP).catch(() => undefined);
+    }
+    findOne.mockClear();
+    hubs = [makeHub({ active: false })];
+
+    const disabled = await service
+      .open(ACCESS_TOKEN, IP)
+      .catch((error: unknown) => error);
+
+    expect(findOne).toHaveBeenCalledTimes(1);
+    expect((disabled as HttpException).getStatus()).toBe(429);
+  });
+
+  it('un acierto NO perdona los fallos previos de la IP: los desconocidos siguen bloqueados', async () => {
+    for (let i = 0; i < VISITOR_SESSION_MAX_FAILURES_PER_IP; i += 1) {
       await service.open('ZzYyXxWwVvUuTtSsRrQqPp', IP).catch(() => undefined);
       await service.open(ACCESS_TOKEN, IP);
     }
-    await service.open('ZzYyXxWwVvUuTtSsRrQqPp', IP).catch(() => undefined);
 
-    await expect(service.open(ACCESS_TOKEN, IP)).rejects.toThrow(HttpException);
+    const blocked = await service
+      .open('ZzYyXxWwVvUuTtSsRrQqPp', IP)
+      .catch((error: unknown) => error);
+    expect((blocked as HttpException).getStatus()).toBe(429);
+    // Blocked attempts do not extend the block.
+    expect(limiter.size()).toBe(1);
   });
 });

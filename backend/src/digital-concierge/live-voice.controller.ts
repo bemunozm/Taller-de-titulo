@@ -25,6 +25,7 @@ import {
   CreateLiveVoiceSessionDto,
   type CreateLiveVoiceSessionResponseDto,
   EndLiveVoiceSessionDto,
+  LIVE_VOICE_ERROR_CODES,
   type LiveVoiceEndReason,
 } from './dto/live-voice.dto';
 import {
@@ -45,6 +46,7 @@ import {
   type VirtualCallRequest,
 } from './services/virtual-call-admission.service';
 import { AllowVisitorSessions } from './virtual-access/allow-visitor-sessions.decorator';
+import { VIRTUAL_CALL_TOO_MANY_MESSAGE } from './virtual-access/virtual-call-limits';
 import type { AuthenticatedVisitor } from './virtual-access/visitor-session.guard';
 
 type VoiceRequest = Request &
@@ -93,7 +95,13 @@ export class LiveVoiceController {
    */
   @Post('sessions')
   @AllowVisitorSessions()
-  @RateLimit('concierge-session-start')
+  @RateLimit('concierge-session-start', {
+    // One single 429 for a visitor, whichever limit of this route it hits.
+    visitorError: {
+      message: VIRTUAL_CALL_TOO_MANY_MESSAGE,
+      code: LIVE_VOICE_ERROR_CODES.TOO_MANY_CALLS,
+    },
+  })
   async createSession(
     @Body() dto: CreateLiveVoiceSessionDto,
     @Req() req: VoiceRequest,
@@ -170,6 +178,7 @@ export class LiveVoiceController {
           organizationId: caller.organizationId,
           visitorId: caller.visitorId,
           targetFamilyId: admitted.targetFamilyId,
+          targetFamilyCandidates: admitted.targetFamilyCandidates,
           destinationHouse: admitted.destinationHouse,
         };
       }

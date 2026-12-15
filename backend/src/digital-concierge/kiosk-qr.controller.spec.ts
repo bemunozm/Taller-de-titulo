@@ -24,6 +24,7 @@ import { KioskQrController } from './kiosk-qr.controller';
 import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
 import { KioskQrService } from './services/kiosk-qr.service';
 import { VirtualHubStateCache } from './virtual-access/virtual-hub-state-cache';
+import { VisitorSessionFailureLimiter } from './virtual-access/visitor-session-failure-limiter';
 import { VisitorSessionGuard } from './virtual-access/visitor-session.guard';
 import { VisitorSessionTokens } from './virtual-access/visitor-session-tokens';
 
@@ -130,6 +131,7 @@ describe('POST /concierge/qr/redeem', () => {
         ConciergeAuthGuard,
         HubAuthGuard,
         VisitorSessionGuard,
+        VisitorSessionFailureLimiter,
         HubAuthFailureLimiter,
         HubCredentialCache,
         { provide: VisitorSessionTokens, useValue: tokens },

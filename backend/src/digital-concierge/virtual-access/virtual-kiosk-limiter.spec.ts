@@ -3,8 +3,10 @@ import {
   VIRTUAL_FAILURE_ALERT_THRESHOLD,
   VIRTUAL_FAILURE_ALERT_WINDOW_MS,
   VIRTUAL_LIMITER_MAX_ORGS,
+  VIRTUAL_REDEEM_CLEAN_IP_RESERVE_PER_MINUTE,
   VIRTUAL_REDEEM_FUSE_WINDOW_MS,
   VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG,
+  VIRTUAL_REDEEM_THROTTLE_NOTICE_WINDOW_MS,
   VirtualKioskLimiter,
 } from './virtual-kiosk-limiter';
 import {
@@ -82,24 +84,84 @@ describe('VirtualKioskLimiter', () => {
     });
   });
 
-  describe('fusible por condominio', () => {
-    it('admite 60 canjes por minuto y rechaza el siguiente; otro condominio no se afecta', () => {
+  describe('fusible por condominio (solo canjes fallidos, con reserva para IP limpias)', () => {
+    const OTHER_ORG = '22222222-2222-4222-8222-222222222222';
+
+    /** Saturates the fuse with failures of distinct "attacker" IPs. */
+    function saturate(now = T0): void {
       for (let i = 0; i < VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG; i += 1) {
-        expect(limiter.tryConsumeRedeem(ORG, T0)).toBe(true);
+        limiter.recordRedeemFailure(ORG, `10.9.${i}.1`, now);
       }
-      expect(limiter.tryConsumeRedeem(ORG, T0)).toBe(false);
-      expect(
-        limiter.tryConsumeRedeem('22222222-2222-4222-8222-222222222222', T0),
-      ).toBe(true);
+    }
+
+    it('los aciertos no consumen: sin fallos, cualquier cantidad de canjes pasa', () => {
+      for (let i = 0; i < VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG * 3; i += 1) {
+        expect(limiter.allowRedeem(ORG, '1.1.1.1', T0)).toBe(true);
+      }
     });
 
-    it('se libera al pasar la ventana', () => {
-      for (let i = 0; i < VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG; i += 1) {
-        limiter.tryConsumeRedeem(ORG, T0);
+    it('bajo el fusible pasa todo, también una IP con fallos', () => {
+      for (let i = 0; i < VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG - 1; i += 1) {
+        limiter.recordRedeemFailure(ORG, '1.1.1.1', T0);
       }
 
+      expect(limiter.allowRedeem(ORG, '1.1.1.1', T0)).toBe(true);
+    });
+
+    it('saturado: una IP con fallos en la ventana queda fuera; otro condominio no se afecta', () => {
+      saturate();
+
+      expect(limiter.allowRedeem(ORG, '10.9.0.1', T0)).toBe(false);
+      expect(limiter.allowRedeem(OTHER_ORG, '10.9.0.1', T0)).toBe(true);
+    });
+
+    it(`saturado: una IP SIN fallos todavía pasa, hasta la reserva de ${VIRTUAL_REDEEM_CLEAN_IP_RESERVE_PER_MINUTE} por minuto`, () => {
+      saturate();
+
+      for (let i = 0; i < VIRTUAL_REDEEM_CLEAN_IP_RESERVE_PER_MINUTE; i += 1) {
+        expect(limiter.allowRedeem(ORG, `172.16.0.${i}`, T0 + i)).toBe(true);
+      }
+      expect(limiter.allowRedeem(ORG, '172.16.9.9', T0 + 100)).toBe(false);
+    });
+
+    it('saturado: una IP limpia que falla deja de serlo (no puede seguir probando por la reserva)', () => {
+      saturate();
+
+      expect(limiter.allowRedeem(ORG, '172.16.0.1', T0)).toBe(true);
+      limiter.recordRedeemFailure(ORG, '172.16.0.1', T0);
+
+      expect(limiter.allowRedeem(ORG, '172.16.0.1', T0 + 1)).toBe(false);
+    });
+
+    it('IPv6: una IP "limpia" del mismo /64 que una con fallos no es limpia', () => {
+      saturate();
+      limiter.recordRedeemFailure(ORG, '2001:db8:1:1::1', T0);
+
+      expect(limiter.allowRedeem(ORG, '2001:db8:1:1::2', T0)).toBe(false);
+      expect(limiter.allowRedeem(ORG, '2001:db8:1:2::1', T0)).toBe(true);
+    });
+
+    it('el fusible y la reserva se liberan al pasar la ventana', () => {
+      saturate();
+      for (let i = 0; i < VIRTUAL_REDEEM_CLEAN_IP_RESERVE_PER_MINUTE; i += 1) {
+        limiter.allowRedeem(ORG, `172.16.0.${i}`, T0);
+      }
+      const later = T0 + VIRTUAL_REDEEM_FUSE_WINDOW_MS + 1;
+
+      expect(limiter.allowRedeem(ORG, '10.9.0.1', later)).toBe(true);
+    });
+
+    it('aviso de rechazos: uno por ventana, condominio y tipo', () => {
+      expect(limiter.claimThrottleNotice(ORG, 'fuse', T0)).toBe(true);
+      expect(limiter.claimThrottleNotice(ORG, 'fuse', T0 + 1_000)).toBe(false);
+      expect(limiter.claimThrottleNotice(ORG, 'pause', T0 + 1_000)).toBe(true);
+      expect(limiter.claimThrottleNotice(OTHER_ORG, 'fuse', T0)).toBe(true);
       expect(
-        limiter.tryConsumeRedeem(ORG, T0 + VIRTUAL_REDEEM_FUSE_WINDOW_MS + 1),
+        limiter.claimThrottleNotice(
+          ORG,
+          'fuse',
+          T0 + VIRTUAL_REDEEM_THROTTLE_NOTICE_WINDOW_MS,
+        ),
       ).toBe(true);
     });
   });
@@ -163,12 +225,21 @@ describe('VirtualKioskLimiter', () => {
 
   it('memoria acotada: muchos condominios no superan el tope de claves', () => {
     for (let i = 0; i < VIRTUAL_LIMITER_MAX_ORGS + 200; i += 1) {
-      limiter.tryConsumeRedeem(`org-${i}`, T0);
+      for (let n = 0; n < VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG; n += 1) {
+        limiter.recordRedeemFailure(`org-${i}`, '1.1.1.1', T0);
+      }
       limiter.recordFailureAndShouldAlert(`org-${i}`, T0);
     }
 
-    // Lo más antiguo se descartó (vuelve a tener cupo completo) y lo reciente se conserva.
-    expect(limiter.tryConsumeRedeem('org-0', T0)).toBe(true);
+    // Lo más antiguo se descartó (su fusible ya no está saturado) y lo reciente se conserva.
+    expect(limiter.allowRedeem('org-0', '1.1.1.1', T0)).toBe(true);
+    expect(
+      limiter.allowRedeem(
+        `org-${VIRTUAL_LIMITER_MAX_ORGS + 199}`,
+        '1.1.1.1',
+        T0,
+      ),
+    ).toBe(false);
   });
 });
 

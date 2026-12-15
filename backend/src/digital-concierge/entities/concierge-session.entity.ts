@@ -119,6 +119,24 @@ export class ConciergeSession {
   @Column({ type: 'uuid', nullable: true })
   targetFamilyId: string | null;
 
+  /**
+   * Virtual kiosk: a call created with an AMBIGUOUS house number (several
+   * houses share it) is not pinned yet; these are the families that matched
+   * the number. On its first notice the call can be pinned only to one of
+   * them, never to any other house of the condominium.
+   */
+  @Column({ type: 'jsonb', nullable: true })
+  targetFamilyCandidates: string[] | null;
+
+  /**
+   * Virtual kiosk: when the voice of the call was actually established (the
+   * provider created the session and the sideband attached). `null` for a
+   * request that failed before that. Only established calls count for the
+   * daily cap of the condominium and for the per-house cap.
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  voiceEstablishedAt: Date | null;
+
   // Fase 1, Bloque A1 (docs/modulos/agente-cerebro.md §7): tenant de la
   // sesión, derivado del Hub físico (`Hub.organizationId`, ver
   // ConciergeAuthGuard/HubAuthGuard) o de la sesión de usuario humano

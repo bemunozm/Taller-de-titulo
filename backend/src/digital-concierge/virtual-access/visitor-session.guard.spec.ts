@@ -1,6 +1,8 @@
 import {
   type ExecutionContext,
   ForbiddenException,
+  type HttpException,
+  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -9,6 +11,10 @@ import type { Repository } from 'typeorm';
 import { Hub, HubType } from '../../hub/entities/hub.entity';
 import { AllowVisitorSessions } from './allow-visitor-sessions.decorator';
 import { VirtualHubStateCache } from './virtual-hub-state-cache';
+import {
+  VISITOR_SESSION_MAX_FAILURES_PER_IP,
+  VisitorSessionFailureLimiter,
+} from './visitor-session-failure-limiter';
 import { VisitorSessionGuard } from './visitor-session.guard';
 import { VisitorSessionTokens } from './visitor-session-tokens';
 
@@ -29,9 +35,11 @@ describe('VisitorSessionGuard', () => {
   let hub: Partial<Hub> | null;
   let findOne: jest.Mock;
   let guard: VisitorSessionGuard;
+  let failureLimiter: VisitorSessionFailureLimiter;
 
   interface FakeRequest {
     headers: Record<string, string>;
+    ip?: string;
     hub?: unknown;
     tenantContext?: unknown;
     visitor?: unknown;
@@ -74,11 +82,13 @@ describe('VisitorSessionGuard', () => {
       publicAccessToken: ACCESS_TOKEN,
     };
     findOne = jest.fn(() => Promise.resolve(hub));
+    failureLimiter = new VisitorSessionFailureLimiter();
     guard = new VisitorSessionGuard(
       { findOne } as unknown as Repository<Hub>,
       tokens,
       cache,
       new Reflector(),
+      failureLimiter,
     );
   });
 
@@ -239,5 +249,103 @@ describe('VisitorSessionGuard', () => {
     await expect(
       guard.canActivate(contextFor(requestWith(token))),
     ).rejects.toThrow(UnauthorizedException);
+  });
+
+  describe('fallos por IP (token inválido por HTTP)', () => {
+    const IP = '203.0.113.7';
+
+    function from(token: string, ip = IP): ExecutionContext {
+      return contextFor({
+        ...requestWith(token),
+        ip,
+      });
+    }
+
+    /** A token signed by this server for a poster that was later rotated. */
+    function rotatedToken(): string {
+      return tokens.issue({
+        hubId: HUB_ID,
+        organizationId: ORG,
+        accessToken: 'AficheAnteriorRotado00',
+      }).token;
+    }
+
+    async function statusOf(context: ExecutionContext): Promise<number> {
+      try {
+        await guard.canActivate(context);
+        return 200;
+      } catch (error) {
+        return (error as HttpException).getStatus();
+      }
+    }
+
+    it(`tras ${VISITOR_SESSION_MAX_FAILURES_PER_IP} tokens inválidos de una IP, los siguientes reciben 429 en vez de 401`, async () => {
+      const stale = rotatedToken();
+      const statuses: number[] = [];
+      for (let i = 0; i < VISITOR_SESSION_MAX_FAILURES_PER_IP + 3; i += 1) {
+        statuses.push(await statusOf(from(i % 2 ? stale : 'basura')));
+      }
+
+      expect(statuses.slice(0, VISITOR_SESSION_MAX_FAILURES_PER_IP)).toEqual(
+        Array(VISITOR_SESSION_MAX_FAILURES_PER_IP).fill(401),
+      );
+      expect(statuses.slice(VISITOR_SESSION_MAX_FAILURES_PER_IP)).toEqual([
+        429, 429, 429,
+      ]);
+    });
+
+    it('una sesión VÁLIDA nunca queda bloqueada por los fallos de su IP (CGNAT)', async () => {
+      for (let i = 0; i < VISITOR_SESSION_MAX_FAILURES_PER_IP + 5; i += 1) {
+        await statusOf(from('basura'));
+      }
+
+      await expect(guard.canActivate(from(freshToken()))).resolves.toBe(true);
+    });
+
+    it('otra IP no hereda el bloqueo, y sigue recibiendo 401', async () => {
+      for (let i = 0; i < VISITOR_SESSION_MAX_FAILURES_PER_IP; i += 1) {
+        await statusOf(from('basura'));
+      }
+
+      expect(await statusOf(from('basura', '198.51.100.9'))).toBe(401);
+    });
+
+    it('insistir estando bloqueado no alarga el bloqueo', async () => {
+      const record = jest.spyOn(failureLimiter, 'recordFailure');
+      for (let i = 0; i < VISITOR_SESSION_MAX_FAILURES_PER_IP + 10; i += 1) {
+        await statusOf(from('basura'));
+      }
+
+      expect(record).toHaveBeenCalledTimes(VISITOR_SESSION_MAX_FAILURES_PER_IP);
+    });
+
+    it('un 403 por ruta no permitida con sesión válida no cuenta como fallo', async () => {
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- only the handler metadata is read
+      const plain = AllowedController.prototype.notMarked;
+      for (let i = 0; i < VISITOR_SESSION_MAX_FAILURES_PER_IP + 2; i += 1) {
+        await guard
+          .canActivate(
+            contextFor({ ...requestWith(freshToken()), ip: IP }, plain),
+          )
+          .catch(() => undefined);
+      }
+
+      expect(failureLimiter.isBlocked(IP)).toBe(false);
+    });
+
+    it('un token firmado de un afiche rotado no escribe un warn por petición (debug)', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      const debug = jest.spyOn(Logger.prototype, 'debug').mockImplementation();
+      const stale = rotatedToken();
+
+      for (let i = 0; i < 5; i += 1) {
+        await statusOf(from(stale));
+      }
+
+      expect(warn).not.toHaveBeenCalled();
+      expect(debug).toHaveBeenCalled();
+      warn.mockRestore();
+      debug.mockRestore();
+    });
   });
 });

@@ -20,6 +20,7 @@ import {
   type VisitorSocket,
 } from './visitor.gateway';
 import { VisitorSessionGuard } from './visitor-session.guard';
+import { VisitorSessionFailureLimiter } from './visitor-session-failure-limiter';
 import {
   VISITOR_SESSION_TTL_MS,
   VisitorSessionTokens,
@@ -157,6 +158,7 @@ describe('VisitorGateway (/visitor)', () => {
       tokens,
       cache,
       new Reflector(),
+      new VisitorSessionFailureLimiter(),
     );
     gateway = new VisitorGateway(guard, limiter);
     gateway.afterInit({

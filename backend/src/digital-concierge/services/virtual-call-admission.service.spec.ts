@@ -11,7 +11,9 @@ import {
   VIRTUAL_CALL_REJECTION_ALERT_THRESHOLD,
   VIRTUAL_CALL_MAX_PER_HOUSE,
   VIRTUAL_CALL_MAX_REJECTIONS_PER_IP,
+  VIRTUAL_CALL_IP_WINDOW_MS,
   VIRTUAL_CALL_MAX_STARTS_PER_IP,
+  VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY,
 } from '../virtual-access/virtual-call-limits';
 import type { DigitalConciergeService } from './digital-concierge.service';
 import {
@@ -38,6 +40,7 @@ describe('VirtualCallAdmissionService', () => {
 
   let countVirtualCallsSince: jest.Mock;
   let countVirtualCallsToFamilySince: jest.Mock;
+  let markVoiceEstablished: jest.Mock;
   let resolveHouse: jest.Mock;
   let notify: jest.Mock;
   let auditLog: jest.Mock;
@@ -70,6 +73,43 @@ describe('VirtualCallAdmissionService', () => {
     throw new Error('la llamada fue admitida');
   }
 
+  /**
+   * '15' matches A-303, B-303 and C-303; C-303 has no residents, so only the
+   * first two are candidates.
+   */
+  function useAmbiguousHouse(): void {
+    const byCode: Record<string, unknown> = {
+      '15': { status: 'ambiguous', options: ['A-303', 'B-303', 'C-303'] },
+      'A-303': {
+        status: 'found',
+        family: {
+          id: 'family-a303',
+          unit: { identifier: 'A-303' },
+          members: [{ id: 'r-a' }],
+        },
+      },
+      'B-303': {
+        status: 'found',
+        family: {
+          id: 'family-b303',
+          unit: { identifier: 'B-303' },
+          members: [{ id: 'r-b' }],
+        },
+      },
+      'C-303': {
+        status: 'found',
+        family: {
+          id: 'family-c303',
+          unit: { identifier: 'C-303' },
+          members: [],
+        },
+      },
+    };
+    resolveHouse.mockImplementation((term: string) =>
+      Promise.resolve(byCode[term] ?? { status: 'not-found' }),
+    );
+  }
+
   function audits(): Array<Record<string, unknown>> {
     return (auditLog.mock.calls as Array<[Record<string, unknown>]>).map(
       ([entry]) => entry,
@@ -80,6 +120,7 @@ describe('VirtualCallAdmissionService', () => {
     jest.spyOn(Logger.prototype, 'warn').mockImplementation();
     countVirtualCallsSince = jest.fn().mockResolvedValue(0);
     countVirtualCallsToFamilySince = jest.fn().mockResolvedValue(0);
+    markVoiceEstablished = jest.fn().mockResolvedValue(undefined);
     resolveHouse = jest.fn().mockResolvedValue(FOUND);
     notify = jest.fn().mockResolvedValue([]);
     auditLog = jest.fn().mockResolvedValue({});
@@ -88,6 +129,7 @@ describe('VirtualCallAdmissionService', () => {
       {
         countVirtualCallsSince,
         countVirtualCallsToFamilySince,
+        markVoiceEstablished,
       } as unknown as DigitalConciergeService,
       { resolveHouse } as unknown as FamiliesService,
       limiter,
@@ -105,6 +147,7 @@ describe('VirtualCallAdmissionService', () => {
     await expect(service.admit(REQUEST)).resolves.toEqual({
       targetFamilyId: 'family-15',
       destinationHouse: 'A-15',
+      targetFamilyCandidates: null,
     });
 
     expect(resolveHouse).toHaveBeenCalledWith('15');
@@ -133,16 +176,37 @@ describe('VirtualCallAdmissionService', () => {
     );
   });
 
-  it('número de casa ambiguo -> admitida sin fijar (se fija y se cuenta en el primer aviso)', async () => {
-    resolveHouse.mockResolvedValue({
-      status: 'ambiguous',
-      options: ['A-303', 'B-303'],
-    });
+  it('número de casa ambiguo -> admitida sin fijar, con SOLO las familias que calzan como candidatas', async () => {
+    useAmbiguousHouse();
 
     await expect(service.admit(REQUEST)).resolves.toEqual({
       targetFamilyId: null,
       destinationHouse: null,
+      targetFamilyCandidates: ['family-a303', 'family-b303'],
     });
+    expect(resolveHouse).toHaveBeenCalledWith('A-303');
+    expect(resolveHouse).toHaveBeenCalledWith('B-303');
+    expect(resolveHouse).toHaveBeenCalledWith('C-303');
+  });
+
+  it('número de casa ambiguo sin ninguna candidata con residentes -> la misma respuesta genérica, sin crear la llamada', async () => {
+    resolveHouse.mockImplementation((term: string) =>
+      Promise.resolve(
+        term === '15'
+          ? { status: 'ambiguous', options: ['A-303'] }
+          : {
+              status: 'found',
+              family: { id: 'family-a303', unit: null, members: [] },
+            },
+      ),
+    );
+    const start = jest.spyOn(limiter, 'tryConsumeStart');
+
+    expect(await rejectionOf()).toEqual({
+      status: 409,
+      body: virtualCallRejectionError('house_unknown').getResponse(),
+    });
+    expect(start).not.toHaveBeenCalled();
   });
 
   describe('tope diario por condominio', () => {
@@ -310,8 +374,60 @@ describe('VirtualCallAdmissionService', () => {
       expect(await rejectionOf()).toEqual(TOO_MANY);
     });
 
+    it(`tope diario por IP: la llamada ${VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY + 1}.ª del día de Chile desde la misma IP -> too_many_calls; al día siguiente vuelve a poder`, async () => {
+      // 10:00 in Chile (UTC-3 in December).
+      jest.useFakeTimers({ now: new Date('2026-12-15T13:00:00.000Z') });
+      try {
+        for (let i = 0; i < VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY; i++) {
+          if (i > 0 && i % VIRTUAL_CALL_MAX_STARTS_PER_IP === 0) {
+            // Past the short per-IP window: only the daily cap is left.
+            jest.advanceTimersByTime(VIRTUAL_CALL_IP_WINDOW_MS + 1_000);
+          }
+          expect(await ipRejection()).toBeNull();
+          await expect(service.admit(REQUEST)).resolves.toBeDefined();
+        }
+        jest.advanceTimersByTime(VIRTUAL_CALL_IP_WINDOW_MS + 1_000);
+
+        expect(await ipRejection()).toEqual(TOO_MANY);
+        expect(await rejectionOf()).toEqual(TOO_MANY);
+        // Another IP (and the same /64 counts as the same IP) is a different story.
+        await expect(
+          service.admit({ ...REQUEST, clientIp: '198.51.100.9' }),
+        ).resolves.toBeDefined();
+
+        // 00:30 of the next day in Chile.
+        jest.setSystemTime(new Date('2026-12-16T03:30:00.000Z'));
+        expect(await ipRejection()).toBeNull();
+        await expect(service.admit(REQUEST)).resolves.toBeDefined();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('tope diario por IP: IPv6 se agrupa por /64 (rotar la dirección no da un contador nuevo)', async () => {
+      jest.useFakeTimers({ now: new Date('2026-12-15T13:00:00.000Z') });
+      try {
+        for (let i = 0; i < VIRTUAL_CALL_MAX_STARTS_PER_IP_PER_DAY; i++) {
+          if (i > 0 && i % VIRTUAL_CALL_MAX_STARTS_PER_IP === 0) {
+            jest.advanceTimersByTime(VIRTUAL_CALL_IP_WINDOW_MS + 1_000);
+          }
+          await service.admit({
+            ...REQUEST,
+            clientIp: `2001:db8:1:2::${(i + 1).toString(16)}`,
+          });
+        }
+        jest.advanceTimersByTime(VIRTUAL_CALL_IP_WINDOW_MS + 1_000);
+
+        expect(
+          await rejectionOf({ ...REQUEST, clientIp: '2001:db8:1:2:ffff::1' }),
+        ).toEqual(TOO_MANY);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('una casa ambigua también gasta un inicio (la llamada se crea)', async () => {
-      resolveHouse.mockResolvedValue({ status: 'ambiguous', options: [] });
+      useAmbiguousHouse();
       for (let i = 0; i < VIRTUAL_CALL_MAX_STARTS_PER_IP; i++) {
         await service.admit(REQUEST);
       }
@@ -354,6 +470,31 @@ describe('VirtualCallAdmissionService', () => {
         await service.reject(REQUEST, i % 2 ? 'line_busy' : 'daily_limit');
       }
       expect(await ipRejection()).toEqual(TOO_MANY);
+    });
+
+    it('insistir estando bloqueado: UNA fila de auditoría por ventana e IP, no una por petición, y sin alimentar la alerta del condominio', async () => {
+      resolveHouse.mockResolvedValue({ status: 'not-found' });
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
+        await rejectionOf();
+      }
+      auditLog.mockClear();
+      notify.mockClear();
+
+      for (let i = 0; i < 50; i++) {
+        expect(await ipRejection()).toEqual(TOO_MANY);
+      }
+
+      expect(auditLog).toHaveBeenCalledTimes(1);
+      expect(notify).not.toHaveBeenCalled();
+      // Another blocked IP gets its own single row.
+      const other = { ...REQUEST, clientIp: '203.0.113.200' };
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
+        await service.reject(other, 'line_busy');
+      }
+      auditLog.mockClear();
+      await service.assertIpAllowed(other).catch(() => undefined);
+      await service.assertIpAllowed(other).catch(() => undefined);
+      expect(auditLog).toHaveBeenCalledTimes(1);
     });
 
     it('insistir estando bloqueado no suma rechazos (el bloqueo no se alarga solo)', async () => {
@@ -485,9 +626,10 @@ describe('VirtualCallAdmissionService', () => {
       expect(audits()[0]).not.toHaveProperty('userId');
     });
 
-    it('llamada iniciada: queda auditada con su sesión', async () => {
+    it('llamada iniciada: se marca como establecida (desde ahí cuenta para los topes) y queda auditada', async () => {
       await service.recordStarted(REQUEST, 'session-abc');
 
+      expect(markVoiceEstablished).toHaveBeenCalledWith('session-abc');
       expect(audits()[0]).toMatchObject({
         metadata: { ip: '203.0.113.7' },
         newValue: {
@@ -506,6 +648,16 @@ describe('VirtualCallAdmissionService', () => {
       );
 
       expect(audits()[0]).not.toHaveProperty('metadata');
+    });
+
+    it('si no se puede marcar como establecida, la llamada ya viva no se rompe', async () => {
+      markVoiceEstablished.mockRejectedValue(new Error('BD caída'));
+      jest.spyOn(Logger.prototype, 'error').mockImplementation();
+
+      await expect(
+        service.recordStarted(REQUEST, 'session-abc'),
+      ).resolves.toBeUndefined();
+      expect(audits()).toHaveLength(1);
     });
 
     it('un fallo de auditoría no cambia el resultado', async () => {

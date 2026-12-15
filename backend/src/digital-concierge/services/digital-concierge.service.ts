@@ -93,6 +93,8 @@ export interface ConciergeSessionOrigin {
   visitorId?: string | null;
   /** Virtual kiosk: family (house) the call is pinned to, when already resolved. */
   targetFamilyId?: string | null;
+  /** Virtual kiosk, ambiguous house number: the families the call may later be pinned to. */
+  targetFamilyCandidates?: string[] | null;
   /** Virtual kiosk: canonical code of that house (`Unit.identifier`). */
   destinationHouse?: string | null;
 }
@@ -406,6 +408,7 @@ export class DigitalConciergeService {
       organizationId: origin.organizationId,
       visitorId: origin.visitorId ?? null,
       targetFamilyId: origin.targetFamilyId ?? null,
+      targetFamilyCandidates: origin.targetFamilyCandidates ?? null,
       ...(origin.destinationHouse
         ? { destinationHouse: origin.destinationHouse }
         : {}),
@@ -1073,9 +1076,11 @@ export class DigitalConciergeService {
   }
 
   /**
-   * Calls a condominium received through the virtual kiosk since `since`
-   * (every session created, whatever its outcome). Counted in the database so
-   * the daily cap survives restarts.
+   * Calls a condominium received through the virtual kiosk since `since`.
+   * Only calls whose voice was ESTABLISHED (`voiceEstablishedAt`): a request
+   * that failed before reaching the provider (bad offer, upstream error,
+   * client gone) must not use up the cap of the whole condominium. Counted in
+   * the database so the daily cap survives restarts.
    */
   async countVirtualCallsSince(
     organizationId: string,
@@ -1085,14 +1090,26 @@ export class DigitalConciergeService {
       where: {
         organizationId,
         source: VIRTUAL_KIOSK_SESSION_SOURCE,
+        voiceEstablishedAt: Not(IsNull()),
         createdAt: MoreThanOrEqual(since),
       },
     });
   }
 
   /**
-   * Virtual kiosk calls pinned to one house (family) since `since`, optionally
-   * leaving out one session (the call that is asking).
+   * Marks the voice of a call as established (see `voiceEstablishedAt`): from
+   * here on it counts for the virtual kiosk caps.
+   */
+  async markVoiceEstablished(sessionId: string): Promise<void> {
+    await this.sessionRepository.update(
+      { sessionId },
+      { voiceEstablishedAt: new Date() },
+    );
+  }
+
+  /**
+   * ESTABLISHED virtual kiosk calls pinned to one house (family) since
+   * `since`, optionally leaving out one session (the call that is asking).
    */
   async countVirtualCallsToFamilySince(
     organizationId: string,
@@ -1105,6 +1122,7 @@ export class DigitalConciergeService {
         organizationId,
         source: VIRTUAL_KIOSK_SESSION_SOURCE,
         targetFamilyId: familyId,
+        voiceEstablishedAt: Not(IsNull()),
         createdAt: MoreThanOrEqual(since),
         ...(excludeSessionId ? { sessionId: Not(excludeSessionId) } : {}),
       },
@@ -1115,7 +1133,8 @@ export class DigitalConciergeService {
    * Virtual kiosk only: may this call notify these residents? They must all
    * belong to ONE family, and it must be the house the call is pinned to. A
    * call created for an ambiguous house number is pinned here, on its first
-   * notice, after checking the per-house cap. This is what keeps a caller from
+   * notice, to one of the houses that matched that number
+   * (`targetFamilyCandidates`) and after checking the per-house cap. This is what keeps a caller from
    * reaching another house by talking the agent into it, whatever the model
    * does.
    *
@@ -1144,6 +1163,14 @@ export class DigitalConciergeService {
         return true;
       }
       return false;
+    }
+    // Created with an ambiguous house number: only one of the houses that
+    // matched that number, never any other house of the condominium.
+    if (!(session.targetFamilyCandidates ?? []).includes(familyId)) {
+      this.logger.warn(
+        `Sesión ${session.sessionId}: aviso por la vía virtual a una casa que no estaba entre las candidatas del número marcado; no se envía`,
+      );
+      return true;
     }
     const calls = await this.countVirtualCallsToFamilySince(
       organizationId,

@@ -40,7 +40,8 @@ const ACCESS_TOKEN_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 /**
  * Apertura de la sesión de un visitante con el token impreso en el afiche.
  * Sin sesión humana ni hub: la protegen el rate limit por IP de la ruta y
- * `VisitorSessionFailureLimiter` (fallos por IP). Token desconocido,
+ * `VisitorSessionFailureLimiter` (fallos por IP, que solo bloquea los intentos
+ * con un token desconocido: el token válido siempre pasa). Token desconocido,
  * deshabilitado o mal formado -> el MISMO 404 (sin oráculo); el motivo real
  * solo va al log (sin el token).
  */
@@ -60,13 +61,6 @@ export class VisitorSessionService {
     clientIp: string | undefined,
     currentToken?: string,
   ): Promise<VisitorSessionResponse> {
-    if (this.failureLimiter.isBlocked(clientIp)) {
-      throw new HttpException(
-        VISITOR_SESSION_THROTTLED_MESSAGE,
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-
     const hub = ACCESS_TOKEN_PATTERN.test(accessToken)
       ? await this.hubRepository.findOne({
           where: {
@@ -82,6 +76,16 @@ export class VisitorSessionService {
       : null;
 
     if (!hub || !organizationId || !name) {
+      // The failure block applies ONLY to unknown tokens, and only after the
+      // lookup: whoever brings the valid access token is never locked out by
+      // the garbage other clients sent from the same public IP (CGNAT). The
+      // token is 128 bits, so letting hits through weakens nothing.
+      if (this.failureLimiter.isBlocked(clientIp)) {
+        throw new HttpException(
+          VISITOR_SESSION_THROTTLED_MESSAGE,
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
       this.failureLimiter.recordFailure(clientIp);
       this.logger.warn(
         'Sesión de visitante rechazada: acceso desconocido o deshabilitado',

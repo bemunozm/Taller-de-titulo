@@ -18,6 +18,7 @@ import { VirtualAccessController } from './virtual-access.controller';
 import { VirtualHubStateCache } from './virtual-hub-state-cache';
 import { VisitorSessionController } from './visitor-session.controller';
 import { VisitorSessionGuard } from './visitor-session.guard';
+import { VisitorSessionFailureLimiter } from './visitor-session-failure-limiter';
 import { VisitorSessionTokens } from './visitor-session-tokens';
 
 // `AgentController` arrastra el AI SDK (ESM-only): solo se leen sus metadatos.
@@ -70,6 +71,7 @@ describe('Sesión de visitante: denegar por defecto', () => {
     tokens,
     new VirtualHubStateCache(),
     new Reflector(),
+    new VisitorSessionFailureLimiter(),
   );
 
   interface RouteHandler {

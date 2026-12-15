@@ -14,6 +14,7 @@ import type {
 } from '../../visits/visits.service';
 import {
   VIRTUAL_FAILURE_ALERT_THRESHOLD,
+  VIRTUAL_REDEEM_CLEAN_IP_RESERVE_PER_MINUTE,
   VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG,
   VirtualKioskLimiter,
 } from '../virtual-access/virtual-kiosk-limiter';
@@ -274,11 +275,58 @@ describe('KioskQrService - vía virtual (celular del visitante)', () => {
       expect(physicalLimiter.retryAfterSeconds('kiosk-1')).toBe(0);
     });
 
-    it('el qrCode largo no se pausa (como en el kiosco físico)', async () => {
-      for (let i = 0; i < KIOSK_TYPED_MAX_FAILURES + 2; i += 1) {
-        const result = await service.redeem(phone('1.1.1.1'), QR, 'camera');
-        expect(result).toEqual({ status: 'denied', reason: 'invalid' });
+    it('un valor con forma de qrCode largo fallido cuenta igual para la pausa de esa IP', async () => {
+      const results: unknown[] = [];
+      for (let i = 0; i < KIOSK_TYPED_MAX_FAILURES; i += 1) {
+        results.push(await service.redeem(phone('1.1.1.1'), QR, 'camera'));
       }
+
+      expect(results[0]).toEqual({ status: 'denied', reason: 'invalid' });
+      expect(results[KIOSK_TYPED_MAX_FAILURES - 1]).toEqual({
+        status: 'denied',
+        reason: 'too_many_attempts',
+        retryAfterSeconds: 60,
+      });
+      visitsService.validateAccess.mockClear();
+      // Paused for any shape: neither a long code nor a short one is evaluated.
+      await expect(
+        service.redeem(phone('1.1.1.1'), QR, 'camera'),
+      ).resolves.toMatchObject({ reason: 'too_many_attempts' });
+      await expect(
+        service.redeem(phone('1.1.1.1'), SHORT, 'typed'),
+      ).resolves.toMatchObject({ reason: 'too_many_attempts' });
+      expect(visitsService.validateAccess).not.toHaveBeenCalled();
+    });
+
+    it('mezclar formas no esquiva la pausa (corto y largo suman al mismo contador)', async () => {
+      for (let i = 0; i < KIOSK_TYPED_MAX_FAILURES - 1; i += 1) {
+        await service.redeem(phone('1.1.1.1'), i % 2 ? QR : SHORT, 'typed');
+      }
+
+      await expect(
+        service.redeem(phone('1.1.1.1'), QR, 'camera'),
+      ).resolves.toMatchObject({ reason: 'too_many_attempts' });
+    });
+
+    it('los rechazos por pausa NO escriben una fila de auditoría cada uno: una por ventana y condominio', async () => {
+      for (let i = 0; i < KIOSK_TYPED_MAX_FAILURES; i += 1) {
+        await service.redeem(phone('1.1.1.1'), SHORT, 'typed');
+      }
+      for (let i = 0; i < KIOSK_TYPED_MAX_FAILURES; i += 1) {
+        await service.redeem(phone('3.3.3.3'), SHORT, 'typed');
+      }
+      auditService.log.mockClear();
+
+      for (let i = 0; i < 25; i += 1) {
+        await service.redeem(phone('1.1.1.1'), SHORT, 'typed');
+        await service.redeem(phone('3.3.3.3'), SHORT, 'typed');
+      }
+
+      expect(auditService.log).toHaveBeenCalledTimes(1);
+      expect(auditService.log.mock.calls[0][0]).toMatchObject({
+        organizationId: ORG,
+        newValue: { result: 'denied', reason: 'too_many_attempts' },
+      });
     });
 
     it('un acierto reinicia el contador de esa IP', async () => {
@@ -348,13 +396,27 @@ describe('KioskQrService - vía virtual (celular del visitante)', () => {
   });
 
   describe('fusible por condominio', () => {
-    it('supera los canjes por minuto -> too_many_attempts sin evaluar el código', async () => {
-      for (let i = 0; i < VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG; i += 1) {
-        await service.redeem(phone(`10.2.0.${i}`), QR, 'camera');
+    /** `count` failed redeems, each from a different IP (none reaches its own pause). */
+    async function failFromDistinctIps(count: number): Promise<void> {
+      visitsService.validateAccess.mockResolvedValue(invalid());
+      for (let i = 0; i < count; i += 1) {
+        await service.redeem(phone(`10.2.${i}.1`), QR, 'camera');
       }
+    }
+
+    it('los aciertos no consumen el fusible: muchos canjes válidos seguidos pasan todos', async () => {
+      for (let i = 0; i < VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG + 20; i += 1) {
+        await expect(
+          service.redeem(phone(`10.3.${i}.1`), SHORT, 'typed'),
+        ).resolves.toMatchObject({ status: 'granted' });
+      }
+    });
+
+    it('saturado por fallos: una IP que ya falló recibe too_many_attempts sin evaluar el código', async () => {
+      await failFromDistinctIps(VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG);
       visitsService.validateAccess.mockClear();
 
-      const result = await service.redeem(phone('10.9.9.9'), SHORT, 'typed');
+      const result = await service.redeem(phone('10.2.0.1'), SHORT, 'typed');
 
       expect(result).toEqual({
         status: 'denied',
@@ -362,6 +424,59 @@ describe('KioskQrService - vía virtual (celular del visitante)', () => {
         retryAfterSeconds: 60,
       });
       expect(visitsService.validateAccess).not.toHaveBeenCalled();
+    });
+
+    it(`saturado: un visitante desde una IP limpia todavía canjea su código (reserva de ${VIRTUAL_REDEEM_CLEAN_IP_RESERVE_PER_MINUTE} por minuto)`, async () => {
+      await failFromDistinctIps(VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG);
+      visitsService.validateAccess.mockResolvedValue(valid(makeVisit()));
+
+      for (let i = 0; i < VIRTUAL_REDEEM_CLEAN_IP_RESERVE_PER_MINUTE; i += 1) {
+        await expect(
+          service.redeem(phone(`172.16.${i}.1`), SHORT, 'typed'),
+        ).resolves.toMatchObject({ status: 'granted' });
+      }
+      // The reserve is spent: the next clean IP has to wait for the window.
+      await expect(
+        service.redeem(phone('172.16.99.1'), SHORT, 'typed'),
+      ).resolves.toMatchObject({ reason: 'too_many_attempts' });
+    });
+
+    it('una IP en pausa no consume el fusible (insistir pausado no acerca al condominio al corte)', async () => {
+      visitsService.validateAccess.mockResolvedValue(invalid());
+      for (let i = 0; i < KIOSK_TYPED_MAX_FAILURES; i += 1) {
+        await service.redeem(phone('1.1.1.1'), SHORT, 'typed');
+      }
+      for (let i = 0; i < VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG * 2; i += 1) {
+        await service.redeem(phone('1.1.1.1'), SHORT, 'typed');
+      }
+      visitsService.validateAccess.mockResolvedValue(valid(makeVisit()));
+
+      // Another phone that already failed once is still served: not saturated.
+      visitsService.validateAccess.mockResolvedValueOnce(invalid());
+      await service.redeem(phone('2.2.2.2'), SHORT, 'typed');
+      await expect(
+        service.redeem(phone('2.2.2.2'), SHORT, 'typed'),
+      ).resolves.toMatchObject({ status: 'granted' });
+    });
+
+    it('los rechazos del fusible: UNA fila de auditoría y UNA alerta por ventana, no una por petición', async () => {
+      await failFromDistinctIps(VIRTUAL_REDEEM_MAX_PER_MINUTE_PER_ORG);
+      auditService.log.mockClear();
+      notificationsService.notify.mockClear();
+
+      for (let i = 0; i < 40; i += 1) {
+        await service.redeem(phone(`10.2.${i}.1`), SHORT, 'typed');
+      }
+
+      expect(auditService.log).toHaveBeenCalledTimes(1);
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+      const [alert] = notificationsService.notify.mock.calls[0] as [
+        { title: string; message: string },
+      ];
+      expect(alert.title).toBe(
+        'Ingreso por código limitado en el acceso virtual',
+      );
+      expect(alert.message).not.toContain('No se bloqueó a nadie');
     });
   });
 });

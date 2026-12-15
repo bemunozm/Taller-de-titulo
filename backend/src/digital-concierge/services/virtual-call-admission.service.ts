@@ -38,10 +38,15 @@ export interface VirtualCallRequest {
   clientIp: string | undefined;
 }
 
-/** What an admitted call is pinned to. Both `null` when the house number is ambiguous. */
+/**
+ * What an admitted call is pinned to. With an ambiguous house number
+ * `targetFamilyId` and `destinationHouse` are `null` and
+ * `targetFamilyCandidates` lists the families the call may be pinned to later.
+ */
 export interface VirtualCallAdmission {
   targetFamilyId: string | null;
   destinationHouse: string | null;
+  targetFamilyCandidates: string[] | null;
 }
 
 /** Why a visitor call was rejected (internal: audit and log only). */
@@ -104,7 +109,7 @@ const DAILY_CAP_ALERT_TITLE = 'Tope diario de llamadas del acceso virtual';
 const DAILY_CAP_ALERT_MESSAGE = `Se alcanzó el máximo de ${VIRTUAL_CALL_DAILY_CAP_PER_ORG} llamadas diarias desde celulares en el acceso virtual (QR impreso). Hasta mañana no se aceptan más llamadas por esa vía; el canje de códigos y el kiosco no cambian. Si no lo esperabas, considera rotar el QR.`;
 const REJECTIONS_ALERT_TITLE = 'Llamadas rechazadas en el acceso virtual';
 const REJECTIONS_ALERT_MESSAGE =
-  'Se rechazaron muchas llamadas desde celulares en el acceso virtual (QR impreso) en los últimos minutos (línea ocupada, casas no disponibles, demasiados intentos o tope diario). No se bloqueó a nadie más allá de esos topes; si no lo esperabas, revisa el acceso y considera rotar el QR.';
+  'Se rechazaron muchas llamadas desde celulares en el acceso virtual (QR impreso) en los últimos minutos (línea ocupada, casas no disponibles o tope diario). Las conexiones que insisten quedan sin poder llamar por unos minutos; el resto sigue pudiendo hacerlo. Si no lo esperabas, revisa el acceso y considera rotar el QR.';
 
 export function virtualCallRejectionError(
   reason: VirtualCallRejection,
@@ -126,7 +131,8 @@ export function virtualCallRejectionError(
  *    house is looked up.
 
  *  - Daily cap per condominium, counted on `ConciergeSession` (survives
- *    restarts).
+ *    restarts). Only ESTABLISHED calls count (`voiceEstablishedAt`): requests
+ *    that fail before reaching the provider cannot use it up.
  *  - The house must exist, have residents and be under its cap of calls
  *    through the virtual kiosk; otherwise ONE generic answer.
  *  - Every rejection and every started call is audited (channel, `visitorId`
@@ -180,9 +186,18 @@ export class VirtualCallAdmissionService {
     );
     if (resolution.status === 'ambiguous') {
       // Several houses share that number: the agent asks which one, and the
-      // call is pinned (and its cap checked) on the first resident notice.
+      // call is pinned (and its cap checked) on the first resident notice,
+      // only to one of the houses that matched.
+      const candidates = await this.familyCandidates(resolution.options);
+      if (candidates.length === 0) {
+        throw await this.reject(request, 'house_without_residents');
+      }
       await this.consumeStart(request);
-      return { targetFamilyId: null, destinationHouse: null };
+      return {
+        targetFamilyId: null,
+        destinationHouse: null,
+        targetFamilyCandidates: candidates,
+      };
     }
 
     const family = resolution.status === 'found' ? resolution.family : null;
@@ -205,7 +220,26 @@ export class VirtualCallAdmissionService {
     return {
       targetFamilyId: family.id,
       destinationHouse: family.unit?.identifier ?? null,
+      targetFamilyCandidates: null,
     };
+  }
+
+  /** Families (with residents) behind the house codes of an ambiguous number. */
+  private async familyCandidates(
+    options: readonly string[],
+  ): Promise<string[]> {
+    const ids = new Set<string>();
+    for (const option of options) {
+      const resolved = await this.familiesService.resolveHouse(option);
+      if (
+        resolved.status === 'found' &&
+        resolved.family.members &&
+        resolved.family.members.length > 0
+      ) {
+        ids.add(resolved.family.id);
+      }
+    }
+    return [...ids];
   }
 
   /** The call is admitted and about to be created: it counts as a start of the IP. */
@@ -223,16 +257,26 @@ export class VirtualCallAdmissionService {
     request: VirtualCallRequest,
     reason: VirtualCallRejection,
   ): Promise<HttpException> {
+    if (reason === 'too_many_calls') {
+      // A blocked IP that keeps trying: ONE log line and ONE audit row per
+      // window and IP (the audit table must not grow on demand from the
+      // internet), no new rejection (the block does not extend itself) and it
+      // does not feed the condominium alert.
+      if (this.limiter.claimBlockedNotice(request.clientIp)) {
+        this.logger.warn(
+          `Llamada por la vía virtual rechazada (hubId=${request.hubId}, motivo=${reason})`,
+        );
+        await this.audit(request, 'rejected', { reason });
+      }
+      return virtualCallRejectionError(reason);
+    }
     this.logger.warn(
       `Llamada por la vía virtual rechazada (hubId=${request.hubId}, motivo=${reason})`,
     );
     // The same phone pressing "call" twice is not abuse: no audit, no counter.
     if (reason !== 'device_busy') {
       await this.audit(request, 'rejected', { reason });
-      // An IP already over its limit does not extend its own block.
-      if (reason !== 'too_many_calls') {
-        this.limiter.recordIpRejection(request.clientIp);
-      }
+      this.limiter.recordIpRejection(request.clientIp);
       if (
         reason === 'daily_limit' &&
         this.limiter.shouldAlertDailyCap(request.organizationId)
@@ -254,11 +298,22 @@ export class VirtualCallAdmissionService {
     return virtualCallRejectionError(reason);
   }
 
-  /** Audits a call that started (session created and voice attached). */
+  /**
+   * The call started (provider session created and sideband attached): from
+   * now on it counts for the daily and per-house caps, and it is audited.
+   * Never throws: the call is already live.
+   */
   async recordStarted(
     request: VirtualCallRequest,
     sessionId: string,
   ): Promise<void> {
+    try {
+      await this.conciergeService.markVoiceEstablished(sessionId);
+    } catch (error) {
+      this.logger.error(
+        `No se pudo marcar como establecida la llamada ${sessionId.slice(0, 8)}: ${errorMessage(error)}`,
+      );
+    }
     await this.audit(request, 'started', { sessionId });
   }
 
