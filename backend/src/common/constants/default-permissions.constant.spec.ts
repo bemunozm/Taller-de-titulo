@@ -115,3 +115,28 @@ describe('permisos de avisos (rediseño de Notificaciones)', () => {
     expect(isAudiencePermission('users.delete')).toBe(false);
   });
 });
+
+describe('digital-concierge.virtual-access (acceso virtual por QR impreso)', () => {
+  const NAME = 'digital-concierge.virtual-access';
+
+  it('existe en el catálogo, no es de plataforma ni de audiencia', () => {
+    const permission = DEFAULT_PERMISSIONS.find((entry) => entry.name === NAME);
+
+    expect(permission).toMatchObject({ module: 'digital-concierge' });
+    expect(isPlatformPermission(permission ?? { name: '' })).toBe(false);
+    expect(isAudiencePermission(NAME)).toBe(false);
+  });
+
+  it('solo el Administrador lo recibe explícito (el Super Administrador, que los recibe todos, lo hereda); Conserje y el resto, no', () => {
+    const holders = DEFAULT_ROLES.filter((role) =>
+      role.permissions.includes(NAME),
+    ).map((role) => role.name);
+
+    expect(holders).toEqual(['Administrador']);
+    const superAdmin = DEFAULT_ROLES.find(
+      (role) => role.name === 'Super Administrador',
+    );
+    // Sin lista explícita: la siembra le asigna todos los permisos.
+    expect(superAdmin?.permissions).toEqual([]);
+  });
+});

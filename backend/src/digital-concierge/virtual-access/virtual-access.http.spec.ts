@@ -15,6 +15,7 @@ import type { App } from 'supertest/types';
 import { AuthGuard } from '../../auth/auth.guard';
 import { AuthorizationGuard } from '../../auth/guards/authorization.guard';
 import { THROTTLER_MODULE_OPTIONS } from '../../common/rate-limit/rate-limit.policies';
+import { DEFAULT_ROLES } from '../../common/constants/default-roles.constant';
 import { TenantContextService } from '../../common/tenant/tenant-context.service';
 import { User } from '../../users/entities/user.entity';
 import { VirtualAccessController } from './virtual-access.controller';
@@ -33,6 +34,22 @@ describe('Acceso virtual (HTTP)', () => {
     rotatedAt: null,
   };
 
+  function systemRole(name: string): {
+    name: string;
+    permissions: Array<{ name: string }>;
+  } {
+    const role = DEFAULT_ROLES.find((definition) => definition.name === name);
+    if (!role) {
+      throw new Error(`Rol de sistema ${name} no encontrado`);
+    }
+    return {
+      name,
+      permissions: role.permissions.map((permission) => ({
+        name: permission,
+      })),
+    };
+  }
+
   const USERS: Record<
     string,
     {
@@ -40,14 +57,14 @@ describe('Acceso virtual (HTTP)', () => {
       roles: Array<{ name: string; permissions: Array<{ name: string }> }>;
     }
   > = {
+    // Permisos REALES de cada rol de sistema (DEFAULT_ROLES), no copias a mano.
     admin: {
       id: 'admin-1',
-      roles: [
-        {
-          name: 'Administrador',
-          permissions: [{ name: 'digital-concierge.manage' }],
-        },
-      ],
+      roles: [systemRole('Administrador')],
+    },
+    conserje: {
+      id: 'conserje-1',
+      roles: [systemRole('Conserje')],
     },
     resident: {
       id: 'resident-1',
@@ -166,19 +183,24 @@ describe('Acceso virtual (HTTP)', () => {
       ['POST', '/api/v1/concierge/virtual-access/enable'],
       ['POST', '/api/v1/concierge/virtual-access/rotate'],
       ['POST', '/api/v1/concierge/virtual-access/disable'],
-    ])('%s %s sin sesión -> 401 y sin permiso -> 403', async (method, url) => {
-      const call = (headers: Record<string, string>) =>
-        request(app.getHttpServer())
-          [method.toLowerCase() as 'get'](url)
-          .set(headers);
+    ])(
+      '%s %s sin sesión -> 401; residente y Conserje -> 403',
+      async (method, url) => {
+        const call = (headers: Record<string, string>) =>
+          request(app.getHttpServer())
+            [method.toLowerCase() as 'get'](url)
+            .set(headers);
 
-      await call({}).expect(401);
-      await call({ 'x-test-user': 'resident' }).expect(403);
-      expect(virtualAccess.getStatus).not.toHaveBeenCalled();
-      expect(virtualAccess.enable).not.toHaveBeenCalled();
-      expect(virtualAccess.rotate).not.toHaveBeenCalled();
-      expect(virtualAccess.disable).not.toHaveBeenCalled();
-    });
+        await call({}).expect(401);
+        await call({ 'x-test-user': 'resident' }).expect(403);
+        // El Conserje tiene digital-concierge.manage pero NO el permiso del acceso virtual.
+        await call({ 'x-test-user': 'conserje' }).expect(403);
+        expect(virtualAccess.getStatus).not.toHaveBeenCalled();
+        expect(virtualAccess.enable).not.toHaveBeenCalled();
+        expect(virtualAccess.rotate).not.toHaveBeenCalled();
+        expect(virtualAccess.disable).not.toHaveBeenCalled();
+      },
+    );
 
     it('un usuario sin condominio (p. ej. super admin) -> 403 del tenant', async () => {
       requireOrganizationId.mockRejectedValue(new ForbiddenException());

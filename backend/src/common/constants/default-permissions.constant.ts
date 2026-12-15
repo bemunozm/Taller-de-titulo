@@ -650,6 +650,13 @@ export const DEFAULT_PERMISSIONS: PermissionDefinition[] = [
     module: 'digital-concierge',
     action: 'manage',
   },
+  {
+    name: 'digital-concierge.virtual-access',
+    description:
+      'Gestionar el acceso virtual por QR impreso (activar, rotar y desactivar)',
+    module: 'digital-concierge',
+    action: 'virtual-access',
+  },
 
   // ============================================
   // GESTIÓN DE TOKENS

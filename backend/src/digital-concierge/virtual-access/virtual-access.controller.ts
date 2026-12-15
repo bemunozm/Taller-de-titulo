@@ -28,12 +28,15 @@ import {
   type VirtualAccessStatus,
 } from './virtual-access.service';
 
+/** Permiso exclusivo del Administrador del condominio (no lo tiene el Conserje). */
+export const VIRTUAL_ACCESS_PERMISSION = 'digital-concierge.virtual-access';
+
 /** `Request` con el `user` que `AuthGuard` ya adjunta. */
 type AuthenticatedRequest = Request & { user?: { id: string } };
 
 /**
  * Gestión del acceso virtual (QR impreso) por el administrador del condominio:
- * sesión humana (`AuthGuard`) + permiso `digital-concierge.manage` + condominio
+ * sesión humana (`AuthGuard`) + permiso `digital-concierge.virtual-access` (solo Administrador; el Conserje recibe 403) + condominio
  * del propio usuario (`TenantContextService`; un super administrador sin
  * condominio recibe 403). Rate limit por usuario.
  */
@@ -43,7 +46,8 @@ type AuthenticatedRequest = Request & { user?: { id: string } };
 @UseGuards(AuthGuard, AuthorizationGuard)
 @ApiUnauthorizedResponse({ description: 'Sesión inválida o vencida' })
 @ApiForbiddenResponse({
-  description: 'Falta el permiso digital-concierge.manage o el condominio',
+  description:
+    'Falta el permiso digital-concierge.virtual-access o el condominio',
 })
 export class VirtualAccessController {
   constructor(
@@ -53,7 +57,7 @@ export class VirtualAccessController {
 
   @Get()
   @RateLimit('concierge-virtual-access-manage')
-  @RequirePermissions('digital-concierge.manage')
+  @RequirePermissions(VIRTUAL_ACCESS_PERMISSION)
   @ApiOperation({ summary: 'Estado del acceso virtual del condominio' })
   @ApiOkResponse({ type: VirtualAccessStatusDto })
   async getStatus(): Promise<VirtualAccessStatus> {
@@ -64,7 +68,7 @@ export class VirtualAccessController {
 
   @Post('enable')
   @RateLimit('concierge-virtual-access-manage')
-  @RequirePermissions('digital-concierge.manage')
+  @RequirePermissions(VIRTUAL_ACCESS_PERMISSION)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Activar el acceso virtual (idempotente)',
@@ -81,7 +85,7 @@ export class VirtualAccessController {
 
   @Post('rotate')
   @RateLimit('concierge-virtual-access-manage')
-  @RequirePermissions('digital-concierge.manage')
+  @RequirePermissions(VIRTUAL_ACCESS_PERMISSION)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Rotar el token del afiche',
@@ -98,7 +102,7 @@ export class VirtualAccessController {
 
   @Post('disable')
   @RateLimit('concierge-virtual-access-manage')
-  @RequirePermissions('digital-concierge.manage')
+  @RequirePermissions(VIRTUAL_ACCESS_PERMISSION)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Desactivar el acceso virtual',

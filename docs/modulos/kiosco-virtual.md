@@ -23,7 +23,7 @@ Codigo: `backend/src/digital-concierge/virtual-access/`.
 
 ## Flujo
 
-1. El administrador (permiso `digital-concierge.manage`) activa el acceso virtual: `POST /concierge/virtual-access/enable`. La respuesta trae `accessToken`; el frontend arma la URL del afiche con el.
+1. El Administrador del condominio (permiso `digital-concierge.virtual-access`) activa el acceso virtual: `POST /concierge/virtual-access/enable`. La respuesta trae `accessToken`; el frontend arma la URL del afiche con el.
 2. El visitante escanea el QR impreso -> pagina del conserje con el token -> `POST /concierge/visitor/sessions { accessToken }` -> `{ visitorToken, expiresAt, condominium: { name } }`.
 3. El visitante teclea el codigo de su visita (el QR de su propia visita esta en ese mismo telefono: no se puede escanear con la camara) -> `POST /concierge/qr/redeem` con `X-Visitor-Token`.
 4. `KioskQrService.redeem` (misma logica del kiosco: tenant del hub, anfitrion activo, solo primera entrada `PENDING`, `checkIn` atomico) con canal `virtual-kiosk`: el aviso al anfitrion dice que la visita ingreso con su codigo desde su celular, la auditoria `VISIT_QR_VALIDATE` registra `source: virtual-kiosk`, `visitorId` y la IP (la bitacora la enmascara para quien no es super administrador), y la apertura va a los hubs FISICOS del condominio (`hubId: null`).
@@ -40,7 +40,7 @@ Una sesion de visitante solo entra a rutas marcadas con `@AllowVisitorSessions()
 
 ## Gestion (administrador del condominio)
 
-`/concierge/virtual-access`, sesion humana + permiso `digital-concierge.manage` + condominio del propio usuario (un super administrador sin condominio recibe 403).
+`/concierge/virtual-access`, sesion humana + permiso `digital-concierge.virtual-access` + condominio del propio usuario (un super administrador sin condominio recibe 403).
 
 | Ruta | Efecto |
 | --- | --- |
@@ -84,3 +84,9 @@ Todos los limitadores usan `req.ip`, que Express resuelve con `TRUST_PROXY` (mai
 3. Detras de CGNAT o una red movil compartida varios visitantes pueden compartir IP: los limites por IP (10/min) y la pausa del teclado (por `hubId + IP`) pueden afectar a visitantes legitimos en el mismo momento. Es el costo de no usar un identificador del dispositivo, que el visitante controla.
 4. `publicAccessToken` en claro en la BD: quien lea la tabla `hubs` puede armar el afiche. Es un identificador publico (impreso en la pared); lo que protege al condominio es el codigo de visita, no este token.
 5. Rotar `BETTER_AUTH_SECRET` invalida las sesiones de visitante vigentes (hasta 20 min): el visitante simplemente abre otra con el QR.
+
+## Permiso `digital-concierge.virtual-access`
+
+Las cuatro rutas de gestion exigen SOLO este permiso (constante `VIRTUAL_ACCESS_PERMISSION`). Lo tienen el rol de sistema **Administrador** y el **Super Administrador** (recibe todos los permisos por definicion, aunque sin condominio las rutas responden 403). El **Conserje** NO lo tiene aunque conserve `digital-concierge.manage`; tampoco Residente, Seguridad ni Desarrollador.
+
+Como llega a una base existente: sin migracion. `DataInitializationService.onModuleInit` corre en cada arranque: (1) inserta en `permission` los permisos de `DEFAULT_PERMISSIONS` que falten y (2) `syncSystemRoles` deja cada rol de sistema con EXACTAMENTE los permisos de `DEFAULT_ROLES` (agrega y quita). Los roles son globales (no hay roles por condominio), asi que tras desplegar y reiniciar, el Administrador de todos los condominios existentes lo recibe sin pasos manuales. Los roles personalizados (no de sistema) no se tocan: si alguno debe tenerlo, se asigna a mano desde la pantalla de roles. Los usuarios ya con sesion lo ven al recargar su sesion/permisos.
