@@ -59,6 +59,7 @@ describe('ConsultarEstadoSolicitudTool', () => {
     const state: RequestStateResult = {
       estado: 'aprobada',
       accesoAbierto: false,
+      acceso: 'porton',
       solicitudEnviada: true,
     };
     conciergeService.getRequestState.mockReturnValue(state);

@@ -170,6 +170,14 @@ export interface NotificationEventDefinition {
   readonly push: PushDefault;
   /** Texto genérico con la app cerrada; `null` cuando `push` es `none`. */
   readonly pushCopy: PushCopy | null;
+  /**
+   * El emisor puede dar el texto con la app cerrada (`NotifyInput.pushCopy`)
+   * en lugar de `pushCopy`, que queda de respaldo. Solo eventos cuyo texto
+   * necesita el dato para decidir rápido y que el producto aceptó mostrar en
+   * la pantalla bloqueada (`intercom.call`: el nombre que dio la visita y
+   * si viene en vehículo; nunca RUT, patente, teléfono ni la unidad).
+   */
+  readonly senderPushCopy?: boolean;
   /** Vida máxima del aviso con la app cerrada (segundos); se acorta si la espera vence antes. */
   readonly pushTtlSeconds: number;
   /**
@@ -190,6 +198,13 @@ const HOUR = 60 * MINUTE;
 
 /** TTL con la app cerrada: lo que pide respuesta caduca rápido, lo informativo dura horas. */
 const TTL_NEEDS_RESPONSE = 2 * MINUTE;
+/**
+ * Visita esperando por el conserje: el residente puede aprobarla mientras la
+ * solicitud siga vigente (también después de que cuelgue la llamada), así que
+ * el aviso vive un poco más que el resto de los que piden respuesta. Igual se
+ * acorta a lo que le queda a la solicitud.
+ */
+const TTL_INTERCOM_CALL = 5 * MINUTE;
 const TTL_IMPORTANT = HOUR;
 const TTL_INFO = 6 * HOUR;
 
@@ -345,11 +360,14 @@ export const NOTIFICATION_CATALOG: Readonly<
     recipients: ['explicit'],
     inApp: 'always',
     push: 'on',
+    // Respaldo: el conserje manda el texto con el nombre de la visita y el
+    // canal (`buildIntercomCallPushCopy`).
     pushCopy: {
-      title: 'Hay una visita esperando en la portería',
-      body: 'Abre Vigilia para responder.',
+      title: 'Visita esperando en la entrada',
+      body: 'Una visita quiere ingresar. Toca para aprobar o rechazar.',
     },
-    pushTtlSeconds: TTL_NEEDS_RESPONSE,
+    senderPushCopy: true,
+    pushTtlSeconds: TTL_INTERCOM_CALL,
     appliesTo: [VISITS_READ],
     legacyType: NotificationType.VISITOR_ARRIVAL,
     route: {

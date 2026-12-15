@@ -1,12 +1,17 @@
 import { createHash } from 'node:crypto';
-import type { NotificationEventDefinition } from '../catalog/notification-catalog';
+import type {
+  NotificationEventDefinition,
+  PushCopy,
+} from '../catalog/notification-catalog';
 import type { PushSendOptions } from './web-push.client';
 
 /**
  * Lo que recibe el service worker (JSON en el evento `push`). El contenido es
  * GENÉRICO a propósito: la pantalla bloqueada la ve cualquiera, así que nunca
- * lleva patentes, nombres, RUT, teléfonos ni la unidad. El texto sale del
- * catálogo (fijo por evento), jamás del emisor. El detalle se ve al abrir la
+ * lleva patentes, RUT, teléfonos ni la unidad. El texto sale del catálogo
+ * (fijo por evento). Única excepción: los eventos con `senderPushCopy`
+ * (`intercom.call`) llevan el texto del emisor, que solo puede traer el
+ * nombre que dio la visita y si viene en vehículo. El detalle se ve al abrir la
  * app, ya autenticado.
  */
 export interface PushMessage {
@@ -34,6 +39,37 @@ export const DEFAULT_PUSH_URL = '/notifications';
 /** Segundos mínimos de vida que justifican enviar un aviso (si no, ya venció). */
 const MIN_USEFUL_TTL_SECONDS = 5;
 
+/** Topes del texto del emisor (el service worker recorta igual a 120 / 240). */
+export const SENDER_PUSH_TITLE_MAX = 80;
+export const SENDER_PUSH_BODY_MAX = 200;
+
+/** Texto de una línea: sin caracteres de control ni espacios repetidos, acotado. */
+function cleanPushLine(value: string, max: number): string {
+  const flat = value
+    // eslint-disable-next-line no-control-regex -- se quitan a propósito los caracteres de control.
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+}
+
+/**
+ * Texto con la app cerrada: el del emisor si el evento lo admite y viene
+ * completo; si no, el genérico del catálogo.
+ */
+function resolvePushCopy(
+  definition: NotificationEventDefinition,
+  catalogCopy: PushCopy,
+  senderCopy: PushCopy | null | undefined,
+): PushCopy {
+  if (!definition.senderPushCopy || !senderCopy) {
+    return catalogCopy;
+  }
+  const title = cleanPushLine(senderCopy.title, SENDER_PUSH_TITLE_MAX);
+  const body = cleanPushLine(senderCopy.body, SENDER_PUSH_BODY_MAX);
+  return title && body ? { title, body } : catalogCopy;
+}
+
 export interface PushPayloadInput {
   definition: NotificationEventDefinition;
   notificationId: string | null;
@@ -41,6 +77,8 @@ export interface PushPayloadInput {
   expiresAt: Date | null;
   /** Qué hecho colapsa: id de lo que se responde, clave de deduplicación o id del aviso. */
   collapseKey: string;
+  /** Texto del emisor; solo se usa en eventos con `senderPushCopy`. */
+  pushCopy?: PushCopy | null;
   now: Date;
 }
 
@@ -88,11 +126,12 @@ export function buildPushDelivery(
     return null;
   }
 
+  const copy = resolvePushCopy(definition, definition.pushCopy, input.pushCopy);
   return {
     message: {
       v: 1,
-      title: definition.pushCopy.title,
-      body: definition.pushCopy.body,
+      title: copy.title,
+      body: copy.body,
       tag: pushTagFor(definition.key, input.collapseKey),
       url: input.targetPath ?? DEFAULT_PUSH_URL,
       notificationId: input.notificationId,

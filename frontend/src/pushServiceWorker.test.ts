@@ -274,6 +274,91 @@ describe('sw.js: push muestra siempre un aviso visible', () => {
   })
 })
 
+describe('sw.js: visita esperando aprobación (intercom.call), el aviso más prioritario', () => {
+  const CALL = {
+    v: 1,
+    title: 'Visita esperando en la entrada',
+    body: 'Ana Rojas quiere ingresar, en vehículo. Toca para aprobar o rechazar.',
+    tag: 'intercom.call:abc123',
+    url: '/notifications?item=5d0f1c2e-1111-4222-8333-444455556666',
+    notificationId: '5d0f1c2e-1111-4222-8333-444455556666',
+    eventKey: 'intercom.call',
+    urgency: 'needs-response',
+    expiresAt: '2026-12-09T15:05:00.000Z',
+    sentAt: '2026-12-09T15:00:01.000Z',
+  }
+
+  it('queda fija, vuelve a sonar sin apilarse, vibra notorio, con sonido y la acción "Ver y decidir"', async () => {
+    const { push, lastNotification } = setup()
+
+    await push(CALL)
+
+    const { title, options } = lastNotification()
+    expect(title).toBe('Visita esperando en la entrada')
+    expect(options).toMatchObject({
+      body: 'Ana Rojas quiere ingresar, en vehículo. Toca para aprobar o rechazar.',
+      tag: 'intercom.call:abc123',
+      renotify: true,
+      requireInteraction: true,
+      silent: false,
+      vibrate: [400, 150, 400, 150, 800],
+      actions: [{ action: 'open', title: 'Ver y decidir' }],
+      icon: '/icons/pwa-192.png',
+      badge: '/icons/badge-96.png',
+      data: {
+        url: '/notifications?item=5d0f1c2e-1111-4222-8333-444455556666',
+        eventKey: 'intercom.call',
+        expiresAt: '2026-12-09T15:05:00.000Z',
+        expired: false,
+      },
+    })
+  })
+
+  it('no hay acción de aprobar ni rechazar desde el aviso: solo abrir la app', async () => {
+    const { push, lastNotification } = setup()
+
+    await push(CALL)
+
+    const actions = lastNotification().options.actions as Array<{ action: string }>
+    expect(actions.map((action) => action.action)).toEqual(['open'])
+  })
+
+  it('tocar "Ver y decidir" abre la tarjeta de esa solicitud', async () => {
+    const { dispatch, swSelf } = setup([])
+    const notification = { close: vi.fn(), data: { url: CALL.url } }
+
+    await dispatch('notificationclick', { notification, action: 'open' })
+
+    expect(notification.close).toHaveBeenCalled()
+    expect(swSelf.clients.openWindow).toHaveBeenCalledWith(CALL.url)
+  })
+
+  it('vencida: igual que el resto (discreta, sin sonido, sin acciones ni vibración)', async () => {
+    const { push, lastNotification } = setup()
+    vi.setSystemTime(new Date('2026-12-09T15:06:00.000Z'))
+
+    await push(CALL)
+
+    const { title, options } = lastNotification()
+    expect(title).toBe('Aviso vencido')
+    expect(options.silent).toBe(true)
+    expect(options.actions).toBeUndefined()
+    expect(options.vibrate).toBeUndefined()
+    expect(options.requireInteraction).toBeUndefined()
+  })
+
+  it('los demás avisos que piden respuesta no cambian (sin acciones, vibración corta)', async () => {
+    const { push, lastNotification } = setup()
+
+    await push(NEEDS_RESPONSE)
+
+    const { options } = lastNotification()
+    expect(options.actions).toBeUndefined()
+    expect(options.vibrate).toEqual([200, 100, 200])
+    expect(options.silent).toBeUndefined()
+  })
+})
+
 describe('sw.js: avisos vencidos', () => {
   it('un aviso cuya espera ya venció NO se omite (iOS revoca el permiso): se muestra como vencido y sin sonido', async () => {
     const { push, showNotification, lastNotification } = setup()

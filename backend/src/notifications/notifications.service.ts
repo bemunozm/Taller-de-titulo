@@ -9,6 +9,7 @@ import {
   priorityOfUrgency,
   type NotificationEventDefinition,
   type NotificationEventKey,
+  type PushCopy,
 } from './catalog/notification-catalog';
 import {
   Notification,
@@ -121,6 +122,12 @@ export interface NotifyInput {
   legacyType?: NotificationType;
   /** Prioridad a guardar en lugar de la que sale de la urgencia (solo avisos de prueba). */
   priority?: NotificationPriority;
+  /**
+   * Texto con la app cerrada, solo para eventos con `senderPushCopy` (si no,
+   * se ignora y sale el del catálogo). Se ve en la pantalla bloqueada: nunca
+   * RUT, patente, teléfono ni la unidad.
+   */
+  pushCopy?: PushCopy;
 }
 
 @Injectable()
@@ -566,6 +573,7 @@ export class NotificationsService {
           targetPath: row?.targetPath ?? context.sharedTargetPath,
           expiresAt: context.expiresAt,
           collapseKey,
+          pushCopy: definition.senderPushCopy ? (input.pushCopy ?? null) : null,
         };
       });
       this.dispatcher.enqueue(jobs);

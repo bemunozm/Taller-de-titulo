@@ -149,9 +149,17 @@ cruzar la medianoche; "lo urgente suena igual" por defecto verdadero).
   DESACTIVADO con un aviso en el log y `GET /notifications/push/config` responde
   `enabled: false`. Cambiar la clave pública invalida todas las suscripciones.
 - **Contenido genérico**: título y texto fijos por evento (catálogo). Nunca
-  patentes, nombres, RUT, teléfonos ni unidad. TTL corto y urgencia alta en lo
-  que pide respuesta (nunca más de lo que falta para que venza); `Topic`
-  derivado del hecho para colapsar repetidos.
+  patentes, RUT, teléfonos ni unidad. TTL corto y urgencia alta en lo que pide
+  respuesta (nunca más de lo que falta para que venza); `Topic` derivado del
+  hecho para colapsar repetidos.
+- **Excepción `intercom.call`** (`senderPushCopy` en el catálogo): una visita
+  que espera aprobación lleva el texto del emisor (`NotifyInput.pushCopy`,
+  `buildIntercomCallPushCopy`): solo el nombre que dio la visita y "en
+  vehículo", distinto para el kiosco fijo/citófono y el QR del acceso (ver
+  docs/modulos/kiosco-virtual.md). Se limpia a una línea y se acota; si falta,
+  sale el del catálogo. Su TTL es 5 min (el resto de lo que pide respuesta, 2),
+  igual acotado a lo que le queda a la solicitud. En `sw.js` es el único aviso
+  con acción ("Ver y decidir", abre la app), vibración larga y `silent: false`.
 - **Seguridad de los equipos**: el endpoint debe ser `https` de FCM, Mozilla,
   Apple o Windows (`push-endpoint-policy.ts`, evita SSRF). El endpoint y las
   claves nunca se devuelven ni se registran (ni en logs ni en auditoría).

@@ -1,3 +1,5 @@
+import type { KioskQrAccess } from '@/api/ConciergeAPI'
+import { accessSubject } from '@/helpers/kioskResidentResponse'
 import type { VisitorMessage } from '@/helpers/visitorMessages'
 import type { VisitorCallOutcome, VisitorCallProblem } from '@/services/visitorCallController'
 
@@ -151,6 +153,22 @@ const CALL_OUTCOME_MESSAGES: Record<VisitorCallOutcome, VisitorMessage> = {
   },
 }
 
-export function describeCallOutcome(outcome: VisitorCallOutcome): VisitorMessage {
-  return CALL_OUTCOME_MESSAGES[outcome]
+/**
+ * Con `access` (lo informa el backend al aprobar) nombra lo que se abre: "La puerta se está abriendo" si viene a pie,
+ * "El portón se está abriendo" si viene en vehículo. Sin él se mantiene el texto de siempre.
+ */
+export function describeCallOutcome(outcome: VisitorCallOutcome, access: KioskQrAccess | null = null): VisitorMessage {
+  const message = CALL_OUTCOME_MESSAGES[outcome]
+  if (access === null) return message
+  const subject = accessSubject(access)
+  if (outcome === 'admitted') {
+    return { ...message, detail: `El residente autorizó tu ingreso. ${subject} se está abriendo.` }
+  }
+  if (outcome === 'approved-not-opened') {
+    return {
+      ...message,
+      detail: `El residente autorizó tu ingreso, pero ${subject.toLowerCase()} no se abrió ${access === 'vehicular' ? 'solo' : 'sola'}. Espera en portería.`,
+    }
+  }
+  return message
 }

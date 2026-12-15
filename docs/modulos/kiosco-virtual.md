@@ -141,7 +141,43 @@ El residente debe saber que la llamada viene del QR y que eso NO prueba que la p
 - `data.channel`: `'virtual-kiosk'` (ausente en las llamadas del kiosco fijo o del citofono).
 - `GET /concierge/session/:sessionId/request` agrega `channel: 'virtual-kiosk'` (campo ausente en los demas casos).
 
-Pendiente fuera de este modulo: el texto del aviso con la app CERRADA (push) sale del catalogo (`pushCopy` de `intercom.call`: "Hay una visita esperando en la porteria") y es el mismo para todos los canales; el residente ve la distincion al abrir la app.
+Con la app CERRADA (push) el texto tambien distingue el canal (`buildIntercomCallPushCopy`, el catalogo marca `intercom.call` con `senderPushCopy`). Se ve en la pantalla bloqueada, asi que lleva SOLO el nombre que dio la visita (una linea, maximo 40 caracteres) y "en vehiculo"; nunca RUT, patente (ni enmascarada), telefono ni la unidad:
+
+- Kiosco fijo o citofono: "Visita esperando en la entrada" / "<nombre> quiere ingresar<, en vehiculo>. Toca para aprobar o rechazar."
+- QR del acceso: "Visita por el QR del acceso" / "<nombre> pide ingresar<, en vehiculo>. No confirma que este en la entrada. Toca para aprobar o rechazar."
+- Sin texto del emisor (respaldo del catalogo): "Visita esperando en la entrada" / "Una visita quiere ingresar. Toca para aprobar o rechazar."
+
+No existe una preferencia de "ocultar contenido en la pantalla bloqueada" en Vigilia; el sistema operativo si la tiene (Android: "Ocultar contenido sensible"; iPhone: "Mostrar vistas previas") y la respeta.
+
+### Prioridad del aviso al residente (por plataforma)
+
+Web Push no tiene un "canal de importancia" como una app nativa: la prioridad se arma con lo que el estandar y el navegador permiten.
+
+| Opcion | Donde se fija | Android (Chrome, PWA o pestana) | Escritorio (Chrome/Edge/Firefox) | iPhone/iPad (PWA instalada, iOS 16.4+) |
+| --- | --- | --- | --- | --- |
+| `Urgency: high` | backend (`web-push`, todo lo que pide respuesta) | Si: FCM lo entrega de inmediato aunque el telefono este en reposo | Si | Lo acepta APNs; la entrega la decide iOS |
+| `TTL` 5 min, nunca mas que la solicitud | backend (`pushTtlSeconds` de `intercom.call`) | Si: un aviso que no llega a tiempo se descarta en vez de llegar vencido | Si | Si |
+| `Topic` por solicitud | backend | Un reenvio pendiente reemplaza al anterior en el servicio de push | Igual | Igual |
+| `tag` por solicitud + `renotify` | `sw.js` | Si: el reenvio vuelve a sonar y vibrar sin apilarse | Si | El `tag` agrupa; `renotify` no aplica |
+| `requireInteraction` | `sw.js` (solo `intercom.call` y lo que pide respuesta) | Si: queda visible hasta tocarla o descartarla | Si (Chrome/Edge) | No aplica |
+| `vibrate` [400,150,400,150,800] | `sw.js` (solo `intercom.call`) | Si (si el telefono no esta en silencio) | No aplica | No aplica |
+| `silent: false` | `sw.js` | Suena segun el canal de avisos del navegador | Segun el sistema | Suena segun los ajustes de la app |
+| Accion "Ver y decidir" | `sw.js` (solo `intercom.call`) | Si | Si | No aplica |
+
+Tocar el aviso o "Ver y decidir" abre `/notifications?item=<id>`, la tarjeta de esa solicitud. Aprobar o rechazar se hace SIEMPRE dentro de la app: no hay acciones de abrir desde el aviso (seria una apertura sin sesion visible).
+
+**Cierre en los demas equipos.** Cuando la solicitud se resuelve (aprobada, rechazada, vencida o respondida por otro integrante), la app cierra el aviso del sistema en el equipo donde esta abierta (`notification:updated`, la lista de pendientes y los llamados cuya espera termino; `closeSystemNotifications` + `getNotifications`). En un equipo con Vigilia CERRADA el aviso queda hasta que se abra la app o se descarte: no hay un push "silencioso" de cierre porque iOS exige mostrar un aviso visible por cada push (si no, revoca el permiso) y Chrome muestra uno generico. Un push vencido que llega tarde se muestra como "Aviso vencido", sin sonido.
+
+### Que se abre al aprobar (puerta o porton)
+
+Una sola regla para todos los canales del conserje (kiosco fijo `web-kiosk`, QR `virtual-kiosk` y citofono fisico), en `concierge-access.ts`:
+
+- **Porton (vehicular)** si el visitante dijo que viene en vehiculo (`concierge_sessions.arrivesByVehicle = true`, lo guarda Sofia con `guardar_datos_visitante(vieneEnVehiculo)`, y tambien cuando da una patente aunque se rechace por formato) o si hay una patente valida.
+- **Puerta peatonal** en cualquier otro caso, incluido cuando no se sabe.
+
+La solicitud (`Visit.type`) nace con ese tipo (una vehicular puede quedar sin `requestedPlate`: el LPR no la reconoce y el QR sigue sirviendo) y al aprobar `emitDoorOpen` ordena ese mismo acceso, asi que trazabilidad, LPR y apertura coinciden. Las reglas de apertura no cambian: orden solo a hubs fisicos del condominio, `gate.not-opened` a porteria si ningun modulo la recibio y, como toda apertura humana, no espera al interlock de la puerta peatonal.
+
+La respuesta al visitante dice que se abre: `visitor:response` y `POST /concierge/session/:id/status` traen `access: 'vehicular' | 'pedestrian'` (solo con aprobacion), `consultar_estado_solicitud` trae `acceso: 'porton' | 'puerta'` y la decision que recibe la voz lo nombra. Las pantallas dicen "La puerta se esta abriendo" o "El porton se esta abriendo" (el mismo vocabulario que el canje de codigo); sin `access` (servidor anterior) mantienen el texto de siempre.
 
 ### Auditoria y privacidad
 

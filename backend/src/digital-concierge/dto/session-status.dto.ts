@@ -37,6 +37,14 @@ export class SessionStatusResponseDto {
       'true: aprobada y el acceso se abrió automáticamente; false: aprobada pero el acceso no se abrió automáticamente (se avisó a conserjería); null: sin respuesta aprobada o aún procesándose',
   })
   entryRegistered: boolean | null;
+
+  @ApiProperty({
+    nullable: true,
+    enum: ['vehicular', 'pedestrian'],
+    description:
+      'Solo con respuesta aprobada: qué acceso abre la solicitud (vehicular = portón, pedestrian = puerta peatonal). Con entryRegistered false es el acceso que no se abrió solo. null en otro caso.',
+  })
+  access: 'vehicular' | 'pedestrian' | null;
 }
 
 /** Respuesta de `GET /concierge/device`: identidad del dispositivo autenticado. */

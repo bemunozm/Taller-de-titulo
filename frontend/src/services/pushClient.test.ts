@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   APP_SERVICE_WORKER_URL,
+  closeSystemNotifications,
   getBrowserPermission,
   getCurrentSubscription,
   getPushRegistration,
@@ -241,5 +242,51 @@ describe('getServiceWorkerVersion', () => {
     const harness = installServiceWorker()
     harness.registration.active = null
     await expect(getServiceWorkerVersion()).resolves.toBeNull()
+  })
+})
+
+describe('closeSystemNotifications', () => {
+  function withShown(shown: Array<{ data: unknown; close: ReturnType<typeof vi.fn> }>) {
+    const harness = installServiceWorker()
+    Object.assign(harness.registration, { getNotifications: vi.fn(async () => shown) })
+    return harness
+  }
+
+  it('cierra solo los avisos que cumplen la condición y dice cuántos', async () => {
+    const call = { data: { notificationId: 'n-1', eventKey: 'intercom.call', expiresAt: '2026-12-09T15:00:00.000Z' }, close: vi.fn() }
+    const other = { data: { notificationId: 'n-2', eventKey: 'vehicle.pending', expiresAt: null }, close: vi.fn() }
+    const broken = { data: null, close: vi.fn() }
+    withShown([call, other, broken])
+
+    const closed = await closeSystemNotifications((data) => data.notificationId === 'n-1')
+
+    expect(closed).toBe(1)
+    expect(call.close).toHaveBeenCalled()
+    expect(other.close).not.toHaveBeenCalled()
+    expect(broken.close).not.toHaveBeenCalled()
+  })
+
+  it('lee los datos del aviso con tolerancia (lo que no es texto queda en null)', async () => {
+    const shown = { data: { notificationId: 7, eventKey: '', expiresAt: 'x' }, close: vi.fn() }
+    withShown([shown])
+    const seen: unknown[] = []
+
+    await closeSystemNotifications((data) => {
+      seen.push(data)
+      return false
+    })
+
+    expect(seen).toEqual([{ notificationId: null, eventKey: null, expiresAt: 'x' }])
+  })
+
+  it('sin service worker, sin getNotifications o si falla: no hace nada y no lanza', async () => {
+    await expect(closeSystemNotifications(() => true)).resolves.toBe(0)
+
+    installServiceWorker()
+    await expect(closeSystemNotifications(() => true)).resolves.toBe(0)
+
+    const harness = installServiceWorker()
+    Object.assign(harness.registration, { getNotifications: vi.fn(async () => Promise.reject(new Error('sin permiso'))) })
+    await expect(closeSystemNotifications(() => true)).resolves.toBe(0)
   })
 })

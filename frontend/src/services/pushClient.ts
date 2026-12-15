@@ -134,3 +134,40 @@ export async function getServiceWorkerVersion(): Promise<string | null> {
     return null
   }
 }
+
+/** Datos que `sw.js` guarda en cada aviso del sistema (`notification.data`). */
+export interface SystemNotificationData {
+  notificationId: string | null
+  eventKey: string | null
+  expiresAt: string | null
+}
+
+function readSystemNotificationData(raw: unknown): SystemNotificationData {
+  const data = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
+  const text = (value: unknown): string | null => (typeof value === 'string' && value !== '' ? value : null)
+  return { notificationId: text(data.notificationId), eventKey: text(data.eventKey), expiresAt: text(data.expiresAt) }
+}
+
+/**
+ * Cierra los avisos del sistema (los que muestra el teléfono o el escritorio con Vigilia cerrada) que
+ * cumplen `shouldClose`. Solo los de ESTE equipo: un aviso en otro equipo se cierra cuando ahí se abre
+ * Vigilia. Devuelve cuántos cerró; nunca lanza (sin soporte o sin permiso, no hace nada).
+ */
+export async function closeSystemNotifications(shouldClose: (data: SystemNotificationData) => boolean): Promise<number> {
+  if (!canUseServiceWorker()) return 0
+  try {
+    const registration = await navigator.serviceWorker.getRegistration('/')
+    if (!registration || typeof registration.getNotifications !== 'function') return 0
+    const shown = await registration.getNotifications()
+    let closed = 0
+    for (const notification of shown) {
+      if (shouldClose(readSystemNotificationData(notification.data))) {
+        notification.close()
+        closed += 1
+      }
+    }
+    return closed
+  } catch {
+    return 0
+  }
+}

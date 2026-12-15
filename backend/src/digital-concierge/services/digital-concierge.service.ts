@@ -78,6 +78,9 @@ import {
 } from '../../common/utils/spoken-rut.util';
 import { isInTenantScope } from '../../common/tenant/tenant-context.util';
 import { findUnitIdentifierOfUsers } from '../../units/unit-identifier.lookup';
+import type { DoorAccessType } from '../../hub/hub-access-type';
+import { accessForVisitType, conciergeVisitType } from '../concierge-access';
+import { buildIntercomCallPushCopy } from '../intercom-call-push';
 
 /**
  * Origen de una sesión, resuelto por el controller a partir de
@@ -118,6 +121,8 @@ export interface SaveVisitorDataInput {
   nombre?: string;
   rut?: string;
   patente?: string;
+  /** Respuesta a "¿Vienes en vehículo?". */
+  vieneEnVehiculo?: boolean;
   motivo?: string;
   casa?: string;
 }
@@ -132,6 +137,7 @@ type VisitorDataPatch = Partial<
     | 'visitorName'
     | 'visitorRut'
     | 'vehiclePlate'
+    | 'arrivesByVehicle'
     | 'visitReason'
     | 'destinationHouse'
   >
@@ -153,6 +159,8 @@ export interface SaveVisitorDataResult {
     nombre: string | null;
     rut: string | null;
     patente: string | null;
+    /** `null` si el visitante aún no dijo si viene en vehículo. */
+    vieneEnVehiculo: boolean | null;
     motivo: string | null;
     casa: string | null;
   };
@@ -204,6 +212,11 @@ export interface SessionStatusResult {
   residentResponse: ResidentResponse;
   /** `true`/`false` solo con respuesta aprobada; `null` en otro caso. */
   entryRegistered: boolean | null;
+  /**
+   * Solo con respuesta aprobada: qué acceso abre la solicitud (`vehicular` =
+   * portón, `pedestrian` = puerta peatonal); `null` en otro caso.
+   */
+  access: DoorAccessType | null;
 }
 
 /** Resultado de `getRequestState` (tool `consultar_estado_solicitud`). */
@@ -211,6 +224,8 @@ export interface RequestStateResult {
   estado: 'esperando' | 'aprobada' | 'rechazada' | 'sin_respuesta';
   /** `true` solo con aprobación Y acceso efectivamente abierto; `null` si aún no se sabe. */
   accesoAbierto: boolean | null;
+  /** Solo con estado `aprobada`: qué se abre (`porton` o `puerta`); `null` en otro caso. */
+  acceso: 'porton' | 'puerta' | null;
   /** `false` mientras no se haya notificado a ningún residente. */
   solicitudEnviada: boolean;
 }
@@ -495,6 +510,7 @@ export class DigitalConciergeService {
         : entryRegistered
           ? 'admitted'
           : 'approved-not-opened',
+      ...(approved ? { access: this.requestAccess(session) } : {}),
     };
     this.decisionBus.publish(decision);
   }
@@ -931,6 +947,8 @@ export class DigitalConciergeService {
         residentResponse === 'approved'
           ? (session.entryRegistered ?? null)
           : null,
+      access:
+        residentResponse === 'approved' ? this.requestAccess(session) : null,
     };
   }
 
@@ -950,11 +968,18 @@ export class DigitalConciergeService {
       return {
         estado: 'aprobada',
         accesoAbierto: session.entryRegistered ?? null,
+        acceso:
+          this.requestAccess(session) === 'vehicular' ? 'porton' : 'puerta',
         solicitudEnviada,
       };
     }
     if (response === 'denied') {
-      return { estado: 'rechazada', accesoAbierto: false, solicitudEnviada };
+      return {
+        estado: 'rechazada',
+        accesoAbierto: false,
+        acceso: null,
+        solicitudEnviada,
+      };
     }
     const visitStatus = session.createdVisit?.status;
     const expired =
@@ -964,6 +989,7 @@ export class DigitalConciergeService {
     return {
       estado: expired ? 'sin_respuesta' : 'esperando',
       accesoAbierto: false,
+      acceso: null,
       solicitudEnviada,
     };
   }
@@ -1280,6 +1306,9 @@ export class DigitalConciergeService {
         entryRegistered,
         residentResponse: session.residentResponse,
         visitId,
+        // Qué acceso se abre (o se debía abrir): la pantalla dice "la puerta"
+        // o "el portón". Solo con aprobación.
+        ...(approved ? { access: this.requestAccess(session) } : {}),
         timestamp: new Date(),
       });
     } catch (error) {
@@ -1293,6 +1322,11 @@ export class DigitalConciergeService {
     );
   }
 
+  /** Acceso que abre la solicitud de la sesión (portón o puerta peatonal). */
+  private requestAccess(session: ConciergeSession): DoorAccessType {
+    return accessForVisitType(session.createdVisit?.type);
+  }
+
   /**
    * `hub:door_open` SOLO si esta respuesta registró el ingreso (ver docstring
    * de `respondToVisitor`): ni sin check-in, ni dos veces para el mismo
@@ -1302,10 +1336,9 @@ export class DigitalConciergeService {
    * @returns `true` si al menos un hub físico recibió la orden.
    */
   private emitDoorOpen(session: ConciergeSession, visitId: string): boolean {
-    const type =
-      session.createdVisit?.type === VisitType.VEHICULAR
-        ? 'vehicular'
-        : 'pedestrian';
+    // El tipo de la SOLICITUD que se aprobó (`conciergeVisitType` al crearla):
+    // portón si viene en vehículo, puerta peatonal si no.
+    const type = accessForVisitType(session.createdVisit?.type);
     this.logger.log(
       `Emitiendo comando de apertura al hub (${type}) para la visita ${visitId}`,
     );
@@ -1674,7 +1707,24 @@ export class DigitalConciergeService {
       }
     }
 
+    // "¿Vienes en vehículo?" decide qué se abre al aprobar
+    // (`conciergeVisitType`). Un "no" corrige un vehículo dicho antes: borra
+    // también la patente, para que la solicitud quede peatonal.
+    if (data.vieneEnVehiculo === true) {
+      session.arrivesByVehicle = true;
+      patch.arrivesByVehicle = true;
+    } else if (data.vieneEnVehiculo === false) {
+      session.arrivesByVehicle = false;
+      session.vehiclePlate = null;
+      patch.arrivesByVehicle = false;
+      patch.vehiclePlate = null;
+    }
+
     if (data.patente) {
+      // Dar una patente (aunque se rechace por formato) es decir que viene en
+      // vehículo: la solicitud abre el portón aunque la patente no se guarde.
+      session.arrivesByVehicle = true;
+      patch.arrivesByVehicle = true;
       const normalizedPlate = normalizeChileanPlate(data.patente);
       if (isValidChileanPlate(normalizedPlate)) {
         session.vehiclePlate = normalizedPlate;
@@ -1709,6 +1759,7 @@ export class DigitalConciergeService {
         nombre: session.visitorName,
         rut: session.visitorRut,
         patente: session.vehiclePlate,
+        vieneEnVehiculo: session.arrivesByVehicle ?? null,
         motivo: session.visitReason,
         casa: session.destinationHouse,
       },
@@ -1850,10 +1901,10 @@ export class DigitalConciergeService {
       const temporaryHost = validResidents[0];
 
       // Crear la solicitud (AWAITING_APPROVAL). La patente queda como
-      // `requestedPlate`: el Vehicle recién se crea al aprobar.
-      const visitType = session.vehiclePlate
-        ? VisitType.VEHICULAR
-        : VisitType.PEDESTRIAN;
+      // `requestedPlate`: el Vehicle recién se crea al aprobar. El tipo decide
+      // qué se abre al aprobar (`conciergeVisitType`): vehicular si dijo que
+      // viene en vehículo, aunque su patente se haya rechazado por formato.
+      const visitType = conciergeVisitType(session);
 
       const requestedAt = Date.now();
       const visit = await this.visitsService.create(
@@ -1985,6 +2036,13 @@ export class DigitalConciergeService {
       message: virtual
         ? `${visitorName} llama desde el QR del acceso${plateNote}. ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}`
         : `${visitorName} está esperando en la entrada${plateNote}.`,
+      // Con la app cerrada (pantalla bloqueada): solo el nombre que dio la
+      // visita y si viene en vehículo, nunca la patente ni el RUT.
+      pushCopy: buildIntercomCallPushCopy({
+        visitorName: request.visitorName,
+        vehicular: request.type === VisitType.VEHICULAR,
+        virtual,
+      }),
       data: {
         sessionId,
         visitId: request.id,

@@ -1,6 +1,12 @@
 import { ApiError } from '@/helpers/httpErrors'
 import { CONCIERGE_VOICE_EVENT, parseConciergeVoiceEvent, type ConciergeVoiceEvent, type ToolExecutionResponse, type VoiceCallEndReason } from '@/helpers/conciergeVoiceEvent'
-import { interpretKioskSessionStatus, interpretResidentResponsePayload, type ResidentOutcome } from '@/helpers/kioskResidentResponse'
+import {
+  interpretKioskSessionStatus,
+  interpretResidentResponsePayload,
+  readResidentResponseAccess,
+  type ResidentOutcome,
+} from '@/helpers/kioskResidentResponse'
+import type { KioskQrAccess } from '@/api/ConciergeAPI'
 import { appendTranscriptDelta, type SpeechTurn } from '@/helpers/transcriptTurns'
 import {
   VisitorCallRejectedError,
@@ -77,6 +83,8 @@ export interface VisitorCallState {
   awaitingResident: boolean
   /** Decisión del residente, apenas se conoce (la llamada sigue hasta que Sofía se despide). */
   decision: ResidentOutcome | null
+  /** Con una aprobación: qué se abre (puerta o portón), si el backend lo informa. */
+  access: KioskQrAccess | null
   collected: VisitorCollectedData
   /** Transcripción en memoria; puede traer el RUT: no se guarda ni se registra. */
   turns: SpeechTurn[]
@@ -98,6 +106,7 @@ export const INITIAL_CALL_STATE: VisitorCallState = {
   activity: 'idle',
   awaitingResident: false,
   decision: null,
+  access: null,
   collected: {},
   turns: [],
   problem: null,
@@ -485,7 +494,7 @@ export class VisitorCallController {
     this.unsubscribeResponse = this.deps.socket.on(`visitor:response:${sessionId}`, (payload) => {
       if (this.sessionId !== sessionId) return
       const outcome = interpretResidentResponsePayload(payload, sessionId)
-      if (outcome) this.applyDecision(outcome)
+      if (outcome) this.applyDecision(outcome, readResidentResponseAccess(payload))
     })
   }
 
@@ -541,14 +550,14 @@ export class VisitorCallController {
     }
   }
 
-  private applyDecision(outcome: ResidentOutcome): void {
+  private applyDecision(outcome: ResidentOutcome, access: KioskQrAccess | null = null): void {
     if (this.state.decision !== null) return
     this.processingSince = null
     if (this.state.phase === 'ended') {
-      this.set({ decision: outcome, awaitingResident: false, outcome })
+      this.set({ decision: outcome, access, awaitingResident: false, outcome })
       return
     }
-    this.set({ decision: outcome, awaitingResident: false })
+    this.set({ decision: outcome, access, awaitingResident: false })
   }
 
   // ----------------------------------------------------------- consulta de estado
@@ -591,11 +600,13 @@ export class VisitorCallController {
     const reading = interpretKioskSessionStatus(status)
     switch (reading.kind) {
       case 'resolved':
-        this.applyDecision(reading.outcome)
+        this.applyDecision(reading.outcome, readResidentResponseAccess(status))
         break
       case 'processing':
         this.processingSince ??= this.now()
-        if (this.now() - this.processingSince >= CALL_APPROVAL_PROCESSING_LIMIT_MS) this.applyDecision('approved-not-opened')
+        if (this.now() - this.processingSince >= CALL_APPROVAL_PROCESSING_LIMIT_MS) {
+          this.applyDecision('approved-not-opened', readResidentResponseAccess(status))
+        }
         break
       case 'closed':
         // La sesión terminó en el backend y el aviso por socket no llegó.
@@ -631,8 +642,9 @@ export class VisitorCallController {
       const status = await this.finalStatus(sessionId)
       if (this.disposed || this.attempt !== attempt) return
       const reading = interpretKioskSessionStatus(status)
-      if (reading.kind === 'resolved') this.applyDecision(reading.outcome)
-      else if (reading.kind === 'processing') this.applyDecision('approved-not-opened')
+      const access = readResidentResponseAccess(status)
+      if (reading.kind === 'resolved') this.applyDecision(reading.outcome, access)
+      else if (reading.kind === 'processing') this.applyDecision('approved-not-opened', access)
     }
     this.sessionId = null
     this.stopResidentResponse()

@@ -1,3 +1,5 @@
+import type { KioskQrAccess } from '@/api/ConciergeAPI'
+
 /**
  * Respuesta del residente vista desde el kiosko (fail-closed).
  *
@@ -39,6 +41,21 @@ export interface ResidentOutcomeMessages {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
+}
+
+/**
+ * Qué acceso abre la solicitud aprobada (`access` de `visitor:response` y de `/status`): `vehicular` = portón
+ * (viene en vehículo), `pedestrian` = puerta peatonal. `null` si no viene o no se entiende (servidor anterior):
+ * entonces se habla del acceso en general.
+ */
+export function readResidentResponseAccess(payload: unknown): KioskQrAccess | null {
+  if (!isRecord(payload)) return null
+  return payload.access === 'vehicular' || payload.access === 'pedestrian' ? payload.access : null
+}
+
+/** Sujeto con mayúscula para las frases de la pantalla: `La puerta` / `El portón` (mismo vocabulario que el canje de código). */
+export function accessSubject(access: KioskQrAccess): string {
+  return access === 'vehicular' ? 'El portón' : 'La puerta'
 }
 
 function outcomeFromApproval(approved: boolean, entryRegistered: unknown): ResidentOutcome {
@@ -102,15 +119,23 @@ export function interpretKioskSessionStatus(status: unknown): KioskStatusReading
 const SYSTEM_PREFIX = 'NOTIFICACIÓN DEL SISTEMA:'
 const DO_NOT_ADMIT = 'NO le digas al visitante que pase ni que el acceso está abierto.'
 
-/** Mensajes para el agente y el visitante. Solo `admitted` habla de ingresar. */
-export function buildResidentOutcomeMessages(outcome: KioskWaitOutcome): ResidentOutcomeMessages {
+/**
+ * Mensajes para el agente y el visitante. Solo `admitted` habla de ingresar. Con `access` (solicitud aprobada)
+ * nombra lo que se abre: "La puerta se está abriendo" o "El portón se está abriendo".
+ */
+export function buildResidentOutcomeMessages(
+  outcome: KioskWaitOutcome,
+  access: KioskQrAccess | null = null,
+): ResidentOutcomeMessages {
   switch (outcome) {
     case 'admitted':
       return {
         agentInstruction:
           `${SYSTEM_PREFIX} El residente APROBÓ la visita y el acceso quedó habilitado. ` +
           'Da la bienvenida al visitante, indícale que puede ingresar, despídete y llama a finalizar_llamada().',
-        transcript: 'El residente aprobó la visita. El acceso quedó habilitado.',
+        transcript: access
+          ? `El residente aprobó la visita. ${accessSubject(access)} se está abriendo.`
+          : 'El residente aprobó la visita. El acceso quedó habilitado.',
         panelResponse: 'approved',
       }
     case 'approved-not-opened':
@@ -120,8 +145,9 @@ export function buildResidentOutcomeMessages(outcome: KioskWaitOutcome): Residen
           `${DO_NOT_ADMIT} ` +
           'Explícale que su solicitud fue aprobada pero el acceso no se abrió automáticamente, ' +
           'y que espere un momento porque ya se avisó a conserjería. Luego despídete y llama a finalizar_llamada().',
-        transcript:
-          'Solicitud aprobada, pero el acceso no se abrió automáticamente. Espera un momento: se avisó a conserjería.',
+        transcript: access
+          ? `Solicitud aprobada, pero ${accessSubject(access).toLowerCase()} no se abrió automáticamente. Espera un momento: se avisó a conserjería.`
+          : 'Solicitud aprobada, pero el acceso no se abrió automáticamente. Espera un momento: se avisó a conserjería.',
         panelResponse: 'approved-not-opened',
       }
     case 'denied':

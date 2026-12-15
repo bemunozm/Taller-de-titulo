@@ -47,7 +47,7 @@ function presenceOf(call: VisitorCallState): Presence {
     }
   }
   if (call.decision !== null) {
-    const message = describeCallOutcome(call.decision)
+    const message = describeCallOutcome(call.decision, call.access)
     const tone = message.tone === 'success' ? 'success' : message.tone === 'danger' ? 'danger' : 'warning'
     const icon = call.decision === 'admitted' ? CheckCircleIcon : call.decision === 'denied' ? XCircleIcon : ExclamationTriangleIcon
     return { label: message.title, hint: message.detail, icon, ring: 'still', tone }
@@ -80,7 +80,7 @@ function presenceOf(call: VisitorCallState): Presence {
 function announcementOf(call: VisitorCallState): string {
   if (call.phase === 'ended') return 'Terminando la llamada.'
   if (call.phase !== 'live') return 'Conectando con Sofía.'
-  if (call.decision !== null) return describeCallOutcome(call.decision).detail
+  if (call.decision !== null) return describeCallOutcome(call.decision, call.access).detail
   if (call.awaitingResident) return 'Esperando la respuesta del residente.'
   return 'En llamada con Sofía, la conserje digital.'
 }

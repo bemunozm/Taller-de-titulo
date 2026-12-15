@@ -19,14 +19,25 @@
  *   discreto que dice que venció, sin sonido, para no mostrar un llamado viejo
  *   como si siguiera vigente.
  *
- * El texto del aviso es genérico (el servidor no manda patentes, nombres ni
- * unidades): se ve en la pantalla bloqueada.
+ * El texto del aviso es genérico (el servidor no manda patentes, RUT ni
+ * unidades): se ve en la pantalla bloqueada. Excepción acordada: el aviso de una
+ * visita que espera respuesta (`intercom.call`) trae el nombre que dio la visita
+ * y si viene en vehículo, para decidir rápido.
+ *
+ * `intercom.call` (una visita espera aprobación) es el aviso más prioritario:
+ * queda visible hasta que la persona lo toque o lo descarte (`requireInteraction`),
+ * vuelve a sonar y vibrar con cada reenvío de la misma solicitud sin apilarse
+ * (`tag` por solicitud + `renotify`), vibra con un patrón largo y ofrece la acción
+ * "Ver y decidir", que abre la tarjeta de la solicitud. Aprobar o rechazar se hace
+ * SIEMPRE dentro de la app (no hay acción de abrir sin sesión visible). En
+ * iPhone (PWA instalada, iOS 16.4+) `requireInteraction`, `vibrate` y `actions`
+ * no se aplican: se ve como un aviso normal.
  *
  * Para publicar un cambio, subir SW_VERSION (el navegador compara el archivo byte a byte).
  */
 'use strict'
 
-const SW_VERSION = '1.0.0'
+const SW_VERSION = '1.1.0'
 
 const KIOSK_PATH = '/digital-concierge'
 const NOTIFICATIONS_PATH = '/notifications'
@@ -42,6 +53,11 @@ const MAX_BODY = 240
 const MAX_TAG = 120
 const MAX_PATH = 512
 const MAX_ID = 64
+/** Aviso de una visita que espera aprobación (el más prioritario). */
+const CALL_EVENT_KEY = 'intercom.call'
+/** Patrón de vibración del llamado: largo y fácil de distinguir (ms vibra / pausa / vibra...). */
+const CALL_VIBRATE = [400, 150, 400, 150, 800]
+const CALL_ACTIONS = [{ action: 'open', title: 'Ver y decidir' }]
 /** Cuánto espera la respuesta de la página abierta antes de recargarla con `navigate`. */
 const NAVIGATE_ACK_TIMEOUT_MS = 600
 
@@ -112,6 +128,7 @@ function buildNotification(payload, now) {
   const expired = isExpired(payload.expiresAt, now)
   const tag = cleanText(payload.tag, MAX_TAG)
   const urgent = payload.urgency === 'needs-response'
+  const call = payload.eventKey === CALL_EVENT_KEY
   const sentAt = typeof payload.sentAt === 'string' ? Date.parse(payload.sentAt) : NaN
 
   const title = expired ? EXPIRED_TITLE : cleanText(payload.title, MAX_TITLE) || DEFAULT_TITLE
@@ -124,6 +141,7 @@ function buildNotification(payload, now) {
       url: resolveTarget(payload),
       notificationId: typeof payload.notificationId === 'string' ? payload.notificationId : null,
       eventKey: typeof payload.eventKey === 'string' ? payload.eventKey : null,
+      expiresAt: typeof payload.expiresAt === 'string' ? payload.expiresAt : null,
       expired,
     },
   }
@@ -135,6 +153,11 @@ function buildNotification(payload, now) {
   }
   if (expired) {
     options.silent = true
+  } else if (call) {
+    options.requireInteraction = true
+    options.silent = false
+    options.vibrate = CALL_VIBRATE
+    options.actions = CALL_ACTIONS
   } else if (urgent) {
     options.requireInteraction = true
     options.vibrate = [200, 100, 200]

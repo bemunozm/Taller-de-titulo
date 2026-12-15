@@ -167,6 +167,31 @@ describe('VisitorCallController: llamada completa', () => {
     expect(controller.getState().outcome).toBe('approved-not-opened')
   })
 
+  it('guarda qué se abre (access) que trae la respuesta del residente', async () => {
+    const { controller, socket } = setup()
+    await controller.start('A-303')
+    expect(controller.getState().access).toBeNull()
+    socket.emit(RESPONSE_EVENT, { sessionId: SESSION_ID, approved: true, entryRegistered: true, access: 'vehicular' })
+    expect(controller.getState()).toMatchObject({ decision: 'admitted', access: 'vehicular' })
+  })
+
+  it('un access desconocido o ausente queda en null (se habla del acceso en general)', async () => {
+    const { controller, socket } = setup()
+    await controller.start('A-303')
+    socket.emit(RESPONSE_EVENT, { sessionId: SESSION_ID, approved: true, entryRegistered: true, access: 'helicoptero' })
+    expect(controller.getState()).toMatchObject({ decision: 'admitted', access: null })
+  })
+
+  it('el access también llega por /status (respaldo del socket)', async () => {
+    vi.useFakeTimers()
+    const status = vi.fn(async () => ({ active: true, residentResponse: 'approved', visitId: 'v-1', entryRegistered: true, access: 'pedestrian' }))
+    const { controller, socket } = setup({ now: () => Date.now(), status })
+    socket.connected = false
+    await controller.start('A-303')
+    await vi.advanceTimersByTimeAsync(CALL_STATUS_POLL_MS)
+    expect(controller.getState()).toMatchObject({ decision: 'admitted', access: 'pedestrian' })
+  })
+
   it('rechazada por el residente', async () => {
     const { controller, socket } = setup()
     await controller.start('A-303')
