@@ -109,7 +109,7 @@ export interface RespondToVisitorResponse {
 
 /**
  * `GET /concierge/session/:id/request` (solo sesión humana): lo que necesita quien debe responder el
- * citófono para saber quién llama. Nunca trae RUT, teléfono ni motivo.
+ * citófono para saber quién llama. Nunca trae RUT ni motivo.
  */
 export interface SessionRequestDetail {
   sessionId: string;
