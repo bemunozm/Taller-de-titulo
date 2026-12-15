@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { describeNotifiedResidents, isKioskRoute, maskHubId } from './kiosk'
+import { appEntryFor, describeNotifiedResidents, isKioskRoute, maskHubId } from './kiosk'
 
 describe('maskHubId', () => {
   it.each([
@@ -21,10 +21,25 @@ describe('isKioskRoute', () => {
     ['/digital-concierge/', true],
     ['/digital-concierge/x', true],
     ['/digital-concierge-admin', false],
+    // Kiosco virtual: celular del visitante, sin sesión humana.
+    ['/acceso/abc123', true],
+    ['/acceso', true],
+    ['/acceso-admin', false],
     ['/', false],
     ['/visits', false],
   ])('%s → %s', (pathname, expected) => {
     expect(isKioskRoute(pathname)).toBe(expected)
+  })
+})
+
+describe('appEntryFor', () => {
+  it.each([
+    ['/acceso/abc', 'visitor'],
+    ['/acceso', 'app'],
+    ['/digital-concierge', 'app'],
+    ['/', 'app'],
+  ])('%s -> %s', (pathname, expected) => {
+    expect(appEntryFor(pathname)).toBe(expected)
   })
 })
 

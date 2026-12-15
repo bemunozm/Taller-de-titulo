@@ -52,6 +52,7 @@ const CATALOG: Readonly<Record<string, CatalogEntry>> = {
   'anomalies.resolve': { area: 'gate', label: 'Revisar las alertas del Guardián' },
   'digital-concierge.access': { area: 'gate', label: 'Usar el conserje digital' },
   'digital-concierge.manage': { area: 'gate', label: 'Configurar el conserje digital' },
+  'digital-concierge.virtual-access': { area: 'gate', label: 'Gestionar el acceso por QR para visitas' },
 
   // Visitas
   'visits.read': { area: 'visits', label: 'Ver las visitas' },

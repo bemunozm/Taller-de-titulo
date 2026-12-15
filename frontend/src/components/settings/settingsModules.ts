@@ -6,6 +6,7 @@ import {
   DocumentTextIcon,
   HomeModernIcon,
   LockClosedIcon,
+  QrCodeIcon,
   QueueListIcon,
   UserIcon,
   VideoCameraIcon,
@@ -15,6 +16,12 @@ import type { AccessRequirement } from '@/helpers/accessRequirement'
 import { FACE_REVIEW_PATH, FACE_REVIEW_PERMISSION } from '@/helpers/faceReviewView'
 import { FACE_REVIEW_DESCRIPTION, FACE_REVIEW_TAG, FACE_REVIEW_TITLE } from '@/helpers/faceReviewViewText'
 import { ADMIN_DASHBOARD_PERMISSION } from '@/helpers/homePath'
+import {
+  VIRTUAL_ACCESS_DESCRIPTION,
+  VIRTUAL_ACCESS_PATH,
+  VIRTUAL_ACCESS_PERMISSION,
+  VIRTUAL_ACCESS_TITLE,
+} from '@/helpers/virtualAccess'
 import { ADMIN_ROLES, TRACEABILITY_ACCESS } from '@/navigation/navItems'
 
 export type SettingsModuleId =
@@ -24,6 +31,7 @@ export type SettingsModuleId =
   | 'cameras'
   | 'roles'
   | 'face-recognition'
+  | 'virtual-access'
   | 'traceability'
   | 'audit'
   | 'metrics'
@@ -106,6 +114,15 @@ export const SETTINGS_MODULES: ReadonlyArray<SettingsModule> = [
     icon: ViewfinderCircleIcon,
     href: FACE_REVIEW_PATH,
     requires: { permission: FACE_REVIEW_PERMISSION },
+  },
+  {
+    id: 'virtual-access',
+    group: 'security',
+    title: VIRTUAL_ACCESS_TITLE,
+    description: VIRTUAL_ACCESS_DESCRIPTION,
+    icon: QrCodeIcon,
+    href: VIRTUAL_ACCESS_PATH,
+    requires: { permission: VIRTUAL_ACCESS_PERMISSION },
   },
   {
     id: 'traceability',
