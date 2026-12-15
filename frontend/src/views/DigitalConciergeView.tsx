@@ -45,6 +45,8 @@ import {
 } from '@/helpers/kioskTimings';
 import { appendTranscriptDelta, type SpeechTurn } from '@/helpers/transcriptTurns';
 import { useLongPress } from '@/hooks/useLongPress';
+import { KioskPrivacyNotice } from '@/components/concierge/KioskPrivacyNotice';
+import { PrivacyPolicyDialog } from '@/components/privacy/PrivacyPolicyDialog';
 import { KioskPairingScreen } from '@/components/concierge/KioskPairingScreen';
 import { KioskUnpairPanel } from '@/components/concierge/KioskUnpairPanel';
 import { ConversationStatus, type ConversationState } from '@/components/concierge/ConversationStatus';
@@ -147,6 +149,10 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   // La llamada terminó (el backend colgó): el resultado queda a la vista unos segundos.
   const [callEnded, setCallEnded] = useState(false);
   const [isUnpairOpen, setIsUnpairOpen] = useState(false);
+  // Casa marcada que espera el "Continuar" del aviso de privacidad (antes del micrófono).
+  const [consentHouse, setConsentHouse] = useState<string | null>(null);
+  // Política abierta desde el enlace del teclado.
+  const [isPolicyOpen, setIsPolicyOpen] = useState(false);
   const unpairGesture = useLongPress(() => setIsUnpairOpen(true), UNPAIR_LONG_PRESS_MS);
   // Camino del inicio y reinicio del teclado (sus dígitos viven dentro de `DialPad`: otra `key` lo vacía).
   const [homePath, setHomePath] = useState<KioskHomePath>('dial');
@@ -231,8 +237,10 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     setSystemNotices([]);
     setSpeechTurns([]);
     setTargetHouse(null);
+    setConsentHouse(null);
     setError(null);
     setIsUnpairOpen(false);
+    setIsPolicyOpen(false);
     setHomePath('dial');
     setDialResetKey((current) => current + 1);
     awaitingResidentRef.current = false;
@@ -549,13 +557,14 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
       setCallEnded(false);
       setConversationState('processing');
 
-      // 0. Permisos de micrófono ANTES de cualquier cosa
+      // 0. Permisos de micrófono ANTES de cualquier cosa (y solo tras el "Continuar" del aviso)
       try {
         microphone = await requestKioskMicrophone();
       } catch {
         if (!isCurrentAttempt()) {
           return;
         }
+        setConsentHouse(null);
         setError('No se pudo acceder al micrófono. Por favor, permite el acceso al micrófono.');
         setConversationState('error');
         return;
@@ -567,6 +576,7 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
       }
 
       // 1. Casa marcada
+      setConsentHouse(null);
       setTargetHouse(houseNumber);
       setSystemNotices([]);
       setSpeechTurns([]);
@@ -735,13 +745,28 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   };
 
   /**
-   * El visitante marcó una casa: la llamada parte de inmediato.
+   * El visitante marcó una casa: primero el aviso de privacidad (§5.2; los textos legales publicados dicen que
+   * el micrófono solo se enciende después de "Continuar"). El micrófono y la sesión se piden recién ahí.
    */
   const handleDial = (houseNumber: string) => {
     setIsUnpairOpen(false);
+    setIsPolicyOpen(false);
     setError(null);
-    void connectSession(houseNumber);
+    setConsentHouse(houseNumber);
   };
+
+  const handleConsentContinue = () => {
+    if (consentHouse !== null) {
+      void connectSession(consentHouse);
+    }
+  };
+
+  /** "Cancelar" el aviso: vuelve al teclado sin sesión (invalida un permiso en curso). */
+  const handleConsentCancel = useCallback(() => {
+    connectAttemptRef.current += 1;
+    setConsentHouse(null);
+    setConversationState('idle');
+  }, []);
 
   // Socket del kiosko en `/hub` mientras la vista esté montada con esta credencial.
   useEffect(() => {
@@ -816,7 +841,9 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     isIdleAtDialPad &&
     homePath === 'dial' &&
     notice === null &&
+    consentHouse === null &&
     !isUnpairOpen &&
+    !isPolicyOpen &&
     conversationState !== 'processing';
   useIdleTimeout({
     timeoutMs: KIOSK_SCREENSAVER_AFTER_MS,
@@ -836,6 +863,16 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   };
 
   const isCoveredByOverlay = connectivityStatus !== 'online' || isScreensaverOn;
+
+  // El aviso solo existe en el teclado del inicio: si el kiosko pasa a otra pantalla, a una llamada, a un
+  // aviso de corte o queda tapado (sin conexión, salvapantallas), se cierra y no reaparece al volver.
+  const isPolicyAvailable =
+    notice === null && isIdleAtDialPad && consentHouse === null && homePath === 'dial' && !isCoveredByOverlay;
+  useEffect(() => {
+    if (!isPolicyAvailable) {
+      setIsPolicyOpen(false);
+    }
+  }, [isPolicyAvailable]);
 
   // Casa que se muestra en la barra de la llamada: el código exacto que halló Sofía, o la marcada.
   const houseLabel = collectedData.destinationHouse ?? targetHouse;
@@ -882,8 +919,18 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
             </div>
           )}
 
+          {/* Aviso de privacidad (casa marcada, antes del micrófono) */}
+          {notice === null && isIdleAtDialPad && consentHouse !== null && (
+            <KioskPrivacyNotice
+              houseNumber={consentHouse}
+              isStarting={conversationState === 'processing'}
+              onContinue={handleConsentContinue}
+              onCancel={handleConsentCancel}
+            />
+          )}
+
           {/* Inicio: los dos caminos (teclado o código QR), sin scroll */}
-          {notice === null && isIdleAtDialPad && (
+          {notice === null && isIdleAtDialPad && consentHouse === null && (
             <div className="flex min-h-0 flex-1 flex-col">
               {homePath === 'qr' ? (
                 <KioskQrMode onExit={() => setHomePath('dial')} />
@@ -897,6 +944,15 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
                     disabled={conversationState === 'processing'}
                   />
 
+                  <button
+                    type="button"
+                    onClick={() => setIsPolicyOpen(true)}
+                    className="mx-auto mt-1 flex min-h-11 shrink-0 items-center rounded-md px-3 text-base font-medium text-zinc-300 underline decoration-zinc-400/50 underline-offset-4 hover:text-zinc-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-400"
+                  >
+                    Ver aviso de privacidad
+                  </button>
+                  <PrivacyPolicyDialog open={isPolicyOpen && isPolicyAvailable} onClose={() => setIsPolicyOpen(false)} />
+
                   {/*
                     Desemparejar: gesto de operador sin pista visible (mantener
                     presionado el identificador ~3 s) y luego el secret actual.
@@ -907,7 +963,7 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
                     {...unpairGesture}
                     tabIndex={0}
                     // touch-none: un leve movimiento del dedo no dispara `pointercancel` (scroll/pan del navegador).
-                    className="mx-auto shrink-0 touch-none px-6 pt-2 font-mono text-[0.7rem] text-zinc-400 select-none [-webkit-touch-callout:none] dark:text-zinc-500"
+                    className="mx-auto shrink-0 touch-none px-6 pt-1 font-mono text-[0.7rem] text-zinc-400 select-none [-webkit-touch-callout:none] dark:text-zinc-500"
                   >
                     Dispositivo {maskHubId(credential.hubId)}
                   </p>

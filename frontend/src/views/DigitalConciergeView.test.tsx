@@ -16,6 +16,7 @@ import {
   KIOSK_TRANSPORT_ERROR_GRACE_MS,
   KIOSK_WATCHDOG_MS,
 } from '@/helpers/kioskTimings'
+import { getKioskPrivacyNotice, getKioskPrivacyNoticeParts } from '@/helpers/kioskPrivacyNotice'
 import { KIOSK_SCREENSAVER_AFTER_MS } from '@/components/concierge/KioskScreensaver'
 import { KIOSK_PING_FAILURES_BEFORE_DOWN, KIOSK_PING_INTERVAL_MS, KIOSK_PING_RECHECK_MS, KIOSK_PING_RECOVERY_MS } from '@/hooks/kiosk/useKioskConnectivity'
 import { KIOSK_QR_RESULT_MS, KIOSK_QR_SCAN_TIMEOUT_MS } from '@/hooks/kiosk/useKioskQrRedeem'
@@ -179,7 +180,7 @@ async function flush(ms = 0): Promise<void> {
   })
 }
 
-/** Marca la casa 1 y pulsa "Llamar": la llamada parte de inmediato (sin render). */
+/** Marca la casa 1 y pulsa "Llamar": queda en el aviso de privacidad (sin render). */
 function pressCall(): void {
   fireEvent.click(screen.getByRole('button', { name: 'Número 1' }))
   fireEvent.click(screen.getByRole('button', { name: 'Llamar' }))
@@ -191,9 +192,10 @@ function hangUp(): void {
   fireEvent.click(screen.getByRole('button', { name: 'Sí, terminar' }))
 }
 
-/** Marca la casa 1, pulsa "Llamar" y deja correr la conexión (sin render). */
+/** Marca la casa 1, pulsa "Llamar", acepta el aviso con "Continuar" y deja correr la conexión (sin render). */
 async function dialHouse(): Promise<void> {
   pressCall()
+  fireEvent.click(screen.getByRole('button', { name: 'Continuar' }))
   await flush()
   await flush()
 }
@@ -384,23 +386,83 @@ describe('DigitalConciergeView: marcar la casa', () => {
     kioskCredentialStore.save(CREDENTIAL)
   })
 
-  it('Llamar pide el micrófono y crea la sesión de inmediato, sin pantalla intermedia', async () => {
+  it('al marcar la casa muestra el aviso (§5.2) y NO pide el micrófono ni crea sesión', async () => {
     mockBackend()
     render(<DigitalConciergeView />)
 
     pressCall()
-    expect(screen.queryByRole('button', { name: 'Continuar' })).not.toBeInTheDocument()
+    await flush()
+
+    const notice = screen.getByRole('region', { name: 'Antes de hablar con Sofía' })
+    // Texto de 06-avisos-y-carteles.md §C.1: asistente de IA, voz en tiempo real sin guardar audio, datos y plazo, responsable.
+    const parts = getKioskPrivacyNoticeParts()
+    expect(parts).toHaveLength(4)
+    for (const part of parts) {
+      expect(notice).toHaveTextContent(part)
+    }
+    expect(notice).toHaveTextContent('asistente de inteligencia artificial, no una persona')
+    expect(notice).toHaveTextContent('OpenAI')
+    expect(notice).toHaveTextContent('El audio no se guarda')
+    expect(notice).toHaveTextContent('90 días')
+    expect(notice).toHaveTextContent('Responsable:')
+    expect(within(notice).getAllByRole('listitem')).toHaveLength(4)
+    expect(notice).toHaveAccessibleDescription(getKioskPrivacyNotice())
+    // QR con la URL absoluta de la política + URL corta legible.
+    expect(within(notice).getByRole('img', { name: 'Código QR del aviso de privacidad' })).toBeInTheDocument()
+    expect(notice).toHaveTextContent(`${window.location.host}/privacy-policy`)
+    expect(screen.getByRole('heading', { name: 'Antes de hablar con Sofía' })).toHaveFocus()
+
+    expect(getUserMediaMock()).not.toHaveBeenCalled()
+    expect(requestsTo('/concierge/voice/sessions')).toHaveLength(0)
+    expect(screen.queryByRole('heading', { name: 'Marcar Casa/Departamento' })).not.toBeInTheDocument()
+  })
+
+  it('Cancelar vuelve al teclado sin pedir el micrófono ni crear sesión', async () => {
+    mockBackend()
+    render(<DigitalConciergeView />)
+
+    pressCall()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }))
+    await flush()
+
+    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
     expect(screen.queryByRole('region', { name: 'Antes de hablar con Sofía' })).not.toBeInTheDocument()
+    expect(getUserMediaMock()).not.toHaveBeenCalled()
+    expect(apiMock.request).not.toHaveBeenCalled()
+    expect(voice.connections).toHaveLength(0)
+  })
+
+  it('Escape equivale a Cancelar', async () => {
+    mockBackend()
+    render(<DigitalConciergeView />)
+
+    pressCall()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await flush()
+
+    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
+    expect(getUserMediaMock()).not.toHaveBeenCalled()
+    expect(apiMock.request).not.toHaveBeenCalled()
+  })
+
+  it('Continuar pide el micrófono y recién ahí crea la sesión de voz', async () => {
+    mockBackend()
+    render(<DigitalConciergeView />)
+
+    pressCall()
+    expect(getUserMediaMock()).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Continuar' }))
+    await flush()
+    await flush()
+
     expect(getUserMediaMock()).toHaveBeenCalledTimes(1)
     expect(getUserMediaMock()).toHaveBeenCalledWith({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     })
-
-    await flush()
-    await flush()
-
     expect(requestsTo('/concierge/voice/sessions')).toHaveLength(1)
     expect(voice.connections[0]).toBeDefined()
+    expect(screen.queryByRole('region', { name: 'Antes de hablar con Sofía' })).not.toBeInTheDocument()
   })
 
   it('micrófono denegado al marcar: vuelve al teclado con el error y sin sesión', async () => {
@@ -428,6 +490,7 @@ describe('DigitalConciergeView: marcar la casa', () => {
     render(<DigitalConciergeView />)
 
     pressCall()
+    fireEvent.click(screen.getByRole('button', { name: 'Continuar' }))
     await flush()
     expect(requestsTo('/concierge/voice/sessions')).toHaveLength(0)
 
@@ -445,12 +508,13 @@ describe('DigitalConciergeView: pantallas fijas (sin scroll)', () => {
     kioskCredentialStore.save(CREDENTIAL)
   })
 
-  it('el inicio no tiene aviso de privacidad ni footer: solo caminos, teclado y el identificador del dispositivo', () => {
+  it('el inicio no tiene footer: caminos, teclado, el enlace de privacidad y el identificador del dispositivo', () => {
     const { container } = render(<DigitalConciergeView />)
 
-    expect(screen.queryByRole('button', { name: 'Aviso de privacidad' })).not.toBeInTheDocument()
+    // El aviso es un enlace no bloqueante: el diálogo solo existe una vez abierto.
+    const privacy = screen.getByRole('button', { name: 'Ver aviso de privacidad' })
+    expect(privacy).toHaveClass('min-h-11')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-    expect(screen.queryByText(/privacidad/i)).not.toBeInTheDocument()
     expect(screen.getByRole('group', { name: '¿Cómo desea ingresar?' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Número 5' })).toBeInTheDocument()
     expect(screen.getByText(DEVICE_LABEL)).toBeInTheDocument()
@@ -458,6 +522,152 @@ describe('DigitalConciergeView: pantallas fijas (sin scroll)', () => {
     // Raíz del kiosko: altura de viewport dinámico y sin scroll de página.
     expect(container.firstElementChild).toHaveClass('h-dvh', 'overflow-hidden')
     expect(container.firstElementChild).not.toHaveClass('overflow-y-auto')
+  })
+
+  it('"Cancelar mientras el navegador pide el permiso" no abre la sesión', async () => {
+    mockBackend()
+    let grantMicrophone: (stream: unknown) => void = () => undefined
+    getUserMediaMock().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          grantMicrophone = resolve
+        }),
+    )
+    render(<DigitalConciergeView />)
+
+    pressCall()
+    fireEvent.click(screen.getByRole('button', { name: 'Continuar' }))
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }))
+    await flush()
+    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
+
+    grantMicrophone({ getTracks: () => [] })
+    await flush()
+    await flush()
+
+    expect(requestsTo('/concierge/voice/sessions')).toHaveLength(0)
+    expect(voice.connections).toHaveLength(0)
+  })
+
+  it('a los 60 s sin tocar el aviso de privacidad, cancela: vuelve al teclado y limpia la casa marcada', async () => {
+    render(<DigitalConciergeView />)
+    pressCall()
+    expect(screen.getByRole('region', { name: 'Antes de hablar con Sofía' })).toBeInTheDocument()
+
+    await flush(KIOSK_IDLE_RESET_MS)
+
+    expect(screen.queryByRole('region', { name: 'Antes de hablar con Sofía' })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
+    expect(getUserMediaMock()).not.toHaveBeenCalled()
+    expect(requestsTo('/concierge/voice/sessions')).toHaveLength(0)
+  })
+
+  it('"Ver aviso de privacidad" del aviso previo abre la política dentro del kiosko, sin enlaces que saquen de la pantalla', async () => {
+    // El texto carga bajo demanda (import dinámico): se precarga para que, con timers falsos, resuelva con microtareas.
+    await import('@/components/privacy/PrivacyPolicyEmbedded')
+    mockBackend()
+    render(<DigitalConciergeView />)
+
+    pressCall()
+    fireEvent.click(screen.getByRole('button', { name: 'Ver aviso de privacidad' }))
+    await flush()
+
+    const dialog = screen.getByRole('dialog', { name: 'Aviso de privacidad' })
+    expect(within(dialog).getByRole('heading', { level: 3, name: /Destinatarios y encargados/ })).toBeInTheDocument()
+    expect(within(dialog).queryByRole('heading', { level: 1 })).not.toBeInTheDocument()
+    expect(dialog).toHaveTextContent('OpenAI')
+    expect(dialog).not.toHaveTextContent('Nota para revisión legal')
+    expect(within(dialog).queryAllByRole('link')).toHaveLength(0)
+
+    // Con la política abierta, Escape cierra el diálogo y no cancela el aviso.
+    fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape' })
+    await flush(500)
+    expect(screen.queryByRole('dialog', { name: 'Aviso de privacidad' })).not.toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Antes de hablar con Sofía' })).toBeInTheDocument()
+    expect(getUserMediaMock()).not.toHaveBeenCalled()
+  })
+
+  it('el teclado también enlaza el aviso de privacidad (y "Cerrar" vuelve al teclado)', async () => {
+    // El texto carga bajo demanda (import dinámico): se precarga para que, con timers falsos, resuelva con microtareas.
+    await import('@/components/privacy/PrivacyPolicyEmbedded')
+    render(<DigitalConciergeView />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Ver aviso de privacidad' }))
+    await flush()
+
+    const dialog = screen.getByRole('dialog', { name: 'Aviso de privacidad' })
+    // El mismo .md de la página pública, con los encabezados un nivel más abajo y sin enlaces.
+    expect(within(dialog).getByRole('heading', { level: 3, name: /Destinatarios y encargados/ })).toBeInTheDocument()
+    expect(within(dialog).queryByRole('heading', { level: 1 })).not.toBeInTheDocument()
+    expect(dialog).toHaveTextContent('OpenAI')
+    expect(dialog).not.toHaveTextContent('Nota para revisión legal')
+    expect(within(dialog).queryAllByRole('link')).toHaveLength(0)
+    // Abrirla no inicia nada: ni micrófono ni sesión.
+    expect(getUserMediaMock()).not.toHaveBeenCalled()
+    expect(requestsTo('/concierge/voice/sessions')).toHaveLength(0)
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cerrar' }))
+    await flush(500)
+    expect(screen.queryByRole('dialog', { name: 'Aviso de privacidad' })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
+  })
+
+  it('Escape cierra el aviso de privacidad y vuelve al teclado', async () => {
+    await import('@/components/privacy/PrivacyPolicyEmbedded')
+    render(<DigitalConciergeView />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Ver aviso de privacidad' }))
+    await flush()
+    fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape' })
+    await flush(500)
+
+    expect(screen.queryByRole('dialog', { name: 'Aviso de privacidad' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Número 5' })).toBeInTheDocument()
+  })
+
+  it('el reinicio también cierra la política abierta (y no reaparece)', async () => {
+    await import('@/components/privacy/PrivacyPolicyEmbedded')
+    render(<DigitalConciergeView />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Ver aviso de privacidad' }))
+    await flush()
+    expect(screen.getByRole('dialog', { name: 'Aviso de privacidad' })).toBeInTheDocument()
+
+    await flush(KIOSK_IDLE_RESET_MS)
+    await flush(500)
+
+    expect(screen.queryByRole('dialog', { name: 'Aviso de privacidad' })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Marcar Casa/Departamento' })).toBeInTheDocument()
+  })
+
+  it('durante la llamada el enlace de privacidad no está (solo en el inicio)', async () => {
+    mockBackend()
+    await startCall()
+
+    expect(screen.queryByRole('button', { name: 'Ver aviso de privacidad' })).not.toBeInTheDocument()
+    expect(requestsTo('/concierge/voice/sessions')).toHaveLength(1)
+  })
+
+  it('"Cambiar Casa" tras una llamada ya terminada no llama a /end de nuevo', async () => {
+    mockBackend()
+    await startCall()
+
+    hangUp()
+    await flush()
+    expect(endReasons()).toEqual(['completed'])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Volver al inicio' }))
+    await flush()
+    expect(requestsTo('/end')).toHaveLength(1)
+  })
+
+  it('el enlace de privacidad tampoco aparece en el camino del código QR', () => {
+    render(<DigitalConciergeView />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tengo un código QR' }))
+
+    expect(screen.queryByRole('button', { name: 'Ver aviso de privacidad' })).not.toBeInTheDocument()
   })
 
   it('el panel de desemparejar abre superpuesto (no agrega alto a la pantalla)', () => {
