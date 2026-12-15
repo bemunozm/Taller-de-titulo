@@ -3,9 +3,25 @@ import { METRICS_TIME_ZONE } from '../../dashboard/metrics/metrics.constants';
 /**
  * Limits of the voice calls placed from a visitor's phone (virtual kiosk,
  * docs/modulos/kiosco-virtual.md). Constants in code on purpose: no new
- * environment variables. The per-IP start limit lives with the other
- * throttler policies (`concierge-visitor-voice-start`, rate-limit.policies.ts).
+ * environment variables.
  */
+
+/**
+ * Calls a client IP (IPv6: its /64) may actually START inside the window: only
+ * attempts that passed every check and went on to create the call count.
+ */
+export const VIRTUAL_CALL_MAX_STARTS_PER_IP = 3;
+/**
+ * REJECTED attempts (house not available, line busy, daily cap) a client IP may
+ * make inside the window. Looser than the start limit, so a mistyped house
+ * behind a shared IP (CGNAT) does not lock a legitimate visitor out, and still
+ * low enough that the answers cannot be used to enumerate houses at speed.
+ */
+export const VIRTUAL_CALL_MAX_REJECTIONS_PER_IP = 10;
+/** Window of both per-IP limits. */
+export const VIRTUAL_CALL_IP_WINDOW_MS = 10 * 60_000;
+/** Client IPs with call attempts kept in memory (each counter). */
+export const VIRTUAL_CALL_MAX_TRACKED_IPS = 10_000;
 
 /** Visitor calls in progress (or being created) per condominium at once. */
 export const VIRTUAL_CALL_MAX_CONCURRENT_PER_HUB = 2;

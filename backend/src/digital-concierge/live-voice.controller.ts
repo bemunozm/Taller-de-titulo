@@ -18,7 +18,6 @@ import {
 } from '../agent/authorized-context.factory';
 import type { AuthorizedContext } from '../agent/types/authorized-context.type';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
-import { VisitorRateLimit } from '../common/rate-limit/visitor-rate-limit';
 import { errorMessage } from '../common/utils/error-message.util';
 import type { AuthenticatedHub } from '../hub/guards/hub-auth.guard';
 import { toDeviceConciergeActor } from './concierge-actor';
@@ -26,7 +25,6 @@ import {
   CreateLiveVoiceSessionDto,
   type CreateLiveVoiceSessionResponseDto,
   EndLiveVoiceSessionDto,
-  LIVE_VOICE_ERROR_CODES,
   type LiveVoiceEndReason,
 } from './dto/live-voice.dto';
 import {
@@ -47,7 +45,6 @@ import {
   type VirtualCallRequest,
 } from './services/virtual-call-admission.service';
 import { AllowVisitorSessions } from './virtual-access/allow-visitor-sessions.decorator';
-import { VIRTUAL_CALL_TOO_MANY_MESSAGE } from './virtual-access/virtual-call-limits';
 import type { AuthenticatedVisitor } from './virtual-access/visitor-session.guard';
 
 type VoiceRequest = Request &
@@ -97,10 +94,6 @@ export class LiveVoiceController {
   @Post('sessions')
   @AllowVisitorSessions()
   @RateLimit('concierge-session-start')
-  @VisitorRateLimit('concierge-visitor-voice-start', {
-    message: VIRTUAL_CALL_TOO_MANY_MESSAGE,
-    code: LIVE_VOICE_ERROR_CODES.TOO_MANY_CALLS,
-  })
   async createSession(
     @Body() dto: CreateLiveVoiceSessionDto,
     @Req() req: VoiceRequest,
@@ -123,6 +116,9 @@ export class LiveVoiceController {
     const deviceKey = liveCallDeviceKey(hub.hubId, caller?.visitorId);
 
     if (caller) {
+      // Per-IP limits first (started calls and rejected attempts, counted
+      // apart): a blocked IP gets its answer before any slot or house lookup.
+      await this.admission.assertIpAllowed(caller);
       // One call per phone and a cap of simultaneous visitor calls per
       // condominium; synchronous reservation (no races).
       const reservation = this.sideband.reserveVisitor(

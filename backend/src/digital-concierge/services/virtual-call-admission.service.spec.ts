@@ -8,8 +8,10 @@ import {
   VIRTUAL_CALL_DAILY_CAP_PER_ORG,
   VIRTUAL_CALL_DAY_TIME_ZONE,
   VIRTUAL_CALL_HOUSE_WINDOW_MS,
-  VIRTUAL_CALL_MAX_PER_HOUSE,
   VIRTUAL_CALL_REJECTION_ALERT_THRESHOLD,
+  VIRTUAL_CALL_MAX_PER_HOUSE,
+  VIRTUAL_CALL_MAX_REJECTIONS_PER_IP,
+  VIRTUAL_CALL_MAX_STARTS_PER_IP,
 } from '../virtual-access/virtual-call-limits';
 import type { DigitalConciergeService } from './digital-concierge.service';
 import {
@@ -274,6 +276,113 @@ describe('VirtualCallAdmissionService', () => {
       expect(virtualCallRejectionError(reason).getResponse()).toEqual(
         virtualCallRejectionError('house_unknown').getResponse(),
       );
+    });
+  });
+
+  describe('límites por IP: una llamada creada y un intento rechazado no cuentan igual', () => {
+    const TOO_MANY = {
+      status: 429,
+      body: {
+        statusCode: 429,
+        code: 'too_many_calls',
+        message:
+          'Demasiadas llamadas desde esta conexión. Intenta en unos minutos.',
+      },
+    };
+
+    async function ipRejection(): Promise<unknown> {
+      try {
+        await service.assertIpAllowed(REQUEST);
+      } catch (error) {
+        return bodyOf(error);
+      }
+      return null;
+    }
+
+    it(`cada llamada admitida gasta un inicio: tras ${VIRTUAL_CALL_MAX_STARTS_PER_IP}, la IP recibe too_many_calls`, async () => {
+      for (let i = 0; i < VIRTUAL_CALL_MAX_STARTS_PER_IP; i++) {
+        expect(await ipRejection()).toBeNull();
+        await service.admit(REQUEST);
+      }
+
+      expect(await ipRejection()).toEqual(TOO_MANY);
+      // Even if the early check were skipped, admission itself refuses.
+      expect(await rejectionOf()).toEqual(TOO_MANY);
+    });
+
+    it('una casa ambigua también gasta un inicio (la llamada se crea)', async () => {
+      resolveHouse.mockResolvedValue({ status: 'ambiguous', options: [] });
+      for (let i = 0; i < VIRTUAL_CALL_MAX_STARTS_PER_IP; i++) {
+        await service.admit(REQUEST);
+      }
+
+      expect(await ipRejection()).toEqual(TOO_MANY);
+    });
+
+    it('los rechazos por casa no gastan inicios: después el visitante todavía puede llamar', async () => {
+      resolveHouse.mockResolvedValue({ status: 'not-found' });
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP - 1; i++) {
+        await rejectionOf();
+      }
+      resolveHouse.mockResolvedValue(FOUND);
+
+      expect(await ipRejection()).toBeNull();
+      for (let i = 0; i < VIRTUAL_CALL_MAX_STARTS_PER_IP; i++) {
+        await expect(service.admit(REQUEST)).resolves.toBeDefined();
+      }
+    });
+
+    it(`tras ${VIRTUAL_CALL_MAX_REJECTIONS_PER_IP} rechazos la IP recibe too_many_calls antes de mirar ninguna casa`, async () => {
+      resolveHouse.mockResolvedValue({ status: 'not-found' });
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
+        expect(await ipRejection()).toBeNull();
+        await rejectionOf();
+      }
+      resolveHouse.mockClear();
+
+      expect(await ipRejection()).toEqual(TOO_MANY);
+      expect(resolveHouse).not.toHaveBeenCalled();
+    });
+
+    it('línea ocupada y tope diario también cuentan como rechazo de la IP; el doble toque (device_busy) no', async () => {
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP + 5; i++) {
+        await service.reject(REQUEST, 'device_busy');
+      }
+      expect(await ipRejection()).toBeNull();
+
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
+        await service.reject(REQUEST, i % 2 ? 'line_busy' : 'daily_limit');
+      }
+      expect(await ipRejection()).toEqual(TOO_MANY);
+    });
+
+    it('insistir estando bloqueado no suma rechazos (el bloqueo no se alarga solo)', async () => {
+      const record = jest.spyOn(limiter, 'recordIpRejection');
+      resolveHouse.mockResolvedValue({ status: 'not-found' });
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
+        await rejectionOf();
+      }
+      record.mockClear();
+
+      await ipRejection();
+      await ipRejection();
+
+      expect(record).not.toHaveBeenCalled();
+      // It is still audited: an abuse signal with IP and visitorId.
+      expect((audits().pop()?.newValue as { reason: string }).reason).toBe(
+        'too_many_calls',
+      );
+    });
+
+    it('otra IP no hereda el bloqueo', async () => {
+      resolveHouse.mockResolvedValue({ status: 'not-found' });
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
+        await rejectionOf();
+      }
+
+      await expect(
+        service.assertIpAllowed({ ...REQUEST, clientIp: '203.0.113.99' }),
+      ).resolves.toBeUndefined();
     });
   });
 

@@ -103,6 +103,7 @@ describe('LiveVoiceController', () => {
   let admit: jest.Mock;
   let reject: jest.Mock;
   let recordStarted: jest.Mock;
+  let assertIpAllowed: jest.Mock;
   let controller: LiveVoiceController;
 
   const kioskReq = {
@@ -138,6 +139,7 @@ describe('LiveVoiceController', () => {
     });
     reject = jest.fn();
     recordStarted = jest.fn().mockResolvedValue(undefined);
+    assertIpAllowed = jest.fn().mockResolvedValue(undefined);
     controller = new LiveVoiceController(
       {
         startVoiceSession,
@@ -160,6 +162,7 @@ describe('LiveVoiceController', () => {
         admit,
         reject,
         recordStarted,
+        assertIpAllowed,
       } as unknown as VirtualCallAdmissionService,
     );
     jest.spyOn(Logger.prototype, 'error').mockImplementation();
@@ -394,6 +397,30 @@ describe('LiveVoiceController', () => {
         expect(releaseDevice).not.toHaveBeenCalled();
       },
     );
+
+    it('IP sobre su límite: 429 antes de reservar cupo, mirar la casa o crear nada', async () => {
+      assertIpAllowed.mockRejectedValue(
+        new ConflictException('too_many_calls'),
+      );
+
+      await expect(
+        controller.createSession(dto, visitorReq as never),
+      ).rejects.toThrow('too_many_calls');
+
+      expect(assertIpAllowed).toHaveBeenCalledWith(caller);
+      expect(reserveVisitor).not.toHaveBeenCalled();
+      expect(admit).not.toHaveBeenCalled();
+      expect(startVoiceSession).not.toHaveBeenCalled();
+      expect(releaseDevice).not.toHaveBeenCalled();
+    });
+
+    it('el kiosko fijo no pasa por los límites por IP de visitantes', async () => {
+      fromRequest.mockReturnValue(kioskCtx);
+
+      await controller.createSession(dto, kioskReq as never);
+
+      expect(assertIpAllowed).not.toHaveBeenCalled();
+    });
 
     it('la admisión rechaza (tope diario o casa): libera el cupo del celular y no crea sesión', async () => {
       admit.mockRejectedValue(new ConflictException('house_unavailable'));

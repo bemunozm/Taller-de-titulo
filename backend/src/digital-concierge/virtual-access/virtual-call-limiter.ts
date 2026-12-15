@@ -1,7 +1,14 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
-import { SlidingWindowCounter } from '../../hub/hub-auth-failure-limiter';
+import {
+  clientIpKey,
+  SlidingWindowCounter,
+} from '../../hub/hub-auth-failure-limiter';
 import {
   VIRTUAL_CALL_DAILY_ALERT_WINDOW_MS,
+  VIRTUAL_CALL_IP_WINDOW_MS,
+  VIRTUAL_CALL_MAX_REJECTIONS_PER_IP,
+  VIRTUAL_CALL_MAX_STARTS_PER_IP,
+  VIRTUAL_CALL_MAX_TRACKED_IPS,
   VIRTUAL_CALL_LIMITER_MAX_ORGS,
   VIRTUAL_CALL_REJECTION_ALERT_THRESHOLD,
   VIRTUAL_CALL_REJECTION_ALERT_WINDOW_MS,
@@ -10,10 +17,19 @@ import {
 const CLEANUP_INTERVAL_MS = 60_000;
 
 /**
- * Alert bookkeeping of the visitor voice calls (virtual kiosk). It decides
- * WHEN the gate staff is told, at most once per window; it never blocks
- * anyone (the caps that do block are the registry slots and the database
- * counts, see `VirtualCallAdmissionService`).
+ * In-memory limits of the visitor voice calls (virtual kiosk):
+ *
+ *  - Per client IP (IPv4 as is, IPv6 by /64), two SEPARATE counters over the
+ *    same window: calls actually started (`VIRTUAL_CALL_MAX_STARTS_PER_IP`) and
+ *    rejected attempts (`VIRTUAL_CALL_MAX_REJECTIONS_PER_IP`). They depend on
+ *    the outcome of the attempt, which a throttler guard cannot know. An IP over
+ *    either one is blocked until its window slides.
+ *  - Alert bookkeeping per condominium: WHEN the gate staff is told, at most
+ *    once per window. Alerts never block anyone.
+ *
+ * The slots (one call per phone, simultaneous calls per condominium) live in
+ * `LiveCallRegistry` and the daily and per-house caps in the database (see
+ * `VirtualCallAdmissionService`).
  *
  * Singleton with no request-scoped dependencies: the services that use it are
  * instantiated per request. In memory of this process (one backend instance),
@@ -25,6 +41,16 @@ export class VirtualCallLimiter implements OnModuleDestroy {
     VIRTUAL_CALL_REJECTION_ALERT_WINDOW_MS,
     VIRTUAL_CALL_REJECTION_ALERT_THRESHOLD,
     VIRTUAL_CALL_LIMITER_MAX_ORGS,
+  );
+  private readonly startsByIp = new SlidingWindowCounter(
+    VIRTUAL_CALL_IP_WINDOW_MS,
+    VIRTUAL_CALL_MAX_STARTS_PER_IP,
+    VIRTUAL_CALL_MAX_TRACKED_IPS,
+  );
+  private readonly rejectionsByIp = new SlidingWindowCounter(
+    VIRTUAL_CALL_IP_WINDOW_MS,
+    VIRTUAL_CALL_MAX_REJECTIONS_PER_IP,
+    VIRTUAL_CALL_MAX_TRACKED_IPS,
   );
   private readonly lastRejectionAlertAt = new Map<string, number>();
   private readonly lastDailyAlertAt = new Map<string, number>();
@@ -39,6 +65,37 @@ export class VirtualCallLimiter implements OnModuleDestroy {
 
   onModuleDestroy(): void {
     clearInterval(this.cleanupTimer);
+  }
+
+  /**
+   * Is this client IP over its limit of started calls or of rejected attempts?
+   * Checked before anything else, so a blocked IP learns nothing about a house.
+   */
+  isIpBlocked(ip: string | undefined, now: number = Date.now()): boolean {
+    const key = clientIpKey(ip);
+    return (
+      this.startsByIp.count(key, now) >= VIRTUAL_CALL_MAX_STARTS_PER_IP ||
+      this.rejectionsByIp.count(key, now) >= VIRTUAL_CALL_MAX_REJECTIONS_PER_IP
+    );
+  }
+
+  /**
+   * Takes one of the IP's call starts. Synchronous check-and-add: concurrent
+   * requests cannot all pass.
+   * @returns `false` if the IP already used its starts in the window.
+   */
+  tryConsumeStart(ip: string | undefined, now: number = Date.now()): boolean {
+    const key = clientIpKey(ip);
+    if (this.startsByIp.count(key, now) >= VIRTUAL_CALL_MAX_STARTS_PER_IP) {
+      return false;
+    }
+    this.startsByIp.add(key, now);
+    return true;
+  }
+
+  /** Counts a rejected attempt of the IP (it does not use up a call start). */
+  recordIpRejection(ip: string | undefined, now: number = Date.now()): void {
+    this.rejectionsByIp.add(clientIpKey(ip), now);
   }
 
   /**
@@ -82,6 +139,8 @@ export class VirtualCallLimiter implements OnModuleDestroy {
   size(): number {
     return (
       this.rejections.size() +
+      this.startsByIp.size() +
+      this.rejectionsByIp.size() +
       this.lastRejectionAlertAt.size +
       this.lastDailyAlertAt.size
     );
@@ -89,6 +148,8 @@ export class VirtualCallLimiter implements OnModuleDestroy {
 
   purge(now: number): void {
     this.rejections.purge(now);
+    this.startsByIp.purge(now);
+    this.rejectionsByIp.purge(now);
     purgeOlderThan(
       this.lastRejectionAlertAt,
       VIRTUAL_CALL_REJECTION_ALERT_WINDOW_MS,

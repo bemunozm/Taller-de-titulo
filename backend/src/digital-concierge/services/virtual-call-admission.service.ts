@@ -24,6 +24,7 @@ import {
   VIRTUAL_CALL_HOUSE_WINDOW_MS,
   VIRTUAL_CALL_LINE_BUSY_MESSAGE,
   VIRTUAL_CALL_MAX_PER_HOUSE,
+  VIRTUAL_CALL_TOO_MANY_MESSAGE,
 } from '../virtual-access/virtual-call-limits';
 import { DigitalConciergeService } from './digital-concierge.service';
 
@@ -46,6 +47,7 @@ export interface VirtualCallAdmission {
 /** Why a visitor call was rejected (internal: audit and log only). */
 export type VirtualCallRejection =
   | 'device_busy'
+  | 'too_many_calls'
   | 'line_busy'
   | 'daily_limit'
   | 'house_unknown'
@@ -75,6 +77,11 @@ const REJECTION_RESPONSES: Record<VirtualCallRejection, RejectionResponse> = {
     code: LIVE_VOICE_ERROR_CODES.CALL_ALREADY_ACTIVE,
     message: VIRTUAL_CALL_DEVICE_BUSY_MESSAGE,
   },
+  too_many_calls: {
+    status: HttpStatus.TOO_MANY_REQUESTS,
+    code: LIVE_VOICE_ERROR_CODES.TOO_MANY_CALLS,
+    message: VIRTUAL_CALL_TOO_MANY_MESSAGE,
+  },
   line_busy: {
     status: HttpStatus.CONFLICT,
     code: LIVE_VOICE_ERROR_CODES.LINE_BUSY,
@@ -97,7 +104,7 @@ const DAILY_CAP_ALERT_TITLE = 'Tope diario de llamadas del acceso virtual';
 const DAILY_CAP_ALERT_MESSAGE = `Se alcanzó el máximo de ${VIRTUAL_CALL_DAILY_CAP_PER_ORG} llamadas diarias desde celulares en el acceso virtual (QR impreso). Hasta mañana no se aceptan más llamadas por esa vía; el canje de códigos y el kiosco no cambian. Si no lo esperabas, considera rotar el QR.`;
 const REJECTIONS_ALERT_TITLE = 'Llamadas rechazadas en el acceso virtual';
 const REJECTIONS_ALERT_MESSAGE =
-  'Se rechazaron muchas llamadas desde celulares en el acceso virtual (QR impreso) en los últimos minutos (línea ocupada, casas no disponibles o tope diario). No se bloqueó a nadie más allá de esos topes; si no lo esperabas, revisa el acceso y considera rotar el QR.';
+  'Se rechazaron muchas llamadas desde celulares en el acceso virtual (QR impreso) en los últimos minutos (línea ocupada, casas no disponibles, demasiados intentos o tope diario). No se bloqueó a nadie más allá de esos topes; si no lo esperabas, revisa el acceso y considera rotar el QR.';
 
 export function virtualCallRejectionError(
   reason: VirtualCallRejection,
@@ -110,9 +117,14 @@ export function virtualCallRejectionError(
 /**
  * Admission of a voice call placed from a visitor's phone (virtual kiosk,
  * docs/modulos/kiosco-virtual.md): the caps that need the database and the
- * house the call is pinned to. The per-IP limit is a throttler policy and the
- * concurrency slots live in `LiveCallRegistry`.
+ * house the call is pinned to, plus the per-IP limits (`VirtualCallLimiter`).
+ * The concurrency slots live in `LiveCallRegistry`.
  *
+ *  - Per client IP, two separate counters: calls actually started and rejected
+ *    attempts. A rejected attempt (e.g. a mistyped house) does NOT use up a
+ *    call start; an IP over either limit gets `too_many_calls` before any
+ *    house is looked up.
+
  *  - Daily cap per condominium, counted on `ConciergeSession` (survives
  *    restarts).
  *  - The house must exist, have residents and be under its cap of calls
@@ -134,7 +146,20 @@ export class VirtualCallAdmissionService {
   ) {}
 
   /**
-   * Checks the database caps and resolves the house.
+   * First check of a call attempt, before any slot or house lookup: an IP over
+   * its started calls or its rejected attempts gets `too_many_calls`.
+   *
+   * @throws HttpException (429, `code: 'too_many_calls'`).
+   */
+  async assertIpAllowed(request: VirtualCallRequest): Promise<void> {
+    if (this.limiter.isIpBlocked(request.clientIp)) {
+      throw await this.reject(request, 'too_many_calls');
+    }
+  }
+
+  /**
+   * Checks the database caps, resolves the house and, if everything passes,
+   * takes one of the IP's call starts (the call is about to be created).
    *
    * @throws HttpException (with `code`) if the call is not admitted; the
    *   rejection is already audited and counted.
@@ -156,6 +181,7 @@ export class VirtualCallAdmissionService {
     if (resolution.status === 'ambiguous') {
       // Several houses share that number: the agent asks which one, and the
       // call is pinned (and its cap checked) on the first resident notice.
+      await this.consumeStart(request);
       return { targetFamilyId: null, destinationHouse: null };
     }
 
@@ -175,14 +201,22 @@ export class VirtualCallAdmissionService {
     if (calls >= VIRTUAL_CALL_MAX_PER_HOUSE) {
       throw await this.reject(request, 'house_call_cap');
     }
+    await this.consumeStart(request);
     return {
       targetFamilyId: family.id,
       destinationHouse: family.unit?.identifier ?? null,
     };
   }
 
+  /** The call is admitted and about to be created: it counts as a start of the IP. */
+  private async consumeStart(request: VirtualCallRequest): Promise<void> {
+    if (!this.limiter.tryConsumeStart(request.clientIp)) {
+      throw await this.reject(request, 'too_many_calls');
+    }
+  }
+
   /**
-   * Registers a rejection (audit, counter, alert to the gate staff once per
+   * Registers a rejection (audit, counters, alert to the gate staff once per
    * window) and returns the error to throw. Never throws itself.
    */
   async reject(
@@ -195,6 +229,10 @@ export class VirtualCallAdmissionService {
     // The same phone pressing "call" twice is not abuse: no audit, no counter.
     if (reason !== 'device_busy') {
       await this.audit(request, 'rejected', { reason });
+      // An IP already over its limit does not extend its own block.
+      if (reason !== 'too_many_calls') {
+        this.limiter.recordIpRejection(request.clientIp);
+      }
       if (
         reason === 'daily_limit' &&
         this.limiter.shouldAlertDailyCap(request.organizationId)

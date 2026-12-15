@@ -14,6 +14,10 @@ export interface RateLimitPolicy {
  * ruta y por quién llama (`hub:`/`user:`/`ip:`, ver `VigiliaThrottlerGuard`).
  *
  *  - `concierge-session-start`: crea un token efímero de OpenAI (costo).
+ *    También frena la ráfaga de inicios de llamada de un visitante (kiosco
+ *    virtual, por IP); sus topes de 10 minutos por IP dependen del RESULTADO
+ *    del intento y por eso no son una política de throttler: viven en
+ *    `VirtualCallLimiter` (digital-concierge/virtual-access).
  *  - `concierge-execute-tool`: una llamada de citófono dispara varias tools.
  *  - `concierge-status`: polling del kiosko mientras espera al residente.
  *  - `concierge-respond`: respuesta del residente o conserje (abre el portón).
@@ -25,11 +29,6 @@ export interface RateLimitPolicy {
  *  - `concierge-visitor-session`: un celular abre su sesión de visitante con
  *    el token impreso en el afiche (`POST /concierge/visitor/sessions`, pública,
  *    por IP).
- *  - `concierge-visitor-voice-start`: un celular inicia una llamada de voz por
- *    la vía virtual (`POST /concierge/voice/sessions` con sesión de visitante):
- *    3 cada 10 minutos por IP (/64 en IPv6). Cada llamada tiene costo en
- *    OpenAI y hace sonar a un residente. Lo aplica `@VisitorRateLimit`, ADEMÁS
- *    de `concierge-session-start` (que para el kiosko fijo cuenta por hub).
  *  - `concierge-virtual-access-manage`: el administrador consulta, activa,
  *    rota o desactiva el acceso virtual (por usuario).
  *  - `concierge-session`: `/end`, `agent-config`, `context/:houseNumber`.
@@ -204,7 +203,6 @@ export const RATE_LIMIT_POLICIES = {
   'concierge-device': { limit: 10, ttl: MINUTE_MS },
   'concierge-qr-redeem': { limit: 10, ttl: MINUTE_MS },
   'concierge-visitor-session': { limit: 10, ttl: MINUTE_MS },
-  'concierge-visitor-voice-start': { limit: 3, ttl: 10 * MINUTE_MS },
   'concierge-virtual-access-manage': { limit: 20, ttl: MINUTE_MS },
   'concierge-session': { limit: 30, ttl: MINUTE_MS },
   'agent-chat': { limit: 20, ttl: MINUTE_MS },

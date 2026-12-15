@@ -81,6 +81,28 @@ describe('LiveVoiceSessionService', () => {
     getAvailableFor.mockReset();
   });
 
+  it('una llamada del kiosco virtual recibe el MISMO prompt de voz y de delegación que el kiosko web (flujo reducido: nombre, RUT o pasaporte y patente)', () => {
+    const web = service.buildSession('A-303', ctx, 'a1b2c3d4');
+    const virtual = service.buildSession(
+      'A-303',
+      { ...ctx, channel: 'virtual-kiosk' },
+      'a1b2c3d4',
+    );
+
+    expect(virtual).toEqual(web);
+    const prompts = JSON.stringify([
+      virtual.instructions,
+      (virtual.delegation as { responses: { instructions: string } }).responses
+        .instructions,
+    ]);
+    // The reduced flow: name, RUT/passport and plate; the only mentions of a
+    // phone number or a reason are the instruction NOT to ask for them.
+    expect(prompts).toContain('nombre, RUT o pasaporte');
+    expect(prompts).toContain('No pidas teléfono ni motivo de la visita');
+    expect(prompts).not.toMatch(/guardar_datos_visitante\(telefono/);
+    expect(prompts).not.toMatch(/¿[^?]*tel[eé]fono[^?]*\?/i);
+  });
+
   it('POST /v1/live/sessions con la forma de session + transport webrtc', async () => {
     fetchMock.mockResolvedValue(
       jsonResponse(201, {

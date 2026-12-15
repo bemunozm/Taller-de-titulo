@@ -60,8 +60,11 @@ import { VirtualCallLimiter } from './virtual-access/virtual-call-limiter';
 import {
   VIRTUAL_CALL_DAILY_CAP_PER_ORG,
   VIRTUAL_CALL_HOUSE_WINDOW_MS,
+  VIRTUAL_CALL_IP_WINDOW_MS,
   VIRTUAL_CALL_MAX_CONCURRENT_PER_HUB,
   VIRTUAL_CALL_MAX_PER_HOUSE,
+  VIRTUAL_CALL_MAX_REJECTIONS_PER_IP,
+  VIRTUAL_CALL_MAX_STARTS_PER_IP,
 } from './virtual-access/virtual-call-limits';
 import { VirtualHubStateCache } from './virtual-access/virtual-hub-state-cache';
 import {
@@ -916,41 +919,126 @@ describe('Llamadas de voz desde el kiosco virtual (HTTP)', () => {
     });
   });
 
-  describe('límite de inicio por IP (3 cada 10 min)', () => {
-    it('la cuarta llamada desde la misma IP -> 429 too_many_calls, aunque cambie de sesión de visitante', async () => {
+  describe('límites por IP: llamadas creadas y intentos rechazados se cuentan aparte', () => {
+    const TOO_MANY = {
+      statusCode: 429,
+      code: 'too_many_calls',
+      message:
+        'Demasiadas llamadas desde esta conexión. Intenta en unos minutos.',
+    };
+
+    /**
+     * Addresses of ONE IPv6 /64 (`network` picks the prefix). The per-IP call
+     * limits count by /64, while the route's burst throttler
+     * (`concierge-session-start`, 6 per minute) counts by exact address: this
+     * lets a test make more than 6 attempts "from the same network" in a row.
+     */
+    function sameNetwork(network: number, host: number): string {
+      return `2001:db8:${network}:1::${host + 1}`;
+    }
+
+    /** A full call from `ip`: created, hung up and confirmed closed. */
+    async function completedCall(ip: string, house = '15'): Promise<void> {
+      const caller = visitor();
+      const response = await startCall(caller.headers, house, ip).expect(201);
+      const connection = lastConnection();
+      connection.open();
+      await endCall(
+        caller.headers,
+        (response.body as { sessionId: string }).sessionId,
+      ).expect(204);
+      await upstreamClosed(connection);
+    }
+
+    it(`${VIRTUAL_CALL_MAX_STARTS_PER_IP} llamadas creadas desde una IP; la siguiente -> 429 too_many_calls, aunque cambie de sesión de visitante`, async () => {
       const ip = '203.0.113.50';
-      const results: number[] = [];
-      for (let i = 0; i < 3; i++) {
-        results.push((await startCall(visitor().headers, '99', ip)).status);
-      }
+      await completedCall(ip, '15');
+      await completedCall(ip, '20');
+      await completedCall(ip, '15');
+      const created = sessions.rows.length;
 
-      const fourth = await startCall(visitor().headers, '15', ip);
+      const next = await startCall(visitor().headers, '20', ip);
 
-      expect(results).toEqual([409, 409, 409]);
-      expect(fourth.status).toBe(429);
-      expect(fourth.body).toEqual({
-        statusCode: 429,
-        code: 'too_many_calls',
-        message:
-          'Demasiadas llamadas desde esta conexión. Intenta en unos minutos.',
-      });
-      expect(sessions.rows).toHaveLength(0);
+      expect(created).toBe(VIRTUAL_CALL_MAX_STARTS_PER_IP);
+      expect(next.status).toBe(429);
+      expect(next.body).toEqual(TOO_MANY);
+      expect(sessions.rows).toHaveLength(created);
       expectNoSlotsTaken();
     });
 
-    it('otra IP tiene su propio contador y el kiosko fijo no lo comparte', async () => {
-      const ip = '203.0.113.51';
-      for (let i = 0; i < 3; i++) {
-        await startCall(visitor().headers, '99', ip);
+    it('una casa mal marcada NO gasta el cupo de llamadas: tras varios rechazos el visitante igual puede llamar', async () => {
+      for (let i = 0; i < 5; i++) {
+        await startCall(visitor().headers, '99', sameNetwork(51, i)).expect(
+          409,
+        );
+      }
+
+      for (let i = 0; i < VIRTUAL_CALL_MAX_STARTS_PER_IP; i++) {
+        await completedCall(sameNetwork(51, 10 + i), i === 0 ? '15' : '20');
+      }
+    });
+
+    it(`${VIRTUAL_CALL_MAX_REJECTIONS_PER_IP} intentos rechazados desde una IP; el siguiente -> too_many_calls sin mirar la casa (no sirve para enumerar)`, async () => {
+      const statuses: number[] = [];
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
+        statuses.push(
+          (await startCall(visitor().headers, '99', sameNetwork(52, i))).status,
+        );
+      }
+
+      const unknownHouse = await startCall(
+        visitor().headers,
+        '99',
+        sameNetwork(52, 20),
+      );
+      const realHouse = await startCall(
+        visitor().headers,
+        '15',
+        sameNetwork(52, 21),
+      );
+
+      expect(statuses.every((code) => code === 409)).toBe(true);
+      expect(unknownHouse.status).toBe(429);
+      expect(unknownHouse.body).toEqual(TOO_MANY);
+      // Same answer whether the house exists or not: nothing to learn.
+      expect(realHouse.status).toBe(unknownHouse.status);
+      expect(realHouse.body).toEqual(unknownHouse.body);
+      expect(sessions.rows).toHaveLength(0);
+      expect(liveStart).not.toHaveBeenCalled();
+      expectNoSlotsTaken();
+    });
+
+    it('seguir insistiendo bloqueado no alarga el bloqueo ni cuenta como rechazo nuevo', async () => {
+      const ip = sameNetwork(53, 30);
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
+        await startCall(visitor().headers, '99', sameNetwork(53, i));
+      }
+      const realNow = Date.now();
+      const clock = jest.spyOn(Date, 'now');
+      clock.mockReturnValue(realNow + VIRTUAL_CALL_IP_WINDOW_MS - 30_000);
+      await startCall(visitor().headers, '15', ip).expect(429);
+
+      // The window of the original rejections is over.
+      clock.mockReturnValue(realNow + VIRTUAL_CALL_IP_WINDOW_MS + 30_000);
+      const allowed = callLimiter.isIpBlocked(ip);
+      clock.mockRestore();
+
+      expect(allowed).toBe(false);
+    });
+
+    it('otra IP tiene sus propios contadores y el kiosko fijo no los comparte', async () => {
+      const ip = sameNetwork(54, 30);
+      for (let i = 0; i < VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
+        await startCall(visitor().headers, '99', sameNetwork(54, i));
       }
       await startCall(visitor().headers, '15', ip).expect(429);
 
-      await startCall(visitor().headers, '15', '203.0.113.52').expect(201);
+      await startCall(visitor().headers, '15', '203.0.113.55').expect(201);
       await startCall(asKiosk(), '15', ip).expect(201);
     });
 
     it('IPv6: cuenta por /64 (rotar la dirección dentro del prefijo no ayuda)', async () => {
-      for (let i = 1; i <= 3; i++) {
+      for (let i = 1; i <= VIRTUAL_CALL_MAX_REJECTIONS_PER_IP; i++) {
         await startCall(visitor().headers, '99', `2001:db8:1:1::${i}`);
       }
 
@@ -958,6 +1046,17 @@ describe('Llamadas de voz desde el kiosco virtual (HTTP)', () => {
         429,
       );
       await startCall(visitor().headers, '15', '2001:db8:1:2::1').expect(201);
+    });
+
+    it('una llamada admitida que falla en OpenAI también gastó un inicio (el intento fue real)', async () => {
+      const ip = '203.0.113.56';
+      for (let i = 0; i < VIRTUAL_CALL_MAX_STARTS_PER_IP; i++) {
+        liveStart.mockRejectedValueOnce(new Error('upstream'));
+        await startCall(visitor().headers, '15', ip).expect(500);
+      }
+
+      await startCall(visitor().headers, '15', ip).expect(429);
+      expectNoSlotsTaken();
     });
   });
 

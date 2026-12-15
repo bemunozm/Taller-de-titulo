@@ -12,6 +12,7 @@ import { VisitsService } from '../visits/visits.service';
 import { AGENT_CHANNELS, type AgentChannel } from './agent-channel';
 import { PendingActionStatus } from './entities/pending-action.entity';
 import type { PendingActionsService } from './pending-actions.service';
+import { buildResponsesToolDefinitions } from './tool-definitions.util';
 import { ToolDispatcherService } from './tool-dispatcher.service';
 import { ToolRegistryService } from './tool-registry.service';
 import type { AuthorizedContext } from './types/authorized-context.type';
@@ -246,6 +247,26 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
           candidate.allowedChannels.includes('web-kiosk'),
         ]);
       }
+    });
+
+    it('kiosco virtual: guardar_datos_visitante llega con el esquema reducido (sin telefono), el mismo del kiosko web', () => {
+      const offered = registry
+        .getAvailableFor(virtualKiosk())
+        .find((t) => t.name === 'guardar_datos_visitante');
+      const forKiosk = registry
+        .getAvailableFor(kiosk())
+        .find((t) => t.name === 'guardar_datos_visitante');
+
+      expect(offered).toBeDefined();
+      expect(offered).toBe(forKiosk);
+      const [definition] = buildResponsesToolDefinitions(
+        offered ? [offered] : [],
+      );
+      const serialized = JSON.stringify(definition);
+      expect(serialized).toContain('"nombre"');
+      expect(serialized).toContain('"rut"');
+      expect(serialized).toContain('"patente"');
+      expect(serialized).not.toContain('"telefono"');
     });
 
     it('kiosco virtual: ninguna tool de apertura se ofrece, ni con scopes de gestión', () => {
