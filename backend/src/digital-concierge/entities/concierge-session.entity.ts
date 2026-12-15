@@ -9,6 +9,13 @@ import {
 } from 'typeorm';
 import { Visit } from '../../visits/entities/visit.entity';
 
+/** Origin of a `ConciergeSession` (`source` column, varchar(16)). */
+export const VIRTUAL_KIOSK_SESSION_SOURCE = 'virtual-kiosk';
+export type ConciergeSessionSource =
+  | 'web'
+  | 'hub'
+  | typeof VIRTUAL_KIOSK_SESSION_SOURCE;
+
 export enum SessionStatus {
   ACTIVE = 'active',
   COMPLETED = 'completed',
@@ -30,6 +37,9 @@ export interface NotifiedResident {
 // solo filas sin anonimizar). Lo crea la migración PrivacyRetention;
 // `synchronize: false` evita que `migration:check` lo reporte o lo borre.
 @Index('IDX_concierge_sessions_retention_candidates', { synchronize: false })
+// Virtual kiosk calls: partial index behind the per-condominium daily cap and
+// the per-house cap (migration ConciergeSessionVisitorCalls).
+@Index('IDX_concierge_sessions_virtual_calls', { synchronize: false })
 export class ConciergeSession {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -86,9 +96,28 @@ export class ConciergeSession {
   @Column({ type: 'varchar', length: 64, nullable: true })
   hubId: string | null;
 
-  // Origen de la sesión: 'web' (frontend) o 'hub' (Raspberry Pi)
+  // Session origin: 'web' (frontend), 'hub' (a device: Raspberry Pi or web
+  // kiosk) or 'virtual-kiosk' (a visitor's phone, printed QR).
   @Column({ type: 'varchar', length: 16, default: 'web' })
-  source: 'web' | 'hub';
+  source: ConciergeSessionSource;
+
+  /**
+   * Virtual kiosk: visitor session (phone) that owns the call
+   * (`VisitorSessionClaims.visitorId`, random, does not identify a person).
+   * `null` for device sessions. Together with `hubId` it is the ownership key:
+   * a visitor only operates THEIR session, and a fixed kiosk never a visitor's.
+   */
+  @Column({ type: 'varchar', length: 22, nullable: true })
+  visitorId: string | null;
+
+  /**
+   * Virtual kiosk: family (house) being called, pinned by the backend when the
+   * call is created or on the first notice. It stops `notificar_residente` from
+   * reaching another house and backs the per-house call cap. No FK: it is a
+   * control reference and the family may be removed later.
+   */
+  @Column({ type: 'uuid', nullable: true })
+  targetFamilyId: string | null;
 
   // Fase 1, Bloque A1 (docs/modulos/agente-cerebro.md §7): tenant de la
   // sesión, derivado del Hub físico (`Hub.organizationId`, ver

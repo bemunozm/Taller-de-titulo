@@ -78,8 +78,10 @@ describe('VisitorSessionService', () => {
     expect(Object.keys(response).sort()).toEqual([
       'condominium',
       'expiresAt',
+      'renewed',
       'visitorToken',
     ]);
+    expect(response.renewed).toBe(false);
     expect(response.condominium).toEqual({ name: 'Condominio San Lorenzo' });
     const claims = tokens.verify(response.visitorToken);
     expect(claims).toMatchObject({
@@ -91,6 +93,125 @@ describe('VisitorSessionService', () => {
     expect(ttl).toBeGreaterThan(VISITOR_SESSION_TTL_MS - 5_000);
     expect(ttl).toBeLessThanOrEqual(VISITOR_SESSION_TTL_MS);
     expect(JSON.stringify(response)).not.toContain(ACCESS_TOKEN);
+  });
+
+  describe('renovación conservando el visitorId', () => {
+    const OTHER_ORG = '22222222-2222-4222-8222-222222222222';
+    const OTHER_ACCESS_TOKEN = 'ZyXwVuTsRqPoNmLkJiHgFe';
+
+    function visitorIdOf(token: string): string | undefined {
+      return tokens.verify(token)?.visitorId;
+    }
+
+    it('cada apertura sin token vigente genera un visitorId nuevo', async () => {
+      const first = await service.open(ACCESS_TOKEN, IP);
+      const second = await service.open(ACCESS_TOKEN, IP);
+
+      expect(visitorIdOf(first.visitorToken)).not.toBe(
+        visitorIdOf(second.visitorToken),
+      );
+      expect(second.renewed).toBe(false);
+    });
+
+    it('con el token vigente del MISMO acceso: token nuevo, mismo visitorId, vencimiento renovado', async () => {
+      const first = await service.open(ACCESS_TOKEN, IP);
+
+      const renewed = await service.open(ACCESS_TOKEN, IP, first.visitorToken);
+
+      expect(renewed.renewed).toBe(true);
+      expect(visitorIdOf(renewed.visitorToken)).toBe(
+        visitorIdOf(first.visitorToken),
+      );
+      expect(new Date(renewed.expiresAt).getTime()).toBeGreaterThanOrEqual(
+        new Date(first.expiresAt).getTime(),
+      );
+    });
+
+    it('token vencido -> sesión nueva con otro visitorId (sin error ni pista del motivo)', async () => {
+      const expired = tokens.issue(
+        { hubId: `vk-${ORG}`, organizationId: ORG, accessToken: ACCESS_TOKEN },
+        Date.now() - VISITOR_SESSION_TTL_MS - 5_000,
+      );
+
+      const response = await service.open(ACCESS_TOKEN, IP, expired.token);
+
+      expect(response.renewed).toBe(false);
+      expect(visitorIdOf(response.visitorToken)).not.toBe(expired.visitorId);
+    });
+
+    it.each([
+      ['basura', 'basura'],
+      [
+        'un visitorId en claro (no es un token firmado)',
+        'AAAAAAAAAAAAAAAAAAAAAA',
+      ],
+      ['demasiado largo', 'vt1.' + 'a'.repeat(2000) + '.b'],
+    ])(
+      'token %s -> sesión nueva, nunca el id que pide el cliente',
+      async (_label, raw) => {
+        const response = await service.open(ACCESS_TOKEN, IP, raw);
+
+        expect(response.renewed).toBe(false);
+        expect(visitorIdOf(response.visitorToken)).not.toBe(
+          'AAAAAAAAAAAAAAAAAAAAAA',
+        );
+      },
+    );
+
+    it('token firmado con otra clave -> no se acepta su visitorId', async () => {
+      const foreign = new VisitorSessionTokens(
+        new ConfigService({ BETTER_AUTH_SECRET: 'y'.repeat(48) }),
+      ).issue({
+        hubId: `vk-${ORG}`,
+        organizationId: ORG,
+        accessToken: ACCESS_TOKEN,
+      });
+
+      const response = await service.open(ACCESS_TOKEN, IP, foreign.token);
+
+      expect(response.renewed).toBe(false);
+      expect(visitorIdOf(response.visitorToken)).not.toBe(foreign.visitorId);
+    });
+
+    it('token de OTRO condominio -> no se traslada su visitorId', async () => {
+      const other = tokens.issue({
+        hubId: `vk-${OTHER_ORG}`,
+        organizationId: OTHER_ORG,
+        accessToken: OTHER_ACCESS_TOKEN,
+      });
+
+      const response = await service.open(ACCESS_TOKEN, IP, other.token);
+
+      expect(response.renewed).toBe(false);
+      expect(visitorIdOf(response.visitorToken)).not.toBe(other.visitorId);
+    });
+
+    it('token emitido con el afiche ANTERIOR (rotado) -> no se renueva', async () => {
+      const beforeRotation = tokens.issue({
+        hubId: `vk-${ORG}`,
+        organizationId: ORG,
+        accessToken: OTHER_ACCESS_TOKEN,
+      });
+
+      const response = await service.open(
+        ACCESS_TOKEN,
+        IP,
+        beforeRotation.token,
+      );
+
+      expect(response.renewed).toBe(false);
+      expect(visitorIdOf(response.visitorToken)).not.toBe(
+        beforeRotation.visitorId,
+      );
+    });
+
+    it('con el acceso desconocido, un token vigente no evita el 404 ni el conteo del fallo', async () => {
+      const first = await service.open(ACCESS_TOKEN, IP);
+
+      await expect(
+        service.open('ZzYyXxWwVvUuTtSsRrQqPp', IP, first.visitorToken),
+      ).rejects.toThrow(NotFoundException);
+    });
   });
 
   it.each([

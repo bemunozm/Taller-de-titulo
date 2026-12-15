@@ -12,6 +12,7 @@ import { ConciergeResponseController } from '../concierge-response.controller';
 import { DigitalConciergeController } from '../digital-concierge.controller';
 import { ConciergeAuthGuard } from '../guards/concierge-auth.guard';
 import { KioskQrController } from '../kiosk-qr.controller';
+import { LiveVoiceController } from '../live-voice.controller';
 import { ALLOW_VISITOR_SESSIONS_KEY } from './allow-visitor-sessions.decorator';
 import { VirtualAccessController } from './virtual-access.controller';
 import { VirtualHubStateCache } from './virtual-hub-state-cache';
@@ -43,6 +44,7 @@ describe('Sesión de visitante: denegar por defecto', () => {
     DigitalConciergeController,
     AgentController,
     KioskQrController,
+    LiveVoiceController,
   ];
   /** Controladores que NUNCA pasan por `ConciergeAuthGuard`: el header del visitante ni se lee. */
   const OTHER_CONTROLLERS: Constructor[] = [
@@ -118,6 +120,18 @@ describe('Sesión de visitante: denegar por defecto', () => {
     } as unknown as ExecutionContext;
   }
 
+  /**
+   * The ONLY routes a visitor session may use: the code redeem, the voice call
+   * (start and end of ITS call) and the status poll of ITS call. Everything
+   * else (legacy Realtime routes, agent config, tools, agent chat...) is 403.
+   */
+  const VISITOR_ROUTES = [
+    'DigitalConciergeController.getSessionStatus',
+    'KioskQrController.redeem',
+    'LiveVoiceController.createSession',
+    'LiveVoiceController.endSession',
+  ];
+
   const transportRoutes = CONCIERGE_TRANSPORT_CONTROLLERS.flatMap(routesOf);
 
   it('encuentra rutas en cada controlador del conserje (el recorrido no está vacío)', () => {
@@ -129,7 +143,7 @@ describe('Sesión de visitante: denegar por defecto', () => {
     }
   });
 
-  it('SOLO POST qr/redeem está marcada con @AllowVisitorSessions (en toda la app)', () => {
+  it('SOLO el canje, la llamada de voz (crear y terminar) y su status están marcadas con @AllowVisitorSessions (en toda la app)', () => {
     const marked = [...CONCIERGE_TRANSPORT_CONTROLLERS, ...OTHER_CONTROLLERS]
       .flatMap(routesOf)
       .filter(
@@ -137,9 +151,10 @@ describe('Sesión de visitante: denegar por defecto', () => {
           Reflect.getMetadata(ALLOW_VISITOR_SESSIONS_KEY, route.handler) ===
           true,
       )
-      .map((route) => route.label);
+      .map((route) => route.label)
+      .sort();
 
-    expect(marked).toEqual(['KioskQrController.redeem']);
+    expect(marked).toEqual(VISITOR_ROUTES);
   });
 
   it('ninguna clase está marcada (la marca solo vale por método)', () => {
@@ -156,7 +171,7 @@ describe('Sesión de visitante: denegar por defecto', () => {
   it.each(transportRoutes.map((route) => [route.label, route] as const))(
     '%s con sesión de visitante válida',
     async (label, route) => {
-      const allowed = label === 'KioskQrController.redeem';
+      const allowed = VISITOR_ROUTES.includes(label);
       const result = guard.canActivate(contextFor(route));
 
       if (allowed) {
@@ -166,6 +181,26 @@ describe('Sesión de visitante: denegar por defecto', () => {
       }
     },
   );
+
+  it('las rutas legacy de voz Realtime, agent-config, execute-tool, contexto y chat siguen cerradas (403)', async () => {
+    const closed = [
+      'DigitalConciergeController.startSession',
+      'DigitalConciergeController.getAgentConfig',
+      'DigitalConciergeController.executeTool',
+      'DigitalConciergeController.endSession',
+      'DigitalConciergeController.getHouseContext',
+      'AgentController.chat',
+    ];
+    for (const label of closed) {
+      const route = transportRoutes.find((r) => r.label === label);
+      expect(route).toBeDefined();
+      if (route) {
+        await expect(guard.canActivate(contextFor(route))).rejects.toThrow(
+          ForbiddenException,
+        );
+      }
+    }
+  });
 
   it('las rutas de los controladores con ConciergeAuthGuard de clase delegan en el guard real', () => {
     for (const controller of CONCIERGE_TRANSPORT_CONTROLLERS) {
@@ -210,6 +245,7 @@ describe('Sesión de visitante: denegar por defecto', () => {
         'agent.controller.ts',
         'digital-concierge.controller.ts',
         'kiosk-qr.controller.ts',
+        'live-voice.controller.ts',
       ].sort(),
     );
   });

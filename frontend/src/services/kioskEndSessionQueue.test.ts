@@ -18,7 +18,6 @@ function httpError(status: number): AxiosError {
 }
 
 const networkError = () => new AxiosError('Network Error', 'ERR_NETWORK')
-const END_RESPONSE = { sessionId: 's', status: 'completed', duration: 1, visitCreated: false }
 
 let queue: KioskEndSessionQueue
 
@@ -49,37 +48,37 @@ describe('isRetryableEndError', () => {
   })
 })
 
-describe('KioskEndSessionQueue.endOrQueue', () => {
+describe('KioskEndSessionQueue.endVoiceOrQueue', () => {
   it('cierra la sesión ya y no deja nada en cola si sale bien', async () => {
-    const end = vi.spyOn(ConciergeAPI, 'endSession').mockResolvedValue(END_RESPONSE)
+    const end = vi.spyOn(ConciergeAPI, 'endVoiceSession').mockResolvedValue(undefined)
 
-    await queue.endOrQueue('s-1', 'cancelled')
+    await queue.endVoiceOrQueue('s-1', 'cancelled')
 
     expect(end).toHaveBeenCalledWith('s-1', 'cancelled')
     expect(queue.size).toBe(0)
   })
 
   it('si falla por la red, la deja en cola y NO lanza', async () => {
-    vi.spyOn(ConciergeAPI, 'endSession').mockRejectedValue(networkError())
+    vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValue(networkError())
 
-    await expect(queue.endOrQueue('s-1', 'cancelled')).resolves.toBeUndefined()
+    await expect(queue.endVoiceOrQueue('s-1', 'cancelled')).resolves.toBeUndefined()
 
     expect(queue.size).toBe(1)
   })
 
   it('un error definitivo (404, 409) se propaga y no se encola', async () => {
-    vi.spyOn(ConciergeAPI, 'endSession').mockRejectedValue(httpError(409))
+    vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValue(httpError(409))
 
-    await expect(queue.endOrQueue('s-1', 'cancelled')).rejects.toBeInstanceOf(AxiosError)
+    await expect(queue.endVoiceOrQueue('s-1', 'cancelled')).rejects.toBeInstanceOf(AxiosError)
 
     expect(queue.size).toBe(0)
   })
 
   it('no duplica la misma sesión', async () => {
-    vi.spyOn(ConciergeAPI, 'endSession').mockRejectedValue(networkError())
+    vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValue(networkError())
 
-    await queue.endOrQueue('s-1', 'cancelled')
-    await queue.endOrQueue('s-1', 'timeout')
+    await queue.endVoiceOrQueue('s-1', 'cancelled')
+    await queue.endVoiceOrQueue('s-1', 'timeout')
 
     expect(queue.size).toBe(1)
   })
@@ -88,10 +87,10 @@ describe('KioskEndSessionQueue.endOrQueue', () => {
 describe('KioskEndSessionQueue.flush', () => {
   it('reintenta los pendientes con su estado final y los saca de la cola', async () => {
     const end = vi
-      .spyOn(ConciergeAPI, 'endSession')
+      .spyOn(ConciergeAPI, 'endVoiceSession')
       .mockRejectedValueOnce(networkError())
-      .mockResolvedValue(END_RESPONSE)
-    await queue.endOrQueue('s-1', 'timeout')
+      .mockResolvedValue(undefined)
+    await queue.endVoiceOrQueue('s-1', 'timeout')
 
     await queue.flush()
 
@@ -100,8 +99,8 @@ describe('KioskEndSessionQueue.flush', () => {
   })
 
   it('los que vuelven a fallar por la red siguen en cola', async () => {
-    vi.spyOn(ConciergeAPI, 'endSession').mockRejectedValue(networkError())
-    await queue.endOrQueue('s-1', 'cancelled')
+    vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValue(networkError())
+    await queue.endVoiceOrQueue('s-1', 'cancelled')
 
     await queue.flush()
 
@@ -109,8 +108,8 @@ describe('KioskEndSessionQueue.flush', () => {
   })
 
   it('los que reciben una respuesta definitiva (404) se descartan', async () => {
-    vi.spyOn(ConciergeAPI, 'endSession').mockRejectedValueOnce(networkError()).mockRejectedValue(httpError(404))
-    await queue.endOrQueue('s-1', 'cancelled')
+    vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValueOnce(networkError()).mockRejectedValue(httpError(404))
+    await queue.endVoiceOrQueue('s-1', 'cancelled')
 
     await queue.flush()
 
@@ -119,11 +118,11 @@ describe('KioskEndSessionQueue.flush', () => {
 
   it('se reintenta solo cada 15 s mientras queden pendientes', async () => {
     const end = vi
-      .spyOn(ConciergeAPI, 'endSession')
+      .spyOn(ConciergeAPI, 'endVoiceSession')
       .mockRejectedValueOnce(networkError())
       .mockRejectedValueOnce(networkError())
-      .mockResolvedValue(END_RESPONSE)
-    await queue.endOrQueue('s-1', 'cancelled')
+      .mockResolvedValue(undefined)
+    await queue.endVoiceOrQueue('s-1', 'cancelled')
 
     await vi.advanceTimersByTimeAsync(KIOSK_END_QUEUE_RETRY_MS - 1)
     expect(end).toHaveBeenCalledTimes(1)
@@ -141,8 +140,8 @@ describe('KioskEndSessionQueue.flush', () => {
   })
 
   it('descarta lo que lleva más de 30 min (el backend ya expiró la sesión)', async () => {
-    const end = vi.spyOn(ConciergeAPI, 'endSession').mockRejectedValueOnce(networkError())
-    await queue.endOrQueue('s-1', 'cancelled')
+    const end = vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValueOnce(networkError())
+    await queue.endVoiceOrQueue('s-1', 'cancelled')
     queue.clear()
     queue.enqueue('s-viejo', 'cancelled')
 
@@ -154,7 +153,7 @@ describe('KioskEndSessionQueue.flush', () => {
   })
 
   it('deja de insistir tras el máximo de intentos', async () => {
-    const end = vi.spyOn(ConciergeAPI, 'endSession').mockRejectedValue(networkError())
+    const end = vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValue(networkError())
     queue.enqueue('s-1', 'cancelled')
 
     for (let attempt = 0; attempt < KIOSK_END_QUEUE_MAX_ATTEMPTS + 2; attempt += 1) {
@@ -167,10 +166,10 @@ describe('KioskEndSessionQueue.flush', () => {
 
   it('lo encolado mientras se vacía no se pierde', async () => {
     let release: () => void = () => undefined
-    vi.spyOn(ConciergeAPI, 'endSession').mockImplementation(
+    vi.spyOn(ConciergeAPI, 'endVoiceSession').mockImplementation(
       () =>
         new Promise((resolve) => {
-          release = () => resolve(END_RESPONSE)
+          release = () => resolve()
         }),
     )
     queue.enqueue('s-1', 'cancelled')
@@ -189,5 +188,42 @@ describe('KioskEndSessionQueue.flush', () => {
     }
 
     expect(queue.size).toBe(10)
+  })
+})
+
+describe('cierre de sesiones de voz (gpt-live)', () => {
+  it('endVoiceOrQueue llama a endVoiceSession; ante la red, encola y reintenta con la misma ruta de voz', async () => {
+    const endVoice = vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValueOnce(networkError())
+
+    await queue.endVoiceOrQueue('v-1')
+    expect(queue.size).toBe(1)
+
+    endVoice.mockResolvedValue(undefined)
+    await vi.advanceTimersByTimeAsync(KIOSK_END_QUEUE_RETRY_MS)
+
+    expect(endVoice).toHaveBeenCalledTimes(2)
+    expect(endVoice).toHaveBeenLastCalledWith('v-1', 'completed')
+    expect(queue.size).toBe(0)
+  })
+
+  it('el motivo del cierre viaja en el primer intento y en el reintento encolado', async () => {
+    const endVoice = vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValueOnce(networkError())
+
+    await queue.endVoiceOrQueue('v-3', 'timeout')
+    expect(endVoice).toHaveBeenLastCalledWith('v-3', 'timeout')
+
+    endVoice.mockResolvedValue(undefined)
+    await vi.advanceTimersByTimeAsync(KIOSK_END_QUEUE_RETRY_MS)
+
+    expect(endVoice).toHaveBeenCalledTimes(2)
+    expect(endVoice).toHaveBeenLastCalledWith('v-3', 'timeout')
+    expect(queue.size).toBe(0)
+  })
+
+  it('un error definitivo (409) se propaga y no se encola', async () => {
+    vi.spyOn(ConciergeAPI, 'endVoiceSession').mockRejectedValueOnce(httpError(409))
+
+    await expect(queue.endVoiceOrQueue('v-2')).rejects.toBeDefined()
+    expect(queue.size).toBe(0)
   })
 })

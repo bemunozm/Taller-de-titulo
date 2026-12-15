@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
-import { Equal, IsNull, Or, Repository } from 'typeorm';
+import { Equal, IsNull, MoreThanOrEqual, Not, Or, Repository } from 'typeorm';
 import type { PersistenceRepositoryMock } from '../../test-utils/mock-repository';
 import {
   DigitalConciergeService,
@@ -13,6 +13,9 @@ import {
   RESEND_COOLDOWN_MESSAGE,
   RESEND_LIMIT_MESSAGE,
   REQUEST_ALREADY_AWAITING_MESSAGE,
+  VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE,
+  VIRTUAL_INTERCOM_CALL_DISCLAIMER,
+  VIRTUAL_INTERCOM_CALL_TITLE,
   intercomCallExpiresAt,
 } from './digital-concierge.service';
 import {
@@ -28,6 +31,10 @@ import { RealtimeVoiceTokenService } from './realtime-voice-token.service';
 import { UsersService } from '../../users/users.service';
 import { FamiliesService } from '../../families/families.service';
 import { VisitsService } from '../../visits/visits.service';
+import { ResidentDecisionBus } from './resident-decision.bus';
+import { VIRTUAL_CALL_MAX_PER_HOUSE } from '../virtual-access/virtual-call-limits';
+import { ConciergeEventRouter } from '../virtual-access/concierge-event-router';
+import type { VisitorGateway } from '../virtual-access/visitor.gateway';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { VisitEntryAlreadyRegisteredException } from '../../visits/visit-entry-already-registered.exception';
 import { NotificationsGateway } from '../../notifications/notifications.gateway';
@@ -113,6 +120,8 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       { isEnabled: () => false } as unknown as SmsService,
       {} as unknown as QRCodeService,
       noConfig,
+      new ResidentDecisionBus(),
+      new ConciergeEventRouter({} as HubGateway, {} as VisitorGateway),
     );
   });
 
@@ -144,9 +153,40 @@ describe('DigitalConciergeService.saveVisitorData', () => {
 
       expect(result.ok).toBe(false);
       expect(result.campo).toBe('rut');
-      expect(result.mensaje).toContain('12345678-9');
+      expect(result.mensaje).toContain('12.345.678 guion 9');
+      expect(result.mensaje).toContain('dígito a dígito: 1 2 3 4 5 6 7 8');
       expect(session.visitorRut).toBeNull();
       expect(result.saved.rut).toBeNull();
+    });
+
+    it.each([
+      [
+        'doce millones trescientos cuarenta y cinco mil seiscientos setenta y ocho guion cinco',
+        '12.345.678-5',
+      ],
+      ['12.345.678 guion 5', '12.345.678-5'],
+      ['12 punto 345 punto 678 raya cinco', '12.345.678-5'],
+      ['uno dos tres cuatro cinco seis siete ocho cinco', '12.345.678-5'],
+    ])('RUT dictado %j se normaliza y se guarda', async (spoken, expected) => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, { rut: spoken });
+
+      expect(result.ok).toBe(true);
+      expect(session.visitorRut).toBe(expected);
+    });
+
+    it('RUT dictado con un dígito mal oído: no se guarda y la voz relee lo entendido', async () => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, {
+        rut: 'veintiún millones ciento noventa y nueve mil ciento treinta y ocho guion cinco',
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.campo).toBe('rut');
+      expect(result.mensaje).toContain('21.199.138 guion 5');
+      expect(session.visitorRut).toBeNull();
     });
 
     it('acepta un pasaporte extranjero válido (no parece RUT) sin exigir dígito verificador', async () => {
@@ -158,6 +198,31 @@ describe('DigitalConciergeService.saveVisitorData', () => {
 
       expect(result.ok).toBe(true);
       expect(session.visitorRut).toBe('AB123456');
+    });
+
+    it('guarda el pasaporte dictado con espacios sin ellos y dentro del largo de la columna (32)', async () => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, {
+        rut: 'a b 1 2 3 4 5 6 7',
+      });
+
+      expect(result.ok).toBe(true);
+      expect(session.visitorRut).toBe('AB1234567');
+      expect(session.visitorRut).not.toMatch(/\s/);
+      expect((session.visitorRut ?? '').length).toBeLessThanOrEqual(32);
+    });
+
+    it('un pasaporte con espacios que supera el largo válido se rechaza sin guardar nada', async () => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, {
+        rut: 'a b c d 1 2 3 4 5 6 7 8 9 0',
+        nombre: 'Ana',
+      });
+
+      expect(result.ok).toBe(false);
+      expect(session.visitorRut).toBeNull();
     });
 
     it('rechaza un valor que no parece RUT ni pasaporte válido', async () => {
@@ -309,6 +374,145 @@ describe('DigitalConciergeService.saveVisitorData', () => {
     });
   });
 
+  describe('getRequestState (tool consultar_estado_solicitud)', () => {
+    function visit(
+      overrides: Partial<Visit> = {},
+    ): NonNullable<ConciergeSession['createdVisit']> {
+      return {
+        id: 'visit-1',
+        status: VisitStatus.AWAITING_APPROVAL,
+        respondedAt: null,
+        ...overrides,
+      } as NonNullable<ConciergeSession['createdVisit']>;
+    }
+
+    it('sin solicitud enviada: esperando, solicitudEnviada=false, acceso cerrado', () => {
+      expect(
+        service.getRequestState(
+          makeSession({ residentResponse: null, createdVisit: null }),
+        ),
+      ).toEqual({
+        estado: 'esperando',
+        accesoAbierto: false,
+        solicitudEnviada: false,
+      });
+    });
+
+    it('solicitud en espera: esperando, acceso cerrado', () => {
+      expect(
+        service.getRequestState(
+          makeSession({ residentResponse: 'pending', createdVisit: visit() }),
+        ),
+      ).toEqual({
+        estado: 'esperando',
+        accesoAbierto: false,
+        solicitudEnviada: true,
+      });
+    });
+
+    it('aprobada con ingreso efectivo: accesoAbierto=true', () => {
+      expect(
+        service.getRequestState(
+          makeSession({
+            residentResponse: 'approved',
+            entryRegistered: true,
+            createdVisit: visit({
+              status: VisitStatus.PENDING,
+              respondedAt: new Date(),
+            }),
+          }),
+        ),
+      ).toEqual({
+        estado: 'aprobada',
+        accesoAbierto: true,
+        solicitudEnviada: true,
+      });
+    });
+
+    it('aprobada sin apertura (sin hub físico): aprobada con accesoAbierto=false, nunca rechazada', () => {
+      const state = service.getRequestState(
+        makeSession({
+          residentResponse: 'approved',
+          entryRegistered: false,
+          createdVisit: visit({
+            status: VisitStatus.PENDING,
+            respondedAt: new Date(),
+          }),
+        }),
+      );
+      expect(state.estado).toBe('aprobada');
+      expect(state.accesoAbierto).toBe(false);
+    });
+
+    it('aprobada con el ingreso aún sin persistir: accesoAbierto=null (nunca true por defecto)', () => {
+      const state = service.getRequestState(
+        makeSession({
+          residentResponse: 'approved',
+          entryRegistered: null,
+          createdVisit: visit({
+            status: VisitStatus.PENDING,
+            respondedAt: new Date(),
+          }),
+        }),
+      );
+      expect(state).toMatchObject({ estado: 'aprobada', accesoAbierto: null });
+    });
+
+    it('la visita manda sobre la sesión: respondida y denegada => rechazada', () => {
+      expect(
+        service.getRequestState(
+          makeSession({
+            residentResponse: 'pending',
+            createdVisit: visit({
+              status: VisitStatus.DENIED,
+              respondedAt: new Date(),
+            }),
+          }),
+        ),
+      ).toEqual({
+        estado: 'rechazada',
+        accesoAbierto: false,
+        solicitudEnviada: true,
+      });
+    });
+
+    it.each([
+      ['la sesión venció', { status: SessionStatus.TIMEOUT }, visit()],
+      [
+        'la solicitud expiró',
+        { status: SessionStatus.ACTIVE },
+        visit({ status: VisitStatus.EXPIRED }),
+      ],
+    ])('sin respuesta: %s', (_label, sessionOverrides, createdVisit) => {
+      expect(
+        service.getRequestState(
+          makeSession({
+            residentResponse: 'pending',
+            createdVisit,
+            ...sessionOverrides,
+          }),
+        ),
+      ).toMatchObject({ estado: 'sin_respuesta', accesoAbierto: false });
+    });
+
+    it('no devuelve datos personales', () => {
+      const state = service.getRequestState(
+        makeSession({
+          visitorName: 'Ana Pérez',
+          visitorRut: '12.345.678-5',
+          residentResponse: 'approved',
+          entryRegistered: true,
+          createdVisit: visit({ respondedAt: new Date() }),
+        }),
+      );
+      expect(Object.keys(state).sort()).toEqual([
+        'accesoAbierto',
+        'estado',
+        'solicitudEnviada',
+      ]);
+    });
+  });
+
   describe('múltiples campos en una sola llamada', () => {
     it('guarda los campos válidos y reporta solo el primer campo inválido (prioridad rut > telefono > patente)', async () => {
       const session = makeSession();
@@ -367,6 +571,10 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
     resolveByRef: jest.Mock;
     countSendsByRef: jest.Mock;
   };
+  let decisionBus: ResidentDecisionBus;
+  let visitorGateway: {
+    sendVisitorResponse: jest.Mock<boolean, [unknown, string, unknown]>;
+  };
   let hubGateway: {
     sendDoorOpen: jest.Mock<number, [unknown, unknown]>;
     sendVisitorResponse: jest.Mock<boolean, [unknown, unknown]>;
@@ -389,6 +597,11 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       smsService as unknown as SmsService,
       qrcodeService as unknown as QRCodeService,
       config,
+      decisionBus,
+      new ConciergeEventRouter(
+        hubGateway as unknown as HubGateway,
+        visitorGateway as unknown as VisitorGateway,
+      ),
     );
   }
 
@@ -508,6 +721,11 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       countSendsByRef: jest.fn().mockResolvedValue(1),
     };
     doorOpenAuditor = { record: jest.fn() };
+    visitorGateway = {
+      sendVisitorResponse: jest
+        .fn<boolean, [unknown, string, unknown]>()
+        .mockReturnValue(true),
+    };
     hubGateway = {
       sendDoorOpen: jest.fn<number, [unknown, unknown]>().mockReturnValue(1),
       sendVisitorResponse: jest
@@ -525,6 +743,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       sendQRCodeSMS: jest.fn().mockResolvedValue(true),
     };
 
+    decisionBus = new ResidentDecisionBus();
     service = buildService();
   });
 
@@ -2644,6 +2863,703 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       visitsService.findAll.mockRejectedValueOnce(new Error('db caída'));
       await expect(service.getHouseContext('15')).resolves.toStrictEqual({
         expectedVisitorsCount: 0,
+      });
+    });
+  });
+
+  describe('voz Live del kiosko: sesión, cierre idempotente y decisión del residente', () => {
+    const ORIGIN = {
+      hubId: 'kiosk-1',
+      source: 'hub' as const,
+      organizationId: ORG,
+    };
+
+    it('startVoiceSession crea la sesión ACTIVE sin token efímero', async () => {
+      (sessionRepository as { create?: jest.Mock }).create = jest.fn(
+        (data: Partial<ConciergeSession>) => data,
+      );
+      const sessionId = await service.startVoiceSession('sock-1', ORIGIN);
+
+      expect(sessionId).toMatch(/^[0-9a-f]{32}$/);
+      expect(sessionRepository.save).toHaveBeenCalledTimes(1);
+      const [saved] = sessionRepository.save.mock.calls[0] as [
+        ConciergeSession,
+      ];
+      expect(saved).toMatchObject({
+        sessionId,
+        status: SessionStatus.ACTIVE,
+        visitorSocketId: 'sock-1',
+        hubId: 'kiosk-1',
+        organizationId: ORG,
+      });
+    });
+
+    it('endSessionIfActive cierra una sesión ACTIVE y no toca una ya cerrada', async () => {
+      useSession(makeSession({ residentResponse: 'approved' }));
+      await expect(
+        service.endSessionIfActive(SESSION_ID, SessionStatus.COMPLETED),
+      ).resolves.toBe(true);
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1', status: SessionStatus.ACTIVE },
+        expect.objectContaining({ status: SessionStatus.COMPLETED }),
+      );
+
+      sessionRepository.update.mockClear();
+      useSession(makeSession({ status: SessionStatus.COMPLETED }));
+      await expect(
+        service.endSessionIfActive(SESSION_ID, SessionStatus.TIMEOUT),
+      ).resolves.toBe(false);
+      expect(sessionRepository.update).not.toHaveBeenCalled();
+    });
+
+    it('endSessionIfActive actualiza con criterio status=ACTIVE (atómico)', async () => {
+      useSession(makeSession());
+      await service.endSessionIfActive(SESSION_ID, SessionStatus.COMPLETED);
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1', status: SessionStatus.ACTIVE },
+        expect.objectContaining({ status: SessionStatus.COMPLETED }),
+      );
+    });
+
+    it('dos cierres concurrentes con estados distintos: el segundo no pisa al primero ni repite efectos', async () => {
+      // Ambos leen ACTIVE; la BD solo deja ganar al primero (affected 1 / 0).
+      useSession(makeSession());
+      sessionRepository.update
+        .mockResolvedValueOnce({ affected: 1 })
+        .mockResolvedValueOnce({ affected: 0 });
+      const expireSpy = jest.spyOn(
+        service as unknown as {
+          applySessionEndedEffects: (s: ConciergeSession) => Promise<void>;
+        },
+        'applySessionEndedEffects',
+      );
+
+      const [first, second] = await Promise.all([
+        service.endSessionIfActive(SESSION_ID, SessionStatus.COMPLETED),
+        service.endSessionIfActive(SESSION_ID, SessionStatus.CANCELLED),
+      ]);
+
+      expect(first).toBe(true);
+      expect(second).toBe(false);
+      expect(expireSpy).toHaveBeenCalledTimes(1);
+      const finalStatuses = sessionRepository.update.mock.calls.map(
+        (call: unknown[]) => (call[1] as { status: SessionStatus }).status,
+      );
+      expect(finalStatuses).toEqual([
+        SessionStatus.COMPLETED,
+        SessionStatus.CANCELLED,
+      ]);
+    });
+
+    describe('decisiones del residente (bus)', () => {
+      beforeEach(() => {
+        useSession(makeSession());
+        visitsService.approve.mockResolvedValue(
+          makeVisit({ status: VisitStatus.PENDING }),
+        );
+        visitsService.checkIn.mockResolvedValue(
+          makeVisit({ status: VisitStatus.ACTIVE }),
+        );
+      });
+
+      it('aprobada con acceso efectivo -> admitted', async () => {
+        const listener = jest.fn();
+        decisionBus.subscribe(listener);
+        await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+        expect(listener).toHaveBeenCalledWith({
+          sessionId: SESSION_ID,
+          outcome: 'admitted',
+        });
+      });
+
+      it('aprobada sin apertura (ningún hub físico) -> approved-not-opened (fail-closed)', async () => {
+        hubGateway.sendDoorOpen.mockReturnValue(0);
+        const listener = jest.fn();
+        decisionBus.subscribe(listener);
+        await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+        expect(listener).toHaveBeenCalledWith({
+          sessionId: SESSION_ID,
+          outcome: 'approved-not-opened',
+        });
+      });
+
+      it('la decisión se publica con la respuesta YA persistida (consultar_estado_solicitud lee entryRegistered definitivo)', async () => {
+        hubGateway.sendDoorOpen.mockReturnValue(0);
+        let persistedAtPublish: unknown[] = [];
+        decisionBus.subscribe(() => {
+          persistedAtPublish = [...persistedResponses()];
+        });
+        await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+        expect(persistedAtPublish).toEqual(['approved']);
+      });
+
+      it('rechazada -> denied', async () => {
+        visitsService.deny.mockResolvedValue(
+          makeVisit({ status: VisitStatus.DENIED }),
+        );
+        const listener = jest.fn();
+        decisionBus.subscribe(listener);
+        await service.respondToVisitor(SESSION_ID, DENY, RESIDENT);
+        expect(listener).toHaveBeenCalledWith({
+          sessionId: SESSION_ID,
+          outcome: 'denied',
+        });
+      });
+
+      it('un listener que falla no rompe la respuesta; desuscribir lo saca', async () => {
+        const failing = jest.fn(() => {
+          throw new Error('boom');
+        });
+        const unsubscribe = decisionBus.subscribe(failing);
+        await expect(
+          service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT),
+        ).resolves.toMatchObject({ success: true });
+        expect(failing).toHaveBeenCalledTimes(1);
+
+        unsubscribe();
+        useSession(makeSession());
+        await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
+        expect(failing).toHaveBeenCalledTimes(1);
+      });
+
+      it('una autorización rechazada no publica ninguna decisión', async () => {
+        const listener = jest.fn();
+        decisionBus.subscribe(listener);
+        await expect(
+          service.respondToVisitor(SESSION_ID, APPROVE, human('intruso')),
+        ).rejects.toBeInstanceOf(ForbiddenException);
+        expect(listener).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  /**
+   * Kiosco virtual: llamadas desde el celular de un visitante
+   * (docs/modulos/kiosco-virtual.md). Dueño de la sesión = hub + visitorId,
+   * casa fijada por el backend, aviso al residente con el canal y respuesta
+   * solo al celular dueño (socket `/visitor`).
+   */
+  describe('kiosco virtual: llamadas desde el celular de un visitante', () => {
+    const VK = 'vk-condo-A';
+    const FAMILY = 'family-15';
+    const OTHER_FAMILY = 'family-20';
+    const SCOPE = { tenantId: ORG, isSuperAdmin: false };
+    let count: jest.Mock;
+
+    function virtualSession(
+      overrides: Partial<ConciergeSession> = {},
+    ): ConciergeSession {
+      return makeSession({
+        hubId: VK,
+        source: 'virtual-kiosk',
+        visitorId: 'visitor-A',
+        targetFamilyId: FAMILY,
+        residentsNotified: null,
+        createdVisit: null,
+        ...overrides,
+      });
+    }
+
+    function resident(id: string, familyId: string | null) {
+      return {
+        id,
+        name: `Residente ${id}`,
+        family: familyId ? { id: familyId, organizationId: ORG } : null,
+      };
+    }
+
+    /** `usersService.findOne` by id. */
+    function useResidents(
+      ...residents: Array<ReturnType<typeof resident>>
+    ): void {
+      usersService.findOne.mockImplementation((id: string) =>
+        Promise.resolve(residents.find((r) => r.id === id) ?? null),
+      );
+    }
+
+    function lastNotice(): {
+      title: string;
+      message: string;
+      data: Record<string, unknown>;
+    } {
+      const calls = notificationsService.notify.mock.calls as unknown[][];
+      return calls[calls.length - 1][0] as ReturnType<typeof lastNotice>;
+    }
+
+    beforeEach(() => {
+      count = jest.fn().mockResolvedValue(0);
+      (sessionRepository as unknown as { count: jest.Mock }).count = count;
+      visitsService.create.mockResolvedValue(makeVisit());
+    });
+
+    describe('sesión creada por un visitante', () => {
+      it('startVoiceSession guarda source, visitorId, casa fijada y su código', async () => {
+        (sessionRepository as unknown as { create: jest.Mock }).create =
+          jest.fn((row: Partial<ConciergeSession>) => row);
+
+        await service.startVoiceSession(undefined, {
+          hubId: VK,
+          source: 'virtual-kiosk',
+          organizationId: ORG,
+          visitorId: 'visitor-A',
+          targetFamilyId: FAMILY,
+          destinationHouse: 'A-15',
+        });
+
+        expect(sessionRepository.save).toHaveBeenCalledWith(
+          expect.objectContaining({
+            hubId: VK,
+            source: 'virtual-kiosk',
+            organizationId: ORG,
+            visitorId: 'visitor-A',
+            targetFamilyId: FAMILY,
+            destinationHouse: 'A-15',
+            visitorSocketId: null,
+          }),
+        );
+      });
+
+      it('la sesión de un kiosko fijo queda sin visitorId ni casa fijada (sin cambio)', async () => {
+        (sessionRepository as unknown as { create: jest.Mock }).create =
+          jest.fn((row: Partial<ConciergeSession>) => row);
+
+        await service.startVoiceSession('sock-1', {
+          hubId: 'kiosk-1',
+          source: 'hub',
+          organizationId: ORG,
+        });
+
+        const [saved] = sessionRepository.save.mock.calls[0] as [
+          Partial<ConciergeSession>,
+        ];
+        expect(saved).toMatchObject({
+          hubId: 'kiosk-1',
+          source: 'hub',
+          visitorId: null,
+          targetFamilyId: null,
+        });
+        expect(saved).not.toHaveProperty('destinationHouse');
+      });
+    });
+
+    describe('dueño de la sesión: mismo hub Y mismo visitorId', () => {
+      const owner = {
+        kind: 'device' as const,
+        hubId: VK,
+        organizationId: ORG,
+        visitorId: 'visitor-A',
+      };
+
+      it('el visitante dueño opera y consulta su sesión', async () => {
+        useSession(virtualSession());
+
+        await expect(
+          service.findSessionForDevice(SESSION_ID, owner),
+        ).resolves.toMatchObject({ sessionId: SESSION_ID });
+        await expect(
+          service.getSessionStatus(SESSION_ID, owner),
+        ).resolves.toMatchObject({ active: true });
+      });
+
+      it.each([
+        [
+          'otro visitante del MISMO condominio',
+          { ...owner, visitorId: 'visitor-B' },
+        ],
+        [
+          'el mismo hub sin sesión de visitante',
+          { kind: 'device' as const, hubId: VK, organizationId: ORG },
+        ],
+        [
+          'un kiosko fijo del mismo condominio',
+          { kind: 'device' as const, hubId: 'kiosk-1', organizationId: ORG },
+        ],
+        [
+          'el mismo visitorId desde el acceso virtual de OTRO condominio',
+          { ...owner, hubId: 'vk-condo-B', organizationId: 'condo-B' },
+        ],
+        [
+          'el visitante dueño tras mover el hub de condominio',
+          { ...owner, organizationId: 'condo-B' },
+        ],
+      ])('%s -> 403 en end y en status', async (_who, actor) => {
+        useSession(virtualSession());
+
+        await expect(
+          service.findSessionForDevice(SESSION_ID, actor),
+        ).rejects.toThrow(ForbiddenException);
+        await expect(
+          service.getSessionStatus(SESSION_ID, actor),
+        ).rejects.toThrow(ForbiddenException);
+        expect(sessionRepository.update).not.toHaveBeenCalled();
+      });
+
+      it('un visitante NO opera la sesión de un kiosko fijo, aunque presentara su hubId', async () => {
+        useSession(makeSession({ hubId: 'kiosk-1', source: 'hub' }));
+
+        await expect(
+          service.findSessionForDevice(SESSION_ID, {
+            kind: 'device',
+            hubId: 'kiosk-1',
+            organizationId: ORG,
+            visitorId: 'visitor-A',
+          }),
+        ).rejects.toThrow(ForbiddenException);
+      });
+
+      it('una sesión virtual sin visitorId (anonimizada) no es de ningún dispositivo', async () => {
+        useSession(virtualSession({ visitorId: null }));
+
+        await expect(
+          service.findSessionForDevice(SESSION_ID, {
+            kind: 'device',
+            hubId: VK,
+            organizationId: ORG,
+          }),
+        ).rejects.toThrow(ForbiddenException);
+      });
+
+      it('el residente notificado sigue pudiendo consultar el estado (camino humano sin cambio)', async () => {
+        useSession(
+          virtualSession({
+            residentsNotified: [{ id: 'resident-1', name: 'Ana' }],
+          }),
+        );
+
+        await expect(
+          service.getSessionStatus(SESSION_ID, RESIDENT),
+        ).resolves.toMatchObject({ active: true });
+      });
+    });
+
+    describe('conteos en la base (sobreviven reinicios)', () => {
+      it('tope diario: cuenta las sesiones virtual-kiosk del condominio desde el inicio del día', async () => {
+        const since = new Date('2026-12-15T03:00:00.000Z');
+        count.mockResolvedValue(42);
+
+        await expect(service.countVirtualCallsSince(ORG, since)).resolves.toBe(
+          42,
+        );
+        expect(count).toHaveBeenCalledWith({
+          where: {
+            organizationId: ORG,
+            source: 'virtual-kiosk',
+            createdAt: MoreThanOrEqual(since),
+          },
+        });
+      });
+
+      it('tope por casa: filtra por la familia fijada y puede excluir la sesión que pregunta', async () => {
+        const since = new Date('2026-12-15T12:00:00.000Z');
+
+        await service.countVirtualCallsToFamilySince(ORG, FAMILY, since);
+        await service.countVirtualCallsToFamilySince(
+          ORG,
+          FAMILY,
+          since,
+          SESSION_ID,
+        );
+
+        expect(count).toHaveBeenNthCalledWith(1, {
+          where: {
+            organizationId: ORG,
+            source: 'virtual-kiosk',
+            targetFamilyId: FAMILY,
+            createdAt: MoreThanOrEqual(since),
+          },
+        });
+        expect(count).toHaveBeenNthCalledWith(2, {
+          where: {
+            organizationId: ORG,
+            source: 'virtual-kiosk',
+            targetFamilyId: FAMILY,
+            createdAt: MoreThanOrEqual(since),
+            sessionId: Not(SESSION_ID),
+          },
+        });
+      });
+    });
+
+    describe('notificar_residente solo llega a la casa fijada', () => {
+      it('residentes de la casa fijada -> avisa y crea la solicitud', async () => {
+        useResidents(resident('r1', FAMILY), resident('r2', FAMILY));
+
+        const result = await service.notifyResident(
+          virtualSession(),
+          { residentes_ids: ['r1', 'r2'] },
+          SCOPE,
+        );
+
+        expect(result.notificado).toBe(true);
+        expect(visitsService.create).toHaveBeenCalledTimes(1);
+        // Already pinned at creation: no extra count, no re-pin.
+        expect(count).not.toHaveBeenCalled();
+      });
+
+      it('residentes de OTRA casa (el visitante convenció al agente) -> no avisa ni crea nada', async () => {
+        useResidents(resident('r9', OTHER_FAMILY));
+
+        const result = await service.notifyResident(
+          virtualSession(),
+          { residentes_ids: ['r9'] },
+          SCOPE,
+        );
+
+        expect(result).toEqual({
+          notificado: false,
+          mensaje: VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE,
+        });
+        expect(visitsService.create).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
+        expect(sessionRepository.update).not.toHaveBeenCalled();
+      });
+
+      it('residentes de dos casas a la vez, o sin familia -> no avisa', async () => {
+        useResidents(
+          resident('r1', FAMILY),
+          resident('r9', OTHER_FAMILY),
+          resident('r0', null),
+        );
+
+        for (const ids of [['r1', 'r9'], ['r0']]) {
+          const result = await service.notifyResident(
+            virtualSession(),
+            { residentes_ids: ids },
+            SCOPE,
+          );
+          expect(result.notificado).toBe(false);
+        }
+        expect(visitsService.create).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
+      });
+
+      it('casa ambigua al crear (sin fijar): se fija en el primer aviso si está bajo el tope', async () => {
+        useResidents(resident('r1', FAMILY));
+        count.mockResolvedValue(VIRTUAL_CALL_MAX_PER_HOUSE - 1);
+        const session = virtualSession({ targetFamilyId: null });
+
+        const result = await service.notifyResident(
+          session,
+          { residentes_ids: ['r1'] },
+          SCOPE,
+        );
+
+        expect(result.notificado).toBe(true);
+        expect(session.targetFamilyId).toBe(FAMILY);
+        expect(sessionRepository.update).toHaveBeenCalledWith(
+          { id: session.id },
+          { targetFamilyId: FAMILY },
+        );
+        const [{ where }] = count.mock.calls[0] as [
+          { where: Record<string, unknown> },
+        ];
+        expect(where).toMatchObject({
+          organizationId: ORG,
+          source: 'virtual-kiosk',
+          targetFamilyId: FAMILY,
+          sessionId: Not(SESSION_ID),
+        });
+      });
+
+      it(`casa ambigua al crear y ya con ${VIRTUAL_CALL_MAX_PER_HOUSE} llamadas en la ventana -> no avisa ni la fija`, async () => {
+        useResidents(resident('r1', FAMILY));
+        count.mockResolvedValue(VIRTUAL_CALL_MAX_PER_HOUSE);
+        const session = virtualSession({ targetFamilyId: null });
+
+        const result = await service.notifyResident(
+          session,
+          { residentes_ids: ['r1'] },
+          SCOPE,
+        );
+
+        expect(result).toEqual({
+          notificado: false,
+          mensaje: VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE,
+        });
+        expect(session.targetFamilyId).toBeNull();
+        expect(visitsService.create).not.toHaveBeenCalled();
+        expect(notificationsService.notify).not.toHaveBeenCalled();
+      });
+
+      it('una sesión de kiosko fijo no pasa por la regla (sin conteo ni casa fijada)', async () => {
+        useResidents(resident('r9', OTHER_FAMILY));
+
+        const result = await service.notifyResident(
+          makeSession({
+            hubId: 'kiosk-1',
+            source: 'hub',
+            residentsNotified: null,
+            createdVisit: null,
+          }),
+          { residentes_ids: ['r9'] },
+          SCOPE,
+        );
+
+        expect(result.notificado).toBe(true);
+        expect(count).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('aviso al residente: canal y advertencia de presencia', () => {
+      it('llamada virtual: título, texto y data.channel propios', async () => {
+        useResidents(resident('r1', FAMILY));
+        visitsService.create.mockResolvedValue(
+          makeVisit({ visitorName: 'Juan Pérez', requestedPlate: 'BBCD12' }),
+        );
+
+        await service.notifyResident(
+          virtualSession(),
+          { residentes_ids: ['r1'] },
+          SCOPE,
+        );
+
+        const notice = lastNotice();
+        expect(notice.title).toBe('Llamada desde el QR del acceso');
+        expect(notice.title).toBe(VIRTUAL_INTERCOM_CALL_TITLE);
+        expect(notice.message).toMatch(
+          /^Juan Pérez llama desde el QR del acceso \(patente .+\)\. Esto no confirma que la persona esté en la entrada\.$/,
+        );
+        expect(notice.message).toContain(VIRTUAL_INTERCOM_CALL_DISCLAIMER);
+        expect(notice.message).not.toContain('esperando en la entrada');
+        expect(notice.data).toMatchObject({
+          sessionId: SESSION_ID,
+          visitId: VISIT_ID,
+          channel: 'virtual-kiosk',
+        });
+      });
+
+      it('llamada del kiosko fijo o del citófono: el aviso de siempre, sin channel', async () => {
+        useResidents(resident('r1', FAMILY));
+
+        await service.notifyResident(
+          makeSession({
+            hubId: 'kiosk-1',
+            source: 'hub',
+            residentsNotified: null,
+            createdVisit: null,
+          }),
+          { residentes_ids: ['r1'] },
+          SCOPE,
+        );
+
+        const notice = lastNotice();
+        expect(notice.title).toBe('Visitante en portería');
+        expect(notice.message).toBe('Juan Pérez está esperando en la entrada.');
+        expect(notice.data).not.toHaveProperty('channel');
+      });
+
+      it('el reenvío de una llamada virtual conserva el canal', async () => {
+        notificationsService.countSendsByRef.mockResolvedValue(1);
+
+        const result = await service.resendNotification(
+          virtualSession({
+            residentsNotified: [{ id: 'resident-1', name: 'Ana' }],
+            createdVisit: makeVisit(),
+          }),
+        );
+
+        expect(result.reenviado).toBe(true);
+        expect(lastNotice().title).toBe(VIRTUAL_INTERCOM_CALL_TITLE);
+        expect(lastNotice().data).toMatchObject({ channel: 'virtual-kiosk' });
+      });
+
+      it('detalle de la solicitud: channel solo cuando la llamada vino del QR', async () => {
+        useSession(
+          virtualSession({
+            residentsNotified: [{ id: 'resident-1', name: 'Ana' }],
+            createdVisit: makeVisit({ createdAt: new Date() }),
+          }),
+        );
+        const virtualDetail = await service.getRequestDetail(
+          SESSION_ID,
+          RESIDENT,
+        );
+        useSession(
+          makeSession({ createdVisit: makeVisit({ createdAt: new Date() }) }),
+        );
+        const fixedDetail = await service.getRequestDetail(
+          SESSION_ID,
+          RESIDENT,
+        );
+
+        expect(virtualDetail.channel).toBe('virtual-kiosk');
+        expect(fixedDetail).not.toHaveProperty('channel');
+      });
+    });
+
+    describe('respuesta del residente: solo al celular dueño', () => {
+      const ownerTarget = {
+        kind: 'visitor',
+        hubId: VK,
+        visitorId: 'visitor-A',
+        organizationId: ORG,
+      };
+
+      function respondedSession(): ConciergeSession {
+        return virtualSession({
+          residentsNotified: [{ id: 'resident-1', name: 'Ana' }],
+          residentResponse: 'pending',
+          createdVisit: makeVisit(),
+        });
+      }
+
+      it('rechazada: visitor:response va a /visitor (hub + visitorId) y nunca a /hub', async () => {
+        useSession(respondedSession());
+        visitsService.deny.mockResolvedValue(
+          makeVisit({ status: VisitStatus.DENIED }),
+        );
+
+        await service.respondToVisitor(SESSION_ID, DENY, RESIDENT);
+
+        expect(visitorGateway.sendVisitorResponse).toHaveBeenCalledTimes(1);
+        expect(visitorGateway.sendVisitorResponse).toHaveBeenCalledWith(
+          ownerTarget,
+          SESSION_ID,
+          expect.objectContaining({ approved: false, entryRegistered: false }),
+        );
+        expect(hubGateway.sendVisitorResponse).not.toHaveBeenCalled();
+        expect(hubGateway.sendDoorOpen).not.toHaveBeenCalled();
+      });
+
+      it('aprobada: la apertura va a los hubs FÍSICOS del condominio y el "pase" solo al celular dueño', async () => {
+        useSession(respondedSession());
+        visitsService.approve.mockResolvedValue(
+          makeVisit({ status: VisitStatus.PENDING }),
+        );
+        visitsService.checkIn.mockResolvedValue(
+          makeVisit({ status: VisitStatus.ACTIVE }),
+        );
+
+        const result = await service.respondToVisitor(
+          SESSION_ID,
+          APPROVE,
+          RESIDENT,
+        );
+
+        expect(result.entryRegistered).toBe(true);
+        expect(doorOpenCalls()).toHaveLength(1);
+        expect(doorOpenCalls()[0][0]).toMatchObject({
+          hubId: VK,
+          organizationId: ORG,
+        });
+        expect(visitorGateway.sendVisitorResponse).toHaveBeenCalledWith(
+          ownerTarget,
+          SESSION_ID,
+          expect.objectContaining({ approved: true, entryRegistered: true }),
+        );
+        expect(hubGateway.sendVisitorResponse).not.toHaveBeenCalled();
+      });
+
+      it('la respuesta de una sesión de kiosko fijo sigue yendo a /hub y nunca a /visitor', async () => {
+        useSession(makeSession());
+        visitsService.deny.mockResolvedValue(
+          makeVisit({ status: VisitStatus.DENIED }),
+        );
+
+        await service.respondToVisitor(SESSION_ID, DENY, RESIDENT);
+
+        expect(visitorResponseCalls()).toHaveLength(1);
+        expect(visitorGateway.sendVisitorResponse).not.toHaveBeenCalled();
       });
     });
   });

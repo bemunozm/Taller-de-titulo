@@ -9,6 +9,7 @@ import { ConciergeDeviceController } from '../../digital-concierge/concierge-dev
 import { ConciergeResponseController } from '../../digital-concierge/concierge-response.controller';
 import { DigitalConciergeController } from '../../digital-concierge/digital-concierge.controller';
 import { KioskQrController } from '../../digital-concierge/kiosk-qr.controller';
+import { LiveVoiceController } from '../../digital-concierge/live-voice.controller';
 import { VirtualAccessController } from '../../digital-concierge/virtual-access/virtual-access.controller';
 import { VisitorSessionController } from '../../digital-concierge/virtual-access/visitor-session.controller';
 import { MediamtxAuthController } from '../../mediamtx/auth/mediamtx-auth.controller';
@@ -37,6 +38,11 @@ import {
   rateLimitTracker,
   VigiliaThrottlerGuard,
 } from './vigilia-throttler.guard';
+import {
+  VISITOR_RATE_LIMIT_KEY,
+  visitorRateLimitTracker,
+  VisitorThrottlerGuard,
+} from './visitor-rate-limit';
 
 // `AgentController` arrastra el AI SDK (ESM-only): no se usa acá, solo se
 // leen los metadatos de sus rutas.
@@ -399,6 +405,18 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'concierge-qr-redeem',
     ],
     [
+      'POST /concierge/voice/sessions',
+      LiveVoiceController,
+      'createSession',
+      'concierge-session-start',
+    ],
+    [
+      'POST /concierge/voice/sessions/:sessionId/end',
+      LiveVoiceController,
+      'endSession',
+      'concierge-session',
+    ],
+    [
       'POST /concierge/visitor/sessions',
       VisitorSessionController,
       'open',
@@ -454,11 +472,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     FaceGalleryController,
     FeedbackController,
     KioskQrController,
+    LiveVoiceController,
     VisitorSessionController,
     VirtualAccessController,
   ];
 
-  it('exactamente estas 68 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 70 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -477,7 +496,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(68);
+    expect(limited).toHaveLength(70);
   });
 
   it.each(ROUTES)(
@@ -512,6 +531,63 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     },
   );
 
+  describe('@VisitorRateLimit: límite propio de las sesiones de visitante', () => {
+    const handler = handlerOf(LiveVoiceController, 'createSession');
+
+    it('POST /concierge/voice/sessions: política concierge-visitor-voice-start (3 cada 10 min) con su código', () => {
+      expect(Reflect.getMetadata(VISITOR_RATE_LIMIT_KEY, handler)).toEqual({
+        policy: 'concierge-visitor-voice-start',
+        message:
+          'Demasiadas llamadas desde esta conexión. Intenta en unos minutos.',
+        code: 'too_many_calls',
+      });
+      expect(RATE_LIMIT_POLICIES['concierge-visitor-voice-start']).toEqual({
+        limit: 3,
+        ttl: 10 * 60_000,
+      });
+    });
+
+    it('corre después de la autenticación y antes del throttler regular, que sigue siendo el último guard', () => {
+      expect(methodGuards(handler)).toEqual([
+        VisitorThrottlerGuard,
+        VigiliaThrottlerGuard,
+      ]);
+    });
+
+    it('es la ÚNICA ruta con límite propio de visitante', () => {
+      const marked = CONTROLLERS.flatMap((controller) =>
+        Object.getOwnPropertyNames(controller.prototype)
+          .filter((method) => method !== 'constructor')
+          .filter(
+            (method) =>
+              Reflect.getMetadata(
+                VISITOR_RATE_LIMIT_KEY,
+                handlerOf(controller, method),
+              ) !== undefined,
+          )
+          .map((method) => `${controller.name}.${method}`),
+      );
+
+      expect(marked).toEqual(['LiveVoiceController.createSession']);
+    });
+
+    it('cuenta por IP: IPv4 tal cual, IPv4 mapeada igual, IPv6 por /64', () => {
+      expect(visitorRateLimitTracker({ ip: '203.0.113.7' })).toBe(
+        'ip:203.0.113.7',
+      );
+      expect(visitorRateLimitTracker({ ip: '::ffff:203.0.113.7' })).toBe(
+        'ip:203.0.113.7',
+      );
+      expect(visitorRateLimitTracker({ ip: '2001:db8:1:1::1' })).toBe(
+        visitorRateLimitTracker({ ip: '2001:db8:1:1:ffff::9' }),
+      );
+      expect(visitorRateLimitTracker({ ip: '2001:db8:1:1::1' })).not.toBe(
+        visitorRateLimitTracker({ ip: '2001:db8:1:2::1' }),
+      );
+      expect(visitorRateLimitTracker({})).toBe('ip:unknown');
+    });
+  });
+
   it('las políticas de la decisión D9', () => {
     const minute = 60_000;
     expect(RATE_LIMIT_POLICIES).toEqual({
@@ -522,6 +598,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'concierge-device': { limit: 10, ttl: minute },
       'concierge-qr-redeem': { limit: 10, ttl: minute },
       'concierge-visitor-session': { limit: 10, ttl: minute },
+      'concierge-visitor-voice-start': { limit: 3, ttl: 10 * minute },
       'concierge-virtual-access-manage': { limit: 20, ttl: minute },
       'concierge-session': { limit: 30, ttl: minute },
       'agent-chat': { limit: 20, ttl: minute },

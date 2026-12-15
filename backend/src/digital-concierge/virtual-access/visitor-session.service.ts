@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
+import { timingSafeEqual } from 'node:crypto';
 import { DataSource, Repository } from 'typeorm';
 import { Hub, HubType } from '../../hub/entities/hub.entity';
 import {
@@ -25,6 +26,12 @@ export interface VisitorSessionResponse {
   /** ISO 8601. */
   expiresAt: string;
   condominium: { name: string };
+  /**
+   * `true` when a still-valid `X-Visitor-Token` of this same access was
+   * presented and the new session keeps its `visitorId` (an ongoing call and
+   * the `/visitor` socket room stay reachable).
+   */
+  renewed: boolean;
 }
 
 /** `randomBytes(16)` en base64url (22 caracteres): el único formato de `publicAccessToken`. */
@@ -51,6 +58,7 @@ export class VisitorSessionService {
   async open(
     accessToken: string,
     clientIp: string | undefined,
+    currentToken?: string,
   ): Promise<VisitorSessionResponse> {
     if (this.failureLimiter.isBlocked(clientIp)) {
       throw new HttpException(
@@ -81,15 +89,61 @@ export class VisitorSessionService {
       throw new NotFoundException(VISITOR_ACCESS_UNAVAILABLE_MESSAGE);
     }
 
+    const visitorId = this.renewableVisitorId(
+      currentToken,
+      hub.hubId,
+      organizationId,
+      accessToken,
+    );
     const issued = this.tokens.issue({
       hubId: hub.hubId,
       organizationId,
       accessToken,
+      visitorId,
     });
     return {
       visitorToken: issued.token,
       expiresAt: issued.expiresAt.toISOString(),
       condominium: { name },
+      renewed: visitorId !== undefined,
     };
+  }
+
+  /**
+   * Renewal: the `visitorId` of the presented token, only if this server signed
+   * it, it has not expired, and it belongs to this same hub, condominium and
+   * CURRENT access token (fingerprint). Anything else silently opens a fresh
+   * session with a new id: the client never picks a `visitorId` in clear and
+   * the answer does not reveal why the token was not accepted.
+   */
+  private renewableVisitorId(
+    currentToken: string | undefined,
+    hubId: string,
+    organizationId: string,
+    accessToken: string,
+  ): string | undefined {
+    if (!currentToken) {
+      return undefined;
+    }
+    const claims = this.tokens.verify(currentToken);
+    if (
+      !claims ||
+      claims.hubId !== hubId ||
+      claims.organizationId !== organizationId
+    ) {
+      return undefined;
+    }
+    const expected = Buffer.from(
+      this.tokens.fingerprintOf(accessToken),
+      'utf8',
+    );
+    const presented = Buffer.from(claims.tokenFingerprint, 'utf8');
+    if (
+      expected.length !== presented.length ||
+      !timingSafeEqual(expected, presented)
+    ) {
+      return undefined;
+    }
+    return claims.visitorId;
   }
 }

@@ -32,7 +32,7 @@ export function isRetryableEndError(error: unknown): boolean {
 }
 
 /**
- * Cola best-effort de `POST /concierge/session/:id/end`. Si el cierre falla
+ * Cola best-effort de `POST /concierge/voice/sessions/:id/end`. Si el cierre falla
  * por la red (corte a mitad de llamada), la sesión del backend no debe quedar
  * ACTIVE para siempre: se reintenta al volver la conexión. Vive en memoria
  * (un reinicio de la página la pierde y el backend expira la sesión solo) y
@@ -48,17 +48,17 @@ export class KioskEndSessionQueue {
   }
 
   /**
-   * Cierra la sesión ya. Si falla por algo reintentable la deja en cola y NO
-   * lanza; cualquier otro error se propaga como antes.
+   * Cierra la sesión de voz ya (idempotente en el backend). Si falla por algo
+   * reintentable la deja en cola y NO lanza; cualquier otro error se propaga.
    */
-  async endOrQueue(sessionId: string, finalStatus: KioskFinalStatus): Promise<void> {
+  async endVoiceOrQueue(sessionId: string, reason: KioskFinalStatus = 'completed'): Promise<void> {
     try {
-      await ConciergeAPI.endSession(sessionId, finalStatus)
+      await ConciergeAPI.endVoiceSession(sessionId, reason)
     } catch (error) {
       if (!isRetryableEndError(error)) {
         throw error
       }
-      this.enqueue(sessionId, finalStatus)
+      this.enqueue(sessionId, reason)
     }
   }
 
@@ -91,7 +91,7 @@ export class KioskEndSessionQueue {
           continue
         }
         try {
-          await ConciergeAPI.endSession(item.sessionId, item.finalStatus)
+          await ConciergeAPI.endVoiceSession(item.sessionId, item.finalStatus)
         } catch (error) {
           const attempts = item.attempts + 1
           if (isRetryableEndError(error) && attempts < KIOSK_END_QUEUE_MAX_ATTEMPTS) {

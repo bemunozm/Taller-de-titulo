@@ -25,6 +25,11 @@ export interface RateLimitPolicy {
  *  - `concierge-visitor-session`: un celular abre su sesión de visitante con
  *    el token impreso en el afiche (`POST /concierge/visitor/sessions`, pública,
  *    por IP).
+ *  - `concierge-visitor-voice-start`: un celular inicia una llamada de voz por
+ *    la vía virtual (`POST /concierge/voice/sessions` con sesión de visitante):
+ *    3 cada 10 minutos por IP (/64 en IPv6). Cada llamada tiene costo en
+ *    OpenAI y hace sonar a un residente. Lo aplica `@VisitorRateLimit`, ADEMÁS
+ *    de `concierge-session-start` (que para el kiosko fijo cuenta por hub).
  *  - `concierge-virtual-access-manage`: el administrador consulta, activa,
  *    rota o desactiva el acceso virtual (por usuario).
  *  - `concierge-session`: `/end`, `agent-config`, `context/:houseNumber`.
@@ -199,6 +204,7 @@ export const RATE_LIMIT_POLICIES = {
   'concierge-device': { limit: 10, ttl: MINUTE_MS },
   'concierge-qr-redeem': { limit: 10, ttl: MINUTE_MS },
   'concierge-visitor-session': { limit: 10, ttl: MINUTE_MS },
+  'concierge-visitor-voice-start': { limit: 3, ttl: 10 * MINUTE_MS },
   'concierge-virtual-access-manage': { limit: 20, ttl: MINUTE_MS },
   'concierge-session': { limit: 30, ttl: MINUTE_MS },
   'agent-chat': { limit: 20, ttl: MINUTE_MS },

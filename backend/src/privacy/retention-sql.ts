@@ -93,7 +93,7 @@ export function orphanVisitorVehicleSql(alias: string): string {
 }
 
 /** SET que anonimiza una sesión del conserje (alias de la tabla: `t`). */
-export const ANONYMIZE_SESSION_SET_SQL = `"visitorName" = NULL, "visitorRut" = NULL, "visitorPhone" = NULL, "vehiclePlate" = NULL, "visitReason" = NULL, "residentsNotified" = ${ANONYMIZED_RESIDENTS_NOTIFIED_SQL}, "transcript" = '[]'::jsonb, "functionCalls" = '[]'::jsonb, "anonymizedAt" = COALESCE(t."anonymizedAt", now())`;
+export const ANONYMIZE_SESSION_SET_SQL = `"visitorName" = NULL, "visitorRut" = NULL, "visitorPhone" = NULL, "vehiclePlate" = NULL, "visitReason" = NULL, "visitorId" = NULL, "residentsNotified" = ${ANONYMIZED_RESIDENTS_NOTIFIED_SQL}, "transcript" = '[]'::jsonb, "functionCalls" = '[]'::jsonb, "anonymizedAt" = COALESCE(t."anonymizedAt", now())`;
 
 /**
  * Datos del invitado de una solicitud de invitación del hogar (alias de la

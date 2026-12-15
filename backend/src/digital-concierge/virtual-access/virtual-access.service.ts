@@ -11,6 +11,7 @@ import { errorMessage } from '../../common/utils/error-message.util';
 import { Hub, HubType } from '../../hub/entities/hub.entity';
 import { findCondominiumName } from './condominium-name';
 import { VirtualHubStateCache } from './virtual-hub-state-cache';
+import { VisitorGateway } from './visitor.gateway';
 
 /** Estado del acceso virtual de un condominio, tal como lo ve su administrador. */
 export interface VirtualAccessStatus {
@@ -51,7 +52,8 @@ function newAccessToken(): string {
  *    idempotente (si ya está activo, no cambia nada).
  *  - `rotate`: token nuevo; el afiche anterior y TODAS las sesiones de
  *    visitante vigentes dejan de servir al instante (la huella del token
- *    cambia y se invalida la caché del guard).
+ *    cambia y se invalida la caché del guard); además se cortan sus sockets
+ *    `/visitor` y sus llamadas de voz en curso.
  *  - `disable`: desactivación lógica (`active = false`); se borra el token para
  *    que reactivar no reviva el afiche ni las sesiones previas.
  *
@@ -67,6 +69,7 @@ export class VirtualAccessService {
     private readonly stateCache: VirtualHubStateCache,
     private readonly auditService: AuditService,
     @InjectDataSource() private readonly dataSource: DataSource,
+    private readonly visitorGateway: VisitorGateway,
   ) {}
 
   async getStatus(organizationId: string): Promise<VirtualAccessStatus> {
@@ -141,7 +144,7 @@ export class VirtualAccessService {
     hub.publicAccessToken = newAccessToken();
     hub.publicAccessTokenRotatedAt = new Date();
     const saved = await this.hubRepository.save(hub);
-    this.stateCache.invalidate(saved.hubId);
+    this.revokeSessions(saved.hubId, 'rotate');
     await this.audit(AuditAction.UPDATE, 'rotate', saved, actorUserId);
     return this.toStatus(organizationId, saved);
   }
@@ -157,9 +160,28 @@ export class VirtualAccessService {
     hub.active = false;
     hub.publicAccessToken = null;
     const saved = await this.hubRepository.save(hub);
-    this.stateCache.invalidate(saved.hubId);
+    this.revokeSessions(saved.hubId, 'disable');
     await this.audit(AuditAction.UPDATE, 'disable', saved, actorUserId);
     return this.toStatus(organizationId, saved);
+  }
+
+  /**
+   * The previous poster stops working NOW: the guard cache forgets the hub (so
+   * every HTTP request re-reads it), and the visitor sockets and voice calls of
+   * that hub are cut (`VisitorGateway.revokeHub` -> `LiveCallRegistry`).
+   */
+  private revokeSessions(
+    hubId: string,
+    operation: VirtualAccessOperation,
+  ): void {
+    this.stateCache.invalidate(hubId);
+    try {
+      this.visitorGateway.revokeHub(hubId, operation);
+    } catch (error) {
+      this.logger.error(
+        `No se pudieron cortar los sockets del acceso virtual ${hubId}: ${errorMessage(error)}`,
+      );
+    }
   }
 
   private findHub(organizationId: string): Promise<Hub | null> {

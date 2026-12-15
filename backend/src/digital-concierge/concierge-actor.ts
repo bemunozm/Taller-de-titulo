@@ -27,6 +27,12 @@ export interface DeviceConciergeActor {
   kind: 'device';
   hubId: string;
   organizationId: string | null;
+  /**
+   * Visitor session (virtual kiosk, `VisitorSessionGuard`): every phone shares
+   * the `hubId`, so the owner of a session is `hubId` + `visitorId`. Absent for
+   * a real device.
+   */
+  visitorId?: string;
 }
 
 export type ConciergeActor = HumanConciergeActor | DeviceConciergeActor;
@@ -34,11 +40,13 @@ export type ConciergeActor = HumanConciergeActor | DeviceConciergeActor;
 /** Actor dispositivo a partir de `request.hub` (`HubAuthGuard`). */
 export function toDeviceConciergeActor(
   hub: AuthenticatedHub,
+  visitor?: { visitorId: string },
 ): DeviceConciergeActor {
   return {
     kind: 'device',
     hubId: hub.hubId,
     organizationId: hub.organizationId,
+    ...(visitor ? { visitorId: visitor.visitorId } : {}),
   };
 }
 

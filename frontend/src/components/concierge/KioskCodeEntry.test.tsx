@@ -146,10 +146,13 @@ describe('KioskQrMode: el teclado', () => {
     expect(screen.getByRole('button', { name: 'Número 7' })).toHaveTextContent('7')
   })
 
-  it('las teclas son objetivos grandes de al menos 56px', async () => {
+  it('las teclas se reparten el alto disponible (cinco filas) y nunca bajan de 44px', async () => {
     await openTyped()
 
-    expect(key('K').className).toMatch(/\bh-14\b/)
+    // jsdom no mide: se verifican las clases que garantizan el piso de 44px (min-h-11) y el reparto del alto (h-full).
+    // Medido en navegador: 76px en 360×740 y 56px en 360×640 (el piso garantizado es 44px).
+    expect(key('K').className).toMatch(/\bh-full\b/)
+    expect(key('K').className).toMatch(/\bmin-h-11\b/)
   })
 })
 

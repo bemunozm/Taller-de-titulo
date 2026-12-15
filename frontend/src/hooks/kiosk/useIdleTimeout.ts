@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react'
 
 /** Gestos del visitante que cuentan como actividad (en captura: ningún `stopPropagation` los tapa). */
-const ACTIVITY_EVENTS = ['pointerdown', 'touchstart', 'click', 'keydown', 'scroll'] as const
+const ACTIVITY_EVENTS = ['pointerdown', 'touchstart', 'click', 'keydown', 'scroll', 'wheel'] as const
 
 interface UseIdleTimeoutOptions {
   /** Inactividad (ms) tras la cual se llama a `onIdle`. */

@@ -99,9 +99,17 @@ describe('VisitorSessionTokens', () => {
   it('firma inválida (un carácter cambiado) -> null', () => {
     const tokens = makeTokens();
     const { token } = issue(tokens);
-    const last = token.at(-1) === 'A' ? 'B' : 'A';
+    // First signature character: all of its 6 bits are significant (the last
+    // one carries padding bits, so swapping it can decode to the same bytes).
+    const at = token.lastIndexOf('.') + 1;
+    const swapped = token[at] === 'A' ? 'B' : 'A';
 
-    expect(tokens.verify(`${token.slice(0, -1)}${last}`, NOW)).toBeNull();
+    expect(
+      tokens.verify(
+        `${token.slice(0, at)}${swapped}${token.slice(at + 1)}`,
+        NOW,
+      ),
+    ).toBeNull();
   });
 
   it('payload manipulado (otro condominio / otro hub) con la firma original -> null', () => {
@@ -217,6 +225,52 @@ describe('VisitorSessionTokens', () => {
 
     expect(signature).not.toBe(rawKeySignature);
     expect(VISITOR_SESSION_KEY_LABEL).toBe('vigilia.visitor-session.v1');
+  });
+
+  describe('renovación: issue con el visitorId de un token ya verificado', () => {
+    const PARAMS = {
+      hubId: `vk-11111111-1111-4111-8111-111111111111`,
+      organizationId: '11111111-1111-4111-8111-111111111111',
+      accessToken: ACCESS_TOKEN,
+    };
+
+    it('conserva el visitorId y el token nuevo verifica con vencimiento renovado', () => {
+      const tokens = makeTokens();
+      const first = tokens.issue(PARAMS, NOW);
+
+      const renewed = tokens.issue(
+        { ...PARAMS, visitorId: first.visitorId },
+        NOW + 60_000,
+      );
+
+      expect(renewed.visitorId).toBe(first.visitorId);
+      expect(renewed.token).not.toBe(first.token);
+      expect(renewed.expiresAt.getTime()).toBeGreaterThan(
+        first.expiresAt.getTime(),
+      );
+      expect(tokens.verify(renewed.token, NOW + 60_000)?.visitorId).toBe(
+        first.visitorId,
+      );
+    });
+
+    it.each([
+      '',
+      'corto',
+      'a'.repeat(23),
+      'con espacios  aaaaaaaaaa',
+      '../../etc/passwd',
+    ])(
+      'un visitorId con formato inválido (%j) se descarta: genera uno aleatorio',
+      (visitorId) => {
+        const tokens = makeTokens();
+
+        const issued = tokens.issue({ ...PARAMS, visitorId }, NOW);
+
+        expect(issued.visitorId).not.toBe(visitorId);
+        expect(issued.visitorId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+        expect(tokens.verify(issued.token, NOW)).not.toBeNull();
+      },
+    );
   });
 
   it('sin BETTER_AUTH_SECRET falla al construir (no firma con una clave vacía)', () => {

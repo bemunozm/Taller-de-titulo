@@ -209,8 +209,14 @@ describe('HubAuthGuard — credencial de módulo de acceso (lista blanca)', () =
       expect(channelForHubType(HubType.WEB_KIOSK)).toBe('web-kiosk');
     });
 
-    it('el kiosco virtual obtiene "unknown" (sin tools del agente: fail-closed hasta la fase de voz)', () => {
-      expect(channelForHubType(HubType.VIRTUAL_KIOSK)).toBe('unknown');
+    it('el kiosco virtual obtiene su propio canal "virtual-kiosk" (mismas tools que el kiosko web, nunca abrir_acceso)', () => {
+      expect(channelForHubType(HubType.VIRTUAL_KIOSK)).toBe('virtual-kiosk');
+    });
+
+    it('un módulo de acceso sigue sin canal aunque su tipo fuera virtual-kiosk', () => {
+      expect(channelForHubType(HubType.VIRTUAL_KIOSK, 'vehicular')).toBe(
+        'unknown',
+      );
     });
   });
 });

@@ -244,7 +244,30 @@ describe('Acceso virtual (HTTP)', () => {
       expect(visitorSessions.open).toHaveBeenCalledWith(
         ACCESS_TOKEN,
         expect.any(String),
+        undefined,
       );
+    });
+
+    it('renovación: el header X-Visitor-Token llega al servicio (nunca un visitorId en el body)', async () => {
+      await request(app.getHttpServer())
+        .post(URL)
+        .set('X-Visitor-Token', 'vt1.actual.firma')
+        .send({ accessToken: ACCESS_TOKEN })
+        .expect(200);
+
+      expect(visitorSessions.open).toHaveBeenCalledWith(
+        ACCESS_TOKEN,
+        expect.any(String),
+        'vt1.actual.firma',
+      );
+
+      await request(app.getHttpServer())
+        .post(URL)
+        .send({
+          accessToken: ACCESS_TOKEN,
+          visitorId: 'AAAAAAAAAAAAAAAAAAAAAA',
+        })
+        .expect(400);
     });
 
     it('token desconocido: el 404 genérico del servicio llega tal cual', async () => {

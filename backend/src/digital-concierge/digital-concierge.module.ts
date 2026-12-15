@@ -4,6 +4,18 @@ import { DigitalConciergeController } from './digital-concierge.controller';
 import { ConciergeResponseController } from './concierge-response.controller';
 import { ConciergeDeviceController } from './concierge-device.controller';
 import { KioskQrController } from './kiosk-qr.controller';
+import { LiveVoiceController } from './live-voice.controller';
+import { LiveVoiceConfig } from './live-voice.config';
+import { LiveVoiceSessionService } from './services/live-voice-session.service';
+import { LiveSessionCloser } from './services/live-session-closer';
+import { LiveSidebandService } from './services/live-sideband.service';
+import { LiveCallRegistry } from './services/live-call.registry';
+import { VirtualCallAdmissionService } from './services/virtual-call-admission.service';
+import { ResidentDecisionBus } from './services/resident-decision.bus';
+import {
+  createWsSidebandConnection,
+  SIDEBAND_CONNECTION_FACTORY,
+} from './services/sideband-connection';
 import { DigitalConciergeService } from './services/digital-concierge.service';
 import { RealtimeVoiceTokenService } from './services/realtime-voice-token.service';
 import { KioskQrService } from './services/kiosk-qr.service';
@@ -46,7 +58,7 @@ import { VirtualAccessModule } from './virtual-access/virtual-access.module';
     HubModule, // Añadido HubModule — también provee HubAuthGuard
     AuditModule, // Canje de QR del kiosko: auditoría con actor de máquina
     AuthModule, // Fase 1, Bloque A1 — provee AuthGuard para ConciergeAuthGuard
-    VirtualAccessModule, // Kiosco virtual: VisitorSessionGuard + límites del canje
+    VirtualAccessModule, // Kiosco virtual: VisitorSessionGuard, límites, socket `/visitor` y router de eventos
     forwardRef(() => AgentModule),
   ],
   // Fase 4 · P4: `/respond` (solo humano, AuthGuard) y `/device` (solo
@@ -56,6 +68,7 @@ import { VirtualAccessModule } from './virtual-access/virtual-access.module';
     ConciergeResponseController,
     ConciergeDeviceController,
     KioskQrController, // canje de QR: kiosko (HubAuthGuard) o visitante (VisitorSessionGuard)
+    LiveVoiceController, // voz Live del kiosko (SDP + sideband)
   ],
   providers: [
     DigitalConciergeService,
@@ -65,6 +78,22 @@ import { VirtualAccessModule } from './virtual-access/virtual-access.module';
     SmsService,
     QRCodeService,
     ConciergeAuthGuard,
+    // Voz Live del kiosko (docs/modulos/kiosco-voz-gpt-live.md)
+    LiveVoiceConfig,
+    LiveVoiceSessionService,
+    LiveSidebandService,
+    LiveSessionCloser,
+    // Visitor calls (virtual kiosk): database caps, house pinning, audit and alerts.
+    VirtualCallAdmissionService,
+    // SINGLETONS (sin deps request-scoped): estado y suscripciones compartidos
+    // entre las instancias por-request de DigitalConciergeService y
+    // LiveSidebandService. Ver sus docstrings.
+    ResidentDecisionBus,
+    LiveCallRegistry,
+    {
+      provide: SIDEBAND_CONNECTION_FACTORY,
+      useValue: createWsSidebandConnection,
+    },
   ],
   exports: [DigitalConciergeService, RealtimeVoiceTokenService],
 })

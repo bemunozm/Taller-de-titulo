@@ -8,7 +8,11 @@ import {
 } from 'node:crypto';
 import { isValidHubId } from '../../hub/hub-credentials';
 
-/** Vigencia de una sesión de visitante (20 minutos, sin renovación). */
+/**
+ * Vigencia de una sesión de visitante (20 minutos). Se renueva abriendo otra
+ * sesión con el mismo QR; si además se presenta el token vigente, la nueva
+ * conserva el `visitorId` (ver `VisitorSessionService.open`).
+ */
 export const VISITOR_SESSION_TTL_MS = 20 * 60_000;
 
 /** Header HTTP con la sesión de visitante (no `Authorization`: no se mezcla con la sesión humana). */
@@ -111,10 +115,22 @@ export class VisitorSessionTokens {
   }
 
   issue(
-    params: { hubId: string; organizationId: string; accessToken: string },
+    params: {
+      hubId: string;
+      organizationId: string;
+      accessToken: string;
+      /**
+       * Renewal only: the `visitorId` of a token this server already verified.
+       * Never a value chosen by the client in clear.
+       */
+      visitorId?: string;
+    },
     now: number = Date.now(),
   ): IssuedVisitorSession {
-    const visitorId = randomBytes(16).toString('base64url');
+    const visitorId =
+      params.visitorId !== undefined && ID_16_BYTES.test(params.visitorId)
+        ? params.visitorId
+        : randomBytes(16).toString('base64url');
     const exp = Math.floor((now + VISITOR_SESSION_TTL_MS) / 1000);
     const claims: VisitorSessionClaims = {
       v: 1,

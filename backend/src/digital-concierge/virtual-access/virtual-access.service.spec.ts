@@ -8,6 +8,7 @@ import {
 import { Hub, HubType } from '../../hub/entities/hub.entity';
 import { VirtualAccessService } from './virtual-access.service';
 import { VirtualHubStateCache } from './virtual-hub-state-cache';
+import type { VisitorGateway } from './visitor.gateway';
 
 describe('VirtualAccessService', () => {
   const ORG = '11111111-1111-4111-8111-111111111111';
@@ -23,6 +24,7 @@ describe('VirtualAccessService', () => {
   let cache: VirtualHubStateCache;
   let invalidate: jest.SpyInstance;
   let audit: { log: jest.Mock };
+  let visitorGateway: { revokeHub: jest.Mock };
   let service: VirtualAccessService;
   let query: jest.Mock;
 
@@ -44,12 +46,61 @@ describe('VirtualAccessService', () => {
     cache = new VirtualHubStateCache();
     invalidate = jest.spyOn(cache, 'invalidate');
     audit = { log: jest.fn().mockResolvedValue({}) };
+    visitorGateway = { revokeHub: jest.fn().mockReturnValue(0) };
     service = new VirtualAccessService(
       repository as unknown as Repository<Hub>,
       cache,
       audit as unknown as AuditService,
       { query } as unknown as DataSource,
+      visitorGateway as unknown as VisitorGateway,
     );
+  });
+
+  describe('corte de sockets y llamadas de visitantes', () => {
+    it('rotar corta los sockets /visitor y las llamadas del hub (revokeHub)', async () => {
+      const enabled = await service.enable(ORG, 'admin-1');
+      visitorGateway.revokeHub.mockClear();
+
+      await service.rotate(ORG, 'admin-1');
+
+      expect(enabled.enabled).toBe(true);
+      expect(visitorGateway.revokeHub).toHaveBeenCalledTimes(1);
+      expect(visitorGateway.revokeHub).toHaveBeenCalledWith(
+        `vk-${ORG}`,
+        'rotate',
+      );
+    });
+
+    it('deshabilitar también los corta', async () => {
+      await service.enable(ORG, 'admin-1');
+      visitorGateway.revokeHub.mockClear();
+
+      await service.disable(ORG, 'admin-1');
+
+      expect(visitorGateway.revokeHub).toHaveBeenCalledWith(
+        `vk-${ORG}`,
+        'disable',
+      );
+    });
+
+    it('rotar o deshabilitar un acceso que no está activo no corta nada', async () => {
+      await service.rotate(ORG, 'admin-1');
+      await service.disable(ORG, 'admin-1');
+
+      expect(visitorGateway.revokeHub).not.toHaveBeenCalled();
+    });
+
+    it('si el corte de sockets falla, la rotación igual queda hecha y auditada', async () => {
+      await service.enable(ORG, 'admin-1');
+      visitorGateway.revokeHub.mockImplementation(() => {
+        throw new Error('gateway caído');
+      });
+
+      const rotated = await service.rotate(ORG, 'admin-1');
+
+      expect(rotated.enabled).toBe(true);
+      expect(invalidate).toHaveBeenCalled();
+    });
   });
 
   it('estado inicial: deshabilitado, sin token', async () => {

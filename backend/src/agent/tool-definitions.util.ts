@@ -54,3 +54,65 @@ export function buildRealtimeToolDefinitions(
     };
   });
 }
+
+/**
+ * Tool en el formato plano de Responses (delegación de la Live API,
+ * docs/modulos/kiosco-voz-gpt-live.md §2): igual que `RealtimeToolDefinition`
+ * más `strict`.
+ */
+export interface ResponsesToolDefinition extends RealtimeToolDefinition {
+  strict: boolean;
+}
+
+/**
+ * ¿El JSON Schema cumple el modo `strict` de OpenAI? Todas las propiedades
+ * obligatorias y `additionalProperties: false`, también en los objetos
+ * anidados. Con campos opcionales (p. ej. `guardar_datos_visitante`) OpenAI
+ * rechaza `strict: true`, así que esas tools van con `strict: false`.
+ */
+export function isStrictCompatibleSchema(schema: unknown): boolean {
+  if (typeof schema !== 'object' || schema === null) {
+    return true;
+  }
+  const node = schema as Record<string, unknown>;
+  if (node.type === 'object' || node.properties !== undefined) {
+    const properties = node.properties;
+    const keys =
+      typeof properties === 'object' && properties !== null
+        ? Object.keys(properties)
+        : [];
+    const required = Array.isArray(node.required)
+      ? (node.required as unknown[])
+      : [];
+    if (
+      node.additionalProperties !== false ||
+      !keys.every((key) => required.includes(key))
+    ) {
+      return false;
+    }
+    if (
+      keys.some(
+        (key) =>
+          !isStrictCompatibleSchema(
+            (properties as Record<string, unknown>)[key],
+          ),
+      )
+    ) {
+      return false;
+    }
+  }
+  if (node.type === 'array') {
+    return isStrictCompatibleSchema(node.items);
+  }
+  return true;
+}
+
+/** Definiciones de tools para la delegación Responses de la Live API. */
+export function buildResponsesToolDefinitions(
+  tools: ReadonlyArray<VigiliaTool<unknown, unknown>>,
+): ResponsesToolDefinition[] {
+  return buildRealtimeToolDefinitions(tools).map((definition) => ({
+    ...definition,
+    strict: isStrictCompatibleSchema(definition.parameters),
+  }));
+}

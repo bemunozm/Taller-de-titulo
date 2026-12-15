@@ -33,4 +33,10 @@ export class VisitorSessionResponseDto {
     example: { name: 'Condominio San Lorenzo' },
   })
   condominium: { name: string };
+
+  @ApiProperty({
+    description:
+      'true si se presentó la sesión vigente (X-Visitor-Token) y la nueva conserva su identificador',
+  })
+  renewed: boolean;
 }

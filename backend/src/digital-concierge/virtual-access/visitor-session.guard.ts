@@ -28,9 +28,18 @@ import {
 export const VISITOR_UNAUTHORIZED_MESSAGE =
   'La sesión del visitante no es válida o ya venció';
 
+/** Verified visitor session: what the HTTP guard and the `/visitor` socket handshake share. */
+export interface VisitorIdentity {
+  hubId: string;
+  organizationId: string;
+  visitorId: string;
+  /** Token expiry, epoch milliseconds. */
+  expiresAt: number;
+}
+
 /** Identidad de la sesión de visitante que el guard deja en `request.visitor`. */
 export interface AuthenticatedVisitor {
-  /** Identifica ESTE celular/sesión (aleatorio). Llave de "una llamada activa por celular" en la fase de voz. */
+  /** Identifica ESTE celular/sesión (aleatorio). Llave de "una llamada activa por celular" y, con el hub, del dueño de una llamada de voz. */
   visitorId: string;
 }
 
@@ -87,9 +96,38 @@ export class VisitorSessionGuard implements CanActivate {
       throw new UnauthorizedException(VISITOR_UNAUTHORIZED_MESSAGE);
     }
 
+    const identity = await this.authenticate(raw);
+    if (!identity) {
+      throw new UnauthorizedException(VISITOR_UNAUTHORIZED_MESSAGE);
+    }
+
+    this.assertRouteAllowed(context);
+
+    request.hub = {
+      hubId: identity.hubId,
+      type: HubType.VIRTUAL_KIOSK,
+      organizationId: identity.organizationId,
+    };
+    request.tenantContext = {
+      organizationId: identity.organizationId,
+      isSuperAdmin: false,
+    };
+    request.visitor = { visitorId: identity.visitorId };
+    return true;
+  }
+
+  /**
+   * Steps 1 and 2 above for a raw token: signature and expiry, then the hub is
+   * still active, still a `virtual-kiosk`, still in that organization and the
+   * fingerprint matches the CURRENT access token. The ONLY verification of a
+   * visitor session: the `/visitor` socket handshake calls this same method.
+   *
+   * @returns the identity, or `null` on any rejection (the reason is logged).
+   */
+  async authenticate(raw: string): Promise<VisitorIdentity | null> {
     const claims = this.tokens.verify(raw);
     if (!claims) {
-      throw new UnauthorizedException(VISITOR_UNAUTHORIZED_MESSAGE);
+      return null;
     }
 
     const state = await this.loadState(claims.hubId);
@@ -102,22 +140,14 @@ export class VisitorSessionGuard implements CanActivate {
       this.logger.warn(
         `Sesión de visitante rechazada (hubId=${claims.hubId}, motivo=${rejection})`,
       );
-      throw new UnauthorizedException(VISITOR_UNAUTHORIZED_MESSAGE);
+      return null;
     }
-
-    this.assertRouteAllowed(context);
-
-    request.hub = {
+    return {
       hubId: claims.hubId,
-      type: HubType.VIRTUAL_KIOSK,
       organizationId: claims.organizationId,
+      visitorId: claims.visitorId,
+      expiresAt: claims.exp * 1000,
     };
-    request.tenantContext = {
-      organizationId: claims.organizationId,
-      isSuperAdmin: false,
-    };
-    request.visitor = { visitorId: claims.visitorId };
-    return true;
   }
 
   private rejectionReason(

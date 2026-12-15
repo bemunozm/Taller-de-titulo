@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   Controller,
   ForbiddenException,
   Post,
@@ -22,6 +23,7 @@ import { ABRIR_ACCESO_TOOL_NAME } from '../agent/tools/abrir-acceso.tool';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { HouseNumberParamDto } from '../common/validation/house-number';
 import { DigitalConciergeService } from './services/digital-concierge.service';
+import { LiveSidebandService } from './services/live-sideband.service';
 import type { HouseContext } from './house-context';
 import {
   StartSessionDto,
@@ -32,6 +34,8 @@ import { EndSessionDto, EndSessionResponseDto } from './dto/end-session.dto';
 import type { AgentConfigResponseDto } from './dto/agent-config.dto';
 import { SessionStatusResponseDto } from './dto/session-status.dto';
 import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
+import { AllowVisitorSessions } from './virtual-access/allow-visitor-sessions.decorator';
+import type { AuthenticatedVisitor } from './virtual-access/visitor-session.guard';
 import { ExecuteToolPermissionGuard } from './guards/execute-tool-permission.guard';
 import { scrubPiiInText } from '../common/privacy/pii-mask';
 import { AuthenticatedHub } from '../hub/guards/hub-auth.guard';
@@ -43,7 +47,8 @@ import {
 } from './concierge-actor';
 
 /** `Request` de Express + los campos que los guards de transporte le agregan (mismo patrón que agent.controller.ts). */
-type ConciergeRequest = Request & AuthorizedContextRequest;
+type ConciergeRequest = Request &
+  AuthorizedContextRequest & { visitor?: AuthenticatedVisitor };
 
 /**
  * Fase 1, Bloque A1 (docs/modulos/agente-cerebro.md §7): TODAS las rutas de
@@ -73,7 +78,27 @@ export class DigitalConciergeController {
     private readonly toolDispatcher: ToolDispatcherService,
     private readonly toolRegistry: ToolRegistryService,
     private readonly authorizedContextFactory: AuthorizedContextFactory,
+    private readonly sideband: LiveSidebandService,
   ) {}
+
+  /**
+   * Las rutas legacy de voz Realtime (`session/start`, `agent-config`,
+   * `execute-tool`) son del citófono físico (vigilia-hub). El kiosko web usa
+   * `/concierge/voice/sessions` y nunca estas rutas: una credencial de kiosko
+   * robada no debe poder pedir un token efímero de OpenAI ni ejecutar tools.
+   * Solo restringe a dispositivos; el camino humano no cambia. El canal lo
+   * deriva el backend de la credencial autenticada.
+   */
+  private assertPhysicalHubIfDevice(req: ConciergeRequest): void {
+    if (
+      req.hub &&
+      this.authorizedContextFactory.fromRequest(req).channel !== 'physical-hub'
+    ) {
+      throw new ForbiddenException(
+        'Esta ruta es solo del citófono físico; el kiosko web usa /concierge/voice/sessions',
+      );
+    }
+  }
 
   /**
    * POST /concierge/session/start
@@ -103,6 +128,7 @@ export class DigitalConciergeController {
     }
     // El organizationId SIEMPRE viene de request.tenantContext, que el guard
     // del hub pobló con el condominio del dispositivo.
+    this.assertPhysicalHubIfDevice(req);
     const organizationId: string | null =
       req.tenantContext?.organizationId ?? null;
 
@@ -172,6 +198,7 @@ export class DigitalConciergeController {
     @Param() { houseNumber }: HouseNumberParamDto,
     @Req() req: ConciergeRequest,
   ): AgentConfigResponseDto {
+    this.assertPhysicalHubIfDevice(req);
     const ctx = this.authorizedContextFactory.fromRequest(req);
     const tools = this.toolRegistry.getAvailableFor(ctx);
 
@@ -216,6 +243,7 @@ export class DigitalConciergeController {
     @Body() dto: ExecuteToolDto,
     @Req() req: ConciergeRequest,
   ): Promise<ToolResultDto> {
+    this.assertPhysicalHubIfDevice(req);
     this.logger.debug(
       `Executing tool: ${dto.toolName} for session: ${sessionId}`,
     );
@@ -227,6 +255,17 @@ export class DigitalConciergeController {
       await this.conciergeService.findSessionForDevice(
         sessionId,
         toDeviceConciergeActor(req.hub),
+      );
+    }
+
+    // Una sesión con llamada Live activa ejecuta SUS tools en el backend por
+    // el sideband; permitir esta ruta en paralelo duplicaría efectos (notificar,
+    // finalizar). 409 (no 403): la credencial es válida, es el estado de la
+    // sesión el que lo impide. Va tras la verificación de dueño para no revelar
+    // el estado de sesiones ajenas.
+    if (this.sideband.hasCall(sessionId)) {
+      throw new ConflictException(
+        'La sesión tiene una llamada de voz activa: las herramientas las ejecuta el servidor',
       );
     }
 
@@ -285,6 +324,16 @@ export class DigitalConciergeController {
       await this.conciergeService.findSessionForTenant(sessionId, ctx);
     }
 
+    // Con llamada Live activa, el cierre lo hace el sideband (manda
+    // `session.close` a OpenAI y cierra la sesión al confirmarse).
+    if (this.sideband.hasCall(sessionId)) {
+      await this.sideband.end(sessionId, dto.finalStatus);
+      return await this.conciergeService.getEndSummary(
+        sessionId,
+        dto.finalStatus,
+      );
+    }
+
     return await this.conciergeService.endSession(sessionId, dto.finalStatus);
   }
 
@@ -304,15 +353,20 @@ export class DigitalConciergeController {
    *
    * `POST /concierge/session/:id/respond` ya no vive acá: es solo humano
    * (`ConciergeResponseController`, con `AuthGuard`).
+   *
+   * Virtual kiosk: a visitor's phone polls the status of ITS call (the only
+   * route of this controller open to visitor sessions). The owner is `hubId` +
+   * `visitorId`: another phone of the same condominium gets 403.
    */
   @Post('session/:sessionId/status')
+  @AllowVisitorSessions()
   @RateLimit('concierge-status')
   async getSessionStatus(
     @Param('sessionId') sessionId: string,
     @Req() req: ConciergeRequest,
   ): Promise<SessionStatusResponseDto> {
     const actor: ConciergeActor = req.hub
-      ? toDeviceConciergeActor(req.hub)
+      ? toDeviceConciergeActor(req.hub, req.visitor)
       : toHumanConciergeActor(this.authorizedContextFactory.fromRequest(req));
 
     return await this.conciergeService.getSessionStatus(sessionId, actor);

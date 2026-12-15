@@ -24,6 +24,7 @@ import {
   VisitorSessionService,
   type VisitorSessionResponse,
 } from './visitor-session.service';
+import { VISITOR_TOKEN_HEADER } from './visitor-session-tokens';
 
 /**
  * `POST /api/v1/concierge/visitor/sessions`: el celular de un visitante abre
@@ -44,7 +45,7 @@ export class VisitorSessionController {
   @ApiOperation({
     summary: 'Abrir la sesión de un visitante con el token del QR impreso',
     description:
-      'Devuelve una sesión firmada de 20 minutos (header X-Visitor-Token) y el nombre público del condominio. Token desconocido, deshabilitado o mal formado: mismo 404.',
+      'Devuelve una sesión firmada de 20 minutos (header X-Visitor-Token) y el nombre público del condominio. Token desconocido, deshabilitado o mal formado: mismo 404. Renovación: si además llega el header X-Visitor-Token con la sesión vigente de este mismo acceso, la nueva sesión conserva su identificador (renewed: true).',
   })
   @ApiOkResponse({ type: VisitorSessionResponseDto })
   @ApiNotFoundResponse({
@@ -57,9 +58,11 @@ export class VisitorSessionController {
     @Body() dto: CreateVisitorSessionDto,
     @Req() req: Request,
   ): Promise<VisitorSessionResponse> {
+    const current = req.headers[VISITOR_TOKEN_HEADER];
     return this.visitorSessions.open(
       dto.accessToken,
       req.ip ?? req.socket?.remoteAddress,
+      typeof current === 'string' ? current : undefined,
     );
   }
 }

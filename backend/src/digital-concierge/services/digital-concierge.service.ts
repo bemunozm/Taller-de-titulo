@@ -8,11 +8,18 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Equal, IsNull, Or, Repository } from 'typeorm';
+import { Equal, IsNull, MoreThanOrEqual, Not, Or, Repository } from 'typeorm';
 import {
   ConciergeSession,
+  type ConciergeSessionSource,
   SessionStatus,
+  VIRTUAL_KIOSK_SESSION_SOURCE,
 } from '../entities/concierge-session.entity';
+import { ConciergeEventRouter } from '../virtual-access/concierge-event-router';
+import {
+  VIRTUAL_CALL_HOUSE_WINDOW_MS,
+  VIRTUAL_CALL_MAX_PER_HOUSE,
+} from '../virtual-access/virtual-call-limits';
 import { RealtimeVoiceTokenService } from './realtime-voice-token.service';
 import { UsersService } from '../../users/users.service';
 import { FamiliesService } from '../../families/families.service';
@@ -33,6 +40,10 @@ import { VisitEntryAlreadyRegisteredException } from '../../visits/visit-entry-a
 import { randomBytes, randomUUID } from 'crypto';
 import { SmsService } from '../../common/services/sms.service';
 import { errorMessage } from '../../common/utils/error-message.util';
+import {
+  ResidentDecisionBus,
+  type ResidentDecision,
+} from './resident-decision.bus';
 import { QRCodeService } from '../../common/services/qrcode.service';
 import { HubGateway } from '../../hub/hub.gateway';
 import { DoorOpenAuditor } from '../../hub/door-open-auditor';
@@ -63,6 +74,10 @@ import {
   normalizeChileanPhone,
   normalizeChileanPlate,
 } from '../../common/utils/chilean-format.util';
+import {
+  describeUnderstoodRut,
+  normalizeSpokenRut,
+} from '../../common/utils/spoken-rut.util';
 import { isInTenantScope } from '../../common/tenant/tenant-context.util';
 import { findUnitIdentifierOfUsers } from '../../units/unit-identifier.lookup';
 
@@ -74,9 +89,24 @@ import { findUnitIdentifierOfUsers } from '../../units/unit-identifier.lookup';
  */
 export interface ConciergeSessionOrigin {
   hubId: string | null;
-  source: 'web' | 'hub';
+  source: ConciergeSessionSource;
   organizationId: string | null;
+  /** Virtual kiosk: visitor session (phone) that owns the session. */
+  visitorId?: string | null;
+  /** Virtual kiosk: family (house) the call is pinned to, when already resolved. */
+  targetFamilyId?: string | null;
+  /** Virtual kiosk: canonical code of that house (`Unit.identifier`). */
+  destinationHouse?: string | null;
 }
+
+/** Title of the resident notice when the call comes from the printed QR (virtual kiosk). */
+export const VIRTUAL_INTERCOM_CALL_TITLE = 'Llamada desde el QR del acceso';
+/** Appended to that notice: the printed QR does not prove presence. */
+export const VIRTUAL_INTERCOM_CALL_DISCLAIMER =
+  'Esto no confirma que la persona esté en la entrada.';
+/** Tool answer when a virtual call may not notify that house (pinned to another one, or over its cap). */
+export const VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE =
+  'No fue posible llamar a esa casa en este momento. Dile al visitante que pida ayuda en portería y finaliza la llamada.';
 
 /**
  * Datos parciales del visitante que `guardar_datos_visitante` (Fase 1,
@@ -179,6 +209,15 @@ export interface SessionStatusResult {
   entryRegistered: boolean | null;
 }
 
+/** Resultado de `getRequestState` (tool `consultar_estado_solicitud`). */
+export interface RequestStateResult {
+  estado: 'esperando' | 'aprobada' | 'rechazada' | 'sin_respuesta';
+  /** `true` solo con aprobación Y acceso efectivamente abierto; `null` si aún no se sabe. */
+  accesoAbierto: boolean | null;
+  /** `false` mientras no se haya notificado a ningún residente. */
+  solicitudEnviada: boolean;
+}
+
 /**
  * Lo que ve el residente (o quien gestiona la conserjería) al abrir el aviso
  * "Llaman del citófono": quién es el visitante y su patente. NUNCA lleva RUT
@@ -194,6 +233,11 @@ export interface ConciergeRequestDetail {
   plate: string | null;
   /** Unidad (casa) a la que se llamó; `null` si no se sabe. */
   unitIdentifier: string | null;
+  /**
+   * Only present when the call came from the printed QR (a visitor's phone):
+   * it does NOT prove that the person is at the entrance.
+   */
+  channel?: typeof VIRTUAL_KIOSK_SESSION_SOURCE;
   requestedAt: string;
   /** Cuándo vence la solicitud (el mismo instante que el aviso). */
   expiresAt: string;
@@ -283,6 +327,10 @@ export class DigitalConciergeService {
     private readonly smsService: SmsService,
     private readonly qrcodeService: QRCodeService,
     configService: ConfigService,
+    /** Singleton: el estado compartido entre requests vive acá, no en esta instancia. */
+    private readonly decisionBus: ResidentDecisionBus,
+    /** Singleton: delivers session events to their owner (device or visitor's phone). */
+    private readonly eventRouter: ConciergeEventRouter,
   ) {
     this.requestValidityMs =
       parseVisitConciergeValidityHours(
@@ -324,7 +372,32 @@ export class DigitalConciergeService {
     const { token, expiresAt } =
       await this.tokenService.generateEphemeralToken();
 
-    // Crear sesión en BD
+    const sessionId = await this.createSession(socketId, origin);
+
+    return {
+      sessionId,
+      ephemeralToken: token,
+      expiresAt,
+    };
+  }
+
+  /**
+   * Abre una sesión para la voz Live del kiosko (docs/modulos/kiosco-voz-gpt-live.md):
+   * igual que `startSession` pero sin token efímero — el navegador nunca
+   * recibe una credencial de OpenAI; el SDP lo media el backend.
+   */
+  async startVoiceSession(
+    socketId: string | undefined,
+    origin: ConciergeSessionOrigin,
+  ): Promise<string> {
+    return this.createSession(socketId, origin);
+  }
+
+  /** Crea y persiste la `ConciergeSession` ACTIVE; devuelve su `sessionId`. */
+  private async createSession(
+    socketId: string | undefined,
+    origin: ConciergeSessionOrigin,
+  ): Promise<string> {
     const sessionId = randomBytes(16).toString('hex');
     const session = this.sessionRepository.create({
       sessionId,
@@ -336,6 +409,11 @@ export class DigitalConciergeService {
       hubId: origin.hubId,
       source: origin.source,
       organizationId: origin.organizationId,
+      visitorId: origin.visitorId ?? null,
+      targetFamilyId: origin.targetFamilyId ?? null,
+      ...(origin.destinationHouse
+        ? { destinationHouse: origin.destinationHouse }
+        : {}),
     });
 
     await this.sessionRepository.save(session);
@@ -344,11 +422,83 @@ export class DigitalConciergeService {
       `Session created: ${sessionId} (source=${origin.source}, organizationId=${origin.organizationId ?? 'null'})`,
     );
 
+    return sessionId;
+  }
+
+  /**
+   * Cierra la sesión solo si sigue ACTIVE (idempotente). Lo usa el sideband de
+   * la voz Live al terminar la llamada: `finalizar_llamada` ya la pudo cerrar.
+   *
+   * @returns `true` si esta llamada la cerró.
+   */
+  async endSessionIfActive(
+    sessionId: string,
+    finalStatus: SessionStatus,
+  ): Promise<boolean> {
+    const session = await this.findSessionById(sessionId);
+    if (session.status !== SessionStatus.ACTIVE) {
+      return false;
+    }
+    const endTime = new Date();
+    // Atómico: solo gana quien encuentra la fila todavía ACTIVE. Dos cierres
+    // concurrentes (p. ej. `/end` humano y el cierre del sideband) no se pisan
+    // el estado final ni repiten los efectos posteriores.
+    const result = await this.sessionRepository.update(
+      { id: session.id, status: SessionStatus.ACTIVE },
+      { status: finalStatus, endTime },
+    );
+    if (result.affected !== 1) {
+      return false;
+    }
+    this.logger.log(`Ending session: ${sessionId}`);
+    session.status = finalStatus;
+    session.endTime = endTime;
+    await this.applySessionEndedEffects(session);
+    return true;
+  }
+
+  /**
+   * Resumen para la respuesta del `/end` legacy cuando el cierre lo hace el
+   * sideband de la voz Live (asíncrono): la sesión puede seguir ACTIVE un
+   * instante, así que se informa el estado final pedido.
+   */
+  async getEndSummary(
+    sessionId: string,
+    requested: SessionStatus = SessionStatus.COMPLETED,
+  ): Promise<{
+    sessionId: string;
+    status: SessionStatus;
+    duration: number;
+    visitCreated: boolean;
+  }> {
+    const session = await this.findSessionById(sessionId);
+    const end = session.endTime ?? new Date();
     return {
       sessionId,
-      ephemeralToken: token,
-      expiresAt,
+      status:
+        session.status === SessionStatus.ACTIVE ? requested : session.status,
+      duration: Math.floor(
+        (end.getTime() - session.startTime.getTime()) / 1000,
+      ),
+      visitCreated: !!session.createdVisit,
     };
+  }
+
+  /** Avisa a los suscriptores; un listener que falla no afecta la respuesta del residente. */
+  private publishResidentDecision(
+    session: ConciergeSession,
+    approved: boolean,
+    entryRegistered: boolean,
+  ): void {
+    const decision: ResidentDecision = {
+      sessionId: session.sessionId,
+      outcome: !approved
+        ? 'denied'
+        : entryRegistered
+          ? 'admitted'
+          : 'approved-not-opened',
+    };
+    this.decisionBus.publish(decision);
   }
 
   /**
@@ -372,6 +522,28 @@ export class DigitalConciergeService {
       { status: session.status, endTime: session.endTime },
     );
 
+    await this.applySessionEndedEffects(session);
+
+    const duration = Math.floor(
+      (session.endTime.getTime() - session.startTime.getTime()) / 1000,
+    );
+
+    return {
+      sessionId,
+      status: session.status,
+      duration,
+      visitCreated: !!session.createdVisit,
+    };
+  }
+
+  /**
+   * Efectos posteriores al cierre de una sesión (estado final ya persistido):
+   * expira la solicitud que sigue esperando y las notificaciones sin respuesta
+   * de los residentes.
+   */
+  private async applySessionEndedEffects(
+    session: ConciergeSession,
+  ): Promise<void> {
     // QA B4: la solicitud que sigue esperando al residente expira con la
     // sesión (antes quedaba AWAITING_APPROVAL hasta el TTL del cron).
     await this.expireAwaitingRequest(session, 'fin de la sesión');
@@ -390,17 +562,6 @@ export class DigitalConciergeService {
       // notificados. Best-effort: `resolveByRef` no lanza.
       await this.resolveRequestNotifications(session, 'cancelled');
     }
-
-    const duration = Math.floor(
-      (session.endTime.getTime() - session.startTime.getTime()) / 1000,
-    );
-
-    return {
-      sessionId,
-      status: session.status,
-      duration,
-      visitCreated: !!session.createdVisit,
-    };
   }
 
   /**
@@ -656,6 +817,10 @@ export class DigitalConciergeService {
 
     // 2. Todo lo demás va después de la apertura y no la puede impedir.
     await this.persistResidentResponse(session);
+    // La decisión se publica con la respuesta ya persistida: la voz consulta
+    // `consultar_estado_solicitud` apenas la recibe y debe leer `entryRegistered`
+    // definitivo (no un `null` transitorio). `persistResidentResponse` no lanza.
+    this.publishResidentDecision(session, approved, entryRegistered);
     const alert = this.entryAlert(entryOutcome, doorOrdered);
     if (alert) {
       await this.alertConserjes(session, visitId, alert);
@@ -772,6 +937,40 @@ export class DigitalConciergeService {
   }
 
   /**
+   * Estado de la solicitud de ESTA sesión para las tools de voz
+   * (`consultar_estado_solicitud`). La sesión ya viene resuelta y verificada
+   * contra el condominio (`findSessionForTenant`). Fail-closed:
+   * `accesoAbierto` solo es `true` con respuesta aprobada Y el ingreso
+   * efectivo persistido por `respondToVisitor`; `null` si todavía no se sabe
+   * (aprobada, pero el ingreso aún se procesa) y `false` si se rechazó.
+   * No lee ni devuelve datos personales.
+   */
+  getRequestState(session: ConciergeSession): RequestStateResult {
+    const solicitudEnviada = session.createdVisit != null;
+    const response = this.effectiveResidentResponse(session);
+    if (response === 'approved') {
+      return {
+        estado: 'aprobada',
+        accesoAbierto: session.entryRegistered ?? null,
+        solicitudEnviada,
+      };
+    }
+    if (response === 'denied') {
+      return { estado: 'rechazada', accesoAbierto: false, solicitudEnviada };
+    }
+    const visitStatus = session.createdVisit?.status;
+    const expired =
+      session.status === SessionStatus.TIMEOUT ||
+      visitStatus === VisitStatus.EXPIRED ||
+      visitStatus === VisitStatus.CANCELLED;
+    return {
+      estado: expired ? 'sin_respuesta' : 'esperando',
+      accesoAbierto: false,
+      solicitudEnviada,
+    };
+  }
+
+  /**
    * Detalle de la solicitud del citófono para el aviso `intercom.call`
    * (`GET /concierge/session/:id/request`): nombre del visitante, patente y
    * unidad. Autoriza igual que responder: residente notificado que sigue
@@ -813,6 +1012,9 @@ export class DigitalConciergeService {
       visitorName: request.visitorName || 'Visitante',
       plate: request.requestedPlate ?? null,
       unitIdentifier,
+      ...(session.source === VIRTUAL_KIOSK_SESSION_SOURCE
+        ? { channel: VIRTUAL_KIOSK_SESSION_SOURCE }
+        : {}),
       requestedAt: request.createdAt.toISOString(),
       expiresAt: expiresAt.toISOString(),
       serverNow: now.toISOString(),
@@ -857,11 +1059,115 @@ export class DigitalConciergeService {
     session: ConciergeSession,
     device: DeviceConciergeActor,
   ): boolean {
-    return (
-      session.hubId !== null &&
-      session.hubId === device.hubId &&
-      session.organizationId === device.organizationId
+    if (
+      session.hubId === null ||
+      session.hubId !== device.hubId ||
+      session.organizationId !== device.organizationId
+    ) {
+      return false;
+    }
+    // Virtual kiosk: every phone shares the `hubId`, so the owner is the
+    // visitor session. A visitor never operates a device session, a device
+    // never a visitor session, and a visitor never another visitor's.
+    const sessionVisitorId = session.visitorId ?? null;
+    const actorVisitorId = device.visitorId ?? null;
+    if (session.source === VIRTUAL_KIOSK_SESSION_SOURCE && !sessionVisitorId) {
+      return false;
+    }
+    return sessionVisitorId === actorVisitorId;
+  }
+
+  /**
+   * Calls a condominium received through the virtual kiosk since `since`
+   * (every session created, whatever its outcome). Counted in the database so
+   * the daily cap survives restarts.
+   */
+  async countVirtualCallsSince(
+    organizationId: string,
+    since: Date,
+  ): Promise<number> {
+    return this.sessionRepository.count({
+      where: {
+        organizationId,
+        source: VIRTUAL_KIOSK_SESSION_SOURCE,
+        createdAt: MoreThanOrEqual(since),
+      },
+    });
+  }
+
+  /**
+   * Virtual kiosk calls pinned to one house (family) since `since`, optionally
+   * leaving out one session (the call that is asking).
+   */
+  async countVirtualCallsToFamilySince(
+    organizationId: string,
+    familyId: string,
+    since: Date,
+    excludeSessionId?: string,
+  ): Promise<number> {
+    return this.sessionRepository.count({
+      where: {
+        organizationId,
+        source: VIRTUAL_KIOSK_SESSION_SOURCE,
+        targetFamilyId: familyId,
+        createdAt: MoreThanOrEqual(since),
+        ...(excludeSessionId ? { sessionId: Not(excludeSessionId) } : {}),
+      },
+    });
+  }
+
+  /**
+   * Virtual kiosk only: may this call notify these residents? They must all
+   * belong to ONE family, and it must be the house the call is pinned to. A
+   * call created for an ambiguous house number is pinned here, on its first
+   * notice, after checking the per-house cap. This is what keeps a caller from
+   * reaching another house by talking the agent into it, whatever the model
+   * does.
+   *
+   * @returns `true` if the notice must NOT go out.
+   */
+  private async isVirtualHouseBlocked(
+    session: ConciergeSession,
+    residents: readonly User[],
+    organizationId: string,
+  ): Promise<boolean> {
+    const familyIds = new Set(
+      residents.map((resident) => resident.family?.id ?? null),
     );
+    const [familyId] = [...familyIds];
+    if (familyIds.size !== 1 || !familyId) {
+      this.logger.warn(
+        `Sesión ${session.sessionId}: aviso por la vía virtual a residentes de más de una casa; no se envía`,
+      );
+      return true;
+    }
+    if (session.targetFamilyId) {
+      if (session.targetFamilyId !== familyId) {
+        this.logger.warn(
+          `Sesión ${session.sessionId}: aviso por la vía virtual a una casa distinta de la marcada; no se envía`,
+        );
+        return true;
+      }
+      return false;
+    }
+    const calls = await this.countVirtualCallsToFamilySince(
+      organizationId,
+      familyId,
+      new Date(Date.now() - VIRTUAL_CALL_HOUSE_WINDOW_MS),
+      session.sessionId,
+    );
+    if (calls >= VIRTUAL_CALL_MAX_PER_HOUSE) {
+      this.logger.warn(
+        `Sesión ${session.sessionId}: tope de llamadas a la casa por la vía virtual alcanzado; no se envía el aviso`,
+      );
+      return true;
+    }
+    session.targetFamilyId = familyId;
+    await this.sessionRepository.update(
+      { id: session.id },
+      { targetFamilyId: familyId },
+    );
+    return false;
   }
 
   /**
@@ -947,7 +1253,7 @@ export class DigitalConciergeService {
   ): void {
     let delivered = false;
     try {
-      delivered = this.hubGateway.sendVisitorResponse(session, {
+      delivered = this.eventRouter.sendVisitorResponse(session, {
         approved,
         entryRegistered,
         residentResponse: session.residentResponse,
@@ -1320,20 +1626,27 @@ export class DigitalConciergeService {
     }
 
     if (data.rut) {
-      if (looksLikeRut(data.rut)) {
-        if (isValidRut(data.rut)) {
-          session.visitorRut = formatRut(data.rut);
+      // El RUT llega tal como lo transcribió la voz ("... guion cero", "ka",
+      // cantidades en palabras): se lleva a CUERPO-DV antes de validar.
+      const rutInput = normalizeSpokenRut(data.rut);
+      if (looksLikeRut(rutInput)) {
+        if (isValidRut(rutInput)) {
+          session.visitorRut = formatRut(rutInput);
           patch.visitorRut = session.visitorRut;
         } else {
           campoInvalido = 'rut';
-          mensajeInvalido = `El RUT "${data.rut}" no tiene un dígito verificador válido.`;
+          mensajeInvalido = `El RUT que se entendió es ${describeUnderstoodRut(rutInput)} y su dígito verificador no coincide: seguramente se oyó mal un dígito. Léeselo al visitante tal cual y pídele que lo repita despacio, dígito por dígito.`;
         }
-      } else if (isValidPassport(data.rut)) {
-        session.visitorRut = data.rut.trim().toUpperCase();
+      } else if (isValidPassport(rutInput)) {
+        // Misma forma con la que se validó (`isValidPassport` quita los
+        // espacios): un pasaporte dictado "A B 1 2 3 ..." se guarda sin ellos
+        // y cabe siempre en la columna (varchar 32; un pasaporte válido tiene
+        // como máximo 12 caracteres).
+        session.visitorRut = rutInput.replace(/\s/g, '').toUpperCase();
         patch.visitorRut = session.visitorRut;
       } else {
         campoInvalido = 'rut';
-        mensajeInvalido = `"${data.rut}" no parece un RUT ni un pasaporte válido.`;
+        mensajeInvalido = `"${data.rut}" no parece un RUT ni un pasaporte válido. Pídele al visitante que repita su RUT despacio, dígito por dígito.`;
       }
     }
 
@@ -1487,6 +1800,21 @@ export class DigitalConciergeService {
         );
       }
 
+      // Virtual kiosk: only the house this call is pinned to (and under its cap).
+      if (
+        session.source === VIRTUAL_KIOSK_SESSION_SOURCE &&
+        (await this.isVirtualHouseBlocked(
+          session,
+          validResidents,
+          organizationId,
+        ))
+      ) {
+        return {
+          notificado: false,
+          mensaje: VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE,
+        };
+      }
+
       // Guardar residentes notificados en la sesión
       session.residentsNotified = validResidents.map((r) => ({
         id: r.id,
@@ -1561,6 +1889,7 @@ export class DigitalConciergeService {
         validResidents.map((resident) => resident.id),
         session.sessionId,
         visit,
+        session.source,
       );
 
       this.logger.log(
@@ -1625,20 +1954,28 @@ export class DigitalConciergeService {
     residentIds: readonly string[],
     sessionId: string,
     request: Visit,
+    source?: ConciergeSessionSource,
   ): Promise<number> {
     const visitorName = request.visitorName || 'Visitante';
     const plate = request.requestedPlate
       ? maskPlate(request.requestedPlate)
       : null;
+    // Printed QR (visitor's phone): the resident must know the call does not
+    // prove that the person is at the entrance.
+    const virtual = source === VIRTUAL_KIOSK_SESSION_SOURCE;
+    const plateNote = plate ? ` (patente ${plate})` : '';
     const created = await this.notificationsService.notify({
       eventKey: 'intercom.call',
       recipients: { organizationId, userIds: residentIds },
-      title: 'Visitante en portería',
-      message: `${visitorName} está esperando en la entrada${plate ? ` (patente ${plate})` : ''}.`,
+      title: virtual ? VIRTUAL_INTERCOM_CALL_TITLE : 'Visitante en portería',
+      message: virtual
+        ? `${visitorName} llama desde el QR del acceso${plateNote}. ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}`
+        : `${visitorName} está esperando en la entrada${plateNote}.`,
       data: {
         sessionId,
         visitId: request.id,
         visitor: { name: visitorName, ...(plate ? { plate } : {}) },
+        ...(virtual ? { channel: VIRTUAL_KIOSK_SESSION_SOURCE } : {}),
       },
       routeParams: { sessionId },
       response: {
@@ -1707,6 +2044,7 @@ export class DigitalConciergeService {
         session.residentsNotified.map((resident) => resident.id),
         session.sessionId,
         request,
+        session.source,
       );
       if (created === 0) {
         return { reenviado: false, mensaje: RESEND_COOLDOWN_MESSAGE };

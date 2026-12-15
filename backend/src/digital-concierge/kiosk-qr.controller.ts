@@ -40,8 +40,7 @@ type KioskRequest = Request & {
  *  - kiosko web: credencial de dispositivo (`X-Hub-Id` + `X-Hub-Secret`,
  *    `HubAuthGuard`), solo un hub `web-kiosk` con condominio;
  *  - visitante: sesión de visitante (`X-Visitor-Token`, `VisitorSessionGuard`),
- *    hub `virtual-kiosk`. Esta es la ÚNICA ruta marcada con
- *    `@AllowVisitorSessions()` en esta fase.
+ *    hub `virtual-kiosk` (ruta marcada con `@AllowVisitorSessions()`).
  * Un hub físico o una sesión humana no pueden canjear (401/403). Abre el
  * acceso de forma determinista, sin el agente.
  */

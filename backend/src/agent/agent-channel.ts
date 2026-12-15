@@ -5,6 +5,8 @@ import { type HubAccessType, isDoorAccessType } from '../hub/hub-access-type';
  * Canales por los que llega un turno del agente-cerebro (Fase 4 · P4.B, D6/D8):
  *  - `physical-hub`: citófono físico (Raspberry Pi con relés del portón).
  *  - `web-kiosk`: tótem web del condominio (navegador público, sin relés).
+ *  - `virtual-kiosk`: a visitor's phone with a visitor session (printed QR).
+ *    Same tools as `web-kiosk`: it never opens an access.
  *  - `human`: usuario con sesión de better-auth (conserje, admin).
  *  - `unknown`: request sin identidad reconocible. Nunca ejecuta tools.
  *
@@ -14,6 +16,7 @@ import { type HubAccessType, isDoorAccessType } from '../hub/hub-access-type';
 export const AGENT_CHANNELS = [
   'physical-hub',
   'web-kiosk',
+  'virtual-kiosk',
   'human',
   'unknown',
 ] as const;
@@ -48,6 +51,10 @@ export function channelForHubType(
       return 'physical-hub';
     case HubType.WEB_KIOSK:
       return 'web-kiosk';
+    // Only `VisitorSessionGuard` produces this hub type (a virtual kiosk has
+    // no device credential: `HubAuthGuard` rejects it).
+    case HubType.VIRTUAL_KIOSK:
+      return 'virtual-kiosk';
     default:
       return 'unknown';
   }
