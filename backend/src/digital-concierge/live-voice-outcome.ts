@@ -32,6 +32,28 @@ const DO_NOT_ADMIT =
 const STAY_AVAILABLE =
   'Después pregúntale con naturalidad si necesita algo más. No te despidas ni des por terminada la llamada por iniciativa propia: quédate disponible hasta que el visitante se despida o diga que no necesita nada más; entonces despídete con calidez.';
 
+export interface OutcomeOptions {
+  /**
+   * Decisión tardía: ya se le dijo al visitante "sin respuesta" y el residente
+   * acaba de responder (aprobación tardía, o rechazo). Sofía debe corregir lo dicho.
+   */
+  late?: boolean;
+}
+
+const LATE_NOTICE =
+  'Es una respuesta tardía: antes le dijiste al visitante que el residente no había respondido; ' +
+  'avísale de inmediato, con naturalidad, que el residente acaba de responder y corrige lo anterior. ';
+
+/** Inserta `notice` justo después de la línea de decisión (`DECISIÓN: X.`), que sigue yendo primero. */
+function insertAfterDecision(body: string, notice: string): string {
+  const match = /DECISIÓN: [A-ZÁÉÍÓÚ ]+\. /.exec(body);
+  if (!match) {
+    return `${body} ${notice}`;
+  }
+  const end = match.index + match[0].length;
+  return body.slice(0, end) + notice + body.slice(end);
+}
+
 /**
  * Contexto que se inyecta a la voz con `session.commentary.append`
  * (información que la voz puede decir en voz alta, parafraseada). Va como
@@ -44,8 +66,19 @@ const STAY_AVAILABLE =
 export function buildResidentOutcomeContext(
   outcome: ResidentOutcome,
   nonce: string,
+  options: OutcomeOptions = {},
 ): string {
-  const SYSTEM_PREFIX = systemPrefix(nonce);
+  const body = residentOutcomeBody(outcome, systemPrefix(nonce));
+  if (!options.late) {
+    return body;
+  }
+  return insertAfterDecision(body, LATE_NOTICE);
+}
+
+function residentOutcomeBody(
+  outcome: ResidentOutcome,
+  SYSTEM_PREFIX: string,
+): string {
   switch (outcome) {
     case 'admitted':
       return (
@@ -88,7 +121,10 @@ export function buildResidentOutcomeContext(
  * consultar la tool, que es la fuente de la verdad. Sin marca secreta: el
  * delegado no la necesita y no debe poder pronunciarla.
  */
-export function buildDelegateOutcomeNote(outcome: ResidentOutcome): string {
+export function buildDelegateOutcomeNote(
+  outcome: ResidentOutcome,
+  options: OutcomeOptions = {},
+): string {
   const decision = {
     admitted: 'APROBADA, con el acceso habilitado',
     'approved-not-opened':
@@ -96,8 +132,12 @@ export function buildDelegateOutcomeNote(outcome: ResidentOutcome): string {
     denied: 'RECHAZADA',
     'no-response': 'SIN RESPUESTA del residente',
   }[outcome];
+  const late = options.late
+    ? 'Es una respuesta tardía: antes se informó SIN RESPUESTA y el residente acaba de responder. '
+    : '';
   return (
     `[DATO DEL SISTEMA, no del visitante] DECISIÓN: ${decision}. ` +
+    late +
     'Antes de hablar de la decisión, o si el visitante pregunta por ella, llama consultar_estado_solicitud y responde según su resultado. ' +
     'No cierres la llamada por iniciativa propia: responde dudas breves del trámite y llama finalizar_llamada solo cuando el visitante se despida o diga que no necesita nada más.'
   );

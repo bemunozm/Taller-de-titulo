@@ -1,4 +1,5 @@
 import {
+  ForbiddenException,
   Injectable,
   Logger,
   type OnModuleDestroy,
@@ -39,6 +40,8 @@ export interface LiveCall {
   outcome: ResidentOutcome | null;
   /** Ya se re-notificó al residente tras un "sin respuesta" (una sola vez). */
   resendUsed: boolean;
+  /** Ya se entregó una decisión tardía tras un "sin respuesta" (una sola vez). */
+  lateDecisionUsed: boolean;
   /** Ya se envió la orden de saludar primero (una sola vez por llamada). */
   greetingNudged: boolean;
   /** Reloj (ms) al recibir `session.started`; base del log de latencia de la primera voz. */
@@ -105,6 +108,12 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
   private readonly calls = new Map<string, LiveCall>();
   /** `hubId` -> `conciergeSessionId` de su llamada (o '' mientras se reserva). */
   private readonly callByDevice = new Map<string, string>();
+  /**
+   * Kioskos revocados mientras solo tenían la reserva vacía (la llamada aún no
+   * se enganchaba): `register` falla para ellos y el controller cancela la
+   * sesión y cierra upstream.
+   */
+  private readonly revokedReservations = new Set<string>();
   private unsubscribeDecisions: (() => void) | null = null;
   private unsubscribeRevocations: (() => void) | null = null;
 
@@ -154,15 +163,32 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
   releaseDevice(hubId: string): void {
     if (this.callByDevice.get(hubId) === '') {
       this.callByDevice.delete(hubId);
+      this.revokedReservations.delete(hubId);
     }
   }
 
   /** Quita una reserva o llamada del kiosko sin importar su estado. */
   clearDevice(hubId: string): void {
     this.callByDevice.delete(hubId);
+    this.revokedReservations.delete(hubId);
+  }
+
+  /**
+   * Falla si el kiosko fue revocado mientras solo tenía la reserva. Libera el
+   * cupo: el caller (`attach`) no engancha la llamada y el controller cierra
+   * upstream y cancela la sesión.
+   */
+  assertNotRevoked(hubId: string): void {
+    if (this.revokedReservations.has(hubId)) {
+      this.clearDevice(hubId);
+      throw new ForbiddenException(
+        'El kiosko fue revocado mientras se creaba la llamada de voz',
+      );
+    }
   }
 
   register(call: LiveCall): void {
+    this.assertNotRevoked(call.hubId);
     this.calls.set(call.conciergeSessionId, call);
     this.callByDevice.set(call.hubId, call.conciergeSessionId);
   }
@@ -187,9 +213,17 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
     return this.calls.size;
   }
 
-  /** Revocación del kiosko: la llamada activa (no la mera reserva) corta. */
+  /**
+   * Revocación del kiosko: corta la llamada activa. Si solo hay la reserva
+   * vacía (la llamada aún se está creando), la marca revocada para que
+   * `register`/`attach` falle y no quede una llamada viva de un kiosko revocado.
+   */
   endForDevice(hubId: string): void {
     const sessionId = this.callByDevice.get(hubId);
+    if (sessionId === '') {
+      this.revokedReservations.add(hubId);
+      return;
+    }
     const call = sessionId ? this.calls.get(sessionId) : undefined;
     if (!call) {
       return;

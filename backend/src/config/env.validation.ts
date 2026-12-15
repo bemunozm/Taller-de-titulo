@@ -656,6 +656,50 @@ function parseLiveIdentifier(
 export function parseOpenAiLiveConfig(
   env: Readonly<Record<string, string | undefined>>,
 ): OpenAiLiveConfig {
+  const config = parseOpenAiLiveFields(env);
+  const issue = openAiLiveCrossIssue(config);
+  if (issue) {
+    throw new Error(issue.message);
+  }
+  return config;
+}
+
+/**
+ * Reglas que cruzan variables OPENAI_LIVE_* (config ya parseada). Devuelve la
+ * primera regla rota (variable y mensaje que nombra ambas variables), o `null`.
+ *  - CONNECT_DEADLINE_SECONDS < MAX_CALL_SECONDS: si el plazo de conexión
+ *    alcanzara al tope de la llamada, el tope vencería antes de saber si el
+ *    navegador conectó.
+ *  - POST_OUTCOME_IDLE_SECONDS <= POST_OUTCOME_MAX_SECONDS: el silencio que
+ *    cierra la llamada no puede ser más largo que su tope duro.
+ */
+export function openAiLiveCrossIssue(
+  config: Pick<
+    OpenAiLiveConfig,
+    | 'connectDeadlineSeconds'
+    | 'maxCallSeconds'
+    | 'postOutcomeIdleSeconds'
+    | 'postOutcomeMaxSeconds'
+  >,
+): { variable: string; message: string } | null {
+  if (config.connectDeadlineSeconds >= config.maxCallSeconds) {
+    return {
+      variable: 'OPENAI_LIVE_CONNECT_DEADLINE_SECONDS',
+      message: `OPENAI_LIVE_CONNECT_DEADLINE_SECONDS (${config.connectDeadlineSeconds}) debe ser menor que OPENAI_LIVE_MAX_CALL_SECONDS (${config.maxCallSeconds})`,
+    };
+  }
+  if (config.postOutcomeIdleSeconds > config.postOutcomeMaxSeconds) {
+    return {
+      variable: 'OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS',
+      message: `OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS (${config.postOutcomeIdleSeconds}) no puede superar OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS (${config.postOutcomeMaxSeconds})`,
+    };
+  }
+  return null;
+}
+
+function parseOpenAiLiveFields(
+  env: Readonly<Record<string, string | undefined>>,
+): OpenAiLiveConfig {
   return {
     model: parseLiveIdentifier(
       'OPENAI_LIVE_MODEL',
@@ -1003,6 +1047,21 @@ export const envSchema = envFieldsSchema.superRefine((env, ctx) => {
       message:
         'es obligatoria cuando MEDIAMTX_URL está definida o CAMERAS_REGISTER_IN_MEDIAMTX=true (genera una con `openssl rand -base64 32`)',
     });
+  }
+  // Voz Live: reglas que cruzan variables (los campos inválidos ya se
+  // reportan arriba; aquí solo si todos parsean).
+  try {
+    const live = parseOpenAiLiveFields(env);
+    const issue = openAiLiveCrossIssue(live);
+    if (issue) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [issue.variable],
+        message: issue.message,
+      });
+    }
+  } catch {
+    // campo inválido: ya lo informa su propio esquema
   }
   // OTA firmado: en producción, con binarios publicados la verificación de la
   // firma en el backend es obligatoria (fuera de producción solo hay warning).

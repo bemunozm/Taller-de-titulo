@@ -40,7 +40,6 @@ import { errorMessage } from '../../common/utils/error-message.util';
 import {
   ResidentDecisionBus,
   type ResidentDecision,
-  type ResidentDecisionListener,
 } from './resident-decision.bus';
 import { QRCodeService } from '../../common/services/qrcode.service';
 import { HubGateway } from '../../hub/hub.gateway';
@@ -81,11 +80,6 @@ import { isInTenantScope } from '../../common/tenant/tenant-context.util';
  * servicio no conoce headers ni request, solo recibe el resultado ya
  * resuelto (hub autenticado, o sesión humana vía tenantContext).
  */
-export type {
-  ResidentDecision,
-  ResidentDecisionListener,
-} from './resident-decision.bus';
-
 export interface ConciergeSessionOrigin {
   hubId: string | null;
   source: 'web' | 'hub';
@@ -382,7 +376,21 @@ export class DigitalConciergeService {
     if (session.status !== SessionStatus.ACTIVE) {
       return false;
     }
-    await this.endSession(sessionId, finalStatus);
+    const endTime = new Date();
+    // Atómico: solo gana quien encuentra la fila todavía ACTIVE. Dos cierres
+    // concurrentes (p. ej. `/end` humano y el cierre del sideband) no se pisan
+    // el estado final ni repiten los efectos posteriores.
+    const result = await this.sessionRepository.update(
+      { id: session.id, status: SessionStatus.ACTIVE },
+      { status: finalStatus, endTime },
+    );
+    if (result.affected !== 1) {
+      return false;
+    }
+    this.logger.log(`Ending session: ${sessionId}`);
+    session.status = finalStatus;
+    session.endTime = endTime;
+    await this.applySessionEndedEffects(session);
     return true;
   }
 
@@ -411,16 +419,6 @@ export class DigitalConciergeService {
       ),
       visitCreated: !!session.createdVisit,
     };
-  }
-
-  /**
-   * Suscribe a las decisiones del residente (`respondToVisitor`). Lo usa el
-   * sideband de la voz Live para decirle al visitante el resultado. Sin
-   * dependencia inversa: este servicio no conoce a quien escucha. Devuelve la
-   * función para desuscribirse.
-   */
-  onResidentDecision(listener: ResidentDecisionListener): () => void {
-    return this.decisionBus.subscribe(listener);
   }
 
   /** Avisa a los suscriptores; un listener que falla no afecta la respuesta del residente. */
@@ -461,6 +459,29 @@ export class DigitalConciergeService {
       { status: session.status, endTime: session.endTime },
     );
 
+    await this.applySessionEndedEffects(session);
+
+    const duration = Math.floor(
+      (session.endTime.getTime() - session.startTime.getTime()) / 1000,
+    );
+
+    return {
+      sessionId,
+      status: session.status,
+      duration,
+      visitCreated: !!session.createdVisit,
+    };
+  }
+
+  /**
+   * Efectos posteriores al cierre de una sesión (estado final ya persistido):
+   * expira la solicitud que sigue esperando y las notificaciones sin respuesta
+   * de los residentes.
+   */
+  private async applySessionEndedEffects(
+    session: ConciergeSession,
+  ): Promise<void> {
+    const sessionId = session.sessionId;
     // QA B4: la solicitud que sigue esperando al residente expira con la
     // sesión (antes quedaba AWAITING_APPROVAL hasta el TTL del cron).
     await this.expireAwaitingRequest(session, 'fin de la sesión');
@@ -508,17 +529,6 @@ export class DigitalConciergeService {
         // No es crítico, continuar
       }
     }
-
-    const duration = Math.floor(
-      (session.endTime.getTime() - session.startTime.getTime()) / 1000,
-    );
-
-    return {
-      sessionId,
-      status: session.status,
-      duration,
-      visitCreated: !!session.createdVisit,
-    };
   }
 
   /**

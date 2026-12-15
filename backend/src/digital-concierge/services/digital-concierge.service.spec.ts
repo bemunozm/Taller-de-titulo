@@ -2504,7 +2504,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         service.endSessionIfActive(SESSION_ID, SessionStatus.COMPLETED),
       ).resolves.toBe(true);
       expect(sessionRepository.update).toHaveBeenCalledWith(
-        { id: 'session-row-1' },
+        { id: 'session-row-1', status: SessionStatus.ACTIVE },
         expect.objectContaining({ status: SessionStatus.COMPLETED }),
       );
 
@@ -2516,7 +2516,46 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(sessionRepository.update).not.toHaveBeenCalled();
     });
 
-    describe('onResidentDecision', () => {
+    it('endSessionIfActive actualiza con criterio status=ACTIVE (atómico)', async () => {
+      useSession(makeSession());
+      await service.endSessionIfActive(SESSION_ID, SessionStatus.COMPLETED);
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1', status: SessionStatus.ACTIVE },
+        expect.objectContaining({ status: SessionStatus.COMPLETED }),
+      );
+    });
+
+    it('dos cierres concurrentes con estados distintos: el segundo no pisa al primero ni repite efectos', async () => {
+      // Ambos leen ACTIVE; la BD solo deja ganar al primero (affected 1 / 0).
+      useSession(makeSession());
+      sessionRepository.update
+        .mockResolvedValueOnce({ affected: 1 })
+        .mockResolvedValueOnce({ affected: 0 });
+      const expireSpy = jest.spyOn(
+        service as unknown as {
+          applySessionEndedEffects: (s: ConciergeSession) => Promise<void>;
+        },
+        'applySessionEndedEffects',
+      );
+
+      const [first, second] = await Promise.all([
+        service.endSessionIfActive(SESSION_ID, SessionStatus.COMPLETED),
+        service.endSessionIfActive(SESSION_ID, SessionStatus.CANCELLED),
+      ]);
+
+      expect(first).toBe(true);
+      expect(second).toBe(false);
+      expect(expireSpy).toHaveBeenCalledTimes(1);
+      const finalStatuses = sessionRepository.update.mock.calls.map(
+        (call: unknown[]) => (call[1] as { status: SessionStatus }).status,
+      );
+      expect(finalStatuses).toEqual([
+        SessionStatus.COMPLETED,
+        SessionStatus.CANCELLED,
+      ]);
+    });
+
+    describe('decisiones del residente (bus)', () => {
       beforeEach(() => {
         useSession(makeSession());
         visitsService.approve.mockResolvedValue(
@@ -2529,7 +2568,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
 
       it('aprobada con acceso efectivo -> admitted', async () => {
         const listener = jest.fn();
-        service.onResidentDecision(listener);
+        decisionBus.subscribe(listener);
         await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
         expect(listener).toHaveBeenCalledWith({
           sessionId: SESSION_ID,
@@ -2540,7 +2579,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       it('aprobada sin apertura (ningún hub físico) -> approved-not-opened (fail-closed)', async () => {
         hubGateway.sendDoorOpen.mockReturnValue(0);
         const listener = jest.fn();
-        service.onResidentDecision(listener);
+        decisionBus.subscribe(listener);
         await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
         expect(listener).toHaveBeenCalledWith({
           sessionId: SESSION_ID,
@@ -2551,7 +2590,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       it('la decisión se publica con la respuesta YA persistida (consultar_estado_solicitud lee entryRegistered definitivo)', async () => {
         hubGateway.sendDoorOpen.mockReturnValue(0);
         let persistedAtPublish: unknown[] = [];
-        service.onResidentDecision(() => {
+        decisionBus.subscribe(() => {
           persistedAtPublish = [...persistedResponses()];
         });
         await service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT);
@@ -2563,7 +2602,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
           makeVisit({ status: VisitStatus.DENIED }),
         );
         const listener = jest.fn();
-        service.onResidentDecision(listener);
+        decisionBus.subscribe(listener);
         await service.respondToVisitor(SESSION_ID, DENY, RESIDENT);
         expect(listener).toHaveBeenCalledWith({
           sessionId: SESSION_ID,
@@ -2575,7 +2614,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         const failing = jest.fn(() => {
           throw new Error('boom');
         });
-        const unsubscribe = service.onResidentDecision(failing);
+        const unsubscribe = decisionBus.subscribe(failing);
         await expect(
           service.respondToVisitor(SESSION_ID, APPROVE, RESIDENT),
         ).resolves.toMatchObject({ success: true });
@@ -2589,7 +2628,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
 
       it('una autorización rechazada no publica ninguna decisión', async () => {
         const listener = jest.fn();
-        service.onResidentDecision(listener);
+        decisionBus.subscribe(listener);
         await expect(
           service.respondToVisitor(SESSION_ID, APPROVE, human('intruso')),
         ).rejects.toBeInstanceOf(ForbiddenException);

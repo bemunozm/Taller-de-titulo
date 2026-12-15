@@ -73,6 +73,9 @@ const MAX_TOOL_ERROR_LENGTH = 300;
 const POST_OUTCOME_TOOL_BLOCKED_MESSAGE =
   'Acción no permitida después de la decisión del residente';
 
+/** Respuesta fija a una tool que llega con el cierre de la llamada ya pedido. */
+const CALL_CLOSING_MESSAGE = 'La llamada se está cerrando';
+
 const TOOL_FAILED_MESSAGE = 'La herramienta no pudo completarse';
 /** Respuesta fija para una tool que no está en el catálogo ofrecido al canal. */
 const TOOL_UNAVAILABLE_MESSAGE = 'Herramienta no disponible';
@@ -181,6 +184,9 @@ export class LiveSidebandService implements LiveCallOwner {
    * enviado antes de abrir queda en cola.
    */
   attach(input: AttachLiveCallInput): void {
+    // Revocado mientras solo tenía la reserva: no se engancha (el controller
+    // cierra upstream y cancela la sesión al ver este error).
+    this.registry.assertNotRevoked(input.hubId);
     const apiKey = this.config.apiKey;
     const call: Omit<LiveCall, 'connection'> = {
       conciergeSessionId: input.conciergeSessionId,
@@ -200,6 +206,7 @@ export class LiveSidebandService implements LiveCallOwner {
       outcomeDelivered: false,
       outcome: null,
       resendUsed: false,
+      lateDecisionUsed: false,
       greetingNudged: false,
       startedAtWall: null,
       firstVoiceLogged: false,
@@ -250,8 +257,9 @@ export class LiveSidebandService implements LiveCallOwner {
       // Sin `session.closed`: el sideband se perdió y la llamada ya no tiene
       // tools -> terminal con error (el kiosko corta el audio). La sesión
       // sigue viva en OpenAI (y facturando): UN re-attach efímero solo para
-      // mandar `session.close` (no ejecuta tools, ignora el replay).
-      if (!live.terminated) {
+      // mandar `session.close` (no ejecuta tools, ignora el replay). Si ya se
+      // pidió el cierre (`session.close` enviado) no hace falta.
+      if (!live.terminated && !live.closeRequested) {
         void this.closer.close(live.liveSessionId);
       }
       this.terminate(live, live.closeRequested ? null : 'error');
@@ -375,17 +383,6 @@ export class LiveSidebandService implements LiveCallOwner {
       }
       this.handleTranscriptTiming(call, type, event);
       return;
-    }
-
-    // TEMP diagnostics (on-device test): event TYPES only, never content/PII.
-    if (process.env.OPENAI_LIVE_DEBUG_EVENTS === 'true') {
-      const nestedType = asRecord(event.event)?.type;
-      const errCode = asRecord(event.error)?.code;
-      this.logger.log(
-        `[live-debug] ${call.conciergeSessionId.slice(0, 8)} ${type}` +
-          (typeof nestedType === 'string' ? ` > ${nestedType}` : '') +
-          (typeof errCode === 'string' ? ` code=${errCode.slice(0, 64)}` : ''),
-      );
     }
 
     // El sideband reproduce los últimos 3 s al conectar: un mismo evento no
@@ -613,6 +610,25 @@ export class LiveSidebandService implements LiveCallOwner {
     }
     call.handledCallIds.add(callId);
 
+    // Cierre ya pedido (revocación, tope, kiosko colgó): no se ejecuta nada
+    // nuevo. Se responde el `function_call_output` de error, sin
+    // `response.create` (no debe provocar más habla).
+    if (call.closeRequested) {
+      this.logger.warn(
+        `Sideband ${call.conciergeSessionId}: function_call ignorado, la llamada se está cerrando`,
+      );
+      this.send(call, {
+        type: 'response.item.create',
+        event_id: randomUUID(),
+        item: {
+          type: 'function_call_output',
+          call_id: callId,
+          output: JSON.stringify({ error: CALL_CLOSING_MESSAGE }),
+        },
+      });
+      return;
+    }
+
     // Solo las tools ofrecidas a este canal: el nombre viene del modelo y no
     // se repite en logs, kiosko ni errores.
     if (!this.isToolOffered(call, name)) {
@@ -818,7 +834,29 @@ export class LiveSidebandService implements LiveCallOwner {
     if (call.terminated) {
       return;
     }
+    if (call.outcomeDelivered) {
+      this.deliverLateDecision(call, decision.outcome);
+      return;
+    }
     this.deliverOutcome(call, decision.outcome);
+  }
+
+  /**
+   * Decisión del residente que llega DESPUÉS de haberle dicho al visitante
+   * "sin respuesta": se entrega UNA sola vez más para que Sofía corrija lo
+   * dicho (p. ej. "el residente acaba de aprobar tu ingreso"). Cualquier otra
+   * decisión posterior a un desenlace (aprobada/rechazada) se ignora.
+   */
+  private deliverLateDecision(call: LiveCall, outcome: ResidentOutcome): void {
+    if (
+      call.outcome !== 'no-response' ||
+      call.lateDecisionUsed ||
+      call.closeRequested
+    ) {
+      return;
+    }
+    call.lateDecisionUsed = true;
+    this.deliverOutcome(call, outcome, true);
   }
 
   /**
@@ -829,8 +867,12 @@ export class LiveSidebandService implements LiveCallOwner {
    * sola vez por espera: una decisión tardía no se repite (salvo tras un
    * reenvío válido por "sin respuesta", ver `rearmAfterResend`).
    */
-  private deliverOutcome(call: LiveCall, outcome: ResidentOutcome): void {
-    if (call.outcomeDelivered || call.terminated) {
+  private deliverOutcome(
+    call: LiveCall,
+    outcome: ResidentOutcome,
+    late = false,
+  ): void {
+    if ((call.outcomeDelivered && !late) || call.terminated) {
       return;
     }
     call.outcomeDelivered = true;
@@ -854,7 +896,9 @@ export class LiveSidebandService implements LiveCallOwner {
       type: 'session.commentary.append',
       event_id: randomUUID(),
       delegation_id: null,
-      content: buildResidentOutcomeContext(outcome, call.outcomeNonce),
+      content: buildResidentOutcomeContext(outcome, call.outcomeNonce, {
+        late,
+      }),
     });
     // 2) Al modelo de la delegación: los append solo guían a la voz y no
     // cambian el prompt del backend (live-delegation). Se encola un item de
@@ -867,12 +911,15 @@ export class LiveSidebandService implements LiveCallOwner {
         type: 'message',
         role: 'user',
         content: [
-          { type: 'input_text', text: buildDelegateOutcomeNote(outcome) },
+          {
+            type: 'input_text',
+            text: buildDelegateOutcomeNote(outcome, { late }),
+          },
         ],
       },
     });
     this.logger.log(
-      `Resultado de la espera inyectado: sesión ${call.conciergeSessionId.slice(0, 8)} resultado=${outcome} mecanismos=session.commentary.append,response.item.create`,
+      `Resultado de la espera inyectado: sesión ${call.conciergeSessionId.slice(0, 8)} resultado=${outcome}${late ? ' (tardío)' : ''} mecanismos=session.commentary.append,response.item.create`,
     );
 
     this.startPostOutcomeTimers(call);
@@ -999,11 +1046,13 @@ export class LiveSidebandService implements LiveCallOwner {
     call.terminated = true;
     this.clearTimers(call);
     this.registry.unregister(call);
+    let closeSent = false;
     try {
       if (call.connection.isOpen) {
         call.connection.send(
           JSON.stringify({ type: 'session.close', event_id: randomUUID() }),
         );
+        closeSent = true;
       }
       call.connection.close();
     } catch (error: unknown) {
@@ -1011,13 +1060,22 @@ export class LiveSidebandService implements LiveCallOwner {
         `Sideband ${call.conciergeSessionId}: error al apagar: ${errorMessage(error)}`,
       );
     }
+    // Sin socket abierto no se pudo mandar `session.close`: el fallback abre un
+    // sideband efímero para no dejar la sesión upstream viva y facturando
+    // (best-effort, nunca lanza).
+    const upstreamClose = closeSent
+      ? Promise.resolve()
+      : this.closer.close(call.liveSessionId);
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        this.conciergeService.endSessionIfActive(
-          call.conciergeSessionId,
-          SessionStatus.CANCELLED,
-        ),
+        Promise.all([
+          this.conciergeService.endSessionIfActive(
+            call.conciergeSessionId,
+            SessionStatus.CANCELLED,
+          ),
+          upstreamClose,
+        ]),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, SHUTDOWN_DB_TIMEOUT_MS);
         }),

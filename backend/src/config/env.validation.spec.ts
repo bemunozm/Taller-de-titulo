@@ -1198,6 +1198,51 @@ describe('OPENAI_LIVE_* (voz Live del kiosko)', () => {
     );
   });
 
+  describe('validación cruzada', () => {
+    it.each([
+      [
+        'connect == max call',
+        {
+          OPENAI_LIVE_MAX_CALL_SECONDS: '60',
+          OPENAI_LIVE_CONNECT_DEADLINE_SECONDS: '60',
+        },
+        /OPENAI_LIVE_CONNECT_DEADLINE_SECONDS.*OPENAI_LIVE_MAX_CALL_SECONDS/,
+      ],
+      [
+        'connect > max call (max call mínimo contra el default de connect)',
+        { OPENAI_LIVE_MAX_CALL_SECONDS: '30' },
+        /OPENAI_LIVE_CONNECT_DEADLINE_SECONDS.*OPENAI_LIVE_MAX_CALL_SECONDS/,
+      ],
+      [
+        'idle > post-outcome max',
+        {
+          OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS: '100',
+          OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS: '60',
+        },
+        /OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS.*OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS/,
+      ],
+    ])('rechaza (fail-closed): %s', (_label, env, message) => {
+      expect(() => parseOpenAiLiveConfig(env)).toThrow(message);
+      expect(() => validateEnv(validEnv(env))).toThrow(message);
+    });
+
+    it('acepta los bordes válidos: connect = max - 1 e idle = post-outcome max', () => {
+      const env = {
+        OPENAI_LIVE_MAX_CALL_SECONDS: '60',
+        OPENAI_LIVE_CONNECT_DEADLINE_SECONDS: '59',
+        OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS: '60',
+        OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS: '60',
+      };
+      expect(parseOpenAiLiveConfig(env)).toMatchObject({
+        maxCallSeconds: 60,
+        connectDeadlineSeconds: 59,
+        postOutcomeIdleSeconds: 60,
+        postOutcomeMaxSeconds: 60,
+      });
+      expect(() => validateEnv(validEnv(env))).not.toThrow();
+    });
+  });
+
   it('parseOpenAiLiveConfig también lanza ante un valor inválido (fail-closed)', () => {
     expect(() =>
       parseOpenAiLiveConfig({ OPENAI_LIVE_MAX_CALL_SECONDS: '5' }),

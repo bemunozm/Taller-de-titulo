@@ -117,6 +117,53 @@ describe('live-voice-outcome', () => {
     });
   });
 
+  describe('decisión tardía (tras "sin respuesta")', () => {
+    it.each(['admitted', 'approved-not-opened', 'denied'] as const)(
+      '%s: la decisión sigue primero y el aviso de respuesta tardía va justo después',
+      (outcome) => {
+        const text = buildResidentOutcomeContext(outcome, NONCE, {
+          late: true,
+        });
+        expect(text).toMatch(
+          /\): DECISIÓN: [A-ZÁÉÍÓÚ ]+\. Es una respuesta tardía/,
+        );
+        expect(text).toContain('el residente acaba de responder');
+        expect(text).toContain('No te despidas');
+        // El resto del texto del desenlace se conserva.
+        expect(text).toContain(
+          buildResidentOutcomeContext(outcome, NONCE).split('. ').at(-1) ?? '',
+        );
+      },
+    );
+
+    it('sin la opción late el texto no cambia', () => {
+      for (const outcome of OUTCOMES) {
+        expect(buildResidentOutcomeContext(outcome, NONCE, {})).toBe(
+          buildResidentOutcomeContext(outcome, NONCE),
+        );
+      }
+    });
+
+    it('los aprobados tardíos conservan las reglas de fail-closed', () => {
+      const opened = buildResidentOutcomeContext('admitted', NONCE, {
+        late: true,
+      });
+      expect(opened).toContain('indícale que puede ingresar');
+      const closed = buildResidentOutcomeContext('approved-not-opened', NONCE, {
+        late: true,
+      });
+      expect(closed).not.toContain('indícale que puede ingresar');
+      expect(closed).toContain('No le digas que pase');
+    });
+
+    it('la nota del delegado marca la respuesta tardía y sigue mandando a la tool', () => {
+      const note = buildDelegateOutcomeNote('admitted', { late: true });
+      expect(note).toContain('respuesta tardía');
+      expect(note).toContain('consultar_estado_solicitud');
+      expect(note).not.toContain(NONCE);
+    });
+  });
+
   it('generateOutcomeNonce: 8 hex distintos por llamada', () => {
     const a = generateOutcomeNonce();
     expect(a).toMatch(/^[0-9a-f]{8}$/);

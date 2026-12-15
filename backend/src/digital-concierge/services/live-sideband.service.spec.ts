@@ -1,4 +1,4 @@
-import { Logger } from '@nestjs/common';
+import { ForbiddenException, Logger } from '@nestjs/common';
 import type { ToolDispatcherService } from '../../agent/tool-dispatcher.service';
 import type { ToolRegistryService } from '../../agent/tool-registry.service';
 import { buildSofiaStartInstruction } from '../../agent/prompts/sofia.prompt';
@@ -1096,6 +1096,102 @@ describe('LiveSidebandService', () => {
       );
     });
 
+    describe('decisión tardía tras "sin respuesta"', () => {
+      async function noResponse(): Promise<void> {
+        attach();
+        await runTool('notificar_residente', {
+          notificado: true,
+          mensaje: 'ok',
+        });
+        await jest.advanceTimersByTimeAsync(WAIT_SECONDS * 1000 + 1);
+        expect(connection.sentOfType('session.commentary.append')).toHaveLength(
+          1,
+        );
+      }
+
+      it.each([
+        ['admitted', 'DECISIÓN: APROBADA', 'indícale que puede ingresar'],
+        [
+          'approved-not-opened',
+          'DECISIÓN: APROBADA',
+          'espere un momento a que conserjería',
+        ],
+        ['denied', 'DECISIÓN: RECHAZADA', 'No le digas al visitante que pase'],
+      ] as const)(
+        '%s: se entrega UNA segunda vez, marcada como tardía',
+        async (outcome, decision, detail) => {
+          await noResponse();
+          listener({ sessionId: SESSION, outcome });
+
+          const appends = connection.sentOfType('session.commentary.append');
+          expect(appends).toHaveLength(2);
+          const late = String(appends[1].content);
+          expect(late).toContain(`[${NONCE}]`);
+          expect(late).toContain(decision);
+          expect(late).toContain('respuesta tardía');
+          expect(late).toContain(detail);
+          // La decisión sigue yendo primero tras el prefijo.
+          expect(late).toMatch(/\): DECISIÓN: [A-ZÁÉÍÓÚ ]+\. Es una respuesta/);
+          // Y el modelo de la delegación también se entera.
+          const notes = connection
+            .sentOfType('response.item.create')
+            .filter((m) => (m.item as { type?: string }).type === 'message');
+          expect(notes).toHaveLength(2);
+        },
+      );
+
+      it('solo una vez: una tercera decisión se ignora', async () => {
+        await noResponse();
+        listener({ sessionId: SESSION, outcome: 'admitted' });
+        listener({ sessionId: SESSION, outcome: 'denied' });
+        listener({ sessionId: SESSION, outcome: 'admitted' });
+        expect(connection.sentOfType('session.commentary.append')).toHaveLength(
+          2,
+        );
+      });
+
+      it('rearma los timers post-desenlace desde la entrega tardía', async () => {
+        await noResponse();
+        await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 1000);
+        listener({ sessionId: SESSION, outcome: 'admitted' });
+        // El silencio original ya habría vencido; el nuevo reloj no.
+        await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 1);
+        expect(connection.sentOfType('session.close')).toHaveLength(0);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(connection.sentOfType('session.close')).toHaveLength(1);
+      });
+
+      it('con el cierre ya pedido no se entrega', async () => {
+        await noResponse();
+        service.endForDevice(HUB);
+        listener({ sessionId: SESSION, outcome: 'admitted' });
+        expect(connection.sentOfType('session.commentary.append')).toHaveLength(
+          1,
+        );
+      });
+
+      it('tras un desenlace real (no "sin respuesta") la decisión posterior sigue ignorándose', () => {
+        attach();
+        listener({ sessionId: SESSION, outcome: 'denied' });
+        listener({ sessionId: SESSION, outcome: 'admitted' });
+        expect(connection.sentOfType('session.commentary.append')).toHaveLength(
+          1,
+        );
+      });
+
+      it('tras la entrega tardía, notificar/reenviar quedan vetadas', async () => {
+        await noResponse();
+        listener({ sessionId: SESSION, outcome: 'admitted' });
+        execute.mockClear();
+        execute.mockResolvedValue({ reenviado: true });
+        connection.receive(
+          functionCallEvent('reenviar_notificacion', 'r1', {}),
+        );
+        await flush();
+        expect(execute).not.toHaveBeenCalled();
+      });
+    });
+
     it('timeout de la espera: inyecta "sin respuesta" y avisa waiting:false', async () => {
       attach();
       await runTool('notificar_residente', { notificado: true, mensaje: 'ok' });
@@ -1324,23 +1420,24 @@ describe('LiveSidebandService', () => {
       );
       await flush();
       expect(execute).not.toHaveBeenCalled();
-      // Un tercer desenlace no se entrega.
+      // A los 360 s (2 x 180) ya venció el tope de la llamada y se está
+      // cerrando: ni siquiera una decisión tardía se entrega.
       listener({ sessionId: SESSION, outcome: 'admitted' });
       expect(connection.sentOfType('session.commentary.append')).toHaveLength(
         2,
       );
     });
 
-    it('no-response: un reenviar que no reenvió (reenviado:false) NO re-arma la espera', async () => {
+    it('no-response: un reenviar que no reenvió (reenviado:false) NO re-arma la espera (la decisión posterior se entrega como tardía)', async () => {
       await outcomeThenWait('no-response');
       await runTool('reenviar_notificacion', {
         reenviado: false,
         mensaje: 'no',
       });
       listener({ sessionId: SESSION, outcome: 'admitted' });
-      expect(connection.sentOfType('session.commentary.append')).toHaveLength(
-        1,
-      );
+      const appends = connection.sentOfType('session.commentary.append');
+      expect(appends).toHaveLength(2);
+      expect(String(appends[1].content)).toContain('respuesta tardía');
     });
   });
 
@@ -1357,6 +1454,19 @@ describe('LiveSidebandService', () => {
       expect(connection.closed).toBe(true);
       expect(service.hasCall(SESSION)).toBe(false);
       expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('con el socket aún sin abrir usa el cierre upstream de respaldo (no deja la sesión facturando)', async () => {
+      service.attach(attachInput); // sin connection.open()
+      await registry.onModuleDestroy();
+      expect(connection.sentOfType('session.close')).toHaveLength(0);
+      expect(closerClose).toHaveBeenCalledWith(LIVE_ID);
+    });
+
+    it('con el socket abierto no necesita el respaldo', async () => {
+      attach();
+      await registry.onModuleDestroy();
+      expect(closerClose).not.toHaveBeenCalled();
     });
   });
 
@@ -1449,6 +1559,74 @@ describe('LiveSidebandService', () => {
       attach();
       revokeListener(HUB);
       expect(connection.sentOfType('session.close')).toHaveLength(1);
+    });
+
+    it('revocado con solo la reserva vacía: attach falla, no abre socket y libera el cupo', () => {
+      expect(service.reserveDevice(HUB)).toBe(true);
+      revokeListener(HUB);
+
+      expect(() => service.attach(attachInput)).toThrow(ForbiddenException);
+      expect(factory).not.toHaveBeenCalled();
+      expect(service.hasCall(SESSION)).toBe(false);
+      // El cupo quedó libre y la marca de revocación no sobrevive.
+      expect(service.reserveDevice(HUB)).toBe(true);
+      service.releaseDevice(HUB);
+    });
+
+    it('registry.register también falla para un kiosko revocado durante la reserva', () => {
+      registry.reserveDevice(HUB);
+      registry.endForDevice(HUB);
+      expect(() =>
+        registry.register({ hubId: HUB, conciergeSessionId: SESSION } as never),
+      ).toThrow(ForbiddenException);
+      expect(registry.has(SESSION)).toBe(false);
+    });
+
+    it('la revocación de una reserva liberada (error al crear) no contamina la siguiente llamada', () => {
+      service.reserveDevice(HUB);
+      service.endForDevice(HUB);
+      service.releaseDevice(HUB);
+
+      service.reserveDevice(HUB);
+      expect(() => attach()).not.toThrow();
+      expect(service.hasCall(SESSION)).toBe(true);
+    });
+  });
+
+  describe('tool con el cierre ya pedido', () => {
+    it('no ejecuta la tool: responde function_call_output de error y no provoca habla', async () => {
+      attach();
+      service.endForDevice(HUB); // closeRequested = true
+      expect(connection.sentOfType('session.close')).toHaveLength(1);
+
+      execute.mockResolvedValue({ notificado: true });
+      connection.receive(functionCallEvent('notificar_residente', 'c1', {}));
+      await flush();
+
+      expect(execute).not.toHaveBeenCalled();
+      const [output] = connection.sentOfType('response.item.create');
+      expect(output).toMatchObject({
+        item: { type: 'function_call_output', call_id: 'c1' },
+      });
+      expect((output.item as { output: string }).output).toContain(
+        'se está cerrando',
+      );
+      expect(connection.sentOfType('response.create')).toHaveLength(0);
+    });
+  });
+
+  describe('caída del sideband con el cierre ya pedido', () => {
+    it('no lanza el re-attach efímero si ya se envió session.close', () => {
+      attach();
+      service.endForDevice(HUB);
+      connection.drop();
+      expect(closerClose).not.toHaveBeenCalled();
+    });
+
+    it('sin cierre pedido sí lo lanza (control)', () => {
+      attach();
+      connection.drop();
+      expect(closerClose).toHaveBeenCalledWith(LIVE_ID);
     });
   });
 

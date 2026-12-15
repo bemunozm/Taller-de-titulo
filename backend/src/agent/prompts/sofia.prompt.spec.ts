@@ -284,11 +284,29 @@ describe('buildSofiaVoiceInstructions (Live API, modelo de voz)', () => {
     expect(VOICE).toContain('sin esperar a que el visitante diga algo');
   });
 
+  it('si preguntan si lo graban, si es una IA o qué pasa con sus datos, responde con honestidad y brevedad', () => {
+    expect(VOICE).toContain(
+      'Si te pregunta si lo graban, qué pasa con su voz o con sus datos, responde con honestidad en una frase breve',
+    );
+    expect(VOICE).toContain(
+      'su voz se procesa en tiempo real con un proveedor de inteligencia artificial',
+    );
+    expect(VOICE).toContain(
+      'se registran los datos de su visita (nombre, RUT, teléfono, patente y motivo) para autorizar su ingreso',
+    );
+    expect(VOICE).toContain('el aviso de privacidad está en el acceso');
+    // No promete lo que no sabe (p. ej. "no se graba").
+    expect(VOICE).toContain('No afirmes ni niegues lo que no sabes');
+    expect(VOICE).not.toMatch(/no se graba|no grabamos/i);
+    // Y sigue sin anunciarlo por iniciativa propia.
+    expect(VOICE).toContain('No anuncies por iniciativa propia');
+  });
+
   it('no anuncia IA ni transcripción, pero responde con honestidad si le preguntan directamente', () => {
     expect(buildSofiaGreeting('A-303')).not.toMatch(/inteligencia artificial/i);
     expect(VOICE).toContain('Preséntate solo como Sofía');
     expect(VOICE).toContain(
-      'No digas que eres una inteligencia artificial, un asistente virtual ni un sistema',
+      'No anuncies por iniciativa propia que eres una inteligencia artificial, un asistente virtual ni un sistema',
     );
     expect(VOICE).toContain('el aviso de privacidad ya está en el acceso');
     expect(VOICE).toContain(
