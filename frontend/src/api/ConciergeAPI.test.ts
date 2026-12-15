@@ -35,14 +35,14 @@ beforeEach(() => {
 describe('ConciergeAPI: llamadas del kiosko', () => {
   it('manda los headers de hub desde el store emparejado, sin cookie', async () => {
     kioskCredentialStore.save(CREDENTIAL)
-    apiMock.request.mockResolvedValueOnce({ data: { sessionId: 's-1', ephemeralToken: 't', expiresAt: '' } })
+    apiMock.request.mockResolvedValueOnce({ data: { sessionId: 's-1', sdpAnswer: 'v=0', maxCallSeconds: 180 } })
 
-    await ConciergeAPI.startSession('socket-hub-1')
+    await ConciergeAPI.startVoiceSession({ houseNumber: '15', sdpOffer: 'v=0', socketId: 'socket-hub-1' })
 
     expect(apiMock.request).toHaveBeenCalledWith(
       expect.objectContaining({
         method: 'POST',
-        url: '/concierge/session/start',
+        url: '/concierge/voice/sessions',
         headers: HUB_HEADERS,
         withCredentials: false,
         data: expect.objectContaining({ socketId: 'socket-hub-1' }),
@@ -62,7 +62,7 @@ describe('ConciergeAPI: llamadas del kiosko', () => {
   })
 
   it('sin credencial emparejada no llama al backend', async () => {
-    await expect(ConciergeAPI.getAgentConfig('15')).rejects.toBeInstanceOf(KioskNotPairedError)
+    await expect(ConciergeAPI.endVoiceSession('s-1')).rejects.toBeInstanceOf(KioskNotPairedError)
     expect(apiMock.request).not.toHaveBeenCalled()
   })
 
@@ -70,7 +70,7 @@ describe('ConciergeAPI: llamadas del kiosko', () => {
     kioskCredentialStore.save(CREDENTIAL)
     apiMock.request.mockRejectedValueOnce(httpError(401))
 
-    await expect(ConciergeAPI.executeTool('s-1', 'buscar_residente', {})).rejects.toMatchObject({
+    await expect(ConciergeAPI.getKioskSessionStatus('s-1')).rejects.toMatchObject({
       response: { status: 401 },
     })
 
@@ -82,7 +82,7 @@ describe('ConciergeAPI: llamadas del kiosko', () => {
     kioskCredentialStore.save(CREDENTIAL)
     apiMock.request.mockRejectedValueOnce(httpError(status))
 
-    await expect(ConciergeAPI.endSession('s-1', 'completed')).rejects.toBeInstanceOf(AxiosError)
+    await expect(ConciergeAPI.endVoiceSession('s-1', 'completed')).rejects.toBeInstanceOf(AxiosError)
 
     expect(kioskCredentialStore.get()).toEqual(CREDENTIAL)
     expect(kioskCredentialStore.getLastClearReason()).not.toBe('unauthorized')
@@ -106,18 +106,13 @@ describe('ConciergeAPI: llamadas del kiosko', () => {
     expect(kioskCredentialStore.get()).toEqual(freshCredential)
   })
 
-  it('codifica el sessionId y el número de casa en la ruta', async () => {
+  it('codifica el sessionId y el id de sesión en la ruta', async () => {
     kioskCredentialStore.save(CREDENTIAL)
     apiMock.request.mockResolvedValue({ data: {} })
 
-    await ConciergeAPI.getAgentConfig('15/../x')
-    await ConciergeAPI.endSession('a/b')
+    await ConciergeAPI.endVoiceSession('a/b')
 
-    expect(apiMock.request).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({ url: '/concierge/agent-config/15%2F..%2Fx' }),
-    )
-    expect(apiMock.request).toHaveBeenNthCalledWith(2, expect.objectContaining({ url: '/concierge/session/a%2Fb/end' }))
+    expect(apiMock.request).toHaveBeenNthCalledWith(1, expect.objectContaining({ url: '/concierge/voice/sessions/a%2Fb/end' }))
   })
 })
 
@@ -163,10 +158,7 @@ describe('ConciergeAPI: timeout y errores de red del kiosko', () => {
   it('toda request del kiosko lleva timeout de 10 s', async () => {
     apiMock.request.mockResolvedValue({ data: {} })
 
-    await ConciergeAPI.startSession('socket-1')
-    await ConciergeAPI.getAgentConfig('15')
-    await ConciergeAPI.executeTool('s-1', 'buscar_residente', {})
-    await ConciergeAPI.endSession('s-1', 'completed')
+    await ConciergeAPI.endVoiceSession('s-1', 'completed')
     await ConciergeAPI.getKioskSessionStatus('s-1')
     await ConciergeAPI.pingDevice()
 

@@ -3,45 +3,10 @@ import api from '@/lib/axios';
 import { KIOSK_VOICE_START_REQUEST_TIMEOUT_MS } from '@/helpers/kioskTimings';
 import { kioskCredentialStore, type KioskCredential } from '@/services/kioskCredentialStore';
 
-export interface ConciergeSessionResponse {
-  sessionId: string;
-  ephemeralToken: string;
-  expiresAt: string;
-}
-
-export interface ToolExecutionRequest {
-  toolName: string;
-  parameters: Record<string, unknown>;
-}
-
 export interface ToolExecutionResponse {
   success: boolean;
   data?: unknown;
   error?: string;
-}
-
-/**
- * Definición de una tool tal como la expone `POST /concierge/agent-config/:houseNumber`
- * (backend/src/agent/tool-definitions.util.ts::RealtimeToolDefinition). El
- * `parameters` es el JSON Schema derivado del `inputSchema` (zod) de cada
- * `VigiliaTool` — el backend es la única fuente de verdad, el cliente solo
- * lo reenvía tal cual al SDK de Realtime.
- */
-export interface RealtimeToolDefinition {
-  type: 'function';
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-}
-
-/**
- * Respuesta de `POST /concierge/agent-config/:houseNumber` (Fase 1, Bloque
- * A2b/"clientes delgados"): system prompt + definiciones de tools, ambos
- * derivados del backend — el cliente deja de hardcodear cualquiera de los dos.
- */
-export interface AgentConfigResponse {
-  instructions: string;
-  tools: RealtimeToolDefinition[];
 }
 
 /** `POST /concierge/voice/sessions` (voz gpt-live-1: el backend media el SDP). */
@@ -64,7 +29,7 @@ export type VoiceCallEndReason = 'finalized' | 'timeout' | 'closed' | 'error';
 
 /**
  * Payload del evento de socket `concierge:voice_event` (namespace `/hub`).
- * `tool_result.result` conserva la forma que devolvía `execute-tool`.
+ * `tool_result.result` es `{ success, data, error }` (resultado de la tool en el servidor).
  */
 export type ConciergeVoiceEvent =
   | { type: 'tool_result'; sessionId: string; tool: string; result: ToolExecutionResponse }
@@ -111,17 +76,6 @@ export function parseConciergeVoiceEvent(payload: unknown): ConciergeVoiceEvent 
     default:
       return null;
   }
-}
-
-export interface EndSessionRequest {
-  finalStatus?: 'completed' | 'cancelled' | 'timeout';
-}
-
-export interface EndSessionResponse {
-  sessionId: string;
-  status: string;
-  duration: number;
-  visitCreated: boolean;
 }
 
 export type ResidentResponseStatus = 'pending' | 'approved' | 'denied';
@@ -294,7 +248,7 @@ function sessionPath(sessionId: string, action: string): string {
  *
  * Dos clientes distintos:
  * - **Kiosko** (`DigitalConciergeView`, vista pública sin sesión humana):
- *   `startSession`, `getAgentConfig`, `executeTool`, `endSession`,
+ *   `startVoiceSession`, `endVoiceSession`,
  *   `getKioskSessionStatus`. Se autentica como dispositivo `web-kiosk` con la
  *   credencial emparejada en runtime (`kioskRequest`).
  * - **Residente** (cookie de better-auth vía la instancia compartida `api`):
@@ -344,21 +298,6 @@ export class ConciergeAPI {
     return data;
   }
 
-  /**
-   * Inicia una nueva sesión del conserje digital.
-   * `socketId` es el del socket del kiosko en el namespace `/hub`.
-   */
-  static async startSession(socketId?: string): Promise<ConciergeSessionResponse> {
-    return kioskRequest<ConciergeSessionResponse>({
-      method: 'POST',
-      url: '/concierge/session/start',
-      data: {
-        metadata: navigator.userAgent,
-        socketId,
-      },
-    });
-  }
-
   /** Abre la sesión de voz: el backend intercambia el SDP con OpenAI y devuelve el answer. */
   static async startVoiceSession(request: StartVoiceSessionRequest): Promise<StartVoiceSessionResponse> {
     return kioskRequest<StartVoiceSessionResponse>({
@@ -375,42 +314,6 @@ export class ConciergeAPI {
       method: 'POST',
       url: `/concierge/voice/sessions/${encodeURIComponent(sessionId)}/end`,
       data: { reason },
-    });
-  }
-
-  /**
-   * Configuración del agente (system prompt + definiciones de tools) para la
-   * casa/departamento de destino. Única fuente de verdad: el backend.
-   */
-  static async getAgentConfig(houseNumber: string): Promise<AgentConfigResponse> {
-    return kioskRequest<AgentConfigResponse>({
-      method: 'POST',
-      url: `/concierge/agent-config/${encodeURIComponent(houseNumber)}`,
-    });
-  }
-
-  /** Reenvía la ejecución de una tool del agente de Realtime al backend. */
-  static async executeTool(
-    sessionId: string,
-    toolName: string,
-    parameters: Record<string, unknown>
-  ): Promise<ToolExecutionResponse> {
-    return kioskRequest<ToolExecutionResponse>({
-      method: 'POST',
-      url: sessionPath(sessionId, 'execute-tool'),
-      data: { toolName, parameters },
-    });
-  }
-
-  /** Finaliza la sesión del conserje digital. */
-  static async endSession(
-    sessionId: string,
-    finalStatus?: 'completed' | 'cancelled' | 'timeout'
-  ): Promise<EndSessionResponse> {
-    return kioskRequest<EndSessionResponse>({
-      method: 'POST',
-      url: sessionPath(sessionId, 'end'),
-      data: { finalStatus },
     });
   }
 
