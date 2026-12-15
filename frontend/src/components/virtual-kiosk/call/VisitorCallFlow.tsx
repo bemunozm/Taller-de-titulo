@@ -186,7 +186,7 @@ export function VisitorCallFlow({ client, onExit, onGone, onActiveChange, backAt
       </VisitorNotice>
     )
   } else if (call.phase === 'ended' && call.outcome !== null) {
-    const message = describeCallOutcome(call.outcome)
+    const message = describeCallOutcome(call.outcome, call.access)
     content = (
       <VisitorNotice {...message}>
         <button type="button" onClick={leave} className={message.tone === 'success' ? VISITOR_SECONDARY_BUTTON : VISITOR_PRIMARY_BUTTON}>

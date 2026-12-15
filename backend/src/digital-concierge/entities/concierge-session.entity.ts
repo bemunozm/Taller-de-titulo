@@ -63,6 +63,15 @@ export class ConciergeSession {
   @Column({ type: 'varchar', length: 10, nullable: true })
   vehiclePlate: string | null;
 
+  /**
+   * What the visitor answered to "¿Vienes en vehículo?" (`null` = not asked or
+   * not answered). `true` also when the plate they gave was rejected by format:
+   * they still said they came by vehicle. Together with `vehiclePlate` it
+   * decides which access opens on approval (`conciergeAccessType`).
+   */
+  @Column({ type: 'boolean', nullable: true })
+  arrivesByVehicle: boolean | null;
+
   @Column({ type: 'varchar', length: 256, nullable: true })
   visitReason: string | null;
 

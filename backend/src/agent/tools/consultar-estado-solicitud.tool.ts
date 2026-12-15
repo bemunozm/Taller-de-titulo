@@ -10,6 +10,8 @@ type ConsultarEstadoSolicitudInput = z.infer<typeof inputSchema>;
 const outputSchema = z.object({
   estado: z.enum(['esperando', 'aprobada', 'rechazada', 'sin_respuesta']),
   accesoAbierto: z.boolean().nullable(),
+  /** Solo con estado "aprobada": qué se abre ("porton" o "puerta"); si no, null. */
+  acceso: z.enum(['porton', 'puerta']).nullable(),
   solicitudEnviada: z.boolean(),
 });
 type ConsultarEstadoSolicitudOutput = z.infer<typeof outputSchema>;
@@ -33,7 +35,7 @@ export class ConsultarEstadoSolicitudTool
 {
   readonly name = 'consultar_estado_solicitud';
   readonly description =
-    'Consulta el estado real de la solicitud de visita de esta sesión: estado (esperando | aprobada | rechazada | sin_respuesta) y accesoAbierto (true solo si el acceso quedó abierto). Úsala siempre que el visitante pregunte si lo aprobaron o cuándo puede entrar, y cuando el sistema avise que llegó la decisión. Nunca digas aprobada o rechazada sin consultarla.';
+    'Consulta el estado real de la solicitud de visita de esta sesión: estado (esperando | aprobada | rechazada | sin_respuesta), accesoAbierto (true solo si el acceso quedó abierto) y acceso (con estado aprobada: "porton" si viene en vehículo, "puerta" si viene a pie). Úsala siempre que el visitante pregunte si lo aprobaron o cuándo puede entrar, y cuando el sistema avise que llegó la decisión. Nunca digas aprobada o rechazada sin consultarla.';
   readonly inputSchema = inputSchema;
   readonly outputSchema = outputSchema;
   readonly access = 'read' as const;

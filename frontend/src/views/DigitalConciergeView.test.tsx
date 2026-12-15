@@ -1315,6 +1315,27 @@ describe('DigitalConciergeView: eventos de la llamada (concierge:voice_event)', 
     expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
   })
 
+  it('nombra lo que se abre: el portón si viene en vehículo, la puerta si viene a pie', async () => {
+    mockBackend()
+    await startCall()
+    runTool('notificar_residente')
+
+    emitResidentResponse({ approved: true, entryRegistered: true, access: 'vehicular' })
+
+    expect(screen.getByText('El residente aprobó la visita. El portón se está abriendo.')).toBeInTheDocument()
+    expect(screen.queryByText(/La puerta se está abriendo/)).not.toBeInTheDocument()
+  })
+
+  it('aprobada sin apertura en vehículo: dice que el portón no se abrió', async () => {
+    mockBackend()
+    await startCall()
+    runTool('notificar_residente')
+
+    emitResidentResponse({ approved: true, entryRegistered: false, access: 'vehicular' })
+
+    expect(screen.getByText(/el portón no se abrió automáticamente/i)).toBeInTheDocument()
+  })
+
   it('aprobada sin apertura automática: fail-closed, no dice que pase', async () => {
     mockBackend()
     await startCall()

@@ -1,4 +1,5 @@
 import { randomBytes } from 'crypto';
+import type { DoorAccessType } from '../hub/hub-access-type';
 
 /**
  * Resultado de la espera del residente, visto desde la voz del kiosko.
@@ -38,6 +39,22 @@ export interface OutcomeOptions {
    * acaba de responder (aprobación tardía, o rechazo). Sofía debe corregir lo dicho.
    */
   late?: boolean;
+  /**
+   * Con aprobación: qué acceso abre la solicitud (portón si viene en vehículo,
+   * puerta peatonal si viene a pie). Sofía lo nombra tal cual; sin él habla
+   * del acceso en general.
+   */
+  access?: DoorAccessType;
+}
+
+/** Cómo se nombra cada acceso al visitante (mismo vocabulario que las pantallas). */
+const ACCESS_NAME: Record<DoorAccessType, string> = {
+  pedestrian: 'la puerta',
+  vehicular: 'el portón',
+};
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 const LATE_NOTICE =
@@ -68,7 +85,11 @@ export function buildResidentOutcomeContext(
   nonce: string,
   options: OutcomeOptions = {},
 ): string {
-  const body = residentOutcomeBody(outcome, systemPrefix(nonce));
+  const body = residentOutcomeBody(
+    outcome,
+    systemPrefix(nonce),
+    options.access,
+  );
   if (!options.late) {
     return body;
   }
@@ -78,18 +99,25 @@ export function buildResidentOutcomeContext(
 function residentOutcomeBody(
   outcome: ResidentOutcome,
   SYSTEM_PREFIX: string,
+  access: DoorAccessType | undefined,
 ): string {
+  const opening = access
+    ? `Dile que ${ACCESS_NAME[access]} se está abriendo. `
+    : '';
+  // Sin acceso conocido se mantiene el texto de siempre.
+  const notOpened = capitalize(access ? ACCESS_NAME[access] : 'la puerta');
   switch (outcome) {
     case 'admitted':
       return (
         `${SYSTEM_PREFIX} DECISIÓN: APROBADA. El residente aprobó la visita y el acceso quedó habilitado. ` +
         'Da la bienvenida al visitante e indícale que puede ingresar. ' +
+        opening +
         STAY_AVAILABLE
       );
     case 'approved-not-opened':
       return (
         `${SYSTEM_PREFIX} DECISIÓN: APROBADA. El residente aprobó la visita. ` +
-        'La puerta no se abrió automáticamente; ya se avisó a conserjería y le abrirán en un momento. ' +
+        `${notOpened} no se abrió automáticamente; ya se avisó a conserjería y le abrirán en un momento. ` +
         'Dile primero que su visita fue aprobada y luego que espere un momento a que conserjería le atienda. ' +
         'No le digas que pase por su cuenta ni que el acceso está abierto. ' +
         STAY_AVAILABLE
@@ -125,10 +153,12 @@ export function buildDelegateOutcomeNote(
   outcome: ResidentOutcome,
   options: OutcomeOptions = {},
 ): string {
+  const name = options.access ? ACCESS_NAME[options.access] : null;
   const decision = {
-    admitted: 'APROBADA, con el acceso habilitado',
-    'approved-not-opened':
-      'APROBADA, pero la puerta no se abrió automáticamente (conserjería atenderá al visitante)',
+    admitted: name
+      ? `APROBADA, con el acceso habilitado (${name} se está abriendo)`
+      : 'APROBADA, con el acceso habilitado',
+    'approved-not-opened': `APROBADA, pero ${name ?? 'la puerta'} no se abrió automáticamente (conserjería atenderá al visitante)`,
     denied: 'RECHAZADA',
     'no-response': 'SIN RESPUESTA del residente',
   }[outcome];

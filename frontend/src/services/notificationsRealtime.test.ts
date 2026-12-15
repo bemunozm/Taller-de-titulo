@@ -16,6 +16,16 @@ const socket = vi.hoisted(() => ({
   statusListeners: new Set<() => void>(),
 }))
 
+const systemNotifications = vi.hoisted(() => ({
+  close: vi.fn<(shouldClose: (data: { notificationId: string | null; eventKey: string | null; expiresAt: string | null }) => boolean) => Promise<number>>(
+    async () => 0,
+  ),
+}))
+
+vi.mock('@/services/pushClient', () => ({
+  closeSystemNotifications: systemNotifications.close,
+}))
+
 vi.mock('@/services/WebSocketService', () => {
   const on = (set: Set<Handler>) => (handler: Handler) => {
     set.add(handler)
@@ -50,6 +60,7 @@ beforeEach(() => {
   socket.status = 'connected'
   queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } })
   onNewItem.mockClear()
+  systemNotifications.close.mockClear()
   stop = startNotificationsRealtime({ queryClient, userId: USER, onNewItem })
 })
 
@@ -151,5 +162,60 @@ describe('notificationsRealtime', () => {
   it('al detenerse deja de escuchar', () => {
     stop()
     expect(socket.newItem.size + socket.updated.size + socket.counters.size + socket.statusListeners.size).toBe(0)
+  })
+})
+
+describe('avisos del sistema (bandeja del teléfono) que ya no sirven', () => {
+  type Predicate = Parameters<typeof systemNotifications.close>[0]
+  const lastPredicate = (): Predicate => systemNotifications.close.mock.calls.at(-1)?.[0] as Predicate
+  const data = (notificationId: string, eventKey = 'intercom.call', expiresAt: string | null = null) => ({ notificationId, eventKey, expiresAt })
+
+  it('al abrir la app revisa la bandeja (los llamados vencidos se cierran, los vigentes no)', () => {
+    expect(systemNotifications.close).toHaveBeenCalledTimes(1)
+    const predicate = lastPredicate()
+    const now = Date.now()
+    expect(predicate(data('n-1', 'intercom.call', new Date(now - 1000).toISOString()))).toBe(true)
+    expect(predicate(data('n-2', 'intercom.call', new Date(now + 60_000).toISOString()))).toBe(false)
+  })
+
+  it('resuelto por otro integrante (notification:updated): cierra los de esos avisos', () => {
+    systemNotifications.close.mockClear()
+    emit(socket.updated, { ids: ['n-1'], patch: { status: 'resolved', resolution: 'approved' } })
+
+    expect(systemNotifications.close).toHaveBeenCalled()
+    const predicate = lastPredicate()
+    expect(predicate(data('n-1'))).toBe(true)
+    expect(predicate(data('n-9'))).toBe(false)
+  })
+
+  it('marcar como leído no cierra nada', () => {
+    systemNotifications.close.mockClear()
+    emit(socket.updated, { ids: ['n-1'], patch: { read: true } })
+    expect(systemNotifications.close).not.toHaveBeenCalled()
+  })
+
+  it('cuando la lista de pendientes trae uno ya resuelto, se cierra su aviso del sistema', () => {
+    systemNotifications.close.mockClear()
+    queryClient.setQueryData<NotificationItem[]>(notificationKeys.pending(USER), [
+      makeNotification({ id: 'n-5', status: 'resolved', eventKey: 'intercom.call' }),
+      makeNotification({ id: 'n-6', status: 'pending', eventKey: 'intercom.call' }),
+    ])
+
+    expect(systemNotifications.close).toHaveBeenCalled()
+    const predicate = lastPredicate()
+    expect(predicate(data('n-5'))).toBe(true)
+    expect(predicate(data('n-6'))).toBe(false)
+  })
+
+  it('al volver a ver la app revisa de nuevo; al detenerse deja de escuchar', () => {
+    systemNotifications.close.mockClear()
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(systemNotifications.close).toHaveBeenCalledTimes(1)
+
+    stop()
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(systemNotifications.close).toHaveBeenCalledTimes(1)
+    stop = () => undefined
   })
 })

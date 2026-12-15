@@ -369,12 +369,52 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       const session = makeSession();
 
       const result = await service.saveVisitorData(session, {
-        patente: 'abc123',
+        rut: '12.345.678-9',
       });
 
       expect(result.ok).toBe(false);
       expect(sessionRepository.update).not.toHaveBeenCalled();
       expect(sessionRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('una patente rechazada por formato no se guarda, pero sí que viene en vehículo', async () => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, {
+        patente: 'abc123',
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.campo).toBe('patente');
+      expect(result.saved).toEqual(
+        expect.objectContaining({ patente: null, vieneEnVehiculo: true }),
+      );
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1' },
+        { arrivesByVehicle: true },
+      );
+    });
+
+    it('vieneEnVehiculo: true se guarda sin patente; false corrige y borra la patente', async () => {
+      const session = makeSession({ vehiclePlate: 'BBCD12' });
+
+      await service.saveVisitorData(session, { vieneEnVehiculo: true });
+      expect(sessionRepository.update).toHaveBeenLastCalledWith(
+        { id: 'session-row-1' },
+        { arrivesByVehicle: true },
+      );
+
+      const result = await service.saveVisitorData(session, {
+        vieneEnVehiculo: false,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.saved).toEqual(
+        expect.objectContaining({ patente: null, vieneEnVehiculo: false }),
+      );
+      expect(sessionRepository.update).toHaveBeenLastCalledWith(
+        { id: 'session-row-1' },
+        { arrivesByVehicle: false, vehiclePlate: null },
+      );
     });
 
     it('el resultado sigue mostrando los datos acumulados de la sesión', async () => {
@@ -412,6 +452,7 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       ).toEqual({
         estado: 'esperando',
         accesoAbierto: false,
+        acceso: null,
         solicitudEnviada: false,
       });
     });
@@ -424,6 +465,7 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       ).toEqual({
         estado: 'esperando',
         accesoAbierto: false,
+        acceso: null,
         solicitudEnviada: true,
       });
     });
@@ -443,7 +485,28 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       ).toEqual({
         estado: 'aprobada',
         accesoAbierto: true,
+        // Peatonal: la puerta.
+        acceso: 'puerta',
         solicitudEnviada: true,
+      });
+    });
+
+    it('aprobada de una visita vehicular: acceso porton', () => {
+      const state = service.getRequestState(
+        makeSession({
+          residentResponse: 'approved',
+          entryRegistered: false,
+          createdVisit: visit({
+            type: VisitType.VEHICULAR,
+            status: VisitStatus.PENDING,
+            respondedAt: new Date(),
+          }),
+        }),
+      );
+      expect(state).toMatchObject({
+        estado: 'aprobada',
+        accesoAbierto: false,
+        acceso: 'porton',
       });
     });
 
@@ -490,6 +553,7 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       ).toEqual({
         estado: 'rechazada',
         accesoAbierto: false,
+        acceso: null,
         solicitudEnviada: true,
       });
     });
@@ -524,6 +588,7 @@ describe('DigitalConciergeService.saveVisitorData', () => {
         }),
       );
       expect(Object.keys(state).sort()).toEqual([
+        'acceso',
         'accesoAbierto',
         'estado',
         'solicitudEnviada',
@@ -808,6 +873,52 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       );
     });
 
+    it.each([
+      [
+        'dijo que viene en vehículo y su patente se rechazó: vehicular sin patente',
+        { arrivesByVehicle: true, vehiclePlate: null },
+        VisitType.VEHICULAR,
+      ],
+      [
+        'patente válida: vehicular',
+        { arrivesByVehicle: null, vehiclePlate: 'BBCD12' },
+        VisitType.VEHICULAR,
+      ],
+      [
+        'dijo que viene a pie: peatonal',
+        { arrivesByVehicle: false, vehiclePlate: null },
+        VisitType.PEDESTRIAN,
+      ],
+      [
+        'no se sabe: peatonal (puerta)',
+        { arrivesByVehicle: null, vehiclePlate: null },
+        VisitType.PEDESTRIAN,
+      ],
+    ])('tipo de la solicitud: %s', async (_label, vehicle, expected) => {
+      usersService.findOne.mockResolvedValue({
+        id: 'resident-1',
+        name: 'Ana',
+        family: { organizationId: ORG },
+      });
+      visitsService.create.mockResolvedValue(makeVisit({ type: expected }));
+
+      await service.notifyResident(
+        makeSession({
+          residentsNotified: null,
+          createdVisit: null,
+          ...vehicle,
+        }),
+        { residentes_ids: ['resident-1'] },
+        { tenantId: ORG, isSuperAdmin: false },
+      );
+
+      const [dto] = visitsService.create.mock.calls[0] as [
+        Record<string, unknown>,
+      ];
+      expect(dto.type).toBe(expected);
+      expect(dto.vehiclePlate).toBe(vehicle.vehiclePlate ?? undefined);
+    });
+
     it('notifica solo con nombre y casa: sin RUT, teléfono ni motivo; la visita no lleva teléfono ni motivo de relleno', async () => {
       usersService.findOne.mockResolvedValue({
         id: 'resident-1',
@@ -1045,6 +1156,10 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         visitId: VISIT_ID,
         commandId: anyString(),
       });
+      // La pantalla del visitante nombra el portón.
+      expect(visitorResponseCalls()[0][1]).toEqual(
+        expect.objectContaining({ entryRegistered: true, access: 'vehicular' }),
+      );
       // Auditoría best-effort de la apertura física, con el mismo commandId.
       expect(doorOpenAuditor.record).toHaveBeenCalledTimes(1);
       expect(doorOpenAuditor.record).toHaveBeenCalledWith({
@@ -1826,6 +1941,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         entryRegistered: true,
         residentResponse: 'approved',
         visitId: VISIT_ID,
+        access: 'pedestrian',
         timestamp: expect.any(Date) as Date,
       });
     });
@@ -2009,6 +2125,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         visitId: VISIT_ID,
         residentResponse: 'pending',
         entryRegistered: null,
+        access: null,
       });
     });
 
@@ -2085,6 +2202,31 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       );
     });
 
+    it('aprobada de una visita vehicular: access vehicular (el portón)', async () => {
+      useSession(
+        makeSession({
+          residentResponse: 'approved',
+          entryRegistered: true,
+          createdVisit: makeVisit({
+            type: VisitType.VEHICULAR,
+            status: VisitStatus.ACTIVE,
+            respondedAt: new Date(),
+            usedCount: 1,
+          }),
+        }),
+      );
+
+      const status = await service.getSessionStatus(SESSION_ID, OWNER_DEVICE);
+
+      expect(status).toEqual(
+        expect.objectContaining({
+          residentResponse: 'approved',
+          entryRegistered: true,
+          access: 'vehicular',
+        }),
+      );
+    });
+
     it('rechazada: residentResponse denied y entryRegistered null', async () => {
       useSession(
         makeSession({
@@ -2117,6 +2259,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         visitId: null,
         residentResponse: null,
         entryRegistered: null,
+        access: null,
       });
     });
   });
@@ -3021,6 +3164,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         expect(listener).toHaveBeenCalledWith({
           sessionId: SESSION_ID,
           outcome: 'admitted',
+          access: 'pedestrian',
         });
       });
 
@@ -3032,6 +3176,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         expect(listener).toHaveBeenCalledWith({
           sessionId: SESSION_ID,
           outcome: 'approved-not-opened',
+          access: 'pedestrian',
         });
       });
 
@@ -3133,6 +3278,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       title: string;
       message: string;
       data: Record<string, unknown>;
+      pushCopy?: { title: string; body: string };
     } {
       const calls = notificationsService.notify.mock.calls as unknown[][];
       return calls[calls.length - 1][0] as ReturnType<typeof lastNotice>;
@@ -3548,6 +3694,57 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         expect(notice.title).toBe('Visitante en portería');
         expect(notice.message).toBe('Juan Pérez está esperando en la entrada.');
         expect(notice.data).not.toHaveProperty('channel');
+      });
+
+      it('con la app cerrada, kiosko fijo o citófono: nombre y en vehículo, nunca patente ni RUT', async () => {
+        useResidents(resident('r1', FAMILY));
+        visitsService.create.mockResolvedValue(
+          makeVisit({
+            visitorName: 'Juan Pérez',
+            visitorRut: '12.345.678-5',
+            type: VisitType.VEHICULAR,
+            requestedPlate: 'BBCD12',
+          }),
+        );
+
+        await service.notifyResident(
+          makeSession({
+            hubId: 'kiosk-1',
+            source: 'hub',
+            residentsNotified: null,
+            createdVisit: null,
+            vehiclePlate: 'BBCD12',
+          }),
+          { residentes_ids: ['r1'] },
+          SCOPE,
+        );
+
+        const notice = lastNotice();
+        expect(notice.pushCopy).toEqual({
+          title: 'Visita esperando en la entrada',
+          body: 'Juan Pérez quiere ingresar, en vehículo. Toca para aprobar o rechazar.',
+        });
+        expect(JSON.stringify(notice.pushCopy)).not.toMatch(
+          /BBCD|BB\*|12\.345|12345/,
+        );
+      });
+
+      it('con la app cerrada, QR del acceso: título propio y advierte que no confirma presencia', async () => {
+        useResidents(resident('r1', FAMILY));
+        visitsService.create.mockResolvedValue(
+          makeVisit({ visitorName: 'Juan Pérez' }),
+        );
+
+        await service.notifyResident(
+          virtualSession(),
+          { residentes_ids: ['r1'] },
+          SCOPE,
+        );
+
+        expect(lastNotice().pushCopy).toEqual({
+          title: 'Visita por el QR del acceso',
+          body: 'Juan Pérez pide ingresar. No confirma que esté en la entrada. Toca para aprobar o rechazar.',
+        });
       });
 
       it('el reenvío de una llamada virtual conserva el canal', async () => {

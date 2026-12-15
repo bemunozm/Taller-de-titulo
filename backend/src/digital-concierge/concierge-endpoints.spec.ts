@@ -620,6 +620,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
         visitId: VISIT_ID,
         residentResponse: 'pending',
         entryRegistered: null,
+        access: null,
       });
     });
 
@@ -647,6 +648,7 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
         visitId: VISIT_ID,
         residentResponse: 'approved',
         entryRegistered: true,
+        access: 'pedestrian',
       });
       expect(JSON.stringify(response.body)).not.toContain('qr-secreto');
     });

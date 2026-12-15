@@ -36,6 +36,61 @@ describe('payload del aviso con la app cerrada', () => {
       });
     });
 
+    it('el texto del emisor se ignora en los eventos que no lo admiten', () => {
+      const delivery = buildPushDelivery({
+        definition: NOTIFICATION_CATALOG['vehicle.pending'],
+        notificationId: 'n-1',
+        targetPath: null,
+        expiresAt: new Date(NOW.getTime() + 120_000),
+        collapseKey: 'attempt-1',
+        pushCopy: { title: 'Patente BBCD12', body: 'Juan Pérez' },
+        now: NOW,
+      });
+
+      expect(delivery?.message).toMatchObject({
+        title: 'Hay un vehículo esperando en el portón',
+        body: 'Abre Vigilia para decidir si entra.',
+      });
+    });
+
+    it('intercom.call usa el texto del emisor (una línea, acotado) y si falta, el del catálogo', () => {
+      const base = {
+        definition: NOTIFICATION_CATALOG['intercom.call'],
+        notificationId: 'n-1',
+        targetPath: '/notifications?item=n-1',
+        expiresAt: new Date(NOW.getTime() + 600_000),
+        collapseKey: 'visit-1',
+        now: NOW,
+      };
+
+      const sent = buildPushDelivery({
+        ...base,
+        pushCopy: {
+          title: 'Visita esperando en la entrada',
+          body: `Ana\nRojas quiere ingresar. ${'x'.repeat(400)}`,
+        },
+      });
+      expect(sent?.message.title).toBe('Visita esperando en la entrada');
+      expect(sent?.message.body.startsWith('Ana Rojas quiere ingresar.')).toBe(
+        true,
+      );
+      expect(sent?.message.body.length).toBeLessThanOrEqual(200);
+
+      const fallback = buildPushDelivery({ ...base, pushCopy: null });
+      expect(fallback?.message).toMatchObject({
+        title: 'Visita esperando en la entrada',
+        body: 'Una visita quiere ingresar. Toca para aprobar o rechazar.',
+      });
+
+      const blank = buildPushDelivery({
+        ...base,
+        pushCopy: { title: '  ', body: 'algo' },
+      });
+      expect(blank?.message.body).toBe(
+        'Una visita quiere ingresar. Toca para aprobar o rechazar.',
+      );
+    });
+
     it('ninguno de los campos que salen es una patente, nombre, RUT, teléfono o unidad', () => {
       for (const definition of listEventDefinitions()) {
         const delivery = buildPushDelivery({
@@ -102,7 +157,7 @@ describe('payload del aviso con la app cerrada', () => {
   describe('urgencia y vida del mensaje', () => {
     it('lo que pide respuesta: urgencia alta y TTL corto', () => {
       const delivery = buildPushDelivery({
-        definition: NOTIFICATION_CATALOG['intercom.call'],
+        definition: NOTIFICATION_CATALOG['vehicle.pending'],
         notificationId: 'n',
         targetPath: '/visits',
         expiresAt: new Date(NOW.getTime() + 15 * 60_000),
@@ -111,6 +166,26 @@ describe('payload del aviso con la app cerrada', () => {
       });
       expect(delivery?.options.urgency).toBe('high');
       expect(delivery?.options.ttlSeconds).toBe(120);
+    });
+
+    it('visita esperando (intercom.call): urgencia alta y TTL de 5 min, acotado a lo que le queda a la solicitud', () => {
+      const base = {
+        definition: NOTIFICATION_CATALOG['intercom.call'],
+        notificationId: 'n',
+        targetPath: '/notifications?item=n',
+        collapseKey: 'visit-1',
+        now: NOW,
+      };
+      const long = buildPushDelivery({
+        ...base,
+        expiresAt: new Date(NOW.getTime() + 30 * 60_000),
+      });
+      expect(long?.options).toMatchObject({ urgency: 'high', ttlSeconds: 300 });
+      const short = buildPushDelivery({
+        ...base,
+        expiresAt: new Date(NOW.getTime() + 90_000),
+      });
+      expect(short?.options.ttlSeconds).toBe(90);
     });
 
     it('el TTL nunca supera lo que falta para que venza la espera', () => {

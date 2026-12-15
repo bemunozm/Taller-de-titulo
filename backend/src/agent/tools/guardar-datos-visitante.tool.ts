@@ -42,6 +42,12 @@ const inputSchema = z.object({
     .max(VISITOR_DATA_MAX_LENGTHS.patente)
     .optional()
     .describe('Patente del vehículo, si el visitante viene motorizado.'),
+  vieneEnVehiculo: z
+    .boolean()
+    .optional()
+    .describe(
+      'Respuesta a "¿Vienes en vehículo?": true si viene en vehículo, false si viene a pie. Decide qué se abre al aprobar (portón o puerta peatonal).',
+    ),
   motivo: z
     .string()
     .min(1)
@@ -63,6 +69,7 @@ const outputSchema = z.object({
     nombre: z.string().nullable(),
     rut: z.string().nullable(),
     patente: z.string().nullable(),
+    vieneEnVehiculo: z.boolean().nullable(),
     motivo: z.string().nullable(),
     casa: z.string().nullable(),
   }),
@@ -103,7 +110,7 @@ export class GuardarDatosVisitanteTool
 {
   readonly name = 'guardar_datos_visitante';
   readonly description =
-    'Guarda un dato del visitante en la sesión actual (nombre, rut o pasaporte, patente, motivo si el visitante lo cuenta por su cuenta, o casa de destino). No se pide ni se guarda teléfono. Se llama una vez por cada dato recolectado, a medida que el visitante lo entrega.';
+    'Guarda un dato del visitante en la sesión actual (nombre, rut o pasaporte, si viene en vehículo, patente, motivo si el visitante lo cuenta por su cuenta, o casa de destino). No se pide ni se guarda teléfono. Se llama una vez por cada dato recolectado, a medida que el visitante lo entrega.';
   readonly inputSchema = inputSchema;
   readonly outputSchema = outputSchema;
   readonly access = 'write' as const;

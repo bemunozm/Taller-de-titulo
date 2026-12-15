@@ -227,6 +227,18 @@ describe('VirtualKioskView: llamar a una casa', () => {
     expect(await screen.findByRole('button', { name: /llamar a una casa/i })).toBeInTheDocument()
   })
 
+  it('aprobada en vehículo: dice que el portón se está abriendo', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    await startCall(user)
+    await screen.findByRole('heading', { name: /llamada a la casa/i })
+    act(() => {
+      socketHub.emit(`visitor:response:${SESSION_ID}`, { sessionId: SESSION_ID, approved: true, entryRegistered: true, access: 'vehicular' })
+      socketHub.emit('concierge:voice_event', { type: 'call_ended', sessionId: SESSION_ID, reason: 'finalized' })
+    })
+    expect(await screen.findByText('El residente autorizó tu ingreso. El portón se está abriendo.')).toBeInTheDocument()
+  })
+
   it('aprobada sin apertura: manda a portería', async () => {
     const user = userEvent.setup()
     renderPage()

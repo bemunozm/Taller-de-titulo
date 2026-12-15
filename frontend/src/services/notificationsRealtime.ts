@@ -4,7 +4,9 @@ import {
   insertNewItem,
   notificationKeys,
 } from '@/helpers/notificationsCache'
-import { syncServerClockFrom } from '@/helpers/serverClock'
+import { serverNowMs, syncServerClockFrom } from '@/helpers/serverClock'
+import { isStaleSystemNotification, patchSettlesNotifications, settledNotificationIds } from '@/helpers/systemNotifications'
+import { closeSystemNotifications } from '@/services/pushClient'
 import { webSocketService } from '@/services/WebSocketService'
 import {
   parseNotificationCounters,
@@ -31,6 +33,27 @@ export interface NotificationsRealtimeOptions {
  */
 export function startNotificationsRealtime({ queryClient, userId, onNewItem }: NotificationsRealtimeOptions): () => void {
   const refetchAll = () => void queryClient.invalidateQueries({ queryKey: notificationKeys.all(userId) })
+
+  // Avisos del sistema (bandeja del teléfono) que ya no sirven: el llamado de una visita que otro integrante
+  // respondió, que venció o que se resolvió con Vigilia abierta en otro equipo. Se revisan al abrir la app, al
+  // volver a verla y cada vez que cambia la lista de pendientes; los de OTROS equipos se cierran cuando allí
+  // se abre Vigilia (no hay un envío "silencioso" que los cierre: iOS lo prohíbe).
+  const closeStaleSystemNotifications = () => {
+    const settled = settledNotificationIds(queryClient.getQueryData<NotificationItem[]>(notificationKeys.pending(userId)))
+    const now = serverNowMs()
+    void closeSystemNotifications((data) => isStaleSystemNotification(data, settled, now))
+  }
+  closeStaleSystemNotifications()
+  const pendingKey = JSON.stringify(notificationKeys.pending(userId))
+  const offPendingCache = queryClient.getQueryCache().subscribe((event) => {
+    // Solo cuando cambian los datos (una lectura o un `setQueryData`), no en cada cambio de estado de la consulta.
+    if (event.type !== 'updated' || event.action.type !== 'success') return
+    if (JSON.stringify(event.query.queryKey) === pendingKey) closeStaleSystemNotifications()
+  })
+  const onVisibility = () => {
+    if (document.visibilityState === 'visible') closeStaleSystemNotifications()
+  }
+  document.addEventListener('visibilitychange', onVisibility)
 
   // El servidor manda los contadores justo después de cada aviso: se espera un momento y, si no
   // llegaron (servidor anterior o evento perdido), se piden. Con los contadores a mano no se consulta.
@@ -66,6 +89,10 @@ export function startNotificationsRealtime({ queryClient, userId, onNewItem }: N
       return
     }
     applyNotificationPatch(queryClient, userId, update.ids, update.patch)
+    if (patchSettlesNotifications(update.patch)) {
+      const ids = new Set(update.ids)
+      void closeSystemNotifications((data) => data.notificationId !== null && ids.has(data.notificationId))
+    }
   })
 
   const offCounters = webSocketService.onNotificationCounters((payload) => {
@@ -86,6 +113,8 @@ export function startNotificationsRealtime({ queryClient, userId, onNewItem }: N
 
   return () => {
     clearCountersTimer()
+    offPendingCache()
+    document.removeEventListener('visibilitychange', onVisibility)
     offNew()
     offUpdated()
     offCounters()

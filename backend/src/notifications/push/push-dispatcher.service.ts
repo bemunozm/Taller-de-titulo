@@ -1,6 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { errorMessage } from '../../common/utils/error-message.util';
-import type { NotificationEventDefinition } from '../catalog/notification-catalog';
+import type {
+  NotificationEventDefinition,
+  PushCopy,
+} from '../catalog/notification-catalog';
 import { PushConfigService } from './push-config.service';
 import {
   TEST_PUSH_OPTIONS,
@@ -29,6 +32,8 @@ export interface PushJob {
   targetPath: string | null;
   expiresAt: Date | null;
   collapseKey: string;
+  /** Texto del emisor (solo eventos con `senderPushCopy`); si no, el del catálogo. */
+  pushCopy?: PushCopy | null;
 }
 
 /** Envíos concurrentes a servicios de push. */
@@ -244,6 +249,7 @@ export class PushDispatcher {
       targetPath: job.targetPath,
       expiresAt: job.expiresAt,
       collapseKey: job.collapseKey,
+      pushCopy: job.pushCopy,
       now,
     });
     if (!delivery) {

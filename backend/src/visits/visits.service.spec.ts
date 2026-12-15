@@ -657,6 +657,24 @@ describe('VisitsService — máquina de estados (Fase 4 · P3)', () => {
       expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
+    it('solicitud del conserje vehicular SIN patente (se rechazó por formato): sigue siendo vehicular, sin patente pedida', async () => {
+      const visit = await service.create(
+        { ...vehicularDto, vehiclePlate: undefined },
+        { initialStatus: VisitStatus.AWAITING_APPROVAL },
+      );
+
+      expect(visit.type).toBe(VisitType.VEHICULAR);
+      expect(visit.requestedPlate).toBeNull();
+      expect(visit.vehicle).toBeUndefined();
+      expect(vehicleRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('una visita vehicular por HTTP (no solicitud) sigue exigiendo la patente', async () => {
+      await expect(
+        service.create({ ...vehicularDto, vehiclePlate: undefined }),
+      ).rejects.toThrow('La patente del vehículo es requerida');
+    });
+
     it('sin opciones (HTTP) nace PENDING, crea el Vehicle temporal y notifica al host', async () => {
       const visit = await service.create(vehicularDto);
 

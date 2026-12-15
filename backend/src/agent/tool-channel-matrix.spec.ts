@@ -111,6 +111,7 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
       getRequestState: jest.fn().mockReturnValue({
         estado: 'aprobada',
         accesoAbierto: false,
+        acceso: 'puerta',
         solicitudEnviada: true,
       }),
       // Sesión sin casa de destino: `abrir_acceso` escala (fail-closed).
@@ -331,6 +332,7 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
       ).resolves.toEqual({
         estado: 'aprobada',
         accesoAbierto: false,
+        acceso: 'puerta',
         solicitudEnviada: true,
       });
     });
@@ -365,6 +367,7 @@ describe('Tools por canal (Fase 4 · P4.B, D8)', () => {
       expect(result).toEqual({
         estado: 'aprobada',
         accesoAbierto: false,
+        acceso: 'puerta',
         solicitudEnviada: true,
       });
       expect(conciergeService.findSessionForTenant).toHaveBeenCalledWith(

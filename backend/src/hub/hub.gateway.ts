@@ -281,6 +281,13 @@ export interface VisitorResponsePayload {
   timestamp: Date;
   visitId?: string | null;
   residentResponse?: 'approved' | 'denied' | 'pending' | null;
+  /**
+   * Solo con una visita aprobada del conserje: qué acceso abre la solicitud
+   * (`vehicular` = portón, `pedestrian` = puerta peatonal), para que la
+   * pantalla nombre lo correcto. Con `entryRegistered: false` es el acceso que
+   * NO se abrió solo.
+   */
+  access?: DoorAccessType;
   message?: string;
   pendingActionId?: string;
   toolName?: string;

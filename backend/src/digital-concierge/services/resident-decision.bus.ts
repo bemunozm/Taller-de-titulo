@@ -1,10 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { errorMessage } from '../../common/utils/error-message.util';
+import type { DoorAccessType } from '../../hub/hub-access-type';
 
 /** Decisión del residente sobre la solicitud de una sesión. */
 export interface ResidentDecision {
   sessionId: string;
   outcome: 'admitted' | 'approved-not-opened' | 'denied';
+  /** Con aprobación: qué acceso abre la solicitud (portón o puerta peatonal). */
+  access?: DoorAccessType;
 }
 
 export type ResidentDecisionListener = (decision: ResidentDecision) => void;

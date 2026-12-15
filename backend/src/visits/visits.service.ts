@@ -746,17 +746,18 @@ export class VisitsService {
 
     // Si es visita vehicular, crear o asociar vehículo
     if (type === VisitType.VEHICULAR) {
-      if (!createVisitDto.vehiclePlate) {
-        throw new BadRequestException(
-          'La patente del vehículo es requerida para visitas vehiculares',
-        );
-      }
-
       if (awaitingApproval) {
         // Solicitud sin aprobar: sin `Vehicle`, así el LPR no la reconoce
         // (la detección cae en la rama "vehículo no registrado" y escala al
-        // conserje). `approve` crea el vehículo desde esta patente.
-        visit.requestedPlate = createVisitDto.vehiclePlate;
+        // conserje). `approve` crea el vehículo desde esta patente. Puede no
+        // traerla: el visitante dijo que venía en vehículo, pero su patente
+        // no se entendió. Igual es vehicular (al aprobar se abre el portón);
+        // sin patente el LPR no la reconoce y el QR sigue sirviendo.
+        visit.requestedPlate = createVisitDto.vehiclePlate || null;
+      } else if (!createVisitDto.vehiclePlate) {
+        throw new BadRequestException(
+          'La patente del vehículo es requerida para visitas vehiculares',
+        );
       } else {
         visit.vehicle = await this.findOrCreateVisitorVehicle(
           this.vehicleRepository,

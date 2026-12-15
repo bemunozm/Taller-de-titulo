@@ -174,7 +174,10 @@ describe('catálogo de avisos (fuente única)', () => {
     it('los avisos que piden respuesta caducan rápido (TTL corto)', () => {
       for (const definition of listEventDefinitions()) {
         if (definition.urgency === 'needs-response') {
-          expect(definition.pushTtlSeconds).toBeLessThanOrEqual(120);
+          // La visita del conserje se puede aprobar mientras la solicitud
+          // siga vigente: su aviso vive hasta 5 min (y nunca más que ella).
+          const max = definition.key === 'intercom.call' ? 300 : 120;
+          expect(definition.pushTtlSeconds).toBeLessThanOrEqual(max);
         }
       }
     });

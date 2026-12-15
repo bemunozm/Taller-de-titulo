@@ -87,6 +87,57 @@ describe('live-voice-outcome', () => {
     });
   });
 
+  describe('nombra lo que se abre (puerta o portón)', () => {
+    it('admitted: dice qué se está abriendo', () => {
+      expect(
+        buildResidentOutcomeContext('admitted', NONCE, { access: 'vehicular' }),
+      ).toContain('Dile que el portón se está abriendo.');
+      expect(
+        buildResidentOutcomeContext('admitted', NONCE, {
+          access: 'pedestrian',
+        }),
+      ).toContain('Dile que la puerta se está abriendo.');
+      expect(buildResidentOutcomeContext('admitted', NONCE)).not.toContain(
+        'se está abriendo',
+      );
+    });
+
+    it('approved-not-opened: nombra el acceso que no se abrió solo', () => {
+      expect(
+        buildResidentOutcomeContext('approved-not-opened', NONCE, {
+          access: 'vehicular',
+        }),
+      ).toContain('El portón no se abrió automáticamente');
+      expect(
+        buildResidentOutcomeContext('approved-not-opened', NONCE, {
+          access: 'pedestrian',
+        }),
+      ).toContain('La puerta no se abrió automáticamente');
+    });
+
+    it('la decisión tardía sigue funcionando con el acceso', () => {
+      const text = buildResidentOutcomeContext('admitted', NONCE, {
+        late: true,
+        access: 'vehicular',
+      });
+      expect(text).toMatch(/DECISIÓN: APROBADA\. Es una respuesta tardía/);
+      expect(text).toContain('el portón se está abriendo');
+    });
+
+    it('delegación: el acceso va en la nota', () => {
+      expect(
+        buildDelegateOutcomeNote('admitted', { access: 'vehicular' }),
+      ).toContain(
+        'DECISIÓN: APROBADA, con el acceso habilitado (el portón se está abriendo)',
+      );
+      expect(
+        buildDelegateOutcomeNote('approved-not-opened', {
+          access: 'vehicular',
+        }),
+      ).toContain('APROBADA, pero el portón no se abrió automáticamente');
+    });
+  });
+
   describe('buildDelegateOutcomeNote (delegación)', () => {
     it.each([
       ['admitted', 'APROBADA, con el acceso habilitado'],

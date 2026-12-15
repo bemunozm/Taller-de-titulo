@@ -5,6 +5,7 @@ import {
   ConciergeAPI,
   parseConciergeVoiceEvent,
   type ConciergeVoiceEvent,
+  type KioskQrAccess,
   type StartVoiceSessionResponse,
   type ToolExecutionResponse,
   type VoiceCallEndReason,
@@ -28,6 +29,7 @@ import { useWakeLock } from '@/hooks/kiosk/useWakeLock';
 import {
   buildResidentOutcomeMessages,
   interpretResidentResponsePayload,
+  readResidentResponseAccess,
   type KioskWaitOutcome,
 } from '@/helpers/kioskResidentResponse';
 import { RATE_LIMIT_MESSAGE, getUserFacingErrorMessage } from '@/helpers/httpErrors';
@@ -419,15 +421,16 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   /**
    * Muestra la decisión del residente (solo DISPLAY: el backend la inyecta a
    * la voz). Fail-closed, ver `buildResidentOutcomeMessages`. Una vez por llamada.
+   * `access`: qué se abre (puerta o portón), si el backend lo informa.
    */
-  const showResidentOutcome = (outcome: KioskWaitOutcome) => {
+  const showResidentOutcome = (outcome: KioskWaitOutcome, access: KioskQrAccess | null = null) => {
     if (residentOutcomeShownRef.current) {
       return;
     }
     residentOutcomeShownRef.current = true;
     callActivity.reset();
     awaitingResidentRef.current = false;
-    const messages = buildResidentOutcomeMessages(outcome);
+    const messages = buildResidentOutcomeMessages(outcome, access);
     setCollectedData((prev) => ({ ...prev, residentResponse: messages.panelResponse }));
     addSystemNotice(messages.transcript);
   };
@@ -518,7 +521,7 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     return kioskSocket.on(`visitor:response:${sessionId}`, (payload) => {
       const outcome = interpretResidentResponsePayload(payload, sessionId);
       if (outcome) {
-        residentOutcomeHandlerRef.current(outcome);
+        residentOutcomeHandlerRef.current(outcome, readResidentResponseAccess(payload));
       }
     });
   }, [sessionId]);

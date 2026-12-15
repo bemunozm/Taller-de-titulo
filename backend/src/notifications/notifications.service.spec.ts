@@ -356,6 +356,42 @@ describe('NotificationsService: tubería única de entrega', () => {
       expect(jobs[0].targetPath).toBe('/traceability/a-1');
     });
 
+    it('el texto del emisor (pushCopy) solo viaja en eventos que lo admiten', async () => {
+      const pushCopy = { title: 'Texto del emisor', body: 'Con datos' };
+      await service.notify({
+        eventKey: 'vehicle.unauthorized',
+        recipients: { organizationId: ORG },
+        message: 'Un vehículo no autorizado intentó la entrada.',
+        routeParams: { attemptId: 'a-1' },
+        pushCopy,
+      });
+
+      const [jobs] = dispatcher.enqueue.mock.calls[0];
+      expect(jobs.every((job) => job.pushCopy === null)).toBe(true);
+    });
+
+    it('intercom.call: el texto del emisor (nombre y canal) viaja a la cola', async () => {
+      const pushCopy = {
+        title: 'Visita esperando en la entrada',
+        body: 'Ana quiere ingresar. Toca para aprobar o rechazar.',
+      };
+      await service.notify({
+        eventKey: 'intercom.call',
+        recipients: { organizationId: ORG, userIds: ['gate-1', 'gate-2'] },
+        message: 'Ana está esperando en la entrada.',
+        response: {
+          expiresAt: new Date(Date.now() + 10 * 60_000),
+          ref: { type: 'concierge-request', id: 'visit-1' },
+        },
+        pushCopy,
+      });
+
+      const [jobs] = dispatcher.enqueue.mock.calls[0];
+      expect(jobs.length).toBeGreaterThan(0);
+      expect(jobs.every((job) => job.pushCopy === pushCopy)).toBe(true);
+      expect(jobs[0].collapseKey).toBe('visit-1');
+    });
+
     it('respeta lo opcional: gate.manual-open viene apagado con la app cerrada y el usuario lo puede prender', async () => {
       resolver.resolve.mockResolvedValue({
         organizationId: ORG,

@@ -32,6 +32,7 @@ import {
 } from './live-call.registry';
 import { LiveSessionCloser } from './live-session-closer';
 import type { ResidentDecision } from './resident-decision.bus';
+import type { DoorAccessType } from '../../hub/hub-access-type';
 import {
   SIDEBAND_CONNECTION_FACTORY,
   type SidebandConnection,
@@ -861,10 +862,10 @@ export class LiveSidebandService implements LiveCallOwner {
       return;
     }
     if (call.outcomeDelivered) {
-      this.deliverLateDecision(call, decision.outcome);
+      this.deliverLateDecision(call, decision.outcome, decision.access);
       return;
     }
-    this.deliverOutcome(call, decision.outcome);
+    this.deliverOutcome(call, decision.outcome, false, decision.access);
   }
 
   /**
@@ -873,7 +874,11 @@ export class LiveSidebandService implements LiveCallOwner {
    * dicho (p. ej. "el residente acaba de aprobar tu ingreso"). Cualquier otra
    * decisión posterior a un desenlace (aprobada/rechazada) se ignora.
    */
-  private deliverLateDecision(call: LiveCall, outcome: ResidentOutcome): void {
+  private deliverLateDecision(
+    call: LiveCall,
+    outcome: ResidentOutcome,
+    access?: DoorAccessType,
+  ): void {
     if (
       call.outcome !== 'no-response' ||
       call.lateDecisionUsed ||
@@ -882,7 +887,7 @@ export class LiveSidebandService implements LiveCallOwner {
       return;
     }
     call.lateDecisionUsed = true;
-    this.deliverOutcome(call, outcome, true);
+    this.deliverOutcome(call, outcome, true, access);
   }
 
   /**
@@ -897,6 +902,7 @@ export class LiveSidebandService implements LiveCallOwner {
     call: LiveCall,
     outcome: ResidentOutcome,
     late = false,
+    access?: DoorAccessType,
   ): void {
     if ((call.outcomeDelivered && !late) || call.terminated) {
       return;
@@ -924,6 +930,7 @@ export class LiveSidebandService implements LiveCallOwner {
       delegation_id: null,
       content: buildResidentOutcomeContext(outcome, call.outcomeNonce, {
         late,
+        access,
       }),
     });
     // 2) Al modelo de la delegación: los append solo guían a la voz y no
@@ -939,7 +946,7 @@ export class LiveSidebandService implements LiveCallOwner {
         content: [
           {
             type: 'input_text',
-            text: buildDelegateOutcomeNote(outcome, { late }),
+            text: buildDelegateOutcomeNote(outcome, { late, access }),
           },
         ],
       },

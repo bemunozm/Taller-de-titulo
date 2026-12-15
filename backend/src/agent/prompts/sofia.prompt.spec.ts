@@ -617,3 +617,28 @@ describe('prompt de voz: quedarse disponible tras la decisión', () => {
     expect(VOICE).toContain('acepta que se vuelva a avisar al residente');
   });
 });
+
+describe('vehículo y acceso que se abre (puerta o portón)', () => {
+  it.each([
+    ['hub', buildSofiaInstructions('15')],
+    ['kiosko', buildSofiaInstructions('15', { accessOpening: false })],
+    ['delegación', buildSofiaDelegateInstructions('15')],
+  ])(
+    '%s: guarda la respuesta a "¿Vienes en vehículo?" en ambos casos',
+    (_name, prompt) => {
+      expect(prompt).toContain(
+        'guardar_datos_visitante(vieneEnVehiculo: true)',
+      );
+      expect(prompt).toContain(
+        'guardar_datos_visitante(vieneEnVehiculo: false)',
+      );
+    },
+  );
+
+  it('delegación: nombra la puerta o el portón según consultar_estado_solicitud', () => {
+    const prompt = buildSofiaDelegateInstructions('15');
+    expect(prompt).toContain('[la puerta | el portón] se está abriendo');
+    expect(prompt).toContain('acceso "puerta"');
+    expect(prompt).toContain('"porton"');
+  });
+});

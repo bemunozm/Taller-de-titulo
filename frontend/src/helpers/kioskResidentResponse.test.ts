@@ -3,6 +3,7 @@ import {
   buildResidentOutcomeMessages,
   interpretKioskSessionStatus,
   interpretResidentResponsePayload,
+  readResidentResponseAccess,
 } from './kioskResidentResponse'
 
 const SESSION_ID = 'session-1'
@@ -145,5 +146,37 @@ describe('buildResidentOutcomeMessages (fail-closed)', () => {
     const messages = buildResidentOutcomeMessages(outcome ?? 'denied')
     expect(messages.agentInstruction).not.toMatch(/bienvenida|puede ingresar/i)
     expect(messages.panelResponse).toBe('approved-not-opened')
+  })
+})
+
+describe('qué se abre: puerta o portón', () => {
+  it.each([
+    [{ approved: true, access: 'vehicular' }, 'vehicular'],
+    [{ approved: true, access: 'pedestrian' }, 'pedestrian'],
+    [{ approved: true }, null],
+    [{ approved: true, access: 'otro' }, null],
+    [null, null],
+    ['texto', null],
+  ])('readResidentResponseAccess(%j) -> %s', (payload, expected) => {
+    expect(readResidentResponseAccess(payload)).toBe(expected)
+  })
+
+  it('aprobada y abierta: la pantalla dice qué se está abriendo', () => {
+    expect(buildResidentOutcomeMessages('admitted', 'pedestrian').transcript).toBe(
+      'El residente aprobó la visita. La puerta se está abriendo.',
+    )
+    expect(buildResidentOutcomeMessages('admitted', 'vehicular').transcript).toBe(
+      'El residente aprobó la visita. El portón se está abriendo.',
+    )
+  })
+
+  it('aprobada sin apertura: nombra lo que no se abrió', () => {
+    expect(buildResidentOutcomeMessages('approved-not-opened', 'vehicular').transcript).toBe(
+      'Solicitud aprobada, pero el portón no se abrió automáticamente. Espera un momento: se avisó a conserjería.',
+    )
+  })
+
+  it('sin access (servidor anterior) mantiene el texto de siempre', () => {
+    expect(buildResidentOutcomeMessages('admitted').transcript).toBe('El residente aprobó la visita. El acceso quedó habilitado.')
   })
 })
