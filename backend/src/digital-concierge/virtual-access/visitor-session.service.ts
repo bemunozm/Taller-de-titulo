@@ -12,6 +12,7 @@ import {
   VISITOR_SESSION_THROTTLED_MESSAGE,
   VisitorSessionFailureLimiter,
 } from './visitor-session-failure-limiter';
+import { findCondominiumName } from './condominium-name';
 import { VisitorSessionTokens } from './visitor-session-tokens';
 
 /** 404 único: token desconocido, deshabilitado, rotado o mal formado (no se distingue la causa). */
@@ -69,7 +70,7 @@ export class VisitorSessionService {
       : null;
     const organizationId = hub?.organizationId ?? null;
     const name = organizationId
-      ? await this.condominiumName(organizationId)
+      ? await findCondominiumName(this.dataSource, organizationId)
       : null;
 
     if (!hub || !organizationId || !name) {
@@ -90,21 +91,5 @@ export class VisitorSessionService {
       expiresAt: issued.expiresAt.toISOString(),
       condominium: { name },
     };
-  }
-
-  /** Nombre público del condominio (better-auth `organization`); `null` si no existe. */
-  private async condominiumName(
-    organizationId: string,
-  ): Promise<string | null> {
-    const rows: unknown = await this.dataSource.query(
-      `SELECT "name" FROM "organization" WHERE "id" = $1 LIMIT 1`,
-      [organizationId],
-    );
-    const first: unknown = Array.isArray(rows) ? rows[0] : undefined;
-    if (typeof first !== 'object' || first === null) {
-      return null;
-    }
-    const name = (first as { name?: unknown }).name;
-    return typeof name === 'string' && name.trim().length > 0 ? name : null;
   }
 }

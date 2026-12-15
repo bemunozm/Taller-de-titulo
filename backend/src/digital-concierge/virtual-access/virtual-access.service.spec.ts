@@ -1,5 +1,5 @@
 import { QueryFailedError } from 'typeorm';
-import type { Repository } from 'typeorm';
+import type { DataSource, Repository } from 'typeorm';
 import type { AuditService } from '../../audit/audit.service';
 import {
   AuditAction,
@@ -24,6 +24,7 @@ describe('VirtualAccessService', () => {
   let invalidate: jest.SpyInstance;
   let audit: { log: jest.Mock };
   let service: VirtualAccessService;
+  let query: jest.Mock;
 
   beforeEach(() => {
     stored = null;
@@ -39,6 +40,7 @@ describe('VirtualAccessService', () => {
         return Promise.resolve(stored);
       }),
     };
+    query = jest.fn().mockResolvedValue([{ name: 'Condominio San Lorenzo' }]);
     cache = new VirtualHubStateCache();
     invalidate = jest.spyOn(cache, 'invalidate');
     audit = { log: jest.fn().mockResolvedValue({}) };
@@ -46,15 +48,39 @@ describe('VirtualAccessService', () => {
       repository as unknown as Repository<Hub>,
       cache,
       audit as unknown as AuditService,
+      { query } as unknown as DataSource,
     );
   });
 
   it('estado inicial: deshabilitado, sin token', async () => {
     await expect(service.getStatus(ORG)).resolves.toEqual({
+      condominiumName: 'Condominio San Lorenzo',
       enabled: false,
       accessToken: null,
       createdAt: null,
       rotatedAt: null,
+    });
+  });
+
+  it('GET, enable, rotate y disable incluyen condominiumName (aunque esté deshabilitado)', async () => {
+    const results = [
+      await service.getStatus(ORG),
+      await service.enable(ORG, ACTOR),
+      await service.rotate(ORG, ACTOR),
+      await service.disable(ORG, ACTOR),
+      await service.getStatus(ORG),
+    ];
+
+    for (const status of results) {
+      expect(status.condominiumName).toBe('Condominio San Lorenzo');
+    }
+  });
+
+  it('organización sin nombre: condominiumName es string vacío, nunca null', async () => {
+    query.mockResolvedValue([]);
+
+    await expect(service.getStatus(ORG)).resolves.toMatchObject({
+      condominiumName: '',
     });
   });
 

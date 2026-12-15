@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
+import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { randomBytes } from 'node:crypto';
-import { QueryFailedError, Repository } from 'typeorm';
+import { type DataSource, QueryFailedError, Repository } from 'typeorm';
 import { AuditService } from '../../audit/audit.service';
 import {
   AuditAction,
@@ -9,10 +9,13 @@ import {
 } from '../../audit/entities/audit-log.entity';
 import { errorMessage } from '../../common/utils/error-message.util';
 import { Hub, HubType } from '../../hub/entities/hub.entity';
+import { findCondominiumName } from './condominium-name';
 import { VirtualHubStateCache } from './virtual-hub-state-cache';
 
 /** Estado del acceso virtual de un condominio, tal como lo ve su administrador. */
 export interface VirtualAccessStatus {
+  /** Nombre público del condominio (el mismo de `POST /concierge/visitor/sessions`). */
+  condominiumName: string;
   enabled: boolean;
   /** Token que codifica el QR del afiche; `null` si está deshabilitado o nunca se activó. */
   accessToken: string | null;
@@ -63,10 +66,11 @@ export class VirtualAccessService {
     @InjectRepository(Hub) private readonly hubRepository: Repository<Hub>,
     private readonly stateCache: VirtualHubStateCache,
     private readonly auditService: AuditService,
+    @InjectDataSource() private readonly dataSource: DataSource,
   ) {}
 
   async getStatus(organizationId: string): Promise<VirtualAccessStatus> {
-    return this.toStatus(await this.findHub(organizationId));
+    return this.toStatus(organizationId, await this.findHub(organizationId));
   }
 
   async enable(
@@ -75,7 +79,7 @@ export class VirtualAccessService {
   ): Promise<VirtualAccessStatus> {
     const existing = await this.findHub(organizationId);
     if (existing?.active && existing.publicAccessToken) {
-      return this.toStatus(existing);
+      return this.toStatus(organizationId, existing);
     }
 
     const now = new Date();
@@ -112,7 +116,7 @@ export class VirtualAccessService {
         if (!winner) {
           throw error;
         }
-        return this.toStatus(winner);
+        return this.toStatus(organizationId, winner);
       }
     }
     this.stateCache.invalidate(hub.hubId);
@@ -122,7 +126,7 @@ export class VirtualAccessService {
       hub,
       actorUserId,
     );
-    return this.toStatus(hub);
+    return this.toStatus(organizationId, hub);
   }
 
   async rotate(
@@ -132,14 +136,14 @@ export class VirtualAccessService {
     const hub = await this.findHub(organizationId);
     if (!hub?.active) {
       // Rotar un acceso inexistente o deshabilitado no tiene sentido: primero se activa.
-      return this.toStatus(hub);
+      return this.toStatus(organizationId, hub);
     }
     hub.publicAccessToken = newAccessToken();
     hub.publicAccessTokenRotatedAt = new Date();
     const saved = await this.hubRepository.save(hub);
     this.stateCache.invalidate(saved.hubId);
     await this.audit(AuditAction.UPDATE, 'rotate', saved, actorUserId);
-    return this.toStatus(saved);
+    return this.toStatus(organizationId, saved);
   }
 
   async disable(
@@ -148,14 +152,14 @@ export class VirtualAccessService {
   ): Promise<VirtualAccessStatus> {
     const hub = await this.findHub(organizationId);
     if (!hub?.active) {
-      return this.toStatus(hub);
+      return this.toStatus(organizationId, hub);
     }
     hub.active = false;
     hub.publicAccessToken = null;
     const saved = await this.hubRepository.save(hub);
     this.stateCache.invalidate(saved.hubId);
     await this.audit(AuditAction.UPDATE, 'disable', saved, actorUserId);
-    return this.toStatus(saved);
+    return this.toStatus(organizationId, saved);
   }
 
   private findHub(organizationId: string): Promise<Hub | null> {
@@ -164,9 +168,16 @@ export class VirtualAccessService {
     });
   }
 
-  private toStatus(hub: Hub | null): VirtualAccessStatus {
+  private async toStatus(
+    organizationId: string,
+    hub: Hub | null,
+  ): Promise<VirtualAccessStatus> {
+    // Sin nombre (organización inexistente) se devuelve '': el campo siempre es string.
+    const condominiumName =
+      (await findCondominiumName(this.dataSource, organizationId)) ?? '';
     if (!hub) {
       return {
+        condominiumName,
         enabled: false,
         accessToken: null,
         createdAt: null,
@@ -174,6 +185,7 @@ export class VirtualAccessService {
       };
     }
     return {
+      condominiumName,
       enabled: hub.active && hub.publicAccessToken !== null,
       accessToken: hub.active ? hub.publicAccessToken : null,
       createdAt: hub.createdAt.toISOString(),

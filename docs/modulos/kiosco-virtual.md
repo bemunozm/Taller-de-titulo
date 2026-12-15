@@ -19,7 +19,7 @@ Codigo: `backend/src/digital-concierge/virtual-access/`.
   - Claims: `{ v, hubId, organizationId, visitorId (aleatorio, 128 bits), tokenFingerprint, exp }`. Vigencia 20 minutos, sin renovacion (para seguir, se abre otra sesion con el mismo QR).
   - Clave de firma DERIVADA con HKDF-SHA256 desde `BETTER_AUTH_SECRET` (que el backend ya exige) con la etiqueta fija `vigilia.visitor-session.v1`. No hay variables de entorno nuevas. Rotar `BETTER_AUTH_SECRET` invalida las sesiones (duran 20 min).
   - `tokenFingerprint` = HMAC del `publicAccessToken` vigente (otro dominio de la misma clave): no revela el token y cambia al rotarlo.
-  - Se envia en el header `X-Visitor-Token` (no `Authorization`: asi `AuthGuard` y better-auth nunca lo interpretan).
+  - Se envia en el header `X-Visitor-Token` (no `Authorization`: asi `AuthGuard` y better-auth nunca lo interpretan). CORS: `X-Visitor-Token` esta en `allowedHeaders` de `buildHttpCorsOptions` (sin eso el preflight cruzado del canje falla). No hay otra lista de headers permitidos ni de headers redactados en logs; el backend no registra headers de acceso.
 
 ## Flujo
 
@@ -44,7 +44,7 @@ Una sesion de visitante solo entra a rutas marcadas con `@AllowVisitorSessions()
 
 | Ruta | Efecto |
 | --- | --- |
-| `GET` | `{ enabled, accessToken \| null, createdAt, rotatedAt }` |
+| `GET` | `{ condominiumName, enabled, accessToken \| null, createdAt \| null, rotatedAt \| null }` (la misma forma devuelven enable, rotate y disable) |
 | `POST /enable` | crea el kiosco virtual o lo reactiva con un token NUEVO; idempotente (si ya esta activo no cambia nada) |
 | `POST /rotate` | token nuevo: el afiche anterior y todas las sesiones vigentes dejan de servir |
 | `POST /disable` | desactivacion logica (`active = false`) y borra el token (reactivar no revive el afiche viejo ni las sesiones) |
@@ -90,3 +90,5 @@ Todos los limitadores usan `req.ip`, que Express resuelve con `TRUST_PROXY` (mai
 Las cuatro rutas de gestion exigen SOLO este permiso (constante `VIRTUAL_ACCESS_PERMISSION`). Lo tienen el rol de sistema **Administrador** y el **Super Administrador** (recibe todos los permisos por definicion, aunque sin condominio las rutas responden 403). El **Conserje** NO lo tiene aunque conserve `digital-concierge.manage`; tampoco Residente, Seguridad ni Desarrollador.
 
 Como llega a una base existente: sin migracion. `DataInitializationService.onModuleInit` corre en cada arranque: (1) inserta en `permission` los permisos de `DEFAULT_PERMISSIONS` que falten y (2) `syncSystemRoles` deja cada rol de sistema con EXACTAMENTE los permisos de `DEFAULT_ROLES` (agrega y quita). Los roles son globales (no hay roles por condominio), asi que tras desplegar y reiniciar, el Administrador de todos los condominios existentes lo recibe sin pasos manuales. Los roles personalizados (no de sistema) no se tocan: si alguno debe tenerlo, se asigna a mano desde la pantalla de roles. Los usuarios ya con sesion lo ven al recargar su sesion/permisos.
+
+`condominiumName` es el nombre publico del condominio (el mismo `condominium.name` de `POST /concierge/visitor/sessions`, leido de la tabla `organization` con `findCondominiumName`); sirve para rotular el afiche sin abrir una sesion publica. Siempre es `string` (`''` si la organizacion no tuviera nombre) y viene tambien con el acceso deshabilitado.

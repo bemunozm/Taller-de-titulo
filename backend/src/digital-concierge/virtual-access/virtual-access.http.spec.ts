@@ -28,6 +28,7 @@ describe('Acceso virtual (HTTP)', () => {
   const ORG = '11111111-1111-4111-8111-111111111111';
   const ACCESS_TOKEN = 'AbCdEfGhIjKlMnOpQrStUv';
   const STATUS = {
+    condominiumName: 'Condominio San Lorenzo',
     enabled: true,
     accessToken: ACCESS_TOKEN,
     createdAt: '2026-12-15T12:00:00.000Z',

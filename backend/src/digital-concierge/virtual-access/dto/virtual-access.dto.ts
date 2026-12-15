@@ -2,6 +2,12 @@ import { ApiProperty } from '@nestjs/swagger';
 
 /** Documentación Swagger de `VirtualAccessStatus`. */
 export class VirtualAccessStatusDto {
+  @ApiProperty({
+    description:
+      'Nombre público del condominio (el mismo de condominium.name en POST /concierge/visitor/sessions); para rotular el afiche',
+  })
+  condominiumName: string;
+
   @ApiProperty({ description: 'El QR impreso está funcionando' })
   enabled: boolean;
 

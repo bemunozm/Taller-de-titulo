@@ -16,6 +16,10 @@ describe('buildHttpCorsOptions', () => {
     expect(options.allowedHeaders).toContain('Idempotency-Key');
   });
 
+  it('permite X-Visitor-Token (sesión del visitante del kiosco virtual)', () => {
+    expect(options.allowedHeaders).toContain('X-Visitor-Token');
+  });
+
   it('permite la credencial del kiosko, pero no Authorization ni x-api-key', () => {
     expect(options.allowedHeaders).toEqual(
       expect.arrayContaining(['Content-Type', 'X-Hub-Id', 'X-Hub-Secret']),
