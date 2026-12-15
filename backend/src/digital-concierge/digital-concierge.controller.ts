@@ -79,6 +79,25 @@ export class DigitalConciergeController {
   ) {}
 
   /**
+   * Las rutas legacy de voz Realtime (`session/start`, `agent-config`,
+   * `execute-tool`) son del citófono físico (vigilia-hub). El kiosko web usa
+   * `/concierge/voice/sessions` y nunca estas rutas: una credencial de kiosko
+   * robada no debe poder pedir un token efímero de OpenAI ni ejecutar tools.
+   * Solo restringe a dispositivos; el camino humano no cambia. El canal lo
+   * deriva el backend de la credencial autenticada.
+   */
+  private assertPhysicalHubIfDevice(req: ConciergeRequest): void {
+    if (
+      req.hub &&
+      this.authorizedContextFactory.fromRequest(req).channel !== 'physical-hub'
+    ) {
+      throw new ForbiddenException(
+        'Esta ruta es solo del citófono físico; el kiosko web usa /concierge/voice/sessions',
+      );
+    }
+  }
+
+  /**
    * POST /concierge/session/start
    * Inicia una nueva sesión del conserje digital
    * Retorna el sessionId y token efímero para WebRTC
@@ -106,6 +125,7 @@ export class DigitalConciergeController {
     }
     // El organizationId SIEMPRE viene de request.tenantContext, que el guard
     // del hub pobló con el condominio del dispositivo.
+    this.assertPhysicalHubIfDevice(req);
     const organizationId: string | null =
       req.tenantContext?.organizationId ?? null;
 
@@ -175,6 +195,7 @@ export class DigitalConciergeController {
     @Param() { houseNumber }: HouseNumberParamDto,
     @Req() req: ConciergeRequest,
   ): AgentConfigResponseDto {
+    this.assertPhysicalHubIfDevice(req);
     const ctx = this.authorizedContextFactory.fromRequest(req);
     const tools = this.toolRegistry.getAvailableFor(ctx);
 
@@ -219,6 +240,7 @@ export class DigitalConciergeController {
     @Body() dto: ExecuteToolDto,
     @Req() req: ConciergeRequest,
   ): Promise<ToolResultDto> {
+    this.assertPhysicalHubIfDevice(req);
     this.logger.debug(
       `Executing tool: ${dto.toolName} for session: ${sessionId}`,
     );

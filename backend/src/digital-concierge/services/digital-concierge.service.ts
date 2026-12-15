@@ -1497,7 +1497,11 @@ export class DigitalConciergeService {
           mensajeInvalido = `El RUT que se entendió es ${describeUnderstoodRut(rutInput)} y su dígito verificador no coincide: seguramente se oyó mal un dígito. Léeselo al visitante tal cual y pídele que lo repita despacio, dígito por dígito.`;
         }
       } else if (isValidPassport(rutInput)) {
-        session.visitorRut = rutInput.trim().toUpperCase();
+        // Misma forma con la que se validó (`isValidPassport` quita los
+        // espacios): un pasaporte dictado "A B 1 2 3 ..." se guarda sin ellos
+        // y cabe siempre en la columna (varchar 32; un pasaporte válido tiene
+        // como máximo 12 caracteres).
+        session.visitorRut = rutInput.replace(/\s/g, '').toUpperCase();
         patch.visitorRut = session.visitorRut;
       } else {
         campoInvalido = 'rut';

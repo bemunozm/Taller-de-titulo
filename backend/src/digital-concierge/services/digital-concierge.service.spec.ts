@@ -193,6 +193,31 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       expect(session.visitorRut).toBe('AB123456');
     });
 
+    it('guarda el pasaporte dictado con espacios sin ellos y dentro del largo de la columna (32)', async () => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, {
+        rut: 'a b 1 2 3 4 5 6 7',
+      });
+
+      expect(result.ok).toBe(true);
+      expect(session.visitorRut).toBe('AB1234567');
+      expect(session.visitorRut).not.toMatch(/\s/);
+      expect((session.visitorRut ?? '').length).toBeLessThanOrEqual(32);
+    });
+
+    it('un pasaporte con espacios que supera el largo válido se rechaza sin guardar nada', async () => {
+      const session = makeSession();
+
+      const result = await service.saveVisitorData(session, {
+        rut: 'a b c d 1 2 3 4 5 6 7 8 9 0',
+        nombre: 'Ana',
+      });
+
+      expect(result.ok).toBe(false);
+      expect(session.visitorRut).toBeNull();
+    });
+
     it('rechaza un valor que no parece RUT ni pasaporte válido', async () => {
       const session = makeSession();
 
