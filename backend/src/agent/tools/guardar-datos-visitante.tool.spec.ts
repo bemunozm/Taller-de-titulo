@@ -78,7 +78,6 @@ describe('GuardarDatosVisitanteTool', () => {
       saved: {
         nombre: 'Juan',
         rut: null,
-        telefono: null,
         patente: null,
         motivo: null,
         casa: null,
@@ -108,7 +107,6 @@ describe('GuardarDatosVisitanteTool', () => {
       saved: {
         nombre: null,
         rut: null,
-        telefono: null,
         patente: null,
         motivo: null,
         casa: null,
@@ -127,6 +125,44 @@ describe('GuardarDatosVisitanteTool', () => {
    * `concierge_sessions`. Antes un nombre de 200 caracteres llegaba a la BD
    * (varchar(128)) y respondía 500.
    */
+  describe('catálogo sin teléfono', () => {
+    it('el esquema que ve el modelo no incluye telefono, pero conserva motivo', () => {
+      const shape = tool.inputSchema.shape;
+      expect(shape).not.toHaveProperty('telefono');
+      expect(shape).toHaveProperty('motivo');
+      expect(shape).toHaveProperty('nombre');
+      expect(shape).toHaveProperty('rut');
+      expect(shape).toHaveProperty('patente');
+      expect(tool.description).not.toMatch(/tel[eé]fono, patente/i);
+    });
+
+    it('un cliente con el catálogo viejo que manda telefono no falla: el campo se ignora', () => {
+      const parsed = tool.inputSchema.safeParse({
+        nombre: 'Ana',
+        telefono: '912345678',
+      });
+      expect(parsed.success).toBe(true);
+      expect(parsed.success && parsed.data).toEqual({ nombre: 'Ana' });
+    });
+
+    it('el campo inválido de una respuesta ok:false solo puede ser rut o patente', () => {
+      expect(
+        tool.outputSchema.safeParse({
+          message: 'x',
+          saved: {
+            nombre: null,
+            rut: null,
+            patente: null,
+            motivo: null,
+            casa: null,
+          },
+          ok: false,
+          campo: 'telefono',
+        }).success,
+      ).toBe(false);
+    });
+  });
+
   describe('topes de la entrada', () => {
     /** Largo de una columna varchar de ConciergeSession según TypeORM. */
     function columnLength(property: keyof ConciergeSession): number {

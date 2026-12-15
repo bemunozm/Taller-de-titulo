@@ -9,17 +9,15 @@ import type { VigiliaTool } from '../types/vigilia-tool.type';
  * Topes de la entrada (Fase 4 · P6.M, corrección QA), acordes a las columnas
  * de `concierge_sessions`. `nombre`, `motivo` y `casa` se guardan tal cual:
  * mismo largo que la columna (128 / 256 / 50); antes un valor más largo
- * llegaba a la BD y respondía 500. `rut`, `telefono` y `patente` se
- * normalizan y validan antes de guardarse (RUT formateado, +569XXXXXXXX,
- * patente sin espacios) y el valor guardado cabe en su columna (32 / 15 /
- * 10); el tope de la entrada dictada es mayor para tolerar espacios, guiones
+ * llegaba a la BD y respondía 500. `rut` y `patente` se
+ * normalizan y validan antes de guardarse (RUT formateado, patente sin
+ * espacios) y el valor guardado cabe en su columna (32 / 10); el tope de la entrada dictada es mayor para tolerar espacios, guiones
  * y un RUT dictado en palabras (hasta 120, ver `normalizeSpokenRut`), y acota
  * el texto que vuelve en el mensaje de error.
  */
 export const VISITOR_DATA_MAX_LENGTHS = {
   nombre: 128,
   rut: SPOKEN_RUT_MAX_LENGTH,
-  telefono: 32,
   patente: 20,
   motivo: 256,
   casa: 50,
@@ -38,12 +36,6 @@ const inputSchema = z.object({
     .max(VISITOR_DATA_MAX_LENGTHS.rut)
     .optional()
     .describe('RUT o pasaporte del visitante, tal como lo dictó.'),
-  telefono: z
-    .string()
-    .min(1)
-    .max(VISITOR_DATA_MAX_LENGTHS.telefono)
-    .optional()
-    .describe('Teléfono de contacto del visitante.'),
   patente: z
     .string()
     .min(1)
@@ -70,18 +62,17 @@ const outputSchema = z.object({
   saved: z.object({
     nombre: z.string().nullable(),
     rut: z.string().nullable(),
-    telefono: z.string().nullable(),
     patente: z.string().nullable(),
     motivo: z.string().nullable(),
     casa: z.string().nullable(),
   }),
   // Cierre de brecha Fase 1 → Fase 2 (ver `DigitalConciergeService.saveVisitorData`
   // y `common/utils/chilean-format.util.ts`): `ok: false` indica que uno de
-  // los campos declarados por voz (rut/telefono/patente) no pasó la
+  // los campos declarados por voz (rut/patente) no pasó la
   // validación de dominio y NO se guardó — `campo`/`mensaje` le dicen a
   // Sofía (agent/prompts/sofia.prompt.ts) qué pedirle de nuevo al visitante.
   ok: z.boolean(),
-  campo: z.enum(['rut', 'telefono', 'patente']).optional(),
+  campo: z.enum(['rut', 'patente']).optional(),
   mensaje: z.string().optional(),
 });
 type GuardarDatosVisitanteOutput = z.infer<typeof outputSchema>;
@@ -112,7 +103,7 @@ export class GuardarDatosVisitanteTool
 {
   readonly name = 'guardar_datos_visitante';
   readonly description =
-    'Guarda un dato del visitante en la sesión actual (nombre, rut, teléfono, patente, motivo o casa de destino). Se llama una vez por cada dato recolectado, a medida que el visitante lo entrega.';
+    'Guarda un dato del visitante en la sesión actual (nombre, rut o pasaporte, patente, motivo si el visitante lo cuenta por su cuenta, o casa de destino). No se pide ni se guarda teléfono. Se llama una vez por cada dato recolectado, a medida que el visitante lo entrega.';
   readonly inputSchema = inputSchema;
   readonly outputSchema = outputSchema;
   readonly access = 'write' as const;
