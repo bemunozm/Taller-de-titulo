@@ -217,12 +217,12 @@ describe('buildSofiaInstructions', () => {
       );
     });
 
-    it('al pedir el RUT dice la finalidad una vez; el teléfono no la repite', () => {
+    it('al pedir el RUT dice la finalidad una vez; el vehículo no la repite', () => {
       expect(prompt).toContain(
         'Para registrar tu visita, ¿me podrías dar tu RUT o pasaporte, por favor?',
       );
       expect(prompt).toContain(
-        'Si ok:true, di: "Perfecto. ¿Y un número de teléfono de contacto?"',
+        'Si ok:true, di: "Perfecto. ¿Vienes en vehículo?"',
       );
       expect(prompt).toContain('No la repitas en cada pregunta');
     });
@@ -288,7 +288,7 @@ describe('buildSofiaVoiceInstructions (Live API, modelo de voz)', () => {
       'su voz se procesa en tiempo real con un proveedor de inteligencia artificial',
     );
     expect(VOICE).toContain(
-      'se registran los datos de su visita (nombre, RUT, teléfono, patente y motivo) para autorizar su ingreso',
+      'se registran los datos de su visita (nombre, RUT o pasaporte y, si viene en vehículo, la patente) para autorizar su ingreso',
     );
     expect(VOICE).toContain('el aviso de privacidad está en el acceso');
     // No promete lo que no sabe (p. ej. "no se graba").
@@ -354,7 +354,7 @@ describe('buildSofiaVoiceInstructions (Live API, modelo de voz)', () => {
 
   it('delegation policy: disparador por cada respuesta del trámite y sin promesas vacías', () => {
     expect(VOICE).toContain(
-      'Cada vez que el visitante responde una pregunta del trámite (nombre, RUT o pasaporte, teléfono, si viene en vehículo, patente, motivo), genera <|SpawnThinking|> en ese mismo turno.',
+      'Cada vez que el visitante responde una pregunta del trámite (nombre, RUT o pasaporte, si viene en vehículo, patente), genera <|SpawnThinking|> en ese mismo turno.',
     );
     expect(VOICE).toContain(
       'Nunca digas "un segundo", "déjame revisar" o algo similar sin generar <|SpawnThinking|>',
@@ -365,7 +365,7 @@ describe('buildSofiaVoiceInstructions (Live API, modelo de voz)', () => {
   });
 
   it('RUT: invita a dictarlo con calma, no interrumpe las cifras y delega al terminar', () => {
-    expect(VOICE).toContain('# Datos dictados (RUT, teléfono, patente)');
+    expect(VOICE).toContain('# Datos dictados (RUT, patente)');
     expect(VOICE).toContain('dictarlo con calma');
     expect(VOICE).toContain('no lo interrumpas ni lo corrijas');
     expect(VOICE).toContain('terminó de dictar su RUT');
@@ -383,6 +383,86 @@ describe('buildSofiaVoiceInstructions (Live API, modelo de voz)', () => {
     expect(VOICE).not.toContain('buscar_residente');
     expect(VOICE).not.toContain('finalizar_llamada');
     expect(VOICE).not.toContain('abrir_acceso');
+  });
+});
+
+/**
+ * Decisión de producto: el conserje solo pide nombre, RUT o pasaporte y, si
+ * viene en vehículo, la patente. Ya no pide teléfono ni motivo; el motivo
+ * contado espontáneamente se acepta sin repreguntar y el teléfono no se
+ * guarda.
+ */
+describe('datos que pide Sofía (sin teléfono ni motivo)', () => {
+  const VARIANTS: Array<[string, string]> = [
+    ['hub físico', buildSofiaInstructions('15', { accessOpening: true })],
+    ['kiosko web', buildSofiaInstructions('15', { accessOpening: false })],
+    ['voz gpt-live', buildSofiaVoiceInstructions('15', 'a1b2c3d4')],
+    ['delegado', buildSofiaDelegateInstructions('15')],
+  ];
+
+  describe.each(VARIANTS)('%s', (_name, prompt) => {
+    it('no pide ni guarda el teléfono ni el motivo de la visita', () => {
+      expect(prompt).not.toMatch(/n[uú]mero de tel[eé]fono de contacto/i);
+      expect(prompt).not.toContain('guardar_datos_visitante(telefono');
+      expect(prompt).not.toContain('campo:"telefono"');
+      expect(prompt).not.toContain('¿Cuál es el motivo de tu visita?');
+      expect(prompt).not.toMatch(/c\) Tel[eé]fono|e\) Motivo/);
+      expect(prompt.replace(/\s+/g, ' ')).toMatch(
+        /no pidas tel[eé]fono ni motivo de la visita/i,
+      );
+    });
+
+    it('sí pide nombre, RUT o pasaporte y vehículo/patente', () => {
+      // La voz delega el guardado en el backend: lo nombra como lista, no como llamada.
+      expect(prompt).toMatch(
+        /guardar_datos_visitante\(nombre|guardar datos del visitante \(nombre, RUT o pasaporte, patente\)/,
+      );
+      expect(prompt).toContain('RUT o pasaporte');
+      expect(prompt).toMatch(/¿Vienes en vehículo\?|si viene en vehículo/);
+      expect(prompt).toMatch(/guardar_datos_visitante\(patente|patente/);
+    });
+
+    it('acepta el motivo espontáneo sin repreguntar y no guarda un teléfono ofrecido', () => {
+      const flat = prompt.replace(/\s+/g, ' ');
+      expect(flat).toMatch(/espont[aá]neamente|por su cuenta/);
+      expect(flat).toMatch(/no lo pidas/i);
+    });
+  });
+
+  it('tras el vehículo pasa directo a buscar al residente', () => {
+    expect(VARIANTS[0][1]).toContain(
+      'Luego di: "Excelente, déjame buscar al residente." y pasa directo al paso 3.',
+    );
+    expect(VARIANTS[3][1]).toContain(
+      'Luego di: "Excelente, déjame buscar al residente." y pasa directo al paso 2.',
+    );
+  });
+
+  it('el RUT fallido sigue sin bloquear la visita y ahora continúa con el vehículo', () => {
+    expect(VARIANTS[3][1]).toContain(
+      'y continúa con el vehículo. Nunca bloquees la visita por el RUT.',
+    );
+  });
+
+  it('la voz conserva el literal de delegación', () => {
+    expect(VARIANTS[2][1]).toContain('Generate <|SpawnThinking|>');
+  });
+
+  it('la respuesta honesta sobre los datos enumera solo lo que se registra', () => {
+    const voice = VARIANTS[2][1];
+    expect(voice).toContain(
+      'se registran los datos de su visita (nombre, RUT o pasaporte y, si viene en vehículo, la patente)',
+    );
+    expect(voice).not.toMatch(/\(nombre, RUT, tel[eé]fono/);
+    expect(voice).not.toContain('patente y motivo');
+  });
+
+  it('el texto de privacidad compartido no lista teléfono ni motivo como datos pedidos', () => {
+    const text = VARIANTS[0][1];
+    expect(text).toContain(
+      'Pide solo los datos del flujo: nombre, RUT o pasaporte y patente',
+    );
+    expect(text).not.toContain('teléfono, patente');
   });
 });
 

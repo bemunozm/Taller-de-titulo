@@ -17,6 +17,7 @@ import {
   VIRTUAL_INTERCOM_CALL_DISCLAIMER,
   VIRTUAL_INTERCOM_CALL_TITLE,
   intercomCallExpiresAt,
+  type SaveVisitorDataInput,
 } from './digital-concierge.service';
 import {
   ConciergeSession,
@@ -236,29 +237,46 @@ describe('DigitalConciergeService.saveVisitorData', () => {
     });
   });
 
-  describe('teléfono', () => {
-    it('normaliza un teléfono nacional válido a formato E.164 chileno', async () => {
+  describe('teléfono (ya no se pide ni se guarda)', () => {
+    it('ignora un `telefono` que mande un cliente con el catálogo viejo: no lo guarda, no falla y no escribe nada', async () => {
       const session = makeSession();
 
       const result = await service.saveVisitorData(session, {
         telefono: '912345678',
-      });
+      } as SaveVisitorDataInput);
 
       expect(result.ok).toBe(true);
-      expect(session.visitorPhone).toBe('+56912345678');
-      expect(result.saved.telefono).toBe('+56912345678');
+      expect(session.visitorPhone).toBeNull();
+      expect(result.saved).not.toHaveProperty('telefono');
+      expect(sessionRepository.update).not.toHaveBeenCalled();
     });
 
-    it('NO guarda un teléfono que no normaliza a un formato chileno válido', async () => {
+    it('un teléfono inválido tampoco reporta campo inválido (ya no se valida)', async () => {
       const session = makeSession();
 
       const result = await service.saveVisitorData(session, {
+        nombre: 'Ana',
         telefono: '123',
-      });
+      } as SaveVisitorDataInput);
 
-      expect(result.ok).toBe(false);
-      expect(result.campo).toBe('telefono');
-      expect(session.visitorPhone).toBeNull();
+      expect(result.ok).toBe(true);
+      expect(result.campo).toBeUndefined();
+      expect(session.visitorName).toBe('Ana');
+    });
+  });
+
+  describe('motivo (solo si el visitante lo cuenta por su cuenta)', () => {
+    it('guarda el motivo si llega, y sin motivo la sesión queda sin él', async () => {
+      const session = makeSession({ visitReason: null });
+
+      await service.saveVisitorData(session, { nombre: 'Ana' });
+      expect(session.visitReason).toBeNull();
+
+      const result = await service.saveVisitorData(session, {
+        motivo: 'Dejar un pedido',
+      });
+      expect(result.ok).toBe(true);
+      expect(session.visitReason).toBe('Dejar un pedido');
     });
   });
 
@@ -331,7 +349,7 @@ describe('DigitalConciergeService.saveVisitorData', () => {
 
       await service.saveVisitorData(session, {
         nombre: 'Juan Pérez',
-        telefono: '912345678',
+        motivo: 'Dejar un pedido',
       });
 
       expect(sessionRepository.update).toHaveBeenCalledTimes(1);
@@ -342,7 +360,7 @@ describe('DigitalConciergeService.saveVisitorData', () => {
       expect(criteria).toEqual({ id: 'session-row-1' });
       expect(patch).toEqual({
         visitorName: 'Juan Pérez',
-        visitorPhone: '+56912345678',
+        visitReason: 'Dejar un pedido',
       });
       expect(sessionRepository.save).not.toHaveBeenCalled();
     });
@@ -514,19 +532,19 @@ describe('DigitalConciergeService.saveVisitorData', () => {
   });
 
   describe('múltiples campos en una sola llamada', () => {
-    it('guarda los campos válidos y reporta solo el primer campo inválido (prioridad rut > telefono > patente)', async () => {
+    it('guarda los campos válidos y reporta solo el primer campo inválido (prioridad rut > patente)', async () => {
       const session = makeSession();
 
       const result = await service.saveVisitorData(session, {
         rut: '12345678-9', // inválido
-        telefono: '912345678', // válido
+        nombre: 'Ana', // válido
         patente: 'abc123', // inválido
       });
 
       expect(result.ok).toBe(false);
       expect(result.campo).toBe('rut');
       expect(session.visitorRut).toBeNull();
-      expect(session.visitorPhone).toBe('+56912345678'); // sí se guarda pese al error en rut
+      expect(session.visitorName).toBe('Ana'); // sí se guarda pese al error en rut
       expect(session.vehiclePlate).toBeNull();
     });
   });
@@ -640,7 +658,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       visitorRut: null,
       visitorPhone: null,
       vehiclePlate: null,
-      visitReason: 'Visita',
+      visitReason: null,
       destinationHouse: '15',
       residentsNotified: [{ id: 'resident-1', name: 'Ana' }],
       residentResponse: 'pending',
@@ -788,6 +806,40 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
           hostId: 'resident-1',
         }),
       );
+    });
+
+    it('notifica solo con nombre y casa: sin RUT, teléfono ni motivo; la visita no lleva teléfono ni motivo de relleno', async () => {
+      usersService.findOne.mockResolvedValue({
+        id: 'resident-1',
+        name: 'Ana',
+        family: { organizationId: ORG },
+      });
+      visitsService.create.mockResolvedValue(makeVisit());
+      const session = makeSession({
+        residentsNotified: null,
+        createdVisit: null,
+        visitorRut: null,
+        visitorPhone: null,
+        visitReason: null,
+        vehiclePlate: null,
+      });
+
+      const result = await service.notifyResident(
+        session,
+        { residentes_ids: ['resident-1'] },
+        { tenantId: ORG, isSuperAdmin: false },
+      );
+
+      expect(result.notificado).toBe(true);
+      const [dto] = visitsService.create.mock.calls[0] as [
+        Record<string, unknown>,
+      ];
+      expect(dto.visitorPhone).toBeUndefined();
+      expect(dto.reason).toBeUndefined();
+      expect(dto.visitorRut).toBeUndefined();
+      expect(
+        JSON.stringify(notificationsService.notify.mock.calls),
+      ).not.toMatch(/motivo|tel[eé]fono|reason|phone/i);
     });
 
     describe('validez de la visita (VISIT_CONCIERGE_VALIDITY_HOURS, QA N1)', () => {

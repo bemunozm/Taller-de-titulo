@@ -697,7 +697,7 @@ describe('DigitalConciergeView: pantallas fijas (sin scroll)', () => {
     mockBackend({
       toolData: {
         guardar_datos_visitante: {
-          saved: { nombre: 'Ana Pérez', rut: '12.345.678-5', telefono: '+56911112222', patente: 'abcd12', motivo: 'Entrega' },
+          saved: { nombre: 'Ana Pérez', rut: '12.345.678-5', patente: 'abcd12', motivo: 'Entrega' },
         },
       },
     })
@@ -719,18 +719,51 @@ describe('DigitalConciergeView: pantallas fijas (sin scroll)', () => {
     expect(within(log).getByText('Visitante')).toBeInTheDocument()
     expect(within(log).getByText('Hola, vengo a dejar un paquete')).toBeInTheDocument()
 
-    // Datos recopilados: los cinco, en un bloque propio.
+    // Datos recopilados: en un bloque propio (sin teléfono: el conserje ya no lo pide).
     const data = screen.getByRole('region', { name: 'Datos del visitante' })
     expect(within(data).getByText('Nombre')).toBeInTheDocument()
     expect(within(data).getByText('RUT/Pasaporte')).toBeInTheDocument()
-    expect(within(data).getByText('Teléfono')).toBeInTheDocument()
+    expect(within(data).queryByText('Teléfono')).not.toBeInTheDocument()
     expect(within(data).getByText('Vehículo')).toBeInTheDocument()
     expect(within(data).getByText('Motivo de visita')).toBeInTheDocument()
     expect(within(data).getByText('Ana Pérez')).toBeInTheDocument()
     expect(within(data).getByText('12.345.678-5')).toBeInTheDocument()
-    expect(within(data).getByText('+56911112222')).toBeInTheDocument()
     expect(within(data).getByText('ABCD12')).toBeInTheDocument()
     expect(within(data).getByText('Entrega')).toBeInTheDocument()
+  })
+
+  it('sin vehículo ni motivo solo se ven nombre y RUT/pasaporte (sin celdas vacías ni teléfono)', async () => {
+    mockBackend({
+      toolData: { guardar_datos_visitante: { saved: { nombre: 'Ana Pérez', rut: '12.345.678-5', motivo: '' } } },
+    })
+    await startCall()
+    runTool('guardar_datos_visitante')
+
+    const data = screen.getByRole('region', { name: 'Datos del visitante' })
+    expect(within(data).getByText('Ana Pérez')).toBeInTheDocument()
+    expect(within(data).getByText('12.345.678-5')).toBeInTheDocument()
+    expect(within(data).queryByText('Vehículo')).not.toBeInTheDocument()
+    expect(within(data).queryByText('Motivo de visita')).not.toBeInTheDocument()
+    expect(within(data).queryByText('Teléfono')).not.toBeInTheDocument()
+    expect(within(data).getAllByRole('term')).toHaveLength(2)
+  })
+
+  it('con vehículo y sin motivo (el caso habitual) se ven nombre, RUT/pasaporte y patente', async () => {
+    mockBackend({
+      toolData: {
+        // Contrato real: sin `telefono`; `motivo` llega en null si el visitante no lo contó.
+        guardar_datos_visitante: {
+          saved: { nombre: 'Ana Pérez', rut: '12.345.678-5', patente: 'abcd12', motivo: null, casa: null },
+        },
+      },
+    })
+    await startCall()
+    runTool('guardar_datos_visitante')
+
+    const data = screen.getByRole('region', { name: 'Datos del visitante' })
+    expect(within(data).getAllByRole('term').map((term) => term.textContent)).toEqual(['Nombre', 'RUT/Pasaporte', 'Vehículo'])
+    expect(within(data).getByText('ABCD12')).toBeInTheDocument()
+    expect(within(data).queryByText('—')).not.toBeInTheDocument()
   })
 
   it('con el residente notificado y sin respuesta, el estado dice que se espera al residente', async () => {

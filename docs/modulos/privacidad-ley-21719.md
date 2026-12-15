@@ -80,7 +80,7 @@ La ley no fija plazos: son **criterio propio** justificado por la proporcionalid
 > "¡Hola! Soy Sofía, la asistente virtual con inteligencia artificial del condominio. Esta conversación se transcribe solo para gestionar tu visita; el aviso de privacidad está en el acceso."
 
 - No se presenta como "conserje" humana.
-- Al pedir el RUT o el teléfono indica la finalidad una vez: "para registrar tu visita".
+- Al pedir el RUT indica la finalidad una vez (ya no se pide teléfono ni motivo): "para registrar tu visita".
 - **Nunca nombra a los residentes**: "notifiqué al residente de la casa X". Además, los dispositivos ya no reciben los nombres desde las tools.
 - Si no puede resolver o el acceso se niega, informa que una persona (residente o conserjería) decide. Así se cumplen las garantías del art. 8 bis.
 

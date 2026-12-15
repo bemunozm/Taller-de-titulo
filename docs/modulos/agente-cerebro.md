@@ -187,3 +187,5 @@ Se documenta y ejecuta por módulo. Orden sugerido:
 
 - (Resuelta con el rediseño de avisos) Antes `NotificationsService.notifyByRole` no filtraba por tenant y la notificación de escalamiento llegaba a conserjes de todos los condominios. Hoy `notify` resuelve los destinatarios por permiso y condominio.
 - `Visit.organizationId` existe en el schema pero `VisitsService` no lo estampa ni lo filtra todavía (fix vive en el PR #50) — `consultar_visitas` deriva el tenant exclusivamente desde `FamiliesService` (sí tenant-scoped), nunca confía en la columna de `Visit`.
+
+> **Actualización (datos del visitante):** Sofía ya no pide teléfono ni motivo de la visita; solo nombre, RUT o pasaporte y, si viene en vehículo, la patente. `guardar_datos_visitante` no expone `telefono`. Ver [kiosco-voz-gpt-live §14](kiosco-voz-gpt-live.md).

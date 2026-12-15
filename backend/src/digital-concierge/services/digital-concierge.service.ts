@@ -66,12 +66,10 @@ import {
 } from '../../config/env.validation';
 import {
   formatRut,
-  isValidChileanPhone,
   isValidChileanPlate,
   isValidPassport,
   isValidRut,
   looksLikeRut,
-  normalizeChileanPhone,
   normalizeChileanPlate,
 } from '../../common/utils/chilean-format.util';
 import {
@@ -117,14 +115,13 @@ export const VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE =
 export interface SaveVisitorDataInput {
   nombre?: string;
   rut?: string;
-  telefono?: string;
   patente?: string;
   motivo?: string;
   casa?: string;
 }
 
 /** Campos de `SaveVisitorDataInput` que pasan por validación/normalización de dominio. */
-export type SaveVisitorDataField = 'rut' | 'telefono' | 'patente';
+export type SaveVisitorDataField = 'rut' | 'patente';
 
 /** Columnas de la sesión que puede escribir `saveVisitorData`. */
 type VisitorDataPatch = Partial<
@@ -132,7 +129,6 @@ type VisitorDataPatch = Partial<
     ConciergeSession,
     | 'visitorName'
     | 'visitorRut'
-    | 'visitorPhone'
     | 'vehiclePlate'
     | 'visitReason'
     | 'destinationHouse'
@@ -154,7 +150,6 @@ export interface SaveVisitorDataResult {
   saved: {
     nombre: string | null;
     rut: string | null;
-    telefono: string | null;
     patente: string | null;
     motivo: string | null;
     casa: string | null;
@@ -1401,8 +1396,10 @@ export class DigitalConciergeService {
       );
       return;
     }
+    // El conserje ya no pide el teléfono: el envío del QR por esta vía queda
+    // inerte (una visita creada a mano con teléfono sí lo conserva).
     if (!visit.visitorPhone) {
-      this.logger.warn(
+      this.logger.debug(
         `Visita ${visit.id}: sin teléfono del visitante, no se envía el QR`,
       );
       return;
@@ -1596,9 +1593,9 @@ export class DigitalConciergeService {
    * simplemente no se persiste ese campo, y el resultado devuelve
    * `ok: false` + `campo`/`mensaje` para que la tool `guardar_datos_visitante`
    * se lo entregue al modelo (Sofía), que le pide al visitante que repita el
-   * dato (ver `agent/prompts/sofia.prompt.ts`, pasos 2b/2c/2d). Si llegan
+   * dato (ver `agent/prompts/sofia.prompt.ts`, pasos 2b/2c). Si llegan
    * varios campos en la misma llamada y más de uno es inválido, se reporta
-   * el primero (rut > telefono > patente) — el flujo normal de Sofía llama
+   * el primero (rut > patente) — el flujo normal de Sofía llama
    * esta tool con un campo a la vez, así que en la práctica siempre hay como
    * máximo uno.
    */
@@ -1607,7 +1604,7 @@ export class DigitalConciergeService {
     data: SaveVisitorDataInput,
   ): Promise<SaveVisitorDataResult> {
     // No se loguea `data` — contiene PII del visitante en claro (nombre,
-    // rut, telefono, patente) y `main.ts` no fija `logLevels`, así que
+    // rut, patente) y `main.ts` no fija `logLevels`, así que
     // `debug` corre también en producción (hallazgo de limpieza post-
     // auditoría, MENOR 1). `auditToolCall` (tool-audit.util.ts) sigue siendo
     // la auditoría intencional que SÍ persiste estos campos en
@@ -1650,17 +1647,6 @@ export class DigitalConciergeService {
       }
     }
 
-    if (data.telefono) {
-      const normalizedPhone = normalizeChileanPhone(data.telefono);
-      if (isValidChileanPhone(normalizedPhone)) {
-        session.visitorPhone = normalizedPhone;
-        patch.visitorPhone = normalizedPhone;
-      } else if (!campoInvalido) {
-        campoInvalido = 'telefono';
-        mensajeInvalido = `El teléfono "${data.telefono}" no parece un número chileno válido.`;
-      }
-    }
-
     if (data.patente) {
       const normalizedPlate = normalizeChileanPlate(data.patente);
       if (isValidChileanPlate(normalizedPlate)) {
@@ -1695,7 +1681,6 @@ export class DigitalConciergeService {
       saved: {
         nombre: session.visitorName,
         rut: session.visitorRut,
-        telefono: session.visitorPhone,
         patente: session.vehiclePlate,
         motivo: session.visitReason,
         casa: session.destinationHouse,
@@ -1848,9 +1833,11 @@ export class DigitalConciergeService {
         {
           visitorName: session.visitorName,
           visitorRut: session.visitorRut ?? undefined,
-          visitorPhone: session.visitorPhone ?? undefined,
+          // El conserje ya no pide teléfono ni motivo: no se copia el teléfono
+          // de la sesión (minimización) y el motivo solo existe si el
+          // visitante lo contó por su cuenta (sin texto de relleno).
           vehiclePlate: session.vehiclePlate ?? undefined,
-          reason: session.visitReason || 'Visita',
+          reason: session.visitReason || undefined,
           type: visitType,
           hostId: temporaryHost.id, // Host temporal - se actualizará al aprobar
           // familyId se asigna automáticamente desde el anfitrión

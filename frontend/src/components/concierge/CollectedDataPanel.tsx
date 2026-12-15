@@ -1,7 +1,6 @@
 import type { ComponentType, SVGProps } from 'react';
 import {
   UserIcon,
-  PhoneIcon,
   TruckIcon,
   DocumentTextIcon,
   ChatBubbleBottomCenterTextIcon,
@@ -17,7 +16,6 @@ import type { ResidentPanelResponse } from '@/helpers/kioskResidentResponse';
 export interface CollectedData {
   visitorName?: string;
   visitorRut?: string;
-  visitorPhone?: string;
   vehiclePlate?: string;
   visitReason?: string;
   destinationHouse?: string;
@@ -38,11 +36,31 @@ interface DataCellProps {
   mono?: boolean;
   /** Ocupa las dos columnas (valores largos, como el motivo). */
   wide?: boolean;
+  /** Fila baja a todo el ancho: etiqueta a la izquierda y valor a la derecha (valores cortos, como la patente). */
+  inline?: boolean;
 }
 
 /** Un dato recopilado: etiqueta chica y valor; sin dato muestra una raya, así la altura no cambia. */
-function DataCell({ icon: CellIcon, label, value, mono = false, wide = false }: DataCellProps) {
+function DataCell({ icon: CellIcon, label, value, mono = false, wide = false, inline = false }: DataCellProps) {
   const hasValue = value !== undefined && value !== '';
+
+  if (inline) {
+    return (
+      <div className="col-span-2 flex min-w-0 items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-800/50">
+        <dt className="flex shrink-0 items-center gap-1 text-[0.7rem]/4 font-medium tracking-wide text-zinc-500 uppercase dark:text-zinc-400">
+          <CellIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          {label}
+        </dt>
+        <dd
+          className={`min-w-0 truncate text-sm/5 font-semibold ${mono ? 'font-mono' : ''} ${
+            hasValue ? 'text-zinc-950 dark:text-white' : 'text-zinc-400 dark:text-zinc-600'
+          }`}
+        >
+          {hasValue ? value : '—'}
+        </dd>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -110,30 +128,38 @@ function getResponseBadge(response?: ResidentPanelResponse) {
 
 /**
  * Datos recopilados por Sofía en un bloque compacto de altura acotada: grilla
- * de dos columnas con los cinco datos siempre presentes (raya mientras no
- * llegan) y, cuando corresponde, la fila del residente notificado. La casa se
- * lee en la barra superior de la llamada.
+ * de dos columnas: nombre y RUT/pasaporte siempre presentes (raya mientras no
+ * llegan); el vehículo y el motivo solo aparecen cuando hay dato (no todos
+ * vienen en vehículo y el motivo solo llega si el visitante lo cuenta por su
+ * cuenta). Con 2 datos es una sola fila; con 3, esa fila y la patente en una
+ * fila baja a todo el ancho; con 4, además el motivo a todo el ancho. Nunca
+ * queda una celda suelta a media fila. Cuando corresponde, la fila del residente notificado. La casa
+ * se lee en la barra superior de la llamada.
  */
 export function CollectedDataPanel({ data }: CollectedDataPanelProps) {
+  const plate = data.vehiclePlate?.trim().toUpperCase() ?? '';
+  const reason = data.visitReason?.trim() ?? '';
+
   return (
     <section
       aria-label="Datos del visitante"
-      className="max-h-[36dvh] shrink-0 overflow-y-auto overscroll-contain rounded-2xl border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+      className="max-h-[38dvh] shrink-0 overflow-y-auto overscroll-contain rounded-2xl border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
     >
-      <h2 className="mb-2 text-base/6 font-semibold text-zinc-950 dark:text-white">Datos del visitante</h2>
+      <h2 className="mb-1 text-base/6 font-semibold text-zinc-950 dark:text-white">Datos del visitante</h2>
 
-      <dl className="grid grid-cols-2 gap-2">
+      <dl className="grid grid-cols-2 gap-1.5">
         <DataCell icon={UserIcon} label="Nombre" value={data.visitorName} />
         <DataCell icon={DocumentTextIcon} label="RUT/Pasaporte" value={data.visitorRut} mono />
-        <DataCell icon={PhoneIcon} label="Teléfono" value={data.visitorPhone} mono />
-        <DataCell icon={TruckIcon} label="Vehículo" value={data.vehiclePlate?.toUpperCase()} mono />
-        <DataCell icon={ChatBubbleBottomCenterTextIcon} label="Motivo de visita" value={data.visitReason} wide />
+        {plate !== '' ? <DataCell icon={TruckIcon} label="Vehículo" value={plate} mono inline /> : null}
+        {reason !== '' ? (
+          <DataCell icon={ChatBubbleBottomCenterTextIcon} label="Motivo de visita" value={reason} wide />
+        ) : null}
       </dl>
 
       {data.residentName && (
-        <div className="mt-2 rounded-xl border-2 border-green-200 bg-gradient-to-br from-green-50 to-emerald-50 px-3 py-2 dark:border-green-800 dark:from-green-900/20 dark:to-emerald-900/20">
+        <div className="mt-2 rounded-xl border-2 border-green-200 bg-gradient-to-br from-green-50 to-emerald-50 px-3 py-1.5 dark:border-green-800 dark:from-green-900/20 dark:to-emerald-900/20">
           <Text className="text-xs text-green-700 dark:text-green-300">Residente notificado</Text>
-          <div className="mt-0.5 flex items-center justify-between gap-3">
+          <div className="flex items-center justify-between gap-3">
             <Strong className="text-sm text-green-900 dark:text-green-100">{data.residentName}</Strong>
             {getResponseBadge(data.residentResponse)}
           </div>
