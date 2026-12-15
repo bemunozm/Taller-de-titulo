@@ -224,6 +224,7 @@ function ResidentPassCard({ visit, now, onOpenPass, onEdit, onCancel, onDelete, 
   const { qrRef, isBusy, share } = useVisitQrActions({
     filename: `visita-${visit.id.slice(0, 8)}`,
     shareText: `Pase de visita para ${visit.visitorName}. Muéstralo en la entrada.`,
+    shortCode: visit.shortCode,
   })
 
   const isHistory = !isCurrentVisit(visit, now)

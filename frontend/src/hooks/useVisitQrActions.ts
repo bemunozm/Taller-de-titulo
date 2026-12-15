@@ -8,8 +8,12 @@ interface UseVisitQrActionsOptions {
   filename: string
   /** Texto que acompaña la imagen al compartir. */
   shareText: string
-  /** Código corto del pase: se dibuja bajo el QR de la imagen y se suma al texto de compartir. */
-  shortCode?: string | null
+  /**
+   * Código corto del pase: se dibuja bajo el QR de la imagen y se suma al texto de compartir.
+   * Es obligatorio a propósito (pasar `visit.shortCode`): `null`/`undefined` solo si el
+   * pase no tiene código, nunca por omisión.
+   */
+  shortCode: string | null | undefined
 }
 
 interface VisitQrActions {

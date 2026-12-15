@@ -1,6 +1,6 @@
-import { screen, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { User, Visit } from '@/types/index'
 import type { NotificationItem } from '@/types/notifications'
 import { makeIntercomCall } from '@/test/notificationFixtures'
@@ -28,6 +28,12 @@ const notificationsState = vi.hoisted(() => ({ notifications: [] as Notification
 vi.mock('@/hooks/useNotifications', () => ({
   usePendingResponses: () => ({ items: notificationsState.notifications }),
 }))
+
+const imageMock = vi.hoisted(() => ({
+  svgToPngBlob: vi.fn<(svg: SVGSVGElement, size?: number, shortCode?: string) => Promise<Blob>>(),
+}))
+vi.mock('./visitQrImage', () => imageMock)
+vi.mock('react-toastify', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }))
 
 const HOUR = 60 * 60 * 1000
 
@@ -72,6 +78,49 @@ beforeEach(() => {
   permissionsState.permissions = []
   permissionsState.user = undefined
   notificationsState.notifications = []
+  imageMock.svgToPngBlob.mockReset()
+  imageMock.svgToPngBlob.mockResolvedValue(new Blob(['png'], { type: 'image/png' }))
+})
+
+afterEach(() => {
+  Reflect.deleteProperty(navigator, 'share')
+  Reflect.deleteProperty(navigator, 'canShare')
+})
+
+describe('ResidentVisits: compartir desde la tarjeta', () => {
+  function stubWebShare() {
+    const share = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'share', { value: share, configurable: true, writable: true })
+    Object.defineProperty(navigator, 'canShare', { value: () => true, configurable: true, writable: true })
+    return share
+  }
+
+  it('comparte la imagen con el código bajo el QR y el código en el texto', async () => {
+    const share = stubWebShare()
+    const user = userEvent.setup()
+    renderResident([makeVisit({ shortCode: 'K7MQ2RX9' })])
+
+    await user.click(screen.getByRole('button', { name: 'Compartir código' }))
+
+    await waitFor(() => expect(share).toHaveBeenCalledTimes(1))
+    expect(imageMock.svgToPngBlob).toHaveBeenCalledTimes(1)
+    expect(imageMock.svgToPngBlob.mock.calls[0]?.[2]).toBe('K7MQ-2RX9')
+    const payload = share.mock.calls[0]?.[0] as { text: string }
+    expect(payload.text).toBe('Pase de visita para María González. Muéstralo en la entrada. Código: K7MQ-2RX9')
+  })
+
+  it('sin código corto en la visita comparte solo el QR, como antes', async () => {
+    const share = stubWebShare()
+    const user = userEvent.setup()
+    renderResident([makeVisit({ shortCode: null })])
+
+    await user.click(screen.getByRole('button', { name: 'Compartir código' }))
+
+    await waitFor(() => expect(share).toHaveBeenCalledTimes(1))
+    expect(imageMock.svgToPngBlob.mock.calls[0]?.[2]).toBeUndefined()
+    const payload = share.mock.calls[0]?.[0] as { text: string }
+    expect(payload.text).toBe('Pase de visita para María González. Muéstralo en la entrada.')
+  })
 })
 
 describe('ResidentVisits: acción principal por estado', () => {
