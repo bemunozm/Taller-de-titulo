@@ -167,7 +167,7 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   // Datos recolectados y avisos del sistema (la voz ya no entrega transcripción al kiosko)
   const [collectedData, setCollectedData] = useState<CollectedData>({});
   const [systemNotices, setSystemNotices] = useState<TranscriptMessage[]>([]);
-  // Habla del visitante y de Sofía agrupada en turnos. Solo en memoria: puede traer RUT/teléfono,
+  // Habla del visitante y de Sofía agrupada en turnos. Solo en memoria: puede traer RUT,
   // no se persiste ni se loguea y se borra al terminar la llamada y al volver al inicio.
   const [speechTurns, setSpeechTurns] = useState<SpeechTurn[]>([]);
 
@@ -383,7 +383,6 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
           ...prev,
           visitorName: typeof saved.nombre === 'string' ? saved.nombre : prev.visitorName,
           visitorRut: typeof saved.rut === 'string' ? saved.rut : prev.visitorRut,
-          visitorPhone: typeof saved.telefono === 'string' ? saved.telefono : prev.visitorPhone,
           vehiclePlate: typeof saved.patente === 'string' ? saved.patente : prev.vehiclePlate,
           visitReason: typeof saved.motivo === 'string' ? saved.motivo : prev.visitReason,
           destinationHouse: typeof saved.casa === 'string' ? saved.casa : prev.destinationHouse,

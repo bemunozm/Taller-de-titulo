@@ -49,7 +49,7 @@ export interface LiveVoiceCallbacks {
   onActivity?: (activity: LiveVoiceActivity) => void;
   /**
    * Fragmento de la transcripción del visitante o del agente. Contiene datos
-   * personales (RUT, teléfono): quien lo reciba no debe persistirlo ni loguearlo.
+   * personales (RUT, patente): quien lo reciba no debe persistirlo ni loguearlo.
    */
   onTranscriptDelta?: (delta: LiveVoiceTranscriptDelta) => void;
   /** Estado de la conexión WebRTC (`connected`, `disconnected`, `failed`...). */
