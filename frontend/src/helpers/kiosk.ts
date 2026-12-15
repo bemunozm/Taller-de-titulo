@@ -48,9 +48,12 @@ export function maskHubId(hubId: string): string {
   return `${HUB_ID_MASK}${trimmed.slice(-HUB_ID_VISIBLE_CHARS)}`
 }
 
-/** Qué entrada del bundle carga `main.tsx`: la mínima del visitante (`/acceso/<token>`) o la app completa. */
+/**
+ * Qué entrada del bundle carga `main.tsx`: la mínima del visitante (`/acceso`, `/acceso/<token>`) o la app completa.
+ * `/acceso` sin token también va al visitante, que lo muestra como acceso no disponible.
+ */
 export type AppEntry = 'visitor' | 'app'
 
 export function appEntryFor(pathname: string): AppEntry {
-  return pathname.startsWith(`${VISITOR_ACCESS_ROUTE}/`) ? 'visitor' : 'app'
+  return isVisitorAccessRoute(pathname) ? 'visitor' : 'app'
 }

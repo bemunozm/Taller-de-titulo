@@ -6,7 +6,7 @@ import { appEntryFor } from '@/helpers/kiosk'
 
 /*
  * Dos entradas, una sola descarga útil por dispositivo:
- * - `/acceso/...` (el celular de un visitante, con datos móviles): solo la página del kiosco virtual.
+ * - `/acceso` y `/acceso/...` (el celular de un visitante, con datos móviles): solo la página del kiosco virtual.
  * - todo lo demás: la app completa.
  * La decisión es por la dirección al cargar; el resto se baja con `import()` para que cada una traiga solo lo suyo.
  */

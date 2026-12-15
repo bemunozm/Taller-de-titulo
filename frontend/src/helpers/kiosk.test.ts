@@ -35,7 +35,10 @@ describe('isKioskRoute', () => {
 describe('appEntryFor', () => {
   it.each([
     ['/acceso/abc', 'visitor'],
-    ['/acceso', 'app'],
+    ['/acceso/', 'visitor'],
+    ['/acceso', 'visitor'],
+    ['/acceso-admin', 'app'],
+    ['/accesos', 'app'],
     ['/digital-concierge', 'app'],
     ['/', 'app'],
   ])('%s -> %s', (pathname, expected) => {

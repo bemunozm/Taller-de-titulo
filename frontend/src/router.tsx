@@ -1,4 +1,3 @@
-import { lazy, Suspense } from "react";
 import { BrowserRouter, Navigate, Routes, Route } from "react-router-dom";
 import LoginView from "@/views/auth/LoginView";
 import ForgotPasswordView from "@/views/auth/ForgotPasswordView";
@@ -54,9 +53,6 @@ import { OnboardingGate } from "@/components/auth/OnboardingGate";
 import { WelcomeView } from "./views/WelcomeView";
 import { PolicyUpdateView } from "./views/PolicyUpdateView";
 import { LOGIN_PATH, ONBOARDING_PATH, POLICY_UPDATE_PATH } from "@/helpers/homePath";
-
-// Kiosco virtual (celular del visitante): su propio chunk, aparte de las vistas de la app.
-const VirtualKioskView = lazy(() => import("./views/VirtualKioskView").then((module) => ({ default: module.VirtualKioskView })));
 
 export default function Router() {
   return (
@@ -417,19 +413,7 @@ export default function Router() {
             } 
           />
 
-        {/*
-          Kiosco virtual: el QR impreso en el acceso abre esto en el celular del visitante. Pública, sin layout ni
-          guard. Como `/digital-concierge`, `isKioskRoute` cubre `/acceso`: no se monta el socket de la sesión, los
-          diálogos de aprobación, el aviso de versión ni el service worker de avisos.
-        */}
-        <Route
-          path="/acceso/:accessToken"
-          element={
-            <Suspense fallback={<div className="min-h-dvh bg-bg" />}>
-              <VirtualKioskView />
-            </Suspense>
-          }
-        />
+        {/* Kiosco virtual (`/acceso`, `/acceso/:accessToken`): no vive aquí, `main.tsx` lo carga por `VisitorApp`. */}
 
         {/* Páginas de Error - Sin layout */}
         <Route path="/403" element={<ForbiddenView />} />
