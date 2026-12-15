@@ -7,7 +7,7 @@ import {
 import { ApiError } from '@/helpers/httpErrors'
 import type { KioskQrRedeemResult } from '@/api/ConciergeAPI'
 
-/** Se abre una sesión nueva si la vigente vence en menos que esto (la sesión dura 20 min y no se renueva). */
+/** La sesión (20 min) se renueva al usarla si vence en menos que esto. */
 export const SESSION_RENEW_MARGIN_MS = 60_000
 
 /** El afiche ya no sirve: el servidor no distingue token desconocido, deshabilitado ni rotado (404). */
@@ -32,7 +32,8 @@ export class VisitorRequestError extends Error {
 }
 
 export interface VisitorSessionDeps {
-  open: (accessToken: string) => Promise<VisitorSession>
+  /** Con `currentToken` (la sesión vigente) el servidor la renueva conservando la identidad del celular. */
+  open: (accessToken: string, currentToken?: string) => Promise<VisitorSession>
   redeem: (visitorToken: string, code: string) => Promise<KioskQrRedeemResult>
   now: () => number
 }
@@ -57,8 +58,9 @@ function classify(error: unknown): VisitorRequestError {
 
 /**
  * Sesión de visitante en memoria (nada en localStorage ni sessionStorage: un refresco abre otra con el mismo
- * QR). Se renueva al usarla si vence pronto y, ante un 401, se reabre UNA vez y se reintenta el canje una
- * sola vez; sin bucles. Un 404 al abrir deja el cliente en "sin vigencia" y no se vuelve a intentar.
+ * QR). Se renueva al usarla si vence pronto (presentando la vigente, así conserva la identidad del celular: una
+ * llamada en curso y su socket siguen siendo suyos) y, ante un 401, se reabre UNA vez y se reintenta la
+ * operación una sola vez; sin bucles. Un 404 al abrir deja el cliente en "sin vigencia" y no se vuelve a intentar.
  */
 export class VisitorSessionClient {
   private session: { token: string; expiresAtMs: number; condominiumName: string } | null = null
@@ -73,11 +75,14 @@ export class VisitorSessionClient {
     this.deps = deps
   }
 
-  /** Sesión vigente; abre una si no hay o vence pronto. Llamadas simultáneas comparten una sola apertura. */
-  ensureSession(): Promise<VisitorSession> {
+  /**
+   * Sesión vigente; abre una si no hay o le queda menos de `minRemainingMs` (antes de una llamada se pide un
+   * margen mayor: la llamada completa debe caber). Llamadas simultáneas comparten una sola apertura.
+   */
+  ensureSession(minRemainingMs: number = SESSION_RENEW_MARGIN_MS): Promise<VisitorSession> {
     if (this.gone) return Promise.reject(new VisitorAccessGoneError())
     const current = this.session
-    if (current && current.expiresAtMs - SESSION_RENEW_MARGIN_MS > this.deps.now()) {
+    if (current && current.expiresAtMs - minRemainingMs > this.deps.now()) {
       return Promise.resolve({
         visitorToken: current.token,
         expiresAt: new Date(current.expiresAtMs).toISOString(),
@@ -85,8 +90,10 @@ export class VisitorSessionClient {
       })
     }
     if (this.opening) return this.opening
-    const opening = this.deps
-      .open(this.accessToken)
+    // Una sesión aún vigente se presenta para renovarla con la misma identidad; vencida, se abre una nueva.
+    const renewable = current && current.expiresAtMs > this.deps.now() ? current.token : null
+    const request = renewable === null ? this.deps.open(this.accessToken) : this.deps.open(this.accessToken, renewable)
+    const opening = request
       .then((session) => {
         this.session = {
           token: session.visitorToken,
@@ -111,24 +118,48 @@ export class VisitorSessionClient {
     return opening
   }
 
+  /** Renueva ya la sesión (misma identidad si la vigente aún sirve), sin esperar a que esté por vencer. */
+  renew(): Promise<VisitorSession> {
+    return this.ensureSession(Number.POSITIVE_INFINITY)
+  }
+
+  /** La sesión en memoria, sin abrir ni renovar nada (para un cierre síncrono, p. ej. `pagehide`). */
+  peekSession(): { visitorToken: string; expiresAtMs: number } | null {
+    return this.session ? { visitorToken: this.session.token, expiresAtMs: this.session.expiresAtMs } : null
+  }
+
   /**
-   * Canjea el código. Lanza `VisitorAccessGoneError` si el afiche ya no sirve, o `VisitorRequestError` con el
-   * tipo de fallo; un resultado del servidor (permitido o denegado) sale como valor.
+   * Ejecuta una operación con la sesión del visitante. Ante un 401 (sesión vencida o afiche rotado) reabre la
+   * sesión UNA vez y reintenta una sola vez. Los errores de la operación salen tal cual; los de abrir la
+   * sesión, como `VisitorAccessGoneError` o `VisitorRequestError`.
    */
-  async redeem(code: string): Promise<KioskQrRedeemResult> {
+  async request<T>(run: (visitorToken: string) => Promise<T>): Promise<T> {
     let retried = false
     for (;;) {
       const session = await this.ensureSession()
       try {
-        return await this.deps.redeem(session.visitorToken, code)
+        return await run(session.visitorToken)
       } catch (error) {
         if (statusOf(error) === 401 && !retried) {
           retried = true
           this.session = null
           continue
         }
-        throw classify(error)
+        throw error
       }
+    }
+  }
+
+  /**
+   * Canjea el código. Lanza `VisitorAccessGoneError` si el afiche ya no sirve, o `VisitorRequestError` con el
+   * tipo de fallo; un resultado del servidor (permitido o denegado) sale como valor.
+   */
+  async redeem(code: string): Promise<KioskQrRedeemResult> {
+    try {
+      return await this.request((visitorToken) => this.deps.redeem(visitorToken, code))
+    } catch (error) {
+      if (error instanceof VisitorAccessGoneError) throw error
+      throw classify(error)
     }
   }
 

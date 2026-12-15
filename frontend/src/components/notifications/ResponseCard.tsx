@@ -11,6 +11,7 @@ import {
   ShieldExclamationIcon,
   TruckIcon,
 } from '@heroicons/react/24/outline'
+import { QR_CALL_TITLE, QR_CALL_WARNING } from '@/api/ConciergeAPI'
 import { getAnomaly } from '@/api/DetectionsAPI'
 import { AuthenticatedImage } from '@/components/media/AuthenticatedImage'
 import { GateOutcomeNotice } from '@/components/GateOutcomeNotice'
@@ -407,26 +408,40 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
   const name = info?.visitorName ?? arrival.visitor.name
   const unit = info?.unitIdentifier ?? readUnit(item)
   const maskedPlate = arrival.visitor.plate
+  // Llamada desde el QR impreso (el celular de un visitante): puede hacerse desde cualquier lugar.
+  const fromQr = (info?.channel ?? arrival.channel ?? null) === 'virtual-kiosk'
 
   return (
-    <article aria-label="Tu visita está en portería" className={CARD}>
+    <article aria-label={fromQr ? QR_CALL_TITLE : 'Tu visita está en portería'} className={CARD}>
       <div className="flex items-start gap-3">
         <span aria-hidden="true" className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-white/10">
           <PhoneIcon className="size-6" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
-          <h3 className="text-base leading-snug font-semibold">Tu visita está en portería: ¿la dejas pasar?</h3>
+          <h3 className="text-base leading-snug font-semibold">
+            {fromQr ? QR_CALL_TITLE : 'Tu visita está en portería: ¿la dejas pasar?'}
+          </h3>
           <p className="text-sm leading-snug">
             <span className="font-semibold">{name}</span>
             {unit ? <span className={MUTED}> · Unidad {unit}</span> : null}
           </p>
           {info?.plate ? <LicensePlate plate={info.plate} /> : maskedPlate ? <PlateChip plate={maskedPlate} /> : null}
-          <p className={clsx('text-sm', MUTED)}>Llegó {formatAgo(item.createdAt, nowMs)} y llama desde el citófono.</p>
+          <p className={clsx('text-sm', MUTED)}>
+            {fromQr
+              ? `Llamó ${formatAgo(item.createdAt, nowMs)} desde su celular, con el QR impreso del acceso.`
+              : `Llegó ${formatAgo(item.createdAt, nowMs)} y llama desde el citófono.`}
+          </p>
         </div>
       </div>
 
       {isPending ? (
         <>
+          {fromQr ? (
+            <p role="note" className="flex items-start gap-2 text-sm font-semibold text-pass-tone-warning">
+              <ExclamationTriangleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+              {QR_CALL_WARNING}.
+            </p>
+          ) : null}
           <Countdown item={item} nowMs={nowMs} />
           {stoppedWaiting && !request.isResolved ? (
             <p role="status" className="text-sm font-semibold text-pass-tone-warning">

@@ -4,11 +4,14 @@ import { KIOSK_VOICE_START_REQUEST_TIMEOUT_MS } from '@/helpers/kioskTimings';
 import { syncServerClockFrom } from '@/helpers/serverClock';
 import { kioskCredentialStore, type KioskCredential } from '@/services/kioskCredentialStore';
 
-export interface ToolExecutionResponse {
-  success: boolean;
-  data?: unknown;
-  error?: string;
-}
+// El contrato del evento de voz vive en un módulo puro que también usa el kiosco virtual (sin esta API).
+export {
+  CONCIERGE_VOICE_EVENT,
+  parseConciergeVoiceEvent,
+  type ConciergeVoiceEvent,
+  type ToolExecutionResponse,
+  type VoiceCallEndReason,
+} from '@/helpers/conciergeVoiceEvent';
 
 /** `POST /concierge/voice/sessions` (voz gpt-live-1: el backend media el SDP). */
 export interface StartVoiceSessionRequest {
@@ -25,59 +28,6 @@ export interface StartVoiceSessionResponse {
 
 /** Motivo con el que el kiosko cierra la sesión de voz (`POST .../end`). */
 export type VoiceEndReason = 'completed' | 'cancelled' | 'timeout';
-
-export type VoiceCallEndReason = 'finalized' | 'timeout' | 'closed' | 'error';
-
-/**
- * Payload del evento de socket `concierge:voice_event` (namespace `/hub`).
- * `tool_result.result` es `{ success, data, error }` (resultado de la tool en el servidor).
- */
-export type ConciergeVoiceEvent =
-  | { type: 'tool_result'; sessionId: string; tool: string; result: ToolExecutionResponse }
-  | { type: 'awaiting_resident'; sessionId: string; waiting: boolean }
-  | { type: 'call_ended'; sessionId: string; reason: VoiceCallEndReason };
-
-export const CONCIERGE_VOICE_EVENT = 'concierge:voice_event';
-
-const VOICE_END_REASONS: readonly string[] = ['finalized', 'timeout', 'closed', 'error'];
-
-/** Valida el payload del socket: lo que no cumple el contrato se descarta. */
-export function parseConciergeVoiceEvent(payload: unknown): ConciergeVoiceEvent | null {
-  if (typeof payload !== 'object' || payload === null) {
-    return null;
-  }
-  const event = payload as Record<string, unknown>;
-  if (typeof event.sessionId !== 'string') {
-    return null;
-  }
-  switch (event.type) {
-    case 'tool_result': {
-      const result = event.result;
-      if (typeof event.tool !== 'string' || typeof result !== 'object' || result === null) {
-        return null;
-      }
-      if (typeof (result as Record<string, unknown>).success !== 'boolean') {
-        return null;
-      }
-      return {
-        type: 'tool_result',
-        sessionId: event.sessionId,
-        tool: event.tool,
-        result: result as ToolExecutionResponse,
-      };
-    }
-    case 'awaiting_resident':
-      return typeof event.waiting === 'boolean'
-        ? { type: 'awaiting_resident', sessionId: event.sessionId, waiting: event.waiting }
-        : null;
-    case 'call_ended':
-      return typeof event.reason === 'string' && VOICE_END_REASONS.includes(event.reason)
-        ? { type: 'call_ended', sessionId: event.sessionId, reason: event.reason as VoiceCallEndReason }
-        : null;
-    default:
-      return null;
-  }
-}
 
 export type ResidentResponseStatus = 'pending' | 'approved' | 'denied';
 
@@ -120,9 +70,26 @@ export interface SessionRequestDetail {
   /** Patente completa que declaró el visitante; `null` si no dio una. */
   plate: string | null;
   unitIdentifier: string | null;
+  /**
+   * Solo viene cuando la llamada se hizo desde el QR impreso del acceso (el celular de un visitante): NO confirma
+   * que la persona esté en la entrada. En el kiosko fijo y el citófono el campo no existe (`null`).
+   */
+  channel?: SessionRequestChannel | null;
   requestedAt: string | null;
   expiresAt: string | null;
 }
+
+/** Canal que el backend declara en la solicitud; hoy solo el kiosco virtual. */
+export type SessionRequestChannel = 'virtual-kiosk';
+
+/** Lee `channel` de la solicitud o de los datos del aviso; cualquier otro valor es "sin canal". */
+export function readRequestChannel(value: unknown): SessionRequestChannel | null {
+  return value === 'virtual-kiosk' ? 'virtual-kiosk' : null;
+}
+
+/** Título y advertencia de una llamada hecha desde el QR impreso: quien responde debe leerlos antes de decidir. */
+export const QR_CALL_TITLE = 'Llamada desde el QR del acceso';
+export const QR_CALL_WARNING = 'No confirma que la persona esté en la entrada';
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
@@ -141,6 +108,8 @@ export function parseSessionRequest(raw: unknown): SessionRequestDetail | null {
     visitorName: nonEmptyString(data.visitorName) ?? 'Visitante',
     plate: nonEmptyString(data.plate),
     unitIdentifier: nonEmptyString(data.unitIdentifier),
+    // Sin el campo (kiosko fijo, citófono) la solicitud queda exactamente como antes.
+    channel: readRequestChannel(data.channel) ?? undefined,
     requestedAt: nonEmptyString(data.requestedAt),
     expiresAt: nonEmptyString(data.expiresAt),
   };

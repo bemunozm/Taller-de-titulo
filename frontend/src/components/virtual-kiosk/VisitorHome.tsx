@@ -1,8 +1,8 @@
 import type { ComponentType, SVGProps } from 'react'
-import { ChevronRightIcon, TicketIcon } from '@heroicons/react/24/outline'
+import { ChevronRightIcon, PhoneIcon, TicketIcon } from '@heroicons/react/24/outline'
 import { VISITOR_ENTER } from './visitorStyles'
 
-export type VisitorActionId = 'code'
+export type VisitorActionId = 'code' | 'call'
 
 interface VisitorAction {
   id: VisitorActionId
@@ -11,13 +11,22 @@ interface VisitorAction {
   icon: ComponentType<SVGProps<SVGSVGElement>>
 }
 
-/** Cada acción del inicio es un ítem de esta lista: sumar otra es agregar un elemento y su pantalla. */
+/**
+ * Cada acción del inicio es un ítem de esta lista: sumar otra es agregar un elemento y su pantalla. El código va
+ * primero: quien ya tiene uno entra en un paso; llamar es el camino de quien llega sin invitación.
+ */
 const VISITOR_ACTIONS: ReadonlyArray<VisitorAction> = [
   {
     id: 'code',
     title: 'Tengo un código de visita',
     description: 'El que te enviaron, por ejemplo K7MQ-2RX9',
     icon: TicketIcon,
+  },
+  {
+    id: 'call',
+    title: 'Llamar a una casa',
+    description: 'Habla con la conserje digital para que avise a quien visitas',
+    icon: PhoneIcon,
   },
 ]
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { ArrowPathIcon } from '@heroicons/react/24/outline'
 import { VisitCodeScreen } from '@/components/virtual-kiosk/VisitCodeScreen'
@@ -9,6 +9,7 @@ import { VISITOR_PRIMARY_BUTTON, VISITOR_SECONDARY_BUTTON } from '@/components/v
 import { ACCESS_GONE_MESSAGE, describeDenied, describeFailure, describeGranted } from '@/helpers/visitorMessages'
 import { useVisitCodeEntry } from '@/hooks/visitor/useVisitCodeEntry'
 import { useVisitorAccess } from '@/hooks/visitor/useVisitorAccess'
+import { useVisitorCallFlow } from '@/hooks/visitor/useVisitorCallFlow'
 import { useVisitorDocument } from '@/hooks/visitor/useVisitorDocument'
 
 
@@ -16,13 +17,14 @@ import { useVisitorDocument } from '@/hooks/visitor/useVisitorDocument'
  * Los pasos de la página viven en el historial del navegador (`location.state`, nunca en la dirección): el botón
  * "atrás" de Android o del navegador vuelve al inicio de la página en vez de salir de ella. El estado solo dice
  * QUÉ pantalla es; el código y el resultado viven en memoria, así que "adelante" no reabre un resultado
- * antiguo ni reenvía un canje.
+ * antiguo ni reenvía un canje. "Llamar a una casa" es un solo paso (`call`): la casa, el aviso de privacidad, la
+ * llamada y su resultado viven en memoria dentro de él.
  */
-type VisitorStep = 'code' | 'result'
+type VisitorStep = 'code' | 'result' | 'call'
 
 function readStep(state: unknown): VisitorStep | null {
   if (typeof state !== 'object' || state === null || !('step' in state)) return null
-  return state.step === 'code' || state.step === 'result' ? state.step : null
+  return state.step === 'code' || state.step === 'result' || state.step === 'call' ? state.step : null
 }
 
 const HOME_STATE = null
@@ -32,7 +34,7 @@ interface VisitorAccessPageProps {
 }
 
 function VisitorAccessPage({ accessToken }: VisitorAccessPageProps) {
-  const { state, retry, redeem } = useVisitorAccess(accessToken)
+  const { state, retry, redeem, client, markGone } = useVisitorAccess(accessToken)
   const location = useLocation()
   const navigate = useNavigate()
   const step = readStep(location.state)
@@ -62,6 +64,23 @@ function VisitorAccessPage({ accessToken }: VisitorAccessPageProps) {
   }, [step, entry.phase, replaceWith])
 
   const openAction = (action: VisitorActionId) => navigate(pathname, { state: { step: action } })
+
+  // Hay una llamada viva o abriéndose. "Atrás" no la abandona: se vuelve al paso y se pide confirmar que cuelga.
+  const [callActive, setCallActive] = useState(false)
+  const [backAttempts, setBackAttempts] = useState(0)
+  useEffect(() => {
+    if (!callActive || step === 'call') return
+    navigate(pathname, { state: { step: 'call' } })
+    setBackAttempts((value) => value + 1)
+  }, [callActive, step, navigate, pathname])
+
+  // La voz, el socket y sus pantallas se descargan recién al entrar a "Llamar a una casa".
+  const showCall = state.status === 'ready' && (step === 'call' || callActive)
+  const callFlow = useVisitorCallFlow(showCall)
+  // Si la página deja de mostrar la llamada (el afiche perdió vigencia), ya no hay nada que retener.
+  useEffect(() => {
+    if (state.status !== 'ready') setCallActive(false)
+  }, [state.status])
 
   // Los pasos se abren con "push", así que volver es retroceder una entrada; si no hay (entrada directa), se limpia en su lugar.
   const goBack = () => {
@@ -119,6 +138,33 @@ function VisitorAccessPage({ accessToken }: VisitorAccessPageProps) {
             Volver al inicio
           </button>
         </VisitorNotice>
+      </VisitorShell>
+    )
+  }
+
+  if (showCall) {
+    const flowModule = callFlow.module
+    return (
+      <VisitorShell>
+        {flowModule.status === 'ready' ? (
+          <flowModule.Flow client={client} onExit={goBack} onGone={markGone} onActiveChange={setCallActive} backAttempts={backAttempts} />
+        ) : flowModule.status === 'failed' ? (
+          <VisitorNotice tone="warning" title="No pudimos cargar la llamada" detail="Revisa tu internet e inténtalo de nuevo.">
+            <div className="flex flex-col gap-3">
+              <button type="button" onClick={callFlow.retry} className={VISITOR_PRIMARY_BUTTON}>
+                Reintentar
+              </button>
+              <button type="button" onClick={goBack} className={VISITOR_SECONDARY_BUTTON}>
+                Volver al inicio
+              </button>
+            </div>
+          </VisitorNotice>
+        ) : (
+          <div role="status" className="flex flex-1 flex-col items-center justify-center gap-4 text-fg-muted">
+            <ArrowPathIcon aria-hidden="true" className="size-8 motion-safe:animate-spin" />
+            <p className="text-base">Preparando la llamada…</p>
+          </div>
+        )}
       </VisitorShell>
     )
   }

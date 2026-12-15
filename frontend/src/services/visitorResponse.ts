@@ -1,5 +1,5 @@
 import { isAxiosError } from 'axios'
-import { ConciergeAPI } from '@/api/ConciergeAPI'
+import { ConciergeAPI, readRequestChannel, type SessionRequestChannel } from '@/api/ConciergeAPI'
 import { RATE_LIMIT_MESSAGE } from '@/helpers/httpErrors'
 
 /** Datos de un aviso `intercom.call` (`data`): solo identificadores y lo mínimo del visitante. */
@@ -13,6 +13,11 @@ export interface VisitorArrivalData {
     /** Enmascarada (`AB**12`): la completa se pide aparte a quien debe responder. */
     plate?: string
   }
+  /**
+   * `'virtual-kiosk'`: la llamada se hizo desde el QR impreso del acceso (el celular de un visitante) y NO
+   * confirma que la persona esté en la entrada. Ausente o `null` en el kiosko fijo y el citófono.
+   */
+  channel?: SessionRequestChannel | null
 }
 
 export type VisitorResponseErrorReason =
@@ -86,6 +91,8 @@ export function parseVisitorArrivalData(data: unknown): VisitorArrivalData | nul
       name: optionalString(visitor.name) ?? 'Visitante',
       plate: optionalString(visitor.plate),
     },
+    // Sin el campo (kiosko fijo, citófono) el aviso queda exactamente como antes.
+    channel: readRequestChannel(data.channel) ?? undefined,
   }
 }
 

@@ -524,6 +524,38 @@ describe('ResponseCard: llamada del citófono', () => {
     expect(apiMock.get).toHaveBeenCalledWith(expect.stringContaining('/concierge/session/session-1/request'))
   })
 
+  it('llamada desde el QR del acceso: etiqueta y advertencia visibles antes de "Sí, que pase"', async () => {
+    mockConcierge()
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ channel: 'virtual-kiosk' }) }))
+    renderCard(makeIntercomCall({ createdAt: iso(-120_000), expiresAt: iso(14 * 60_000 + 40_000) }, { channel: 'virtual-kiosk' }))
+    const card = screen.getByRole('article', { name: 'Llamada desde el QR del acceso' })
+    expect(card).toHaveTextContent('Llamada desde el QR del acceso')
+    expect(card).not.toHaveTextContent('Tu visita está en portería')
+    const note = within(card).getByRole('note')
+    expect(note).toHaveTextContent('No confirma que la persona esté en la entrada')
+    const accept = await within(card).findByRole('button', { name: 'Sí, que pase' })
+    expect(note.compareDocumentPosition(accept) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('el canal también se lee del detalle de la solicitud aunque el aviso no lo traiga', async () => {
+    mockConcierge()
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ channel: 'virtual-kiosk' }) }))
+    renderCard(intercom())
+    expect(await screen.findByRole('article', { name: 'Llamada desde el QR del acceso' })).toHaveTextContent(
+      'No confirma que la persona esté en la entrada',
+    )
+  })
+
+  it('sin el campo channel no muestra la etiqueta ni la advertencia del QR', async () => {
+    mockConcierge()
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse() }))
+    renderCard(intercom())
+    const card = screen.getByRole('article', { name: 'Tu visita está en portería' })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sí, que pase' })).toBeEnabled())
+    expect(within(card).queryByRole('note')).not.toBeInTheDocument()
+    expect(card).not.toHaveTextContent('No confirma')
+  })
+
   it('mientras carga (o si falla) conserva el nombre del aviso y la patente enmascarada', async () => {
     mockConcierge()
     apiMock.get.mockRejectedValue(new ApiError('boom', 500))

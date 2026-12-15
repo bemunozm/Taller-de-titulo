@@ -111,7 +111,7 @@ describe('VirtualKioskView: inicio', () => {
       expect.objectContaining({ withCredentials: false }),
     )
     expect(screen.getByRole('button', { name: /tengo un código de visita/i })).toBeInTheDocument()
-    expect(screen.queryByText(/llamar a una casa/i)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /llamar a una casa/i })).toBeInTheDocument()
   })
 
   it('no deja la sesión ni el token en ningún almacenamiento', async () => {
@@ -384,7 +384,7 @@ describe('VirtualKioskView: sesión vencida y fallos', () => {
   })
 
   it.each([
-    [429, 'Hubo muchos intentos seguidos. Espera un minuto e inténtalo de nuevo.'],
+    [429, 'Hubo muchos intentos seguidos. Intenta más tarde o pide ayuda en portería.'],
     [503, 'El servicio no está respondiendo. Inténtalo de nuevo en un momento.'],
   ])('un %i al canjear muestra un mensaje claro y no el error crudo', async (status, message) => {
     mockApi({ sessions: [sessionBody()], redeems: [httpError(status)] })

@@ -16,6 +16,10 @@ interface UseVisitorAccessResult {
   retry: () => void
   /** Canjea un código; pasa a `gone` si el afiche perdió vigencia mientras tanto. */
   redeem: (code: string) => Promise<KioskQrRedeemResult>
+  /** La sesión del visitante, para lo que no es el canje (la llamada a una casa). */
+  client: VisitorSessionClient
+  /** El afiche perdió vigencia mientras se hacía otra cosa (una llamada). */
+  markGone: () => void
 }
 
 /**
@@ -72,7 +76,11 @@ export function useVisitorAccess(accessToken: string, client?: VisitorSessionCli
     [activeClient],
   )
 
-  return { state, retry, redeem }
+  const markGone = useCallback(() => {
+    if (mountedRef.current) setState({ status: 'gone' })
+  }, [])
+
+  return { state, retry, redeem, client: activeClient, markGone }
 }
 
 function failureOf(error: unknown): VisitorFailureKind {

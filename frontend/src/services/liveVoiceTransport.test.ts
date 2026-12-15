@@ -99,6 +99,49 @@ describe('liveVoiceTransport', () => {
     expect(connection.session).toEqual(NEGOTIATION)
   })
 
+  it('con `audio` suena en ese elemento (kiosco virtual) y no crea uno propio', async () => {
+    const own = new FakeAudio()
+    FakeAudio.instances = []
+    const mic = fakeMic()
+    const promise = connectLiveVoice({
+      microphone: mic.stream,
+      negotiate: vi.fn(async () => NEGOTIATION),
+      startTimeoutMs: 1_000,
+      audio: own as unknown as HTMLAudioElement,
+    })
+    for (let i = 0; i < 10; i += 1) await Promise.resolve()
+    const peer = FakePeer.instances[0]
+    const stream = { id: 'remote' }
+    peer.ontrack?.({ streams: [stream], track: {} })
+    expect(FakeAudio.instances).toHaveLength(0)
+    expect(own.srcObject).toBe(stream)
+    expect(own.play).toHaveBeenCalled()
+    peer.channels[0].channel.emit({ type: 'session.started' })
+    const connection = await promise
+    connection.close()
+    expect(own.pause).toHaveBeenCalled()
+    expect(own.srcObject).toBeNull()
+  })
+
+  it('avisa con onAudioPlaybackBlocked solo si el navegador bloqueó la reproducción (NotAllowedError)', async () => {
+    const onAudioPlaybackBlocked = vi.fn()
+    const { promise, peer, channel } = await connect({ onAudioPlaybackBlocked })
+    const audio = FakeAudio.instances[0]
+    audio.play.mockRejectedValueOnce(Object.assign(new Error('interrupted'), { name: 'AbortError' }))
+    peer.ontrack?.({ streams: [{ id: 'a' }], track: {} })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onAudioPlaybackBlocked).not.toHaveBeenCalled()
+
+    audio.play.mockRejectedValueOnce(Object.assign(new Error('blocked'), { name: 'NotAllowedError' }))
+    peer.ontrack?.({ streams: [{ id: 'b' }], track: {} })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onAudioPlaybackBlocked).toHaveBeenCalledTimes(1)
+    channel.emit({ type: 'session.started' })
+    await promise
+  })
+
   it('no envía session.start: el navegador solo espera session.started', async () => {
     const { promise, channel } = await connect()
     const send = vi.fn()

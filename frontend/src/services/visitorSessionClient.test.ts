@@ -10,6 +10,9 @@ import {
   type VisitorSessionDeps,
 } from './visitorSessionClient'
 
+// CI has no VITE_API_URL: the real client would throw on import (the client imports the real API module).
+vi.mock('@/lib/axios', () => ({ default: { post: vi.fn(), get: vi.fn() } }))
+
 const START = Date.parse('2026-12-15T12:00:00.000Z')
 const TWENTY_MIN = 20 * 60_000
 
@@ -97,6 +100,36 @@ describe('VisitorSessionClient: canje', () => {
     await expect(client.redeem('K7MQ2RX9')).rejects.toMatchObject({ kind: 'session' })
     expect(redeem).toHaveBeenCalledTimes(2)
     expect(open).toHaveBeenCalledTimes(2)
+  })
+
+  it('un 429 por token inválido repetido (en vez de 401) NO dispara la renovación: sale como "intenta más tarde"', async () => {
+    const tooMany = new ApiError('Demasiados intentos con un enlace de acceso inválido. Intenta más tarde.', 429)
+    const redeem = vi.fn().mockRejectedValue(tooMany)
+    const { client, open } = setup({ redeem })
+    await expect(client.redeem('K7MQ2RX9')).rejects.toMatchObject({ kind: 'rate-limited' })
+    expect(redeem).toHaveBeenCalledTimes(1)
+    expect(open).toHaveBeenCalledTimes(1)
+  })
+
+  it('request(): un 429 sale tal cual, sin reabrir la sesión ni reintentar', async () => {
+    const tooMany = new ApiError('Demasiados intentos con un enlace de acceso inválido. Intenta más tarde.', 429)
+    const { client, open } = setup()
+    const run = vi.fn().mockRejectedValue(tooMany)
+    await expect(client.request(run)).rejects.toBe(tooMany)
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(open).toHaveBeenCalledTimes(1)
+  })
+
+  it('renovar presenta la sesión vigente; si el servidor responde 429 no hay otro intento', async () => {
+    const open = vi
+      .fn()
+      .mockResolvedValueOnce(session('vt-1', START))
+      .mockRejectedValueOnce(new ApiError('Demasiados intentos con un enlace de acceso inválido. Intenta más tarde.', 429))
+    const { client } = setup({ open })
+    await client.ensureSession()
+    await expect(client.renew()).rejects.toMatchObject({ kind: 'rate-limited' })
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(open).toHaveBeenLastCalledWith('access-token', 'vt-1')
   })
 
   it('si al reabrir la sesión da 404, el afiche ya no está vigente', async () => {

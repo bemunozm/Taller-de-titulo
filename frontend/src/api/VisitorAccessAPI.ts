@@ -17,6 +17,8 @@ export interface VisitorSession {
   /** ISO 8601, hora del servidor. */
   expiresAt: string
   condominium: { name: string }
+  /** `true` si se renovó una sesión vigente y conserva la identidad del celular (misma llamada, misma sala). */
+  renewed?: boolean
 }
 
 /** Un 2xx con un cuerpo que no cumple el contrato. */
@@ -41,7 +43,7 @@ function parseSession(data: unknown): VisitorSession {
     throw new UnexpectedVisitorResponseError()
   }
   if (Number.isNaN(Date.parse(expiresAt))) throw new UnexpectedVisitorResponseError()
-  return { visitorToken, expiresAt, condominium: { name } }
+  return { visitorToken, expiresAt, condominium: { name }, renewed: data.renewed === true }
 }
 
 function parseRedeem(data: unknown): KioskQrRedeemResult {
@@ -59,13 +61,18 @@ function parseRedeem(data: unknown): KioskQrRedeemResult {
   throw new UnexpectedVisitorResponseError()
 }
 
-/** Abre la sesión del celular con el token del QR impreso. Los errores salen como `ApiError` (404: afiche sin vigencia). */
-export async function openVisitorSession(accessToken: string): Promise<VisitorSession> {
+/**
+ * Abre la sesión del celular con el token del QR impreso. Con `currentToken` (la sesión VIGENTE) la renueva
+ * conservando la identidad del celular. Los errores salen como `ApiError` (404: afiche sin vigencia).
+ */
+export async function openVisitorSession(accessToken: string, currentToken?: string): Promise<VisitorSession> {
   try {
     const { data } = await api.post<unknown>(
       '/concierge/visitor/sessions',
       { accessToken },
-      { withCredentials: false, timeout: VISITOR_REQUEST_TIMEOUT_MS },
+      currentToken
+        ? { headers: { [VISITOR_TOKEN_HEADER]: currentToken }, withCredentials: false, timeout: VISITOR_REQUEST_TIMEOUT_MS }
+        : { withCredentials: false, timeout: VISITOR_REQUEST_TIMEOUT_MS },
     )
     return parseSession(data)
   } catch (error) {

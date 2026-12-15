@@ -12,6 +12,7 @@ import {
 } from '@/hooks/useArrivalRequest'
 import { usePendingResponses } from '@/hooks/useNotifications'
 import { useServerNow } from '@/hooks/useServerNow'
+import { QR_CALL_TITLE, QR_CALL_WARNING } from '@/api/ConciergeAPI'
 import { LicensePlate } from '@/components/visits/LicensePlate'
 import { displayPlate } from '@/helpers/notifications'
 import { useSessionRequest } from '@/hooks/useSessionRequest'
@@ -80,6 +81,8 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
   const detail = useSessionRequest(arrival.sessionId).data ?? null
   const visitorName = detail?.visitorName ?? arrival.visitor.name
   const unit = detail?.unitIdentifier ?? null
+  // Llamada desde el QR impreso (el celular de un visitante): puede hacerse desde cualquier lugar.
+  const fromQr = (detail?.channel ?? arrival.channel ?? null) === 'virtual-kiosk'
   const { sessionStatus, error, notOpenedNotice, isResolved, isProcessing, pendingAnswer } = request
   const queryClient = useQueryClient()
   const now = useServerNow(15_000)
@@ -130,8 +133,9 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
   const fraction = Math.min(1, Math.max(0, remainingMs / totalMs))
   const remainingMinutes = Math.max(0, Math.ceil(remainingMs / 60_000))
   const minutesAgo = Math.max(0, Math.floor((now.getTime() - arrival.timestamp.getTime()) / 60_000))
+  const arrivedVerb = fromQr ? 'Llamó' : 'Llegó'
   const arrivedText =
-    minutesAgo < 1 ? 'Llegó hace un momento' : `Llegó hace ${minutesAgo} ${minutesAgo === 1 ? 'minuto' : 'minutos'}`
+    minutesAgo < 1 ? `${arrivedVerb} hace un momento` : `${arrivedVerb} hace ${minutesAgo} ${minutesAgo === 1 ? 'minuto' : 'minutos'}`
 
   const actionsDisabled = isProcessing || !sessionStatus?.active || isExpired
 
@@ -145,7 +149,7 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
         <TimeRing fraction={isClosed ? 0 : fraction} minutes={remainingMinutes} />
         <div className="flex min-w-0 flex-col gap-0.5">
           <h2 id="arrival-request-title" aria-live="assertive" className="text-base font-semibold text-fg">
-            Hay alguien en la entrada
+            {fromQr ? QR_CALL_TITLE : 'Hay alguien en la entrada'}
           </h2>
           <p className="text-sm text-fg-muted">
             <b className="font-semibold text-fg">{visitorName}</b> dice que viene a tu casa
@@ -168,6 +172,13 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
           {moreWaiting > 0 ? <p className="text-xs font-semibold text-warning">y {moreWaiting} más esperando</p> : null}
         </div>
       </div>
+
+      {fromQr && !isClosed ? (
+        <p role="note" className="flex items-start gap-2.5 rounded-xl bg-warning/16 p-3 text-sm font-semibold text-warning lg:w-full">
+          <ExclamationTriangleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+          <span>{QR_CALL_WARNING}.</span>
+        </p>
+      ) : null}
 
       {notOpenedNotice ? (
         <div className="flex flex-col gap-2.5 lg:w-full">

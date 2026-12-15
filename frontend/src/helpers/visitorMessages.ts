@@ -75,7 +75,8 @@ export function describeFailure(kind: VisitorFailureKind): string {
     case 'offline':
       return 'No hay conexión. Revisa tu internet e inténtalo de nuevo.'
     case 'rate-limited':
-      return 'Hubo muchos intentos seguidos. Espera un minuto e inténtalo de nuevo.'
+      // También el 429 por enlace inválido repetido (bloqueo por IP): no se reintenta solo, se deriva a portería.
+      return 'Hubo muchos intentos seguidos. Intenta más tarde o pide ayuda en portería.'
     case 'server':
       return 'El servicio no está respondiendo. Inténtalo de nuevo en un momento.'
     case 'session':
