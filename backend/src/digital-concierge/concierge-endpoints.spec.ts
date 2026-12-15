@@ -5,7 +5,7 @@ import {
   type NestInterceptor,
   ValidationPipe,
 } from '@nestjs/common';
-import type { ConfigService } from '@nestjs/config';
+import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { ThrottlerModule } from '@nestjs/throttler';
@@ -59,6 +59,9 @@ import {
   SessionStatus,
 } from './entities/concierge-session.entity';
 import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
+import { VirtualHubStateCache } from './virtual-access/virtual-hub-state-cache';
+import { VisitorSessionGuard } from './virtual-access/visitor-session.guard';
+import { VisitorSessionTokens } from './virtual-access/visitor-session-tokens';
 import { DigitalConciergeService } from './services/digital-concierge.service';
 import { RealtimeVoiceTokenService } from './services/realtime-voice-token.service';
 
@@ -82,6 +85,10 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
   const VISIT_ID = 'a3f1c2d4-5b6e-4f70-8a91-b2c3d4e5f607';
   const HUB_SECRET = 'secret-del-kiosko';
   const OTHER_ORG = '22222222-2222-4222-8222-222222222222';
+  const VISITOR_ACCESS_TOKEN = 'AbCdEfGhIjKlMnOpQrStUv';
+  const visitorTokens = new VisitorSessionTokens(
+    new ConfigService({ BETTER_AUTH_SECRET: 'x'.repeat(48) }),
+  );
 
   interface TestUser {
     id: string;
@@ -247,6 +254,14 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
         secretHash,
         active: true,
       } as Hub,
+      'vk-1': {
+        hubId: 'vk-1',
+        type: HubType.VIRTUAL_KIOSK,
+        organizationId: ORG,
+        secretHash: null,
+        publicAccessToken: VISITOR_ACCESS_TOKEN,
+        active: true,
+      } as Hub,
     };
     storedSession = makeSession();
     sessionRepository = {
@@ -350,6 +365,9 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
         HubAuthFailureLimiter,
         HubCredentialCache,
         ConciergeAuthGuard,
+        VisitorSessionGuard,
+        VirtualHubStateCache,
+        { provide: VisitorSessionTokens, useValue: visitorTokens },
         AuthorizedContextFactory,
         { provide: DigitalConciergeService, useValue: conciergeService },
         { provide: ToolDispatcherService, useValue: toolDispatcher },
@@ -793,6 +811,58 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
       await request(app.getHttpServer())
         .get('/api/v1/concierge/device')
         .set(asUser('conserje-1'))
+        .expect(401);
+    });
+  });
+
+  /**
+   * Kiosco virtual: la sesión de un visitante (la tiene cualquiera que vea el
+   * afiche) NO sirve en ninguna ruta del conserje salvo el canje de código
+   * (`@AllowVisitorSessions`, probado en kiosk-qr.controller.spec.ts).
+   */
+  describe('sesión de visitante (kiosco virtual): denegar por defecto', () => {
+    function asVisitor(): Record<string, string> {
+      const { token } = visitorTokens.issue({
+        hubId: 'vk-1',
+        organizationId: ORG,
+        accessToken: VISITOR_ACCESS_TOKEN,
+      });
+      return { 'X-Visitor-Token': token };
+    }
+
+    it.each([
+      ['POST', '/api/v1/concierge/session/start'],
+      ['POST', `/api/v1/concierge/session/${SESSION_ID}/execute-tool`],
+      ['POST', `/api/v1/concierge/session/${SESSION_ID}/end`],
+      ['POST', '/api/v1/concierge/agent-config/15'],
+      ['POST', '/api/v1/concierge/context/15'],
+    ])(
+      '%s %s con sesión de visitante válida -> 403 sin efectos',
+      async (method, url) => {
+        const response = await request(app.getHttpServer())
+          [method.toLowerCase() as 'post'](url)
+          .set(asVisitor())
+          .send({ parameters: { nombre: 'X' }, toolName: 'x', socketId: 's' });
+
+        expect(response.status).toBe(403);
+        expect(toolDispatcher.execute).not.toHaveBeenCalled();
+        expectNothingWritten();
+      },
+    );
+
+    it('las rutas SIN ConciergeAuthGuard ignoran el header de visitante: device y respond -> 401', async () => {
+      await request(app.getHttpServer())
+        .get('/api/v1/concierge/device')
+        .set(asVisitor())
+        .expect(401);
+      await respond({ approved: true }).set(asVisitor()).expect(401);
+      expectNothingWritten();
+    });
+
+    it('token de visitante inválido -> 401 (no cae a sesión humana)', async () => {
+      await request(app.getHttpServer())
+        .post('/api/v1/concierge/agent-config/15')
+        .set({ 'X-Visitor-Token': 'basura', ...asUser('conserje-1') })
         .expect(401);
     });
   });

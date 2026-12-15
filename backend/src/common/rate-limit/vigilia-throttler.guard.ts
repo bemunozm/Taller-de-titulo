@@ -19,6 +19,7 @@ function readNonEmptyString(obj: unknown, key: string): string | undefined {
 
 /**
  * Identidad que cuenta para el rate limit (Fase 4 · P4.B, D9), en orden:
+ *  0. `ip:<req.ip>` si la request trae una sesión de visitante (`req.visitor`).
  *  1. `hub:<hubId>` si la request trae un dispositivo autenticado (`req.hub`).
  *  2. `user:<id>` si trae una sesión humana (`req.user`).
  *  3. `key:<keyId>` si trae una API key de servicio verificada
@@ -27,6 +28,12 @@ function readNonEmptyString(obj: unknown, key: string): string | undefined {
  *     `TRUST_PROXY` (main.ts).
  */
 export function rateLimitTracker(req: unknown): string {
+  // Sesión de visitante (kiosco virtual): todos los celulares comparten el
+  // `hubId` del condominio, así que el contador va por IP; si no, un atacante
+  // agotaría el límite de todos. `req.ip` respeta `TRUST_PROXY`.
+  if (readNonEmptyString(readProperty(req, 'visitor'), 'visitorId')) {
+    return `ip:${readNonEmptyString(req, 'ip') ?? 'unknown'}`;
+  }
   const hubId = readNonEmptyString(readProperty(req, 'hub'), 'hubId');
   if (hubId) {
     return `hub:${hubId}`;

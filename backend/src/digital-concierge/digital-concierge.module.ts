@@ -21,6 +21,7 @@ import { AuthModule } from '../auth/auth.module';
 import { AgentModule } from '../agent/agent.module';
 import { AuditModule } from '../audit/audit.module';
 import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
+import { VirtualAccessModule } from './virtual-access/virtual-access.module';
 
 /**
  * `forwardRef(() => AgentModule)` (Fase 1, Bloque A2b —
@@ -45,6 +46,7 @@ import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
     HubModule, // Añadido HubModule — también provee HubAuthGuard
     AuditModule, // Canje de QR del kiosko: auditoría con actor de máquina
     AuthModule, // Fase 1, Bloque A1 — provee AuthGuard para ConciergeAuthGuard
+    VirtualAccessModule, // Kiosco virtual: VisitorSessionGuard + límites del canje
     forwardRef(() => AgentModule),
   ],
   // Fase 4 · P4: `/respond` (solo humano, AuthGuard) y `/device` (solo
@@ -53,7 +55,7 @@ import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
     DigitalConciergeController,
     ConciergeResponseController,
     ConciergeDeviceController,
-    KioskQrController, // canje de QR del kiosko (solo HubAuthGuard)
+    KioskQrController, // canje de QR: kiosko (HubAuthGuard) o visitante (VisitorSessionGuard)
   ],
   providers: [
     DigitalConciergeService,

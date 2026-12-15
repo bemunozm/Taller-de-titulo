@@ -8,6 +8,9 @@ import { CameraViewGuard } from '../../cameras/guards/camera-view.guard';
 import { ConciergeDeviceController } from '../../digital-concierge/concierge-device.controller';
 import { ConciergeResponseController } from '../../digital-concierge/concierge-response.controller';
 import { DigitalConciergeController } from '../../digital-concierge/digital-concierge.controller';
+import { KioskQrController } from '../../digital-concierge/kiosk-qr.controller';
+import { VirtualAccessController } from '../../digital-concierge/virtual-access/virtual-access.controller';
+import { VisitorSessionController } from '../../digital-concierge/virtual-access/visitor-session.controller';
 import { MediamtxAuthController } from '../../mediamtx/auth/mediamtx-auth.controller';
 import { StreamsController } from '../../streams/streams.controller';
 import { AccessControlController } from '../../hub/access-control.controller';
@@ -389,6 +392,42 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'face-gallery-read',
     ],
     ['POST /feedback', FeedbackController, 'send', 'feedback-send'],
+    [
+      'POST /concierge/qr/redeem',
+      KioskQrController,
+      'redeem',
+      'concierge-qr-redeem',
+    ],
+    [
+      'POST /concierge/visitor/sessions',
+      VisitorSessionController,
+      'open',
+      'concierge-visitor-session',
+    ],
+    [
+      'GET /concierge/virtual-access',
+      VirtualAccessController,
+      'getStatus',
+      'concierge-virtual-access-manage',
+    ],
+    [
+      'POST /concierge/virtual-access/enable',
+      VirtualAccessController,
+      'enable',
+      'concierge-virtual-access-manage',
+    ],
+    [
+      'POST /concierge/virtual-access/rotate',
+      VirtualAccessController,
+      'rotate',
+      'concierge-virtual-access-manage',
+    ],
+    [
+      'POST /concierge/virtual-access/disable',
+      VirtualAccessController,
+      'disable',
+      'concierge-virtual-access-manage',
+    ],
   ];
 
   /** Controllers con rutas limitadas (y donde se buscan rutas sin declarar). */
@@ -414,9 +453,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     FaceReviewController,
     FaceGalleryController,
     FeedbackController,
+    KioskQrController,
+    VisitorSessionController,
+    VirtualAccessController,
   ];
 
-  it('exactamente estas 62 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 68 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -435,7 +477,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(62);
+    expect(limited).toHaveLength(68);
   });
 
   it.each(ROUTES)(
@@ -479,6 +521,8 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'concierge-respond': { limit: 10, ttl: minute },
       'concierge-device': { limit: 10, ttl: minute },
       'concierge-qr-redeem': { limit: 10, ttl: minute },
+      'concierge-visitor-session': { limit: 10, ttl: minute },
+      'concierge-virtual-access-manage': { limit: 20, ttl: minute },
       'concierge-session': { limit: 30, ttl: minute },
       'agent-chat': { limit: 20, ttl: minute },
       'pending-action-resolve': { limit: 20, ttl: minute },
@@ -596,6 +640,27 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       expect(
         rateLimitTracker({ serviceKey: { keyId: '' }, ip: '10.0.0.1' }),
       ).toBe('ip:10.0.0.1');
+    });
+
+    it('sesión de visitante -> ip:<req.ip> (NO hub:<hubId>: todos los celulares comparten el hub)', () => {
+      expect(
+        rateLimitTracker({
+          hub: { hubId: 'vk-1', type: 'virtual-kiosk' },
+          visitor: { visitorId: 'v-1' },
+          ip: '203.0.113.7',
+        }),
+      ).toBe('ip:203.0.113.7');
+      expect(
+        rateLimitTracker({
+          hub: { hubId: 'vk-1' },
+          visitor: { visitorId: 'v-2' },
+          ip: '203.0.113.8',
+        }),
+      ).toBe('ip:203.0.113.8');
+      // Sin visitante, el hub sigue ganando (kiosco físico).
+      expect(
+        rateLimitTracker({ hub: { hubId: 'kiosk-1' }, ip: '203.0.113.7' }),
+      ).toBe('hub:kiosk-1');
     });
 
     it('sin identidad -> ip:<req.ip>', () => {

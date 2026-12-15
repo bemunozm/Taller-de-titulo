@@ -148,9 +148,11 @@ describe('HubAuthGuard — credencial de módulo de acceso (lista blanca)', () =
   );
 
   it('ConciergeAuthGuard (rutas de citófono) compone HubAuthGuard: el módulo recibe 403', async () => {
-    const concierge = new ConciergeAuthGuard(guard, {
-      canActivate: jest.fn(),
-    } as never);
+    const concierge = new ConciergeAuthGuard(
+      guard,
+      { canActivate: jest.fn() } as never,
+      { canActivate: jest.fn() } as never,
+    );
 
     await expect(
       concierge.canActivate(ctxFor(PlainController)),
@@ -205,6 +207,10 @@ describe('HubAuthGuard — credencial de módulo de acceso (lista blanca)', () =
       );
       expect(channelForHubType(HubType.PHYSICAL_HUB)).toBe('physical-hub');
       expect(channelForHubType(HubType.WEB_KIOSK)).toBe('web-kiosk');
+    });
+
+    it('el kiosco virtual obtiene "unknown" (sin tools del agente: fail-closed hasta la fase de voz)', () => {
+      expect(channelForHubType(HubType.VIRTUAL_KIOSK)).toBe('unknown');
     });
   });
 });

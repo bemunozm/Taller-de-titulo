@@ -162,7 +162,7 @@ export function clientIpKey(ip: string | undefined): string {
 }
 
 /** Timestamps de fallos por clave, en ventana deslizante y con tope. */
-class SlidingWindowCounter {
+export class SlidingWindowCounter {
   private readonly entries = new Map<string, number[]>();
 
   constructor(

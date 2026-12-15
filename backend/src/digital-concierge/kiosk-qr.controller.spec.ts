@@ -3,13 +3,16 @@ import {
   type ExecutionContext,
   type INestApplication,
   type NestInterceptor,
+  UnauthorizedException,
   ValidationPipe,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { ThrottlerModule } from '@nestjs/throttler';
 import request from 'supertest';
 import type { App } from 'supertest/types';
+import { AuthGuard } from '../auth/auth.guard';
 import { hashPassword } from '../auth/utils/auth.util';
 import { THROTTLER_MODULE_OPTIONS } from '../common/rate-limit/rate-limit.policies';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
@@ -18,7 +21,11 @@ import { HubAuthGuard } from '../hub/guards/hub-auth.guard';
 import { HubAuthFailureLimiter } from '../hub/hub-auth-failure-limiter';
 import { HubCredentialCache } from '../hub/hub-credential-cache';
 import { KioskQrController } from './kiosk-qr.controller';
+import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
 import { KioskQrService } from './services/kiosk-qr.service';
+import { VirtualHubStateCache } from './virtual-access/virtual-hub-state-cache';
+import { VisitorSessionGuard } from './virtual-access/visitor-session.guard';
+import { VisitorSessionTokens } from './virtual-access/visitor-session-tokens';
 
 /**
  * Contrato HTTP de `POST /concierge/qr/redeem` con el `HubAuthGuard`, el
@@ -35,6 +42,23 @@ describe('POST /concierge/qr/redeem', () => {
   let hubs: Record<string, Hub>;
   let redeem: jest.Mock;
   let secretHash: string;
+  let tokens: VisitorSessionTokens;
+  let stateCache: VirtualHubStateCache;
+
+  const ACCESS_TOKEN = 'AbCdEfGhIjKlMnOpQrStUv';
+
+  /** Sesión de visitante emitida para el kiosco virtual `vk-1`. */
+  function visitorHeaders(
+    accessToken = ACCESS_TOKEN,
+    hubId = 'vk-1',
+  ): Record<string, string> {
+    const { token } = tokens.issue({
+      hubId,
+      organizationId: ORG,
+      accessToken,
+    });
+    return { 'X-Visitor-Token': token };
+  }
 
   /** Réplica de `TenantInterceptor`: solo puebla si el guard no lo hizo. */
   class FakeTenantInterceptor implements NestInterceptor {
@@ -80,7 +104,19 @@ describe('POST /concierge/qr/redeem', () => {
         type: HubType.PHYSICAL_HUB,
         organizationId: ORG,
       } as Hub,
+      'vk-1': {
+        hubId: 'vk-1',
+        type: HubType.VIRTUAL_KIOSK,
+        organizationId: ORG,
+        secretHash: null,
+        active: true,
+        publicAccessToken: ACCESS_TOKEN,
+      } as Hub,
     };
+    tokens = new VisitorSessionTokens(
+      new ConfigService({ BETTER_AUTH_SECRET: 'x'.repeat(48) }),
+    );
+    stateCache = new VirtualHubStateCache();
     redeem = jest.fn().mockResolvedValue({
       status: 'granted',
       access: 'pedestrian',
@@ -91,9 +127,22 @@ describe('POST /concierge/qr/redeem', () => {
       imports: [ThrottlerModule.forRoot(THROTTLER_MODULE_OPTIONS)],
       controllers: [KioskQrController],
       providers: [
+        ConciergeAuthGuard,
         HubAuthGuard,
+        VisitorSessionGuard,
         HubAuthFailureLimiter,
         HubCredentialCache,
+        { provide: VisitorSessionTokens, useValue: tokens },
+        { provide: VirtualHubStateCache, useValue: stateCache },
+        {
+          // Sesión humana: sin cookie válida -> 401 (como el AuthGuard real).
+          provide: AuthGuard,
+          useValue: {
+            canActivate: () => {
+              throw new UnauthorizedException();
+            },
+          },
+        },
         { provide: KioskQrService, useValue: { redeem } },
         {
           provide: getRepositoryToken(Hub),
@@ -251,5 +300,76 @@ describe('POST /concierge/qr/redeem', () => {
       await post(asHub('kiosk-1'), { qrCode: VALID_QR }).expect(200);
     }
     await post(asHub('kiosk-1'), { qrCode: VALID_QR }).expect(429);
+  });
+
+  describe('sesión de visitante (kiosco virtual)', () => {
+    it('sesión válida -> 200 y el servicio recibe hub virtual + visitorId + IP', async () => {
+      const response = await post(visitorHeaders(), {
+        qrCode: 'K7M2-X9PQ',
+      }).expect(200);
+
+      expect(response.body).toEqual({
+        status: 'granted',
+        access: 'pedestrian',
+        doorOpened: true,
+      });
+      expect(redeem).toHaveBeenCalledWith(
+        {
+          hubId: 'vk-1',
+          organizationId: ORG,
+          virtual: {
+            visitorId: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/) as string,
+            clientIp: expect.any(String) as string,
+          },
+        },
+        'K7M2-X9PQ',
+        'typed',
+      );
+    });
+
+    it('acepta también un qrCode largo (misma credencial)', async () => {
+      await post(visitorHeaders(), { qrCode: VALID_QR }).expect(200);
+      expect(redeem).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['basura', { 'X-Visitor-Token': 'no-es-un-token' }],
+      ['vacío', { 'X-Visitor-Token': '' }],
+    ])('token %s -> 401 sin llamar al servicio', async (_label, headers) => {
+      await post(headers, { qrCode: VALID_QR }).expect(401);
+      expect(redeem).not.toHaveBeenCalled();
+    });
+
+    it('token rotado (huella vieja) -> 401', async () => {
+      const headers = visitorHeaders();
+      hubs['vk-1'].publicAccessToken = 'ZzYyXxWwVvUuTtSsRrQqPp';
+      stateCache.invalidate('vk-1');
+
+      await post(headers, { qrCode: VALID_QR }).expect(401);
+      expect(redeem).not.toHaveBeenCalled();
+    });
+
+    it('kiosco deshabilitado -> 401', async () => {
+      const headers = visitorHeaders();
+      hubs['vk-1'].active = false;
+      stateCache.invalidate('vk-1');
+
+      await post(headers, { qrCode: VALID_QR }).expect(401);
+      expect(redeem).not.toHaveBeenCalled();
+    });
+
+    it('un kiosco virtual NO se autentica por X-Hub-Secret (aunque tuviera hash)', async () => {
+      hubs['vk-1'].secretHash = secretHash;
+
+      await post(asHub('vk-1'), { qrCode: VALID_QR }).expect(401);
+      expect(redeem).not.toHaveBeenCalled();
+    });
+
+    it('rate limit por IP: el undécimo canje -> 429', async () => {
+      for (let i = 0; i < 10; i += 1) {
+        await post(visitorHeaders(), { qrCode: VALID_QR }).expect(200);
+      }
+      await post(visitorHeaders(), { qrCode: VALID_QR }).expect(429);
+    });
   });
 });

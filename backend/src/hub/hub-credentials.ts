@@ -1,6 +1,6 @@
 import type { Repository } from 'typeorm';
 import { checkPassword } from '../auth/utils/auth.util';
-import type { Hub } from './entities/hub.entity';
+import { type Hub, HubType } from './entities/hub.entity';
 
 /**
  * Mensaje único para cualquier credencial de dispositivo rechazada (Fase 4 ·
@@ -36,7 +36,8 @@ export function isValidHubId(value: string): boolean {
 export type HubCredentialFailure =
   | 'unknown_or_inactive'
   | 'no_secret'
-  | 'invalid_secret';
+  | 'invalid_secret'
+  | 'not_a_device';
 
 export type HubCredentialResult =
   | { ok: true; hub: Hub }
@@ -60,6 +61,12 @@ export async function verifyHubCredentials(
 
   if (!hub) {
     return { ok: false, reason: 'unknown_or_inactive' };
+  }
+  // El kiosco virtual es una identidad pública, no un dispositivo: JAMÁS se
+  // autentica por secret (ni por HTTP ni por el socket `/hub`), tenga o no
+  // `secretHash`. Va después del bcrypt para no cambiar el tiempo de respuesta.
+  if (hub.type === HubType.VIRTUAL_KIOSK) {
+    return { ok: false, reason: 'not_a_device' };
   }
   if (!hub.secretHash) {
     return { ok: false, reason: 'no_secret' };

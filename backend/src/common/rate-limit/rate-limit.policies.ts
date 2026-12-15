@@ -20,6 +20,13 @@ export interface RateLimitPolicy {
  *  - `concierge-device`: identidad del dispositivo (emparejamiento del kiosko).
  *  - `concierge-qr-redeem`: el kiosko canjea el QR de una visita (puede abrir
  *    el portón); por hub, acotado contra la fuerza bruta de códigos.
+ *    Con una sesión de visitante (kiosco virtual) cuenta por IP, no por hub:
+ *    todos los celulares comparten el mismo `hubId`.
+ *  - `concierge-visitor-session`: un celular abre su sesión de visitante con
+ *    el token impreso en el afiche (`POST /concierge/visitor/sessions`, pública,
+ *    por IP).
+ *  - `concierge-virtual-access-manage`: el administrador consulta, activa,
+ *    rota o desactiva el acceso virtual (por usuario).
  *  - `concierge-session`: `/end`, `agent-config`, `context/:houseNumber`.
  *  - `agent-chat`: canal de texto del agente (costo por token).
  *  - `pending-action-resolve`: aprobar o rechazar una acción escalada del
@@ -191,6 +198,8 @@ export const RATE_LIMIT_POLICIES = {
   'concierge-respond': { limit: 10, ttl: MINUTE_MS },
   'concierge-device': { limit: 10, ttl: MINUTE_MS },
   'concierge-qr-redeem': { limit: 10, ttl: MINUTE_MS },
+  'concierge-visitor-session': { limit: 10, ttl: MINUTE_MS },
+  'concierge-virtual-access-manage': { limit: 20, ttl: MINUTE_MS },
   'concierge-session': { limit: 30, ttl: MINUTE_MS },
   'agent-chat': { limit: 20, ttl: MINUTE_MS },
   'pending-action-resolve': { limit: 20, ttl: MINUTE_MS },

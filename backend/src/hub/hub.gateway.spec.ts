@@ -2337,4 +2337,72 @@ describe('HubGateway', () => {
       ]);
     });
   });
+
+  describe('kiosco virtual: no es un dispositivo (no entra al socket ni recibe aperturas)', () => {
+    it.each([
+      ['con un secret que coincide con un hash guardado', () => secretHash],
+      ['sin secretHash', () => null],
+    ])(
+      'el middleware de /hub rechaza su handshake (%s)',
+      async (_case, hash) => {
+        hubRepository.findOne.mockResolvedValueOnce(
+          mockHub('vk-1', ORG_A, HubType.VIRTUAL_KIOSK, hash()),
+        );
+        const socket = makeSocket('sock-vk', {
+          hubId: 'vk-1',
+          hubSecret: SECRET,
+        });
+
+        const error = await authenticate(socket);
+
+        expect(error).toBeInstanceOf(Error);
+        expect(socket.data.hub).toBeUndefined();
+        expect(cache.size()).toBe(0);
+      },
+    );
+
+    it('defensa en profundidad: handleConnection con identidad virtual desconecta y no registra', () => {
+      const socket = makeSocket('sock-vk');
+      socket.data.hub = {
+        hubId: 'vk-1',
+        type: HubType.VIRTUAL_KIOSK,
+        organizationId: ORG_A,
+      };
+
+      gateway.handleConnection(asHubSocket(socket));
+
+      expect(socket.disconnect).toHaveBeenCalledWith(true);
+      expect(gateway.isHubConnected('vk-1')).toBe(false);
+      expect(socket.emit).not.toHaveBeenCalled();
+    });
+
+    it('sendDoorOpen nunca le entrega la orden, ni siquiera apuntando a su hubId', async () => {
+      const physical = await connectHub(
+        'hub-A1',
+        ORG_A,
+        HubType.PHYSICAL_HUB,
+        'sock-hub-A1',
+        'all',
+      );
+
+      const delivered = gateway.sendDoorOpen(
+        { hubId: 'vk-1', organizationId: ORG_A },
+        { type: 'pedestrian' },
+      );
+
+      // Solo el hub físico del condominio la recibe; el kiosco virtual no tiene socket.
+      expect(delivered).toBe(1);
+      expect(emittedEvents(physical)).toContain(DOOR_OPEN_EVENT);
+      expect(gateway.isHubConnected('vk-1')).toBe(false);
+    });
+
+    it('sin hubs físicos conectados, sendDoorOpen entrega 0 (el visitante no cuenta como hub)', () => {
+      expect(
+        gateway.sendDoorOpen(
+          { hubId: null, organizationId: ORG_A },
+          { type: 'pedestrian' },
+        ),
+      ).toBe(0);
+    });
+  });
 });

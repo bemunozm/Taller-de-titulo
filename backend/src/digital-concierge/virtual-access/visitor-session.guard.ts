@@ -1,0 +1,179 @@
+import {
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { InjectRepository } from '@nestjs/typeorm';
+import { timingSafeEqual } from 'node:crypto';
+import type { IncomingHttpHeaders } from 'http';
+import { Repository } from 'typeorm';
+import type { TenantContext } from '../../common/tenant/tenant-context.types';
+import { Hub, HubType } from '../../hub/entities/hub.entity';
+import type { AuthenticatedHub } from '../../hub/guards/hub-auth.guard';
+import { ALLOW_VISITOR_SESSIONS_KEY } from './allow-visitor-sessions.decorator';
+import {
+  VISITOR_TOKEN_HEADER,
+  VisitorSessionTokens,
+} from './visitor-session-tokens';
+import {
+  type VirtualHubState,
+  VirtualHubStateCache,
+} from './virtual-hub-state-cache';
+
+/** 401 único: firma inválida, vencida, kiosco deshabilitado, token rotado... (el motivo va al log). */
+export const VISITOR_UNAUTHORIZED_MESSAGE =
+  'La sesión del visitante no es válida o ya venció';
+
+/** Identidad de la sesión de visitante que el guard deja en `request.visitor`. */
+export interface AuthenticatedVisitor {
+  /** Identifica ESTE celular/sesión (aleatorio). Llave de "una llamada activa por celular" en la fase de voz. */
+  visitorId: string;
+}
+
+interface VisitorRequest {
+  headers?: IncomingHttpHeaders;
+  hub?: AuthenticatedHub;
+  tenantContext?: TenantContext;
+  visitor?: AuthenticatedVisitor;
+}
+
+function sameFingerprint(a: string | null, b: string): boolean {
+  if (a === null) {
+    return false;
+  }
+  const left = Buffer.from(a, 'utf8');
+  const right = Buffer.from(b, 'utf8');
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+/**
+ * Guard de la sesión de visitante (kiosco virtual). Lee el token del header
+ * `X-Visitor-Token` (NO de `Authorization`: así el `AuthGuard` humano y
+ * better-auth nunca lo interpretan) y en CADA request:
+ *  1. verifica firma y vencimiento (`VisitorSessionTokens`);
+ *  2. confirma que el hub sigue activo, sigue siendo `virtual-kiosk`, sigue en
+ *     esa organización y que la huella del token coincide con el
+ *     `publicAccessToken` VIGENTE (rotar o deshabilitar corta al instante; el
+ *     estado sale de `VirtualHubStateCache`, con invalidación explícita);
+ *  3. DENEGAR POR DEFECTO: solo las rutas marcadas con
+ *     `@AllowVisitorSessions()` admiten la sesión; las demás responden 403
+ *     (patrón de `@AllowAccessModules()`).
+ *
+ * Puebla `request.hub` (`type: 'virtual-kiosk'`), `request.tenantContext`
+ * (igual que `HubAuthGuard`, así el resto del pipeline por tenant funciona) y
+ * `request.visitor`.
+ */
+@Injectable()
+export class VisitorSessionGuard implements CanActivate {
+  private readonly logger = new Logger(VisitorSessionGuard.name);
+
+  constructor(
+    @InjectRepository(Hub)
+    private readonly hubRepository: Repository<Hub>,
+    private readonly tokens: VisitorSessionTokens,
+    private readonly stateCache: VirtualHubStateCache,
+    private readonly reflector: Reflector,
+  ) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const request = context.switchToHttp().getRequest<VisitorRequest>();
+
+    const raw = request.headers?.[VISITOR_TOKEN_HEADER];
+    if (typeof raw !== 'string' || raw.length === 0) {
+      throw new UnauthorizedException(VISITOR_UNAUTHORIZED_MESSAGE);
+    }
+
+    const claims = this.tokens.verify(raw);
+    if (!claims) {
+      throw new UnauthorizedException(VISITOR_UNAUTHORIZED_MESSAGE);
+    }
+
+    const state = await this.loadState(claims.hubId);
+    const rejection = this.rejectionReason(
+      state,
+      claims.organizationId,
+      claims.tokenFingerprint,
+    );
+    if (rejection) {
+      this.logger.warn(
+        `Sesión de visitante rechazada (hubId=${claims.hubId}, motivo=${rejection})`,
+      );
+      throw new UnauthorizedException(VISITOR_UNAUTHORIZED_MESSAGE);
+    }
+
+    this.assertRouteAllowed(context);
+
+    request.hub = {
+      hubId: claims.hubId,
+      type: HubType.VIRTUAL_KIOSK,
+      organizationId: claims.organizationId,
+    };
+    request.tenantContext = {
+      organizationId: claims.organizationId,
+      isSuperAdmin: false,
+    };
+    request.visitor = { visitorId: claims.visitorId };
+    return true;
+  }
+
+  private rejectionReason(
+    state: VirtualHubState | null,
+    organizationId: string,
+    fingerprint: string,
+  ): string | null {
+    if (!state) {
+      return 'hub_not_found';
+    }
+    if (state.type !== HubType.VIRTUAL_KIOSK) {
+      return 'not_a_virtual_kiosk';
+    }
+    if (!state.active) {
+      return 'disabled';
+    }
+    if (state.organizationId !== organizationId) {
+      return 'organization_changed';
+    }
+    if (!sameFingerprint(state.fingerprint, fingerprint)) {
+      return 'access_token_rotated';
+    }
+    return null;
+  }
+
+  private async loadState(hubId: string): Promise<VirtualHubState | null> {
+    const cached = this.stateCache.get(hubId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const generation = this.stateCache.generation(hubId);
+    const hub = await this.hubRepository.findOne({ where: { hubId } });
+    const state: VirtualHubState | null = hub
+      ? {
+          active: hub.active,
+          type: hub.type,
+          organizationId: hub.organizationId,
+          fingerprint: hub.publicAccessToken
+            ? this.tokens.fingerprintOf(hub.publicAccessToken)
+            : null,
+        }
+      : null;
+    this.stateCache.set(hubId, state, generation);
+    return state;
+  }
+
+  private assertRouteAllowed(context: ExecutionContext): void {
+    const allowed = this.reflector.get<boolean | undefined>(
+      ALLOW_VISITOR_SESSIONS_KEY,
+      context.getHandler(),
+    );
+    if (allowed === true) {
+      return;
+    }
+    throw new ForbiddenException(
+      'La sesión de un visitante no sirve en esta ruta',
+    );
+  }
+}

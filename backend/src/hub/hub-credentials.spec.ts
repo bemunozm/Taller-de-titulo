@@ -56,6 +56,27 @@ describe('verifyHubCredentials', () => {
   });
 
   it.each([
+    ['con el hash del secret correcto', () => secretHash],
+    ['sin secretHash', () => null],
+  ])(
+    'kiosco virtual %s: JAMÁS autentica por secret (y paga el bcrypt igual)',
+    async (_case, stored) => {
+      findOne.mockResolvedValue(
+        hub({ type: HubType.VIRTUAL_KIOSK, secretHash: stored() }),
+      );
+
+      const result = await verifyHubCredentials(
+        repository(),
+        'vk-1',
+        'secret-correcto',
+      );
+
+      expect(result).toEqual({ ok: false, reason: 'not_a_device' });
+      expect(checkPasswordSpy).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
     ['hub desconocido o inactivo', null, 'unknown_or_inactive'],
     ['hub sin secret provisionado', 'sin-secret', 'no_secret'],
     ['secret inválido', 'con-secret', 'invalid_secret'],

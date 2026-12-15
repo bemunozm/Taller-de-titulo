@@ -29,8 +29,12 @@ import {
 import { HubFirmwareService } from './hub-firmware.service';
 import type { HubTelemetry } from './hub-telemetry';
 
-/** Vista pública de un `Hub` — nunca incluye `secretHash`. */
-export type PublicHub = Omit<Hub, 'secretHash'> & {
+/** Mensaje de rechazo al tocar un kiosco virtual por la vía de plataforma. */
+const VIRTUAL_KIOSK_MANAGED_MESSAGE =
+  'El kiosco virtual no es un dispositivo: lo gestiona el administrador del condominio en /concierge/virtual-access';
+
+/** Vista pública de un `Hub` — nunca incluye `secretHash` ni `publicAccessToken`. */
+export type PublicHub = Omit<Hub, 'secretHash' | 'publicAccessToken'> & {
   /** ¿Tiene un socket conectado ahora? */
   connected: boolean;
   /** Última telemetría de heartbeat del hub conectado (solo en memoria). */
@@ -202,6 +206,9 @@ export class HubsService implements OnApplicationBootstrap {
     // `@IsOptional` deja pasar `null`: un hub cuyo secret nadie conoce no es
     // válido. Se rechaza explícitamente (400).
     this.rejectNulls(dto, ['hubSecret', 'type', 'accessType']);
+    if (dto.type === HubType.VIRTUAL_KIOSK) {
+      throw new BadRequestException(VIRTUAL_KIOSK_MANAGED_MESSAGE);
+    }
     // Con `hubSecret` dado (migración de un módulo sellado a una BD nueva) se
     // guarda su hash y NO se devuelve ni se registra.
     const provided = dto.hubSecret !== undefined;
@@ -260,6 +267,14 @@ export class HubsService implements OnApplicationBootstrap {
       'accessType',
     ]);
     const hub = await this.findEntityByHubId(hubId);
+    // El kiosco virtual solo se gestiona desde `/concierge/virtual-access`
+    // (su token y su corte de sesiones viven ahí); ni se edita ni se convierte.
+    if (
+      hub.type === HubType.VIRTUAL_KIOSK ||
+      dto.type === HubType.VIRTUAL_KIOSK
+    ) {
+      throw new ConflictException(VIRTUAL_KIOSK_MANAGED_MESSAGE);
+    }
     const before: HubIdentitySnapshot = {
       type: hub.type,
       organizationId: hub.organizationId,
@@ -434,6 +449,9 @@ export class HubsService implements OnApplicationBootstrap {
     confirmSealedModule = false,
   ): Promise<RotatedHubSecret> {
     const hub = await this.findEntityByHubId(hubId);
+    if (hub.type === HubType.VIRTUAL_KIOSK) {
+      throw new ConflictException(VIRTUAL_KIOSK_MANAGED_MESSAGE);
+    }
     // Un módulo ESP32 (vehicular|pedestrian) solo cambia su secret por consola
     // serial y el del portón queda sellado: rotarlo desde acá lo deja huérfano
     // (ni siquiera puede bajar un OTA). Solo con confirmación explícita.
@@ -521,8 +539,8 @@ export class HubsService implements OnApplicationBootstrap {
   }
 
   private toPublicHub(hub: Hub): PublicHub {
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- excluded on purpose: the hash never leaves the service
-    const { secretHash, ...publicHub } = hub;
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- excluded on purpose: neither the hash nor the printed-poster token leave the service
+    const { secretHash, publicAccessToken, ...publicHub } = hub;
     return {
       ...publicHub,
       accessType: readHubAccessType(hub.config),

@@ -217,12 +217,25 @@ interface VisitorVehicleData {
 
 /**
  * Opciones del canal de `checkIn`. Sin ellas el comportamiento es el de las
- * rutas humanas y el LPR. `channel: 'kiosk'` lo anota en el aviso al
- * anfitrión; `onlyFromStatus` restringe la entrada a un estado de origen.
+ * rutas humanas y el LPR. `channel` ('kiosk' = totem fijo, 'virtual-kiosk' =
+ * celular del visitante) lo anota en el aviso al anfitrión; `onlyFromStatus`
+ * restringe la entrada a un estado de origen.
  */
 export interface CheckInEntryOptions {
-  channel?: 'kiosk';
+  channel?: 'kiosk' | 'virtual-kiosk';
   onlyFromStatus?: VisitStatus;
+}
+
+/** Frase que se agrega al aviso de llegada según el canal de entrada (vacía si no hay). */
+function arrivalChannelNote(channel: CheckInEntryOptions['channel']): string {
+  switch (channel) {
+    case 'kiosk':
+      return ' Ingresó con su código QR en el kiosco de la entrada.';
+    case 'virtual-kiosk':
+      return ' Ingresó con su código desde su celular en la entrada.';
+    default:
+      return '';
+  }
 }
 
 /** Resultado de `validateAccess` (QR o patente). */
@@ -1887,7 +1900,7 @@ export class VisitsService {
 
     await this.notifyVisitEvent(savedVisit, 'visit.arrived', {
       title: 'Llegó la visita',
-      message: `Llegó ${savedVisit.visitorName}${usageInfo}. ${savedVisit.type === VisitType.VEHICULAR ? `Patente: ${maskPlate(savedVisit.vehicle?.plate)}` : 'Visita peatonal'}.${entry?.channel === 'kiosk' ? ' Ingresó con su código QR en el kiosco de la entrada.' : ''}`,
+      message: `Llegó ${savedVisit.visitorName}${usageInfo}. ${savedVisit.type === VisitType.VEHICULAR ? `Patente: ${maskPlate(savedVisit.vehicle?.plate)}` : 'Visita peatonal'}.${arrivalChannelNote(entry?.channel)}`,
       data: {
         visitId: savedVisit.id,
         entryTime: savedVisit.entryTime?.toISOString() ?? null,

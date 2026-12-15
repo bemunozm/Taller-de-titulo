@@ -5,6 +5,7 @@ import { AuthModule } from '../auth/auth.module';
 import { DetectionsModule } from '../detections/detections.module';
 import { ConciergeAuthGuard } from '../digital-concierge/guards/concierge-auth.guard';
 import { DigitalConciergeModule } from '../digital-concierge/digital-concierge.module';
+import { VirtualAccessModule } from '../digital-concierge/virtual-access/virtual-access.module';
 import { FamiliesModule } from '../families/families.module';
 import { HubModule } from '../hub/hub.module';
 import { NotificationsModule } from '../notifications/notifications.module';
@@ -68,6 +69,9 @@ import {
     HubModule,
     AuthModule,
     NotificationsModule,
+    // `ConciergeAuthGuard` ahora delega la sesión de visitante en
+    // `VisitorSessionGuard` (kiosco virtual).
+    VirtualAccessModule,
     // Fase 2, Bloque F2.1 (docs/modulos/agente-cerebro.md §12): las 3 tools de
     // consulta nuevas inyectan estos servicios de dominio directo — ninguno
     // importa AgentModule de vuelta, así que no hace falta forwardRef (a
