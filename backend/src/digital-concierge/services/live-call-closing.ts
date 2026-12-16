@@ -98,6 +98,11 @@ export interface LiveCallClosingHooks {
   startTimer: (callback: () => void, delayMs: number) => NodeJS.Timeout;
   /** Pide a Sofía UNA frase corta de despedida (`session.instructions.append`). */
   sendFarewellInstruction: (cause: ClosingCause) => void;
+  /**
+   * `session.instructions.append` es acumulativo: revoca de forma explícita
+   * un pedido de despedida anterior (la conversación sigue).
+   */
+  revokeFarewellInstruction: () => void;
   emitClosing: (
     reason: LiveVoiceClosingReason,
     deadlineMs: number,
@@ -168,6 +173,8 @@ export class LiveCallClosing {
   private cancellable = false;
   private wrapStage: WrapStage = 'await-speech';
   private cancelledFarewells = 0;
+  /** Se pidió una despedida a Sofía y no se ha revocado. */
+  private farewellRequested = false;
 
   // Línea de tiempo de Sofía.
   private startedAtWall: number | null = null;
@@ -340,6 +347,7 @@ export class LiveCallClosing {
     if (this.phase === 'wrapping') {
       this.abortWrap(false);
     }
+    this.revokeFarewellIfRequested();
     for (const key of ['silenceTimer', 'maxTimer', 'announceTimer'] as const) {
       this.clear(key);
     }
@@ -500,6 +508,7 @@ export class LiveCallClosing {
     } else {
       expectFarewell = true;
       this.wrapStage = 'await-speech';
+      this.farewellRequested = true;
       this.hooks.sendFarewellInstruction(cause);
     }
     const deadlineMs =
@@ -521,7 +530,16 @@ export class LiveCallClosing {
     this.phase = 'open';
     this.weakArmed = false;
     this.cause = null;
+    this.revokeFarewellIfRequested();
     this.hooks.emitClosingCancelled();
+  }
+
+  private revokeFarewellIfRequested(): void {
+    if (!this.farewellRequested) {
+      return;
+    }
+    this.farewellRequested = false;
+    this.hooks.revokeFarewellInstruction();
   }
 
   private onSofiaFinished(): void {

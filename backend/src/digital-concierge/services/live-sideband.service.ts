@@ -72,6 +72,9 @@ const STALL_RECHECK_MS = 2_000;
  */
 const FAREWELL_INSTRUCTION_TEXT =
   'La conversación terminó. Despídete ahora del visitante con UNA sola frase corta y cálida, sin preguntar nada ni agregar información.';
+/** Revoca un pedido de despedida anterior (las instrucciones se acumulan). */
+const FAREWELL_REVOKE_TEXT =
+  'Ignora la indicación anterior de despedirte: la conversación sigue. Responde al visitante con normalidad.';
 const STALL_NUDGE_TEXT =
   'El visitante acaba de responder. Genera <|SpawnThinking|> ahora con lo que dijo; no digas que estás esperando ni inventes resultados.';
 
@@ -1029,6 +1032,17 @@ export class LiveSidebandService implements LiveCallOwner {
             event_id: randomUUID(),
             delegation_id: null,
             content: FAREWELL_INSTRUCTION_TEXT,
+          });
+        }
+      },
+      revokeFarewellInstruction: () => {
+        const call = getCall();
+        if (call && !call.terminated && !call.closeRequested) {
+          this.send(call, {
+            type: 'session.instructions.append',
+            event_id: randomUUID(),
+            delegation_id: null,
+            content: FAREWELL_REVOKE_TEXT,
           });
         }
       },

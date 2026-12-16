@@ -123,9 +123,6 @@ const FAREWELL_ANYWHERE: readonly (readonly string[])[] = [
   ['bye'],
   ['bai'],
   ['baibai'],
-  ['eso', 'es', 'todo'],
-  ['eso', 'seria', 'todo'],
-  ['nada', 'mas'],
   ['listo', 'gracias'],
   ['ya', 'gracias'],
 ];
@@ -153,6 +150,18 @@ const FAREWELL_AT_END: readonly (readonly string[])[] = [
   ['que', 'tenga', 'buenas', 'noches'],
   ['buen', 'dia'],
 ];
+
+/**
+ * Cierres de pedido que solo son despedida si CIERRAN un turno CORTO
+ * (≤ `MAX_SHORT_CLOSING_WORDS`): "no, nada más, gracias" sí; "dígale que
+ * soy el gásfiter, nada más" no (es un recado).
+ */
+const FAREWELL_SHORT_AT_END: readonly (readonly string[])[] = [
+  ['eso', 'es', 'todo'],
+  ['eso', 'seria', 'todo'],
+  ['nada', 'mas'],
+];
+const MAX_SHORT_CLOSING_WORDS = 6;
 
 /** Cortesías que pueden seguir a una despedida de fin de turno. */
 const TRAILING_FILLER: ReadonlySet<string> = new Set([
@@ -289,7 +298,9 @@ export function classifyVisitorTurn(text: string): FarewellClass {
   }
   if (
     FAREWELL_ANYWHERE.some((phrase) => containsPhrase(tokens, phrase)) ||
-    FAREWELL_AT_END.some((phrase) => endsWithPhrase(tokens, phrase))
+    FAREWELL_AT_END.some((phrase) => endsWithPhrase(tokens, phrase)) ||
+    (tokens.length <= MAX_SHORT_CLOSING_WORDS &&
+      FAREWELL_SHORT_AT_END.some((phrase) => endsWithPhrase(tokens, phrase)))
   ) {
     return 'farewell';
   }

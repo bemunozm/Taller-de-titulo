@@ -1458,6 +1458,41 @@ describe('LiveSidebandService', () => {
       );
     });
 
+    it('cancelar la despedida envía la revocación explícita (instructions.append)', async () => {
+      await announced('admitted');
+      visitorSays('chao');
+      await jest.advanceTimersByTimeAsync(900);
+      visitorSays('oye, una pregunta');
+      const revokes = connection
+        .sentOfType('session.instructions.append')
+        .filter((m) =>
+          String(m.content).startsWith(
+            'Ignora la indicación anterior de despedirte',
+          ),
+        );
+      expect(revokes).toHaveLength(1);
+      expect(revokes[0].delegation_id).toBeNull();
+    });
+
+    it('una insistencia durante la despedida también la revoca', async () => {
+      await announced('denied');
+      visitorSays('ya, chao');
+      await jest.advanceTimersByTimeAsync(900);
+      await runTool('reenviar_notificacion', {
+        reenviado: true,
+        mensaje: 'ok',
+      });
+      expect(
+        connection
+          .sentOfType('session.instructions.append')
+          .filter((m) =>
+            String(m.content).startsWith(
+              'Ignora la indicación anterior de despedirte',
+            ),
+          ),
+      ).toHaveLength(1);
+    });
+
     it('cancelado y luego otra despedida: vuelve a cerrar', async () => {
       await announced('admitted');
       visitorSays('chao');

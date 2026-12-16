@@ -240,7 +240,7 @@ export interface RequestStateResult {
 export interface ConciergeRequestDetail {
   sessionId: string;
   visitId: string;
-  /** 1 = solicitud original; 2 = segunda y última (reenvío o insistencia). */
+  /** 1 = solicitud normal (original o recordatorio); 2 = la visita insiste tras un rechazo (última). */
   attempt: 1 | 2;
   /** Solo con `attempt: 2`: mensaje breve de la visita para el residente. */
   visitorMessage: string | null;
@@ -329,7 +329,9 @@ export const INSIST_NEEDS_MESSAGE =
 /** Insistencia aceptada (segunda y última solicitud). */
 export const INSIST_SENT_MESSAGE =
   'Se le volvió a avisar al residente con el mensaje del visitante (es la última solicitud de esta llamada). Dile al visitante que le avisaste de nuevo y que sigues esperando su respuesta.';
-/** Título del aviso de la segunda (y última) solicitud. */
+/** Tipo de aviso de llegada: original, recordatorio de la misma solicitud o insistencia tras un rechazo. */
+export type IntercomCallKind = 'original' | 'reminder' | 'insist';
+/** Título de la solicitud posterior a un rechazo (la visita insiste; última). */
 export const INSIST_INTERCOM_CALL_TITLE = 'La visita insiste';
 /** Largo máximo del mensaje del visitante que se muestra al residente (dentro de la app). */
 export const MAX_VISITOR_MESSAGE_LENGTH = 140;
@@ -344,7 +346,9 @@ export function cleanVisitorMessage(
   const flat = (text ?? '')
     .slice(0, 1000)
     // eslint-disable-next-line no-control-regex -- se quitan a propósito los caracteres de control.
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    // Bidi y ancho cero: podrían disfrazar el texto que ve el residente.
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '');
   const clean = flat.replace(/\s+/g, ' ').trim();
   if (clean === '') {
     return null;
@@ -883,7 +887,7 @@ export class DigitalConciergeService {
     this.emitResidentResponse(session, approved, visitId, entryRegistered);
 
     // 2. Todo lo demás va después de la apertura y no la puede impedir.
-    await this.persistResidentResponse(session);
+    await this.persistResidentResponse(session, visitId);
     // La decisión se publica con la respuesta ya persistida: la voz consulta
     // `consultar_estado_solicitud` apenas la recibe y debe leer `entryRegistered`
     // definitivo (no un `null` transitorio). `persistResidentResponse` no lanza.
@@ -1474,11 +1478,15 @@ export class DigitalConciergeService {
    */
   private async persistResidentResponse(
     session: ConciergeSession,
+    visitId: string,
   ): Promise<void> {
     try {
       await this.sessionRepository.update(
         {
           id: session.id,
+          // Solo si la solicitud respondida sigue siendo la vigente: la
+          // respuesta de la ronda 1 nunca pisa el estado de la ronda 2.
+          createdVisit: { id: visitId },
           entryRegistered:
             session.entryRegistered === true
               ? Or(IsNull(), Equal(false))
@@ -1953,7 +1961,6 @@ export class DigitalConciergeService {
         organizationId,
       );
       // La solicitud ya existe: el cupo queda usado aunque falle el aviso.
-      const attempt = reservedAttempt;
       reservedAttempt = null;
 
       // Aviso que PIDE RESPUESTA a TODOS los residentes elegidos, con los
@@ -1964,7 +1971,7 @@ export class DigitalConciergeService {
         session.sessionId,
         visit,
         session.source,
-        attempt,
+        'original',
       );
 
       this.logger.log(
@@ -2040,6 +2047,7 @@ export class DigitalConciergeService {
     residents: readonly User[],
     temporaryHostId: string,
     organizationId: string,
+    insisted = false,
   ): Promise<Visit> {
     if (!session.visitorName || !session.destinationHouse) {
       throw new BadRequestException(
@@ -2092,8 +2100,10 @@ export class DigitalConciergeService {
         residentResponse: session.residentResponse,
         entryRegistered: session.entryRegistered,
         createdVisit: { id: visit.id },
+        residentRequestInsisted: insisted,
       },
     );
+    session.residentRequestInsisted = insisted;
 
     this.logger.log(
       `Visita ${visit.id} creada en estado AWAITING_APPROVAL (host temporal ${temporaryHost.id})`,
@@ -2103,10 +2113,7 @@ export class DigitalConciergeService {
 
   /** 1 = solicitud original; 2 = la extra (reenvío o insistencia) ya usada. */
   private requestAttempt(session: ConciergeSession): 1 | 2 {
-    return (session.residentRequestCount ?? 0) >=
-      MAX_RESIDENT_REQUESTS_PER_SESSION
-      ? 2
-      : 1;
+    return session.residentRequestInsisted === true ? 2 : 1;
   }
 
   /**
@@ -2194,7 +2201,7 @@ export class DigitalConciergeService {
     sessionId: string,
     request: Visit,
     source?: ConciergeSessionSource,
-    attempt = 1,
+    kind: IntercomCallKind = 'original',
   ): Promise<number> {
     const visitorName = request.visitorName || 'Visitante';
     const plate = request.requestedPlate
@@ -2204,9 +2211,10 @@ export class DigitalConciergeService {
     // prove that the person is at the entrance.
     const virtual = source === VIRTUAL_KIOSK_SESSION_SOURCE;
     const plateNote = plate ? ` (patente ${plate})` : '';
-    // Segunda y última solicitud (reenvío o insistencia): va marcada como tal
-    // y, si la visita dejó un mensaje, lo lleva SOLO dentro de la app.
-    const insist = attempt >= MAX_RESIDENT_REQUESTS_PER_SESSION;
+    // Solo la solicitud posterior a un RECHAZO va marcada como insistencia
+    // (con el mensaje de la visita, SOLO dentro de la app). Un recordatorio
+    // de la misma solicitud sale con el texto normal y la clave original.
+    const insist = kind === 'insist';
     const visitorMessage = insist ? cleanVisitorMessage(request.reason) : null;
     const baseMessage = virtual
       ? `${visitorName} llama desde el QR del acceso${plateNote}. ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}`
@@ -2335,13 +2343,16 @@ export class DigitalConciergeService {
           mensaje: RESIDENT_REQUESTS_EXHAUSTED_MESSAGE,
         };
       }
+      // Recordatorio de la MISMA solicitud: texto normal y clave de dedupe
+      // original. Dentro del enfriamiento queda deduplicado (no crea aviso) y
+      // la reserva vuelve al cupo; pasado, consume la única solicitud extra.
       const created = await this.sendIntercomCall(
         organizationId,
         (session.residentsNotified ?? []).map((resident) => resident.id),
         session.sessionId,
         request,
         session.source,
-        attempt,
+        'reminder',
       );
       if (created === 0) {
         await this.releaseResidentRequest(session, attempt);
@@ -2409,6 +2420,7 @@ export class DigitalConciergeService {
         residents,
         residents[0].id,
         organizationId,
+        deniedBefore,
       );
       const used = attempt;
       attempt = null;
@@ -2418,7 +2430,7 @@ export class DigitalConciergeService {
         session.sessionId,
         visit,
         session.source,
-        used,
+        deniedBefore ? 'insist' : 'reminder',
       );
       this.logger.log(
         `📬 Solicitud ${used} (${deniedBefore ? 'insistencia tras rechazo' : 'nueva tras vencer'}) enviada: sesión ${session.sessionId}, visita ${visit.id}`,

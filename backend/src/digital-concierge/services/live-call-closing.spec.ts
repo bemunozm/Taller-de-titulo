@@ -28,6 +28,7 @@ describe('LiveCallClosing', () => {
         setTimeout(callback, delayMs),
       ),
       sendFarewellInstruction: jest.fn(),
+      revokeFarewellInstruction: jest.fn(),
       emitClosing: jest.fn(),
       emitClosingCancelled: jest.fn(),
       hangUp: jest.fn(),
@@ -104,6 +105,42 @@ describe('LiveCallClosing', () => {
     expect(hooks.emitClosing).not.toHaveBeenCalled();
     jest.advanceTimersByTime(1);
     expect(hooks.emitClosing).toHaveBeenCalledWith('silence', 8000, true);
+  });
+
+  it('cancelar un cierre con despedida pedida la revoca explícitamente (las instrucciones se acumulan)', () => {
+    closing.onOutcomeDelivered('admitted');
+    sofia(1000);
+    jest.advanceTimersByTime(1000);
+    visitor('chao');
+    jest.advanceTimersByTime(900);
+    expect(hooks.sendFarewellInstruction).toHaveBeenCalledTimes(1);
+    visitor('espera, una pregunta');
+    expect(hooks.emitClosingCancelled).toHaveBeenCalledTimes(1);
+    expect(hooks.revokeFarewellInstruction).toHaveBeenCalledTimes(1);
+  });
+
+  it('pasar a la segunda ronda con una despedida pedida también la revoca, una sola vez', () => {
+    closing.onOutcomeDelivered('denied');
+    sofia(1000);
+    jest.advanceTimersByTime(1000);
+    visitor('chao');
+    jest.advanceTimersByTime(900);
+    closing.onAwaitingAgain();
+    expect(hooks.revokeFarewellInstruction).toHaveBeenCalledTimes(1);
+    closing.onAwaitingAgain();
+    expect(hooks.revokeFarewellInstruction).toHaveBeenCalledTimes(1);
+  });
+
+  it('sin despedida pedida (Sofía ya hablaba) no se revoca nada', () => {
+    closing.onOutcomeDelivered('admitted');
+    sofia(1000);
+    jest.advanceTimersByTime(1000);
+    visitor('chao', 500);
+    jest.advanceTimersByTime(600);
+    sofia(3000);
+    visitor('oye');
+    expect(hooks.emitClosingCancelled).toHaveBeenCalledTimes(1);
+    expect(hooks.revokeFarewellInstruction).not.toHaveBeenCalled();
   });
 
   it('dispose limpia todos los temporizadores y nada dispara después', () => {

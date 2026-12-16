@@ -14,6 +14,7 @@ import {
   RESEND_LIMIT_MESSAGE,
   REQUEST_ALREADY_AWAITING_MESSAGE,
   REQUEST_ALREADY_APPROVED_MESSAGE,
+  cleanVisitorMessage,
   REQUEST_ALREADY_SENT_MESSAGE,
   RESIDENT_REQUESTS_EXHAUSTED_MESSAGE,
   INSIST_NEEDS_MESSAGE,
@@ -66,10 +67,13 @@ const noConfig = { get: () => undefined } as unknown as ConfigService;
  */
 const RESPONSE_WHERE_UNRESOLVED = {
   id: 'session-row-1',
+  // La respuesta solo se guarda si la solicitud respondida sigue vigente.
+  createdVisit: { id: 'visit-1' },
   entryRegistered: IsNull(),
 };
 const RESPONSE_WHERE_NOT_TRUE = {
   id: 'session-row-1',
+  createdVisit: { id: 'visit-1' },
   entryRegistered: Or(IsNull(), Equal(false)),
 };
 
@@ -2427,6 +2431,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
           residentResponse: 'pending',
           entryRegistered: null,
           createdVisit: { id: 'visit-2' },
+          residentRequestInsisted: false,
         },
       );
     });
@@ -2456,6 +2461,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(Object.keys(requestPatch ?? {}).sort()).toEqual([
         'createdVisit',
         'entryRegistered',
+        'residentRequestInsisted',
         'residentResponse',
         'residentsNotified',
       ]);
@@ -2804,6 +2810,14 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(session.createdVisit?.id).toBe(VISIT_2);
       expect(session.residentResponse).toBe('pending');
       expect(session.residentRequestCount).toBe(2);
+      expect(session.residentRequestInsisted).toBe(true);
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: session.id },
+        expect.objectContaining({
+          createdVisit: { id: VISIT_2 },
+          residentRequestInsisted: true,
+        }),
+      );
       expect(sessionRepository.update).toHaveBeenCalledWith(
         { id: session.id, residentRequestCount: 1 },
         { residentRequestCount: 2 },
@@ -2865,15 +2879,63 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(notificationsService.notify).not.toHaveBeenCalled();
     });
 
+    it('recordatorio dentro del enfriamiento (citófono reenvía solo a los 30 s): deduplicado, sin aviso nuevo y SIN consumir el cupo', async () => {
+      notificationsService.notify.mockResolvedValue([]);
+      const session = makeSession({ residentRequestCount: 1 });
+
+      const result = await service.resendNotification(session);
+
+      expect(result).toEqual({
+        reenviado: false,
+        mensaje: RESEND_COOLDOWN_MESSAGE,
+      });
+      // Clave ORIGINAL: el pipeline lo deduplica igual que antes.
+      expect(notifyInput().dedupe).toEqual({
+        key: `intercom-call:${VISIT_ID}`,
+        windowSeconds: 60,
+      });
+      expect(notifyInput().title).not.toBe(INSIST_INTERCOM_CALL_TITLE);
+      expect(session.residentRequestCount).toBe(1);
+      expect(sessionRepository.update).toHaveBeenLastCalledWith(
+        { id: session.id, residentRequestCount: 2 },
+        { residentRequestCount: 1 },
+      );
+    });
+
+    it('recordatorio pasado el enfriamiento: texto normal (no "insiste"), sin attempt ni mensaje, y consume la única solicitud extra', async () => {
+      const session = makeSession({
+        residentRequestCount: 1,
+        visitReason: 'no debe viajar',
+      });
+
+      const result = await service.resendNotification(session);
+
+      expect(result.reenviado).toBe(true);
+      const input = notifyInput();
+      expect(input.title).toBe('Visitante en portería');
+      expect(String(input.message)).not.toContain('insiste');
+      expect(input.data).not.toHaveProperty('attempt');
+      expect(input.data).not.toHaveProperty('visitorMessage');
+      expect((input.pushCopy as { title: string }).title).not.toBe(
+        'La visita insiste',
+      );
+      expect(input.dedupe).toEqual({
+        key: `intercom-call:${VISIT_ID}`,
+        windowSeconds: 60,
+      });
+      expect(session.residentRequestCount).toBe(2);
+      expect(session.residentRequestInsisted).not.toBe(true);
+    });
+
     it('el reenvío tras "sin respuesta" consume el MISMO cupo: después no hay insistencia', async () => {
       usersService.findOne.mockResolvedValue(residentOk);
       const session = makeSession({ residentRequestCount: 1 });
 
       const first = await service.resendNotification(session);
       expect(first.reenviado).toBe(true);
-      expect(notifyInput().title).toBe(INSIST_INTERCOM_CALL_TITLE);
+      expect(notifyInput().title).toBe('Visitante en portería');
       expect(notifyInput().data).toEqual(
-        expect.objectContaining({ visitId: VISIT_ID, attempt: 2 }),
+        expect.objectContaining({ visitId: VISIT_ID }),
       );
       expect(session.residentRequestCount).toBe(2);
 
@@ -2975,11 +3037,61 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       expect(doorOpenAuditor.record).toHaveBeenCalledTimes(1);
     });
 
+    it('detalle de un recordatorio (misma solicitud, cupo usado): sigue siendo attempt 1 y sin mensaje', async () => {
+      useSession(
+        makeSession({
+          residentRequestCount: 2,
+          createdVisit: makeVisit({ reason: 'privado', createdAt: new Date() }),
+        }),
+      );
+
+      const detail = await service.getRequestDetail(SESSION_ID, RESIDENT);
+
+      expect(detail.attempt).toBe(1);
+      expect(detail.visitorMessage).toBeNull();
+    });
+
+    it('la respuesta guardada exige que la solicitud respondida siga vigente (la ronda 1 no pisa la ronda 2)', async () => {
+      useSession(
+        makeSession({
+          createdVisit: makeVisit({ id: VISIT_2 }),
+        }),
+      );
+      visitsService.deny.mockResolvedValue(
+        makeVisit({ id: VISIT_2, status: VisitStatus.DENIED }),
+      );
+
+      await service.respondToVisitor(
+        SESSION_ID,
+        { approved: false, visitId: VISIT_2 },
+        RESIDENT,
+      );
+
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        {
+          id: 'session-row-1',
+          createdVisit: { id: VISIT_2 },
+          entryRegistered: IsNull(),
+        },
+        { residentResponse: 'denied', entryRegistered: null },
+      );
+    });
+
+    it('cleanVisitorMessage quita caracteres bidi y de ancho cero (no se puede disfrazar el mensaje)', () => {
+      expect(
+        cleanVisitorMessage(
+          'Soy\u200b Pe\u202edro\u2066 de\u2069 la\ufeff casa\u200f 15\u202a',
+        ),
+      ).toBe('Soy Pedro de la casa 15');
+      expect(cleanVisitorMessage('\u200b\u2067\ufeff')).toBeNull();
+    });
+
     it('detalle de la segunda solicitud: attempt 2 y el mensaje de la visita (acotado y sin caracteres de control)', async () => {
       const longMessage = `Soy\u0007 Pedro ${'x'.repeat(300)}`;
       useSession(
         makeSession({
           residentRequestCount: 2,
+          residentRequestInsisted: true,
           createdVisit: makeVisit({
             id: VISIT_2,
             reason: longMessage,

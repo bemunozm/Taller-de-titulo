@@ -106,6 +106,14 @@ export class ConciergeSession {
   @Column({ type: 'integer', default: 0 })
   residentRequestCount: number;
 
+  /**
+   * La solicitud vigente es la insistencia tras un rechazo (segunda y
+   * última): el detalle la muestra como "La visita insiste" con el mensaje
+   * de la visita. Un recordatorio de la misma solicitud NO la marca.
+   */
+  @Column({ type: 'boolean', default: false })
+  residentRequestInsisted: boolean;
+
   // Socket del visitante/agente para notificaciones en tiempo real
   @Column({ type: 'varchar', length: 64, nullable: true })
   visitorSocketId: string | null;
