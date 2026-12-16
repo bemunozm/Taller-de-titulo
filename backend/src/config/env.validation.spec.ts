@@ -1798,8 +1798,8 @@ describe('OPENAI_LIVE_* (voz Live del kiosko)', () => {
       hangupDelayMs: 6000,
       residentWaitSeconds: 180,
       connectDeadlineSeconds: 30,
-      postOutcomeIdleSeconds: 30,
-      postOutcomeMaxSeconds: 120,
+      postOutcomeIdleSeconds: 12,
+      postOutcomeMaxSeconds: 90,
       delegationStallSeconds: 6,
     });
     expect(parseOpenAiLiveConfig({ OPENAI_LIVE_MODEL: '  ' }).model).toBe(
@@ -1865,7 +1865,7 @@ describe('OPENAI_LIVE_* (voz Live del kiosko)', () => {
     ['OPENAI_LIVE_RESIDENT_WAIT_SECONDS', '1801'],
     ['OPENAI_LIVE_CONNECT_DEADLINE_SECONDS', '4'],
     ['OPENAI_LIVE_CONNECT_DEADLINE_SECONDS', '301'],
-    ['OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS', '9'],
+    ['OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS', '4'],
     ['OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS', '121'],
     ['OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS', 'abc'],
     ['OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS', '29'],

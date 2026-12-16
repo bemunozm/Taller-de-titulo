@@ -97,6 +97,23 @@ export class ConciergeSession {
   @Column({ type: 'boolean', nullable: true })
   entryRegistered: boolean | null;
 
+  /**
+   * Solicitudes al residente enviadas en esta llamada (máximo 2: la original y
+   * UNA extra, sea reenvío tras "sin respuesta" o insistencia tras un rechazo;
+   * `MAX_RESIDENT_REQUESTS_PER_SESSION`). Lo reservan `notifyResident` y
+   * `resendNotification` con un UPDATE condicionado (compare-and-set).
+   */
+  @Column({ type: 'integer', default: 0 })
+  residentRequestCount: number;
+
+  /**
+   * La solicitud vigente es la insistencia tras un rechazo (segunda y
+   * última): el detalle la muestra como "La visita insiste" con el mensaje
+   * de la visita. Un recordatorio de la misma solicitud NO la marca.
+   */
+  @Column({ type: 'boolean', default: false })
+  residentRequestInsisted: boolean;
+
   // Socket del visitante/agente para notificaciones en tiempo real
   @Column({ type: 'varchar', length: 64, nullable: true })
   visitorSocketId: string | null;

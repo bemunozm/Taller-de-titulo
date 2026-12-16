@@ -12,6 +12,7 @@ import {
 } from '@/api/ConciergeAPI';
 import { kioskSocket } from '@/services/KioskSocketService';
 import { kioskEndSessionQueue, type KioskFinalStatus } from '@/services/kioskEndSessionQueue';
+import { startCallClosingAssist, type ClosingAssistHandle } from '@/services/callClosingAssist';
 import {
   connectLiveVoice,
   requestKioskMicrophone,
@@ -150,6 +151,8 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   const [targetHouse, setTargetHouse] = useState<string | null>(null); // Casa marcada desde el DialPad
   // La llamada terminó (el backend colgó): el resultado queda a la vista unos segundos.
   const [callEnded, setCallEnded] = useState(false);
+  // El backend anunció el cierre ordenado (`closing`): aviso discreto hasta que termine o se cancele.
+  const [isClosingSoon, setIsClosingSoon] = useState(false);
   const [isUnpairOpen, setIsUnpairOpen] = useState(false);
   // Casa marcada que espera el "Continuar" del aviso de privacidad (antes del micrófono).
   const [consentHouse, setConsentHouse] = useState<string | null>(null);
@@ -176,6 +179,8 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   // Referencias (valores que leen los closures de la voz, del socket y de los timers)
   const mountedRef = useRef(true);
   const voiceRef = useRef<LiveVoiceConnection<StartVoiceSessionResponse> | null>(null);
+  // Corte asistido del cierre (mide el audio real); null si el navegador no tiene Web Audio.
+  const closingAssistRef = useRef<ClosingAssistHandle | null>(null);
   const sessionIdRef = useRef<string | null>(null);
   // El backend espera al residente (evento `awaiting_resident`).
   const awaitingResidentRef = useRef(false);
@@ -220,6 +225,9 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     const pending = connectAbortRef.current;
     connectAbortRef.current = null;
     pending?.abort();
+    closingAssistRef.current?.stop();
+    closingAssistRef.current = null;
+    setIsClosingSoon(false);
     const voice = voiceRef.current;
     voiceRef.current = null;
     try {
@@ -482,12 +490,25 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
         callActivity.reset();
         awaitingResidentRef.current = event.waiting;
         if (event.waiting) {
+          // Una espera que empieza después de una decisión es una ronda nueva (la visita insistió o se volvió a
+          // avisar): la decisión anterior deja de valer en pantalla y la siguiente se muestra.
+          residentOutcomeShownRef.current = false;
           setCollectedData((prev) => ({
             ...prev,
             residentName: prev.residentName ?? describeNotifiedResidents(prev.destinationHouse),
-            residentResponse: prev.residentResponse ?? 'pending',
+            residentResponse: 'pending',
           }));
         }
+        break;
+      case 'closing':
+        // Cierre ordenado: aviso en pantalla y corte asistido por el audio real (si se puede medir).
+        callActivity.reset();
+        setIsClosingSoon(true);
+        closingAssistRef.current?.beginClosing(event.expectFarewell);
+        break;
+      case 'closing_cancelled':
+        setIsClosingSoon(false);
+        closingAssistRef.current?.cancelClosing();
         break;
       case 'call_ended':
         handleCallEnded(event.reason);
@@ -681,6 +702,14 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
       }
 
       voiceRef.current = connection;
+      // Corte asistido: cuando el backend anuncia el cierre, el kiosko cuelga (`/end` de siempre) en cuanto Sofía
+      // terminó de sonar y el visitante no habla. El `call_ended` del backend libera lo local, como siempre.
+      closingAssistRef.current = startCallClosingAssist(connection, () => {
+        const currentSessionId = sessionIdRef.current;
+        if (currentSessionId !== null && isCurrentAttempt()) {
+          void kioskEndSessionQueue.endVoiceOrQueue(currentSessionId, 'completed').catch(() => undefined);
+        }
+      });
       setIsConnected(true);
       setConversationState('speaking'); // El agente habla primero
 
@@ -1006,6 +1035,14 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
                   awaitingResident={isAwaitingResident}
                   ended={callEnded}
                 />
+                {isConnected && isClosingSoon && (
+                  <div role="status" className="mt-2 rounded-xl bg-zinc-100 px-3 py-2 dark:bg-zinc-800">
+                    <p className="text-sm font-medium text-zinc-700 dark:text-zinc-200">La llamada terminará en unos segundos</p>
+                    <div aria-hidden="true" className="mt-1.5 h-1 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
+                      <div className="h-full w-full animate-pulse rounded-full bg-cyan-500 motion-reduce:animate-none" />
+                    </div>
+                  </div>
+                )}
                 {/* Sin micrófono tras terminar: el visualizador solo existe con la llamada. */}
                 {!callEnded && (
                 <div className="mt-2">

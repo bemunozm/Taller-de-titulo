@@ -537,6 +537,19 @@ describe('ResponseCard: llamada del citófono', () => {
     expect(note.compareDocumentPosition(accept) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
+  it('segunda solicitud: la tarjeta dice que la visita insiste, con su mensaje y que es la última', async () => {
+    mockConcierge()
+    apiMock.get.mockImplementation(() =>
+      Promise.resolve({ data: requestResponse({ attempt: 2, visitorMessage: 'Es urgente, soy la enfermera' }) }),
+    )
+    renderCard(intercom())
+    const card = await screen.findByRole('article', { name: 'La visita insiste' })
+    expect(card).toHaveTextContent('La visita insiste: ¿la dejas pasar?')
+    const note = within(card).getByRole('note')
+    expect(note).toHaveTextContent('Es urgente, soy la enfermera')
+    expect(note).toHaveTextContent('Es la última solicitud de esta llamada.')
+  })
+
   it('el canal también se lee del detalle de la solicitud aunque el aviso no lo traiga', async () => {
     mockConcierge()
     apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ channel: 'virtual-kiosk' }) }))

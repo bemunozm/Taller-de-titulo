@@ -227,6 +227,36 @@ describe('VirtualKioskView: llamar a una casa', () => {
     expect(await screen.findByRole('button', { name: /llamar a una casa/i })).toBeInTheDocument()
   })
 
+  it('aviso de cierre: aparece con closing, se retira con closing_cancelled y desaparece al terminar', async () => {
+    const user = userEvent.setup()
+    renderPage()
+    await startCall(user)
+    expect(await screen.findByRole('heading', { name: /llamada a la casa a-303/i })).toBeInTheDocument()
+    const CLOSING_TEXT = 'La llamada terminará en unos segundos'
+    expect(screen.queryByText(CLOSING_TEXT)).not.toBeInTheDocument()
+
+    act(() => {
+      socketHub.emit('concierge:voice_event', { type: 'closing', sessionId: SESSION_ID, reason: 'farewell', deadlineMs: 8000, expectFarewell: true })
+    })
+    expect(screen.getByText(CLOSING_TEXT)).toBeInTheDocument()
+    // Colgar sigue a mano.
+    expect(screen.getByRole('button', { name: 'Colgar' })).toBeEnabled()
+
+    act(() => {
+      socketHub.emit('concierge:voice_event', { type: 'closing_cancelled', sessionId: SESSION_ID })
+    })
+    expect(screen.queryByText(CLOSING_TEXT)).not.toBeInTheDocument()
+
+    act(() => {
+      socketHub.emit('concierge:voice_event', { type: 'closing', sessionId: SESSION_ID, reason: 'silence', deadlineMs: 8000, expectFarewell: true })
+    })
+    expect(screen.getByText(CLOSING_TEXT)).toBeInTheDocument()
+    act(() => {
+      socketHub.emit('concierge:voice_event', { type: 'call_ended', sessionId: SESSION_ID, reason: 'finalized' })
+    })
+    await waitFor(() => expect(screen.queryByText(CLOSING_TEXT)).not.toBeInTheDocument())
+  })
+
   it('aprobada en vehículo: dice que el portón se está abriendo', async () => {
     const user = userEvent.setup()
     renderPage()

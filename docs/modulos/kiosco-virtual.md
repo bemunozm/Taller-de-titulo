@@ -105,7 +105,7 @@ El visitante que abrio la pagina del QR impreso puede "Llamar a una casa" y habl
 1. `POST /concierge/visitor/sessions { accessToken }` -> `visitorToken` (ver arriba). Renovar antes de que venza.
 2. Socket: namespace `/visitor`, `auth: { visitorToken }` (opcional pero recomendado; el respaldo es el polling de `/status`).
 3. `POST /concierge/voice/sessions` con `X-Visitor-Token` y body `{ houseNumber, sdpOffer }` -> 201 `{ sessionId, sdpAnswer, maxCallSeconds }`. El backend, en este orden: rafaga por IP (throttler); limites por IP de llamadas creadas y de intentos rechazados; reserva el cupo del celular y de la linea (sincrono); tope diario; resuelve la casa y su tope; gasta un inicio de la IP (ventana y dia); crea la `ConciergeSession` (`source: 'virtual-kiosk'`, `visitorId`, `targetFamilyId` o `targetFamilyCandidates`, `destinationHouse`); crea la sesion en OpenAI con el canal `virtual-kiosk`; engancha el sideband y marca `voiceEstablishedAt`.
-4. Durante la llamada llegan por el socket `concierge:voice_event` (`tool_result`, `awaiting_resident`, `call_ended`) y `visitor:response:<sessionId>` (decision del residente), SOLO al celular dueno. Respaldo: `POST /concierge/session/:sessionId/status`.
+4. Durante la llamada llegan por el socket `concierge:voice_event` (`tool_result`, `awaiting_resident`, `closing`, `closing_cancelled`, `call_ended`; cierre e insistencia en `kiosco-voz-gpt-live.md` §15-§16) y `visitor:response:<sessionId>` (decision del residente), SOLO al celular dueno. Respaldo: `POST /concierge/session/:sessionId/status`.
 5. `POST /concierge/voice/sessions/:sessionId/end` (204, idempotente) al colgar.
 
 ### Dueno de la llamada

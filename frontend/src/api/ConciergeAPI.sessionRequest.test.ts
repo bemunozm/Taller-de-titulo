@@ -23,7 +23,17 @@ beforeEach(() => {
 
 describe('parseSessionRequest', () => {
   it('lee los datos de quien llama', () => {
-    expect(parseSessionRequest(RAW)).toEqual(RAW)
+    // Sin `attempt` (backend anterior): solicitud original, sin mensaje.
+    expect(parseSessionRequest(RAW)).toEqual({ ...RAW, attempt: 1, visitorMessage: null })
+  })
+
+  it('segunda solicitud: attempt 2 con el mensaje de la visita; en la original el mensaje se descarta', () => {
+    expect(parseSessionRequest({ ...RAW, attempt: 2, visitorMessage: ' Soy Pedro ' })).toMatchObject({
+      attempt: 2,
+      visitorMessage: 'Soy Pedro',
+    })
+    expect(parseSessionRequest({ ...RAW, attempt: 1, visitorMessage: 'no' })).toMatchObject({ attempt: 1, visitorMessage: null })
+    expect(parseSessionRequest({ ...RAW, attempt: 3 })).toMatchObject({ attempt: 1 })
   })
 
   it('lee channel "virtual-kiosk" (llamada desde el QR) y descarta cualquier otro valor', () => {

@@ -840,10 +840,12 @@ const rtspBaseUrl = (name: string) =>
  *    finalizar_llamada y el corte, para que termine de sonar la despedida.
  *  - OPENAI_LIVE_RESIDENT_WAIT_SECONDS (default 180, 10 a 1800): espera máxima
  *    de la respuesta del residente (igual que el kiosko: 3 min).
- *  - OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS (default 30, 10 a 120): tras la
- *    decisión del residente, silencio de todos que cierra la llamada.
- *  - OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS (default 120, 30 a 300): tope duro de
- *    la llamada tras la decisión del residente.
+ *  - OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS (default 12, 5 a 120): en fase de
+ *    cierre tras una APROBACIÓN, silencio del VISITANTE (la voz de Sofía no
+ *    cuenta) que inicia la despedida. Tras rechazo/sin respuesta rige
+ *    min(10, este valor) y tras un "gracias/ok" min(6, este valor).
+ *  - OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS (default 90, 30 a 300): tope duro
+ *    tras una APROBACIÓN; tras rechazo/sin respuesta, min(60, este valor).
  *  - OPENAI_LIVE_DELEGATION_STALL_SECONDS (default 6, 3 a 20): red de seguridad;
  *    si el visitante respondió y la voz no delegó en N s, se le empuja a hacerlo.
  */
@@ -858,10 +860,10 @@ export const DEFAULT_OPENAI_LIVE_RESIDENT_WAIT_SECONDS = 180;
 export const MAX_OPENAI_LIVE_RESIDENT_WAIT_SECONDS = 1800;
 export const DEFAULT_OPENAI_LIVE_CONNECT_DEADLINE_SECONDS = 30;
 export const MAX_OPENAI_LIVE_CONNECT_DEADLINE_SECONDS = 300;
-export const DEFAULT_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS = 30;
-export const MIN_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS = 10;
+export const DEFAULT_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS = 12;
+export const MIN_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS = 5;
 export const MAX_OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS = 120;
-export const DEFAULT_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS = 120;
+export const DEFAULT_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS = 90;
 export const MIN_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS = 30;
 export const MAX_OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS = 300;
 export const DEFAULT_OPENAI_LIVE_DELEGATION_STALL_SECONDS = 6;
@@ -888,11 +890,11 @@ export interface OpenAiLiveConfig {
   /** Plazo para ver señales de un par WebRTC vivo tras crear la sesión. */
   connectDeadlineSeconds: number;
   /**
-   * Cierre por silencio tras la decisión del residente: segundos sin habla de
-   * nadie (transcripciones) antes de cortar la llamada.
+   * Fase de cierre tras una aprobación: segundos de silencio del VISITANTE
+   * antes de la despedida (ver `closingThresholdsFrom`).
    */
   postOutcomeIdleSeconds: number;
-  /** Tope duro tras la decisión del residente, aunque sigan hablando. */
+  /** Tope duro tras una aprobación, aunque sigan hablando (ver `closingThresholdsFrom`). */
   postOutcomeMaxSeconds: number;
   /** Segundos sin delegación tras hablar el visitante antes de empujar a la voz. */
   delegationStallSeconds: number;

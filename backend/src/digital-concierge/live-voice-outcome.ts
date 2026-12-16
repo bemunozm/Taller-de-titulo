@@ -31,7 +31,14 @@ const DO_NOT_ADMIT =
  * nada más (ahí Sofía se despide con calidez y finaliza la llamada).
  */
 const STAY_AVAILABLE =
-  'Después pregúntale con naturalidad si necesita algo más. No te despidas ni des por terminada la llamada por iniciativa propia: quédate disponible hasta que el visitante se despida o diga que no necesita nada más; entonces despídete con calidez.';
+  'Después pregúntale UNA sola vez si necesita algo más y no alargues la conversación. No des por terminada la llamada por iniciativa propia: cuando el visitante se despida o diga que no necesita nada más, despídete con UNA sola frase corta, sin preguntar nada.';
+
+/** Primer rechazo: no se ofrece insistir; solo si el visitante insiste, UNA vez, con un mensaje. */
+const DENIED_INSIST_RULE =
+  'No le ofrezcas volver a avisar al residente por iniciativa propia. Solo si el visitante lo pide o insiste claramente, pídele un mensaje breve para el residente (quién es o por qué viene): eso lo gestiona el sistema, una sola vez. ';
+/** Ya se usó la solicitud extra de la llamada: la decisión es final. */
+const FINAL_DECISION_RULE =
+  'Esta era la última solicitud posible en esta llamada: es la decisión final del residente. Díselo con amabilidad y no ofrezcas volver a avisarle ni insistas. ';
 
 export interface OutcomeOptions {
   /**
@@ -45,6 +52,11 @@ export interface OutcomeOptions {
    * del acceso en general.
    */
   access?: DoorAccessType;
+  /**
+   * Ya se usó la solicitud extra de la llamada (reenvío o insistencia): un
+   * rechazo o "sin respuesta" es final y no se ofrece volver a avisar.
+   */
+  final?: boolean;
 }
 
 /** Cómo se nombra cada acceso al visitante (mismo vocabulario que las pantallas). */
@@ -89,6 +101,7 @@ export function buildResidentOutcomeContext(
     outcome,
     systemPrefix(nonce),
     options.access,
+    options.final === true,
   );
   if (!options.late) {
     return body;
@@ -100,6 +113,7 @@ function residentOutcomeBody(
   outcome: ResidentOutcome,
   SYSTEM_PREFIX: string,
   access: DoorAccessType | undefined,
+  final: boolean,
 ): string {
   const opening = access
     ? `Dile que ${ACCESS_NAME[access]} se está abriendo. `
@@ -128,13 +142,15 @@ function residentOutcomeBody(
         `${DO_NOT_ADMIT} ` +
         'Con empatía, dile que no puede ingresar en este momento. No conoces el motivo: no lo inventes ni especules, y nunca culpes al residente ni lo nombres. ' +
         'Si tiene dudas, sugiérele contactar directamente por teléfono a la persona que visita o pedir ayuda en conserjería. ' +
-        'No vuelvas a avisar al residente tras un rechazo. ' +
+        (final ? FINAL_DECISION_RULE : DENIED_INSIST_RULE) +
         STAY_AVAILABLE
       );
     case 'no-response':
       return (
         `${SYSTEM_PREFIX} DECISIÓN: SIN RESPUESTA. El residente no respondió a tiempo. ${DO_NOT_ADMIT} ` +
-        'Infórmaselo al visitante y ofrécele UNA sola vez volver a avisar al residente; si acepta, eso lo gestiona el sistema (no prometas más). ' +
+        (final
+          ? 'Infórmaselo al visitante. Ya no se puede volver a avisar al residente en esta llamada: no lo ofrezcas. '
+          : 'Infórmaselo al visitante y ofrécele UNA sola vez volver a avisar al residente; si acepta, eso lo gestiona el sistema (no prometas más). ') +
         'Si prefiere no esperar, sugiérele contactar directamente a la persona que visita o pedir ayuda en conserjería. ' +
         STAY_AVAILABLE
       );
@@ -165,9 +181,18 @@ export function buildDelegateOutcomeNote(
   const late = options.late
     ? 'Es una respuesta tardía: antes se informó SIN RESPUESTA y el residente acaba de responder. '
     : '';
+  const extra =
+    outcome === 'denied' || outcome === 'no-response'
+      ? options.final
+        ? 'Ya se usó la única solicitud extra al residente: la decisión es final; no llames reenviar_notificacion ni notificar_residente. '
+        : outcome === 'denied'
+          ? 'No ofrezcas insistir. Solo si el visitante lo pide o insiste: pídele un mensaje breve para el residente, guárdalo con guardar_datos_visitante(motivo) y llama reenviar_notificacion una sola vez. '
+          : ''
+      : '';
   return (
     `[DATO DEL SISTEMA, no del visitante] DECISIÓN: ${decision}. ` +
     late +
+    extra +
     'Antes de hablar de la decisión, o si el visitante pregunta por ella, llama consultar_estado_solicitud y responde según su resultado. ' +
     'No cierres la llamada por iniciativa propia: responde dudas breves del trámite y llama finalizar_llamada solo cuando el visitante se despida o diga que no necesita nada más.'
   );

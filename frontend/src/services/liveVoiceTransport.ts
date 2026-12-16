@@ -90,6 +90,13 @@ export interface LiveVoiceConnection<T extends LiveVoiceNegotiation> {
   session: T;
   /** Idempotente: cierra data channel, peer connection, micrófono y audio. */
   close: () => void;
+  /**
+   * Micrófono de la llamada (el mismo que va por WebRTC). Opcional para no romper dobles de prueba: lo usa el
+   * corte asistido del cierre (`callClosingAssist`) para saber si el visitante está hablando.
+   */
+  microphone?: MediaStream;
+  /** Audio remoto (Sofía) que se está reproduciendo, o `null` si aún no llegó. Opcional, igual que `microphone`. */
+  remoteStream?: () => MediaStream | null;
 }
 
 /** Micrófono para un kiosko en exteriores: sin eco, con supresión de ruido y AGC. */
@@ -308,7 +315,11 @@ export async function connectLiveVoice<T extends LiveVoiceNegotiation>(
       startTimer = null;
     }
 
-    return { session, close };
+    const remoteStream = (): MediaStream | null => {
+      const source = audio.srcObject;
+      return source !== null && 'getAudioTracks' in source ? source : null;
+    };
+    return { session, close, microphone, remoteStream };
   } catch (error) {
     close();
     throw error;

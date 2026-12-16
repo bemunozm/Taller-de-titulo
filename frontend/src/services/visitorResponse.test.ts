@@ -79,6 +79,16 @@ describe('submitVisitorResponse', () => {
 })
 
 describe('parseVisitorArrivalData', () => {
+  it('segunda solicitud (la visita insiste): lee attempt y el mensaje; sin el campo no los agrega', () => {
+    expect(parseVisitorArrivalData({ sessionId: SESSION_ID, attempt: 2, visitorMessage: 'Es urgente' })).toMatchObject({
+      attempt: 2,
+      visitorMessage: 'Es urgente',
+    })
+    const original = parseVisitorArrivalData({ sessionId: SESSION_ID, visitorMessage: 'no' })
+    expect(original).not.toHaveProperty('attempt')
+    expect(original).not.toHaveProperty('visitorMessage')
+  })
+
   it('lee sessionId, visitId y los datos del visitante de la notificación', () => {
     expect(
       parseVisitorArrivalData({

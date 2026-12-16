@@ -5,6 +5,9 @@ export const INTERCOM_PUSH_NAME_MAX = 40;
 
 export const INTERCOM_PUSH_TITLE = 'Visita esperando en la entrada';
 export const VIRTUAL_INTERCOM_PUSH_TITLE = 'Visita por el QR del acceso';
+/** Segunda y última solicitud de la misma llamada (reenvío o insistencia). */
+export const INSIST_INTERCOM_PUSH_TITLE = 'La visita insiste';
+const LAST_REQUEST_NOTE = 'Es la última solicitud.';
 const ACTION_HINT = 'Toca para aprobar o rechazar.';
 const VIRTUAL_PRESENCE_NOTE = 'No confirma que esté en la entrada.';
 
@@ -15,6 +18,11 @@ export interface IntercomCallPushInput {
   vehicular: boolean;
   /** Llamada desde el QR impreso del acceso (teléfono de la visita). */
   virtual: boolean;
+  /**
+   * Segunda y última solicitud de la llamada. En la pantalla bloqueada solo
+   * dice que insiste: el mensaje de la visita se ve únicamente dentro de la app.
+   */
+  insist?: boolean;
 }
 
 /** Nombre apto para una línea de aviso: sin caracteres de control, acotado. */
@@ -41,6 +49,13 @@ export function buildIntercomCallPushCopy(
 ): PushCopy {
   const who = visitorLabel(input.visitorName);
   const vehicle = input.vehicular ? ', en vehículo' : '';
+  if (input.insist) {
+    const presence = input.virtual ? ` ${VIRTUAL_PRESENCE_NOTE}` : '';
+    return {
+      title: INSIST_INTERCOM_PUSH_TITLE,
+      body: `${who} insiste en ingresar${vehicle}. ${LAST_REQUEST_NOTE}${presence} ${ACTION_HINT}`,
+    };
+  }
   if (input.virtual) {
     return {
       title: VIRTUAL_INTERCOM_PUSH_TITLE,
