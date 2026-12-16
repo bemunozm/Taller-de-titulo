@@ -1297,6 +1297,67 @@ describe('DigitalConciergeView: eventos de la llamada (concierge:voice_event)', 
     expect(screen.getByText('Pendiente')).toBeInTheDocument()
   })
 
+  describe('aviso de cierre (closing)', () => {
+    const CLOSING_TEXT = 'La llamada terminará en unos segundos'
+
+    it('aparece con closing, el botón de colgar sigue disponible y desaparece con closing_cancelled', async () => {
+      mockBackend()
+      await startCall()
+      expect(screen.queryByText(CLOSING_TEXT)).not.toBeInTheDocument()
+
+      emitVoiceEvent({ type: 'closing', reason: 'farewell', deadlineMs: 8000, expectFarewell: true })
+      expect(screen.getByText(CLOSING_TEXT)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeEnabled()
+
+      emitVoiceEvent({ type: 'closing_cancelled' })
+      expect(screen.queryByText(CLOSING_TEXT)).not.toBeInTheDocument()
+    })
+
+    it('desaparece cuando la llamada termina (call_ended)', async () => {
+      mockBackend()
+      await startCall()
+      emitVoiceEvent({ type: 'closing', reason: 'silence', deadlineMs: 8000, expectFarewell: true })
+      expect(screen.getByText(CLOSING_TEXT)).toBeInTheDocument()
+
+      emitCallEnded('finalized')
+      await flush()
+      expect(screen.queryByText(CLOSING_TEXT)).not.toBeInTheDocument()
+    })
+
+    it('un closing de otra sesión o fuera de contrato se ignora', async () => {
+      mockBackend()
+      await startCall()
+      emitVoiceEvent({ type: 'closing', sessionId: 'otra-sesion', reason: 'farewell', deadlineMs: 8000, expectFarewell: true })
+      emitVoiceEvent({ type: 'closing', reason: 'inventado', deadlineMs: 8000, expectFarewell: true })
+      emitVoiceEvent({ type: 'closing', reason: 'max', deadlineMs: -1, expectFarewell: false })
+      expect(screen.queryByText(CLOSING_TEXT)).not.toBeInTheDocument()
+    })
+
+    it('sin Web Audio (jsdom) el kiosko no cuelga por su cuenta: manda el backend', async () => {
+      mockBackend()
+      const connection = await startCall()
+      emitVoiceEvent({ type: 'closing', reason: 'farewell', deadlineMs: 8000, expectFarewell: false })
+      await flush()
+      expect(connection.close).not.toHaveBeenCalled()
+      expect(screen.getByText(CLOSING_TEXT)).toBeInTheDocument()
+    })
+  })
+
+  it('insistencia: tras un rechazo, una espera nueva vuelve a Pendiente y muestra la segunda decisión', async () => {
+    mockBackend()
+    await startCall()
+    runTool('notificar_residente')
+    emitVoiceEvent({ type: 'awaiting_resident', waiting: true })
+    emitResidentResponse({ approved: false })
+    expect(screen.queryByText('Pendiente')).not.toBeInTheDocument()
+
+    emitVoiceEvent({ type: 'awaiting_resident', waiting: true })
+    expect(screen.getByText('Pendiente')).toBeInTheDocument()
+
+    emitResidentResponse({ approved: true, entryRegistered: true })
+    expect(screen.getByText('El residente aprobó la visita. El acceso quedó habilitado.')).toBeInTheDocument()
+  })
+
   it('la respuesta del residente (socket) solo se muestra: aprobada con ingreso registrado', async () => {
     mockBackend()
     await startCall()

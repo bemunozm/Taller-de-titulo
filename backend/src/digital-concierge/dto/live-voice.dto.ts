@@ -101,6 +101,13 @@ export type LiveVoiceCallEndReason =
   | 'error';
 
 /**
+ * Por qué el servidor inició el cierre ordenado (`closing`): despedida del
+ * visitante, silencio del visitante en fase de cierre, tope post-desenlace o
+ * `finalizar_llamada`.
+ */
+export type LiveVoiceClosingReason = 'farewell' | 'silence' | 'max' | 'tool';
+
+/**
  * Resultado de una tool, con la MISMA forma que `POST .../execute-tool` le
  * devuelve hoy al kiosko (`ToolResultDto`).
  */
@@ -119,6 +126,22 @@ export type LiveVoiceEvent =
       result: LiveVoiceToolResult;
     }
   | { type: 'awaiting_resident'; sessionId: string; waiting: boolean }
+  /**
+   * El servidor decidió cerrar: el cliente muestra "La llamada terminará en
+   * unos segundos" y, si puede medir el audio, cuelga con `/end` cuando Sofía
+   * terminó de sonar y el visitante no habla. `deadlineMs`: el servidor corta
+   * solo a más tardar en ese plazo. `expectFarewell`: Sofía todavía va a
+   * decir la despedida (el cliente espera oírla antes de contar el silencio).
+   */
+  | {
+      type: 'closing';
+      sessionId: string;
+      reason: LiveVoiceClosingReason;
+      deadlineMs: number;
+      expectFarewell: boolean;
+    }
+  /** El cierre anunciado se canceló (el visitante siguió hablando o se volvió a esperar). */
+  | { type: 'closing_cancelled'; sessionId: string }
   | {
       type: 'call_ended';
       sessionId: string;

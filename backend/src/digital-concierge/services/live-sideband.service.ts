@@ -11,6 +11,11 @@ import type {
   LiveVoiceEvent,
   LiveVoiceToolResult,
 } from '../dto/live-voice.dto';
+import {
+  type ClosingCause,
+  closingThresholdsFrom,
+  LiveCallClosing,
+} from './live-call-closing';
 import { SessionStatus } from '../entities/concierge-session.entity';
 import { LiveVoiceConfig } from '../live-voice.config';
 import {
@@ -60,6 +65,13 @@ const DELEGATION_INFLIGHT_MAX_MS = 15_000;
 /** Reintento mientras hay una delegación o tool en curso. */
 const STALL_RECHECK_MS = 2_000;
 /** Guía de comportamiento (no documentada por OpenAI como forzado; red de seguridad). */
+/**
+ * Cierre ordenado: pedido de UNA frase corta de despedida (guía de
+ * comportamiento, `session.instructions.append`). Solo se envía cuando la
+ * estimación dice que Sofía no está hablando (puede interrumpir el habla en curso).
+ */
+const FAREWELL_INSTRUCTION_TEXT =
+  'La conversación terminó. Despídete ahora del visitante con UNA sola frase corta y cálida, sin preguntar nada ni agregar información.';
 const STALL_NUDGE_TEXT =
   'El visitante acaba de responder. Genera <|SpawnThinking|> ahora con lo que dijo; no digas que estás esperando ni inventes resultados.';
 
@@ -90,14 +102,6 @@ const MAX_TOOL_NAME_LENGTH = 64;
 const MAX_CALL_ID_LENGTH = 128;
 /** Tope de espera de la BD al apagar el backend con llamadas activas. */
 const SHUTDOWN_DB_TIMEOUT_MS = 3_000;
-
-/** Habla de alguien (transcripción parcial): reinicia el cierre por silencio. */
-function isSpeechSignal(type: string): boolean {
-  return (
-    type.startsWith('session.input_transcript.') ||
-    type.startsWith('session.output_transcript.')
-  );
-}
 
 /**
  * Eventos que prueban que el par WebRTC del navegador está vivo: arranque de
@@ -209,6 +213,8 @@ export class LiveSidebandService implements LiveCallOwner {
     const deviceKey = liveCallDeviceKey(input.hubId, visitorId);
     this.registry.assertNotRevoked(deviceKey);
     const apiKey = this.config.apiKey;
+    // El cierre ordenado se crea con la llamada y la conoce recién al registrarla.
+    let liveRef: LiveCall | null = null;
     const call: Omit<LiveCall, 'connection'> = {
       conciergeSessionId: input.conciergeSessionId,
       liveSessionId: input.liveSessionId,
@@ -246,13 +252,13 @@ export class LiveSidebandService implements LiveCallOwner {
       outcomeNonce: input.outcomeNonce,
       endStatus: null,
       peerSeen: false,
+      closing: this.createClosing(() => liveRef),
+      endCause: null,
+      closedByClient: false,
       connectTimer: null,
       watchdogTimer: null,
-      hangupTimer: null,
       closeConfirmationTimer: null,
       residentTimer: null,
-      idleTimer: null,
-      outcomeMaxTimer: null,
       stallTimer: null,
     };
 
@@ -266,12 +272,19 @@ export class LiveSidebandService implements LiveCallOwner {
       this.logger.error(
         `No se pudo abrir el sideband de la sesión ${input.conciergeSessionId}: ${errorMessage(error)}`,
       );
+      call.closing.dispose();
       this.registry.clearDevice(deviceKey);
       throw error;
     }
 
     const live: LiveCall = { ...call, connection };
-    this.registry.register(live);
+    liveRef = live;
+    try {
+      this.registry.register(live);
+    } catch (error: unknown) {
+      live.closing.dispose();
+      throw error;
+    }
 
     connection.onOpen(() => this.flushPending(live));
     connection.onMessage((raw) => this.handleRaw(live, raw));
@@ -287,6 +300,7 @@ export class LiveSidebandService implements LiveCallOwner {
       // mandar `session.close` (no ejecuta tools, ignora el replay). Si ya se
       // pidió el cierre (`session.close` enviado) no hace falta.
       if (!live.terminated && !live.closeRequested) {
+        live.endCause ??= 'error';
         void this.closer.close(live.liveSessionId);
       }
       this.terminate(live, live.closeRequested ? null : 'error');
@@ -296,6 +310,7 @@ export class LiveSidebandService implements LiveCallOwner {
     // navegador murió, abortó o no negoció), se cierra la sesión.
     live.connectTimer = this.startTimer(() => {
       live.reason ??= 'error';
+      live.endCause ??= 'error';
       this.logger.warn(
         `Sesión ${live.conciergeSessionId}: sin señal del par WebRTC a tiempo, se cierra`,
       );
@@ -304,6 +319,7 @@ export class LiveSidebandService implements LiveCallOwner {
 
     live.watchdogTimer = this.startTimer(() => {
       live.reason = live.reason === 'finalized' ? 'finalized' : 'timeout';
+      live.endCause ??= 'call_max';
       this.requestClose(live);
     }, this.config.values.maxCallSeconds * 1000);
 
@@ -323,6 +339,18 @@ export class LiveSidebandService implements LiveCallOwner {
   ): Promise<void> {
     const call = this.registry.get(conciergeSessionId);
     if (call) {
+      // Corte asistido por el cliente: `/end` durante un `closing` completa
+      // el cierre ordenado (Sofía ya terminó de sonar según el navegador).
+      const closingCause = call.closing.isWrapping()
+        ? call.closing.closingCause()
+        : null;
+      if (closingCause !== null) {
+        call.reason ??= 'finalized';
+        call.endCause ??= closingCause;
+        call.closedByClient = true;
+      } else {
+        call.endCause ??= 'device';
+      }
       if (call.reason === null) {
         call.reason = 'closed';
         call.endStatus = finalStatus;
@@ -350,6 +378,7 @@ export class LiveSidebandService implements LiveCallOwner {
       `Kiosko ${call.hubId} revocado: se cierra la llamada de la sesión ${call.conciergeSessionId}`,
     );
     call.reason ??= 'error';
+    call.endCause ??= 'error';
     this.requestClose(call);
   }
 
@@ -387,12 +416,11 @@ export class LiveSidebandService implements LiveCallOwner {
         call.connectTimer = null;
       }
     }
-    // Habla de cualquiera tras el desenlace: reinicia el cierre por silencio.
-    // Solo el tipo del evento, nunca el contenido.
-    if (call.outcome !== null && isSpeechSignal(type)) {
-      this.restartIdleTimer(call);
-    }
     if (HEAVY_EVENT_TYPES.has(type)) {
+      // Audio de Sofía reflejado: solo su tiempo (estimación del fin del audio).
+      if (type === 'session.output_audio.delta') {
+        call.closing.onSofiaOutput(event.start_ms, event.end_ms);
+      }
       return;
     }
     // Solo timing (nunca el contenido): primera voz y red de seguridad de
@@ -408,6 +436,7 @@ export class LiveSidebandService implements LiveCallOwner {
       ) {
         return;
       }
+      this.feedClosing(call, type, event);
       this.handleTranscriptTiming(call, type, event);
       return;
     }
@@ -422,6 +451,7 @@ export class LiveSidebandService implements LiveCallOwner {
     switch (type) {
       case 'session.started':
         call.startedAtWall ??= Date.now();
+        call.closing.onSessionStarted();
         this.nudgeGreeting(call);
         return;
       case 'session.delegation.created':
@@ -525,7 +555,7 @@ export class LiveSidebandService implements LiveCallOwner {
     return (
       !call.terminated &&
       !call.closeRequested &&
-      !call.hangupTimer &&
+      !call.closing.isWrapping() &&
       !call.awaitingResident &&
       call.outcome === null &&
       call.stallPushes < MAX_STALL_PUSHES
@@ -741,22 +771,26 @@ export class LiveSidebandService implements LiveCallOwner {
   }
 
   /**
-   * Tras un desenlace, `notificar_residente` y `reenviar_notificacion` quedan
-   * vetadas: con RECHAZADA (y con aprobada) la decisión es final y no se
-   * vuelve a molestar al residente. Única excepción: tras SIN RESPUESTA se
-   * permite UN `reenviar_notificacion` (nunca `notificar_residente`).
+   * Espejo en memoria del cupo de solicitudes al residente (el servidor lo
+   * verifica igual en `resendNotification`/`notifyResident` con la columna
+   * `residentRequestCount`): tras un desenlace `notificar_residente` queda
+   * vetada; `reenviar_notificacion` es la ÚNICA solicitud extra de la llamada
+   * (reenvío durante la espera, tras SIN RESPUESTA o insistencia tras un
+   * RECHAZO) y nunca tras una aprobación (abriría dos veces).
    */
   private isBlockedAfterOutcome(call: LiveCall, name: string): boolean {
-    if (name !== NOTIFICAR_RESIDENTE && name !== REENVIAR_NOTIFICACION) {
+    if (name === NOTIFICAR_RESIDENTE) {
+      return call.outcome !== null;
+    }
+    if (name !== REENVIAR_NOTIFICACION) {
       return false;
     }
-    if (call.outcome === null) {
-      return name === REENVIAR_NOTIFICACION && call.resendUsed;
+    if (call.resendUsed) {
+      return true;
     }
-    if (call.outcome === 'no-response') {
-      return name === NOTIFICAR_RESIDENTE || call.resendUsed;
-    }
-    return true;
+    return (
+      call.outcome === 'admitted' || call.outcome === 'approved-not-opened'
+    );
   }
 
   private isToolOffered(call: LiveCall, name: string): boolean {
@@ -779,11 +813,17 @@ export class LiveSidebandService implements LiveCallOwner {
     const data = asRecord(result.data);
     if (name === FINALIZAR_LLAMADA && data?.finalizada === true) {
       call.reason ??= 'finalized';
-      this.scheduleClose(call, this.config.values.hangupDelayMs);
+      // Mismo cierre ordenado: espera a que Sofía termine (respaldo
+      // OPENAI_LIVE_HANGUP_DELAY_MS), nunca la corta a mitad de frase.
+      call.closing.onToolFinalize();
       return;
     }
     if (name === REENVIAR_NOTIFICACION && data?.reenviado === true) {
-      if (call.outcome === 'no-response') {
+      // La solicitud extra se usó (sea cual sea el motivo).
+      call.resendUsed = true;
+      if (call.outcome === 'no-response' || call.outcome === 'denied') {
+        // Reenvío tras "sin respuesta" o insistencia tras un rechazo: sale de
+        // la fase de cierre y vuelve a la espera (rigen los plazos del residente).
         this.rearmAfterResend(call);
       }
       this.startAwaitingResident(call);
@@ -795,15 +835,15 @@ export class LiveSidebandService implements LiveCallOwner {
   }
 
   /**
-   * Re-notificación válida tras "sin respuesta": vuelve a la espera. Se cancela
-   * la red de seguridad post-desenlace y se permite entregar UN desenlace más.
+   * Re-notificación válida tras "sin respuesta" o insistencia tras un
+   * rechazo: vuelve a la espera. Se cancela la fase de cierre y se permite
+   * entregar UN desenlace más (el de la segunda solicitud).
    */
   private rearmAfterResend(call: LiveCall): void {
-    call.resendUsed = true;
     call.outcome = null;
     call.outcomeDelivered = false;
-    this.clearTimer(call, 'idleTimer');
-    this.clearTimer(call, 'outcomeMaxTimer');
+    // Vuelve a la espera: fuera de la fase de cierre (rigen los plazos del residente).
+    call.closing.onAwaitingAgain();
   }
 
   private handleSessionClosed(
@@ -812,6 +852,13 @@ export class LiveSidebandService implements LiveCallOwner {
   ): void {
     // `expired` también llega como cierre terminal, incluso tras pedir el cierre.
     const reason = event.reason;
+    if (reason === 'expired') {
+      call.endCause ??= 'call_max';
+    } else if (reason === 'remote_hangup' || reason === 'connection_lost') {
+      call.endCause ??= 'device';
+    } else if (reason === 'content') {
+      call.endCause ??= 'error';
+    }
     this.terminate(call, reason === 'expired' ? 'timeout' : null);
   }
 
@@ -931,6 +978,7 @@ export class LiveSidebandService implements LiveCallOwner {
       content: buildResidentOutcomeContext(outcome, call.outcomeNonce, {
         late,
         access,
+        final: call.resendUsed,
       }),
     });
     // 2) Al modelo de la delegación: los append solo guían a la voz y no
@@ -946,7 +994,11 @@ export class LiveSidebandService implements LiveCallOwner {
         content: [
           {
             type: 'input_text',
-            text: buildDelegateOutcomeNote(outcome, { late, access }),
+            text: buildDelegateOutcomeNote(outcome, {
+              late,
+              access,
+              final: call.resendUsed,
+            }),
           },
         ],
       },
@@ -955,51 +1007,78 @@ export class LiveSidebandService implements LiveCallOwner {
       `Resultado de la espera inyectado: sesión ${call.conciergeSessionId.slice(0, 8)} resultado=${outcome}${late ? ' (tardío)' : ''} mecanismos=session.commentary.append,response.item.create`,
     );
 
-    this.startPostOutcomeTimers(call);
-  }
-
-  private startPostOutcomeTimers(call: LiveCall): void {
-    this.clearTimer(call, 'outcomeMaxTimer');
-    call.outcomeMaxTimer = this.startTimer(
-      () => this.closePostOutcome(call, 'tope duro'),
-      this.config.values.postOutcomeMaxSeconds * 1000,
-    );
-    this.restartIdleTimer(call);
-  }
-
-  private restartIdleTimer(call: LiveCall): void {
-    if (call.terminated || call.closeRequested || call.hangupTimer) {
-      return;
-    }
-    this.clearTimer(call, 'idleTimer');
-    call.idleTimer = this.startTimer(
-      () => this.closePostOutcome(call, 'silencio'),
-      this.config.values.postOutcomeIdleSeconds * 1000,
-    );
-  }
-
-  private closePostOutcome(call: LiveCall, cause: string): void {
-    if (call.terminated || call.closeRequested) {
-      return;
-    }
-    this.logger.log(
-      `Sesión ${call.conciergeSessionId.slice(0, 8)}: cierre post-desenlace por ${cause}`,
-    );
-    call.reason ??= 'finalized';
-    this.requestClose(call);
+    // Fase de cierre: despedida, silencio del visitante y tope post-desenlace
+    // (LiveCallClosing). Antes de que Sofía termine de decirlo no corre nada.
+    call.closing.onOutcomeDelivered(outcome);
   }
 
   // ---------------------------------------------------------------------
   // Cierre
   // ---------------------------------------------------------------------
 
-  private scheduleClose(call: LiveCall, delayMs: number): void {
-    if (call.hangupTimer || call.closeRequested || call.terminated) {
+  /** Cierre ordenado de la llamada (ver `LiveCallClosing`), cableado a este sideband. */
+  private createClosing(getCall: () => LiveCall | null): LiveCallClosing {
+    return new LiveCallClosing(closingThresholdsFrom(this.config.values), {
+      now: () => Date.now(),
+      startTimer: (callback, delayMs) => this.startTimer(callback, delayMs),
+      sendFarewellInstruction: () => {
+        const call = getCall();
+        if (call && !call.terminated && !call.closeRequested) {
+          this.send(call, {
+            type: 'session.instructions.append',
+            event_id: randomUUID(),
+            delegation_id: null,
+            content: FAREWELL_INSTRUCTION_TEXT,
+          });
+        }
+      },
+      emitClosing: (reason, deadlineMs, expectFarewell) => {
+        const call = getCall();
+        if (call && !call.terminated) {
+          this.emit(call, {
+            type: 'closing',
+            sessionId: call.conciergeSessionId,
+            reason,
+            deadlineMs,
+            expectFarewell,
+          });
+        }
+      },
+      emitClosingCancelled: () => {
+        const call = getCall();
+        if (call && !call.terminated) {
+          this.emit(call, {
+            type: 'closing_cancelled',
+            sessionId: call.conciergeSessionId,
+          });
+        }
+      },
+      hangUp: (cause: ClosingCause) => {
+        const call = getCall();
+        if (!call || call.terminated || call.closeRequested) {
+          return;
+        }
+        call.reason ??= 'finalized';
+        call.endCause ??= cause;
+        this.requestClose(call);
+      },
+    });
+  }
+
+  /** Señales de habla para el cierre ordenado: solo tiempos; el texto del visitante no sale de `LiveCallClosing`. */
+  private feedClosing(
+    call: LiveCall,
+    type: string,
+    event: Record<string, unknown>,
+  ): void {
+    if (type === 'session.output_transcript.delta') {
+      call.closing.onSofiaOutput(event.start_ms, event.end_ms);
       return;
     }
-    // La despedida ya está en marcha: el silencio no debe cortarla antes.
-    this.clearTimer(call, 'idleTimer');
-    call.hangupTimer = this.startTimer(() => this.requestClose(call), delayMs);
+    const delta = event.delta;
+    if (typeof delta === 'string') {
+      call.closing.onVisitorTranscript(delta, event.start_ms, event.end_ms);
+    }
   }
 
   private requestClose(call: LiveCall): void {
@@ -1007,10 +1086,7 @@ export class LiveSidebandService implements LiveCallOwner {
       return;
     }
     call.closeRequested = true;
-    if (call.hangupTimer) {
-      clearTimeout(call.hangupTimer);
-      call.hangupTimer = null;
-    }
+    call.closing.dispose();
     this.send(call, { type: 'session.close', event_id: randomUUID() });
     // Si `session.closed` no llega, igual se da por terminada.
     call.closeConfirmationTimer = this.startTimer(
@@ -1035,6 +1111,7 @@ export class LiveSidebandService implements LiveCallOwner {
     const reason = call.reason ?? forcedReason ?? 'closed';
     this.clearTimers(call);
     this.registry.unregister(call);
+    this.logCloseSummary(call, reason);
     try {
       call.connection.close();
     } catch (error: unknown) {
@@ -1044,6 +1121,32 @@ export class LiveSidebandService implements LiveCallOwner {
     }
 
     void this.finishSession(call, reason);
+  }
+
+  /**
+   * Observabilidad del cierre (sin contenido): causa final, si lo completó el
+   * cliente, tiempo desde el desenlace y despedidas canceladas. Para ajustar
+   * los umbrales con datos reales.
+   */
+  private logCloseSummary(
+    call: LiveCall,
+    reason: LiveVoiceCallEndReason,
+  ): void {
+    const cause =
+      call.endCause ??
+      (reason === 'timeout'
+        ? 'call_max'
+        : reason === 'error'
+          ? 'error'
+          : 'device');
+    const outcomeAt = call.closing.outcomeDeliveredAt();
+    const sinceOutcome =
+      outcomeAt === null
+        ? 'n/d'
+        : `${((Date.now() - outcomeAt) / 1000).toFixed(1)}s`;
+    this.logger.log(
+      `Cierre de llamada: sesión ${call.conciergeSessionId.slice(0, 8)} causa=${cause} via=${call.closedByClient ? 'cliente' : 'servidor'} desdeDesenlace=${sinceOutcome} despedidasCanceladas=${call.closing.cancelledCount()}`,
+    );
   }
 
   private async finishSession(
@@ -1178,11 +1281,8 @@ export class LiveSidebandService implements LiveCallOwner {
     for (const timer of [
       call.connectTimer,
       call.watchdogTimer,
-      call.hangupTimer,
       call.closeConfirmationTimer,
       call.residentTimer,
-      call.idleTimer,
-      call.outcomeMaxTimer,
       call.stallTimer,
     ]) {
       if (timer) {
@@ -1191,18 +1291,13 @@ export class LiveSidebandService implements LiveCallOwner {
     }
     call.connectTimer = null;
     call.watchdogTimer = null;
-    call.hangupTimer = null;
     call.closeConfirmationTimer = null;
     call.residentTimer = null;
-    call.idleTimer = null;
-    call.outcomeMaxTimer = null;
     call.stallTimer = null;
+    call.closing.dispose();
   }
 
-  private clearTimer(
-    call: LiveCall,
-    key: 'idleTimer' | 'outcomeMaxTimer' | 'stallTimer',
-  ): void {
+  private clearTimer(call: LiveCall, key: 'stallTimer'): void {
     const timer = call[key];
     if (timer) {
       clearTimeout(timer);

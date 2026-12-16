@@ -16,6 +16,7 @@ import {
   type ResidentDecision,
 } from './resident-decision.bus';
 import type { SidebandConnection } from './sideband-connection';
+import type { LiveCallClosing, LiveCallEndCause } from './live-call-closing';
 import type { ConciergeEventTarget } from '../virtual-access/concierge-event-router';
 import { VIRTUAL_CALL_MAX_CONCURRENT_PER_HUB } from '../virtual-access/virtual-call-limits';
 import { VisitorGateway } from '../virtual-access/visitor.gateway';
@@ -88,15 +89,19 @@ export interface LiveCall {
   /** Estado final pedido por el kiosko (`/end` con `reason`); pisa el derivado de `reason`. */
   endStatus: SessionStatus | null;
   peerSeen: boolean;
+  /**
+   * Cierre ordenado (fases, despedida, silencio del visitante, topes
+   * post-desenlace). Dueño de sus propios temporizadores; `dispose()` al terminar.
+   */
+  readonly closing: LiveCallClosing;
+  /** Causa final del cierre (solo para el log de observabilidad). */
+  endCause: LiveCallEndCause | null;
+  /** El cierre lo completó el cliente (`/end` durante un `closing`). */
+  closedByClient: boolean;
   connectTimer: NodeJS.Timeout | null;
   watchdogTimer: NodeJS.Timeout | null;
-  hangupTimer: NodeJS.Timeout | null;
   closeConfirmationTimer: NodeJS.Timeout | null;
   residentTimer: NodeJS.Timeout | null;
-  /** Post-desenlace: cierre por silencio de todos. */
-  idleTimer: NodeJS.Timeout | null;
-  /** Post-desenlace: tope duro desde la entrega del desenlace. */
-  outcomeMaxTimer: NodeJS.Timeout | null;
   /** Red de seguridad: el visitante habló y no hubo delegación. */
   stallTimer: NodeJS.Timeout | null;
 }

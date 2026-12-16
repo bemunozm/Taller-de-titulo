@@ -63,9 +63,14 @@ describe('live-voice-outcome', () => {
       '%s: no manda despedirse ni colgar por iniciativa propia',
       (outcome) => {
         const text = buildResidentOutcomeContext(outcome, NONCE);
-        expect(text).toContain('No te despidas');
-        expect(text).toContain('necesita algo más');
-        expect(text).toContain('hasta que el visitante se despida');
+        expect(text).toContain(
+          'No des por terminada la llamada por iniciativa propia',
+        );
+        expect(text).toContain('pregúntale UNA sola vez si necesita algo más');
+        expect(text).toContain('cuando el visitante se despida');
+        expect(text).toContain(
+          'despídete con UNA sola frase corta, sin preguntar nada',
+        );
         expect(text).not.toMatch(/y despídete\.|Luego despídete/);
       },
     );
@@ -76,7 +81,43 @@ describe('live-voice-outcome', () => {
       expect(text).toContain('nunca culpes al residente ni lo nombres');
       expect(text).toContain('por teléfono');
       expect(text).toContain('conserjería');
-      expect(text).toContain('No vuelvas a avisar al residente');
+      // Primer rechazo: no se ofrece insistir; solo si el visitante insiste, una vez y con un mensaje.
+      expect(text).toContain(
+        'No le ofrezcas volver a avisar al residente por iniciativa propia',
+      );
+      expect(text).toContain('mensaje breve para el residente');
+      expect(text).not.toContain('decisión final');
+    });
+
+    it('denied final (ya se usó la solicitud extra): decisión final, sin ofrecer insistir', () => {
+      const text = buildResidentOutcomeContext('denied', NONCE, {
+        final: true,
+      });
+      expect(text).toContain('es la decisión final del residente');
+      expect(text).not.toContain('mensaje breve para el residente');
+      expect(text.indexOf('DECISIÓN: RECHAZADA')).toBeLessThan(
+        text.indexOf('decisión final'),
+      );
+    });
+
+    it('no-response final: ya no ofrece volver a avisar', () => {
+      const text = buildResidentOutcomeContext('no-response', NONCE, {
+        final: true,
+      });
+      expect(text).toContain('Ya no se puede volver a avisar al residente');
+      expect(text).not.toContain('UNA sola vez volver a avisar');
+    });
+
+    it('nota del delegado: insistencia solo si el visitante la pide; final prohíbe reenviar', () => {
+      expect(buildDelegateOutcomeNote('denied')).toContain(
+        'Solo si el visitante lo pide o insiste',
+      );
+      expect(buildDelegateOutcomeNote('denied', { final: true })).toContain(
+        'la decisión es final',
+      );
+      expect(buildDelegateOutcomeNote('admitted')).not.toContain(
+        'reenviar_notificacion',
+      );
     });
 
     it('no-response: ofrece UNA vez volver a avisar, o contactar directo / conserjería', () => {
@@ -179,7 +220,7 @@ describe('live-voice-outcome', () => {
           /\): DECISIÓN: [A-ZÁÉÍÓÚ ]+\. Es una respuesta tardía/,
         );
         expect(text).toContain('el residente acaba de responder');
-        expect(text).toContain('No te despidas');
+        expect(text).toContain('No des por terminada la llamada');
         // El resto del texto del desenlace se conserva.
         expect(text).toContain(
           buildResidentOutcomeContext(outcome, NONCE).split('. ').at(-1) ?? '',

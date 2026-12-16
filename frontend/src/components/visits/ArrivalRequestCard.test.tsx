@@ -199,6 +199,42 @@ describe('ArrivalRequestCard', () => {
     expect(within(card).getByRole('button', { name: 'Dejar entrar' })).toBeEnabled()
   })
 
+  describe('segunda y última solicitud (la visita insiste)', () => {
+    const MESSAGE = 'Soy Pedro, el sobrino; traigo las llaves'
+
+    it('dice que la visita insiste, muestra su mensaje y que es la última solicitud', async () => {
+      notificationsMock.notifications = [arrivalNotification({ attempt: 2, visitorMessage: MESSAGE })]
+      mockBackend()
+      mockRequestDetail({ attempt: 2, visitorMessage: MESSAGE })
+      await renderReady()
+
+      const card = screen.getByRole('region', { name: 'La visita insiste' })
+      const note = within(card).getByRole('note')
+      expect(note).toHaveTextContent(MESSAGE)
+      expect(note).toHaveTextContent('Es la última solicitud de esta llamada.')
+      expect(within(card).getByRole('button', { name: 'Dejar entrar' })).toBeEnabled()
+    })
+
+    it('el aviso basta aunque el detalle no se pueda pedir', async () => {
+      notificationsMock.notifications = [arrivalNotification({ attempt: 2, visitorMessage: MESSAGE })]
+      mockBackend()
+      apiMock.get.mockRejectedValue(new Error('sin red'))
+      await renderReady()
+
+      expect(screen.getByRole('region', { name: 'La visita insiste' })).toHaveTextContent(MESSAGE)
+    })
+
+    it('la solicitud original no se marca como insistencia', async () => {
+      mockBackend()
+      mockRequestDetail({ attempt: 1, visitorMessage: 'no debería verse' })
+      await renderReady()
+
+      const card = screen.getByRole('region', { name: 'Hay alguien en la entrada' })
+      expect(card).not.toHaveTextContent('insiste')
+      expect(card).not.toHaveTextContent('no debería verse')
+    })
+  })
+
   describe('llamada desde el QR del acceso (kiosco virtual)', () => {
     it('con channel "virtual-kiosk" lo dice y advierte, ANTES de los botones de decisión', async () => {
       notificationsMock.notifications = [arrivalNotification({ channel: 'virtual-kiosk' })]

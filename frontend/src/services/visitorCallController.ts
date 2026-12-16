@@ -17,6 +17,7 @@ import {
 } from '@/api/VisitorCallAPI'
 import type { LiveVoiceActivity, LiveVoiceConnection, LiveVoiceOptions } from '@/services/liveVoiceTransport'
 import { VisitorAccessGoneError, VisitorRequestError, type VisitorSessionClient } from '@/services/visitorSessionClient'
+import { startCallClosingAssist, type ClosingAssistHandle, type ClosingAssistSource } from '@/services/callClosingAssist'
 
 /**
  * La sesión del visitante dura 20 min y una llamada hasta `maxCallSeconds` (360 por defecto): antes de llamar se
@@ -97,6 +98,8 @@ export interface VisitorCallState {
   audioBlocked: boolean
   /** El enlace de voz se interrumpió y se está recuperando. */
   unstable: boolean
+  /** El backend anunció el cierre ordenado (`closing`): "La llamada terminará en unos segundos". */
+  closing: boolean
 }
 
 export const INITIAL_CALL_STATE: VisitorCallState = {
@@ -114,6 +117,7 @@ export const INITIAL_CALL_STATE: VisitorCallState = {
   microphoneLost: false,
   audioBlocked: false,
   unstable: false,
+  closing: false,
 }
 
 export interface VisitorCallSocket {
@@ -143,6 +147,8 @@ export interface VisitorCallDeps {
   onGone: () => void
   now?: () => number
   isPageVisible?: () => boolean
+  /** Corte asistido del cierre (por defecto, Web Audio). Inyectable para pruebas. */
+  startClosingAssist?: (source: ClosingAssistSource, onHangUp: () => void) => ClosingAssistHandle | null
 }
 
 type Timer = ReturnType<typeof setTimeout>
@@ -214,6 +220,7 @@ export class VisitorCallController {
   private unsubscribeVoiceEvents: (() => void) | null = null
   private unsubscribeResponse: (() => void) | null = null
   private audio: HTMLAudioElement | null = null
+  private closingAssist: ClosingAssistHandle | null = null
 
   private pollTimer: Timer | null = null
   private transportTimer: Timer | null = null
@@ -357,6 +364,12 @@ export class VisitorCallController {
       }
 
       this.voice = connection
+      // Corte asistido: con un `closing` del backend, se cuelga (`/end` de siempre) cuando Sofía terminó de sonar y
+      // el visitante no habla; el `call_ended` del backend cierra lo local, como siempre.
+      this.closingAssist = (this.deps.startClosingAssist ?? startCallClosingAssist)(connection, () => {
+        const sessionId = this.sessionId
+        if (isCurrent() && sessionId !== null && this.state.phase === 'live') this.endInBackend(sessionId, 'completed')
+      })
       // Un 401 al crear la llamada reabrió la sesión con OTRA identidad: el socket debe unirse a la sala nueva.
       const current = this.deps.session.peekSession()?.visitorToken ?? null
       if (current !== null && current !== this.socketToken) {
@@ -516,8 +529,25 @@ export class VisitorCallController {
         this.applyToolResult(event.tool, event.result)
         break
       case 'awaiting_resident':
-        if (event.waiting) this.notified = true
+        if (event.waiting) {
+          this.notified = true
+          if (this.state.decision !== null) {
+            // Ronda nueva (la visita insistió tras un rechazo o se volvió a avisar): la decisión anterior deja de
+            // valer y se espera la de la segunda solicitud.
+            this.processingSince = null
+            this.set({ decision: null, access: null, awaitingResident: true })
+            break
+          }
+        }
         this.set({ awaitingResident: event.waiting && this.state.decision === null })
+        break
+      case 'closing':
+        this.set({ closing: true })
+        this.closingAssist?.beginClosing(event.expectFarewell)
+        break
+      case 'closing_cancelled':
+        this.set({ closing: false })
+        this.closingAssist?.cancelClosing()
         break
       case 'call_ended':
         void this.finishFromBackend(event.reason)
@@ -720,6 +750,9 @@ export class VisitorCallController {
   }
 
   private closeVoice(): void {
+    this.closingAssist?.stop()
+    this.closingAssist = null
+    if (this.state.closing) this.set({ closing: false })
     const pending = this.connectAbort
     this.connectAbort = null
     pending?.abort()

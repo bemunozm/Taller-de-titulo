@@ -12,15 +12,29 @@ export interface ToolExecutionResponse {
 
 export type VoiceCallEndReason = 'finalized' | 'timeout' | 'closed' | 'error';
 
+/** Por qué el backend inició el cierre ordenado (espejo de `LiveVoiceClosingReason`). */
+export type VoiceClosingReason = 'farewell' | 'silence' | 'max' | 'tool';
+
 /** `tool_result.result` es `{ success, data, error }` (resultado de la tool en el servidor). */
 export type ConciergeVoiceEvent =
   | { type: 'tool_result'; sessionId: string; tool: string; result: ToolExecutionResponse }
   | { type: 'awaiting_resident'; sessionId: string; waiting: boolean }
+  /**
+   * El backend decidió cerrar: aviso "La llamada terminará en unos segundos" y corte asistido por el cliente
+   * (`callClosingAssist`). `deadlineMs`: el backend corta solo a más tardar en ese plazo. `expectFarewell`: Sofía
+   * todavía va a decir la despedida (el cliente espera oírla antes de contar el silencio).
+   */
+  | { type: 'closing'; sessionId: string; reason: VoiceClosingReason; deadlineMs: number; expectFarewell: boolean }
+  /** El cierre anunciado se canceló: el aviso desaparece y el cliente no cuelga. */
+  | { type: 'closing_cancelled'; sessionId: string }
   | { type: 'call_ended'; sessionId: string; reason: VoiceCallEndReason };
 
 export const CONCIERGE_VOICE_EVENT = 'concierge:voice_event';
 
 const VOICE_END_REASONS: readonly string[] = ['finalized', 'timeout', 'closed', 'error'];
+const VOICE_CLOSING_REASONS: readonly string[] = ['farewell', 'silence', 'max', 'tool'];
+/** Tope defensivo del plazo anunciado (el backend usa 8 s o OPENAI_LIVE_HANGUP_DELAY_MS, máx. 60 s). */
+const MAX_CLOSING_DEADLINE_MS = 60_000;
 
 /** Valida el payload del socket: lo que no cumple el contrato se descarta. */
 export function parseConciergeVoiceEvent(payload: unknown): ConciergeVoiceEvent | null {
@@ -51,6 +65,23 @@ export function parseConciergeVoiceEvent(payload: unknown): ConciergeVoiceEvent 
       return typeof event.waiting === 'boolean'
         ? { type: 'awaiting_resident', sessionId: event.sessionId, waiting: event.waiting }
         : null;
+    case 'closing': {
+      const { reason, deadlineMs, expectFarewell } = event;
+      if (
+        typeof reason !== 'string' ||
+        !VOICE_CLOSING_REASONS.includes(reason) ||
+        typeof deadlineMs !== 'number' ||
+        !Number.isFinite(deadlineMs) ||
+        deadlineMs < 0 ||
+        deadlineMs > MAX_CLOSING_DEADLINE_MS ||
+        typeof expectFarewell !== 'boolean'
+      ) {
+        return null;
+      }
+      return { type: 'closing', sessionId: event.sessionId, reason: reason as VoiceClosingReason, deadlineMs, expectFarewell };
+    }
+    case 'closing_cancelled':
+      return { type: 'closing_cancelled', sessionId: event.sessionId };
     case 'call_ended':
       return typeof event.reason === 'string' && VOICE_END_REASONS.includes(event.reason)
         ? { type: 'call_ended', sessionId: event.sessionId, reason: event.reason as VoiceCallEndReason }

@@ -9,6 +9,7 @@ import {
   CALL_TRANSPORT_GRACE_MS,
   VisitorCallController,
   type VisitorCallApi,
+  type VisitorCallDeps,
   type VisitorCallSocket,
 } from './visitorCallController'
 import { VisitorSessionClient } from './visitorSessionClient'
@@ -60,6 +61,7 @@ interface SetupOptions {
   open?: (accessToken: string, currentToken?: string) => Promise<VisitorSession>
   maxCallSeconds?: number
   visible?: () => boolean
+  startClosingAssist?: VisitorCallDeps['startClosingAssist']
 }
 
 function setup(options: SetupOptions = {}) {
@@ -102,6 +104,7 @@ function setup(options: SetupOptions = {}) {
     onGone,
     now,
     isPageVisible: options.visible ?? (() => true),
+    startClosingAssist: options.startClosingAssist ?? (() => null),
   })
   return { controller, api, socket, open, session, clock, microphone, requestMicrophone, connectVoice, voiceClose, onGone, callbacks: () => callbacks }
 }
@@ -534,5 +537,97 @@ describe('VisitorCallController: segundo plano', () => {
     callbacks().onConnectionStateChange?.('connected')
     await vi.advanceTimersByTimeAsync(CALL_TRANSPORT_GRACE_MS)
     expect(controller.getState()).toMatchObject({ phase: 'live', unstable: false })
+  })
+})
+
+describe('VisitorCallController: aviso y corte asistido del cierre', () => {
+  function assistSpy() {
+    let hangUp: () => void = () => undefined
+    const handle = { beginClosing: vi.fn(), cancelClosing: vi.fn(), stop: vi.fn() }
+    const start = vi.fn((_source: unknown, onHangUp: () => void) => {
+      hangUp = onHangUp
+      return handle
+    })
+    return { start, handle, hangUp: () => hangUp() }
+  }
+
+  it('closing muestra el aviso y arma el corte; closing_cancelled lo retira y aborta', async () => {
+    const assist = assistSpy()
+    const { controller, socket } = setup({ startClosingAssist: assist.start })
+    await controller.start('A-303')
+    expect(assist.start).toHaveBeenCalledTimes(1)
+
+    socket.emit(VOICE_EVENT, { type: 'closing', sessionId: SESSION_ID, reason: 'farewell', deadlineMs: 8000, expectFarewell: true })
+    expect(controller.getState().closing).toBe(true)
+    expect(assist.handle.beginClosing).toHaveBeenCalledWith(true)
+
+    socket.emit(VOICE_EVENT, { type: 'closing_cancelled', sessionId: SESSION_ID })
+    expect(controller.getState().closing).toBe(false)
+    expect(assist.handle.cancelClosing).toHaveBeenCalledTimes(1)
+  })
+
+  it('el corte asistido llama al /end de siempre con completed y el call_ended cierra todo', async () => {
+    const assist = assistSpy()
+    const { controller, socket, api, voiceClose } = setup({ startClosingAssist: assist.start })
+    await controller.start('A-303')
+    socket.emit(VOICE_EVENT, { type: 'closing', sessionId: SESSION_ID, reason: 'silence', deadlineMs: 8000, expectFarewell: false })
+
+    assist.hangUp()
+    await flush()
+    expect(api.end).toHaveBeenCalledWith('vt-1', SESSION_ID, 'completed')
+    // Sigue viva hasta que el backend confirma (el aviso se mantiene).
+    expect(controller.getState()).toMatchObject({ phase: 'live', closing: true })
+
+    socket.emit(VOICE_EVENT, { type: 'call_ended', sessionId: SESSION_ID, reason: 'finalized' })
+    await flush()
+    expect(controller.getState()).toMatchObject({ phase: 'ended', closing: false })
+    expect(assist.handle.stop).toHaveBeenCalled()
+    expect(voiceClose).toHaveBeenCalled()
+  })
+
+  it('colgar a mano sigue disponible durante el closing y detiene el corte asistido', async () => {
+    const assist = assistSpy()
+    const { controller, socket, api } = setup({ startClosingAssist: assist.start })
+    await controller.start('A-303')
+    socket.emit(VOICE_EVENT, { type: 'closing', sessionId: SESSION_ID, reason: 'max', deadlineMs: 8000, expectFarewell: true })
+    controller.hangUp()
+    await flush()
+    expect(api.end).toHaveBeenCalledWith('vt-1', SESSION_ID, 'completed')
+    expect(assist.handle.stop).toHaveBeenCalled()
+    expect(controller.getState()).toMatchObject({ phase: 'ended', closing: false })
+  })
+
+  it('sin Web Audio (startClosingAssist devuelve null) el aviso igual aparece y no cuelga por su cuenta', async () => {
+    const { controller, socket, api } = setup()
+    await controller.start('A-303')
+    socket.emit(VOICE_EVENT, { type: 'closing', sessionId: SESSION_ID, reason: 'farewell', deadlineMs: 8000, expectFarewell: true })
+    await flush()
+    expect(controller.getState().closing).toBe(true)
+    expect(api.end).not.toHaveBeenCalled()
+  })
+})
+
+describe('VisitorCallController: insistencia tras un rechazo (segunda ronda)', () => {
+  it('un awaiting_resident tras la decisión abre una ronda nueva y muestra la decisión de la segunda solicitud', async () => {
+    const { controller, socket } = setup()
+    await controller.start('A-303')
+    socket.emit(VOICE_EVENT, { type: 'awaiting_resident', sessionId: SESSION_ID, waiting: true })
+    socket.emit(RESPONSE_EVENT, { sessionId: SESSION_ID, approved: false })
+    expect(controller.getState().decision).toBe('denied')
+
+    // La visita insiste: el backend vuelve a la espera.
+    socket.emit(VOICE_EVENT, { type: 'awaiting_resident', sessionId: SESSION_ID, waiting: true })
+    expect(controller.getState()).toMatchObject({ decision: null, awaitingResident: true })
+
+    socket.emit(RESPONSE_EVENT, { sessionId: SESSION_ID, approved: true, entryRegistered: true, access: 'pedestrian' })
+    expect(controller.getState()).toMatchObject({ decision: 'admitted', awaitingResident: false })
+  })
+
+  it('un awaiting_resident:false no borra la decisión', async () => {
+    const { controller, socket } = setup()
+    await controller.start('A-303')
+    socket.emit(RESPONSE_EVENT, { sessionId: SESSION_ID, approved: false })
+    socket.emit(VOICE_EVENT, { type: 'awaiting_resident', sessionId: SESSION_ID, waiting: false })
+    expect(controller.getState().decision).toBe('denied')
   })
 })

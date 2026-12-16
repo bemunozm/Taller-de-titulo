@@ -139,9 +139,9 @@ Comandos (todos con `event_id`, `delegation_id`, `content` string <= 500 tokens)
 ## 12. Implementación backend (paso 1)
 - `POST /concierge/voice/sessions` (body `{ houseNumber, sdpOffer, socketId? }` -> 201 `{ sessionId, sdpAnswer, maxCallSeconds }`; 409 si el kiosko ya tiene una llamada) y `POST /concierge/voice/sessions/:sessionId/end` (204, idempotente). Solo dispositivos `web-kiosk` crean llamadas.
 - `LiveVoiceSessionService` arma la sesión (voz + delegación Responses con las tools del canal del kiosko) y media el SDP; `LiveSidebandService` mantiene un WebSocket por llamada (en memoria del proceso: una sola instancia del backend), ejecuta las tools con `ToolDispatcherService`, dedupe por `event_id`/`call_id`, watchdog y cierre terminal ante cualquier `session.closed`.
-- Eventos al kiosko por el socket `/hub`, solo al dispositivo dueño: `concierge:voice_event` (`tool_result` | `awaiting_resident` | `call_ended`, tipos en `dto/live-voice.dto.ts`).
+- Eventos al kiosko por el socket `/hub`, solo al dispositivo dueño: `concierge:voice_event` (`tool_result` | `awaiting_resident` | `closing` | `closing_cancelled` | `call_ended`, tipos en `dto/live-voice.dto.ts`; `closing*` en §15).
 - La decisión del residente (`respondToVisitor`) llega al sideband por `ResidentDecisionBus` y se inyecta con `session.commentary.append` (`delegation_id: null`) más un `response.item.create` sin `response.create` para el modelo de la delegación. Detalle del flujo posterior en "Estado real tras la integración". Sin verificar con audio real (ver §11).
-- Variables: `OPENAI_LIVE_MODEL`, `OPENAI_LIVE_VOICE`, `OPENAI_LIVE_DELEGATE_MODEL`, `OPENAI_LIVE_MAX_CALL_SECONDS`, `OPENAI_LIVE_HANGUP_DELAY_MS`, `OPENAI_LIVE_RESIDENT_WAIT_SECONDS` (ver `backend/.env.example`; además `OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS` (default 30) y `OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS` (default 120)).
+- Variables: `OPENAI_LIVE_MODEL`, `OPENAI_LIVE_VOICE`, `OPENAI_LIVE_DELEGATE_MODEL`, `OPENAI_LIVE_MAX_CALL_SECONDS`, `OPENAI_LIVE_HANGUP_DELAY_MS`, `OPENAI_LIVE_RESIDENT_WAIT_SECONDS` (ver `backend/.env.example`; además `OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS` (default 12) y `OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS` (default 90), ver §15).
 
 ### Llamadas desde el kiosco virtual (celular del visitante)
 - Las mismas rutas (`POST /concierge/voice/sessions` y `.../end`) aceptan además la sesión de un visitante (`X-Visitor-Token`), con canal `virtual-kiosk` (mismas tools que `web-kiosk`), cupo por celular (`hubId:visitorId`), límites propios y eventos por el namespace `/visitor`. El camino del kiosko fijo no cambia. Detalle, contrato y límites en `docs/modulos/kiosco-virtual.md` ("Llamadas de voz").
@@ -157,8 +157,8 @@ Comandos (todos con `event_id`, `delegation_id`, `content` string <= 500 tokens)
 
 ### Estado real tras la integración (kiosko + limpieza)
 - **Bus y registro singleton (gotcha de request-scope implícito):** `DigitalConciergeService` y `LiveSidebandService` pueden terminar instanciándose por request (heredan el scope de `TenantContextService` vía `ToolRegistryService`). Quien publica la decisión (request del residente) y quien escucha (la llamada, nacida en otro request) serían instancias distintas. Por eso el estado compartido vive en providers singleton sin dependencias request-scoped: `ResidentDecisionBus` (publish/subscribe en proceso) y `LiveCallRegistry` (llamadas activas; cada `LiveCall` guarda su `owner` y el registro le entrega la decisión). Cubierto por `live-call-scope.module.spec.ts`.
-- **Flujo post-decisión:** al llegar el desenlace (`admitted` | `approved-not-opened` | `denied` | sin respuesta) el backend ya NO corta la llamada: se lo comunica a la voz y Sofía lo dice y se despide; es ella quien cuelga llamando a `finalizar_llamada`, y recién ahí se programa el cierre (`OPENAI_LIVE_HANGUP_DELAY_MS`, para que la despedida termine). Una sola entrega por espera (una decisión tardía no se repite; tras un reenvío válido por "sin respuesta" se rearma). **Excepción, decisión tardía tras "sin respuesta":** si ya se le dijo al visitante que el residente no respondió y luego llega una decisión (aprobada, aprobada sin apertura o rechazada), se permite UNA segunda entrega por llamada (`LiveCall.lateDecisionUsed`, solo si el último desenlace fue `no-response` y no se pidió el cierre): el comentario lleva el aviso "respuesta tardía" (`buildResidentOutcomeContext(..., { late: true })`) para que Sofía corrija lo dicho ("el residente acaba de responder"), y se rearman los timers post-desenlace. Un desenlace real previo (aprobada/rechazada) sigue sin repetirse. Tras el desenlace las tools de re-notificación (`notificar_residente`, `reenviar_notificacion`) se rechazan con una salida fija.
-- **Timers post-desenlace (redes de seguridad):** cierre por silencio (`OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS`, default 30; se reinicia con actividad y se cancela si la despedida ya está en marcha) y tope duro (`OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS`, default 120); ambos cierran con motivo `finalized`.
+- **Flujo post-decisión:** al llegar el desenlace (`admitted` | `approved-not-opened` | `denied` | sin respuesta) el backend ya NO corta la llamada: se lo comunica a la voz y, cuando Sofía terminó de decirlo, la llamada entra en la fase de cierre (§15: despedida detectada en el servidor, silencio del visitante, topes y corte asistido por el cliente). `finalizar_llamada` sigue funcionando y pasa por el mismo cierre ordenado. Una sola entrega por espera (una decisión tardía no se repite; tras un reenvío válido por "sin respuesta" se rearma). **Excepción, decisión tardía tras "sin respuesta":** si ya se le dijo al visitante que el residente no respondió y luego llega una decisión (aprobada, aprobada sin apertura o rechazada), se permite UNA segunda entrega por llamada (`LiveCall.lateDecisionUsed`, solo si el último desenlace fue `no-response` y no se pidió el cierre): el comentario lleva el aviso "respuesta tardía" (`buildResidentOutcomeContext(..., { late: true })`) para que Sofía corrija lo dicho ("el residente acaba de responder"), y se rearman los timers post-desenlace. Un desenlace real previo (aprobada/rechazada) sigue sin repetirse. Tras el desenlace `notificar_residente` se rechaza con una salida fija y `reenviar_notificacion` solo vale como la única solicitud extra de la llamada (§16; nunca tras una aprobación).
+- **Timers post-desenlace:** reemplazados por la fase de cierre de §15 (silencio solo del visitante 12/10/6 s, topes 90/60 s, despedida ordenada con respaldo de 8 s); cierran con motivo `finalized`. Tras el desenlace, `notificar_residente` queda vetada y `reenviar_notificacion` es la única solicitud extra de la llamada (§16).
 - **Vigilante de delegación estancada:** si el visitante habló después de la última delegación y el modelo no generó una nueva, el backend manda un `session.instructions.append` pidiendo que delegue ahora (máx. 3 empujones por llamada; reintento cada 2 s mientras haya delegación o tool en curso, con tope de 15 s a una delegación "en curso" sin fin visto; no empuja mientras espera al residente, tras el desenlace ni durante el cierre). Es red de seguridad: OpenAI no documenta que se fuerce. Se registra como `Delegación estancada`.
 - **Transcripción ordenada por `start_ms`:** los deltas de transcripción de entrada y salida llegan desordenados entre sí; el kiosko ordena los turnos por `start_ms` (`frontend/src/helpers/transcriptTurns.ts`). El backend usa el `end_ms` del visitante para el vigilante y el `start_ms` de la primera voz para el log `Primera voz`.
 - **Logs operativos conservados:** `Primera voz`, `Delegación estancada`, `Tool ejecutada`, `Resultado de la espera inyectado`, `Cierre pedido`. Se eliminó el log temporal `[live-debug]` y la variable `OPENAI_LIVE_DEBUG_EVENTS`.
@@ -190,3 +190,81 @@ Decisión de producto: Sofía pide **solo** (1) el nombre, (2) el RUT o pasaport
 - El envío del QR por SMS (`VISITOR_QR_SMS_ENABLED`) depende del teléfono de la visita, que el conserje ya no captura: queda inerte para visitas del conserje (se registra a nivel debug, no warn).
 - El prompt de texto del hub físico y del kiosko, el de voz, el delegado y las listas de disparadores de `<|SpawnThinking|>` se actualizaron de forma coherente; la respuesta honesta a "¿qué pasa con mis datos?" enumera solo nombre, RUT o pasaporte y, si viene en vehículo, la patente.
 - El `vigilia-hub` (Raspberry) no referencia `telefono` ni `motivo` en su código: recibe el prompt y las tools desde `agent-config`, así que el cambio le llega sin tocar el hub.
+
+## 15. Cierre de la llamada (fase de cierre) y corte asistido por el cliente
+
+Motivo: en una llamada real (16-dic) el visitante se despidió varias veces tras la decisión del residente y Sofía nunca colgó: el cierre dependía de que la voz delegara y el delegado llamara `finalizar_llamada`, y el silencio post-desenlace se reiniciaba con la propia voz de Sofía (solo cortaba el tope de 120 s).
+
+**Restricción del protocolo [V, documentación oficial 2026-12-16]:** gpt-live NO tiene evento de turno completo, de inicio de habla del visitante ni de fin del audio de Sofía. Solo hay `session.input_transcript.delta` / `session.output_transcript.delta` (con `start_ms`/`end_ms` en la línea de tiempo de la sesión) y el audio reflejado `session.output_audio.delta` (sin campos de tiempo documentados). Por eso esas tres señales se ESTIMAN en el servidor (`backend/src/digital-concierge/services/live-call-closing.ts`) y el corte fino lo da el navegador, que es quien sabe de verdad cuándo terminó de sonar Sofía.
+
+### Señales estimadas (constantes en código; son estimaciones, ajustables con el log de cierre)
+| Señal | Cómo se estima | Constante |
+|---|---|---|
+| Turno completo del visitante | Se acumulan los deltas de entrada (texto solo en memoria, tope 200 caracteres). El turno se cierra tras 900 ms sin deltas de entrada, o cuando llega un delta de salida con `start_ms` >= el último `end_ms` del visitante (Sofía empezó a responder). Un fragmento rezagado (`end_ms` <= el fin del turno anterior) no abre otro turno. | `TURN_QUIET_MS` |
+| Inicio de habla del visitante | El primer delta de entrada después de un turno cerrado (llega con la latencia de la transcripción). | — |
+| Sofía terminó de hablar | Pasó `session.started` (reloj) + el mayor `end_ms` de salida (tope 15 s por delante del último delta) Y hay 800 ms sin deltas de salida (transcripción o audio reflejado). | `SOFIA_OUTPUT_QUIET_MS`, `MAX_TIMELINE_AHEAD_MS` |
+
+### Máquina de estados (por llamada)
+```
+pre ──(desenlace entregado)──▶ announcing ──(Sofía habló y terminó, o 10 s sin habla)──▶ open
+ ▲                                  │                                                   │
+ │                                  └─(tope post-desenlace)──────────────┐               │ farewell / silencio / tope
+ └──(reenvío o insistencia: vuelve a esperar)◀── open/announcing/wrapping │               ▼
+                                                                          └──────────▶ wrapping ──(fin del audio + 1,2 s,
+                                                                                          │        o /end del cliente,
+                                    (visitante habla: closing_cancelled) ◀───────────────┘        o respaldo 8 s)──▶ done
+```
+- **pre**: antes del desenlace NUNCA hay cierre automático (ni por despedida ni por silencio: el visitante puede esperar al residente en silencio). Rigen solo el plazo del residente, el tope de la llamada, `finalizar_llamada` y colgar desde el dispositivo.
+- **announcing**: desenlace entregado; se espera a que Sofía lo diga (si estaba hablando, se espera el fin de esa frase y luego una nueva). Respaldo: 10 s sin habla (`ANNOUNCE_FALLBACK_MS`).
+- **open** (fase de cierre): se clasifica cada turno completo del visitante (`live-call-farewell.ts`):
+  - `farewell` (chao, adiós, nos vemos, "que esté bien" al cerrar el turno, "eso es todo"...) -> cierre ordenado;
+  - `weak` ("gracias", "ok", "listo"... solo y ≤ 4 palabras) -> el siguiente silencio baja a 6 s;
+  - `continue` (pregunta, "pero", "espera", "no se abrió"...; gana siempre) -> sigue abierta;
+  - `none` -> sin efecto (anula un `weak`).
+  - Silencio: solo del VISITANTE. Se arma cuando Sofía terminó de hablar y el visitante no habla; se reinicia solo con habla del visitante (si Sofía responde a su turno, recién al terminar ella). Umbrales abajo.
+- **wrapping** (cierre ordenado): si Sofía no está hablando se le pide UNA frase corta de despedida (`session.instructions.append`, sin marca secreta); si ya estaba hablando no se inyecta nada. Se cuelga al terminar ese audio + 1,2 s de gracia (nunca con el visitante a mitad de frase), o cuando el cliente llama `/end` (corte asistido), o con el respaldo duro. Si el visitante vuelve a hablar durante la despedida o la gracia se cancela (`closing_cancelled`) y su turno se reclasifica (solo para despedida y silencio; el tope y `finalizar_llamada` no se cancelan).
+
+### Umbrales (dónde se configuran)
+| Caso | Valor | Dónde |
+|---|---|---|
+| Silencio del visitante tras aprobación | 12 s | `OPENAI_LIVE_POST_OUTCOME_IDLE_SECONDS` (default 12, rango 5 a 120) |
+| Silencio tras rechazo o sin respuesta | 10 s | `NEGATIVE_IDLE_SECONDS` = min(10, variable anterior) |
+| Silencio tras un `weak` | 6 s | `WEAK_IDLE_SECONDS` = min(6, variable anterior) |
+| Tope duro tras aprobación | 90 s | `OPENAI_LIVE_POST_OUTCOME_MAX_SECONDS` (default 90, rango 30 a 300) |
+| Tope duro tras rechazo o sin respuesta | 60 s | `NEGATIVE_MAX_SECONDS` = min(60, variable anterior) |
+| Gracia tras el fin de la despedida | 1,2 s | `HANGUP_GRACE_MS` |
+| Respaldo del cierre (despedida, silencio, tope) | 8 s | `WRAP_MAX_MS` |
+| Respaldo de `finalizar_llamada` | 6 s | `OPENAI_LIVE_HANGUP_DELAY_MS` (sin cambios); si Sofía termina antes, corta antes |
+El tope total de la llamada (`OPENAI_LIVE_MAX_CALL_SECONDS`) y colgar desde el dispositivo no cambian.
+
+### Contrato `concierge:voice_event` (nuevo, mismo canal y mismo dueño de la llamada)
+```ts
+{ type: 'closing'; sessionId: string; reason: 'farewell' | 'silence' | 'max' | 'tool'; deadlineMs: number; expectFarewell: boolean }
+{ type: 'closing_cancelled'; sessionId: string }
+```
+`deadlineMs`: el servidor corta solo a más tardar en ese plazo (8000, o `OPENAI_LIVE_HANGUP_DELAY_MS` con `tool`). `expectFarewell`: Sofía todavía va a decir la despedida. Tipos: backend `dto/live-voice.dto.ts` (`LiveVoiceClosingReason`), frontend espejo `helpers/conciergeVoiceEvent.ts` (valida y descarta lo que no cumple).
+
+### Corte asistido por el cliente (`frontend/src/services/callClosingAssist.ts`)
+Kiosco fijo y celular del visitante. Al conectar, mide con Web Audio (`AnalyserNode`, RMS cada 50 ms) el audio REMOTO (Sofía) y el MICRÓFONO, y calibra el ruido de fondo del micrófono en los primeros 3 s (umbral = máx(0,015, 2,5 × mediana)). Con un `closing` vigente cuelga con el endpoint de siempre (`POST /concierge/voice/sessions/:id/end`, `completed`) cuando: (a) si `expectFarewell`, ya oyó a Sofía después del aviso; (b) el remoto lleva ≥ 1,2 s en silencio; (c) el micrófono no tiene voz sostenida (≥ 300 ms sobre el umbral) y lleva ≥ 2,5 s sin voz (tiempo para que el servidor cierre el turno y, si corresponde, mande `closing_cancelled`). `closing_cancelled` aborta. Sin Web Audio, con el contexto suspendido o sin audio remoto, no hace nada y manda el respaldo del servidor. No graba: solo lee niveles. El `/end` durante un `closing` se registra como cierre ordenado completado por el cliente (`via=cliente`) y termina en `call_ended` con `finalized`.
+
+Pantalla: mientras haya un `closing` vigente se muestra "La llamada terminará en unos segundos" (texto + barra, sin cuenta regresiva hablada); desaparece con `closing_cancelled` o al terminar. El botón de colgar sigue disponible.
+
+### Observabilidad
+Una línea por llamada, sin contenido: `Cierre de llamada: sesión <8> causa=<farewell|silence|weak_silence|post_outcome_max|tool|device|call_max|error> via=<cliente|servidor> desdeDesenlace=<s|n/d> despedidasCanceladas=<n>`. El texto del visitante nunca se loguea ni se audita: solo la clase y la causa.
+
+### Prompt
+Tras comunicar la decisión, Sofía pregunta UNA vez si necesita algo más y no alarga; ante una despedida (o el pedido del sistema) responde con una sola frase corta. Si el visitante dice que la puerta o el portón no se abrió: con aprobación sin apertura recuerda que conserjería ya fue avisada; con acceso abierto pide esperar unos segundos y, si sigue cerrado, pedir ayuda en conserjería o usar el citófono. No hay herramienta para avisar a conserjería desde la llamada: Sofía no dice que avisó si el sistema no lo hizo.
+
+### Pendiente de verificar con audio real
+Que la línea de tiempo (`start_ms`/`end_ms`) avance en tiempo real con el audio (si se pausa, el respaldo de 8 s y el cliente cubren); latencia real de los deltas de transcripción de entrada (define cuánto tarda en cancelarse una despedida); que `session.output_audio.delta` llegue por el sideband en WebRTC; el comportamiento de `session.instructions.append` como pedido de despedida; y el umbral del micrófono en la calle.
+
+## 16. Insistencia tras un rechazo (una sola solicitud extra por llamada)
+
+- **Regla:** máximo 2 solicitudes al residente por llamada: la original y UNA extra, sea un reenvío (durante la espera o tras "sin respuesta") o una insistencia tras un rechazo. Tras el segundo rechazo, o si ya se usó la extra, la decisión es final. Nunca tras una aprobación.
+- **El servidor manda:** columna `concierge_sessions.residentRequestCount` (integer NOT NULL DEFAULT 0, migración `1791900000000-ConciergeSessionResidentRequestCount`). No se deriva de datos existentes porque la sesión solo referencia la ÚLTIMA visita (`createdVisit`) y los avisos se cuentan por visita: no hay un dato fiable de cuántas solicitudes hubo en la llamada. `notifyResident` (original) y `resendNotification` (extra) la reservan con un UPDATE compare-and-set (`WHERE residentRequestCount = <leído>`) antes de crear o avisar, y la devuelven si la creación falla. Mensajes claros para Sofía: `REQUEST_ALREADY_SENT_MESSAGE`, `RESIDENT_REQUESTS_EXHAUSTED_MESSAGE`, `REQUEST_ALREADY_APPROVED_MESSAGE`, `INSIST_NEEDS_MESSAGE`.
+- **Cómo se insiste:** con `reenviar_notificacion` (no con `notificar_residente`, que solo crea la original). Si la solicitud sigue esperando, se reenvía la MISMA marcada como segunda; si fue rechazada (o venció), se crea una solicitud NUEVA para los mismos residentes (revalidados contra el condominio). Tras un rechazo exige el mensaje de la visita (`visitReason`, guardado con `guardar_datos_visitante(motivo)`).
+- **Por qué no se confunden las rondas:** la segunda solicitud es otra visita (`createdVisit` cambia); `respondToVisitor` exige el `visitId` vigente, así que una respuesta tardía a la primera da 409, no abre ni cuenta. La aprobación de la segunda pasa por el mismo `approve` + check-in + `emitDoorOpen` (interlock, tipo de acceso de la solicitud, auditoría `DoorOpenAuditor`) que la primera, con el claim atómico de siempre.
+- **Sideband:** espejo en memoria (`resendUsed`) que veta `notificar_residente` tras un desenlace y una segunda `reenviar_notificacion`; una insistencia válida (`reenviado: true`) tras un rechazo vuelve a "esperando al residente" (`awaiting_resident: true`), cancela la fase de cierre (`closing_cancelled`) y en la espera rigen los plazos del residente (no el tope de 60 s). El desenlace de la segunda ronda vuelve a abrir la fase de cierre con los umbrales normales, y su comentario dice que es la decisión final.
+- **Aviso al residente:** título "La visita insiste"; push con la app cerrada: nombre + "insiste en ingresar" + "Es la última solicitud" (nunca el mensaje); dentro de la app (notificación y `GET /concierge/session/:id/request`) `attempt: 2` y `visitorMessage` (sin caracteres de control, ≤ 140). La tarjeta de llegada y la de notificaciones muestran el mensaje y "Es la última solicitud de esta llamada".
+- **Pantallas del visitante:** un `awaiting_resident: true` que llega después de una decisión es una ronda nueva: la decisión anterior deja de mostrarse y se espera la siguiente.
+- **Citófono físico:** comparte las tools, así que el cupo del servidor también lo acota; su prompt legado cierra la llamada justo después de comunicar la decisión, así que en la práctica no insiste.

@@ -13,6 +13,12 @@ import {
   RESEND_COOLDOWN_MESSAGE,
   RESEND_LIMIT_MESSAGE,
   REQUEST_ALREADY_AWAITING_MESSAGE,
+  REQUEST_ALREADY_APPROVED_MESSAGE,
+  REQUEST_ALREADY_SENT_MESSAGE,
+  RESIDENT_REQUESTS_EXHAUSTED_MESSAGE,
+  INSIST_NEEDS_MESSAGE,
+  INSIST_SENT_MESSAGE,
+  INSIST_INTERCOM_CALL_TITLE,
   VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE,
   VIRTUAL_INTERCOM_CALL_DISCLAIMER,
   VIRTUAL_INTERCOM_CALL_TITLE,
@@ -2368,6 +2374,31 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       },
     );
 
+    it('tras una aprobación no se crea otra solicitud (abrir dos veces no es una opción)', async () => {
+      usersService.findOne.mockResolvedValue({
+        id: 'resident-1',
+        name: 'Ana',
+        family: { organizationId: ORG },
+      });
+      const session = makeSession({
+        residentResponse: 'approved',
+        entryRegistered: true,
+        createdVisit: makeVisit({ status: VisitStatus.ACTIVE }),
+      });
+
+      const result = await service.notifyResident(
+        session,
+        { residentes_ids: ['resident-1'] },
+        { tenantId: ORG, isSuperAdmin: false },
+      );
+
+      expect(result).toEqual({
+        notificado: false,
+        mensaje: REQUEST_ALREADY_APPROVED_MESSAGE,
+      });
+      expect(visitsService.create).not.toHaveBeenCalled();
+    });
+
     it('una solicitud nueva en la misma sesión no hereda el acceso efectivo de la anterior (Fase 4 · P4)', async () => {
       usersService.findOne.mockResolvedValue({
         id: 'resident-1',
@@ -2376,9 +2407,9 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       });
       visitsService.create.mockResolvedValue(makeVisit({ id: 'visit-2' }));
       const session = makeSession({
-        residentResponse: 'approved',
-        entryRegistered: true,
-        createdVisit: makeVisit({ status: VisitStatus.ACTIVE }),
+        residentResponse: 'denied',
+        entryRegistered: false,
+        createdVisit: makeVisit({ status: VisitStatus.DENIED }),
       });
 
       await service.notifyResident(
@@ -2587,8 +2618,13 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
           'requestedAt',
           'expiresAt',
           'serverNow',
+          'attempt',
+          'visitorMessage',
         ].sort(),
       );
+      // Solicitud original: sin mensaje de la visita (el motivo no se expone).
+      expect(detail.attempt).toBe(1);
+      expect(detail.visitorMessage).toBeNull();
     });
 
     it('quien gestiona la conserjería también puede verla', async () => {
@@ -2652,6 +2688,311 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       ).rejects.toThrow(NotFoundException);
       expect(sessionRepository.update).not.toHaveBeenCalled();
       expect(visitsService.expireRequest).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('cupo de solicitudes al residente: la original y UNA extra (insistencia o reenvío)', () => {
+    const VISIT_2 = 'visit-2';
+    const residentOk = {
+      id: 'resident-1',
+      name: 'Ana',
+      family: { organizationId: ORG },
+    };
+
+    function deniedSession(
+      overrides: Partial<ConciergeSession> = {},
+    ): ConciergeSession {
+      return makeSession({
+        residentRequestCount: 1,
+        residentResponse: 'denied',
+        visitReason: 'Soy Pedro, el sobrino; traigo las llaves',
+        createdVisit: makeVisit({
+          status: VisitStatus.DENIED,
+          respondedAt: new Date(),
+        }),
+        ...overrides,
+      });
+    }
+
+    function notifyInput(): Record<string, unknown> {
+      const [input] = notificationsService.notify.mock.calls.at(-1) as [
+        Record<string, unknown>,
+      ];
+      return input;
+    }
+
+    it('notificar_residente con una solicitud ya enviada se rechaza en el servidor', async () => {
+      usersService.findOne.mockResolvedValue(residentOk);
+      const session = deniedSession();
+
+      const result = await service.notifyResident(
+        session,
+        { residentes_ids: ['resident-1'] },
+        { tenantId: ORG, isSuperAdmin: false },
+      );
+
+      expect(result).toEqual({
+        notificado: false,
+        mensaje: REQUEST_ALREADY_SENT_MESSAGE,
+      });
+      expect(visitsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+
+    it('la solicitud original reserva el cupo con compare-and-set (0 -> 1)', async () => {
+      usersService.findOne.mockResolvedValue(residentOk);
+      visitsService.create.mockResolvedValue(makeVisit({ id: VISIT_2 }));
+      const session = makeSession({
+        createdVisit: null,
+        residentRequestCount: 0,
+      });
+
+      const result = await service.notifyResident(
+        session,
+        { residentes_ids: ['resident-1'] },
+        { tenantId: ORG, isSuperAdmin: false },
+      );
+
+      expect(result.notificado).toBe(true);
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: session.id, residentRequestCount: 0 },
+        { residentRequestCount: 1 },
+      );
+      expect(session.residentRequestCount).toBe(1);
+      // La original no va marcada como insistencia.
+      expect(notifyInput().title).toBe('Visitante en portería');
+      expect(notifyInput().data).not.toHaveProperty('attempt');
+    });
+
+    it('si la creación falla, la reserva vuelve al cupo', async () => {
+      usersService.findOne.mockResolvedValue(residentOk);
+      visitsService.create.mockRejectedValue(new Error('bd caída'));
+      const session = makeSession({
+        createdVisit: null,
+        residentRequestCount: 0,
+      });
+
+      const result = await service.notifyResident(
+        session,
+        { residentes_ids: ['resident-1'] },
+        { tenantId: ORG, isSuperAdmin: false },
+      );
+
+      expect(result.notificado).toBe(false);
+      expect(sessionRepository.update).toHaveBeenLastCalledWith(
+        { id: session.id, residentRequestCount: 1 },
+        { residentRequestCount: 0 },
+      );
+      expect(session.residentRequestCount).toBe(0);
+    });
+
+    it('insistencia tras un rechazo: solicitud NUEVA a los mismos residentes, marcada y con el mensaje (solo en la app)', async () => {
+      usersService.findOne.mockResolvedValue(residentOk);
+      visitsService.create.mockResolvedValue(
+        makeVisit({
+          id: VISIT_2,
+          type: VisitType.VEHICULAR,
+          reason: 'Soy Pedro, el sobrino; traigo las llaves',
+        }),
+      );
+      const session = deniedSession({ vehiclePlate: 'BBCD12' });
+
+      const result = await service.resendNotification(session);
+
+      expect(result).toEqual({ reenviado: true, mensaje: INSIST_SENT_MESSAGE });
+      expect(visitsService.create).toHaveBeenCalledTimes(1);
+      expect(session.createdVisit?.id).toBe(VISIT_2);
+      expect(session.residentResponse).toBe('pending');
+      expect(session.residentRequestCount).toBe(2);
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: session.id, residentRequestCount: 1 },
+        { residentRequestCount: 2 },
+      );
+      const input = notifyInput();
+      expect(input.title).toBe(INSIST_INTERCOM_CALL_TITLE);
+      expect(String(input.message)).toContain(
+        'Soy Pedro, el sobrino; traigo las llaves',
+      );
+      expect(String(input.message)).toContain('última solicitud');
+      expect(input.data).toEqual(
+        expect.objectContaining({
+          visitId: VISIT_2,
+          attempt: 2,
+          visitorMessage: 'Soy Pedro, el sobrino; traigo las llaves',
+        }),
+      );
+      // Pantalla bloqueada: nombre e "insiste", nunca el mensaje.
+      const push = input.pushCopy as { title: string; body: string };
+      expect(push.title).toBe('La visita insiste');
+      expect(push.body).toContain('Juan Pérez insiste en ingresar');
+      expect(push.body).not.toContain('sobrino');
+      expect(input.dedupe).toEqual({
+        key: `intercom-call:${VISIT_2}:2`,
+        windowSeconds: 60,
+      });
+    });
+
+    it('insistencia sin mensaje para el residente: no se envía y no consume el cupo', async () => {
+      usersService.findOne.mockResolvedValue(residentOk);
+      const session = deniedSession({ visitReason: '   ' });
+
+      const result = await service.resendNotification(session);
+
+      expect(result).toEqual({
+        reenviado: false,
+        mensaje: INSIST_NEEDS_MESSAGE,
+      });
+      expect(visitsService.create).not.toHaveBeenCalled();
+      expect(session.residentRequestCount).toBe(1);
+    });
+
+    it('segundo rechazo: la tercera solicitud se rechaza (la decisión es final)', async () => {
+      const session = deniedSession({ residentRequestCount: 2 });
+
+      const result = await service.resendNotification(session);
+      const notified = await service.notifyResident(
+        session,
+        { residentes_ids: ['resident-1'] },
+        { tenantId: ORG, isSuperAdmin: false },
+      );
+
+      expect(result).toEqual({
+        reenviado: false,
+        mensaje: RESIDENT_REQUESTS_EXHAUSTED_MESSAGE,
+      });
+      expect(notified.notificado).toBe(false);
+      expect(visitsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+
+    it('el reenvío tras "sin respuesta" consume el MISMO cupo: después no hay insistencia', async () => {
+      usersService.findOne.mockResolvedValue(residentOk);
+      const session = makeSession({ residentRequestCount: 1 });
+
+      const first = await service.resendNotification(session);
+      expect(first.reenviado).toBe(true);
+      expect(notifyInput().title).toBe(INSIST_INTERCOM_CALL_TITLE);
+      expect(notifyInput().data).toEqual(
+        expect.objectContaining({ visitId: VISIT_ID, attempt: 2 }),
+      );
+      expect(session.residentRequestCount).toBe(2);
+
+      // Luego el residente rechaza y la visita insiste: ya no queda cupo.
+      session.residentResponse = 'denied';
+      session.createdVisit = makeVisit({
+        status: VisitStatus.DENIED,
+        respondedAt: new Date(),
+      });
+      session.visitReason = 'Es urgente';
+      const second = await service.resendNotification(session);
+      expect(second).toEqual({
+        reenviado: false,
+        mensaje: RESIDENT_REQUESTS_EXHAUSTED_MESSAGE,
+      });
+      expect(notificationsService.notify).toHaveBeenCalledTimes(1);
+    });
+
+    it('una carrera perdida en el compare-and-set no envía nada', async () => {
+      usersService.findOne.mockResolvedValue(residentOk);
+      sessionRepository.update.mockResolvedValueOnce({ affected: 0 });
+      const session = deniedSession();
+
+      const result = await service.resendNotification(session);
+
+      expect(result).toEqual({
+        reenviado: false,
+        mensaje: RESIDENT_REQUESTS_EXHAUSTED_MESSAGE,
+      });
+      expect(visitsService.create).not.toHaveBeenCalled();
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+
+    it('tras una aprobación no se vuelve a avisar (nunca dos aperturas)', async () => {
+      const session = makeSession({
+        residentRequestCount: 1,
+        residentResponse: 'approved',
+        createdVisit: makeVisit({
+          status: VisitStatus.ACTIVE,
+          respondedAt: new Date(),
+        }),
+      });
+
+      const result = await service.resendNotification(session);
+
+      expect(result).toEqual({
+        reenviado: false,
+        mensaje: REQUEST_ALREADY_APPROVED_MESSAGE,
+      });
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+
+    it('segunda ronda: la aprobación abre UNA vez con el tipo de la solicitud nueva; la respuesta tardía de la primera da 409 y no abre', async () => {
+      useSession(
+        makeSession({
+          residentRequestCount: 2,
+          vehiclePlate: 'BBCD12',
+          createdVisit: makeVisit({ id: VISIT_2, type: VisitType.VEHICULAR }),
+        }),
+      );
+      visitsService.approve.mockResolvedValue(
+        makeVisit({
+          id: VISIT_2,
+          type: VisitType.VEHICULAR,
+          status: VisitStatus.PENDING,
+        }),
+      );
+      visitsService.checkIn.mockResolvedValue(
+        makeVisit({
+          id: VISIT_2,
+          type: VisitType.VEHICULAR,
+          status: VisitStatus.ACTIVE,
+        }),
+      );
+
+      // Respuesta tardía a la PRIMERA solicitud (ya rechazada).
+      await expect(
+        service.respondToVisitor(
+          SESSION_ID,
+          { approved: true, visitId: VISIT_ID },
+          RESIDENT,
+        ),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(doorOpenCalls()).toHaveLength(0);
+
+      const result = await service.respondToVisitor(
+        SESSION_ID,
+        { approved: true, visitId: VISIT_2 },
+        RESIDENT,
+      );
+
+      expect(result.entryRegistered).toBe(true);
+      expect(doorOpenCalls()).toHaveLength(1);
+      expect(doorOpenCalls()[0][1]).toEqual({
+        type: 'vehicular',
+        visitId: VISIT_2,
+        commandId: anyString(),
+      });
+      expect(doorOpenAuditor.record).toHaveBeenCalledTimes(1);
+    });
+
+    it('detalle de la segunda solicitud: attempt 2 y el mensaje de la visita (acotado y sin caracteres de control)', async () => {
+      const longMessage = `Soy\u0007 Pedro ${'x'.repeat(300)}`;
+      useSession(
+        makeSession({
+          residentRequestCount: 2,
+          createdVisit: makeVisit({
+            id: VISIT_2,
+            reason: longMessage,
+            createdAt: new Date(),
+          }),
+        }),
+      );
+
+      const detail = await service.getRequestDetail(SESSION_ID, RESIDENT);
+
+      expect(detail.attempt).toBe(2);
+      expect(detail.visitorMessage?.startsWith('Soy Pedro')).toBe(true);
+      expect(detail.visitorMessage?.length).toBeLessThanOrEqual(140);
     });
   });
 

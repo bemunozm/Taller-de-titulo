@@ -71,4 +71,29 @@ describe('texto con la app cerrada de una visita esperando (intercom.call)', () 
     // eslint-disable-next-line no-control-regex -- se verifica que no quede ninguno.
     expect(copy.body).not.toMatch(/[\u0000-\u001f]/);
   });
+
+  it('segunda y última solicitud: "La visita insiste", sin el mensaje de la visita', () => {
+    expect(
+      buildIntercomCallPushCopy({
+        visitorName: 'Ana Rojas',
+        vehicular: true,
+        virtual: false,
+        insist: true,
+      }),
+    ).toEqual({
+      title: 'La visita insiste',
+      body: 'Ana Rojas insiste en ingresar, en vehículo. Es la última solicitud. Toca para aprobar o rechazar.',
+    });
+  });
+
+  it('insistencia desde el QR: conserva el aviso de que no confirma presencia', () => {
+    const copy = buildIntercomCallPushCopy({
+      visitorName: 'Ana Rojas',
+      vehicular: false,
+      virtual: true,
+      insist: true,
+    });
+    expect(copy.title).toBe('La visita insiste');
+    expect(copy.body).toContain('No confirma que esté en la entrada.');
+  });
 });

@@ -42,8 +42,8 @@ const AUDIO_MARKER = 'QVVESU9fUEFZTE9BRF9TRUNSRVRP';
 const HANGUP_MS = 6000;
 const WAIT_SECONDS = 180;
 const MAX_CALL_SECONDS = 360;
-const IDLE_SECONDS = 30;
-const POST_MAX_SECONDS = 120;
+const IDLE_SECONDS = 12;
+const POST_MAX_SECONDS = 90;
 const STALL_SECONDS = 6;
 
 const ctx: AuthorizedContext = {
@@ -1155,14 +1155,20 @@ describe('LiveSidebandService', () => {
         );
       });
 
-      it('rearma los timers post-desenlace desde la entrega tardía', async () => {
+      it('rearma la fase de cierre desde la entrega tardía (umbrales de aprobación)', async () => {
         await noResponse();
-        await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 1000);
+        await jest.advanceTimersByTimeAsync(5000);
         listener({ sessionId: SESSION, outcome: 'admitted' });
-        // El silencio original ya habría vencido; el nuevo reloj no.
-        await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 1);
-        expect(connection.sentOfType('session.close')).toHaveLength(0);
+        const closings = (): number =>
+          events().filter((e) => e.type === 'closing').length;
+        // Sin habla de Sofía: 10 s de respaldo para entrar en fase de cierre
+        // + 12 s de silencio tras aprobación. El reloj de "sin respuesta"
+        // (10 + 10 s desde la primera entrega) ya habría vencido.
+        await jest.advanceTimersByTimeAsync(22_000 - 1);
+        expect(closings()).toBe(0);
         await jest.advanceTimersByTimeAsync(1);
+        expect(closings()).toBe(1);
+        await jest.advanceTimersByTimeAsync(8000);
         expect(connection.sentOfType('session.close')).toHaveLength(1);
       });
 
@@ -1254,14 +1260,12 @@ describe('LiveSidebandService', () => {
     });
   });
 
-  describe('post-desenlace: Sofía sigue disponible y finaliza ella', () => {
-    const speech = (type: string, id: string): void =>
-      connection.receive({ type, event_id: id });
-
+  describe('fase de cierre: cierre ordenado tras el desenlace', () => {
     async function outcomeThenWait(
       outcome: 'admitted' | 'denied' | 'no-response' | 'approved-not-opened',
     ): Promise<void> {
       attach();
+      t0 = Date.now();
       await runTool('notificar_residente', { notificado: true, mensaje: 'ok' });
       if (outcome === 'no-response') {
         // "Sin respuesta" no viene del bus: lo dispara el vencimiento de la espera.
@@ -1271,75 +1275,409 @@ describe('LiveSidebandService', () => {
       listener({ sessionId: SESSION, outcome });
     }
 
-    it('cierre por silencio: IDLE_SECONDS sin habla cierra con finalized', async () => {
-      await outcomeThenWait('denied');
-      await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 1);
+    /** Línea de tiempo de la sesión (ms desde `session.started`, como `start_ms`/`end_ms`). */
+    let t0 = 0;
+    let seq = 0;
+    const tl = (): number => Date.now() - t0;
+
+    /** Sofía habla `durationMs` desde ahora (un delta de salida con su rango). */
+    function sofiaSpeaks(durationMs: number): void {
+      const start = tl();
+      connection.receive({
+        type: 'session.output_transcript.delta',
+        event_id: `o${seq++}`,
+        delta: 'texto de Sofía',
+        start_ms: start,
+        end_ms: start + durationMs,
+      });
+    }
+
+    /** El visitante dice `text` (un delta de entrada que dura `durationMs`). */
+    function visitorSays(text: string, durationMs = 600): void {
+      const start = tl();
+      connection.receive({
+        type: 'session.input_transcript.delta',
+        event_id: `i${seq++}`,
+        delta: text,
+        start_ms: start,
+        end_ms: start + durationMs,
+      });
+    }
+
+    function closingEvents(): LiveVoiceEvent[] {
+      return events().filter(
+        (e) => e.type === 'closing' || e.type === 'closing_cancelled',
+      );
+    }
+
+    function farewellInstructions(): Array<Record<string, unknown>> {
+      return connection
+        .sentOfType('session.instructions.append')
+        .filter((m) => String(m.content).includes('Despídete'));
+    }
+
+    /**
+     * Desenlace entregado y Sofía lo comunica (3 s de audio): al terminar,
+     * la llamada entra en fase de cierre.
+     */
+    async function announced(
+      outcome: 'admitted' | 'denied' | 'no-response' | 'approved-not-opened',
+    ): Promise<void> {
+      await outcomeThenWait(outcome);
+      sofiaSpeaks(3000);
+      await jest.advanceTimersByTimeAsync(3000);
+    }
+
+    it('nunca cuelga antes del desenlace: ni con despedida ni con silencio largo', async () => {
+      attach();
+      t0 = Date.now();
+      visitorSays('ya chao gracias');
+      await jest.advanceTimersByTimeAsync(300_000);
+      expect(connection.sentOfType('session.close')).toHaveLength(0);
+      expect(closingEvents()).toHaveLength(0);
+      expect(farewellInstructions()).toHaveLength(0);
+    });
+
+    it('esperando al residente tampoco hay cierre por silencio ni por despedida', async () => {
+      attach();
+      t0 = Date.now();
+      await runTool('notificar_residente', { notificado: true, mensaje: 'ok' });
+      visitorSays('chao');
+      await jest.advanceTimersByTimeAsync(WAIT_SECONDS * 1000 - 1);
+      expect(connection.sentOfType('session.close')).toHaveLength(0);
+      expect(closingEvents()).toHaveLength(0);
+    });
+
+    it('antes de que Sofía termine de comunicar el desenlace no corre el silencio', async () => {
+      await outcomeThenWait('admitted');
+      // 20 s de habla de Sofía (un delta por segundo, rangos solapados).
+      for (let i = 0; i < 19; i++) {
+        sofiaSpeaks(2000);
+        await jest.advanceTimersByTimeAsync(1000);
+      }
+      expect(closingEvents()).toHaveLength(0);
+      // Terminó de hablar (a los 20 s): recién ahí arma el silencio de 12 s.
+      await jest.advanceTimersByTimeAsync(1000 + IDLE_SECONDS * 1000 - 1);
+      expect(closingEvents()).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(closingEvents()).toEqual([
+        expect.objectContaining({ type: 'closing', reason: 'silence' }),
+      ]);
+    });
+
+    it('despedida: pide UNA frase corta, avisa closing y cuelga tras el fin del audio + 1,2 s', async () => {
+      await announced('admitted');
+      visitorSays('ya chao, muchas gracias');
+      await jest.advanceTimersByTimeAsync(900);
+      expect(farewellInstructions()).toHaveLength(1);
+      expect(farewellInstructions()[0].delegation_id).toBeNull();
+      expect(closingEvents()).toEqual([
+        {
+          type: 'closing',
+          sessionId: SESSION,
+          reason: 'farewell',
+          deadlineMs: 8000,
+          expectFarewell: true,
+        },
+      ]);
+      // La despedida de Sofía (1,5 s de audio).
+      await jest.advanceTimersByTimeAsync(500);
+      sofiaSpeaks(1500);
+      await jest.advanceTimersByTimeAsync(1500 + 1200 - 1);
       expect(connection.sentOfType('session.close')).toHaveLength(0);
       await jest.advanceTimersByTimeAsync(1);
       expect(connection.sentOfType('session.close')).toHaveLength(1);
       connection.receive({ type: 'session.closed', reason: 'close_requested' });
       await flush();
-      expect(events().at(-1)).toMatchObject({ reason: 'finalized' });
+      expect(events().at(-1)).toMatchObject({
+        type: 'call_ended',
+        reason: 'finalized',
+      });
     });
 
-    it('las transcripciones (entrada y salida) reinician el silencio', async () => {
-      await outcomeThenWait('denied');
-      await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 1000);
-      speech('session.input_transcript.delta', 'e1');
-      await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 1000);
-      speech('session.output_transcript.delta', 'e2');
-      await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 1);
+    it('nunca cuelga mientras Sofía habla: espera el fin de la línea de tiempo aunque no lleguen deltas', async () => {
+      await announced('admitted');
+      visitorSays('chao');
+      await jest.advanceTimersByTimeAsync(900);
+      await jest.advanceTimersByTimeAsync(200);
+      // Un solo delta, pero su audio dura 6 s en la línea de tiempo.
+      sofiaSpeaks(6000);
+      await jest.advanceTimersByTimeAsync(6000 + 1200 - 1);
+      // El respaldo de 8 s desde la detección aún no vence (7,4 s).
       expect(connection.sentOfType('session.close')).toHaveLength(0);
       await jest.advanceTimersByTimeAsync(1);
       expect(connection.sentOfType('session.close')).toHaveLength(1);
     });
 
-    it('el audio reflejado NO reinicia el silencio', async () => {
-      await outcomeThenWait('admitted');
-      await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 1000);
+    it('si Sofía ya estaba respondiendo no inyecta nada: espera a que termine y cuelga', async () => {
+      await announced('admitted');
+      visitorSays('chao, que esté bien', 600);
+      await jest.advanceTimersByTimeAsync(700);
+      // Sofía empieza a responder: eso cierra el turno del visitante.
+      sofiaSpeaks(2000);
+      expect(farewellInstructions()).toHaveLength(0);
+      expect(closingEvents()).toEqual([
+        expect.objectContaining({
+          type: 'closing',
+          reason: 'farewell',
+          expectFarewell: false,
+        }),
+      ]);
+      await jest.advanceTimersByTimeAsync(2000 + 1200);
+      expect(connection.sentOfType('session.close')).toHaveLength(1);
+      expect(farewellInstructions()).toHaveLength(0);
+    });
+
+    it('tope de 8 s si nunca llega habla de Sofía tras la despedida', async () => {
+      await announced('denied');
+      visitorSays('adiós');
+      await jest.advanceTimersByTimeAsync(900);
+      await jest.advanceTimersByTimeAsync(8000 - 1);
+      expect(connection.sentOfType('session.close')).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(connection.sentOfType('session.close')).toHaveLength(1);
+    });
+
+    it('el visitante habla durante la gracia: cancela el cierre (closing_cancelled) y reclasifica', async () => {
+      await announced('admitted');
+      visitorSays('chao');
+      await jest.advanceTimersByTimeAsync(900);
+      sofiaSpeaks(1000);
+      await jest.advanceTimersByTimeAsync(1000 + 500);
+      // Dentro de la gracia de 1,2 s.
+      visitorSays('espera, una pregunta');
+      expect(closingEvents().at(-1)).toEqual({
+        type: 'closing_cancelled',
+        sessionId: SESSION,
+      });
+      await jest.advanceTimersByTimeAsync(9000);
+      expect(connection.sentOfType('session.close')).toHaveLength(0);
+      // El turno nuevo era `continue`: no se volvió a anunciar el cierre.
+      expect(closingEvents().filter((e) => e.type === 'closing')).toHaveLength(
+        1,
+      );
+    });
+
+    it('cancelado y luego otra despedida: vuelve a cerrar', async () => {
+      await announced('admitted');
+      visitorSays('chao');
+      await jest.advanceTimersByTimeAsync(900);
+      visitorSays('ah no, oye');
+      await jest.advanceTimersByTimeAsync(900);
+      visitorSays('ya, ahora sí, chao');
+      await jest.advanceTimersByTimeAsync(900);
+      expect(closingEvents().map((e) => e.type)).toEqual([
+        'closing',
+        'closing_cancelled',
+        'closing',
+      ]);
+      await jest.advanceTimersByTimeAsync(8000);
+      expect(connection.sentOfType('session.close')).toHaveLength(1);
+      connection.receive({ type: 'session.closed', reason: 'close_requested' });
+      await flush();
+      const logs = (Logger.prototype.log as jest.Mock).mock.calls
+        .map((c: unknown[]) => String(c[0]))
+        .filter((line) => line.startsWith('Cierre de llamada'));
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain('causa=farewell');
+      expect(logs[0]).toContain('despedidasCanceladas=1');
+      expect(logs[0]).toContain('via=servidor');
+      expect(logs[0]).not.toContain('chao');
+    });
+
+    it('"gracias, pero la puerta no se abrió" (continue) no cuelga', async () => {
+      await announced('admitted');
+      visitorSays('gracias, pero la puerta no se abrió');
+      await jest.advanceTimersByTimeAsync(900);
+      // Sofía le responde (4 s).
+      sofiaSpeaks(4000);
+      await jest.advanceTimersByTimeAsync(4000 + IDLE_SECONDS * 1000 - 1);
+      expect(closingEvents()).toHaveLength(0);
+      expect(connection.sentOfType('session.close')).toHaveLength(0);
+    });
+
+    it.each([
+      ['admitted', IDLE_SECONDS],
+      ['approved-not-opened', IDLE_SECONDS],
+      ['denied', 10],
+      ['no-response', 10],
+    ] as const)(
+      'silencio del visitante tras %s: %i s y luego despedida + cierre',
+      async (outcome, seconds) => {
+        await announced(outcome);
+        await jest.advanceTimersByTimeAsync(seconds * 1000 - 1);
+        expect(closingEvents()).toHaveLength(0);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(closingEvents()).toEqual([
+          expect.objectContaining({ type: 'closing', reason: 'silence' }),
+        ]);
+        expect(farewellInstructions()).toHaveLength(1);
+        sofiaSpeaks(1000);
+        await jest.advanceTimersByTimeAsync(1000 + 1200);
+        expect(connection.sentOfType('session.close')).toHaveLength(1);
+      },
+    );
+
+    it('tras un "gracias" (weak) el silencio se acorta a 6 s', async () => {
+      await announced('admitted');
+      visitorSays('muchas gracias');
+      await jest.advanceTimersByTimeAsync(900);
+      await jest.advanceTimersByTimeAsync(6000 - 1);
+      expect(closingEvents()).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(closingEvents()).toEqual([
+        expect.objectContaining({ type: 'closing', reason: 'silence' }),
+      ]);
+    });
+
+    it('la voz de Sofía NO reinicia el silencio; la del visitante sí', async () => {
+      await announced('admitted');
+      await jest.advanceTimersByTimeAsync(5000);
+      sofiaSpeaks(1000);
+      await jest.advanceTimersByTimeAsync(IDLE_SECONDS * 1000 - 5000 - 1);
+      expect(closingEvents()).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(closingEvents()).toHaveLength(1);
+    });
+
+    it('el habla del visitante reinicia el silencio (cuenta desde que terminó su turno)', async () => {
+      await announced('denied');
+      await jest.advanceTimersByTimeAsync(8000);
+      visitorSays('mmm bueno a ver');
+      await jest.advanceTimersByTimeAsync(900);
+      await jest.advanceTimersByTimeAsync(10_000 - 1);
+      expect(closingEvents()).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(closingEvents()).toHaveLength(1);
+    });
+
+    it('el audio reflejado de entrada no cuenta como habla del visitante', async () => {
+      await announced('denied');
+      await jest.advanceTimersByTimeAsync(9000);
       connection.receive({ type: 'session.input_audio.append', audio: 'AAAA' });
       await jest.advanceTimersByTimeAsync(1000);
-      expect(connection.sentOfType('session.close')).toHaveLength(1);
+      expect(closingEvents()).toHaveLength(1);
     });
 
-    it('antes del desenlace el habla no arma ningún corte', async () => {
-      attach();
-      speech('session.input_transcript.delta', 'e1');
-      await jest.advanceTimersByTimeAsync(POST_MAX_SECONDS * 1000 * 2);
-      expect(connection.sentOfType('session.close')).toHaveLength(0);
-    });
+    it.each([
+      ['admitted', POST_MAX_SECONDS],
+      ['denied', 60],
+      ['no-response', 60],
+    ] as const)(
+      'tope duro tras %s (%i s) aunque sigan conversando; luego 8 s como máximo',
+      async (outcome, seconds) => {
+        await outcomeThenWait(outcome);
+        for (
+          let elapsed = 0;
+          elapsed < seconds * 1000 - 2000;
+          elapsed += 2000
+        ) {
+          visitorSays('una pregunta más');
+          await jest.advanceTimersByTimeAsync(500);
+          sofiaSpeaks(1000);
+          await jest.advanceTimersByTimeAsync(1500);
+        }
+        expect(
+          closingEvents().filter((e) => e.type === 'closing'),
+        ).toHaveLength(0);
+        await jest.advanceTimersByTimeAsync(2000);
+        expect(closingEvents().at(-1)).toMatchObject({
+          type: 'closing',
+          reason: 'max',
+        });
+        // El visitante sigue hablando: el tope no se cancela; corte a 8 s.
+        visitorSays('espera espera');
+        await jest.advanceTimersByTimeAsync(8000);
+        expect(connection.sentOfType('session.close')).toHaveLength(1);
+      },
+    );
 
-    it('tope duro: aunque sigan hablando, cierra a POST_MAX_SECONDS del desenlace', async () => {
-      await outcomeThenWait('approved-not-opened');
-      for (let i = 0; i < POST_MAX_SECONDS / 10 - 1; i++) {
-        await jest.advanceTimersByTimeAsync(10_000);
-        speech('session.output_transcript.delta', `t${i}`);
-      }
-      expect(connection.sentOfType('session.close')).toHaveLength(0);
-      await jest.advanceTimersByTimeAsync(10_000);
-      expect(connection.sentOfType('session.close')).toHaveLength(1);
-      connection.receive({ type: 'session.closed', reason: 'close_requested' });
-      await flush();
-      expect(events().at(-1)).toMatchObject({ reason: 'finalized' });
-    });
-
-    it('finalizar_llamada tras el desenlace cierra a hangupDelayMs (despedida), no antes ni por silencio', async () => {
+    it('finalizar_llamada: cierre ordenado; sin habla posterior, a hangupDelayMs', async () => {
       await outcomeThenWait('denied');
-      await jest.advanceTimersByTimeAsync(5000);
+      await jest.advanceTimersByTimeAsync(2000);
       await runTool('finalizar_llamada', { finalizada: true });
+      expect(closingEvents().at(-1)).toMatchObject({
+        type: 'closing',
+        reason: 'tool',
+        deadlineMs: HANGUP_MS,
+      });
       await jest.advanceTimersByTimeAsync(HANGUP_MS - 1);
       expect(connection.sentOfType('session.close')).toHaveLength(0);
       await jest.advanceTimersByTimeAsync(1);
       expect(connection.sentOfType('session.close')).toHaveLength(1);
     });
 
-    it('terminar la llamada limpia los timers post-desenlace', async () => {
-      await outcomeThenWait('denied');
-      connection.receive({ type: 'session.closed', reason: 'remote_hangup' });
-      await flush();
-      await jest.advanceTimersByTimeAsync(POST_MAX_SECONDS * 1000 * 2);
-      expect(connection.sentOfType('session.close')).toHaveLength(0);
+    it('finalizar_llamada: si Sofía se despide después, cuelga al terminar + 1,2 s (antes del respaldo)', async () => {
+      await outcomeThenWait('admitted');
+      t0 = Date.now() - 0;
+      await runTool('finalizar_llamada', { finalizada: true });
+      sofiaSpeaks(1500);
+      await jest.advanceTimersByTimeAsync(1500 + 1200);
+      expect(connection.sentOfType('session.close')).toHaveLength(1);
+      // Nunca se inyecta otra despedida: la da la delegación.
+      expect(farewellInstructions()).toHaveLength(0);
     });
+
+    it('colgar desde el dispositivo durante el closing: completa el cierre (finalized, vía cliente)', async () => {
+      await announced('admitted');
+      visitorSays('chao');
+      await jest.advanceTimersByTimeAsync(900);
+      await service.end(SESSION, SessionStatus.COMPLETED);
+      expect(connection.sentOfType('session.close')).toHaveLength(1);
+      connection.receive({ type: 'session.closed', reason: 'close_requested' });
+      await flush();
+      expect(events().at(-1)).toMatchObject({
+        type: 'call_ended',
+        reason: 'finalized',
+      });
+      const summary = (Logger.prototype.log as jest.Mock).mock.calls
+        .map((c: unknown[]) => String(c[0]))
+        .find((line) => line.startsWith('Cierre de llamada'));
+      expect(summary).toContain('causa=farewell');
+      expect(summary).toContain('via=cliente');
+    });
+
+    it('colgar desde el dispositivo sin closing sigue igual (closed, causa=device)', async () => {
+      await announced('admitted');
+      await service.end(SESSION, SessionStatus.COMPLETED);
+      connection.receive({ type: 'session.closed', reason: 'close_requested' });
+      await flush();
+      expect(events().at(-1)).toMatchObject({ reason: 'closed' });
+      const summary = (Logger.prototype.log as jest.Mock).mock.calls
+        .map((c: unknown[]) => String(c[0]))
+        .find((line) => line.startsWith('Cierre de llamada'));
+      expect(summary).toContain('causa=device');
+      expect(summary).toMatch(/desdeDesenlace=\d+\.\ds/);
+    });
+
+    it.each([
+      ['session.closed remoto', 'remote'],
+      ['caída del socket', 'drop'],
+      ['tope de la llamada', 'watchdog'],
+    ] as const)(
+      'limpia TODOS los temporizadores al terminar (%s)',
+      async (_label, way) => {
+        await announced('admitted');
+        visitorSays('chao');
+        await jest.advanceTimersByTimeAsync(900);
+        if (way === 'remote') {
+          connection.receive({
+            type: 'session.closed',
+            reason: 'remote_hangup',
+          });
+        } else if (way === 'drop') {
+          connection.drop();
+        } else {
+          await jest.advanceTimersByTimeAsync(MAX_CALL_SECONDS * 1000);
+          connection.receive({
+            type: 'session.closed',
+            reason: 'close_requested',
+          });
+        }
+        await flush();
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
 
     function lastToolOutput(): string {
       const outputs = connection
@@ -1349,7 +1687,7 @@ describe('LiveSidebandService', () => {
       return String(outputs.at(-1)?.output);
     }
 
-    it.each(['denied', 'admitted', 'approved-not-opened'] as const)(
+    it.each(['admitted', 'approved-not-opened'] as const)(
       '%s: reenviar_notificacion y notificar_residente se rechazan sin ejecutarse (fail-closed)',
       async (outcome) => {
         await outcomeThenWait(outcome);
@@ -1365,6 +1703,105 @@ describe('LiveSidebandService', () => {
         ).toHaveLength(1);
       },
     );
+
+    it('denied: notificar_residente sigue vetada (la única solicitud extra va por reenviar_notificacion)', async () => {
+      await outcomeThenWait('denied');
+      execute.mockClear();
+      connection.receive(functionCallEvent('notificar_residente', 'c_n', {}));
+      await flush();
+      expect(execute).not.toHaveBeenCalled();
+      expect(lastToolOutput()).toContain('no permitida');
+    });
+
+    it('denied: UNA insistencia válida vuelve a la espera, sale de la fase de cierre y admite el desenlace de la segunda ronda (final)', async () => {
+      await announced('denied');
+      // Fase de cierre en marcha (silencio de 10 s tras un rechazo).
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(closingEvents().at(-1)).toMatchObject({ type: 'closing' });
+
+      execute.mockClear();
+      await runTool('reenviar_notificacion', {
+        reenviado: true,
+        mensaje: 'ok',
+      });
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(closingEvents().at(-1)).toEqual({
+        type: 'closing_cancelled',
+        sessionId: SESSION,
+      });
+      expect(events().at(-1)).toEqual({
+        type: 'awaiting_resident',
+        sessionId: SESSION,
+        waiting: true,
+      });
+      // Esperando la segunda respuesta: el tope de 60 s post-rechazo NO corta
+      // (rigen los plazos del residente).
+      await jest.advanceTimersByTimeAsync(WAIT_SECONDS * 1000 - 1000);
+      expect(connection.sentOfType('session.close')).toHaveLength(0);
+
+      // Segundo rechazo: es la decisión final.
+      listener({ sessionId: SESSION, outcome: 'denied' });
+      const appends = connection.sentOfType('session.commentary.append');
+      expect(appends).toHaveLength(2);
+      expect(String(appends[1].content)).toContain(
+        'es la decisión final del residente',
+      );
+      expect(String(appends[0].content)).not.toContain('decisión final');
+
+      // Una tercera solicitud se rechaza sin ejecutarse.
+      execute.mockClear();
+      connection.receive(
+        functionCallEvent('reenviar_notificacion', 'c_r3', {}),
+      );
+      await flush();
+      expect(execute).not.toHaveBeenCalled();
+
+      // Tras el segundo desenlace vuelve la fase de cierre con los umbrales normales.
+      sofiaSpeaks(2000);
+      await jest.advanceTimersByTimeAsync(2000 + 10_000);
+      expect(closingEvents().at(-1)).toMatchObject({
+        type: 'closing',
+        reason: 'silence',
+      });
+    });
+
+    it('denied: una insistencia que el servidor rechazó (reenviado:false) no reabre la espera ni consume el cupo', async () => {
+      await announced('denied');
+      await runTool('reenviar_notificacion', {
+        reenviado: false,
+        mensaje: 'sin mensaje',
+      });
+      expect(
+        events().filter((e) => e.type === 'awaiting_resident' && e.waiting),
+      ).toHaveLength(1);
+      execute.mockClear();
+      await runTool(
+        'reenviar_notificacion',
+        { reenviado: true, mensaje: 'ok' },
+        'call_r2',
+      );
+      expect(execute).toHaveBeenCalledTimes(1);
+    });
+
+    it('un reenvío DURANTE la espera usa la solicitud extra: tras un rechazo ya no se puede insistir', async () => {
+      attach();
+      t0 = Date.now();
+      await runTool('notificar_residente', { notificado: true, mensaje: 'ok' });
+      await runTool('reenviar_notificacion', {
+        reenviado: true,
+        mensaje: 'ok',
+      });
+      listener({ sessionId: SESSION, outcome: 'denied' });
+      expect(
+        String(connection.sentOfType('session.commentary.append')[0].content),
+      ).toContain('es la decisión final del residente');
+      execute.mockClear();
+      connection.receive(
+        functionCallEvent('reenviar_notificacion', 'c_r9', {}),
+      );
+      await flush();
+      expect(execute).not.toHaveBeenCalled();
+    });
 
     it('denied: otras tools siguen funcionando (finalizar_llamada)', async () => {
       await outcomeThenWait('denied');

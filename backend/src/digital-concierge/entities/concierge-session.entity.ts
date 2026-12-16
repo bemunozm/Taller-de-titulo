@@ -97,6 +97,15 @@ export class ConciergeSession {
   @Column({ type: 'boolean', nullable: true })
   entryRegistered: boolean | null;
 
+  /**
+   * Solicitudes al residente enviadas en esta llamada (máximo 2: la original y
+   * UNA extra, sea reenvío tras "sin respuesta" o insistencia tras un rechazo;
+   * `MAX_RESIDENT_REQUESTS_PER_SESSION`). Lo reservan `notifyResident` y
+   * `resendNotification` con un UPDATE condicionado (compare-and-set).
+   */
+  @Column({ type: 'integer', default: 0 })
+  residentRequestCount: number;
+
   // Socket del visitante/agente para notificaciones en tiempo real
   @Column({ type: 'varchar', length: 64, nullable: true })
   visitorSocketId: string | null;

@@ -18,6 +18,10 @@ export interface VisitorArrivalData {
    * confirma que la persona esté en la entrada. Ausente o `null` en el kiosko fijo y el citófono.
    */
   channel?: SessionRequestChannel | null
+  /** `2`: segunda y última solicitud de la llamada (la visita insiste). Ausente en la original. */
+  attempt?: 1 | 2
+  /** Con `attempt: 2`: mensaje que la visita dejó para el residente (solo dentro de la app). */
+  visitorMessage?: string
 }
 
 export type VisitorResponseErrorReason =
@@ -93,6 +97,10 @@ export function parseVisitorArrivalData(data: unknown): VisitorArrivalData | nul
     },
     // Sin el campo (kiosko fijo, citófono) el aviso queda exactamente como antes.
     channel: readRequestChannel(data.channel) ?? undefined,
+    // Segunda solicitud (la visita insiste): sin el campo el aviso queda exactamente como antes.
+    ...(data.attempt === 2
+      ? { attempt: 2 as const, visitorMessage: optionalString(data.visitorMessage)?.slice(0, 140) }
+      : {}),
   }
 }
 

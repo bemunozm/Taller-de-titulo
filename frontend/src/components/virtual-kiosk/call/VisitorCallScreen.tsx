@@ -178,6 +178,15 @@ export function VisitorCallScreen({ call, confirmingHangUp, onAskHangUp, onCance
         </div>
       </div>
 
+      {call.phase === 'live' && call.closing ? (
+        <div role="status" className="mt-4 rounded-2xl bg-surface p-3 ring-1 ring-hairline">
+          <p className="text-sm font-medium text-fg">La llamada terminará en unos segundos</p>
+          <div aria-hidden="true" className="mt-2 h-1 overflow-hidden rounded-full bg-hairline">
+            <div className="h-full w-full animate-pulse rounded-full bg-accent motion-reduce:animate-none" />
+          </div>
+        </div>
+      ) : null}
+
       {call.audioBlocked ? (
         <div role="alert" className="mt-4 flex flex-col gap-3 rounded-2xl bg-warning/10 p-4 ring-1 ring-warning/30">
           <p className="text-sm text-fg">Tu navegador silenció la llamada. Toca el botón para escuchar a Sofía.</p>

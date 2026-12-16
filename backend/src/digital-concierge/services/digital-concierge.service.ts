@@ -233,11 +233,17 @@ export interface RequestStateResult {
 /**
  * Lo que ve el residente (o quien gestiona la conserjería) al abrir el aviso
  * "Llaman del citófono": quién es el visitante y su patente. NUNCA lleva RUT
- * ni teléfono ni el motivo (no se mostraban y no se exponen).
+ * ni teléfono. El motivo solo viaja como `visitorMessage` en la SEGUNDA
+ * solicitud (la insistencia), porque es el mensaje que la visita dejó para el
+ * residente.
  */
 export interface ConciergeRequestDetail {
   sessionId: string;
   visitId: string;
+  /** 1 = solicitud original; 2 = segunda y última (reenvío o insistencia). */
+  attempt: 1 | 2;
+  /** Solo con `attempt: 2`: mensaje breve de la visita para el residente. */
+  visitorMessage: string | null;
   /** `true` mientras la solicitud espera respuesta y no ha vencido. */
   awaitingResponse: boolean;
   visitorName: string;
@@ -300,6 +306,53 @@ export const RESEND_COOLDOWN_MESSAGE =
 /** Mensaje para el agente cuando ya hay una solicitud esperando al residente. */
 export const REQUEST_ALREADY_AWAITING_MESSAGE =
   'Ya hay una solicitud en espera; usa reenviar_notificacion';
+
+/**
+ * Solicitudes al residente por llamada (sesión): la original y UNA extra, sea
+ * un reenvío (sin respuesta) o una insistencia tras un rechazo. El contador
+ * vive en `concierge_sessions.residentRequestCount` y se reserva con un
+ * UPDATE condicionado (compare-and-set): lo verifica el SERVIDOR, no el prompt.
+ */
+export const MAX_RESIDENT_REQUESTS_PER_SESSION = 2;
+/** `notificar_residente` con una solicitud ya enviada en la llamada. */
+export const REQUEST_ALREADY_SENT_MESSAGE =
+  'La solicitud al residente ya se envió en esta llamada. Si el visitante lo pide o insiste, usa reenviar_notificacion (una sola vez).';
+/** Tras una aprobación no se vuelve a avisar (abriría dos veces). */
+export const REQUEST_ALREADY_APPROVED_MESSAGE =
+  'El residente ya aprobó esta visita: no se vuelve a avisar.';
+/** Cupo agotado: la decisión del residente es final. */
+export const RESIDENT_REQUESTS_EXHAUSTED_MESSAGE =
+  'Ya se usó la única solicitud adicional al residente en esta llamada: su decisión es final. Díselo al visitante con amabilidad y no insistas más.';
+/** Insistencia tras un rechazo sin mensaje para el residente. */
+export const INSIST_NEEDS_MESSAGE =
+  'Para insistir, primero pídele al visitante un mensaje breve para el residente (quién es o por qué viene) y guárdalo con guardar_datos_visitante(motivo). Luego vuelve a llamar reenviar_notificacion.';
+/** Insistencia aceptada (segunda y última solicitud). */
+export const INSIST_SENT_MESSAGE =
+  'Se le volvió a avisar al residente con el mensaje del visitante (es la última solicitud de esta llamada). Dile al visitante que le avisaste de nuevo y que sigues esperando su respuesta.';
+/** Título del aviso de la segunda (y última) solicitud. */
+export const INSIST_INTERCOM_CALL_TITLE = 'La visita insiste';
+/** Largo máximo del mensaje del visitante que se muestra al residente (dentro de la app). */
+export const MAX_VISITOR_MESSAGE_LENGTH = 140;
+
+/**
+ * Mensaje del visitante apto para el aviso del residente: sin caracteres de
+ * control, espacios colapsados y acotado. `null` si queda vacío.
+ */
+export function cleanVisitorMessage(
+  text: string | null | undefined,
+): string | null {
+  const flat = (text ?? '')
+    .slice(0, 1000)
+    // eslint-disable-next-line no-control-regex -- se quitan a propósito los caracteres de control.
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+  const clean = flat.replace(/\s+/g, ' ').trim();
+  if (clean === '') {
+    return null;
+  }
+  return clean.length > MAX_VISITOR_MESSAGE_LENGTH
+    ? `${clean.slice(0, MAX_VISITOR_MESSAGE_LENGTH - 1).trimEnd()}…`
+    : clean;
+}
 
 /**
  * Hasta cuándo vale el aviso "Llaman del citófono": EXACTAMENTE cuando vence la
@@ -1027,9 +1080,13 @@ export class DigitalConciergeService {
       this.sessionRepository.manager,
       (session.residentsNotified ?? []).map((resident) => resident.id),
     ).catch(() => null);
+    const attempt = this.requestAttempt(session);
     return {
       sessionId: session.sessionId,
       visitId: request.id,
+      attempt,
+      visitorMessage:
+        attempt === 2 ? cleanVisitorMessage(request.reason) : null,
       awaitingResponse:
         request.status === VisitStatus.AWAITING_APPROVAL &&
         expiresAt.getTime() > now.getTime(),
@@ -1814,6 +1871,17 @@ export class DigitalConciergeService {
         mensaje: REQUEST_ALREADY_AWAITING_MESSAGE,
       };
     }
+    // Una aprobación es final (abrir dos veces no es una opción) y una
+    // solicitud ya enviada solo admite la extra por `reenviar_notificacion`.
+    if (this.effectiveResidentResponse(session) === 'approved') {
+      return { notificado: false, mensaje: REQUEST_ALREADY_APPROVED_MESSAGE };
+    }
+    if ((session.residentRequestCount ?? 0) >= 1) {
+      this.logger.warn(
+        `Sesión ${session.sessionId}: notificar_residente con la solicitud ya enviada (${session.residentRequestCount ?? 0}); se rechaza`,
+      );
+      return { notificado: false, mensaje: REQUEST_ALREADY_SENT_MESSAGE };
+    }
 
     const organizationId = this.requestOrganizationId(session, tenantScope);
     if (!organizationId) {
@@ -1824,6 +1892,7 @@ export class DigitalConciergeService {
       };
     }
 
+    let reservedAttempt: number | null = null;
     try {
       // Validar que hay al menos un residente
       if (!params.residentes_ids || params.residentes_ids.length === 0) {
@@ -1833,29 +1902,10 @@ export class DigitalConciergeService {
       // Obtener todos los residentes, ignorando los que no se encuentren (ej.
       // usuarios eliminados) o no pertenezcan al condominio de esta sesión
       // (fix M1, ver docstring del método).
-      const validResidents: User[] = [];
-      for (const id of params.residentes_ids) {
-        try {
-          const user = await this.usersService.findOne(id);
-          if (!user) {
-            continue;
-          }
-
-          const userOrganizationId = user.family?.organizationId ?? null;
-          if (userOrganizationId !== organizationId) {
-            this.logger.warn(
-              `Fix M1: residente ${id} pertenece a otro condominio (organizationId=${userOrganizationId ?? 'null'}, esperado=${organizationId}) — se ignora.`,
-            );
-            continue;
-          }
-
-          validResidents.push(user);
-        } catch (error) {
-          this.logger.warn(
-            `No se pudo cargar el residente con ID ${id}: ${errorMessage(error)}`,
-          );
-        }
-      }
+      const validResidents = await this.loadValidResidents(
+        params.residentes_ids,
+        organizationId,
+      );
 
       if (validResidents.length === 0) {
         throw new NotFoundException(
@@ -1878,16 +1928,6 @@ export class DigitalConciergeService {
         };
       }
 
-      // Guardar residentes notificados en la sesión
-      session.residentsNotified = validResidents.map((r) => ({
-        id: r.id,
-        name: r.name,
-      }));
-      session.residentResponse = 'pending';
-      // Una solicitud nueva en la misma sesión no hereda el acceso de la
-      // anterior (si no, `/status` lo mostraría al aprobarse esta).
-      session.entryRegistered = null;
-
       // Crear la visita como solicitud pendiente de aprobación
       // Validar datos requeridos
       if (!session.visitorName || !session.destinationHouse) {
@@ -1896,56 +1936,25 @@ export class DigitalConciergeService {
         );
       }
 
+      // Cupo de solicitudes de la llamada (la original): se reserva antes de
+      // crear nada y se devuelve si la creación falla.
+      reservedAttempt = await this.reserveResidentRequest(session);
+      if (reservedAttempt === null) {
+        return { notificado: false, mensaje: REQUEST_ALREADY_SENT_MESSAGE };
+      }
+
       // IMPORTANTE: Usar el primer residente solo como PLACEHOLDER temporal
       // El host definitivo se asignará cuando algún residente apruebe la visita
       const temporaryHost = validResidents[0];
-
-      // Crear la solicitud (AWAITING_APPROVAL). La patente queda como
-      // `requestedPlate`: el Vehicle recién se crea al aprobar. El tipo decide
-      // qué se abre al aprobar (`conciergeVisitType`): vehicular si dijo que
-      // viene en vehículo, aunque su patente se haya rechazado por formato.
-      const visitType = conciergeVisitType(session);
-
-      const requestedAt = Date.now();
-      const visit = await this.visitsService.create(
-        {
-          visitorName: session.visitorName,
-          visitorRut: session.visitorRut ?? undefined,
-          // El conserje ya no pide teléfono ni motivo: no se copia el teléfono
-          // de la sesión (minimización) y el motivo solo existe si el
-          // visitante lo contó por su cuenta (sin texto de relleno).
-          vehiclePlate: session.vehiclePlate ?? undefined,
-          reason: session.visitReason || undefined,
-          type: visitType,
-          hostId: temporaryHost.id, // Host temporal - se actualizará al aprobar
-          // familyId se asigna automáticamente desde el anfitrión
-          validFrom: new Date(requestedAt).toISOString(),
-          // QA N1: ventana corta (VISIT_CONCIERGE_VALIDITY_HOURS, default 4 h).
-          validUntil: new Date(
-            requestedAt + this.requestValidityMs,
-          ).toISOString(),
-          maxUses: 1,
-        },
-        { initialStatus: VisitStatus.AWAITING_APPROVAL, organizationId },
+      const visit = await this.createAwaitingRequest(
+        session,
+        validResidents,
+        temporaryHost.id,
+        organizationId,
       );
-
-      // Guardar la visita creada en la sesión. Fase 4 · P4.B: `update` de
-      // las columnas de la solicitud, no un `save()` de la sesión completa
-      // (pisaría datos del visitante o un cierre escritos en paralelo).
-      session.createdVisit = visit;
-      await this.sessionRepository.update(
-        { id: session.id },
-        {
-          residentsNotified: session.residentsNotified,
-          residentResponse: session.residentResponse,
-          entryRegistered: session.entryRegistered,
-          createdVisit: { id: visit.id },
-        },
-      );
-
-      this.logger.log(
-        `Visita ${visit.id} creada en estado AWAITING_APPROVAL (host temporal ${temporaryHost.id})`,
-      );
+      // La solicitud ya existe: el cupo queda usado aunque falle el aviso.
+      const attempt = reservedAttempt;
+      reservedAttempt = null;
 
       // Aviso que PIDE RESPUESTA a TODOS los residentes elegidos, con los
       // datos de la SOLICITUD (lo que el residente aprueba), no de la sesión.
@@ -1955,6 +1964,7 @@ export class DigitalConciergeService {
         session.sessionId,
         visit,
         session.source,
+        attempt,
       );
 
       this.logger.log(
@@ -1971,11 +1981,175 @@ export class DigitalConciergeService {
       };
     } catch (error) {
       this.logger.error(`Error notifying resident: ${errorMessage(error)}`);
+      if (reservedAttempt !== null) {
+        await this.releaseResidentRequest(session, reservedAttempt);
+      }
       return {
         notificado: false,
         mensaje:
           'Error al enviar la notificación. Por favor intente nuevamente.',
       };
+    }
+  }
+
+  /**
+   * Residentes por id que siguen existiendo y pertenecen al condominio de la
+   * solicitud (fix M1); los demás se ignoran.
+   */
+  private async loadValidResidents(
+    ids: readonly string[],
+    organizationId: string,
+  ): Promise<User[]> {
+    const validResidents: User[] = [];
+    for (const id of ids) {
+      try {
+        const user = await this.usersService.findOne(id);
+        if (!user) {
+          continue;
+        }
+
+        const userOrganizationId = user.family?.organizationId ?? null;
+        if (userOrganizationId !== organizationId) {
+          this.logger.warn(
+            `Fix M1: residente ${id} pertenece a otro condominio (organizationId=${userOrganizationId ?? 'null'}, esperado=${organizationId}) — se ignora.`,
+          );
+          continue;
+        }
+
+        validResidents.push(user);
+      } catch (error) {
+        this.logger.warn(
+          `No se pudo cargar el residente con ID ${id}: ${errorMessage(error)}`,
+        );
+      }
+    }
+    return validResidents;
+  }
+
+  /**
+   * Crea la solicitud (visita AWAITING_APPROVAL) con los datos de la sesión y
+   * la deja como la vigente de la sesión, con la respuesta en `pending`. La
+   * patente queda como `requestedPlate`: el Vehicle recién se crea al
+   * aprobar. El tipo decide qué se abre al aprobar (`conciergeVisitType`):
+   * vehicular si dijo que viene en vehículo, aunque su patente se haya
+   * rechazado por formato. La usan la solicitud original y la insistencia:
+   * la segunda aprobación abre exactamente igual que la primera.
+   */
+  private async createAwaitingRequest(
+    session: ConciergeSession,
+    residents: readonly User[],
+    temporaryHostId: string,
+    organizationId: string,
+  ): Promise<Visit> {
+    if (!session.visitorName || !session.destinationHouse) {
+      throw new BadRequestException(
+        'Faltan datos requeridos del visitante (nombre, casa)',
+      );
+    }
+    // Guardar residentes notificados en la sesión
+    session.residentsNotified = residents.map((r) => ({
+      id: r.id,
+      name: r.name,
+    }));
+    session.residentResponse = 'pending';
+    // Una solicitud nueva en la misma sesión no hereda el acceso de la
+    // anterior (si no, `/status` lo mostraría al aprobarse esta).
+    session.entryRegistered = null;
+    const temporaryHost = { id: temporaryHostId };
+    const visitType = conciergeVisitType(session);
+
+    const requestedAt = Date.now();
+    const visit = await this.visitsService.create(
+      {
+        visitorName: session.visitorName,
+        visitorRut: session.visitorRut ?? undefined,
+        // El conserje ya no pide teléfono ni motivo: no se copia el teléfono
+        // de la sesión (minimización) y el motivo solo existe si el
+        // visitante lo contó por su cuenta (sin texto de relleno).
+        vehiclePlate: session.vehiclePlate ?? undefined,
+        reason: session.visitReason || undefined,
+        type: visitType,
+        hostId: temporaryHost.id, // Host temporal - se actualizará al aprobar
+        // familyId se asigna automáticamente desde el anfitrión
+        validFrom: new Date(requestedAt).toISOString(),
+        // QA N1: ventana corta (VISIT_CONCIERGE_VALIDITY_HOURS, default 4 h).
+        validUntil: new Date(
+          requestedAt + this.requestValidityMs,
+        ).toISOString(),
+        maxUses: 1,
+      },
+      { initialStatus: VisitStatus.AWAITING_APPROVAL, organizationId },
+    );
+
+    // Guardar la visita creada en la sesión. Fase 4 · P4.B: `update` de
+    // las columnas de la solicitud, no un `save()` de la sesión completa
+    // (pisaría datos del visitante o un cierre escritos en paralelo).
+    session.createdVisit = visit;
+    await this.sessionRepository.update(
+      { id: session.id },
+      {
+        residentsNotified: session.residentsNotified,
+        residentResponse: session.residentResponse,
+        entryRegistered: session.entryRegistered,
+        createdVisit: { id: visit.id },
+      },
+    );
+
+    this.logger.log(
+      `Visita ${visit.id} creada en estado AWAITING_APPROVAL (host temporal ${temporaryHost.id})`,
+    );
+    return visit;
+  }
+
+  /** 1 = solicitud original; 2 = la extra (reenvío o insistencia) ya usada. */
+  private requestAttempt(session: ConciergeSession): 1 | 2 {
+    return (session.residentRequestCount ?? 0) >=
+      MAX_RESIDENT_REQUESTS_PER_SESSION
+      ? 2
+      : 1;
+  }
+
+  /**
+   * Reserva una solicitud del cupo de la llamada con un compare-and-set sobre
+   * el valor leído: dos reservas concurrentes no pasan las dos. Devuelve el
+   * número de la solicitud (1 o 2), o `null` si no queda cupo o perdió la carrera.
+   */
+  private async reserveResidentRequest(
+    session: ConciergeSession,
+  ): Promise<number | null> {
+    const current = session.residentRequestCount ?? 0;
+    if (current >= MAX_RESIDENT_REQUESTS_PER_SESSION) {
+      return null;
+    }
+    const result = await this.sessionRepository.update(
+      { id: session.id, residentRequestCount: current },
+      { residentRequestCount: current + 1 },
+    );
+    if ((result?.affected ?? 0) !== 1) {
+      this.logger.warn(
+        `Sesión ${session.sessionId}: no se pudo reservar la solicitud ${current + 1} (cupo usado en paralelo)`,
+      );
+      return null;
+    }
+    session.residentRequestCount = current + 1;
+    return current + 1;
+  }
+
+  /** Devuelve al cupo una solicitud reservada que no llegó a enviarse (best-effort). */
+  private async releaseResidentRequest(
+    session: ConciergeSession,
+    attempt: number,
+  ): Promise<void> {
+    try {
+      await this.sessionRepository.update(
+        { id: session.id, residentRequestCount: attempt },
+        { residentRequestCount: attempt - 1 },
+      );
+      session.residentRequestCount = attempt - 1;
+    } catch (error) {
+      this.logger.warn(
+        `Sesión ${session.sessionId}: no se pudo devolver la solicitud ${attempt} al cupo: ${errorMessage(error)}`,
+      );
     }
   }
 
@@ -2020,6 +2194,7 @@ export class DigitalConciergeService {
     sessionId: string,
     request: Visit,
     source?: ConciergeSessionSource,
+    attempt = 1,
   ): Promise<number> {
     const visitorName = request.visitorName || 'Visitante';
     const plate = request.requestedPlate
@@ -2029,25 +2204,41 @@ export class DigitalConciergeService {
     // prove that the person is at the entrance.
     const virtual = source === VIRTUAL_KIOSK_SESSION_SOURCE;
     const plateNote = plate ? ` (patente ${plate})` : '';
+    // Segunda y última solicitud (reenvío o insistencia): va marcada como tal
+    // y, si la visita dejó un mensaje, lo lleva SOLO dentro de la app.
+    const insist = attempt >= MAX_RESIDENT_REQUESTS_PER_SESSION;
+    const visitorMessage = insist ? cleanVisitorMessage(request.reason) : null;
+    const baseMessage = virtual
+      ? `${visitorName} llama desde el QR del acceso${plateNote}. ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}`
+      : `${visitorName} está esperando en la entrada${plateNote}.`;
     const created = await this.notificationsService.notify({
       eventKey: 'intercom.call',
       recipients: { organizationId, userIds: residentIds },
-      title: virtual ? VIRTUAL_INTERCOM_CALL_TITLE : 'Visitante en portería',
-      message: virtual
-        ? `${visitorName} llama desde el QR del acceso${plateNote}. ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}`
-        : `${visitorName} está esperando en la entrada${plateNote}.`,
+      title: insist
+        ? INSIST_INTERCOM_CALL_TITLE
+        : virtual
+          ? VIRTUAL_INTERCOM_CALL_TITLE
+          : 'Visitante en portería',
+      message: insist
+        ? `${visitorName} insiste en ingresar${plateNote}.${visitorMessage ? ` Mensaje: «${visitorMessage}».` : ''} Es la última solicitud de esta llamada.${virtual ? ` ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}` : ''}`
+        : baseMessage,
       // Con la app cerrada (pantalla bloqueada): solo el nombre que dio la
-      // visita y si viene en vehículo, nunca la patente ni el RUT.
+      // visita, si viene en vehículo y si insiste; nunca la patente, el RUT
+      // ni el mensaje.
       pushCopy: buildIntercomCallPushCopy({
         visitorName: request.visitorName,
         vehicular: request.type === VisitType.VEHICULAR,
         virtual,
+        insist,
       }),
       data: {
         sessionId,
         visitId: request.id,
         visitor: { name: visitorName, ...(plate ? { plate } : {}) },
         ...(virtual ? { channel: VIRTUAL_KIOSK_SESSION_SOURCE } : {}),
+        ...(insist
+          ? { attempt: 2, ...(visitorMessage ? { visitorMessage } : {}) }
+          : {}),
       },
       routeParams: { sessionId },
       response: {
@@ -2060,7 +2251,10 @@ export class DigitalConciergeService {
       // Mismo hecho = misma solicitud: un reenvío dentro de la ventana no
       // vuelve a sonar. El primer aviso no tiene antecedente, no se omite.
       dedupe: {
-        key: `intercom-call:${request.id}`,
+        // La segunda solicitud es otro hecho: no la tapa el aviso original.
+        key: insist
+          ? `intercom-call:${request.id}:2`
+          : `intercom-call:${request.id}`,
         windowSeconds: INTERCOM_RESEND_COOLDOWN_SECONDS,
       },
     });
@@ -2068,11 +2262,18 @@ export class DigitalConciergeService {
   }
 
   /**
-   * Reenvía la notificación de la solicitud que sigue esperando al residente
-   * a los residentes que ya estaban en la lista (si hubo timeout). Usa los
-   * datos de la visita en espera, no los de la sesión (seguridad M2). Sin
-   * una solicitud AWAITING_APPROVAL no hay nada que reenviar: una expirada o
-   * ya respondida no se puede aprobar.
+   * La solicitud EXTRA al residente (la segunda y última de la llamada,
+   * `MAX_RESIDENT_REQUESTS_PER_SESSION`), por la tool `reenviar_notificacion`:
+   *  - con la solicitud aún esperando (sin respuesta): se reenvía la MISMA
+   *    solicitud, marcada como insistencia;
+   *  - tras un rechazo (insistencia) o con la solicitud vencida: se crea una
+   *    solicitud NUEVA para los mismos residentes, con el mensaje que dejó la
+   *    visita (`visitReason`, obligatorio tras un rechazo). Una respuesta
+   *    tardía a la primera no la resuelve: `respondToVisitor` exige el
+   *    `visitId` vigente (409).
+   * Tras una aprobación no se vuelve a avisar. El cupo lo verifica el
+   * servidor (compare-and-set sobre `residentRequestCount`): el prompt solo
+   * lo describe. Usa los datos de la visita, no los de la sesión (seguridad M2).
    */
   async resendNotification(session: ConciergeSession) {
     this.logger.debug(
@@ -2086,21 +2287,37 @@ export class DigitalConciergeService {
           'No hay residentes previos a quienes reenviar la notificación.',
       };
     }
-
-    const request = session.createdVisit;
-    if (request?.status !== VisitStatus.AWAITING_APPROVAL) {
-      return {
-        reenviado: false,
-        mensaje:
-          'No hay una solicitud esperando la respuesta del residente. Si el visitante sigue esperando, usa notificar_residente para crear una nueva.',
-      };
+    if (this.effectiveResidentResponse(session) === 'approved') {
+      return { reenviado: false, mensaje: REQUEST_ALREADY_APPROVED_MESSAGE };
+    }
+    if (
+      (session.residentRequestCount ?? 0) >= MAX_RESIDENT_REQUESTS_PER_SESSION
+    ) {
+      return { reenviado: false, mensaje: RESIDENT_REQUESTS_EXHAUSTED_MESSAGE };
     }
 
+    const organizationId = session.organizationId;
+    if (!organizationId) {
+      return {
+        reenviado: false,
+        mensaje: 'Hubo un error al intentar reenviar la notificación.',
+      };
+    }
+    const request = session.createdVisit;
+    if (request?.status === VisitStatus.AWAITING_APPROVAL) {
+      return this.resendAwaitingRequest(session, request, organizationId);
+    }
+    return this.insistWithNewRequest(session, organizationId);
+  }
+
+  /** Reenvío de la misma solicitud que sigue esperando (cuenta como la solicitud extra). */
+  private async resendAwaitingRequest(
+    session: ConciergeSession,
+    request: Visit,
+    organizationId: string,
+  ) {
+    let attempt: number | null = null;
     try {
-      const organizationId = session.organizationId;
-      if (!organizationId) {
-        throw new Error('La sesión no tiene condominio');
-      }
       // `intercom.call` es urgente y salta "no molestar": el visitante (sin
       // cuenta) no puede hacer sonar a la familia sin tope. Los envíos
       // previos de esta solicitud incluyen el original (por eso `+ 1`).
@@ -2111,31 +2328,112 @@ export class DigitalConciergeService {
       if (sends >= MAX_INTERCOM_RESENDS + 1) {
         return { reenviado: false, mensaje: RESEND_LIMIT_MESSAGE };
       }
+      attempt = await this.reserveResidentRequest(session);
+      if (attempt === null) {
+        return {
+          reenviado: false,
+          mensaje: RESIDENT_REQUESTS_EXHAUSTED_MESSAGE,
+        };
+      }
       const created = await this.sendIntercomCall(
         organizationId,
-        session.residentsNotified.map((resident) => resident.id),
+        (session.residentsNotified ?? []).map((resident) => resident.id),
         session.sessionId,
         request,
         session.source,
+        attempt,
       );
       if (created === 0) {
+        await this.releaseResidentRequest(session, attempt);
         return { reenviado: false, mensaje: RESEND_COOLDOWN_MESSAGE };
       }
 
       this.logger.log(
-        `📬 Notificaciones reenviadas a ${session.residentsNotified.length} residentes`,
+        `📬 Solicitud ${attempt} reenviada a ${(session.residentsNotified ?? []).length} residentes (sesión ${session.sessionId})`,
       );
 
       return {
         reenviado: true,
         mensaje:
-          'Notificación reenviada. Diles que vas a seguir esperando un momento.',
+          'Notificación reenviada (es la última solicitud de esta llamada). Diles que vas a seguir esperando un momento.',
       };
     } catch (error) {
       this.logger.error(`Error resending notification: ${errorMessage(error)}`);
+      if (attempt !== null) {
+        await this.releaseResidentRequest(session, attempt);
+      }
       return {
         reenviado: false,
         mensaje: 'Hubo un error al intentar reenviar la notificación.',
+      };
+    }
+  }
+
+  /**
+   * Segunda solicitud NUEVA (insistencia tras un rechazo, o la primera ya
+   * vencida), para los mismos residentes de la primera, revalidados contra el
+   * condominio (fix M1).
+   */
+  private async insistWithNewRequest(
+    session: ConciergeSession,
+    organizationId: string,
+  ) {
+    const deniedBefore = this.effectiveResidentResponse(session) === 'denied';
+    if (deniedBefore && cleanVisitorMessage(session.visitReason) === null) {
+      return { reenviado: false, mensaje: INSIST_NEEDS_MESSAGE };
+    }
+    if (!session.visitorName || !session.destinationHouse) {
+      return {
+        reenviado: false,
+        mensaje:
+          'Faltan datos del visitante para volver a avisar al residente.',
+      };
+    }
+    const residents = await this.loadValidResidents(
+      (session.residentsNotified ?? []).map((resident) => resident.id),
+      organizationId,
+    );
+    if (residents.length === 0) {
+      return {
+        reenviado: false,
+        mensaje: 'No hay residentes válidos a quienes volver a avisar.',
+      };
+    }
+    let attempt: number | null = await this.reserveResidentRequest(session);
+    if (attempt === null) {
+      return { reenviado: false, mensaje: RESIDENT_REQUESTS_EXHAUSTED_MESSAGE };
+    }
+    try {
+      const visit = await this.createAwaitingRequest(
+        session,
+        residents,
+        residents[0].id,
+        organizationId,
+      );
+      const used = attempt;
+      attempt = null;
+      await this.sendIntercomCall(
+        organizationId,
+        residents.map((resident) => resident.id),
+        session.sessionId,
+        visit,
+        session.source,
+        used,
+      );
+      this.logger.log(
+        `📬 Solicitud ${used} (${deniedBefore ? 'insistencia tras rechazo' : 'nueva tras vencer'}) enviada: sesión ${session.sessionId}, visita ${visit.id}`,
+      );
+      return { reenviado: true, mensaje: INSIST_SENT_MESSAGE };
+    } catch (error) {
+      this.logger.error(
+        `Error al volver a avisar al residente: ${errorMessage(error)}`,
+      );
+      if (attempt !== null) {
+        await this.releaseResidentRequest(session, attempt);
+      }
+      return {
+        reenviado: false,
+        mensaje: 'Hubo un error al intentar volver a avisar al residente.',
       };
     }
   }

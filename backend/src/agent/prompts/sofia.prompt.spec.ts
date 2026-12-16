@@ -589,11 +589,39 @@ describe('buildSofiaDelegateInstructions (Live API, modelo de backend)', () => {
       expect(DELEGATE).toContain('en ese mismo turno');
     });
 
-    it('rechazo: prohíbe re-notificar y abrir, y no especular motivos', () => {
+    it('rechazo: no ofrece insistir, nunca notificar_residente ni apertura, y no especula motivos', () => {
+      expect(DELEGATE).toContain('NO ofrezcas insistir por iniciativa propia');
       expect(DELEGATE).toContain(
-        'PROHIBIDO llamar reenviar_notificacion, notificar_residente o cualquier herramienta de apertura',
+        'Tras un rechazo NUNCA llames notificar_residente ni herramientas de apertura',
       );
       expect(DELEGATE).toContain('NO lo inventes ni especules');
+      expect(DELEGATE).not.toContain('PROHIBIDO llamar reenviar_notificacion');
+    });
+
+    it('rechazo: UNA insistencia solo si el visitante la pide, con un mensaje breve guardado como motivo', () => {
+      expect(DELEGATE).toContain(
+        'SOLO si el visitante lo pide o insiste claramente',
+      );
+      expect(DELEGATE).toContain(
+        'pídele un mensaje breve para el residente: quién es o por qué viene',
+      );
+      expect(DELEGATE).toContain(
+        'guardar_datos_visitante(motivo: "...") y luego llama reenviar_notificacion() UNA sola vez',
+      );
+      expect(DELEGATE).toContain(
+        'es la decisión final del residente y no insistas más',
+      );
+    });
+
+    it('voz: delega la insistencia y no la ofrece por iniciativa propia', () => {
+      const voice = buildSofiaVoiceInstructions('A-303', 'a1b2c3d4');
+      expect(voice).toContain(
+        'Tras un rechazo, el visitante insiste o pide que se le vuelva a preguntar al residente',
+      );
+      expect(voice).toContain(
+        'Tras un rechazo nunca ofrezcas insistir por iniciativa propia',
+      );
+      expect(voice).toContain('Generate <|SpawnThinking|> when:');
     });
 
     it('sin respuesta: ofrece UNA vez el reenvío', () => {
@@ -606,10 +634,56 @@ describe('buildSofiaDelegateInstructions (Live API, modelo de backend)', () => {
 describe('prompt de voz: quedarse disponible tras la decisión', () => {
   const VOICE = buildSofiaVoiceInstructions('A-303', 'a1b2c3d4');
 
-  it('comunica la decisión sin despedirse por iniciativa propia', () => {
-    expect(VOICE).toContain('quédate disponible para conversar');
-    expect(VOICE).toContain('no te despidas ni des por terminada la llamada');
+  it('comunica la decisión, pregunta UNA vez si necesita algo más y no cierra por iniciativa propia', () => {
+    expect(VOICE).toContain('pregúntale UNA sola vez si necesita algo más');
+    expect(VOICE).toContain(
+      'no alargues la conversación ni des por terminada la llamada por iniciativa propia',
+    );
     expect(VOICE).not.toContain('díselo al visitante tal cual y despídete');
+  });
+
+  it('ante una despedida (o si el sistema lo pide) responde con UNA frase corta, sin preguntar', () => {
+    expect(VOICE).toContain(
+      'responde con UNA sola frase corta de despedida, sin preguntar nada',
+    );
+    expect(VOICE).toContain(
+      'Si el sistema te pide despedirte, hazlo igual: una sola frase corta.',
+    );
+  });
+
+  it('delega si el visitante reporta que la puerta o el portón no se abrió', () => {
+    expect(VOICE).toContain(
+      'El visitante dice que la puerta o el portón no se abrió',
+    );
+  });
+});
+
+describe('delegado: cierre tras el desenlace', () => {
+  const DELEGATE = buildSofiaDelegateInstructions('A-303');
+  const VOICE = buildSofiaVoiceInstructions('A-303', 'a1b2c3d4');
+
+  it('pregunta UNA vez si necesita algo más y se despide con una frase corta al llamar finalizar_llamada', () => {
+    expect(DELEGATE).toContain(
+      'pregunta UNA sola vez, en ese mismo mensaje, si necesita algo más',
+    );
+    expect(DELEGATE).toContain(
+      'despídete con UNA sola frase corta, sin preguntar nada',
+    );
+  });
+
+  it('puerta no abierta: no inventa capacidades (conserjería solo si el sistema la avisó)', () => {
+    expect(DELEGATE).toContain('conserjería ya fue avisada');
+    expect(DELEGATE).toContain(
+      'no digas que avisaste a conserjería si el sistema no lo hizo',
+    );
+  });
+
+  it('mantiene la delegación intacta en la voz', () => {
+    const voice = buildSofiaVoiceInstructions('A-303', 'a1b2c3d4');
+    expect(voice).toContain('Generate <|SpawnThinking|> when:');
+    expect(voice).toContain(
+      'Generate <|SpawnThinking|> before giving an answer that depends on backend work.',
+    );
   });
 
   it('SpawnThinking al despedirse / no necesitar más y al aceptar re-avisar', () => {

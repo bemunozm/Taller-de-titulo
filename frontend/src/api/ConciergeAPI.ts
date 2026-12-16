@@ -59,11 +59,16 @@ export interface RespondToVisitorResponse {
 
 /**
  * `GET /concierge/session/:id/request` (solo sesión humana): lo que necesita quien debe responder el
- * citófono para saber quién llama. Nunca trae RUT ni motivo.
+ * citófono para saber quién llama. Nunca trae RUT; el motivo solo llega como `visitorMessage` en la segunda
+ * solicitud (la visita insiste).
  */
 export interface SessionRequestDetail {
   sessionId: string;
   visitId: string | null;
+  /** 1 = solicitud original; 2 = segunda y última de la llamada (la visita insiste o se reenvió). */
+  attempt: 1 | 2;
+  /** Solo con `attempt: 2`: mensaje breve que la visita dejó para el residente (solo dentro de la app). */
+  visitorMessage: string | null;
   /** `false`: ya se respondió o venció. */
   awaitingResponse: boolean;
   visitorName: string;
@@ -104,6 +109,8 @@ export function parseSessionRequest(raw: unknown): SessionRequestDetail | null {
   return {
     sessionId,
     visitId: nonEmptyString(data.visitId),
+    attempt: data.attempt === 2 ? 2 : 1,
+    visitorMessage: data.attempt === 2 ? nonEmptyString(data.visitorMessage) : null,
     awaitingResponse: data.awaitingResponse !== false,
     visitorName: nonEmptyString(data.visitorName) ?? 'Visitante',
     plate: nonEmptyString(data.plate),

@@ -13,6 +13,7 @@ import {
 import { usePendingResponses } from '@/hooks/useNotifications'
 import { useServerNow } from '@/hooks/useServerNow'
 import { QR_CALL_TITLE, QR_CALL_WARNING } from '@/api/ConciergeAPI'
+import { INSIST_REQUEST_TITLE, IntercomInsistNotice } from '@/components/notifications/IntercomInsistNotice'
 import { LicensePlate } from '@/components/visits/LicensePlate'
 import { displayPlate } from '@/helpers/notifications'
 import { useSessionRequest } from '@/hooks/useSessionRequest'
@@ -83,6 +84,9 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
   const unit = detail?.unitIdentifier ?? null
   // Llamada desde el QR impreso (el celular de un visitante): puede hacerse desde cualquier lugar.
   const fromQr = (detail?.channel ?? arrival.channel ?? null) === 'virtual-kiosk'
+  // Segunda y última solicitud de la llamada: la visita insiste (con su mensaje, si dejó uno).
+  const insists = (detail?.attempt ?? arrival.attempt ?? 1) === 2
+  const insistMessage = detail?.visitorMessage ?? arrival.visitorMessage ?? null
   const { sessionStatus, error, notOpenedNotice, isResolved, isProcessing, pendingAnswer } = request
   const queryClient = useQueryClient()
   const now = useServerNow(15_000)
@@ -149,7 +153,7 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
         <TimeRing fraction={isClosed ? 0 : fraction} minutes={remainingMinutes} />
         <div className="flex min-w-0 flex-col gap-0.5">
           <h2 id="arrival-request-title" aria-live="assertive" className="text-base font-semibold text-fg">
-            {fromQr ? QR_CALL_TITLE : 'Hay alguien en la entrada'}
+            {insists ? INSIST_REQUEST_TITLE : fromQr ? QR_CALL_TITLE : 'Hay alguien en la entrada'}
           </h2>
           <p className="text-sm text-fg-muted">
             <b className="font-semibold text-fg">{visitorName}</b> dice que viene a tu casa
@@ -172,6 +176,13 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
           {moreWaiting > 0 ? <p className="text-xs font-semibold text-warning">y {moreWaiting} más esperando</p> : null}
         </div>
       </div>
+
+      {insists && !isClosed ? (
+        <IntercomInsistNotice
+          message={insistMessage}
+          className="flex flex-col gap-1 rounded-xl bg-surface-2 p-3 text-fg lg:w-full"
+        />
+      ) : null}
 
       {fromQr && !isClosed ? (
         <p role="note" className="flex items-start gap-2.5 rounded-xl bg-warning/16 p-3 text-sm font-semibold text-warning lg:w-full">

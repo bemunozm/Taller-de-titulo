@@ -12,6 +12,7 @@ import {
   TruckIcon,
 } from '@heroicons/react/24/outline'
 import { QR_CALL_TITLE, QR_CALL_WARNING } from '@/api/ConciergeAPI'
+import { INSIST_REQUEST_TITLE, IntercomInsistNotice } from './IntercomInsistNotice'
 import { getAnomaly } from '@/api/DetectionsAPI'
 import { AuthenticatedImage } from '@/components/media/AuthenticatedImage'
 import { GateOutcomeNotice } from '@/components/GateOutcomeNotice'
@@ -410,16 +411,19 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
   const maskedPlate = arrival.visitor.plate
   // Llamada desde el QR impreso (el celular de un visitante): puede hacerse desde cualquier lugar.
   const fromQr = (info?.channel ?? arrival.channel ?? null) === 'virtual-kiosk'
+  // Segunda y última solicitud de la llamada: la visita insiste (con su mensaje, si dejó uno).
+  const insists = (info?.attempt ?? arrival.attempt ?? 1) === 2
+  const insistMessage = info?.visitorMessage ?? arrival.visitorMessage ?? null
 
   return (
-    <article aria-label={fromQr ? QR_CALL_TITLE : 'Tu visita está en portería'} className={CARD}>
+    <article aria-label={insists ? INSIST_REQUEST_TITLE : fromQr ? QR_CALL_TITLE : 'Tu visita está en portería'} className={CARD}>
       <div className="flex items-start gap-3">
         <span aria-hidden="true" className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-white/10">
           <PhoneIcon className="size-6" />
         </span>
         <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
           <h3 className="text-base leading-snug font-semibold">
-            {fromQr ? QR_CALL_TITLE : 'Tu visita está en portería: ¿la dejas pasar?'}
+            {insists ? `${INSIST_REQUEST_TITLE}: ¿la dejas pasar?` : fromQr ? QR_CALL_TITLE : 'Tu visita está en portería: ¿la dejas pasar?'}
           </h3>
           <p className="text-sm leading-snug">
             <span className="font-semibold">{name}</span>
@@ -436,6 +440,7 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
 
       {isPending ? (
         <>
+          {insists ? <IntercomInsistNotice message={insistMessage} className="flex flex-col gap-1" /> : null}
           {fromQr ? (
             <p role="note" className="flex items-start gap-2 text-sm font-semibold text-pass-tone-warning">
               <ExclamationTriangleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
