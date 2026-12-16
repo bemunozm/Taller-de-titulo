@@ -651,6 +651,9 @@ describe('Notificaciones (e2e)', () => {
         awaitingResponse: true,
         visitorName: visitor.name,
         unitIdentifier: household.house,
+        // Primera solicitud: no es una insistencia y no lleva mensaje.
+        attempt: 1,
+        visitorMessage: null,
       });
       expect(stringAt(requestBody, 'plate', 'solicitud')).toMatch(
         /^[A-Z0-9]{6}$/,
@@ -666,6 +669,8 @@ describe('Notificaciones (e2e)', () => {
           'requestedAt',
           'expiresAt',
           'serverNow',
+          'attempt',
+          'visitorMessage',
         ].sort(),
       );
       expect(
