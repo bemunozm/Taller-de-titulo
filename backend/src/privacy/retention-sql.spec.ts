@@ -37,6 +37,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
     ).toEqual({
       anomalyImages: 'RETENTION_IMAGES_DAYS',
       pedestrianPassageImages: 'RETENTION_IMAGES_DAYS',
+      pedestrianPassageFaceShots: 'RETENTION_IMAGES_DAYS',
       faceIdentifications: 'RETENTION_IMAGES_DAYS',
       visits: 'RETENTION_VISITS_DAYS',
       conciergeSessions: 'RETENTION_VISITS_DAYS',
@@ -47,7 +48,9 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       householdInvitationsApproved: 'RETENTION_INVITATIONS_APPROVED_DAYS',
       notifications: 'RETENTION_NOTIFICATIONS_DAYS',
       pushDevices: null,
+      faceCameraLearnedExpired: 'FACE_CAMERA_LEARNED_TTL_DAYS',
       faceEnrollmentsPurge: null,
+      pedestrianPassageFaceShotsPurge: null,
       biometricConsentEvidence: 'RETENTION_BIOMETRIC_EVIDENCE_DAYS',
       pendingActions: 'RETENTION_PENDING_ACTIONS_DAYS',
       auditLogs: 'RETENTION_AUDIT_DAYS',
@@ -65,6 +68,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
     ).toEqual({
       anomalyImages: 'purge-images',
       pedestrianPassageImages: 'purge-images',
+      pedestrianPassageFaceShots: 'delete',
       faceIdentifications: 'delete',
       visits: 'anonymize',
       conciergeSessions: 'anonymize',
@@ -75,7 +79,9 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       householdInvitationsApproved: 'anonymize',
       notifications: 'delete',
       pushDevices: 'delete',
+      faceCameraLearnedExpired: 'anonymize',
       faceEnrollmentsPurge: 'purge-images',
+      pedestrianPassageFaceShotsPurge: 'delete',
       biometricConsentEvidence: 'anonymize',
       pendingActions: 'delete',
       auditLogs: 'delete',
@@ -95,6 +101,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
     ).toEqual([
       'pushDevices',
       'faceEnrollmentsPurge',
+      'pedestrianPassageFaceShotsPurge',
       'systemLogs',
       'authSessions',
       'authVerifications',
@@ -108,6 +115,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
     ).toEqual([
       'anomalyImages',
       'pedestrianPassageImages',
+      'pedestrianPassageFaceShots',
       'faceIdentifications',
       'visits',
       'conciergeSessions',
@@ -117,6 +125,7 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       'householdInvitationsClosed',
       'householdInvitationsApproved',
       'notifications',
+      'faceCameraLearnedExpired',
       'biometricConsentEvidence',
       'pendingActions',
       'auditLogs',
@@ -387,16 +396,50 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
   });
 
   describe('categorías con imagen en R2 (mediaKeyColumn)', () => {
-    it('solo anomalías, pasos (imágenes y filas) y los recortes biométricos dados de baja llevan la columna de la clave', () => {
+    it('solo anomalías, pasos (imágenes y filas), sus recortes de auditoría y los recortes biométricos dados de baja llevan la columna de la clave', () => {
       expect(
         SET_BASED_SWEEPS.filter((s) => s.mediaKeyColumn).map((s) => s.category),
       ).toEqual([
         'anomalyImages',
         'pedestrianPassageImages',
+        'pedestrianPassageFaceShots',
         'anomalies',
         'pedestrianPassages',
         'faceEnrollmentsPurge',
+        'pedestrianPassageFaceShotsPurge',
       ]);
+    });
+
+    it('recortes de auditoría: la FILA y el objeto vencen con RETENTION_IMAGES_DAYS, corren antes que el borrado de los pasos y borran el objeto primero', () => {
+      const shots = sweep('pedestrianPassageFaceShots');
+      expect(shots.kind).toBe('personal');
+      expect(shots.action).toBe('delete');
+      expect(shots.table).toBe('pedestrian_passage_face_shots');
+      expect(shots.mediaKeyColumn).toBe('key');
+      const batch = mediaBatchStatement(shots, 30, 500, []);
+      expect(batch.sql).toBe(
+        'SELECT "id", "key" AS "mediaKey" FROM "pedestrian_passage_face_shots" WHERE "createdAt" < now() - make_interval(days => $1::int) AND NOT ("id" = ANY($2::uuid[])) ORDER BY "createdAt" LIMIT $3',
+      );
+      const apply = mediaApplyStatement(shots, [
+        { id: 's1', mediaKey: 'k/s1.jpg' },
+      ]);
+      // Condicionado a la clave leída: si cambió entretanto, la fila no se toca.
+      expect(apply.sql).toContain(
+        'DELETE FROM "pedestrian_passage_face_shots" t USING unnest($1::uuid[], $2::text[]) AS k("rowId", "rowKey") WHERE t."id" = k."rowId" AND t."key" IS NOT DISTINCT FROM k."rowKey"',
+      );
+      const order = SET_BASED_SWEEPS.map((s) => s.category);
+      expect(order.indexOf('pedestrianPassageFaceShots')).toBeLessThan(
+        order.indexOf('pedestrianPassages'),
+      );
+    });
+
+    it('recortes marcados al revocar: barrido TÉCNICO sin plazo (corre aunque RETENTION_ENABLED sea false) sobre purgeAt, con margen de 10 minutos', () => {
+      const purge = sweep('pedestrianPassageFaceShotsPurge');
+      expect(purge.kind).toBe('technical');
+      expect(purge.period).toBeNull();
+      expect(purge.where).toContain('"purgeAt" IS NOT NULL');
+      expect(purge.where).toContain("interval '10 minutes'");
+      expect(purge.mediaKeyColumn).toBe('key');
     });
 
     it('faceEnrollmentsPurge: solo poses ya dadas de baja con su recorte, técnica y sin plazo; vacía la clave y fija purgedAt', () => {

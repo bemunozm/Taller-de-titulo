@@ -201,6 +201,10 @@ class PassageDecision:
     conf: float
     crossed_at: float         # `now` del cuadro del cruce (mismo reloj que `update`)
     passage_id: int = 0       # correlaciona los eventos de foto de este paso
+    # Identidad CANONICA de la persona (el id del primer track que la vio, heredado en cada re-enlace):
+    # estable aunque ByteTrack cambie `track_id`. El modulo de rostro guarda y toma sus recortes por ella.
+    # -1 = el motor no la conoce (reglas anteriores): se usa `track_id`.
+    person_id: int = -1
 
 
 @dataclass(frozen=True)
@@ -283,6 +287,7 @@ class _Track:
     anchor: Optional[_PassPoint] = None      # último pie confiable (bitácora peatonal)
     last_pass: float = -math.inf             # instante del último paso emitido
     pass_prev_anchor: Optional[_PassPoint] = None   # ancla previa al último paso (para `forget_passage`)
+    person_id: int = -1                      # identidad canónica (se hereda en el re-enlace)
 
 
 @dataclass
@@ -385,6 +390,13 @@ class GuardianRules:
                 return False
             self.config = replace(self.config, hits_scale=scale)
             return True
+
+    def person_ids(self, track_ids: Iterable[int]) -> Dict[int, int]:
+        """`{track_id: identidad canónica}` de los tracks dados que el motor conoce (los demás no aparecen).
+        Un re-enlace hace que el id nuevo comparta la identidad del que reemplaza: así quien guarda cosas
+        por persona (recortes de rostro) no las pierde cuando ByteTrack cambia el id."""
+        with self._lock:
+            return {tid: self._tracks[tid].person_id for tid in track_ids if tid in self._tracks}
 
     def take_passages(self) -> List[PassageDecision]:
         """Pasos emitidos por el último `update` (se vacía al leer)."""
@@ -587,7 +599,7 @@ class GuardianRules:
         cfg = self.config
         tr = self._tracks.get(tid)
         if tr is None:
-            tr = _Track(first_seen=now, last_seen=now)
+            tr = _Track(first_seen=now, last_seen=now, person_id=tid)
             self._tracks[tid] = tr
         tr.last_seen = now
         tr.hits += 1
@@ -680,7 +692,8 @@ class GuardianRules:
         tr.last_pass = now
         tr.pass_prev_anchor = prev
         decision = PassageDecision(direction=direction, track_id=tid, bbox=bbox, conf=conf,
-                                   crossed_at=now, passage_id=self._next_passage_id)
+                                   crossed_at=now, passage_id=self._next_passage_id,
+                                   person_id=tr.person_id if tr.person_id >= 0 else tid)
         self._next_passage_id += 1
         self._passages.append(decision)
         self._open_pending(decision)   # el cuadro del cruce es el primer candidato (ver update)
@@ -769,6 +782,9 @@ class LegacyRules:
 
     def set_sampling_scale(self, scale: float) -> bool:
         return False
+
+    def person_ids(self, track_ids: Iterable[int]) -> Dict[int, int]:
+        return {}
 
     def take_passages(self) -> List[PassageDecision]:
         return []

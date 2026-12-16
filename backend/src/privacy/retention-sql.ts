@@ -116,6 +116,7 @@ function cutoff(param: string): string {
 export type SetBasedCategory =
   | 'anomalyImages'
   | 'pedestrianPassageImages'
+  | 'pedestrianPassageFaceShots'
   | 'faceIdentifications'
   | 'visits'
   | 'conciergeSessions'
@@ -126,7 +127,9 @@ export type SetBasedCategory =
   | 'householdInvitationsApproved'
   | 'notifications'
   | 'pushDevices'
+  | 'faceCameraLearnedExpired'
   | 'faceEnrollmentsPurge'
+  | 'pedestrianPassageFaceShotsPurge'
   | 'biometricConsentEvidence'
   | 'pendingActions'
   | 'auditLogs'
@@ -212,6 +215,21 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     set: '"snapshotKey" = NULL, "snapshotJpegB64" = NULL, "faceKey" = NULL, "faceQuality" = NULL',
     mediaKeyColumn: 'snapshotKey',
     extraMediaKeyColumns: ['faceKey'],
+  },
+  {
+    // Recortes alineados que el worker adjunta a un paso para auditarlo
+    // (`face_shots`): el objeto de R2 y la FILA se borran con el mismo plazo que
+    // la foto del paso (sin foto no hay nada que auditar). La clave se borra en
+    // R2 ANTES de la fila; si falla, la fila se conserva y se reintenta.
+    category: 'pedestrianPassageFaceShots',
+    kind: 'personal',
+    action: 'delete',
+    period: 'RETENTION_IMAGES_DAYS',
+    table: 'pedestrian_passage_face_shots',
+    where: `"createdAt" < ${cutoff('$1')}`,
+    params: DAYS_PARAM,
+    orderBy: '"createdAt"',
+    mediaKeyColumn: 'key',
   },
   {
     // Identificación facial en sombra: el resultado se BORRA con el mismo plazo
@@ -340,6 +358,23 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     orderBy: '"deletedAt"',
   },
   {
+    // Biometría: vectores aprendidos de la cámara (`camera_confirmed`) que
+    // superaron su TTL (FACE_CAMERA_LEARNED_TTL_DAYS, 180 días por defecto) se
+    // dan de baja AUNQUE la persona siga registrada: baja lógica con el vector
+    // anulado (no se puede volver a usar) y, si tienen recorte, el barrido
+    // `faceEnrollmentsPurge` (más abajo) borra el objeto de R2 y fija
+    // `purgedAt`. Las selfies y los derivados NO se tocan.
+    category: 'faceCameraLearnedExpired',
+    kind: 'personal',
+    action: 'anonymize',
+    period: 'FACE_CAMERA_LEARNED_TTL_DAYS',
+    table: 'face_enrollments',
+    where: `"source" = 'camera_confirmed' AND "deletedAt" IS NULL AND "createdAt" < ${cutoff('$1')}`,
+    params: DAYS_PARAM,
+    orderBy: '"createdAt"',
+    set: `"embedding" = NULL, "deletedAt" = now(), "purgedAt" = CASE WHEN t."photoKey" IS NULL THEN now() ELSE NULL END`,
+  },
+  {
     // Biometría: recortes del rostro de poses YA dadas de baja (reemplazadas,
     // borradas o purgadas al revocar el consentimiento) cuyo objeto no se pudo
     // borrar en R2 en el momento. El vector ya está anulado en la base; acá se
@@ -358,6 +393,22 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     orderBy: '"deletedAt"',
     set: '"photoKey" = NULL, "purgedAt" = now()',
     mediaKeyColumn: 'photoKey',
+  },
+  {
+    // Recortes de auditoría marcados para borrar al REVOCAR a la persona de su
+    // paso (`biometric-purge`): la operación borra el objeto en el acto y este
+    // barrido reintenta los que fallaron. Limpieza TÉCNICA (corre aunque
+    // RETENTION_ENABLED sea false) y sin plazo: una revocación no puede quedar
+    // a medias. Margen de 10 minutos para no competir con la propia operación.
+    category: 'pedestrianPassageFaceShotsPurge',
+    kind: 'technical',
+    action: 'delete',
+    period: null,
+    table: 'pedestrian_passage_face_shots',
+    where: `"purgeAt" IS NOT NULL AND "purgeAt" < now() - interval '10 minutes'`,
+    params: () => [],
+    orderBy: '"purgeAt"',
+    mediaKeyColumn: 'key',
   },
   {
     // Biometría: evidencia (IP y user-agent) de un consentimiento YA REVOCADO.

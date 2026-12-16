@@ -381,6 +381,36 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'biometrics-review-proposal',
     ],
     [
+      'GET /biometrics/review/passages/:passageId/shots/:position',
+      FaceReviewController,
+      'shot',
+      'biometrics-review-shot',
+    ],
+    [
+      'GET /biometrics/review/people/:userId/camera-vectors',
+      FaceReviewController,
+      'listCameraVectors',
+      'biometrics-review-people',
+    ],
+    [
+      'DELETE /biometrics/review/people/:userId/camera-vectors',
+      FaceReviewController,
+      'retractAllCameraVectors',
+      'biometrics-review',
+    ],
+    [
+      'DELETE /biometrics/review/people/:userId/camera-vectors/:enrollmentId',
+      FaceReviewController,
+      'retractOneCameraVector',
+      'biometrics-review',
+    ],
+    [
+      'POST /biometrics/derived/regenerate',
+      BiometricsController,
+      'regenerateDerived',
+      'biometrics-derived',
+    ],
+    [
       'PUT /biometrics/review/passages/:passageId',
       FaceReviewController,
       'reviewPassage',
@@ -472,7 +502,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     VirtualAccessController,
   ];
 
-  it('exactamente estas 70 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 75 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -491,7 +521,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(70);
+    expect(limited).toHaveLength(75);
   });
 
   it.each(ROUTES)(
@@ -577,6 +607,8 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'biometrics-review-duplicates': { limit: 6, ttl: minute },
       'biometrics-review-people': { limit: 60, ttl: minute },
       'biometrics-review-proposal': { limit: 120, ttl: minute },
+      'biometrics-review-shot': { limit: 300, ttl: minute },
+      'biometrics-derived': { limit: 6, ttl: minute },
       'face-gallery-read': { limit: 30, ttl: minute },
       'feedback-send': { limit: 5, ttl: 60 * minute },
     });

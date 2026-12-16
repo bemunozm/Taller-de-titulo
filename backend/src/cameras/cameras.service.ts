@@ -1191,18 +1191,32 @@ export class CamerasService {
       'SELECT "snapshotKey", "faceKey" FROM "pedestrian_passages" WHERE "cameraId" = $1 AND ("snapshotKey" IS NOT NULL OR "faceKey" IS NOT NULL)',
       [cameraId],
     );
-    const keys = (Array.isArray(rows) ? rows : [])
-      .flatMap((row: { snapshotKey?: unknown; faceKey?: unknown }) => [
-        row.snapshotKey,
-        row.faceKey,
-      ])
-      .filter((key): key is string => typeof key === 'string');
+    // Recortes de auditoría (`face_shots`): también cascadean con el paso.
+    const shotRows: unknown = await this.cameraRepository.query(
+      'SELECT s."key" FROM "pedestrian_passage_face_shots" s JOIN "pedestrian_passages" p ON p."id" = s."passageId" WHERE p."cameraId" = $1',
+      [cameraId],
+    );
+    const keys = [
+      ...(Array.isArray(rows) ? rows : []).flatMap(
+        (row: { snapshotKey?: unknown; faceKey?: unknown }) => [
+          row.snapshotKey,
+          row.faceKey,
+        ],
+      ),
+      ...(Array.isArray(shotRows) ? shotRows : []).map(
+        (row: { key?: unknown }) => row.key,
+      ),
+    ].filter((key): key is string => typeof key === 'string');
     if (keys.length === 0) return;
     const { deleted, failed } = await this.media.deleteImages(keys);
     if (failed.length === 0) return;
     if (deleted.length > 0) {
       await this.cameraRepository.query(
         'UPDATE "pedestrian_passages" SET "snapshotKey" = CASE WHEN "snapshotKey" = ANY($2::text[]) THEN NULL ELSE "snapshotKey" END, "faceKey" = CASE WHEN "faceKey" = ANY($2::text[]) THEN NULL ELSE "faceKey" END WHERE "cameraId" = $1 AND ("snapshotKey" = ANY($2::text[]) OR "faceKey" = ANY($2::text[]))',
+        [cameraId, deleted],
+      );
+      await this.cameraRepository.query(
+        'DELETE FROM "pedestrian_passage_face_shots" s USING "pedestrian_passages" p WHERE p."id" = s."passageId" AND p."cameraId" = $1 AND s."key" = ANY($2::text[])',
         [cameraId, deleted],
       );
     }

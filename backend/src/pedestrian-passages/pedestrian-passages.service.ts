@@ -40,10 +40,18 @@ import {
   type PedestrianPassageStatsQueryDto,
 } from './dto/list-pedestrian-passages-query.dto';
 import { PedestrianPassage } from './entities/pedestrian-passage.entity';
+import { PedestrianPassageFaceShot } from './entities/pedestrian-passage-face-shot.entity';
+import {
+  sanitizeAggregation,
+  sanitizeCrops,
+  sanitizeFaceShots,
+  type DecodedFaceShot,
+} from './face-shots';
 import { MediaService, type MediaImage } from '../storage/media.service';
 import { decodeOptionalJpegBase64 } from '../storage/jpeg-image';
 import {
   pedestrianPassageFaceKey,
+  pedestrianPassageFaceShotKey,
   pedestrianPassageSnapshotKey,
 } from '../storage/object-keys';
 import { loadSnapshotPresence } from '../storage/snapshot-presence';
@@ -93,6 +101,8 @@ export class PedestrianPassagesService {
     private readonly media: MediaService,
     private readonly faceIdentifications: FaceIdentificationRecorder,
     private readonly config: ConfigService,
+    @InjectRepository(PedestrianPassageFaceShot)
+    private readonly faceShotsRepository: Repository<PedestrianPassageFaceShot>,
   ) {}
 
   /**
@@ -160,6 +170,46 @@ export class PedestrianPassagesService {
       );
     }
     const identity = storesIdentity ? (dto.identity ?? null) : null;
+
+    // Recortes de auditoría (`face_shots`): misma regla de cámara que el recorte
+    // del rostro. Dato accesorio: se limpian sin lanzar (un recorte defectuoso se
+    // descarta con un aviso acotado y el paso se guarda igual).
+    if (
+      !capturesFace &&
+      Array.isArray(dto.face_shots) &&
+      dto.face_shots.length > 0
+    ) {
+      this.logger.debug(
+        `Recortes de auditoría descartados en un paso de la cámara ${cameraId}: el módulo de rostro está apagado`,
+      );
+    }
+    const discard = (reason: string): void =>
+      this.logger.warn(
+        `Dato de auditoría descartado en un paso de la cámara ${cameraId}: ${reason}`,
+      );
+    // Minimización: los recortes biométricos solo sirven para auditar una
+    // identificación; sin identidad guardada (cámara fuera de shadow, función
+    // apagada o paso sin `identity`) se descartan en silencio.
+    const keepsShots = capturesFace && identity !== null;
+    if (
+      !keepsShots &&
+      Array.isArray(dto.face_shots) &&
+      dto.face_shots.length > 0
+    ) {
+      this.logger.debug(
+        `Recortes de auditoría descartados en un paso de la cámara ${cameraId}: el paso no guarda identificación`,
+      );
+    }
+    const faceShots = keepsShots
+      ? sanitizeFaceShots(dto.face_shots, discard)
+      : sanitizeFaceShots(undefined, discard);
+    const shots = faceShots.shots;
+    const identityAggregation = identity
+      ? sanitizeAggregation(identity.aggregation, discard)
+      : null;
+    const identityCrops = identity
+      ? sanitizeCrops(identity.crops, faceShots, discard)
+      : null;
     if (identity) {
       assertCoherentIdentity({
         userId: identity.userId ?? null,
@@ -171,6 +221,7 @@ export class PedestrianPassagesService {
         frames: identity.frames,
         threshold: identity.threshold,
         minMargin: identity.minMargin,
+        aggregation: identityAggregation,
       });
     }
 
@@ -233,6 +284,14 @@ export class PedestrianPassagesService {
         );
       });
     }
+    // Los recortes de auditoría van tras el paso (FK) y NUNCA lo estorban: si
+    // no se pueden registrar, el paso queda guardado igual.
+    await this.storeFaceShots(
+      keyOrganizationId,
+      saved.id,
+      new Date(dto.crossedAt),
+      shots,
+    );
     // La identidad va DESPUÉS del paso (FK al paso) y nunca lo estorba: el
     // recorder no lanza; si falla, el paso queda registrado igual.
     if (identity) {
@@ -251,6 +310,14 @@ export class PedestrianPassagesService {
           galleryVersion: identity.galleryVersion,
           threshold: identity.threshold,
           minMargin: identity.minMargin,
+          aggregation: identityAggregation,
+          crops: identityCrops
+            ? identityCrops.map((crop) => ({
+                top1UserId: crop.top1_user_id?.toLowerCase() ?? null,
+                top1: crop.top1 ?? null,
+                top2: crop.top2 ?? null,
+              }))
+            : null,
         },
       );
     }
@@ -258,6 +325,48 @@ export class PedestrianPassagesService {
       `Paso peatonal ${saved.direction} registrado en la cámara ${cameraId}`,
     );
     return { id: saved.id };
+  }
+
+  /**
+   * Guarda las filas de los recortes de auditoría y sube los objetos en
+   * segundo plano (misma ruta que el recorte del rostro). Nunca lanza: un
+   * fallo deja el paso sin recortes (se registra sin datos).
+   */
+  private async storeFaceShots(
+    organizationId: string,
+    passageId: string,
+    crossedAt: Date,
+    shots: readonly DecodedFaceShot[],
+  ): Promise<void> {
+    if (shots.length === 0) return;
+    const keyed = shots.map((shot) => ({
+      shot,
+      key: pedestrianPassageFaceShotKey(organizationId, crossedAt),
+    }));
+    try {
+      await this.faceShotsRepository.insert(
+        keyed.map(({ shot, key }) => ({
+          organizationId,
+          passageId,
+          position: shot.position,
+          key,
+          quality: shot.quality,
+          detScore: shot.detScore,
+          norm: shot.norm,
+          dt: shot.dt,
+        })),
+      );
+    } catch (error) {
+      this.logger.warn(
+        `No se pudieron registrar los recortes de auditoría de un paso: ${error instanceof Error ? error.name : 'error'}`,
+      );
+      return;
+    }
+    for (const { shot, key } of keyed) {
+      void this.media.storeImageInBackground(key, shot.bytes, async () => {
+        await this.faceShotsRepository.delete({ key });
+      });
+    }
   }
 
   /**

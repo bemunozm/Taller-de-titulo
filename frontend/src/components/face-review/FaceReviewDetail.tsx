@@ -16,6 +16,7 @@ import {
 import clsx from 'clsx'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { CropFrame, PhotoStage } from '@/components/face-review/FaceReviewImages'
+import { FaceReviewShots, type ShotScoresState } from '@/components/face-review/FaceReviewShots'
 import { PersonSearch } from '@/components/face-review/PersonSearch'
 import { StatusChip } from '@/components/onboarding/StatusChip'
 import { Button } from '@/components/ui/Button'
@@ -47,7 +48,7 @@ import { DETAIL, QUEUE } from '@/helpers/faceReviewViewText'
 import { friendlyErrorMessage } from '@/helpers/friendlyError'
 import { getInitials } from '@/helpers/visitsView'
 import { useAuthenticatedImage } from '@/hooks/useAuthenticatedImage'
-import { useRevealFaceProposal, useReviewFacePassage } from '@/hooks/useFaceReview'
+import { useFaceReviewProposalDetail, useRevealFaceProposal, useReviewFacePassage } from '@/hooks/useFaceReview'
 import { usePermissions } from '@/hooks/usePermissions'
 import { SHEET_BODY_ATTRIBUTE } from '@/hooks/useSheetDrag'
 import type { FaceReviewItem, FaceReviewOutcome, FaceReviewPerson, FaceReviewProposal, FaceReviewReason } from '@/types/faceReview'
@@ -225,6 +226,15 @@ export function FaceReviewDetail({ item, organizationId, canSeeImages, now, inSh
   const revealedProposal = reveal.data ?? null
   const warnReveal = hidden && !reveal.isSuccess
 
+  // Recortes del paso: calidad y momento salen del listado; a quién se parece cada uno es parte de la propuesta, así que solo
+  // se pide y se muestra cuando la propuesta ya se está viendo (nunca se lee una propuesta oculta por esta vía).
+  const hasShots = canSeeImages && item.faceShots.length > 0
+  const scoresWanted = hasShots && (!deciding || proposalOpen)
+  const shotsDetail = useFaceReviewProposalDetail(item.passageId, organizationId, scoresWanted && !hidden && revealedProposal === null)
+  const scoresSource = revealedProposal ?? shotsDetail.data ?? null
+  let scoresState: ShotScoresState = 'hidden'
+  if (scoresWanted) scoresState = scoresSource ? 'ready' : shotsDetail.isError ? 'error' : 'loading'
+
   useEffect(() => {
     if (!blocked) return undefined
     const timer = setTimeout(() => setBlocked(false), 4000)
@@ -364,6 +374,15 @@ export function FaceReviewDetail({ item, organizationId, canSeeImages, now, inSh
           </div>
         </div>
       )}
+
+      {hasShots ? (
+        <FaceReviewShots
+          passageId={item.passageId}
+          organizationId={organizationId}
+          shots={item.faceShots}
+          scores={{ state: scoresState, crops: scoresSource?.crops ?? null, aggregation: scoresSource?.aggregation ?? null, matchedId: scoresSource?.matched?.id ?? null }}
+        />
+      ) : null}
 
       <dl className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm sm:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_minmax(0,1.2fr)]">
         <div className="col-span-2 flex min-w-0 flex-col gap-0.5 sm:col-span-1">

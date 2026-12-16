@@ -225,12 +225,25 @@ def crop_with_margin(frame_bgr: np.ndarray, box: Sequence[float], margin: float
     return frame_bgr[cy1:cy2, cx1:cx2], (cx1, cy1)
 
 
-def pick_face(faces: Sequence[FaceDetection], person_box: Sequence[float]) -> Optional[FaceDetection]:
-    """The face that belongs to this person: its center must fall inside the person box (a crop
-    with margin may contain a neighbour's face). Among those, the highest detector score."""
-    x1, y1, x2, y2 = person_box
-    mine = [f for f in faces if x1 <= f.center[0] <= x2 and y1 <= f.center[1] <= y2]
-    return max(mine, key=lambda f: f.score) if mine else None
+def pick_face(faces: Sequence[FaceDetection], person_box: Sequence[float],
+              head_fraction: Optional[float] = None, min_width_ratio: Optional[float] = None,
+              max_width_ratio: Optional[float] = None) -> Optional[FaceDetection]:
+    """The face that belongs to this person.
+
+    Without `head_fraction` (legacy, used by the offline replay): its center must fall inside the person
+    box (a crop with margin may contain a neighbour's face) and, among those, the highest detector score.
+
+    With `head_fraction`: the face must also lie in the HEAD region (top `head_fraction` of the person box),
+    have a plausible width relative to the person's, and the winner is the one closest to where the head
+    should be weighted by its detector score (`lpr/face/association.py`). The live collector goes one step
+    further and assigns faces to ALL the people of a frame exclusively (`assign_faces`)."""
+    if head_fraction is None:
+        from lpr.face.association import pick_in_region
+        return pick_in_region(faces, person_box)
+    from lpr.face.association import DEFAULT_MAX_WIDTH_RATIO, DEFAULT_MIN_WIDTH_RATIO, best_face
+    return best_face(faces, person_box, head_fraction,
+                     DEFAULT_MIN_WIDTH_RATIO if min_width_ratio is None else min_width_ratio,
+                     DEFAULT_MAX_WIDTH_RATIO if max_width_ratio is None else max_width_ratio)
 
 
 def load_detector(models_dir: Optional[str] = None, detector_file: Optional[str] = None,

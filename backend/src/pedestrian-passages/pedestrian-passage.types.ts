@@ -75,3 +75,20 @@ export interface PedestrianPassageStats {
   entries: number;
   exits: number;
 }
+
+/**
+ * Recortes alineados que el worker adjunta a un paso para AUDITARLO (campo
+ * `face_shots`): como máximo 5, cada uno un JPEG de 112x112 (el recorte que ve
+ * el modelo de rostro), con la misma retención y control de cámara que
+ * `face_jpeg_b64`.
+ */
+export const MAX_FACE_SHOTS = 5;
+export const FACE_SHOT_SIZE_PX = 112;
+/** Tope de un recorte en bytes (igual que el alineado del manager: 64 KB). */
+export const FACE_SHOT_MAX_BYTES = 64 * 1024;
+/** Tope del base64 de un recorte. */
+export const MAX_FACE_SHOT_B64_LENGTH = Math.ceil(FACE_SHOT_MAX_BYTES / 3) * 4;
+/** `dt`: segundos del cuadro respecto del cruce (negativo = antes). */
+export const FACE_SHOT_DT_RANGE = { min: -600, max: 600 } as const;
+/** `norm`: norma del vector SIN normalizar (indicador de calidad del modelo). */
+export const FACE_SHOT_NORM_MAX = 1000;

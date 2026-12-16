@@ -11,6 +11,10 @@ import { BiometricsService } from './biometrics.service';
 import { BiometricConsent } from './entities/biometric-consent.entity';
 import { FaceEnrollment } from './entities/face-enrollment.entity';
 import { FaceIdentification } from './entities/face-identification.entity';
+import { FaceCameraLearningRepository } from './face-camera-learning.repository';
+import { FaceCameraLearningService } from './face-camera-learning.service';
+import { FaceDerivedRepository } from './face-derived.repository';
+import { FaceDerivedService } from './face-derived.service';
 import { FaceGalleryController } from './face-gallery.controller';
 import { FaceGalleryService } from './face-gallery.service';
 import { FaceIdentificationModule } from './face-identification.module';
@@ -51,6 +55,10 @@ import { FaceReviewService } from './face-review.service';
     BiometricsRepository,
     BiometricsService,
     FaceAnalysisLimiter,
+    FaceCameraLearningRepository,
+    FaceCameraLearningService,
+    FaceDerivedRepository,
+    FaceDerivedService,
     FaceGalleryService,
     FaceReviewRepository,
     FaceReviewService,

@@ -375,3 +375,83 @@ def test_tracks_jsonl_omits_the_candidate_of_unidentified_people_unless_asked(cl
     plain = read_jsonl(tmp_path / 'plain')[0]['match']
     assert plain['identity_id'] is None and plain['candidate_id'] is None and plain['reason'] != 'identified'
     assert read_jsonl(tmp_path / 'cand')[0]['match']['candidate_id'] == 'ana'
+
+
+# --------------------------------------------------------------------------
+# --pipeline new
+# --------------------------------------------------------------------------
+class FakeRules:
+    def __init__(self, mapping):
+        self.mapping = mapping
+
+    def person_ids(self, track_ids):
+        return {tid: self.mapping.get(tid, tid) for tid in track_ids}
+
+
+class ScriptedPipeline:
+    """One person: ByteTrack id 1 until t=10 s, then id 2 (the rules engine relinks it to person 1); the person
+    crosses the line at the first frame with t >= 15 s, the passage is `ready` 1.5 s later (photo window) and the
+    person keeps walking until the end of the clip."""
+
+    def __init__(self):
+        self.rules = FakeRules({2: 1})
+        self.crossed_at = None
+        self.decision = None
+        self.sent = False
+
+    def process(self, frame, t):
+        tid = 1 if t < 10.0 else 2
+        passages, events = [], []
+        if self.crossed_at is None and t >= 15.0:
+            self.crossed_at = t
+            self.decision = SimpleNamespace(person_id=1, track_id=tid, crossed_at=t, direction='entry', passage_id=0)
+            passages = [self.decision]
+        elif self.decision is not None and not self.sent and t >= self.crossed_at + 1.5:
+            self.sent = True
+            events = [SimpleNamespace(kind='ready', decision=self.decision)]
+        return SimpleNamespace(ran_inference=True, inference_ms=1.0, passages=passages, passage_events=events,
+                               person_tracks=[(tid, (40.0, 20.0, 280.0, 230.0), 0.8)])
+
+
+def test_new_pipeline_writes_one_line_per_passage_with_crops_around_the_crossing(clip, tmp_path):
+    ana = np.eye(512, dtype=np.float32)[0]
+    matcher = FaceMatcher(FaceGallery.from_mapping({'ana': ana[None]}), threshold=0.35, min_margin=0.05)
+    replay = fr.FaceReplay(FakeFaceDetector(), ConstEmbedder(ana), tmp_path / 'out', matcher=matcher,
+                           pipeline=fr.PIPELINE_NEW)
+    pipeline = ScriptedPipeline()
+    replay.run_clip(clip, clip.stem, pipeline, fps=2.0)
+    replay.close()
+    lines = read_jsonl(tmp_path / 'out')
+    assert len(lines) == 1                                   # the same person after crossing is not reported again
+    line = lines[0]
+    assert line['pipeline'] == 'new' and line['track_id'] == 1 and line['t_first'] == 0.0   # survived the id change
+    assert line['passage']['crossed_at'] == round(pipeline.crossed_at, 2) and line['passage']['raw_track_id'] == 2
+    assert line['passage']['fallback'] is True             # the rest of the track tops up the norm candidates...
+    assert 1 <= len(line['chosen']) <= fr.NewPipelineConfig().shots
+    assert all(c['in_window'] and abs(c['dt']) <= fr.NewPipelineConfig().window_s for c in line['chosen'])   # ...after the window
+    assert any(c['dt'] > 0 for c in line['chosen'])           # crops of the photo window after the crossing count
+    assert line['match']['identity_id'] == 'ana'
+    assert replay.match_log[0]['aggregation'] == 'topk'
+
+
+def test_new_pipeline_reports_people_who_never_cross_once(clip, tmp_path):
+    replay = fr.FaceReplay(FakeFaceDetector(), ConstEmbedder(np.eye(512)[0]), tmp_path / 'out',
+                           pipeline=fr.PIPELINE_NEW)
+    replay.run_clip(clip, clip.stem, make_pipeline(FakePersonModel()), fps=2.0)
+    replay.close()
+    lines = read_jsonl(tmp_path / 'out')
+    assert len(lines) == 1 and lines[0]['passage'] is None and lines[0]['chosen']
+
+
+def test_canonical_people_merges_relinked_ids_and_keeps_the_largest():
+    rules = FakeRules({7: 3})
+    people = fr.canonical_people(rules, [(3, (0, 0, 10, 10), 0.9), (7, (0, 0, 20, 20), 0.9), (5, (0, 0, 5, 5), 0.9)],
+                                 limit=4)
+    assert people == [(3, (0.0, 0.0, 20.0, 20.0)), (5, (0.0, 0.0, 5.0, 5.0))]
+    assert fr.canonical_people(rules, [(1, (0, 0, 9, 9), 0.9), (2, (0, 0, 3, 3), 0.9)], limit=1)[0][0] == 1
+
+
+def test_decide_has_no_majority_rule_for_topk():
+    match = {**m('c#1', 'ana', 0.5, 0.2, votes=1, frames=3), 'aggregation': 'topk'}
+    assert fr.decide(match, 0.35, 0.05) == 'ana'
+    assert fr.decide({**match, 'aggregation': 'vote'}, 0.35, 0.05) is None

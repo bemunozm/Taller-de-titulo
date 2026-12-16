@@ -11,14 +11,22 @@ should be re-checked against the exported ONNX if results look off.
 
 If the exported graph has two outputs (feature, norm) the first one is the embedding. A graph with
 a fixed batch size is run in chunks of that size.
+
+FEATURE NORM (`embed_with_norm`). In AdaFace the norm of the raw (unnormalised) feature is a quality /
+recognisability indicator: occluded, blurred or tiny faces come out with a low norm (the model was trained to
+use it that way, see the paper's norm-adaptive margin). It is read from the second output when the graph has
+one, otherwise as the L2 norm of the first output BEFORE normalising. A graph whose first output is already
+unit-length carries no norm: when every row has norm 1 +- 1e-3 the norms are reported as None (not
+informative) instead of a column of 1.0 that would look like a measurement.
 """
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 EMBEDDING_DIM = 512
 INPUT_SIZE = 112
 COLOR_ORDERS = ('bgr', 'rgb')
+UNIT_NORM_TOLERANCE = 1e-3
 
 
 def l2_normalize(vectors: np.ndarray, eps: float = 1e-12) -> np.ndarray:
@@ -51,16 +59,33 @@ class AdaFaceEmbedder:
 
     def embed(self, aligned_faces: Sequence[np.ndarray]) -> np.ndarray:
         """(N, 512) float32, each row L2-normalized. An empty input gives a (0, 512) array."""
+        return self.embed_with_norm(aligned_faces)[0]
+
+    def embed_with_norm(self, aligned_faces: Sequence[np.ndarray]) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """`(vectors (N, 512) L2-normalised, norms (N,) float32 or None)`: the norm of the raw feature (see the
+        module docstring); None when the model does not expose an informative one."""
         if len(aligned_faces) == 0:
-            return np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
+            return np.zeros((0, EMBEDDING_DIM), dtype=np.float32), np.zeros((0,), dtype=np.float32)
         blobs = [preprocess(face, self.color_order) for face in aligned_faces]
         step = self._max_batch or len(blobs)
         rows: List[np.ndarray] = []
+        norms: List[np.ndarray] = []
+        explicit = True
         for i in range(0, len(blobs), step):
             batch = np.stack(blobs[i:i + step])
             outputs = self._session.run(None, {self._input_name: batch})
-            rows.append(np.asarray(outputs[0], dtype=np.float32).reshape(len(batch), -1))
-        return l2_normalize(np.concatenate(rows))
+            feature = np.asarray(outputs[0], dtype=np.float32).reshape(len(batch), -1)
+            rows.append(feature)
+            if len(outputs) > 1:
+                norms.append(np.asarray(outputs[1], dtype=np.float32).reshape(len(batch)))
+            else:
+                explicit = False
+                norms.append(np.linalg.norm(feature, axis=1))
+        features = np.concatenate(rows)
+        raw_norms = np.concatenate(norms).astype(np.float32)
+        informative = bool(np.all(np.isfinite(raw_norms))) and (
+            explicit or bool(np.any(np.abs(raw_norms - 1.0) > UNIT_NORM_TOLERANCE)))
+        return l2_normalize(features), (raw_norms if informative else None)
 
 
 def load_embedder(models_dir: Optional[str] = None, embedder_file: Optional[str] = None,

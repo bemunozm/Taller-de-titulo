@@ -11,6 +11,22 @@ A person is identified only if ALL of these hold (each over the frames given):
 Otherwise `identity_id` is None and `reason` says which condition failed (`candidate_id`, `score`
 and `margin` still describe the best candidate, to help calibration).
 
+Three aggregations (`aggregation=`):
+  * `topk` (the production default via `LPR_FACE_AGGREGATION`; `match()` itself defaults to `vote` for
+    backward compatibility): each gallery person's similarity is the MEAN, over the K best frames by quality
+    (`weights`; K = `topk`, 3; fewer frames = those there are, one frame = that frame), of the frame's
+    similarity to that person (best vector of the person). Winner = best mean; score = its mean; margin =
+    winner - best other person's mean; `votes` = how many of those K frames have the winner as own top-1.
+    One bad crop among the K cannot drag the result and weak extra frames do not dilute it; there is NO
+    majority rule (`no_majority` only exists for `vote`).
+  * `vote` (the strict-majority rule above; the `match()` default): every frame votes on its own and one bad frame subtracts from the
+    means in (b) and (c).
+  * `mean`: the vectors of the frames are averaged (optionally weighted by quality), the mean is
+    re-normalised and compared once against the gallery (best vector of each identity). A bad crop is
+    diluted instead of subtracting, and there is no majority rule; (b) and (c) apply to that single
+    comparison. `votes` then counts the frames whose own top-1 agrees with the winner (informative only).
+`per_crop` gives the per-frame top-1 / top-2 (what the audit trail stores) for either aggregation.
+
 DEFAULTS ARE CONSERVATIVE AND NOT CALIBRATED: `DEFAULT_THRESHOLD` / `DEFAULT_MIN_MARGIN` are
 starting points for AdaFace-R100 cosine on low-resolution surveillance faces. They must be tuned
 with genuine/impostor pairs measured on the real camera before any decision depends on them.
@@ -26,6 +42,12 @@ import numpy as np
 DEFAULT_THRESHOLD = 0.45
 DEFAULT_MIN_MARGIN = 0.08
 NO_COMPETITOR_SIMILARITY = 0.0
+
+AGGREGATION_VOTE = 'vote'
+AGGREGATION_MEAN = 'mean'
+AGGREGATION_TOPK = 'topk'
+AGGREGATIONS = (AGGREGATION_VOTE, AGGREGATION_MEAN, AGGREGATION_TOPK)
+DEFAULT_TOPK = 3
 
 REASON_IDENTIFIED = 'identified'
 REASON_EMPTY_GALLERY = 'empty_gallery'
@@ -44,6 +66,14 @@ class MatchResult:
     frames: int
     candidate_id: Optional[str] = None
     reason: str = REASON_NO_FRAMES
+
+
+@dataclass(frozen=True)
+class CropMatch:
+    """What ONE aligned crop says on its own: its nearest identity and the best OTHER identity's similarity."""
+    top1_id: Optional[str]
+    top1: float
+    top2: float
 
 
 def _normalize(vectors: np.ndarray) -> np.ndarray:
@@ -98,14 +128,91 @@ class FaceMatcher:
         self.threshold = float(threshold)
         self.min_margin = float(min_margin)
 
-    def match(self, vectors: Sequence[Sequence[float]]) -> MatchResult:
-        """Decide for ONE person from the vectors of its best frames."""
+    def per_crop(self, vectors: Sequence[Sequence[float]]) -> List[CropMatch]:
+        """Per-frame top-1 identity and similarity plus the best other identity's similarity (0.0 without a
+        competitor). Empty for no frames or an empty gallery."""
+        queries = np.asarray(vectors, dtype=np.float32)
+        if queries.size == 0 or len(self.gallery) == 0:
+            return []
+        ids = self.gallery.identities
+        sims = self.gallery.similarities(queries)
+        out: List[CropMatch] = []
+        for row in sims:
+            order = np.argsort(-row)
+            top2 = float(row[order[1]]) if len(order) > 1 else NO_COMPETITOR_SIMILARITY
+            out.append(CropMatch(ids[int(order[0])], float(row[order[0]]), top2))
+        return out
+
+    def match(self, vectors: Sequence[Sequence[float]], weights: Optional[Sequence[float]] = None,
+              aggregation: str = AGGREGATION_VOTE, topk: int = DEFAULT_TOPK) -> MatchResult:
+        """Decide for ONE person from the vectors of its best frames. `weights` (one per frame, e.g. the crop
+        quality) matter for `mean` (weights) and `topk` (which K frames); `topk` = K for `topk`."""
+        if aggregation not in AGGREGATIONS:
+            raise ValueError(f'aggregation must be one of {AGGREGATIONS}, got {aggregation!r}')
         queries = np.asarray(vectors, dtype=np.float32)
         frames = 0 if queries.size == 0 else int(np.atleast_2d(queries).shape[0])
         if frames == 0:
             return MatchResult(None, 0.0, 0.0, 0, 0, None, REASON_NO_FRAMES)
         if len(self.gallery) == 0:
             return MatchResult(None, 0.0, 0.0, 0, frames, None, REASON_EMPTY_GALLERY)
+        if aggregation == AGGREGATION_TOPK:
+            return self._match_topk(queries, weights, topk)
+        if aggregation == AGGREGATION_MEAN:
+            return self._match_mean(queries, weights)
+        return self._match_vote(queries)
+
+    def _match_topk(self, queries: np.ndarray, weights: Optional[Sequence[float]], topk: int) -> MatchResult:
+        ids = self.gallery.identities
+        queries = np.atleast_2d(queries)
+        frames = queries.shape[0]
+        if weights is None or len(weights) != frames:
+            order = list(range(frames))                  # no quality given: the order of arrival
+        else:
+            w = np.nan_to_num(np.asarray(weights, dtype=np.float64), nan=-1.0)
+            order = sorted(range(frames), key=lambda i: (-w[i], i))
+        chosen = order[: max(1, int(topk))]
+        sims = self.gallery.similarities(queries[chosen])            # (K, identities)
+        means = sims.mean(axis=0)
+        peaks = sims.max(axis=0)
+        winner = max(range(len(ids)), key=lambda i: (float(means[i]), float(peaks[i])))
+        others = float(np.delete(means, winner).max()) if len(ids) > 1 else NO_COMPETITOR_SIMILARITY
+        score = float(means[winner])
+        result = dict(score=score, margin=score - others, votes=int((sims.argmax(axis=1) == winner).sum()),
+                      frames=frames, candidate_id=ids[winner])
+        if score < self.threshold:
+            return MatchResult(None, reason=REASON_LOW_SCORE, **result)
+        if result['margin'] < self.min_margin:
+            return MatchResult(None, reason=REASON_LOW_MARGIN, **result)
+        return MatchResult(ids[winner], reason=REASON_IDENTIFIED, **result)
+
+    def _match_mean(self, queries: np.ndarray, weights: Optional[Sequence[float]]) -> MatchResult:
+        ids = self.gallery.identities
+        units = _normalize(queries)
+        frames = units.shape[0]
+        if weights is None or len(weights) != frames:
+            w = np.ones(frames, dtype=np.float64)
+        else:
+            w = np.clip(np.nan_to_num(np.asarray(weights, dtype=np.float64), nan=0.0), 1e-6, None)
+        mean = (units.astype(np.float64) * w[:, None]).sum(axis=0) / w.sum()
+        norm = float(np.linalg.norm(mean))
+        if norm < 1e-6:                      # the frames cancel each other out: nothing to compare
+            return MatchResult(None, 0.0, 0.0, 0, frames, None, REASON_LOW_SCORE)
+        sims = self.gallery.similarities((mean / norm).astype(np.float32)[None, :])[0]
+        winner = int(sims.argmax())
+        others = float(np.delete(sims, winner).max()) if sims.shape[0] > 1 else NO_COMPETITOR_SIMILARITY
+        score = float(sims[winner])
+        margin = score - others
+        own = self.gallery.similarities(units).argmax(axis=1)
+        result = dict(score=score, margin=margin, votes=int((own == winner).sum()), frames=frames,
+                      candidate_id=ids[winner])
+        if score < self.threshold:
+            return MatchResult(None, reason=REASON_LOW_SCORE, **result)
+        if margin < self.min_margin:
+            return MatchResult(None, reason=REASON_LOW_MARGIN, **result)
+        return MatchResult(ids[winner], reason=REASON_IDENTIFIED, **result)
+
+    def _match_vote(self, queries: np.ndarray) -> MatchResult:
+        frames = int(np.atleast_2d(queries).shape[0])
         ids = self.gallery.identities
         sims = self.gallery.similarities(queries)                      # (frames, identities)
         top1 = sims.argmax(axis=1)

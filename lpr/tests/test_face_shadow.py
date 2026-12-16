@@ -42,7 +42,10 @@ from lpr.processor.face_identity import ShadowIdentifier
 
 ANA, BETO = '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'
 IDENTITY_KEYS = {'userId', 'candidateUserId', 'score', 'margin', 'votes', 'frames', 'reason', 'model',
-                 'galleryVersion', 'threshold', 'minMargin'}
+                 'galleryVersion', 'threshold', 'minMargin', 'aggregation', 'crops'}   # + audit detail (optional keys)
+# With a collector double that returns no `items` (no per-crop metadata) the worker has no `face_shots` and so
+# drops `identity.crops` (it must never travel misaligned); the real collector flow is covered in test_face_accuracy.
+WORKER_IDENTITY_KEYS = IDENTITY_KEYS - {'crops'}
 GALLERY = (person_entry(ANA, unit_vector(0)), person_entry(BETO, unit_vector(1)))
 
 
@@ -90,6 +93,7 @@ def test_take_still_returns_only_the_best_shot():
 # ShadowIdentifier (sin worker)
 # ---------------------------------------------------------------------------
 def make_identifier(embedder=None, people=GALLERY, version='v7', gallery=True, models_fail=False, budget=2.0, **kw):
+    kw.setdefault('aggregation', 'vote')          # these tests cover the strict-majority rule (topk is the new default)
     service = GalleryService(fetch=FakeGalleryBackend(gallery_body(version, *people)), use_thread=False,
                              warm_up=lambda: None, model=MODEL_ID, refetch_seconds=60.0, max_age_seconds=900.0)
     service.set_wanted('cam', True, 'http://backend.test/api/v1')
@@ -285,7 +289,7 @@ class ShotsCollector(StubCollector):
         super().__init__(best)
         self.crops, self.taken_shots, self.detecting = list(crops), [], detecting
 
-    def take_shots(self, track_id):
+    def take_shots(self, track_id, crossed_at=None, limit=None):
         self.taken_shots.append(track_id)
         return FaceShots(best=self.shot, aligned=[c.copy() for c in self.crops], detecting=self.detecting)
 
@@ -294,6 +298,7 @@ def shadow_passage(gw, monkeypatch, *, people=GALLERY, embedder=None, crops=(0, 
                    load_gallery=True, models_fail=False, camera_mode='shadow', global_mode='shadow',
                    statuses=(201,), detecting=True):
     monkeypatch.setattr(gw.settings, 'LPR_FACE_MODE', global_mode)
+    monkeypatch.setattr(gw.settings, 'LPR_FACE_AGGREGATION', 'vote')
     monkeypatch.setattr(gw.settings, 'LPR_FACE_MATCH_BUDGET_SECONDS', budget)
     service = GalleryService(fetch=FakeGalleryBackend(gallery_body('v7', *people)), use_thread=False,
                              warm_up=lambda: None, model=MODEL_ID, refetch_seconds=60.0, max_age_seconds=900.0)
@@ -319,7 +324,7 @@ def test_the_passage_carries_the_identity_in_shadow(gw, monkeypatch):
     try:
         drive(worker, ramp(300, 700, 21))
         body = post.calls[0]['json']
-        assert set(body['identity']) == IDENTITY_KEYS
+        assert set(body['identity']) == WORKER_IDENTITY_KEYS
         identity = body['identity']
         assert identity['userId'] == ANA and identity['reason'] == 'identified' and identity['galleryVersion'] == 'v7'
         assert identity['model'] == MODEL_ID and identity['frames'] == 3 and identity['votes'] == 3
@@ -336,7 +341,7 @@ def test_identity_reaches_the_backend_with_exactly_the_contract_keys(gw, monkeyp
     try:
         drive(worker, ramp(300, 700, 21))
         assert 'identity' in client.PASSAGE_DTO_KEYS
-        assert set(post.calls[0]['json']['identity']) == IDENTITY_KEYS
+        assert set(post.calls[0]['json']['identity']) == WORKER_IDENTITY_KEYS
         assert set(post.calls[0]['json']) <= set(client.PASSAGE_DTO_KEYS)
     finally:
         worker._release_shadow()
@@ -476,7 +481,8 @@ def test_bestshot_level_never_compares(gw, monkeypatch):
     drive(worker, ramp(300, 700, 21))
     body = post.calls[0]['json']
     assert 'identity' not in body and body['face_jpeg_b64'] == SHOT.b64()
-    assert worker._face_collector.taken == [1] and worker._face_collector.taken_shots == []
+    # bestshot also reads the shots (the audit `face_shots`), but never compares them
+    assert worker._face_collector.taken_shots == [1] and worker._face_collector.taken == []
     assert service.owners == 0                                      # bestshot no pide la galeria
 
 
@@ -666,7 +672,9 @@ def test_unidentified_payloads_carry_no_person_identifier_at_all(gw, monkeypatch
             identity = post.calls[0]['json']['identity']
             assert identity['reason'] == reason
             assert identity['userId'] is None and identity['candidateUserId'] is None
-            assert ANA not in str(post.calls[0]['json']) and BETO not in str(post.calls[0]['json'])
+            body = dict(post.calls[0]['json'])
+            body['identity'] = {k: v for k, v in identity.items() if k != 'crops'}   # `crops` = audit detail (below)
+            assert ANA not in str(body) and BETO not in str(body)
             assert isinstance(identity['score'], float) and isinstance(identity['margin'], float)
             assert identity['frames'] == len(crops) and identity['votes'] >= 0
         finally:

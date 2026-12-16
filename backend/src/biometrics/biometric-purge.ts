@@ -172,6 +172,16 @@ export async function revokeAndPurgeBiometrics(
  * ningún resultado asociado a ella) y, con `reason = erasure`, deja en NULL
  * `reviewedById` donde la persona fue quien revisó. Mismo alcance que la
  * revocación (`organizationId` o todos). Idempotente.
+ *
+ * Además (precisión facial):
+ *  - Los recortes de auditoría (`pedestrian_passage_face_shots`) de esos pasos
+ *    (los de la persona identificada o confirmada Y los de cualquier paso cuyo
+ *    `crops` la cite como `top1UserId`, aunque la fila sobreviva) se MARCAN con `purgeAt`: el objeto de R2 y la fila se borran al
+ *    confirmar la transacción (`releasePurgedPhotos`) o, si falla, por el
+ *    barrido técnico `pedestrianPassageFaceShotsPurge`.
+ *  - En las filas que SOBREVIVEN (otras personas), cada recorte de `crops`
+ *    cuya "más parecida" era esta persona queda con `top1UserId` en null: no
+ *    puede quedar rastro de a quién se parecía alguien.
  */
 export async function purgeFaceIdentifications(
   execute: SqlExecutor,
@@ -180,11 +190,41 @@ export async function purgeFaceIdentifications(
   reason: RevokeReason,
 ): Promise<void> {
   const ids = [...userIds];
+  // Primero los recortes (después de borrar la fila ya no se sabría de quién eran).
+  await execute(
+    `UPDATE "pedestrian_passage_face_shots" s SET "purgeAt" = COALESCE(s."purgeAt", now())
+      WHERE s."passageId" IN (
+        SELECT f."passageId" FROM "face_identifications" f
+         WHERE (f."matchedUserId" = ANY($1::uuid[]) OR f."confirmedUserId" = ANY($1::uuid[])
+                OR CASE WHEN jsonb_typeof(f."crops") = 'array' THEN EXISTS (
+                      SELECT 1 FROM jsonb_array_elements(f."crops") ce
+                       WHERE lower(ce->>'top1UserId') = ANY($3::text[])
+                    ) ELSE false END)
+           AND ($2::uuid IS NULL OR f."organizationId" = $2::uuid)
+      )`,
+    [ids, organizationId, ids.map((id) => id.toLowerCase())],
+  );
   await execute(
     `DELETE FROM "face_identifications"
       WHERE ("matchedUserId" = ANY($1::uuid[]) OR "confirmedUserId" = ANY($1::uuid[]))
         AND ($2::uuid IS NULL OR "organizationId" = $2::uuid)`,
     [ids, organizationId],
+  );
+  await execute(
+    `UPDATE "face_identifications" f SET "crops" = (
+         SELECT COALESCE(jsonb_agg(
+                  CASE WHEN lower(c.elem->>'top1UserId') = ANY($1::text[])
+                       THEN jsonb_set(c.elem, '{top1UserId}', 'null'::jsonb)
+                       ELSE c.elem END
+                  ORDER BY c.ord), '[]'::jsonb)
+           FROM jsonb_array_elements(f."crops") WITH ORDINALITY AS c(elem, ord)
+       )
+      WHERE ($2::uuid IS NULL OR f."organizationId" = $2::uuid)
+        AND CASE WHEN jsonb_typeof(f."crops") = 'array' THEN EXISTS (
+          SELECT 1 FROM jsonb_array_elements(f."crops") e
+           WHERE lower(e->>'top1UserId') = ANY($1::text[])
+        ) ELSE false END`,
+    [ids.map((id) => id.toLowerCase()), organizationId],
   );
   if (reason === 'erasure') {
     await execute(
@@ -308,5 +348,58 @@ export async function releasePurgedPhotos(
     }
   }
   await sweepOrphanFaceObjects(deleter, execute, userIds);
+  await releasePurgedShots(deleter, execute);
   return pending;
+}
+
+/** Recortes de auditoría marcados para borrar por revocar a la persona de su paso. */
+const SHOT_PURGE_BATCH = 500;
+
+/**
+ * Borra de R2 los recortes de auditoría marcados con `purgeAt` (revocación de
+ * la persona identificada o confirmada en el paso) y, SOLO de los que se
+ * pudieron borrar, elimina la fila (condicionado a la clave leída). Los que
+ * fallan conservan fila y clave: el barrido técnico
+ * `pedestrianPassageFaceShotsPurge` los reintenta. Nunca lanza.
+ */
+export async function releasePurgedShots(
+  deleter: PhotoDeleter,
+  execute: SqlExecutor,
+): Promise<void> {
+  try {
+    const rows = rowsOf(
+      await execute(
+        `SELECT "id", "key" FROM "pedestrian_passage_face_shots"
+          WHERE "purgeAt" IS NOT NULL ORDER BY "purgeAt" LIMIT $1`,
+        [SHOT_PURGE_BATCH],
+      ),
+    );
+    const shots = rows.flatMap((row) => {
+      const key = stringOrNull(row.key);
+      return key ? [{ id: requiredString(row.id, 'id'), key }] : [];
+    });
+    if (shots.length === 0) {
+      return;
+    }
+    const { failed } = await deleter.deleteImages(shots.map((s) => s.key));
+    const failedKeys = new Set(failed);
+    const done = shots.filter((shot) => !failedKeys.has(shot.key));
+    if (done.length > 0) {
+      await execute(
+        `DELETE FROM "pedestrian_passage_face_shots" t
+          USING unnest($1::uuid[], $2::text[]) AS k("rowId", "rowKey")
+          WHERE t."id" = k."rowId" AND t."key" = k."rowKey"`,
+        [done.map((s) => s.id), done.map((s) => s.key)],
+      );
+    }
+    if (failed.length > 0) {
+      logger.warn(
+        `${failed.length} recortes de auditoría no se pudieron borrar de R2 (los reintenta la retención)`,
+      );
+    }
+  } catch (error) {
+    logger.warn(
+      `No se pudieron liberar los recortes de auditoría: ${error instanceof Error ? error.name : 'error desconocido'}`,
+    );
+  }
 }

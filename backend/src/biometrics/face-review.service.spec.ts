@@ -11,6 +11,8 @@ import {
   REVIEW_NEEDS_IMAGES_MESSAGE,
   REASON_NEEDS_REVIEWED_MESSAGE,
 } from './face-review.service';
+import type { MediaService } from '../storage/media.service';
+import type { FaceCameraLearningService } from './face-camera-learning.service';
 import type { FaceReviewRepository, ReviewRow } from './face-review.repository';
 
 const ORG_A = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
@@ -39,6 +41,7 @@ const row: ReviewRow = {
   crossedAt: new Date('2026-12-10T12:00:00Z'),
   hasFace: true,
   hasSnapshot: false,
+  shots: [],
   matched: { id: PERSON, name: 'Ana' },
   score: 0.6,
   margin: 0.2,
@@ -63,6 +66,12 @@ const hiddenRow: ReviewRow = { ...row, proposalSeenAt: null };
 describe('FaceReviewService', () => {
   let repo: Record<keyof FaceReviewRepository, jest.Mock>;
   let service: FaceReviewService;
+  const media = { readImage: jest.fn() };
+  const learning = {
+    onReviewSaved: jest.fn(),
+    listCameraVectors: jest.fn(),
+    retractCameraVectors: jest.fn(),
+  };
 
   beforeEach(() => {
     repo = {
@@ -93,11 +102,18 @@ describe('FaceReviewService', () => {
         votes: 5,
         frames: 7,
         reason: 'identified',
+        aggregation: null,
+        crops: null,
         proposalSeenAt: new Date('2026-12-10T12:05:00Z'),
       }),
       searchConfirmablePeople: jest.fn().mockResolvedValue([]),
+      findShotKey: jest.fn().mockResolvedValue(null),
     };
-    service = new FaceReviewService(repo as unknown as FaceReviewRepository);
+    service = new FaceReviewService(
+      repo as unknown as FaceReviewRepository,
+      media as unknown as MediaService,
+      learning as unknown as FaceCameraLearningService,
+    );
   });
 
   describe('alcance por condominio', () => {
@@ -199,6 +215,7 @@ describe('FaceReviewService', () => {
         crossedAt: '2026-12-10T12:00:00.000Z',
         hasFace: true,
         hasSnapshot: false,
+        faceShots: [],
         identification: {
           matched: { id: PERSON, name: 'Ana' },
           score: 0.6,
@@ -586,6 +603,8 @@ describe('FaceReviewService', () => {
         votes: 5,
         frames: 7,
         reason: 'identified',
+        aggregation: null,
+        crops: null,
         proposalSeenAt: '2026-12-10T12:05:00.000Z',
       });
     });
@@ -758,6 +777,258 @@ describe('FaceReviewService', () => {
       const result = await service.duplicates(admin(), {});
 
       expect(result.minSimilarity).toBe(0.55);
+    });
+  });
+
+  describe('recortes de auditoría y aprendizaje desde confirmaciones', () => {
+    beforeEach(() => {
+      media.readImage.mockReset();
+      learning.onReviewSaved.mockReset();
+    });
+
+    it('el listado trae los metadatos de los recortes (sin imagen, sin clave y SIN puntajes contra la galería)', async () => {
+      repo.listReviewRows.mockResolvedValue({
+        rows: [
+          {
+            ...row,
+            shots: [
+              {
+                position: 0,
+                quality: 0.8,
+                detScore: 0.9,
+                norm: 21.5,
+                dt: -0.4,
+              },
+            ],
+          },
+        ],
+        total: 1,
+      });
+
+      const page = await service.listPassages(admin(), {});
+
+      expect(page.items[0].faceShots).toEqual([
+        { position: 0, quality: 0.8, detScore: 0.9, norm: 21.5, dt: -0.4 },
+      ]);
+      expect(JSON.stringify(page)).not.toMatch(/key|crops|top1/i);
+    });
+
+    it('la propuesta trae agregación y puntajes por recorte (solo ahí: el listado los oculta a ciegas)', async () => {
+      repo.readProposal.mockResolvedValue({
+        passageId: PASSAGE,
+        aggregation: 'vote',
+        crops: [
+          {
+            position: 0,
+            top1User: { id: PERSON, name: 'Ana' },
+            top1: 0.18,
+            top2: 0.1,
+          },
+        ],
+        matched: null,
+        score: 0.18,
+        margin: 0.08,
+        votes: 0,
+        frames: 3,
+        reason: 'low_score',
+        proposalSeenAt: new Date('2026-12-10T12:05:00Z'),
+      });
+
+      const result = await service.proposal(admin(), PASSAGE);
+
+      expect(result.proposal.aggregation).toBe('vote');
+      expect(result.proposal.crops).toEqual([
+        {
+          position: 0,
+          top1User: { id: PERSON, name: 'Ana' },
+          top1: 0.18,
+          top2: 0.1,
+        },
+      ]);
+    });
+
+    describe('shotImage', () => {
+      it('exige poder ver las fotos del paso (403 sin detections.read o condominium.view-all) y no consulta nada', async () => {
+        const reviewerOnly = admin({
+          permissionNames: new Set(['biometrics.review']),
+        });
+
+        await expect(
+          service.shotImage(reviewerOnly, PASSAGE, 0),
+        ).rejects.toThrow(REVIEW_NEEDS_IMAGES_MESSAGE);
+        expect(repo.findShotKey).not.toHaveBeenCalled();
+        expect(media.readImage).not.toHaveBeenCalled();
+      });
+
+      it('lee la clave ACOTADA al condominio de la sesión (el organizationId del cliente se ignora) y sirve los bytes', async () => {
+        const image = {
+          stream: null,
+          contentType: 'image/jpeg',
+          contentLength: 3,
+        };
+        repo.findShotKey.mockResolvedValue(
+          'org/x/pedestrian-passages/k-shot.jpg',
+        );
+        media.readImage.mockResolvedValue(image);
+
+        const result = await service.shotImage(admin(), PASSAGE, 2, ORG_B);
+
+        expect(repo.findShotKey).toHaveBeenCalledWith(ORG_A, PASSAGE, 2);
+        expect(media.readImage).toHaveBeenCalledWith(
+          'org/x/pedestrian-passages/k-shot.jpg',
+        );
+        expect(result).toEqual({ organizationId: ORG_A, image });
+      });
+
+      it('sin recorte (no existe, venció, ajeno o sin identificación) la imagen es null y no se toca R2', async () => {
+        repo.findShotKey.mockResolvedValue(null);
+
+        const result = await service.shotImage(admin(), PASSAGE, 0);
+
+        expect(result.image).toBeNull();
+        expect(media.readImage).not.toHaveBeenCalled();
+      });
+
+      it('el super-administrador debe indicar organizationId (400)', async () => {
+        await expect(
+          service.shotImage(
+            admin({ organizationId: null, isSuperAdmin: true }),
+            PASSAGE,
+            0,
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      });
+    });
+
+    describe('disparo del aprendizaje', () => {
+      it('al CONFIRMAR avisa al aprendizaje (después de guardar), con lo anterior y lo nuevo', async () => {
+        repo.saveReview.mockResolvedValue({
+          previous: { reviewOutcome: 'unknown', confirmedUserId: null },
+          changed: true,
+        });
+
+        await service.reviewPassage(admin(), PASSAGE, {
+          outcome: 'confirmed',
+          userId: PERSON,
+        });
+
+        expect(learning.onReviewSaved).toHaveBeenCalledWith({
+          organizationId: ORG_A,
+          passageId: PASSAGE,
+          reviewerId: 'admin-1',
+          previous: { outcome: 'unknown', confirmedUserId: null },
+          outcome: 'confirmed',
+          confirmedUserId: PERSON,
+        });
+        expect(repo.saveReview.mock.invocationCallOrder[0]).toBeLessThan(
+          learning.onReviewSaved.mock.invocationCallOrder[0],
+        );
+      });
+
+      it('corregir una confirmación a "no es nadie" también avisa (para retirar lo aprendido)', async () => {
+        repo.saveReview.mockResolvedValue({
+          previous: { reviewOutcome: 'confirmed', confirmedUserId: PERSON },
+          changed: true,
+        });
+
+        await service.reviewPassage(admin(), PASSAGE, { outcome: 'unknown' });
+
+        expect(learning.onReviewSaved).toHaveBeenCalledWith(
+          expect.objectContaining({
+            outcome: 'unknown',
+            confirmedUserId: null,
+            previous: { outcome: 'confirmed', confirmedUserId: PERSON },
+          }),
+        );
+      });
+
+      it('repetir la misma confirmación (changed false) vuelve a avisar: reintenta un aprendizaje pendiente', async () => {
+        repo.saveReview.mockResolvedValue({
+          previous: { reviewOutcome: 'confirmed', confirmedUserId: PERSON },
+          changed: false,
+        });
+
+        await service.reviewPassage(admin(), PASSAGE, {
+          outcome: 'confirmed',
+          userId: PERSON,
+        });
+
+        expect(learning.onReviewSaved).toHaveBeenCalledTimes(1);
+      });
+
+      it('una decisión sin cambios que no es confirmación no avisa', async () => {
+        repo.saveReview.mockResolvedValue({
+          previous: { reviewOutcome: 'unknown', confirmedUserId: null },
+          changed: false,
+        });
+
+        await service.reviewPassage(admin(), PASSAGE, { outcome: 'unknown' });
+
+        expect(learning.onReviewSaved).not.toHaveBeenCalled();
+      });
+
+      it('si no se guardó la decisión (paso sin identificación) no se aprende nada', async () => {
+        repo.saveReview.mockResolvedValue(null);
+
+        await expect(
+          service.reviewPassage(admin(), PASSAGE, {
+            outcome: 'confirmed',
+            userId: PERSON,
+          }),
+        ).rejects.toBeInstanceOf(NotFoundException);
+        expect(learning.onReviewSaved).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  describe('vectores de cámara (retiro administrativo)', () => {
+    beforeEach(() => {
+      learning.listCameraVectors.mockReset().mockResolvedValue([{ id: 'v1' }]);
+      learning.retractCameraVectors.mockReset().mockResolvedValue(2);
+    });
+
+    it('lista y retira SIEMPRE en el condominio de la sesión (el del cliente se ignora)', async () => {
+      const list = await service.listCameraVectors(admin(), PERSON, ORG_B);
+      const removed = await service.retractCameraVectors(
+        admin(),
+        PERSON,
+        null,
+        ORG_B,
+      );
+
+      expect(list).toEqual({ organizationId: ORG_A, items: [{ id: 'v1' }] });
+      expect(removed).toEqual({ organizationId: ORG_A, removed: 2 });
+      expect(learning.listCameraVectors).toHaveBeenCalledWith(ORG_A, PERSON);
+      expect(learning.retractCameraVectors).toHaveBeenCalledWith(
+        ORG_A,
+        PERSON,
+        null,
+      );
+    });
+
+    it('el super-administrador debe indicar el condominio (400)', async () => {
+      const superAdmin = admin({ organizationId: null, isSuperAdmin: true });
+
+      await expect(
+        service.retractCameraVectors(superAdmin, PERSON, null),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      await service.retractCameraVectors(superAdmin, PERSON, null, ORG_B);
+      expect(learning.retractCameraVectors).toHaveBeenCalledWith(
+        ORG_B,
+        PERSON,
+        null,
+      );
+    });
+
+    it('retirar UNO que no existe (o ya está de baja) responde 404; retirar todos sin nada es idempotente', async () => {
+      learning.retractCameraVectors.mockResolvedValue(0);
+
+      await expect(
+        service.retractCameraVectors(admin(), PERSON, 'v-ajeno'),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(
+        service.retractCameraVectors(admin(), PERSON, null),
+      ).resolves.toEqual({ organizationId: ORG_A, removed: 0 });
     });
   });
 });

@@ -477,6 +477,10 @@ export const RETENTION_PERIODS = {
     maxDays: 1825,
     minDays: 0,
   },
+  // Biometría: vectores aprendidos de la cámara (source camera_confirmed). Se
+  // dan de baja (vector anulado, recorte borrado) a este plazo desde que se
+  // aprendieron, aunque la persona siga registrada.
+  FACE_CAMERA_LEARNED_TTL_DAYS: { defaultDays: 180, maxDays: 1825 },
 } as const satisfies Record<
   string,
   { defaultDays: number; maxDays: number; minDays?: number }
@@ -1161,6 +1165,29 @@ const envFieldsSchema = z.object({
   // `enabled: false` y las escrituras 503. `WORKER_FACE_TIMEOUT_MS` es el
   // timeout de `POST /face/analyze` del manager (default 30000).
   FACE_ENROLLMENT_ENABLED: optionalNonBlank(booleanString),
+  // Precisión del reconocimiento facial: vectores derivados de las selfies en la
+  // galería (default APAGADO) y aprendizaje desde las confirmaciones del
+  // revisor (default APAGADO).
+  FACE_GALLERY_DERIVED_ENABLED: optionalNonBlank(booleanString),
+  FACE_CAMERA_LEARNING_ENABLED: optionalNonBlank(booleanString),
+  // Aprendizaje de cámara: versión mínima del consentimiento (p. ej. "2.0") y
+  // similitud mínima (0..1) de un recorte con las selfies de la persona.
+  FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION: optionalNonBlank(
+    z
+      .string()
+      .trim()
+      .regex(/^\d{1,3}(\.\d{1,3}){0,2}$/, {
+        error: 'debe ser una versión numérica como "2.0" o "2.1"',
+      }),
+  ),
+  FACE_CAMERA_LEARNING_MIN_SIMILARITY: optionalNonBlank(
+    z
+      .string()
+      .trim()
+      .regex(/^(0(\.\d+)?|1(\.0+)?)$/, {
+        error: 'debe ser un número entre 0 y 1 (p. ej. 0.30)',
+      }),
+  ),
   WORKER_FACE_TIMEOUT_MS: optionalNonBlank(
     integerDuration(120_000, 'milisegundos', 1_000),
   ),

@@ -1,13 +1,19 @@
 import {
+  BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Param,
+  ParseIntPipe,
   Put,
   Query,
   Req,
+  Res,
+  StreamableFile,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { ParseUuidLowercasePipe } from '../common/validation/parse-uuid-lowercase.pipe';
 import {
   ApiBearerAuth,
@@ -28,6 +34,8 @@ import { AuthorizationGuard } from '../auth/guards/authorization.guard';
 import { BIOMETRICS_REVIEW_PERMISSION } from '../common/constants/default-permissions.constant';
 import { RateLimit } from '../common/rate-limit/rate-limit.decorator';
 import { CurrentActor, type TenantActor } from '../common/tenant/tenant-actor';
+import { MAX_FACE_SHOTS } from '../pedestrian-passages/pedestrian-passage.types';
+import { imageResponse } from '../storage/send-image';
 import {
   ListReviewPassagesQueryDto,
   ReviewDuplicatesQueryDto,
@@ -189,6 +197,160 @@ export class FaceReviewController {
     request.auditOrganizationId = result.organizationId;
     request.auditNewValue = { passageId };
     return result.proposal;
+  }
+
+  // Recorte de auditoría de un paso (`face_shots`). Dato biométrico: cada lectura
+  // queda en la bitácora (sin la respuesta ni la clave) y el ritmo se acota por usuario.
+  @Get('passages/:passageId/shots/:position')
+  @RateLimit('biometrics-review-shot')
+  @RequirePermissions(BIOMETRICS_REVIEW_PERMISSION)
+  @Auditable({
+    module: AuditModule.BIOMETRICS,
+    action: AuditAction.READ,
+    entityType: 'FaceIdentification',
+    description: 'Consulta de un recorte de auditoría de un paso',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Recorte alineado (112x112) con el que se auditó un paso',
+    description:
+      'Bytes del recorte (image/jpeg, Cache-Control: private, no-store). position 0..4 (la de faceShots[].position de GET .../passages). Mismos permisos que revelar la propuesta: biometrics.review más detections.read y condominium.view-all (403 si faltan). 404 si el paso no tiene identificación en el condominio, el recorte no existe o venció (a RETENTION_IMAGES_DAYS) o se borró al revocar a la persona; position fuera de 0..4: 400. Requiere "biometrics.review".',
+  })
+  @ApiParam({ name: 'passageId', description: 'ID del paso peatonal' })
+  @ApiParam({ name: 'position', description: 'Posición del recorte (0..4)' })
+  @ApiNotFoundResponse({
+    description: 'El recorte no existe o no es de este condominio',
+  })
+  async shot(
+    @Param('passageId', ParseUuidLowercasePipe) passageId: string,
+    @Param('position', ParseIntPipe) position: number,
+    @Query() scope: ReviewScopeDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StreamableFile> {
+    if (position < 0 || position >= MAX_FACE_SHOTS) {
+      throw new BadRequestException(
+        `position debe estar entre 0 y ${MAX_FACE_SHOTS - 1}`,
+      );
+    }
+    const result = await this.review.shotImage(
+      actor,
+      passageId,
+      position,
+      scope?.organizationId,
+    );
+    request.auditEntityId = passageId;
+    request.auditOrganizationId = result.organizationId;
+    request.auditNewValue = { passageId, position };
+    return imageResponse(res, result.image, 'Recorte no encontrado');
+  }
+
+  // Retiro de vectores aprendidos de la cámara: no depende de face_identifications.
+  @Get('people/:userId/camera-vectors')
+  @RateLimit('biometrics-review-people')
+  @RequirePermissions(BIOMETRICS_REVIEW_PERMISSION)
+  @Auditable({
+    module: AuditModule.BIOMETRICS,
+    action: AuditAction.READ,
+    entityType: 'FaceEnrollment',
+    description: 'Consulta de los vectores de cámara de una persona',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary:
+      'Vectores aprendidos de la cámara de una persona (para retirarlos)',
+    description:
+      'Devuelve { items: [{ id, createdAt, quality, sourcePassageId }] } de los vectores camera_confirmed ACTIVOS de la persona en el condominio, el más nuevo primero. Sin vectores ni imágenes. Requiere "biometrics.review".',
+  })
+  @ApiParam({ name: 'userId', description: 'ID de la persona' })
+  async listCameraVectors(
+    @Param('userId', ParseUuidLowercasePipe) userId: string,
+    @Query() scope: ReviewScopeDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const result = await this.review.listCameraVectors(
+      actor,
+      userId,
+      scope?.organizationId,
+    );
+    request.auditEntityId = userId;
+    request.auditOrganizationId = result.organizationId;
+    request.auditNewValue = { resultCount: result.items.length };
+    return { items: result.items };
+  }
+
+  @Delete('people/:userId/camera-vectors')
+  @RateLimit('biometrics-review')
+  @RequirePermissions(BIOMETRICS_REVIEW_PERMISSION)
+  @Auditable({
+    module: AuditModule.BIOMETRICS,
+    action: AuditAction.FACE_CAMERA_RETRACT,
+    entityType: 'FaceEnrollment',
+    description:
+      'Administrador retiró todos los vectores de cámara de una persona',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Retirar TODOS los vectores de cámara de una persona',
+    description:
+      'Da de baja (vector anulado, recorte borrado) todos los vectores camera_confirmed de la persona en el condominio del actor. Idempotente: sin vectores responde { removed: 0 }. La auditoría guarda solo { removed, scope }. Requiere "biometrics.review".',
+  })
+  @ApiParam({ name: 'userId', description: 'ID de la persona' })
+  async retractAllCameraVectors(
+    @Param('userId', ParseUuidLowercasePipe) userId: string,
+    @Query() scope: ReviewScopeDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const result = await this.review.retractCameraVectors(
+      actor,
+      userId,
+      null,
+      scope?.organizationId,
+    );
+    request.auditEntityId = userId;
+    request.auditOrganizationId = result.organizationId;
+    request.auditNewValue = { removed: result.removed, scope: 'all' };
+    return { removed: result.removed };
+  }
+
+  @Delete('people/:userId/camera-vectors/:enrollmentId')
+  @RateLimit('biometrics-review')
+  @RequirePermissions(BIOMETRICS_REVIEW_PERMISSION)
+  @Auditable({
+    module: AuditModule.BIOMETRICS,
+    action: AuditAction.FACE_CAMERA_RETRACT,
+    entityType: 'FaceEnrollment',
+    description: 'Administrador retiró un vector de cámara de una persona',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Retirar UN vector de cámara de una persona',
+    description:
+      'Da de baja el vector camera_confirmed indicado (debe ser de esa persona y condominio y estar activo; si no, 404). La auditoría guarda solo { removed, scope }. Requiere "biometrics.review".',
+  })
+  @ApiParam({ name: 'userId', description: 'ID de la persona' })
+  @ApiParam({ name: 'enrollmentId', description: 'ID del vector' })
+  @ApiNotFoundResponse({ description: 'El vector no existe o ya está de baja' })
+  async retractOneCameraVector(
+    @Param('userId', ParseUuidLowercasePipe) userId: string,
+    @Param('enrollmentId', ParseUuidLowercasePipe) enrollmentId: string,
+    @Query() scope: ReviewScopeDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const result = await this.review.retractCameraVectors(
+      actor,
+      userId,
+      enrollmentId,
+      scope?.organizationId,
+    );
+    request.auditEntityId = userId;
+    request.auditOrganizationId = result.organizationId;
+    request.auditNewValue = { removed: result.removed, scope: 'one' };
+    return { removed: result.removed };
   }
 
   @Put('passages/:passageId')

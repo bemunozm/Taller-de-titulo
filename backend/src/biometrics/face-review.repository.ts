@@ -7,10 +7,15 @@ import { MIN_POSES } from './biometrics.constants';
 import {
   MAX_DUPLICATE_PEOPLE,
   MAX_METRICS_ROWS,
+  type FaceAggregation,
   type ReviewOutcome,
+  type StoredFaceCrop,
   type StoredIdentificationReason,
 } from './face-identification.constants';
 import type { ReviewedIdentification } from './face-review-metrics';
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Filtros del listado de revisión (todos opcionales). */
 export interface ReviewListFilters {
@@ -45,8 +50,21 @@ export interface ReviewPerson extends HouseholdRef {
  * Propuesta del sistema para un paso (lo que la revisión a ciegas oculta
  * hasta que el revisor la pide).
  */
+export interface ProposalCrop {
+  /** Posición del recorte en el paso (la de `face_shots`). */
+  position: number;
+  /** A quién se parecía más ese recorte (aunque la decisión final no lo aceptara). */
+  top1User: PersonRef | null;
+  top1: number | null;
+  top2: number | null;
+}
+
 export interface ProposalRow {
   passageId: string;
+  /** Cómo el worker juntó los cuadros; null si no lo informó. */
+  aggregation: FaceAggregation | null;
+  /** Resultado por recorte; null si el worker no lo mandó. */
+  crops: ProposalCrop[] | null;
   matched: PersonRef | null;
   score: number | null;
   margin: number | null;
@@ -102,6 +120,15 @@ function searchNormalizeSql(column: string): string {
   return `lower(translate(${column}, 'áàäâãéèëêíìïîóòöôõúùüûñçÁÀÄÂÃÉÈËÊÍÌÏÎÓÒÖÔÕÚÙÜÛÑÇ', 'aaaaaeeeeiiiiooooouuuuncAAAAAEEEEIIIIOOOOOUUUUNC'))`;
 }
 
+/** Metadatos de un recorte de auditoría del paso (sin la imagen ni puntajes contra la galería). */
+export interface ReviewShotMeta {
+  position: number;
+  quality: number;
+  detScore: number | null;
+  norm: number | null;
+  dt: number | null;
+}
+
 /** Una fila de revisión: el paso (sin imágenes) y su identificación en sombra. */
 export interface ReviewRow {
   passageId: string;
@@ -111,6 +138,8 @@ export interface ReviewRow {
   crossedAt: Date;
   hasFace: boolean;
   hasSnapshot: boolean;
+  /** Recortes de auditoría vivos del paso, por posición. */
+  shots: ReviewShotMeta[];
   matched: PersonRef | null;
   score: number | null;
   margin: number | null;
@@ -202,6 +231,59 @@ function confirmedOf(row: SqlRow): ConfirmedPersonRef | null {
   return base ? { ...base, ...householdOf(row, 'confirmed') } : null;
 }
 
+function numberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** Lee la lista `jsonb` de metadatos de recortes (pg la entrega ya como arreglo). */
+function shotsOf(value: unknown): ReviewShotMeta[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.flatMap((item: unknown) => {
+    if (typeof item !== 'object' || item === null) {
+      return [];
+    }
+    const shot = item as Record<string, unknown>;
+    const position = numberOrNull(shot.position);
+    const quality = numberOrNull(shot.quality);
+    if (position === null || quality === null) {
+      return [];
+    }
+    return [
+      {
+        position,
+        quality,
+        detScore: numberOrNull(shot.detScore),
+        norm: numberOrNull(shot.norm),
+        dt: numberOrNull(shot.dt),
+      },
+    ];
+  });
+}
+
+/** Lee `crops` (jsonb guardado por la ingesta); lo que no tiene la forma esperada se descarta. */
+export function cropsOf(value: unknown): StoredFaceCrop[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  return value.map((item: unknown): StoredFaceCrop => {
+    const crop =
+      typeof item === 'object' && item !== null
+        ? (item as Record<string, unknown>)
+        : {};
+    const id = crop.top1UserId;
+    return {
+      top1UserId:
+        typeof id === 'string' && UUID_PATTERN.test(id.toLowerCase())
+          ? id.toLowerCase()
+          : null,
+      top1: numberOrNull(crop.top1),
+      top2: numberOrNull(crop.top2),
+    };
+  });
+}
+
 function reviewRowOf(row: SqlRow): ReviewRow {
   const outcome = row.reviewOutcome;
   return {
@@ -212,6 +294,7 @@ function reviewRowOf(row: SqlRow): ReviewRow {
     crossedAt: date(row, 'crossedAt'),
     hasFace: row.hasFace === true,
     hasSnapshot: row.hasSnapshot === true,
+    shots: shotsOf(row.shots),
     matched: person(row, 'matchedUserId', 'matchedName'),
     score: num(row, 'score'),
     margin: num(row, 'margin'),
@@ -298,6 +381,12 @@ export class FaceReviewRepository {
                 p."direction", p."crossedAt",
                 (p."faceKey" IS NOT NULL) AS "hasFace",
                 (p."snapshotKey" IS NOT NULL OR p."snapshotJpegB64" IS NOT NULL) AS "hasSnapshot",
+                (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                          'position', s."position", 'quality', s."quality",
+                          'detScore', s."detScore", 'norm', s."norm", 'dt', s."dt")
+                          ORDER BY s."position"), '[]'::jsonb)
+                   FROM "pedestrian_passage_face_shots" s
+                  WHERE s."passageId" = f."passageId" AND s."purgeAt" IS NULL) AS "shots",
                 f."matchedUserId", mu."name" AS "matchedName",
                 f."score", f."margin", f."votes", f."frames", f."reason", f."model",
                 f."threshold", f."minMargin", f."createdAt",
@@ -407,6 +496,7 @@ export class FaceReviewRepository {
           `UPDATE "face_identifications"
               SET "reviewOutcome" = $3, "confirmedUserId" = $4,
                   "reviewedById" = $5, "reviewedAt" = now(),
+                  "cameraLearnedAt" = NULL,
                   "proposalSeen" = CASE WHEN "reviewOutcome" IS NULL
                                         THEN ("proposalSeenAt" IS NOT NULL)
                                         ELSE true END
@@ -454,7 +544,7 @@ export class FaceReviewRepository {
         await manager.query(
           `SELECT f."passageId", f."matchedUserId", mu."name" AS "matchedName",
                   f."score", f."margin", f."votes", f."frames", f."reason",
-                  f."proposalSeenAt"
+                  f."proposalSeenAt", f."aggregation", f."crops"
              FROM "face_identifications" f
              LEFT JOIN "user" mu ON mu."id" = f."matchedUserId"
             WHERE f."passageId" = $1 AND f."organizationId" = $2`,
@@ -464,8 +554,32 @@ export class FaceReviewRepository {
       if (!row) {
         return null;
       }
+      const crops = cropsOf(row.crops);
+      const names = await this.namesOf(
+        (sql, params) => manager.query(sql, params),
+        organizationId,
+        crops,
+      );
       return {
         passageId: str(row, 'passageId'),
+        aggregation:
+          typeof row.aggregation === 'string'
+            ? (row.aggregation as FaceAggregation)
+            : null,
+        crops: crops
+          ? crops.map((crop, position) => ({
+              position,
+              top1User:
+                crop.top1UserId !== null
+                  ? {
+                      id: crop.top1UserId,
+                      name: names.get(crop.top1UserId) ?? '',
+                    }
+                  : null,
+              top1: crop.top1,
+              top2: crop.top2,
+            }))
+          : null,
         matched: person(row, 'matchedUserId', 'matchedName'),
         score: num(row, 'score'),
         margin: num(row, 'margin'),
@@ -476,6 +590,62 @@ export class FaceReviewRepository {
           row.proposalSeenAt instanceof Date ? row.proposalSeenAt : null,
       };
     });
+  }
+
+  /** Nombres de las personas citadas en `crops` (una sola consulta). */
+  private async namesOf(
+    execute: (sql: string, params: unknown[]) => Promise<unknown>,
+    organizationId: string,
+    crops: readonly StoredFaceCrop[] | null,
+  ): Promise<Map<string, string>> {
+    const ids = [
+      ...new Set(
+        (crops ?? [])
+          .map((crop) => crop.top1UserId)
+          .filter((id): id is string => id !== null),
+      ),
+    ];
+    const names = new Map<string, string>();
+    if (ids.length === 0) {
+      return names;
+    }
+    for (const row of rowsOf(
+      await execute(
+        // Solo personas de ESTE condominio: un id ajeno en `crops` no revela su nombre.
+        `SELECT u."id", u."name" FROM "user" u
+          WHERE u."id" = ANY($1::uuid[])
+            AND EXISTS (SELECT 1 FROM "member" m
+                         WHERE m."userId" = u."id" AND m."organizationId" = $2)`,
+        [ids, organizationId],
+      ),
+    )) {
+      names.set(str(row, 'id'), typeof row.name === 'string' ? row.name : '');
+    }
+    return names;
+  }
+
+  /**
+   * Clave R2 del recorte de auditoría `position` de un paso CON identificación
+   * en el condominio (sin ella el paso no es de la revisión). `null` si no
+   * existe, ya está marcado para borrar o es de otro condominio. La clave
+   * nunca sale en una respuesta.
+   */
+  async findShotKey(
+    organizationId: string,
+    passageId: string,
+    position: number,
+  ): Promise<string | null> {
+    const [row] = rowsOf(
+      await this.dataSource.query(
+        `SELECT s."key" FROM "pedestrian_passage_face_shots" s
+           JOIN "face_identifications" f ON f."passageId" = s."passageId"
+                AND f."organizationId" = $2
+          WHERE s."passageId" = $1 AND s."organizationId" = $2
+            AND s."position" = $3 AND s."purgeAt" IS NULL`,
+        [passageId, organizationId, position],
+      ),
+    );
+    return row && typeof row.key === 'string' ? row.key : null;
   }
 
   /**
@@ -504,6 +674,7 @@ export class FaceReviewRepository {
                     AND c."revokedAt" IS NULL AND c."textVersion" = $2
                JOIN "user" eu ON eu."id" = e."userId" AND eu."deletedAt" IS NULL AND eu."anonymizedAt" IS NULL
               WHERE e."organizationId" = $1 AND e."deletedAt" IS NULL AND e."embedding" IS NOT NULL
+                AND e."source" = 'selfie'
               GROUP BY e."userId", e."model"
              HAVING bool_or(e."pose" = 'front') AND count(*) >= $3
            ) x
@@ -645,6 +816,7 @@ export class FaceReviewRepository {
                   AND c."revokedAt" IS NULL AND c."textVersion" = $2
              JOIN "user" u ON u."id" = e."userId" AND u."deletedAt" IS NULL AND u."anonymizedAt" IS NULL
             WHERE e."organizationId" = $1 AND e."deletedAt" IS NULL AND e."embedding" IS NOT NULL
+              AND e."source" = 'selfie'
             GROUP BY e."userId", e."model"
            HAVING bool_or(e."pose" = 'front') AND count(*) >= $3
          ), ranked AS (
@@ -659,6 +831,7 @@ export class FaceReviewRepository {
            JOIN "face_enrollments" e ON e."userId" = r."userId" AND e."model" = r."model"
                 AND e."organizationId" = $1 AND e."deletedAt" IS NULL
                 AND e."pose" = 'front' AND e."embedding" IS NOT NULL
+                AND e."source" = 'selfie'
            JOIN "user" u ON u."id" = e."userId"
            ${householdJoins('$1')}
           WHERE r.rn <= $4

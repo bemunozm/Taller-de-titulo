@@ -67,9 +67,15 @@ export interface ExportedBiometrics {
     /** User-agent de la request del consentimiento; mismo plazo que la IP. */
     userAgent: string | null;
   }>;
-  /** Poses ACTIVAS hoy (las purgadas no se listan). */
+  /**
+   * Vectores ACTIVOS hoy (los purgados no se listan). `source`: `selfie` (foto
+   * subida por la persona), `camera_confirmed` (recorte de la cámara que un
+   * administrador confirmó como ella; `pose` = `camera`) o `selfie_derived`
+   * (derivado de sus propias selfies).
+   */
   enrollments: Array<{
     pose: string;
+    source: string;
     createdAt: string;
     quality: number;
   }>;
@@ -295,7 +301,7 @@ export class DataExportService {
           [userId],
         ),
         this.dataSource.query(
-          `SELECT "pose", "createdAt", "quality"
+          `SELECT "pose", "source"::text AS "source", "createdAt", "quality"
            FROM "face_enrollments" WHERE "userId" = $1 AND "deletedAt" IS NULL
           ORDER BY "createdAt", "id"`,
           [userId],
@@ -327,6 +333,7 @@ export class DataExportService {
       })),
       enrollments: rowsOf(enrollments).map((row) => ({
         pose: requiredString(row.pose, 'pose'),
+        source: typeof row.source === 'string' ? row.source : 'selfie',
         createdAt: isoRequired(row.createdAt as Date),
         quality: Number(row.quality),
       })),

@@ -84,6 +84,12 @@ export enum AuditAction {
   FACE_ENROLL_REJECTED_BURST = 'FACE_ENROLL_REJECTED_BURST',
   /** Un administrador revisó (confirmó, descartó o marcó inutilizable) una identificación facial en sombra. */
   FACE_IDENTIFICATION_REVIEW = 'FACE_IDENTIFICATION_REVIEW',
+  /** Una confirmación del revisor agregó vectores "de cámara" a la galería de una persona (precisión facial). */
+  FACE_CAMERA_LEARN = 'FACE_CAMERA_LEARN',
+  /** El revisor corrigió una confirmación y se retiraron los vectores "de cámara" que había aportado. */
+  FACE_CAMERA_RETRACT = 'FACE_CAMERA_RETRACT',
+  /** Un administrador regeneró la galería degradada (vectores derivados de las selfies). */
+  FACE_DERIVED_GENERATE = 'FACE_DERIVED_GENERATE',
 
   // Cambio del correo PROPIO con confirmación de la dirección nueva. Al final:
   // la migración PendingEmailChange los agrega con ADD VALUE.

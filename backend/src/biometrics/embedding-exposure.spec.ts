@@ -32,6 +32,16 @@ describe('arquitectura: el vector del rostro no sale por ningún otro camino', (
     'biometrics/biometrics.constants.ts',
     'biometrics/biometric-purge.ts',
     'biometrics/face-similarity.ts',
+    // Aprendizaje desde confirmaciones y galería degradada: el vector entra del
+    // manager y se guarda; nunca se devuelve.
+    'biometrics/face-camera-learning.repository.ts',
+    'biometrics/face-camera-learning.service.ts',
+    // Compuerta de identidad: compara vectores en memoria (función pura), no los devuelve.
+    'biometrics/face-camera-identity-gate.ts',
+    // TTL de los vectores aprendidos: solo ANULA el vector (SET embedding = NULL).
+    'privacy/retention-sql.ts',
+    'biometrics/face-derived.repository.ts',
+    'biometrics/face-derived.service.ts',
     // Galería del worker: el ÚNICO camino de salida.
     'biometrics/face-gallery.service.ts',
     'biometrics/face-identification.repository.ts',

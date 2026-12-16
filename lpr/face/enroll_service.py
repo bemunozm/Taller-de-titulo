@@ -22,10 +22,11 @@ import hashlib
 import logging
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from lpr.face.degrade import DegradeSpec, variants
 from lpr.face.enroll import EnrollmentAnalysis, analyze_enrollment_photo
 from lpr.face.models import FaceModelsUnavailable
 
@@ -92,6 +93,22 @@ class FaceEnrollmentService:
         `lock_timeout` bounds the wait for the lock and `deadline` (`time.monotonic()` domain) the
         whole request; either one expiring raises `EnrollmentTimeout` before any analysis. Raises
         `EnrollmentUnavailable` without models."""
+        return self._with_models(lock_timeout, deadline,
+                                 lambda detector, embedder: analyze_enrollment_photo(
+                                     image_bgr, expected_pose, detector, embedder))
+
+    def embed_aligned(self, crops: Sequence[np.ndarray], spec: Optional[DegradeSpec] = None,
+                      lock_timeout: Optional[float] = None, deadline: Optional[float] = None
+                      ) -> Tuple[Tuple[np.ndarray, Optional[np.ndarray]],
+                                 Optional[List[Tuple[str, np.ndarray, Optional[np.ndarray]]]]]:
+        """AdaFace vectors (and raw-feature norms, or None) of already ALIGNED 112x112 crops, plus, when `spec`
+        is given, those of each degraded variant (`lpr/face/degrade.py`): `((vectors, norms), derived)` with
+        `derived = [(kind, vectors, norms)]`. Same lock, models, timeouts and errors as `analyze`; the request
+        `deadline` is also checked between embedding batches (a degraded request is up to 7x the work)."""
+        return self._with_models(lock_timeout, deadline,
+                                 lambda _detector, embedder: _embed_all(embedder, list(crops), spec, deadline))
+
+    def _with_models(self, lock_timeout: Optional[float], deadline: Optional[float], work: Callable[[Any, Any], Any]):
         if lock_timeout is not None and deadline is not None:
             lock_timeout = min(lock_timeout, deadline - time.monotonic())
         if lock_timeout is not None and lock_timeout <= 0:
@@ -105,7 +122,7 @@ class FaceEnrollmentService:
                 if deadline is not None and time.monotonic() >= deadline:
                     # The load took longer than the request: it stays loaded for the next one.
                     raise EnrollmentTimeout('face analysis timed out')
-                return analyze_enrollment_photo(image_bgr, expected_pose, self._detector, self._embedder)
+                return work(self._detector, self._embedder)
             finally:
                 self._last_used = self._clock()
                 self._arm_timer_locked()
@@ -190,6 +207,28 @@ class FaceEnrollmentService:
     def _on_timer(self) -> None:
         # If a request arrived meanwhile `_last_used` moved and a newer timer is armed: nothing to do.
         self.release_if_idle()
+
+
+def _embed(embedder: Any, crops: Sequence[np.ndarray]) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    with_norm = getattr(embedder, 'embed_with_norm', None)
+    if with_norm is not None:
+        vectors, norms = with_norm(list(crops))
+        return np.asarray(vectors), None if norms is None else np.asarray(norms)
+    return np.asarray(embedder.embed(list(crops))), None
+
+
+def _embed_all(embedder: Any, crops: List[np.ndarray], spec: Optional[DegradeSpec], deadline: Optional[float]):
+    base = _embed(embedder, crops)
+    if spec is None:
+        return base, None
+    per_crop = [variants(crop, spec) for crop in crops]       # [crop][variant] -> (kind, array)
+    derived: List[Tuple[str, np.ndarray, Optional[np.ndarray]]] = []
+    for j in range(len(per_crop[0]) if per_crop else 0):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise EnrollmentTimeout('face analysis timed out')
+        vectors, norms = _embed(embedder, [row[j][1] for row in per_crop])
+        derived.append((per_crop[0][j][0], vectors, norms))
+    return base, derived
 
 
 def build_default_service() -> FaceEnrollmentService:

@@ -64,6 +64,9 @@ def _redact_dto_for_log(dto: dict) -> dict:
     safe = dict(dto)
     safe.pop('snapshot_jpeg_b64', None)  # bitácora peatonal: la foto viaja al nivel raíz
     safe.pop('face_jpeg_b64', None)      # y el recorte del rostro (modulo de rostro)
+    if 'face_shots' in safe:             # recortes alineados de auditoria: solo cuantos viajan, nunca las imagenes
+        shots = safe['face_shots']
+        safe['face_shots'] = f'<{len(shots)} recortes>' if isinstance(shots, list) else '<redacted>'
     identity = safe.get('identity')
     if identity is not None:             # identificacion en sombra: de ella solo el motivo (nada de userId/puntajes)
         safe['identity'] = {'reason': identity.get('reason')} if isinstance(identity, dict) else '<redacted>'
@@ -320,7 +323,7 @@ def passage_delivery_settled(status_code: int) -> bool:
 
 # Claves del cuerpo de `POST /pedestrian-passages` (contracts/pedestrian-passage.json, `ingest.keys`).
 PASSAGE_DTO_KEYS = ('cameraId', 'direction', 'crossedAt', 'trackId', 'confidence', 'snapshot_jpeg_b64',
-                    'face_jpeg_b64', 'face_quality', 'identity')
+                    'face_jpeg_b64', 'face_quality', 'identity', 'face_shots')
 
 
 def post_pedestrian_passage(backend_url: str, payload: dict, dry_run: bool = True) -> int:
@@ -329,14 +332,17 @@ def post_pedestrian_passage(backend_url: str, payload: dict, dry_run: bool = Tru
     Contrato: `contracts/pedestrian-passage.json` (`ingest`). El backend rechaza claves
     desconocidas, por eso el DTO se arma con una lista cerrada de claves. Los opcionales
     ausentes no se mandan. Si el backend rechaza el cuerpo por tamaño (400/413) o por no conocer
-    alguna clave (backend sin actualizar), se degrada en tres escalones: primero `identity` (la
-    identificacion en sombra), luego el rostro (imagen Y calidad: un backend que no conoce
-    `face_jpeg_b64` tampoco conoce `face_quality`) y por ultimo la foto del cuadro: el registro del
-    paso vale mas que cualquiera de ellos."""
+    alguna clave (backend sin actualizar), se degrada en cuatro escalones: primero el detalle de
+    auditoria (`face_shots` y `identity.crops` / `identity.aggregation`, claves nuevas y opcionales: un
+    backend anterior las rechaza pero entiende el resto), luego `identity` entera (la identificacion en
+    sombra), luego el rostro (imagen Y calidad: un backend que no conoce `face_jpeg_b64` tampoco conoce
+    `face_quality`) y por ultimo la foto del cuadro: el registro del paso vale mas que cualquiera de ellos."""
     url = f'{backend_base_url(backend_url)}/pedestrian-passages'
     dto = {key: payload[key] for key in PASSAGE_DTO_KEYS if payload.get(key) is not None}
     return _post_degrading_images(url, dto, dry_run,
-                                  stages=[[('identity',)], [('face_jpeg_b64',), ('face_quality',)], [('snapshot_jpeg_b64',)]],
+                                  stages=[[('face_shots',), ('identity', 'crops'), ('identity', 'aggregation')],
+                                          [('identity',)], [('face_jpeg_b64',), ('face_quality',)],
+                                          [('snapshot_jpeg_b64',)]],
                                   what='el paso peatonal')
 
 

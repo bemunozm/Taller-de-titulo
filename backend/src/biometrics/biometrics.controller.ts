@@ -4,6 +4,7 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
   HttpStatus,
   Param,
   Post,
@@ -56,6 +57,7 @@ import {
   EnrollFaceDto,
   GrantBiometricConsentDto,
   ListBiometricUsersQueryDto,
+  RegenerateDerivedGalleryDto,
 } from './dto/biometrics.dto';
 
 /** User-agent de la request (primer valor si llegara repetido), o `null`. */
@@ -88,7 +90,7 @@ export class BiometricsController {
   @ApiOperation({
     summary: 'Estado del enrolamiento facial propio',
     description:
-      'Devuelve { enabled, eligible, ineligibleReason, adultDeclarationRequired, consentTextVersion, consentText, consent: { grantedAt, textVersion, current } | null, enrollments: [{ id, pose, quality, createdAt }], poses, requiredPoses, minPoses, maxEnrollments, enrolled }. Sin vectores, imágenes ni claves. Con el interruptor global apagado responde enabled:false. Requiere permiso "biometrics.manage-own".',
+      'Devuelve { enabled, eligible, ineligibleReason, adultDeclarationRequired, consentTextVersion, consentText, consent: { grantedAt, textVersion, current } | null, enrollments: [{ id, pose, quality, createdAt }], poses, requiredPoses, minPoses, maxEnrollments, enrolled, learnedVectors: { cameraConfirmed: { count, lastAt }, derived: { count, lastAt } } }. Sin vectores, imágenes ni claves. Con el interruptor global apagado responde enabled:false. Requiere permiso "biometrics.manage-own".',
   })
   getState(@CurrentActor() actor: TenantActor) {
     return this.biometrics.getState(actor);
@@ -333,6 +335,43 @@ export class BiometricsController {
     @CurrentActor() actor: TenantActor,
   ) {
     return this.biometrics.listConsentedUsers(actor, query);
+  }
+
+  // Va antes de las rutas con parámetro. Job de administración (galería degradada).
+  @Post('derived/regenerate')
+  @HttpCode(HttpStatus.OK)
+  @RateLimit('biometrics-derived')
+  @RequirePermissions(BIOMETRICS_MANAGE_PERMISSION)
+  @Auditable({
+    module: AuditModule.BIOMETRICS,
+    action: AuditAction.FACE_DERIVED_GENERATE,
+    entityType: 'BiometricConsent',
+    description:
+      'Administrador generó los vectores derivados (galería degradada) de personas registradas',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary: 'Generar la galería degradada de personas registradas',
+    description:
+      'Body opcional { organizationId?, afterUserId?, limit? (1..50, default 20) }. Para cada persona REGISTRADA del condominio toma los recortes alineados de sus selfies, el manager los degrada (POST /face/embed-aligned con degrade: true) y guarda los vectores como source selfie_derived (reemplazando los anteriores). Responde { processed, generated, vectors, skipped, failed, nextAfterUserId } (nextAfterUserId != null: llamar de nuevo con ese afterUserId). 409 FACE_DERIVED_DISABLED si FACE_GALLERY_DERIVED_ENABLED está apagado (default). Sin imágenes ni vectores en la respuesta. Requiere permiso "biometrics.manage".',
+  })
+  @ApiBody({ type: RegenerateDerivedGalleryDto, required: false })
+  async regenerateDerived(
+    @Body() dto: RegenerateDerivedGalleryDto,
+    @CurrentActor() actor: TenantActor,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const { organizationId, result } =
+      await this.biometrics.regenerateDerivedGallery(actor, dto ?? {});
+    request.auditOrganizationId = organizationId;
+    request.auditNewValue = {
+      processed: result.processed,
+      generated: result.generated,
+      vectors: result.vectors,
+      skipped: result.skipped,
+      failed: result.failed,
+    };
+    return result;
   }
 
   @Delete('users/:userId/consent')

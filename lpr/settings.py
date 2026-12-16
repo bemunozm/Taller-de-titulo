@@ -207,9 +207,44 @@ class Settings(BaseSettings):
     LPR_FACE_MODE: Literal['off', 'bestshot', 'shadow'] = 'off'
     # Calidad minima (0..1, `lpr/face/quality.py`) para que un rostro sea candidato a mejor foto.
     LPR_FACE_MIN_QUALITY: float = Field(0.25, ge=0.0, le=1.0)
-    # Fraccion superior de la caja de la persona donde se busca el rostro (1 = cuerpo completo,
-    # lo medido en la Fase 1; menos = busca solo en la cabeza y el torso, mas barato).
-    LPR_FACE_HEAD_FRACTION: float = Field(1.0, gt=0.0, le=1.0)
+    # Fraccion superior de la caja de la persona donde se busca el rostro Y donde se acepta (0,4 = cabeza y
+    # torso alto; con 1 = cuerpo completo SCRFD adjudicaba rostros de otra gente, ver
+    # `lpr/face/association.py`). El ancho del rostro debe ser una fraccion plausible del de la persona
+    # (MIN..MAX); un rostro que otra persona libre reclama con >= AMBIGUITY de su ajuste se descarta.
+    LPR_FACE_HEAD_FRACTION: float = Field(0.4, gt=0.0, le=1.0)
+    LPR_FACE_MIN_WIDTH_RATIO: float = Field(0.10, gt=0.0, le=1.0)
+    LPR_FACE_MAX_WIDTH_RATIO: float = Field(0.70, gt=0.0, le=2.0)
+    LPR_FACE_AMBIGUITY_RATIO: float = Field(0.85, gt=0.0, le=1.0)
+    # Recortes del paso (`lpr/face/selection.py`): el colector guarda un POOL por persona (no sabe aun cuando
+    # cruzara la linea) y al enviar el paso se eligen primero los de +-WINDOW s del cruce y se COMPLETA con los
+    # mejores del resto del track (la ventana es preferencia, no limite; los de fuera van marcados por su `dt`),
+    # separados al menos SEPARATION s (0,2 = un cuadro a 5 fps; 0,25 salta un cuadro de cada dos y costo 0,08 de
+    # puntaje en la medicion del 2026-12-16).
+    LPR_FACE_POOL_SIZE: int = Field(16, ge=1, le=64)
+    LPR_FACE_SHOTS: int = Field(5, ge=1, le=5)
+    LPR_FACE_CROSSING_WINDOW_S: float = Field(1.5, gt=0.0, le=30.0)
+    LPR_FACE_SHOT_MIN_SEPARATION_S: float = Field(0.2, ge=0.0, le=5.0)
+    # Mejor toma por la NORMA del vector AdaFace (`processor/face_identity.py`): hasta NORM_CANDIDATES recortes
+    # (los de la ventana primero) se vectorizan en un lote y se reordenan por
+    # NORM_WEIGHT * norma/norma_maxima + (1 - NORM_WEIGHT) * calidad barata (la ventana primero). 0 candidatos =
+    # solo se vectorizan los K y manda la calidad barata. Cada recorte cuesta ~77-93 ms en produccion (10 = ~0,9 s
+    # del presupuesto de 3 s). Un peso de 0,8 o 1,0 se midio peor (baja el puntaje de un residente identificado).
+    LPR_FACE_NORM_CANDIDATES: int = Field(10, ge=0, le=16)
+    LPR_FACE_NORM_WEIGHT: float = Field(0.7, ge=0.0, le=1.0)
+    # Como se junta la evidencia de los recortes (`lpr/face/matcher.py`): `topk` (por defecto: promedio de la
+    # similitud de los TOPK mejores recortes por calidad, sin mayoria), `vote` (mayoria de recortes + medias, lo
+    # anterior) o `mean` (promedio ponderado de los vectores). Un valor desconocido cae a `topk`.
+    LPR_FACE_AGGREGATION: Literal['topk', 'vote', 'mean'] = 'topk'
+    LPR_FACE_TOPK: int = Field(3, ge=1, le=5)
+    # Detalle de auditoria que el paso lleva al backend: `face_shots` (<= 5 recortes alineados + metadatos) y
+    # `identity.aggregation` / `identity.crops`. Apagarlo no cambia nada mas.
+    LPR_FACE_SEND_AUDIT_DETAIL: bool = True
+    # `identity.crops[].top1_user_id` = el vecino mas cercano de cada recorte AUNQUE la persona no se
+    # identifique (hace falta para calibrar). Apagado va en null y solo viajan los puntajes. El backend
+    # lo guarda tras el permiso `biometrics.review`.
+    LPR_FACE_AUDIT_CROP_USER_IDS: bool = True
+    # `top1_user_id` por recorte solo si top1 >= umbral - este margen (por debajo va null, con los puntajes).
+    LPR_FACE_AUDIT_CROP_MARGIN: float = 0.10
     # Nivel `shadow` (identificacion en sombra, `lpr/face/gallery.py` + `processor/face_identity.py`).
     # Galeria de vectores de los enrolados: SOLO en memoria, un hilo por proceso la refresca cada
     # `LPR_FACE_GALLERY_REFETCH_SECONDS` (minimo efectivo 15 s) y, si no logra refrescarla en
@@ -461,6 +496,19 @@ class Settings(BaseSettings):
         if mode == '':
             return 'off'
         return mode if mode in ('off', 'bestshot', 'shadow') else _bad_face_mode(value)
+
+    @field_validator('LPR_FACE_AGGREGATION', mode='before')
+    @classmethod
+    def _face_aggregation_is_forgiving(cls, value: object) -> object:
+        # Igual que LPR_FACE_MODE: un tipeo no debe impedir que arranque ningun proceso del LPR.
+        if isinstance(value, str):
+            mode = value.strip().lower()
+            if mode in ('topk', 'vote', 'mean'):
+                return mode
+            logging.warning('[SETTINGS] LPR_FACE_AGGREGATION=%r is not valid (topk | vote | mean): using topk', value)
+        elif value is not None:
+            logging.warning('[SETTINGS] LPR_FACE_AGGREGATION=%r is not valid (topk | vote | mean): using topk', value)
+        return 'topk'
 
     @field_validator('LPR_RUNTIME', mode='before')
     @classmethod

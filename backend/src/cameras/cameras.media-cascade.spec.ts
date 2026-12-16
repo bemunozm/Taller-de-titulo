@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment -- los dobles de jest.fn() devuelven any en mock.calls */
 import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import type { Repository } from 'typeorm';
 import { createMediaServiceKit } from '../test-utils/media-service.fake';
@@ -128,6 +129,54 @@ describe('CamerasService.remove: fotos de pasos peatonales en R2', () => {
     expect(kit.driver.objects.size).toBe(0);
     expect(String(repo.query.mock.calls[0][0])).toContain('"faceKey"');
     expect(repo.delete).toHaveBeenCalledWith(CAM);
+  });
+
+  it('borra también los recortes de auditoría (face_shots) de los pasos de la cámara, antes que la cámara', async () => {
+    const shotKey = `org/${ORG}/pedestrian-passages/2026/10/01/00000000-0000-4000-8000-0000000000a1-shot.jpg`;
+    kit.seed(shotKey);
+    repo.query.mockImplementation((sql: string) => {
+      if (sql.includes('"pedestrian_passage_face_shots"')) {
+        return Promise.resolve([{ key: shotKey }]);
+      }
+      return sql.startsWith('SELECT')
+        ? Promise.resolve(keys.map((snapshotKey) => ({ snapshotKey })))
+        : Promise.resolve(undefined);
+    });
+
+    await service.remove(CAM);
+
+    expect(kit.driver.objects.has(shotKey)).toBe(false);
+    expect(repo.delete).toHaveBeenCalledWith(CAM);
+    const shotQuery = repo.query.mock.calls.find(([sql]) =>
+      String(sql).includes('"pedestrian_passage_face_shots"'),
+    );
+    expect(String(shotQuery?.[0])).toContain('"cameraId" = $1');
+  });
+
+  it('si R2 falla en un recorte de auditoría: 503, la cámara NO se borra y la fila del recorte se conserva', async () => {
+    const shotKey = `org/${ORG}/pedestrian-passages/2026/10/01/00000000-0000-4000-8000-0000000000a2-shot.jpg`;
+    kit.seed(shotKey);
+    kit.driver.failDeleteOf.add(shotKey);
+    repo.query.mockImplementation((sql: string) =>
+      sql.includes('"pedestrian_passage_face_shots"') &&
+      sql.startsWith('SELECT')
+        ? Promise.resolve([{ key: shotKey }])
+        : sql.startsWith('SELECT')
+          ? Promise.resolve(keys.map((snapshotKey) => ({ snapshotKey })))
+          : Promise.resolve(undefined),
+    );
+
+    await expect(service.remove(CAM)).rejects.toMatchObject({ status: 503 });
+
+    expect(repo.delete).not.toHaveBeenCalled();
+    expect(kit.driver.objects.has(shotKey)).toBe(true);
+    // Solo se borran las filas de los recortes YA borrados de R2 (no el que falló).
+    const deletes = repo.query.mock.calls.filter(([sql]) =>
+      String(sql).startsWith('DELETE FROM "pedestrian_passage_face_shots"'),
+    );
+    for (const [, params] of deletes) {
+      expect((params as [string, string[]])[1]).not.toContain(shotKey);
+    }
   });
 
   it('si R2 falla en un rostro: 503, la cámara NO se borra y se vacía la clave ya borrada de cada columna', async () => {

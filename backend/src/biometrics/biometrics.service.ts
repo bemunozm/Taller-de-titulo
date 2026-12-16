@@ -61,6 +61,10 @@ import {
 } from './face-pose-calibration';
 import { isFaceEnrollmentEnabled } from './face-enrollment-flag';
 import {
+  FaceDerivedService,
+  type DerivedJobResult,
+} from './face-derived.service';
+import {
   BiometricsRepository,
   ConsentGoneError,
   DifferentPersonError,
@@ -69,10 +73,12 @@ import {
   isUniqueViolation,
   type ConsentRecord,
   type EnrollmentRecord,
+  type LearnedVectorsSummary,
 } from './biometrics.repository';
 import type {
   GrantBiometricConsentDto,
   ListBiometricUsersQueryDto,
+  RegenerateDerivedGalleryDto,
 } from './dto/biometrics.dto';
 
 /** Estado del enrolamiento facial de la persona de la sesión (`GET /biometrics/me`). */
@@ -104,6 +110,13 @@ export interface BiometricsState {
   minPoses: number;
   maxEnrollments: number;
   enrolled: boolean;
+  /**
+   * Vectores que la persona NO subió: los que el sistema aprendió de recortes de
+   * la cámara que un administrador confirmó como ella (`cameraConfirmed`) y los
+   * derivados de sus propias selfies (`derived`). Solo conteo y fecha del último;
+   * nunca imágenes ni vectores. Revocar el consentimiento los borra.
+   */
+  learnedVectors: LearnedVectorsSummary;
 }
 
 export interface ConsentChange {
@@ -217,6 +230,7 @@ export class BiometricsService {
     private readonly limiter: FaceAnalysisLimiter,
     private readonly audit: AuditService,
     private readonly mail: MailService,
+    private readonly derived: FaceDerivedService,
   ) {}
 
   /** Interruptor global `FACE_ENROLLMENT_ENABLED` (default apagado). */
@@ -586,6 +600,33 @@ export class BiometricsService {
     };
   }
 
+  /**
+   * Job de la galería degradada: genera los vectores derivados de las selfies
+   * de hasta `limit` personas registradas (ver `FaceDerivedService`). 409 si
+   * `FACE_GALLERY_DERIVED_ENABLED` está apagado. Alcance como la revocación de
+   * administración: el administrador usa el condominio de su sesión; el
+   * super-administrador debe indicarlo.
+   */
+  async regenerateDerivedGallery(
+    actor: TenantActor,
+    dto: RegenerateDerivedGalleryDto,
+  ): Promise<{ organizationId: string; result: DerivedJobResult }> {
+    const organizationId = this.revokeScope(actor, dto.organizationId);
+    if (!this.derived.isEnabled()) {
+      throw new ConflictException({
+        code: 'FACE_DERIVED_DISABLED',
+        message:
+          'La galería degradada está apagada (FACE_GALLERY_DERIVED_ENABLED)',
+      });
+    }
+    const result = await this.derived.regenerateForOrganization(
+      organizationId,
+      dto.afterUserId ?? null,
+      dto.limit,
+    );
+    return { organizationId, result };
+  }
+
   // ---------------------------------------------------------------------
   // Internos
   // ---------------------------------------------------------------------
@@ -786,9 +827,10 @@ export class BiometricsService {
     organizationId: string,
   ): Promise<BiometricsState> {
     const age = await this.requireAge(userId);
-    const [consent, enrollments] = await Promise.all([
+    const [consent, enrollments, learnedVectors] = await Promise.all([
       this.repository.findActiveConsent(userId, organizationId),
       this.repository.listActiveEnrollments(userId, organizationId),
+      this.repository.summarizeLearnedVectors(userId, organizationId),
     ]);
     const underage = age !== null && age < MIN_ENROLLMENT_AGE;
     const current =
@@ -824,6 +866,7 @@ export class BiometricsService {
       minPoses: MIN_POSES,
       maxEnrollments: MAX_ENROLLMENTS,
       enrolled,
+      learnedVectors,
     };
   }
 }

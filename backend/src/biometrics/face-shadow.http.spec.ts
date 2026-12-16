@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unsafe-member-access -- los dobles de jest.fn() devuelven any en mock.calls */
+import { Readable } from 'node:stream';
 import {
   type ExecutionContext,
   type INestApplication,
@@ -124,7 +125,10 @@ describe('Identificación facial en sombra por HTTP', () => {
     | 'metrics'
     | 'duplicates'
     | 'people'
-    | 'proposal',
+    | 'proposal'
+    | 'shotImage'
+    | 'listCameraVectors'
+    | 'retractCameraVectors',
     jest.Mock
   >;
   let gallery: { getGallery: jest.Mock };
@@ -194,6 +198,28 @@ describe('Identificación facial en sombra por HTTP', () => {
         pendingCount: 4,
       }),
       people: jest.fn().mockResolvedValue({ items: [] }),
+      listCameraVectors: jest.fn().mockResolvedValue({
+        organizationId: ORG_A,
+        items: [
+          {
+            id: 'a0000000-0000-4000-8000-000000000001',
+            createdAt: new Date('2026-12-10T12:00:00Z'),
+            quality: 0.8,
+            sourcePassageId: PASSAGE,
+          },
+        ],
+      }),
+      retractCameraVectors: jest
+        .fn()
+        .mockResolvedValue({ organizationId: ORG_A, removed: 2 }),
+      shotImage: jest.fn().mockResolvedValue({
+        organizationId: ORG_A,
+        image: {
+          stream: Readable.from([Buffer.from([0xff, 0xd8, 0xff, 0xd9])]),
+          contentType: 'image/jpeg',
+          contentLength: 4,
+        },
+      }),
       proposal: jest.fn().mockResolvedValue({
         organizationId: ORG_A,
         proposal: {
@@ -301,7 +327,7 @@ describe('Identificación facial en sombra por HTTP', () => {
   });
 
   const as = (
-    method: 'get' | 'put' | 'patch',
+    method: 'get' | 'put' | 'patch' | 'delete',
     path: string,
     actor: string | null,
     body?: object,
@@ -314,12 +340,24 @@ describe('Identificación facial en sombra por HTTP', () => {
   const wait = () => new Promise((resolve) => setImmediate(resolve));
 
   describe('revisión: permiso biometrics.review (solo Administrador)', () => {
-    const ROUTES: Array<['get' | 'put', string, object?]> = [
+    const ROUTES: Array<['get' | 'put' | 'delete', string, object?]> = [
       ['get', '/biometrics/review/passages', undefined],
       ['get', '/biometrics/review/metrics', undefined],
       ['get', '/biometrics/review/duplicates', undefined],
       ['get', '/biometrics/review/people?search=ana', undefined],
       ['get', `/biometrics/review/passages/${PASSAGE}/proposal`, undefined],
+      ['get', `/biometrics/review/passages/${PASSAGE}/shots/0`, undefined],
+      ['get', `/biometrics/review/people/${PERSON}/camera-vectors`, undefined],
+      [
+        'delete',
+        `/biometrics/review/people/${PERSON}/camera-vectors`,
+        undefined,
+      ],
+      [
+        'delete',
+        `/biometrics/review/people/${PERSON}/camera-vectors/${PASSAGE}`,
+        undefined,
+      ],
       ['put', `/biometrics/review/passages/${PASSAGE}`, { outcome: 'unknown' }],
     ];
 
@@ -599,6 +637,132 @@ describe('Identificación facial en sombra por HTTP', () => {
         `/biometrics/review/passages/${PASSAGE}/proposal`,
         'admin',
       ).expect(404);
+    });
+
+    it('GET shots/:position: sirve el recorte (image/jpeg, no-store) y audita READ con { passageId, position } sin imagen ni clave', async () => {
+      const res = await as(
+        'get',
+        `/biometrics/review/passages/${PASSAGE}/shots/2`,
+        'admin',
+      ).expect(200);
+      await wait();
+
+      expect(res.headers['content-type']).toContain('image/jpeg');
+      expect(res.headers['cache-control']).toBe('private, no-store');
+      expect(res.headers['x-content-type-options']).toBe('nosniff');
+      expect(review.shotImage).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'admin-1' }),
+        PASSAGE,
+        2,
+        undefined,
+      );
+      const entry = auditLog.mock.calls[0][0] as Record<string, unknown>;
+      expect(entry).toMatchObject({
+        module: AuditModule.BIOMETRICS,
+        action: AuditAction.READ,
+        entityType: 'FaceIdentification',
+        entityId: PASSAGE,
+        organizationId: ORG_A,
+        newValue: { passageId: PASSAGE, position: 2 },
+      });
+      expect(JSON.stringify(entry)).not.toMatch(/-shot|\.jpg|jpeg/i);
+    });
+
+    it.each(['5', '-1', 'x', '1.5'])(
+      'GET shots/%s: posición fuera de 0..4 o no entera: 400 sin llegar al servicio',
+      async (position) => {
+        await as(
+          'get',
+          `/biometrics/review/passages/${PASSAGE}/shots/${position}`,
+          'admin',
+        ).expect(400);
+
+        expect(review.shotImage).not.toHaveBeenCalled();
+      },
+    );
+
+    it('GET camera-vectors: lista sin vectores ni imágenes y audita READ con solo el conteo', async () => {
+      const res = await as(
+        'get',
+        `/biometrics/review/people/${PERSON}/camera-vectors`,
+        'admin',
+      ).expect(200);
+      await wait();
+
+      expect(res.body.items).toHaveLength(1);
+      expect(JSON.stringify(res.body)).not.toMatch(/embedding|photoKey/i);
+      expect(auditLog.mock.calls[0][0]).toMatchObject({
+        module: AuditModule.BIOMETRICS,
+        action: AuditAction.READ,
+        entityType: 'FaceEnrollment',
+        entityId: PERSON,
+        organizationId: ORG_A,
+        newValue: { resultCount: 1 },
+      });
+    });
+
+    it('DELETE camera-vectors: retira todos (condominio de la sesión) y audita FACE_CAMERA_RETRACT con solo el conteo', async () => {
+      const res = await as(
+        'delete',
+        `/biometrics/review/people/${PERSON}/camera-vectors`,
+        'admin',
+      ).expect(200);
+      await wait();
+
+      expect(res.body).toEqual({ removed: 2 });
+      expect(review.retractCameraVectors).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'admin-1' }),
+        PERSON,
+        null,
+        undefined,
+      );
+      expect(auditLog.mock.calls[0][0]).toMatchObject({
+        action: AuditAction.FACE_CAMERA_RETRACT,
+        entityType: 'FaceEnrollment',
+        entityId: PERSON,
+        newValue: { removed: 2, scope: 'all' },
+      });
+    });
+
+    it('DELETE camera-vectors/:id: retira uno; 404 si no existe; ids que no son UUID: 400', async () => {
+      await as(
+        'delete',
+        `/biometrics/review/people/${PERSON}/camera-vectors/${PASSAGE}`,
+        'admin',
+      ).expect(200);
+      expect(review.retractCameraVectors).toHaveBeenCalledWith(
+        expect.anything(),
+        PERSON,
+        PASSAGE,
+        undefined,
+      );
+
+      review.retractCameraVectors.mockRejectedValue(new NotFoundException());
+      await as(
+        'delete',
+        `/biometrics/review/people/${PERSON}/camera-vectors/${PASSAGE}`,
+        'admin',
+      ).expect(404);
+      await as(
+        'delete',
+        `/biometrics/review/people/xyz/camera-vectors`,
+        'admin',
+      ).expect(400);
+    });
+
+    it('GET shots: sin recorte (o paso ajeno) responde 404 con el mismo mensaje', async () => {
+      review.shotImage.mockResolvedValue({
+        organizationId: ORG_A,
+        image: null,
+      });
+
+      const res = await as(
+        'get',
+        `/biometrics/review/passages/${PASSAGE}/shots/0`,
+        'admin',
+      ).expect(404);
+
+      expect(JSON.stringify(res.body)).toContain('Recorte no encontrado');
     });
 
     it('PUT: el cliente NO puede mandar proposalSeen (400 por propiedad desconocida)', async () => {

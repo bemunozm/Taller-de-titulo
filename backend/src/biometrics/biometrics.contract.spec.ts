@@ -19,7 +19,10 @@ import {
   EMBEDDING_BYTES,
   EMBEDDING_DIMENSIONS,
   ENROLLMENT_MAX_UPLOAD_BYTES,
+  ENROLLMENT_POSES,
   ENROLLMENT_SOURCES,
+  EMBED_ALIGNED_MAX_CROPS,
+  FACE_GALLERY_MAX_VECTORS,
   FACE_POSES,
   FACE_BUSY_CODE,
   FACE_IN_PROGRESS_CODE,
@@ -27,7 +30,11 @@ import {
   FACE_SAME_PERSON_MIN_SIMILARITY,
   FRONT_REQUIRED_CODE,
   MANAGER_REJECTION_REASONS,
+  MAX_CAMERA_CONFIRMED_PER_PERSON,
+  MAX_CAMERA_LEARN_SHOTS_PER_CONFIRMATION,
+  MAX_DERIVED_PER_PERSON,
   MAX_ENROLLMENTS,
+  MAX_VECTORS_PER_PERSON,
   MIN_ENROLLMENT_AGE,
   MIN_POSES,
   REJECTION_BURST_THRESHOLD,
@@ -60,6 +67,18 @@ interface BiometricsContract {
     embedding: { dimensions: number; bytes: number };
     alignedCrop: { maxBytes: number };
     sources: string[];
+    enrollmentPoses: string[];
+    cameraLearning: {
+      maxActivePerPerson: number;
+      maxShotsPerConfirmation: number;
+      maxDerivedPerPerson: number;
+      embedAlignedMaxCrops: number;
+    };
+    galleryVectorLimits: {
+      maxVectorsPerPerson: number;
+      maxVectorsTotal: number;
+      perSource: Record<string, number>;
+    };
     revokeReasons: string[];
     rejectionReasons: string[];
     managerRejectionReasons: string[];
@@ -113,6 +132,24 @@ describe('contracts/biometrics.json', () => {
       ALIGNED_CROP_MAX_BYTES,
     );
     expect(contract.constants.sources).toEqual([...ENROLLMENT_SOURCES]);
+    expect(contract.constants.enrollmentPoses).toEqual([...ENROLLMENT_POSES]);
+    // Las poses que se piden y se muestran siguen siendo las 5 del registro propio.
+    expect(ENROLLMENT_POSES).toEqual([...FACE_POSES, 'camera']);
+    expect(contract.constants.cameraLearning).toEqual({
+      maxActivePerPerson: MAX_CAMERA_CONFIRMED_PER_PERSON,
+      maxShotsPerConfirmation: MAX_CAMERA_LEARN_SHOTS_PER_CONFIRMATION,
+      maxDerivedPerPerson: MAX_DERIVED_PER_PERSON,
+      embedAlignedMaxCrops: EMBED_ALIGNED_MAX_CROPS,
+    });
+    expect(contract.constants.galleryVectorLimits).toEqual({
+      maxVectorsPerPerson: MAX_VECTORS_PER_PERSON,
+      maxVectorsTotal: FACE_GALLERY_MAX_VECTORS,
+      perSource: {
+        selfie: MAX_ENROLLMENTS,
+        camera_confirmed: MAX_CAMERA_CONFIRMED_PER_PERSON,
+        selfie_derived: MAX_DERIVED_PER_PERSON,
+      },
+    });
     expect(contract.constants.revokeReasons).toEqual([...REVOKE_REASONS]);
     expect(contract.constants.rejectionReasons).toEqual([
       ...FACE_REJECTION_REASONS,
@@ -472,7 +509,11 @@ describe('contracts/biometrics.json: shadow (identificación en sombra)', () => 
       gallery: {
         path: string;
         rateLimit: string;
-        limits: { maxPeople: number; maxVectorsPerPerson: number };
+        limits: {
+          maxPeople: number;
+          maxVectorsPerPerson: number;
+          maxVectorsTotal: number;
+        };
       };
       review: Record<
         string,
@@ -520,6 +561,10 @@ describe('contracts/biometrics.json: shadow (identificación en sombra)', () => 
     'reviewPassage',
     'metrics',
     'duplicates',
+    'shot',
+    'cameraVectors',
+    'retractAllCameraVectors',
+    'retractOneCameraVector',
   ])(
     'la ruta de revisión %s: ruta, permiso y rate limit del contrato son los del código',
     (key) => {
@@ -538,13 +583,15 @@ describe('contracts/biometrics.json: shadow (identificación en sombra)', () => 
 
   it('toda la revisión exige biometrics.review (nada sin permiso)', () => {
     const controller = read('face-review.controller.ts');
-    const handlers = controller.match(/@(Get|Put)\(/g) ?? [];
+    const handlers = controller.match(/@(Get|Put|Delete)\(/g) ?? [];
+    // 10: passages, metrics, duplicates, people, proposal, shot, el PUT y las
+    // 3 rutas de vectores de cámara (listar, retirar todos, retirar uno).
     const guarded =
       controller.match(
         /@RequirePermissions\(BIOMETRICS_REVIEW_PERMISSION\)/g,
       ) ?? [];
-    expect(handlers).toHaveLength(6);
-    expect(guarded).toHaveLength(6);
+    expect(handlers).toHaveLength(10);
+    expect(guarded).toHaveLength(10);
   });
 
   it('revisión a ciegas: las columnas del contrato existen en la entidad y la migración', () => {
@@ -575,9 +622,10 @@ describe('contracts/biometrics.json: shadow (identificación en sombra)', () => 
     );
     expect(gallery.path).toBe('/workers/face-gallery');
     expect(gallery.rateLimit).toBe('face-gallery-read');
-    expect(gallery.limits).toEqual({
+    expect(gallery.limits).toMatchObject({
       maxPeople: FACE_GALLERY_MAX_PEOPLE,
-      maxVectorsPerPerson: MAX_ENROLLMENTS,
+      maxVectorsPerPerson: MAX_VECTORS_PER_PERSON,
+      maxVectorsTotal: FACE_GALLERY_MAX_VECTORS,
     });
   });
 

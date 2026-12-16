@@ -28,6 +28,16 @@ export function makeFaceReviewItemWire(overrides: Record<string, unknown> = {}):
   }
 }
 
+/** Un recorte de `faceShots[]` tal como llega por la red. */
+export function makeFaceShotWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { position: 0, quality: 0.62, detScore: 0.91, norm: 23.4, dt: -0.4, ...overrides }
+}
+
+/** Un `crops[]` de la propuesta tal como llega por la red. */
+export function makeFaceCropWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { position: 0, top1User: { id: 'u1', name: 'Ana Pérez' }, top1: 0.62, top2: 0.41, ...overrides }
+}
+
 /** La `identification` de un paso pendiente con la propuesta oculta (revisión a ciegas), tal como llega por la red. */
 export function makeHiddenIdentificationWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -55,6 +65,8 @@ export function makeHiddenFaceReviewItemWire(overrides: Record<string, unknown> 
 export function makeFaceReviewProposalWire(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     passageId: 'p1',
+    aggregation: null,
+    crops: null,
     matched: { id: 'u1', name: 'Ana Pérez' },
     score: 0.62,
     margin: 0.21,
@@ -113,6 +125,7 @@ export function makeFaceReviewItem(overrides: Partial<FaceReviewItem> = {}, iden
     crossedAt: '2026-12-10T10:00:00.000Z',
     hasFace: true,
     hasSnapshot: true,
+    faceShots: [],
     identification: {
       matched: { id: 'u1', name: 'Ana Pérez' },
       score: 0.62,
