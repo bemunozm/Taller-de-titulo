@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Outlet } from 'react-router-dom'
-import { PolicyNoticeBar } from '@/components/auth/PolicyNoticeBar'
+import { PendingActionsBanner } from '@/components/shell/PendingActionsBanner'
 import { FeedbackProvider } from '@/components/feedback/FeedbackProvider'
 import { usePermissions } from '@/hooks/usePermissions'
 import { MANUAL_OPEN_PERMISSION } from '@/helpers/accessRequirement'
@@ -27,7 +27,7 @@ export function AppShell() {
 
         {/* En celular, deja libre el alto de la barra inferior (más la zona segura). */}
         <main className="flex flex-1 flex-col pb-[calc(76px+env(safe-area-inset-bottom))] lg:pb-0">
-          <PolicyNoticeBar />
+          <PendingActionsBanner />
           <PageContainer className="grow py-6 lg:py-8">
             <Outlet />
           </PageContainer>

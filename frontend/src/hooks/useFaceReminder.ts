@@ -16,7 +16,7 @@ interface UseFaceReminderOptions {
 export interface FaceReminderState {
   /** El aviso que corresponde mostrar ahora, o `null` (sin permiso, sin dato, ya registrado o descartado). */
   reminder: FaceReminder | null
-  /** Descarta ese aviso para esta persona en este navegador; cada aviso se descarta por separado. */
+  /** Descarta ese aviso para esta persona en este navegador; solo la invitación se descarta. */
   dismiss: (id: FaceReminderId) => void
 }
 
@@ -27,27 +27,19 @@ export interface FaceReminderState {
 export function useFaceReminder({ invite, enabled = true }: UseFaceReminderOptions): FaceReminderState {
   const { data: user } = useAuth()
   const { hasPermission } = usePermissions()
-  // Los tres avisos se descartan por separado: descartar uno no oculta para siempre otro.
+  // Solo la invitación se descarta; "Revisa tu autorización" y "Termina tu registro" no (aunque haya un valor guardado).
   const [faceDismissed, dismissFace] = useDismissedReminder(user?.id, 'face')
-  const [faceFinishDismissed, dismissFaceFinish] = useDismissedReminder(user?.id, 'face-finish')
-  const [faceReviewDismissed, dismissFaceReview] = useDismissedReminder(user?.id, 'face-review')
   // Sin permiso (o sin la condición extra) no se consulta; sin dato no se recuerda nada.
   const biometrics = useBiometricState(enabled && hasPermission('biometrics.manage-own'))
 
-  const dismissed: FaceReminderId[] = [
-    ...(faceDismissed ? (['face'] as const) : []),
-    ...(faceFinishDismissed ? (['face-finish'] as const) : []),
-    ...(faceReviewDismissed ? (['face-review'] as const) : []),
-  ]
+  const dismissed: FaceReminderId[] = faceDismissed ? ['face'] : []
   const reminder = computeFaceReminder({ state: biometrics.data, dismissed, to: FACE_PROFILE_ROUTE, invite })
 
   const dismiss = useCallback(
     (id: FaceReminderId) => {
       if (id === 'face') dismissFace()
-      if (id === 'face-finish') dismissFaceFinish()
-      if (id === 'face-review') dismissFaceReview()
     },
-    [dismissFace, dismissFaceFinish, dismissFaceReview],
+    [dismissFace],
   )
 
   return { reminder, dismiss }

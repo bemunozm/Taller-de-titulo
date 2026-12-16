@@ -581,22 +581,18 @@ describe('Te falta completar (recordatorios de la configuración inicial)', () =
     expect(screen.queryByText('Reconocimiento en el acceso')).not.toBeInTheDocument()
   })
 
-  it('descartar "Reconocimiento en el acceso" o "Termina tu registro" no oculta para siempre "Revisa tu autorización"', async () => {
-    const user = userEvent.setup()
+  it('"Revisa tu autorización" no se puede descartar y un descarte guardado antes no la oculta', async () => {
     signIn([...RESIDENT_PERMISSIONS, 'biometrics.manage-own'])
     window.localStorage.setItem(dismissedReminderKey('res-1', 'face'), '1')
     window.localStorage.setItem(dismissedReminderKey('res-1', 'face-finish'), '1')
+    window.localStorage.setItem(dismissedReminderKey('res-1', 'face-review'), '1')
     reply({ face: makeBiometricStateWire({ consent: { grantedAt: '2026-12-01T09:00:00.000Z', textVersion: '0.9', current: false } }) })
     await renderLoaded()
 
     const reminders = await screen.findByRole('region', { name: 'Te falta completar' })
     expect(within(reminders).getByText('Revisa tu autorización')).toBeInTheDocument()
     expect(within(reminders).getByRole('link', { name: 'Revisar: Revisa tu autorización' })).toHaveAttribute('href', '/my-profile#reconocimiento')
-
-    // Cada aviso se descarta con su propia clave.
-    await user.click(within(reminders).getByRole('button', { name: 'Descartar: Revisa tu autorización' }))
-    expect(window.localStorage.getItem(dismissedReminderKey('res-1', 'face-review'))).toBe('1')
-    expect(screen.queryByText('Revisa tu autorización')).not.toBeInTheDocument()
+    expect(within(reminders).queryByRole('button', { name: 'Descartar: Revisa tu autorización' })).not.toBeInTheDocument()
   })
 
   it('sin familia no se invita a registrar el rostro, pero sí se recuerda terminar o revisar', async () => {
