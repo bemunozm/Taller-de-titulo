@@ -19,6 +19,7 @@ tracks) viven en `guardian_pipeline.py` y `guardian_rules.py`, que comparte con
   no se muestra ni decide nada;
 * heartbeat con métricas de rendimiento.
 """
+import base64
 import concurrent.futures
 import logging
 import sys
@@ -26,7 +27,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -80,6 +81,11 @@ HEARTBEAT_SECONDS = 30.0
 # Si el hilo de envio de pasos ya tiene mas de N pasos pendientes (cada uno puede esperar el presupuesto de la
 # comparacion de rostro), los siguientes se envian SIN comparar: la comparacion nunca acumula retraso.
 MAX_PENDING_PASSAGES_FOR_IDENTITY = 3
+FACE_SHOT_JPEG_QUALITY = 90                # recortes alineados 112x112 de auditoría (`face_shots`)
+
+
+def _box_area(box) -> float:
+    return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
 BACKLOG_WARN_INTERVAL_S = 60.0
 # Un cuadro idéntico durante más de esto en una cámara con zona gate-safety = stream congelado.
 GATE_FROZEN_FRAME_SECONDS = 4.0
@@ -308,7 +314,13 @@ class GuardianWorker:
                 threshold=float(settings.LPR_FACE_MATCH_THRESHOLD),
                 min_margin=float(settings.LPR_FACE_MATCH_MIN_MARGIN),
                 budget_seconds=float(settings.LPR_FACE_MATCH_BUDGET_SECONDS),
-                name=str(getattr(self.cfg, 'camera_id', 'cam')))
+                name=str(getattr(self.cfg, 'camera_id', 'cam')),
+                aggregation=str(settings.LPR_FACE_AGGREGATION), topk=int(settings.LPR_FACE_TOPK),
+                norm_weight=float(settings.LPR_FACE_NORM_WEIGHT),
+                norm_candidates=int(settings.LPR_FACE_NORM_CANDIDATES),
+                send_detail=bool(settings.LPR_FACE_SEND_AUDIT_DETAIL),
+                crop_user_ids=bool(settings.LPR_FACE_AUDIT_CROP_USER_IDS),
+                crop_margin=float(settings.LPR_FACE_AUDIT_CROP_MARGIN))
         return self._shadow_identifier
 
     def _face_collector_or_create(self) -> FaceCollector:
@@ -316,6 +328,12 @@ class GuardianWorker:
             self._face_collector = FaceCollector(
                 min_quality=float(settings.LPR_FACE_MIN_QUALITY),
                 head_fraction=float(settings.LPR_FACE_HEAD_FRACTION),
+                min_width_ratio=float(settings.LPR_FACE_MIN_WIDTH_RATIO),
+                max_width_ratio=float(settings.LPR_FACE_MAX_WIDTH_RATIO),
+                ambiguity_ratio=float(settings.LPR_FACE_AMBIGUITY_RATIO),
+                pool_size=int(settings.LPR_FACE_POOL_SIZE), shots=int(settings.LPR_FACE_SHOTS),
+                window_s=float(settings.LPR_FACE_CROSSING_WINDOW_S),
+                min_separation_s=float(settings.LPR_FACE_SHOT_MIN_SEPARATION_S),
                 name=str(getattr(self.cfg, 'camera_id', 'cam')))
         return self._face_collector
 
@@ -581,9 +599,33 @@ class GuardianWorker:
         if tracks is None:
             return
         try:
-            self._face_collector_or_create().submit(frame, now, tracks)
+            self._face_collector_or_create().submit(frame, now, self._canonical_people(tracks))
         except Exception:
             logging.exception('Error ofreciendo el cuadro al módulo de rostro de %s', self.cfg.camera_id)
+
+    def _canonical_people(self, tracks) -> List[Tuple[int, Tuple[float, float, float, float], float]]:
+        """Las personas del cuadro con su identidad CANÓNICA en lugar del `track_id` crudo de ByteTrack.
+
+        Punto de enganche: el motor de reglas (`GuardianRules`) ya sabe qué id nuevo reemplaza a cuál
+        (re-enlace: mismo lugar, hasta `relink_seconds` después de perderse) y hereda su estado; aquí se le
+        pide esa identidad (`person_ids`, tras `pipeline.process`, que ya corrió `rules.update` de este
+        cuadro). El colector guarda por ella y el paso (`PassageDecision.person_id`) la usa para tomar los
+        recortes, así que un cambio de id a mitad del recorrido ni pierde ni mezcla recortes. Si dos tracks
+        crudos del cuadro comparten identidad se conserva el de caja mayor. Reglas sin identidad = el id crudo."""
+        lookup = getattr(self.rules, 'person_ids', None)
+        mapping: Dict[int, int] = {}
+        if callable(lookup):
+            try:
+                mapping = dict(lookup([t[0] for t in tracks]))
+            except Exception:
+                logging.exception('Error leyendo la identidad de las personas de %s', self.cfg.camera_id)
+        people: Dict[int, Tuple[int, Tuple[float, float, float, float], float]] = {}
+        for track_id, box, conf in tracks:
+            key = int(mapping.get(track_id, track_id))
+            current = people.get(key)
+            if current is None or _box_area(box) > _box_area(current[1]):
+                people[key] = (key, box, conf)
+        return list(people.values())
 
     def _take_face(self, track_id: int) -> Optional[FaceShot]:
         """El mejor rostro del track del paso (libera sus candidatos) o None. Solo con el nivel
@@ -598,14 +640,19 @@ class GuardianWorker:
             return None
         return shot if self.face_mode != FACE_MODE_OFF else None
 
-    def _take_face_shots(self, track_id: int) -> FaceShots:
-        """Como `_take_face` pero con los recortes alineados de los candidatos (nivel `shadow`). Libera el track.
-        Nunca lanza: sin rostro el paso se envía igual (y sin `identity`)."""
+    def _take_face_shots(self, track_id: int, crossed_at: Optional[float] = None,
+                         limit: Optional[int] = None) -> FaceShots:
+        """Como `_take_face` pero con los recortes alineados de los candidatos de la ventana del cruce. Libera la
+        persona. Nunca lanza: sin rostro el paso se envía igual (y sin `identity`). Un colector que solo conoce
+        `take` (API anterior) entrega solo el mejor rostro."""
         collector = self._face_collector
         if collector is None:
             return FaceShots(best=None, aligned=[], detecting=False)
         try:
-            shots = collector.take_shots(track_id)
+            if hasattr(collector, 'take_shots'):
+                shots = collector.take_shots(track_id, crossed_at=crossed_at, limit=limit)
+            else:
+                shots = FaceShots(best=collector.take(track_id), aligned=[])
         except Exception:
             logging.exception('Error leyendo el rostro del paso de %s', self.cfg.camera_id)
             return FaceShots(best=None, aligned=[], detecting=False)
@@ -625,11 +672,44 @@ class GuardianWorker:
                             'hasta que la cola baje', self.cfg.camera_id, pending)
         return True
 
+    def _attach_face_shots(self, payload: Dict[str, Any], shots: FaceShots) -> None:
+        """`face_shots` del paso (auditoría): hasta K recortes alineados 112x112 como JPEG (calidad 90) con su
+        calidad, puntaje del detector, norma del vector (o null) y `dt` (segundos respecto del cruce), en el MISMO
+        orden que `identity.crops`. Solo en modo `shadow`, si el paso lleva `identity` y hubo recortes; con
+        `LPR_FACE_SEND_AUDIT_DETAIL` apagado tampoco viaja el detalle de `identity`. Nunca lanza: ante cualquier
+        problema el paso sale sin el detalle (y sin `identity.crops`, que quedaría desalineado)."""
+        identity = payload.get('identity')
+        if (not bool(settings.LPR_FACE_SEND_AUDIT_DETAIL) or not self._shadow_wanted or not isinstance(identity, dict)
+                or not shots.items):
+            if isinstance(identity, dict):
+                identity.pop('crops', None)
+            return
+        try:
+            out: List[Dict[str, Any]] = []
+            for item in shots.top():
+                ok, buf = cv2.imencode('.jpg', item.aligned, [int(cv2.IMWRITE_JPEG_QUALITY), FACE_SHOT_JPEG_QUALITY])
+                if not ok:
+                    raise ValueError('no se pudo codificar un recorte alineado')
+                norm = item.norm if item.norm is not None and np.isfinite(item.norm) else None
+                out.append({'jpeg_b64': base64.b64encode(buf.tobytes()).decode('ascii'),
+                            'quality': round(min(1.0, max(0.0, float(item.quality))), 4),
+                            'det_score': round(min(1.0, max(0.0, float(item.det_score))), 4),
+                            'norm': None if norm is None else round(float(norm), 3),
+                            'dt': round(min(600.0, max(-600.0, float(item.dt))), 3)})
+            if out:
+                payload['face_shots'] = out
+                if isinstance(identity, dict) and len(identity.get('crops') or ()) != len(out):
+                    identity.pop('crops', None)         # nunca desalineado con `face_shots`
+        except Exception:
+            logging.exception('Error preparando los recortes de rostro del paso de %s', self.cfg.camera_id)
+            if isinstance(identity, dict):
+                identity.pop('crops', None)
+
     def _identify_passage(self, shots: FaceShots) -> Optional[Dict[str, Any]]:
         """`identity` del paso (nivel `shadow`) o None. Corre en el hilo de envío del paso, con presupuesto
         (`LPR_FACE_MATCH_BUDGET_SECONDS`); nunca lanza ni retrasa el paso más allá de él."""
         try:
-            return self._shadow_identifier_or_create().identify(shots.aligned)
+            return self._shadow_identifier_or_create().identify(shots)
         except Exception:
             logging.exception('Error comparando el rostro del paso de %s', self.cfg.camera_id)
             return None
@@ -769,18 +849,21 @@ class GuardianWorker:
             'snapshot_jpeg_b64': snapshot_b64,
         }
         shadow = self._shadow_wanted
-        if shadow:
-            shots = self._take_face_shots(decision.track_id)
-            face = shots.best
-        else:
-            shots, face = None, self._take_face(decision.track_id)
-        if face is not None:
-            payload['face_jpeg_b64'] = face.b64()
-            payload['face_quality'] = round(min(1.0, max(0.0, face.quality)), 4)
-        if shadow and shots is not None and shots.detecting and not self._identity_backlogged():
+        # La persona del paso por su identidad canónica (estable ante cambios de id de ByteTrack).
+        person = getattr(decision, 'person_id', -1)
+        person = person if person >= 0 else decision.track_id
+        # En `shadow` se piden más candidatos que K: `ShadowIdentifier` los reordena por la norma del vector.
+        limit = max(int(settings.LPR_FACE_SHOTS), int(settings.LPR_FACE_NORM_CANDIDATES)) if shadow else None
+        shots = self._take_face_shots(person, decision.crossed_at, limit)
+        if shadow and shots.detecting and not self._identity_backlogged():
             identity = self._identify_passage(shots)
             if identity is not None:
                 payload['identity'] = identity
+        face = shots.best_now()
+        if face is not None:
+            payload['face_jpeg_b64'] = face.b64()
+            payload['face_quality'] = round(min(1.0, max(0.0, face.quality)), 4)
+        self._attach_face_shots(payload, shots)
         logging.info('[VIGILIA-BITACORA] PASO %s en %s. Tracker ID: %s', decision.direction,
                      self.cfg.camera_id, decision.track_id)
         status = post_pedestrian_passage(self.cfg.backend_url, payload, dry_run=self.cfg.dry_run)
