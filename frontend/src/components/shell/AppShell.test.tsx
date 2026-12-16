@@ -11,6 +11,8 @@ const authState = vi.hoisted(() => ({ user: null as unknown }))
 vi.mock('@/hooks/useAuth', () => ({
   useAuth: () => ({ data: authState.user, isLoading: false, isError: false, logout: vi.fn() }),
 }))
+// El banner de pendientes consulta el estado del rostro (sin HTTP real ni VITE_API_URL en CI).
+vi.mock('@/lib/axios', () => ({ default: { get: vi.fn(async () => new Promise(() => {})), post: vi.fn(), delete: vi.fn() } }))
 vi.mock('@/api/FeedbackAPI', () => ({ getFeedbackAvailability: vi.fn(async () => false), sendFeedback: vi.fn() }))
 vi.mock('@/api/AccessAPI', () => ({ manualOpen: vi.fn() }))
 vi.mock('@/api/GateSafetyAPI', () => ({ getGateSafetyStatus: vi.fn(async () => 'not-configured') }))

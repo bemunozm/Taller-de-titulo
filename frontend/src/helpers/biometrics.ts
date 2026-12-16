@@ -182,8 +182,9 @@ export function buildFaceSummaryRow(state: BiometricState | null | undefined, in
 }
 
 /**
- * Cada aviso se descarta por separado (su id es su clave de descarte): quien descarta "Reconocimiento en el acceso" o
- * "Termina tu registro" no deja de ver "Revisa tu autorización", que es otro aviso y puede aparecer después.
+ * Solo la invitación (`face`) se puede descartar para siempre: el consentimiento debe ser libre (Ley 21.719). Las
+ * renovaciones (`face-review`, `face-finish`) son pendientes de quien ya empezó: no se descartan, y un descarte
+ * guardado antes de esta regla no las oculta.
  */
 export type FaceReminderId = Extract<OnboardingReminder['id'], 'face' | 'face-finish' | 'face-review'>
 export type FaceReminder = Omit<OnboardingReminder, 'id'> & { id: FaceReminderId }
@@ -210,14 +211,14 @@ export function computeFaceReminder({ state, dismissed = [], to = null, invite =
   if (!isFaceInvitationDue(state, invite)) return null
   const status = faceEnrollmentStatus(state)
   if (status === 'enrolled') return null
-  const action = { to, dismissible: true } as const
+  const action = { to } as const
   let reminder: FaceReminder
   if (status === 'consent_outdated') {
-    reminder = { ...action, id: 'face-review', title: 'Revisa tu autorización', detail: 'La autorización cambió y hay que aceptarla de nuevo para seguir con tu registro.', actionLabel: 'Revisar' }
+    reminder = { ...action, id: 'face-review', title: 'Revisa tu autorización', detail: 'La autorización cambió y hay que aceptarla de nuevo para seguir con tu registro.', actionLabel: 'Revisar', dismissible: false }
   } else if (status === 'incomplete') {
-    reminder = { ...action, id: 'face-finish', title: 'Termina tu registro', detail: `Faltan ${pluralTakes(faceProgress(state).remaining)} para completarlo.`, actionLabel: 'Continuar' }
+    reminder = { ...action, id: 'face-finish', title: 'Termina tu registro', detail: `Faltan ${pluralTakes(faceProgress(state).remaining)} para completarlo.`, actionLabel: 'Continuar', dismissible: false }
   } else {
-    reminder = { ...action, id: 'face', title: 'Reconocimiento en el acceso', detail: 'Puedes configurarlo cuando quieras, con unas tomas desde la cámara de tu equipo.', actionLabel: 'Configurar' }
+    reminder = { ...action, id: 'face', title: 'Reconocimiento en el acceso', detail: 'Puedes configurarlo cuando quieras, con unas tomas desde la cámara de tu equipo.', actionLabel: 'Configurar', dismissible: true }
   }
-  return dismissed.includes(reminder.id) ? null : reminder
+  return reminder.id === 'face' && dismissed.includes('face') ? null : reminder
 }

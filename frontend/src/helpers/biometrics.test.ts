@@ -268,21 +268,19 @@ describe('computeFaceReminder', () => {
     expect(computeFaceReminder({ state: consented({ enrolled: true }) })).toBeNull()
   })
 
-  it('cada aviso se descarta por separado: descartar uno no oculta los otros', () => {
+  it('solo la invitación se descarta: un descarte guardado no oculta outdated ni incomplete', () => {
     const outdated = makeBiometricState({ consent: { ...CURRENT_CONSENT, current: false } })
     const incomplete = consented({ enrollments: [makeEnrollment('front')] })
 
-    expect(computeFaceReminder({ state: makeBiometricState() })).toMatchObject({ id: 'face' })
-    expect(computeFaceReminder({ state: incomplete })).toMatchObject({ id: 'face-finish' })
-    expect(computeFaceReminder({ state: outdated })).toMatchObject({ id: 'face-review' })
+    expect(computeFaceReminder({ state: makeBiometricState() })).toMatchObject({ id: 'face', dismissible: true })
+    expect(computeFaceReminder({ state: incomplete })).toMatchObject({ id: 'face-finish', dismissible: false })
+    expect(computeFaceReminder({ state: outdated })).toMatchObject({ id: 'face-review', dismissible: false })
 
-    // Descartar "Reconocimiento en el acceso" y "Termina tu registro" NO oculta "Revisa tu autorización".
-    expect(computeFaceReminder({ state: outdated, dismissed: ['face', 'face-finish'] })).toMatchObject({ id: 'face-review', title: 'Revisa tu autorización' })
-    expect(computeFaceReminder({ state: incomplete, dismissed: ['face', 'face-review'] })).toMatchObject({ id: 'face-finish' })
+    const all = ['face', 'face-finish', 'face-review'] as const
+    expect(computeFaceReminder({ state: outdated, dismissed: all })).toMatchObject({ id: 'face-review', title: 'Revisa tu autorización' })
+    expect(computeFaceReminder({ state: incomplete, dismissed: all })).toMatchObject({ id: 'face-finish' })
     expect(computeFaceReminder({ state: makeBiometricState(), dismissed: ['face-finish', 'face-review'] })).toMatchObject({ id: 'face' })
-    // Sí se oculta el aviso que se descartó.
-    expect(computeFaceReminder({ state: outdated, dismissed: ['face-review'] })).toBeNull()
-    expect(computeFaceReminder({ state: incomplete, dismissed: ['face-finish'] })).toBeNull()
+    expect(computeFaceReminder({ state: makeBiometricState(), dismissed: ['face'] })).toBeNull()
   })
 
   it('cambia según lo que falta y usa el destino que se le pase', () => {
