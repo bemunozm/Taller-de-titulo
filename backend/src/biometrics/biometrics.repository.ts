@@ -21,6 +21,18 @@ import {
 } from './biometrics.constants';
 
 /** Consentimiento tal como lo lee el servicio (sin relaciones). */
+/** Cuántos vectores aprendidos tiene la persona y cuándo se creó el último. */
+export interface LearnedVectorsGroup {
+  count: number;
+  lastAt: Date | null;
+}
+
+/** Lo que la persona ve de los vectores que NO subió ella. */
+export interface LearnedVectorsSummary {
+  cameraConfirmed: LearnedVectorsGroup;
+  derived: LearnedVectorsGroup;
+}
+
 export interface ConsentRecord {
   id: string;
   organizationId: string;
@@ -188,6 +200,31 @@ function enrollmentOf(row: SqlRow): EnrollmentRecord {
 }
 
 /**
+ * Da de baja los vectores derivados (`selfie_derived`) de la persona: salen de
+ * sus selfies, así que cuando una selfie cambia o se borra dejan de valer. No
+ * tienen recorte propio (`photoKey` NULL): quedan purgados en el acto.
+ * Devuelve cuántos se descartaron.
+ */
+export async function invalidateDerived(
+  execute: SqlExecutor,
+  userId: string,
+  organizationId: string,
+): Promise<number> {
+  const rows = rowsOf(
+    await execute(
+      `WITH dropped AS (
+         UPDATE "face_enrollments" SET "embedding" = NULL, "deletedAt" = now(), "purgedAt" = now()
+          WHERE "userId" = $1 AND "organizationId" = $2 AND "source" = 'selfie_derived'
+            AND "deletedAt" IS NULL
+          RETURNING 1
+       ) SELECT count(*)::int AS "dropped" FROM dropped`,
+      [userId, organizationId],
+    ),
+  );
+  return Number(rows[0]?.dropped ?? 0);
+}
+
+/**
  * Acceso a datos del módulo `biometrics` (SQL directo: bloqueos de fila,
  * CTE y transacciones que el servicio no debe conocer). Las transacciones que
  * tocan el consentimiento lo BLOQUEAN primero (`FOR UPDATE`): así serializan
@@ -238,10 +275,43 @@ export class BiometricsRepository {
       await this.dataSource.query(
         `SELECT ${ENROLLMENT_COLUMNS} FROM "face_enrollments"
           WHERE "userId" = $1 AND "organizationId" = $2 AND "deletedAt" IS NULL
+            AND "source" = 'selfie'
           ORDER BY "createdAt", "id"`,
         [userId, organizationId],
       ),
     ).map(enrollmentOf);
+  }
+
+  /**
+   * Resumen de los vectores APRENDIDOS de la persona (cámara confirmada y
+   * derivados de sus selfies): solo cuántos hay activos y la fecha del último.
+   * Sin ids, vectores ni imágenes: es lo que la persona ve de sí misma.
+   */
+  async summarizeLearnedVectors(
+    userId: string,
+    organizationId: string,
+  ): Promise<LearnedVectorsSummary> {
+    const rows = rowsOf(
+      await this.dataSource.query(
+        `SELECT "source"::text AS "source", count(*)::int AS "total", max("createdAt") AS "lastAt"
+           FROM "face_enrollments"
+          WHERE "userId" = $1 AND "organizationId" = $2 AND "deletedAt" IS NULL
+            AND "source"::text IN ('camera_confirmed', 'selfie_derived')
+          GROUP BY "source"`,
+        [userId, organizationId],
+      ),
+    );
+    const pick = (source: string): LearnedVectorsGroup => {
+      const row = rows.find((candidate) => candidate.source === source);
+      return {
+        count: row ? Number(row.total) : 0,
+        lastAt: row?.lastAt instanceof Date ? row.lastAt : null,
+      };
+    };
+    return {
+      cameraConfirmed: pick('camera_confirmed'),
+      derived: pick('selfie_derived'),
+    };
   }
 
   /**
@@ -387,16 +457,25 @@ export class BiometricsRepository {
               `WITH replaced AS (
                  UPDATE "face_enrollments" SET "embedding" = NULL, "deletedAt" = now()
                   WHERE "userId" = $1 AND "organizationId" = $3 AND "pose" = $2 AND "deletedAt" IS NULL
+                    AND "source" = 'selfie'
                   RETURNING "id", "photoKey"
                ) SELECT "id", "photoKey" FROM replaced`,
               [input.userId, input.pose, input.organizationId],
             ),
           ),
         );
+        // Los derivados salen de las selfies: al cambiar una, se descartan todos
+        // (se regeneran aparte). No tienen recorte propio que borrar.
+        await invalidateDerived(
+          (sql, params) => manager.query(sql, params),
+          input.userId,
+          input.organizationId,
+        );
         const [counted] = rowsOf(
           await manager.query(
             `SELECT count(*)::int AS "active" FROM "face_enrollments"
-              WHERE "userId" = $1 AND "organizationId" = $2 AND "deletedAt" IS NULL`,
+              WHERE "userId" = $1 AND "organizationId" = $2 AND "deletedAt" IS NULL
+                AND "source" = 'selfie'`,
             [input.userId, input.organizationId],
           ),
         );
@@ -447,7 +526,8 @@ export class BiometricsRepository {
     const active = rowsOf(
       await execute(
         `SELECT "pose", "model", "embedding" FROM "face_enrollments"
-          WHERE "userId" = $1 AND "organizationId" = $2 AND "deletedAt" IS NULL`,
+          WHERE "userId" = $1 AND "organizationId" = $2 AND "deletedAt" IS NULL
+            AND "source" = 'selfie'`,
         [input.userId, input.organizationId],
       ),
     );
@@ -518,11 +598,19 @@ export class BiometricsRepository {
                "deletedAt" = now(),
                "purgedAt" = CASE WHEN "photoKey" IS NULL THEN now() ELSE NULL END
              WHERE "id" = $1 AND "userId" = $2 AND "organizationId" = $3 AND "deletedAt" IS NULL
+               AND "source" = 'selfie'
              RETURNING ${ENROLLMENT_COLUMNS}, "photoKey"
            ) SELECT * FROM purged`,
           [id, userId, organizationId],
         ),
       );
+      if (row) {
+        await invalidateDerived(
+          (sql, params) => manager.query(sql, params),
+          userId,
+          organizationId,
+        );
+      }
       return row
         ? { enrollment: enrollmentOf(row), photos: photosOf([row]) }
         : null;
@@ -539,7 +627,8 @@ export class BiometricsRepository {
       await this.dataSource.query(
         `SELECT "photoKey" FROM "face_enrollments"
           WHERE "id" = $1 AND "userId" = $2 AND "organizationId" = $3
-            AND "deletedAt" IS NULL AND "photoKey" IS NOT NULL`,
+            AND "deletedAt" IS NULL AND "photoKey" IS NOT NULL
+            AND "source" = 'selfie'`,
         [id, userId, organizationId],
       ),
     );
@@ -588,6 +677,7 @@ export class BiometricsRepository {
              SELECT count(*)::int AS "active", COALESCE(bool_or(e."pose" = 'front'), false) AS "hasFront"
                FROM "face_enrollments" e
               WHERE e."userId" = c."userId" AND e."organizationId" = c."organizationId" AND e."deletedAt" IS NULL
+                AND e."source" = 'selfie'
            ) p
           WHERE ${where}
           ORDER BY c."grantedAt" DESC, c."id"

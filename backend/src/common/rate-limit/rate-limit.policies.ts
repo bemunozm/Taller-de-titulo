@@ -185,6 +185,13 @@ export interface RateLimitPolicy {
  *  - `biometrics-review-proposal`: revelar la propuesta de un paso (`GET
  *    /biometrics/review/passages/:passageId/proposal`, por usuario). Una lectura
  *    por paso revisado: 120 por minuto cubre revisar de corrido.
+ *  - `biometrics-review-shot`: un recorte de auditoria de un paso (`GET
+ *    /biometrics/review/passages/:passageId/shots/:position`, por usuario). La
+ *    revision carga una miniatura por recorte (hasta 5 por paso, 25 pasos por
+ *    pagina): 300 por minuto cubre una pagina entera y frena el raspado.
+ *  - `biometrics-derived`: generar la galeria degradada (`POST
+ *    /biometrics/derived/regenerate`, por usuario). Cada llamada recorre a las
+ *    personas registradas y llama al manager: 6 por minuto.
  *  - `face-gallery-read`: galeria de rostros que el worker Guardian descarga para
  *    identificar en sombra (`GET /workers/face-gallery`, por API key de
  *    servicio). Es el UNICO camino por el que un vector sale del backend: 30 por
@@ -244,6 +251,8 @@ export const RATE_LIMIT_POLICIES = {
   'biometrics-review-duplicates': { limit: 6, ttl: MINUTE_MS },
   'biometrics-review-people': { limit: 60, ttl: MINUTE_MS },
   'biometrics-review-proposal': { limit: 120, ttl: MINUTE_MS },
+  'biometrics-review-shot': { limit: 300, ttl: MINUTE_MS },
+  'biometrics-derived': { limit: 6, ttl: MINUTE_MS },
   'face-gallery-read': { limit: 30, ttl: MINUTE_MS },
   'feedback-send': { limit: 5, ttl: 60 * MINUTE_MS },
 } as const satisfies Record<string, RateLimitPolicy>;

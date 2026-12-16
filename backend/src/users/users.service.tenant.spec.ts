@@ -1204,11 +1204,17 @@ describe('UsersService — condominio y RoleAssignmentPolicy (Fase 4 · P5.A)', 
       const before = login('user-a');
       // El cierre al deshabilitar falla por completo: la sesión queda en la BD.
       deleteUserSessions.mockRejectedValueOnce(new Error('adapter down'));
-      managerQuery.mockImplementationOnce(() => Promise.resolve([]));
-      managerQuery.mockRejectedValueOnce(new Error('db down'));
+      // Falla solo el borrado de la tabla `session` (no cuenta cuántas consultas
+      // hace la purga biométrica antes).
+      managerQuery.mockImplementation((sql: string) =>
+        sql.includes('"session"')
+          ? Promise.reject(new Error('db down'))
+          : Promise.resolve([]),
+      );
       await expect(service.disableForActor('user-a', ADMIN_A)).rejects.toThrow(
         InternalServerErrorException,
       );
+      managerQuery.mockReset().mockResolvedValue([]);
       expect(isAlive('user-a', before)).toBe(true);
       // better-auth no conoce el soft-delete: un login sigue creando sesión.
       const whileDisabled = login('user-a');

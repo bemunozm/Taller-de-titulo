@@ -31,6 +31,12 @@ export function assertCoherentIdentity(identity: {
   frames?: number;
   threshold?: number;
   minMargin?: number;
+  /**
+   * Cómo juntó los cuadros el worker. La mayoría de votos (`votes*2 > frames`)
+   * solo se exige con `vote` o sin dato: con `topk`/`mean` la identidad sale de
+   * los puntajes y `votes` puede ser minoría.
+   */
+  aggregation?: string | null;
 }): void {
   if (identity.userId !== null && identity.reason !== 'identified') {
     throw new BadRequestException(
@@ -63,8 +69,13 @@ function assertCoherentIdentifiedNumbers(identity: {
   frames?: number;
   threshold?: number;
   minMargin?: number;
+  aggregation?: string | null;
 }): void {
   const { score, margin, votes, frames, threshold, minMargin } = identity;
+  const needsMajority =
+    identity.aggregation === undefined ||
+    identity.aggregation === null ||
+    identity.aggregation === 'vote';
   const tolerance = IDENTITY_ROUNDING_TOLERANCE;
   const coherent =
     typeof score === 'number' &&
@@ -77,10 +88,10 @@ function assertCoherentIdentifiedNumbers(identity: {
     margin >= minMargin - tolerance &&
     votes >= 1 &&
     votes <= frames &&
-    votes * 2 > frames;
+    (!needsMajority || votes * 2 > frames);
   if (!coherent) {
     throw new BadRequestException(
-      'identity con reason "identified" es incoherente: exige score >= threshold, margin >= minMargin, 1 <= votes <= frames y votes*2 > frames',
+      'identity con reason "identified" es incoherente: exige score >= threshold, margin >= minMargin, 1 <= votes <= frames y, con aggregation "vote" o ausente, votes*2 > frames',
     );
   }
 }

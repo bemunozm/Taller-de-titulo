@@ -360,7 +360,12 @@ describe('DataExportService (Fase 4 · P7.R)', () => {
           },
         ],
         enrollments: [
-          { pose: 'front', createdAt: T0.toISOString(), quality: 0.93 },
+          {
+            pose: 'front',
+            source: 'selfie',
+            createdAt: T0.toISOString(),
+            quality: 0.93,
+          },
         ],
         faceIdentifications: [
           {

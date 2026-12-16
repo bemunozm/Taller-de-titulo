@@ -11,8 +11,12 @@
     "upload": { "field": "file", "contentType": "image/jpeg (validado por firma de bytes FF D8 FF, no por el mimetype declarado)", "maxBytes": 2097152, "poseField": "pose" },
     "embedding": { "dimensions": 512, "dtype": "float32 little-endian", "bytes": 2048, "norm": "~1 (tolerancia 0,02)" },
     "alignedCrop": { "size": "112x112", "contentType": "image/jpeg", "maxBytes": 65536 },
-    "sources": ["selfie", "camera"],
-    "sourcesNote": "Solo `selfie` esta implementado; `camera` queda reservado en el enum.",
+    "sources": ["selfie", "camera", "camera_confirmed", "selfie_derived"],
+    "sourcesNote": "selfie = foto subida por la persona (la UNICA fuente que cuenta para estar 'registrada': enrolled, minPoses, UNIQUE por pose, listado propio, borrado propio). camera_confirmed = recorte alineado de la camara de Acceso que un revisor CONFIRMO como esa persona (pose 'camera', sourcePassageId = paso de origen; maximo 10 activos por persona y condominio, se da de baja el mas viejo). selfie_derived = vector derivado degradando sus propias selfies (sin recorte propio; maximo 20; solo con FACE_GALLERY_DERIVED_ENABLED). camera = reservado, sin uso. Solo `selfie` es visible para el residente.",
+    "enrollmentPoses": ["front", "left", "right", "down", "up", "camera"],
+    "enrollmentPosesNote": "Valores de face_enrollments.pose. 'camera' NUNCA se pide ni se muestra al residente (constants.poses sigue siendo las 5 del registro propio) y solo existe con source camera_confirmed.",
+    "cameraLearning": { "maxActivePerPerson": 10, "maxShotsPerConfirmation": 3, "maxDerivedPerPerson": 20, "embedAlignedMaxCrops": 10 },
+    "galleryVectorLimits": { "maxVectorsPerPerson": 38, "maxVectorsTotal": 20000, "perSource": { "selfie": 8, "camera_confirmed": 10, "selfie_derived": 20 } },
     "revokeReasons": ["self", "admin_on_request", "account_disabled", "erasure", "text_changed", "underage", "inactive"],
     "revokeReasonsNote": "self/admin_on_request: revocacion expresa (por persona Y condominio); account_disabled/erasure: la cuenta se deshabilita o anonimiza, o se suprime por RUT (todos los condominios); text_changed: la persona acepta una version nueva del texto; underage: la edad registrada de la cuenta pasa a menos de 18 (perfil propio o edicion por administracion; todos los condominios); inactive: sin actividad por RETENTION_BIOMETRICS_INACTIVE_DAYS (barrido de retencion, por condominio).",
     "rejectionReasons": ["no_face", "multiple_faces", "face_too_small", "blurry", "wrong_pose", "low_quality", "different_person"],
@@ -44,7 +48,8 @@
       "consentTextVersion": "string (version vigente del texto)",
       "consentText": "string (texto EXACTO, en espanol, de la version vigente; la pantalla debe mostrar este texto y no otro. Se guarda su SHA-256 junto al consentimiento; cambiar el texto exige subir consentTextVersion)",
       "consent": "null | { grantedAt: ISO 8601, textVersion: string, current: boolean (textVersion === consentTextVersion) }",
-      "enrollments": "[{ id: uuid, pose, quality: number, createdAt: ISO 8601 }] (solo poses activas, mas antigua primero)",
+      "enrollments": "[{ id: uuid, pose, quality: number, createdAt: ISO 8601 }] (solo poses activas de source selfie, mas antigua primero; los vectores de camara y derivados NO se listan aqui)",
+      "learnedVectors": "{ cameraConfirmed: { count, lastAt: ISO | null }, derived: { count, lastAt: ISO | null } }: cuantos vectores ACTIVOS tiene la persona que NO subio ella (aprendidos de recortes de camara que un administrador confirmo como ella, y derivados de sus propias selfies) y la fecha del ultimo. Solo conteo y fecha: sin ids, vectores ni imagenes. Revocar el consentimiento los borra. GET /privacy/export (data-export) los lista ademas por source/pose/createdAt/quality.",
       "poses": "constants.poses",
       "requiredPoses": "constants.requiredPoses",
       "minPoses": "constants.minPoses",
@@ -129,6 +134,14 @@
       "errors": { "400": "el super-administrador no indico organizationId, organizationId no es un UUID, o query y body no coinciden", "404": "la persona no tiene biometria en ese condominio (no se revela si existe en otro)" },
       "behaviour": "Revoca y purga a pedido de la persona EN UN SOLO CONDOMINIO (revokeReason admin_on_request, revokedById = el administrador; el consentimiento de otro condominio no se toca): el de la sesion del administrador de condominio, o el `organizationId` explicito del super-administrador. Idempotente. Funciona con el interruptor apagado.",
       "audit": "module BIOMETRICS, action CONSENT_REVOKE, entityType BiometricConsent, con el actor administrador"
+    },
+    "derivedRegenerate": {
+      "method": "POST", "path": "/biometrics/derived/regenerate", "permission": "biometrics.manage", "rateLimit": "biometrics-derived",
+      "body": { "organizationId": "uuid? (OBLIGATORIO para el super-administrador; se ignora para el administrador de condominio)", "afterUserId": "uuid? (continuar despues de esta persona: el nextAfterUserId de la llamada anterior)", "limit": "int 1..50 (default 20): personas por llamada" },
+      "success": "200 { processed, generated, vectors, skipped, failed, nextAfterUserId: uuid | null } (nextAfterUserId != null: quedan personas; llamar de nuevo con ese afterUserId). Sin imagenes ni vectores.",
+      "errors": { "409": "{ code: 'FACE_DERIVED_DISABLED' } con FACE_GALLERY_DERIVED_ENABLED apagado (default)", "400": "super-administrador sin organizationId" },
+      "behaviour": "Galeria degradada: para cada persona REGISTRADA (registeredRule) toma los recortes alineados 112x112 de sus selfies, el manager los degrada (POST /face/embed-aligned con degrade: true) y los vectores 'derived' se guardan como source selfie_derived (maximo 20 por persona, repartidos entre sus selfies), reemplazando los anteriores. Secuencial; si el manager no responde corta el lote y devuelve desde donde seguir. Los derivados se dan de baja en la misma transaccion en que cambia una selfie y se purgan al revocar como cualquier otra fila; nunca cuentan para estar registrado.",
+      "audit": "module BIOMETRICS, action FACE_DERIVED_GENERATE, entityType BiometricConsent, organizationId del alcance, newValue { processed, generated, vectors, skipped, failed }."
     }
   },
   "permissions": {
@@ -145,11 +158,13 @@
     "biometrics-review-duplicates": { "limit": 6, "windowMinutes": 1, "per": "usuario" },
     "biometrics-review-people": { "limit": 60, "windowMinutes": 1, "per": "usuario" },
     "biometrics-review-proposal": { "limit": 120, "windowMinutes": 1, "per": "usuario" },
+    "biometrics-review-shot": { "limit": 300, "windowMinutes": 1, "per": "usuario" },
+    "biometrics-derived": { "limit": 6, "windowMinutes": 1, "per": "usuario" },
     "face-gallery-read": { "limit": 30, "windowMinutes": 1, "per": "API key de servicio" }
   },
   "audit": {
     "module": "BIOMETRICS",
-    "actions": ["CONSENT_GRANT", "CONSENT_REVOKE", "FACE_ENROLL", "FACE_DELETE", "FACE_ENROLL_REJECTED_BURST", "FACE_IDENTIFICATION_REVIEW", "READ"],
+    "actions": ["CONSENT_GRANT", "CONSENT_REVOKE", "FACE_ENROLL", "FACE_DELETE", "FACE_ENROLL_REJECTED_BURST", "FACE_IDENTIFICATION_REVIEW", "FACE_CAMERA_LEARN", "FACE_CAMERA_RETRACT", "FACE_DERIVED_GENERATE", "READ"],
     "never": "Nunca se guarda el vector, la clave del objeto ni ninguna imagen. Los consentimientos auditan { id, organizationId, userId, textVersion, adultDeclared, grantedAt, revokedAt, revokedById, revokeReason } (sin ip ni userAgent). Los handlers solo pueden omitir su auditoria si declaran @Auditable({ allowSkip: true })."
   },
   "config": {
@@ -160,12 +175,26 @@
       "FACE_ANALYSIS_MAX_CONCURRENT": "entero 1..32, default 2. Analisis de rostro simultaneos hacia el manager por proceso del backend; el resto recibe 429 FACE_BUSY.",
       "RETENTION_BIOMETRIC_EVIDENCE_DAYS": "entero 0..1825, default 365. Dias que se conservan la IP y el user-agent (evidencia) de un consentimiento YA REVOCADO, contados desde revokedAt; despues se anulan en el barrido de retencion `biometricConsentEvidence` (conserva la fila, textVersion, textSha256, ageAtGrant, fechas y motivo). 0 = se anulan al revocar. Un consentimiento vigente nunca se toca; con revokeReason erasure se anulan en el acto. Opcional; es un dato personal: no corre con RETENTION_ENABLED=false.",
       "RETENTION_BIOMETRICS_INACTIVE_DAYS": "entero 1..1825, default 365. Dias sin actividad (sesion viva, nueva toma o consentimiento) tras los que se revoca (revokeReason inactive) y purga la biometria. No hay una columna fiable de ultimo acceso (better-auth borra las sesiones al vencer): sin sesion viva ni tomas nuevas el rostro caduca ese plazo despues de consentirlo.",
+      "FACE_GALLERY_DERIVED_ENABLED": "boolean, default false. Con true la galeria del worker incluye los vectores selfie_derived y se pueden generar (POST /biometrics/derived/regenerate y al guardar una selfie). Apagado: no se generan ni se entregan; los ya generados quedan guardados sin salir y se purgan igual al revocar.",
+      "FACE_CAMERA_LEARNING_ENABLED": "boolean, default FALSE. Aprender vectores camera_confirmed de los pasos que un revisor confirma. Es biometria nueva derivada de la camara: la version del texto de consentimiento que la habilite esta PENDIENTE de decision legal. Apagarlo NO borra lo ya aprendido (lo retira la revocacion, el TTL o la ruta de retiro); solo deja de aprender.",
+      "FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION": "version del texto, default '2.0'. Solo se aprende de quien tiene un consentimiento vigente de esta version o una posterior (comparacion numerica por partes: 2.10 > 2.9); se verifica antes de gastar un analisis y de nuevo dentro de la transaccion de insertLearned. Permite exigir '2.1' sin tocar codigo.",
+      "FACE_CAMERA_LEARNING_MIN_SIMILARITY": "numero 0..1, default 0.30. Similitud coseno minima de un recorte con las selfies de la persona confirmada (compuerta de identidad).",
+      "FACE_CAMERA_LEARNED_TTL_DAYS": "dias (1..1825), default 180. Los vectores camera_confirmed se dan de baja (vector anulado, recorte borrado por faceEnrollmentsPurge) a este plazo desde que se aprendieron, aunque la persona siga registrada. Barrido de retencion faceCameraLearnedExpired (categoria personal: lo gobierna RETENTION_ENABLED).",
       "WORKER_MANAGER_URL": "ya existente: sin ella el analisis responde 503 FACE_UNAVAILABLE.",
       "WORKER_MANAGER_SECRET": "ya existente: Bearer del manager."
     }
   },
   "managerChannel": {
-    "description": "Canal del backend al manager de vision (lpr/). El backend NUNCA confia en la forma de la respuesta: la valida en tiempo de ejecucion.",
+    "description": "Canal del backend al manager de vision (lpr/). El backend NUNCA confia en la forma de la respuesta: la valida en tiempo de ejecucion. Dos rutas: /face/analyze (foto completa: detecta, valida pose, devuelve vector y recorte) y /face/embed-aligned (recortes ya alineados: solo el vector).",
+    "embedAligned": {
+      "method": "POST",
+      "url": "{WORKER_MANAGER_URL}/face/embed-aligned",
+      "headers": "los mismos que /face/analyze (Bearer WORKER_MANAGER_SECRET)",
+      "body": { "crops": "[JPEG 112x112 en base64 sin prefijo data:] (1..10)", "degrade": "boolean: true = ademas de cada vector, versiones degradadas del recorte (simulan la baja resolucion de la camara) en 'derived'" },
+      "response200": "{ results: [{ embedding_b64: base64 de EXACTAMENTE 2048 bytes (512 float32 LE, valores finitos, norma ~1), norm: number | null (norma SIN normalizar), model: string (1..64), derived: [ base64 | { embedding_b64, norm?, kind? } ] (vacio con degrade false; hasta 16) }] } con EXACTAMENTE un resultado por recorte y en el mismo orden. El backend rechaza (503 / sin aprender) una respuesta que no cumpla.",
+      "errors": "Igual que /face/analyze: 400/413 recorte invalido, 429 o 503 'busy' reintentable, 401/403/5xx o red = servicio no disponible.",
+      "usedBy": "aprendizaje desde confirmaciones (degrade false, hasta 3 recortes) y galeria degradada (degrade true, hasta 8 selfies por persona)"
+    },
     "request": {
       "method": "POST",
       "url": "{WORKER_MANAGER_URL}/face/analyze",
@@ -208,14 +237,15 @@
   },
   "shadow": {
     "description": "Identificacion facial EN SOMBRA (entrega 3.C). El worker Guardian compara a quien cruza una camara con guardianFaceMode 'shadow' contra los rostros registrados y manda el resultado con el paso (contracts/pedestrian-passage.json, ingest.identity). El backend lo guarda en face_identifications y SOLO lo lee la revision de la administracion. No abre ni decide nada. Las lecturas normales del paso (GET /pedestrian-passages*) no exponen NADA de esto.",
-    "minimization": "De quien NO es identificado no se guarda a que residente se parecio: face_identifications no tiene columna de candidato. Solo quedan score, margin, votes, frames, reason, model, galleryVersion, threshold y minMargin (numeros, sirven para calibrar) y matchedUserId cuando hubo identificacion.",
-    "registeredRule": "Una persona esta 'registrada' para la galeria, para guardar la identidad, para CONFIRMAR en la revision y para los duplicados si: consentimiento vigente de la version ACTUAL del texto, cuenta activa (ni deshabilitada ni anonimizada), pose front y al menos minPoses poses activas, contando SOLO las poses del `model` pedido (un vector de otro modelo no es comparable). Es la regla de `enrolled` acotada a un modelo.",
+    "minimization": "De quien NO es identificado no se guarda a que residente se parecio: face_identifications no tiene columna de candidato. EXCEPCION CONTROLADA (precision facial): face_identifications.crops guarda por recorte { top1UserId, top1, top2 } (a quien se parecia mas ese recorte, aunque el paso no se identificara) para poder auditar y calibrar; solo lo lee la revision tras revelar la propuesta, vive lo que la fila (RETENTION_IMAGES_DAYS), se pone en null al revocar a esa persona y se guarda en null si esa persona ya no estaba registrada al llegar el paso. Solo quedan score, margin, votes, frames, reason, model, galleryVersion, threshold y minMargin (numeros, sirven para calibrar) y matchedUserId cuando hubo identificacion.",
+    "registeredRule": "(Cuentan SOLO las selfies: los vectores camera_confirmed y selfie_derived no hacen que nadie este registrado ni suman a minPoses.) Una persona esta 'registrada' para la galeria, para guardar la identidad, para CONFIRMAR en la revision y para los duplicados si: consentimiento vigente de la version ACTUAL del texto, cuenta activa (ni deshabilitada ni anonimizada), pose front y al menos minPoses poses activas, contando SOLO las poses del `model` pedido (un vector de otro modelo no es comparable). Es la regla de `enrolled` acotada a un modelo.",
     "gallery": {
       "method": "GET", "path": "/workers/face-gallery", "auth": "API key de servicio (header x-api-key, ServiceApiKeyGuard) que ADEMAS tenga el permiso propio face:gallery (permissions.face = ['gallery']); 403 si la llave no tiene condominio o no tiene face:gallery (la llave sin el permiso sigue sirviendo para todo lo demas); un humano con sesion NO puede usarla", "rateLimit": "face-gallery-read",
       "query": { "model": "string 1..64, obligatorio", "version": "string 1..64, opcional (la version que el worker ya tiene)" },
       "response": "{ version: string (sha256 hex de 64), model: string, people: [{ userId: uuid, vectors: [base64 de EXACTAMENTE 2048 bytes = 512 float32 LE] }] } o { version, model, unchanged: true } si `version` coincide con la vigente",
       "version": "sha256 de condominio, modelo, version del texto de consentimiento y los pares (id de pose, fecha de alta) ordenados: cambia ante cualquier alta, baja, revocacion, purga, cambio de modelo o de version del texto.",
-      "limits": { "maxPeople": 2000, "maxVectorsPerPerson": 8 },
+      "limits": { "maxPeople": 2000, "maxVectorsPerPerson": 38, "maxVectorsTotal": 20000, "perSource": { "selfie": 8, "camera_confirmed": 10, "selfie_derived": 20 } },
+      "vectors": "Por persona ya registrada: sus selfies (hasta 8), los vectores de camara aprendidos (camera_confirmed, los 10 mas recientes) y, SOLO con FACE_GALLERY_DERIVED_ENABLED, los derivados de sus selfies (selfie_derived, hasta 20); en ese orden de prioridad. Con mas de maxVectorsTotal en toda la galeria se descartan primero los derivados y luego los de camara (nunca las selfies). Los filtros no cambian: consentimiento vigente de la version actual (2.0), cuenta activa, registro completo (selfies) y mismo model. Todos los vectores van mezclados en 'vectors' (el worker no necesita distinguirlos).",
       "disabled": "Con FACE_ENROLLMENT_ENABLED apagado, o si NINGUNA camara del condominio esta en guardianFaceMode shadow: { version, model, people: [] } (con su version, para que el worker baje la galeria al encenderse la primera camara).",
       "keyIssuance": "POST /auth/service-api-keys acepta `faceGallery: boolean` (default false) que agrega face:gallery a la llave. SOLO el super-administrador puede pedirlo (403 para los demas); la respuesta trae `faceGallery` y la auditoria de emision (CREATE ApiKey) guarda newValue { faceGallery }.",
       "audit": "Cada entrega COMPLETA (con people) se audita: module BIOMETRICS, action READ, entityType ApiKey, entityId = id de la llave, organizationId de la llave, newValue { peopleCount, galleryVersion }. Nunca vectores ni ids de personas. Las respuestas unchanged NO se auditan.",
@@ -228,7 +258,7 @@
       "passages": {
         "method": "GET", "path": "/biometrics/review/passages", "rateLimit": "biometrics-review",
         "query": { "page": "int >= 1", "limit": "int 1..100 (default 25)", "reviewed": "true | false", "reason": "identified | empty_gallery | no_frames | no_majority | low_score | low_margin. SOLO se acepta junto con reviewed=true: con reviewed=false o sin reviewed responde 400 (revelaria la propuesta de los pendientes)", "cameraId": "uuid (solo los pasos de esa camara; 400 si no es UUID)", "from": "ISO 8601 con zona (hora del cruce, inclusive)", "to": "ISO 8601 con zona", "organizationId": "uuid (super-administrador)" },
-        "response": "{ items: [{ passageId, cameraId, cameraName: string | null, direction, crossedAt: ISO, hasFace: boolean, hasSnapshot: boolean, identification: { matched: { id, name } | null, score: number | null, margin: number | null, votes: number | null, frames: number | null, reason: string | null, proposalHidden: boolean, model, threshold, minMargin, createdAt: ISO }, review: { outcome: 'confirmed' | 'unknown' | 'unusable', confirmed: { id, name, unit: { id, identifier } | null, family: { id, name } | null } | null, reviewedBy: { id, name } | null, reviewedAt: ISO | null, proposalSeen: boolean } | null }], total, page, limit, pendingCount: number }",
+        "response": "{ items: [{ passageId, cameraId, cameraName: string | null, direction, crossedAt: ISO, hasFace: boolean, hasSnapshot: boolean, faceShots: [{ position: 0..4, quality: number, detScore: number | null, norm: number | null, dt: number | null }] (recortes de auditoria vivos del paso; [] si no hay: la imagen se pide a GET .../passages/:passageId/shots/:position y los puntajes por recorte van SOLO en la propuesta), identification: { matched: { id, name } | null, score: number | null, margin: number | null, votes: number | null, frames: number | null, reason: string | null, proposalHidden: boolean, model, threshold, minMargin, createdAt: ISO }, review: { outcome: 'confirmed' | 'unknown' | 'unusable', confirmed: { id, name, unit: { id, identifier } | null, family: { id, name } | null } | null, reviewedBy: { id, name } | null, reviewedAt: ISO | null, proposalSeen: boolean } | null }], total, page, limit, pendingCount: number }",
         "blind": "Ver `blindReview`. En un paso PENDIENTE (review null) cuya propuesta no se ha visto: identification.matched, score, margin, votes, frames y reason van en null e identification.proposalHidden es true. Si ya se vio, o el paso ya esta revisado, viaja todo y proposalHidden es false. model, threshold, minMargin y createdAt viajan siempre. Fuera de la revision, `matched: null` NO significa 'nadie' cuando proposalHidden es true.",
         "pendingCount": "Total de pasos CON identificacion y SIN revision del condominio. Independiente de los filtros y de la pagina (`total` si depende de ellos).",
         "confirmed": "review.confirmed (tambien en la respuesta del PUT) trae la casa y el hogar de la persona confirmada EN el condominio, con la misma regla que /review/people, /review/duplicates y GET /biometrics/users: unit y family van SIEMPRE presentes y son null si no tiene familia, la familia no tiene unidad o estan dadas de baja. Se resuelven en la misma consulta de la pagina (sin N+1).",
@@ -237,10 +267,38 @@
       "proposal": {
         "method": "GET", "path": "/biometrics/review/passages/:passageId/proposal", "rateLimit": "biometrics-review-proposal",
         "query": { "organizationId": "uuid (super-administrador)" },
-        "response": "{ passageId: uuid, matched: { id, name } | null, score: number | null, margin: number | null, votes: number, frames: number, reason: string, proposalSeenAt: ISO | null }",
+        "response": "{ passageId: uuid, aggregation: 'vote' | 'mean' | 'topk' | null, crops: [{ position: number, top1User: { id, name } | null, top1: number | null, top2: number | null }] | null, matched: { id, name } | null, score: number | null, margin: number | null, votes: number, frames: number, reason: string, proposalSeenAt: ISO | null }",
+        "cropsNote": "crops[i] es el resultado del recorte faceShots[i] (position i): a quien se parecia mas ESE recorte (top1User, aunque el paso no se identificara; null si esa persona ya no esta registrada) y los dos mejores puntajes. null si el worker no los mando. Van solo aqui (no en el listado) porque revelan la propuesta: respetan la revision a ciegas.",
         "behaviour": "Revela la propuesta del sistema para un paso. La PRIMERA lectura de un paso PENDIENTE fija proposalSeenAt = now() (el paso deja de poder contar como revisado a ciegas). Idempotente: leerla de nuevo devuelve lo mismo y NO cambia proposalSeenAt. En un paso ya revisado devuelve los datos sin tocar nada (proposalSeenAt puede ser null si se reviso a ciegas o antes de la migracion).",
         "errors": { "400": "passageId no es UUID; super-administrador sin organizationId", "403": "ademas de biometrics.review se exigen detections.read y condominium.view-all (los de GET /pedestrian-passages/:id/face y /snapshot): sin ellos 'Para revisar necesitas poder ver las fotos de los pasos' y NO se marca la propuesta como vista (el super-administrador los tiene todos)", "404": "el paso no tiene identificacion en este condominio (o es de otro)" },
         "audit": "module BIOMETRICS, action READ, entityType FaceIdentification, entityId = passageId, newValue { passageId } (NO guarda la identidad propuesta ni puntajes)."
+      },
+      "shot": {
+        "method": "GET", "path": "/biometrics/review/passages/:passageId/shots/:position", "rateLimit": "biometrics-review-shot",
+        "query": { "organizationId": "uuid (super-administrador)" },
+        "success": "200 image/jpeg (recorte alineado 112x112), Cache-Control: private, no-store, X-Content-Type-Options: nosniff",
+        "errors": { "400": "position no es un entero 0..4; passageId no es UUID; super-administrador sin organizationId", "403": "ademas de biometrics.review se exigen detections.read y condominium.view-all (mismos que /proposal); sin ellos nada se lee", "404": "el paso no tiene identificacion en este condominio, el recorte no existe, vencio (RETENTION_IMAGES_DAYS) o se borro al revocar a la persona; no se distingue cual" },
+        "audit": "module BIOMETRICS, action READ, entityType FaceIdentification, entityId = passageId, newValue { passageId, position } (sin la imagen ni la clave)."
+      },
+      "cameraVectors": {
+        "method": "GET", "path": "/biometrics/review/people/:userId/camera-vectors", "rateLimit": "biometrics-review-people",
+        "query": { "organizationId": "uuid (super-administrador)" },
+        "response": "{ items: [{ id: uuid, createdAt: ISO, quality: number, sourcePassageId: uuid | null }] } (vectores camera_confirmed ACTIVOS de la persona en el condominio, el mas nuevo primero; sin vector ni imagen)",
+        "audit": "module BIOMETRICS, action READ, entityType FaceEnrollment, entityId = userId, newValue { resultCount }."
+      },
+      "retractAllCameraVectors": {
+        "method": "DELETE", "path": "/biometrics/review/people/:userId/camera-vectors", "rateLimit": "biometrics-review",
+        "query": { "organizationId": "uuid (super-administrador)" },
+        "success": "200 { removed: number } (idempotente: sin vectores, removed 0)",
+        "behaviour": "Da de baja TODOS los vectores camera_confirmed de la persona en el condominio del actor (vector anulado, deletedAt) y borra sus recortes de R2 (los fallos los reintenta faceEnrollmentsPurge). NO depende de face_identifications ni de que el paso siga existiendo.",
+        "audit": "module BIOMETRICS, action FACE_CAMERA_RETRACT, entityType FaceEnrollment, entityId = userId, newValue { removed, scope: 'all' }."
+      },
+      "retractOneCameraVector": {
+        "method": "DELETE", "path": "/biometrics/review/people/:userId/camera-vectors/:enrollmentId", "rateLimit": "biometrics-review",
+        "query": { "organizationId": "uuid (super-administrador)" },
+        "success": "200 { removed: 1 }",
+        "errors": { "404": "el vector no es de esa persona y condominio, no es camera_confirmed o ya esta de baja" },
+        "audit": "module BIOMETRICS, action FACE_CAMERA_RETRACT, entityType FaceEnrollment, entityId = userId, newValue { removed, scope: 'one' }."
       },
       "people": {
         "method": "GET", "path": "/biometrics/review/people", "rateLimit": "biometrics-review-people",
@@ -255,8 +313,8 @@
         "success": "200 + el item de la lista (mismo formato) con la propuesta YA REVELADA: identification.matched, score, margin, votes, frames y reason completos, proposalHidden false y review.proposalSeen, para pintar 'coincide / no coincide' sin otra lectura.",
         "blind": "No se envia proposalSeen (400 por propiedad desconocida). Primera revision: proposalSeen = (proposalSeenAt no era NULL) = si el revisor pidio la propuesta antes. Corregir una decision ya tomada (cualquier cambio sobre una fila ya revisada): proposalSeen pasa a true (quien corrige ya vio todo). Repetir la misma decision del mismo revisor no cambia nada.",
         "errors": { "403": "ademas de biometrics.review se exigen detections.read y condominium.view-all: sin ellos 'Para revisar necesitas poder ver las fotos de los pasos' (no se guarda nada). El Administrador por defecto los tiene", "400": "outcome invalido, userId faltante/sobrante/no UUID, o con confirmed una persona sin su rostro registrado (mensaje: Esa persona no tiene su rostro registrado; marca el paso como \"no es nadie registrado\".)", "404": "el paso no tiene identificacion en este condominio" },
-        "behaviour": "Idempotente y corregible (repetir la misma decision no cambia la fecha de revision).",
-        "audit": "module BIOMETRICS, action FACE_IDENTIFICATION_REVIEW, entityType FaceIdentification, entityId = passageId, newValue { passageId, previousOutcome, outcome, changed } (NO guarda a la persona confirmada); sin datos de imagen ni puntajes."
+        "behaviour": "Idempotente y corregible (repetir la misma decision no cambia la fecha de revision). Despues de guardar, en SEGUNDO PLANO y sin bloquear ni fallar la revision, un 'confirmed' dispara el aprendizaje (cameraLearning; apagado por defecto, ver FACE_CAMERA_LEARNING_ENABLED): los hasta 3 recortes de mejor calidad del paso pasan por POST /face/embed-aligned y, SOLO SI superan la COMPUERTA DE IDENTIDAD, se guardan como vectores camera_confirmed de la persona confirmada (si sigue registrada y con un consentimiento de FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION o posterior), con su propio recorte en users/{userId}/face/. Compuerta: un recorte se acepta si (a) su similitud maxima con las selfies de la persona es >= FACE_CAMERA_LEARNING_MIN_SIMILARITY, (b) su similitud maxima con CADA otra persona de la galeria del condominio es estrictamente menor que la de la persona confirmada, y (c) al menos 2 recortes del paso cumplen; si no, no se aprende NADA del paso (queda procesado, sin reintento). Corregir la confirmacion (otra persona o 'no es nadie') RETIRA los vectores que ese paso aporto. Repetir la misma confirmacion reintenta un aprendizaje pendiente (idempotente).",
+        "audit": "module BIOMETRICS, action FACE_IDENTIFICATION_REVIEW, entityType FaceIdentification, entityId = passageId, newValue { passageId, previousOutcome, outcome, changed } (NO guarda a la persona confirmada); sin datos de imagen ni puntajes. El aprendizaje deja ademas FACE_CAMERA_LEARN (userId = quien confirmo, entityId = passageId, newValue SOLO conteos y motivos fijos: { passageId, outcome: 'learned' | 'rejected', reason?: 'identity_gate', vectorsAdded, vectorsEvicted, accepted, discarded, discardedByReason: { below_min_similarity | closer_to_other_person | model_mismatch: n } }; nunca la persona, vectores ni imagenes) y, al corregir, FACE_CAMERA_RETRACT (newValue { passageId, vectorsRemoved }); nunca la persona ni imagen alguna."
       },
       "metrics": {
         "method": "GET", "path": "/biometrics/review/metrics", "rateLimit": "biometrics-review",
@@ -294,7 +352,9 @@
       }
     },
     "dataModel": {
-      "face_identifications": "id, organizationId, passageId (UNIQUE, FK pedestrian_passages ON DELETE CASCADE), cameraId, matchedUserId (FK user SET NULL | null), score, margin, votes, frames, reason (identified | empty_gallery | no_frames | no_majority | low_score | low_margin), model, galleryVersion, threshold, minMargin, createdAt, reviewOutcome (null | confirmed | unknown | unusable), confirmedUserId (FK user SET NULL), reviewedById (FK user SET NULL), reviewedAt, proposalSeenAt (timestamptz | null: cuando se revelo la propuesta; migracion 1791840000000-FaceReviewBlind), proposalSeen (boolean | null: fijado al revisar; null en pendientes y en lo revisado antes de la migracion). Indices: (organizationId, createdAt) y uno por cada columna de usuario. NO hay candidateUserId."
+      "pedestrian_passage_face_shots": "id, organizationId, passageId (FK pedestrian_passages ON DELETE CASCADE), position (smallint 0..4, UNIQUE con passageId), key (clave R2 -shot.jpg; nunca sale), quality, detScore, norm, dt, createdAt, purgeAt (marca de borrado al revocar a la persona del paso). Migracion 1791900000000-FaceAccuracy. El objeto Y la fila se borran a RETENTION_IMAGES_DAYS (barrido pedestrianPassageFaceShots) o al revocar (purgeAt + barrido tecnico pedestrianPassageFaceShotsPurge).",
+      "face_enrollments_accuracy": "Migracion 1791900000000-FaceAccuracy: pose suma 'camera'; source suma camera_confirmed y selfie_derived; sourcePassageId (uuid | null, sin FK); el UNIQUE parcial UQ_face_enrollments_active_pose pasa a WHERE deletedAt IS NULL AND source = 'selfie'; el trigger deja de exigir photoKey a selfie_derived (sigue exigiendo vector de 2048 bytes y consentimiento vigente).",
+      "face_identifications": "id, organizationId, passageId (UNIQUE, FK pedestrian_passages ON DELETE CASCADE), cameraId, matchedUserId (FK user SET NULL | null), score, margin, votes, frames, reason (identified | empty_gallery | no_frames | no_majority | low_score | low_margin), model, galleryVersion, threshold, minMargin, createdAt, reviewOutcome (null | confirmed | unknown | unusable), confirmedUserId (FK user SET NULL), reviewedById (FK user SET NULL), reviewedAt, aggregation (vote | mean | topk | null), crops (jsonb | null: [{ top1UserId, top1, top2 }] alineado con los recortes), cameraLearnedAt (timestamptz | null: cuando se aprendio de la confirmacion; null = pendiente, el barrido cada 10 min lo reintenta hasta 24 h), proposalSeenAt (timestamptz | null: cuando se revelo la propuesta; migracion 1791840000000-FaceReviewBlind), proposalSeen (boolean | null: fijado al revisar; null en pendientes y en lo revisado antes de la migracion). Indices: (organizationId, createdAt) y uno por cada columna de usuario. NO hay candidateUserId."
     }
   },
   "privacyHooks": {
@@ -304,8 +364,10 @@
     "anonymizeAccount": "UsersService.anonymizeDisabledUser lo repite (erasure, idempotente).",
     "erasureByRut": "POST /privacy/erasure por RUT revoca y purga las cuentas del condominio con ese RUT (erasure). La respuesta suma anonymized.biometricConsents y deleted.biometricPoses.",
     "faceIdentifications": "Revocar, deshabilitar, anonimizar, suprimir por RUT, edad < 18 e inactividad BORRAN las filas de face_identifications donde la persona es matchedUserId o confirmedUserId, DENTRO de la misma transaccion que la purga (revokeAndPurgeBiometrics), con el mismo alcance (condominio o todos). Con erasure tambien se deja en NULL reviewedById. Si la ingesta recibe la identidad de alguien que ya no esta registrado, no inserta ninguna fila. Con RETENTION_ENABLED=false el barrido de retencion no borra nada: no debe encenderse shadow asi. Las filas se BORRAN a RETENTION_IMAGES_DAYS (barrido faceIdentifications, categoria personal: gobernada por RETENTION_ENABLED), el mismo plazo de la foto del paso.",
+    "faceShots": "Los recortes de auditoria (pedestrian_passage_face_shots) siguen la politica de faceKey: se descartan si la camara no captura rostro, la fila y el objeto se borran a RETENTION_IMAGES_DAYS y, ademas, revocar/deshabilitar/anonimizar/suprimir a la persona identificada o confirmada en el paso MARCA sus recortes (purgeAt) en la misma transaccion y se borran al confirmar (o por el barrido tecnico). Al borrar una camara se borran tambien sus recortes (los objetos antes que la camara). Revocar tambien pone en null el top1UserId de los crops de las identificaciones que sobreviven (otras personas).",
+    "cameraLearning": "Los vectores camera_confirmed y selfie_derived se purgan como cualquier pose (revokeAndPurgeBiometrics cubre todas las fuentes: embedding NULL, deletedAt, objeto de R2 borrado). Se descartan los derivados cuando cambia una selfie. Aprender NO depende de que el paso siga existiendo: los vectores sobreviven a los recortes del paso (30 dias) mientras dure el consentimiento, con tope de 10 por persona. Corregir la confirmacion los retira. Ademas: (1) TTL FACE_CAMERA_LEARNED_TTL_DAYS (180): el barrido de retencion los da de baja aunque la persona siga registrada; (2) retiro administrativo SIN depender de face_identifications (review.cameraVectors, retractAllCameraVectors, retractOneCameraVector), permiso biometrics.review y condominio del actor; (3) el residente ve cuantos tiene (state.learnedVectors) y el export de datos los lista con su source.",
     "dataExportShadow": "formatVersion 6: biometrics.faceIdentifications = [{ crossedAt: ISO 8601, cameraName: string | null, identifiedBySystem: boolean, confirmedByAdministrator: boolean }], solo los pasos en que el sistema identifico a la persona o un administrador la confirmo. Sin datos de terceros, puntajes ni imagenes.",
-    "dataExport": "GET /auth/me/data-export (formatVersion 6; ver dataExportShadow) suma `biometrics: { consents: [{ textVersion, grantedAt, revokedAt, revokeReason, ageAtGrant: number | null, adultDeclared: boolean, ip: string | null, userAgent: string | null }], enrollments: [{ pose, createdAt, quality }] }`. ip y userAgent son null una vez vencido su plazo (RETENTION_BIOMETRIC_EVIDENCE_DAYS) o suprimidos. Sin vectores, imagenes ni claves ni el hash del texto.",
+    "dataExport": "GET /auth/me/data-export (formatVersion 6; ver dataExportShadow) suma `biometrics: { consents: [{ textVersion, grantedAt, revokedAt, revokeReason, ageAtGrant: number | null, adultDeclared: boolean, ip: string | null, userAgent: string | null }], enrollments: [{ pose, source, createdAt, quality }] }`. ip y userAgent son null una vez vencido su plazo (RETENTION_BIOMETRIC_EVIDENCE_DAYS) o suprimidos. Sin vectores, imagenes ni claves ni el hash del texto.",
     "textVersionChange": "Si cambia la version del texto, consent.current pasa a false y enrolled a false hasta que la persona acepte de nuevo; no se purga nada automaticamente. Al aceptar la version nueva las poses activas pasan al consentimiento nuevo."
   }
 }

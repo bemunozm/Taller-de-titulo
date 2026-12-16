@@ -9,15 +9,19 @@ import {
 } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
 import {
+  ENROLLMENT_POSES,
   ENROLLMENT_SOURCES,
   FACE_MODEL_MAX_LENGTH,
-  FACE_POSES,
+  type EnrollmentPose,
   type EnrollmentSource,
-  type FacePose,
 } from '../biometrics.constants';
 import { BiometricConsent } from './biometric-consent.entity';
 
-/** UNIQUE parcial: una pose activa por persona, condominio y pose (lo crea la migración). */
+/**
+ * UNIQUE parcial: una pose activa `selfie` por persona, condominio y pose (lo
+ * crea la migración). Las filas de cámara y los derivados quedan fuera: una
+ * persona puede tener muchos recortes de cámara y derivados.
+ */
 export const ACTIVE_POSE_UNIQUE_INDEX = 'UQ_face_enrollments_active_pose';
 /** Parcial: filas dadas de baja cuyo recorte sigue en el almacenamiento (barrido). */
 export const PENDING_PURGE_INDEX = 'IDX_face_enrollments_pending_purge';
@@ -44,6 +48,7 @@ export const PENDING_PURGE_INDEX = 'IDX_face_enrollments_pending_purge';
 @Index('IDX_face_enrollments_consent', ['consentId'])
 @Index(ACTIVE_POSE_UNIQUE_INDEX, { synchronize: false })
 @Index(PENDING_PURGE_INDEX, { synchronize: false })
+@Index('IDX_face_enrollments_source_passage', { synchronize: false })
 export class FaceEnrollment {
   @PrimaryGeneratedColumn('uuid', {
     primaryKeyConstraintName: 'PK_face_enrollments',
@@ -73,8 +78,8 @@ export class FaceEnrollment {
   })
   consent?: BiometricConsent;
 
-  @Column({ type: 'enum', enum: FACE_POSES })
-  pose: FacePose;
+  @Column({ type: 'enum', enum: ENROLLMENT_POSES })
+  pose: EnrollmentPose;
 
   /** Vector del rostro. NUNCA sale en una respuesta ni se lee por defecto. */
   @Column({ type: 'bytea', nullable: true, select: false })
@@ -92,6 +97,14 @@ export class FaceEnrollment {
 
   @Column({ type: 'enum', enum: ENROLLMENT_SOURCES, default: 'selfie' })
   source: EnrollmentSource;
+
+  /**
+   * Paso peatonal de donde salió un vector `camera_confirmed` (sin FK: el paso
+   * se borra a los 90 días y el vector sigue). Sirve para retirarlo si el
+   * revisor corrige su decisión. NULL en selfies y derivados.
+   */
+  @Column({ type: 'uuid', nullable: true })
+  sourcePassageId: string | null;
 
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;

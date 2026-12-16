@@ -3,11 +3,14 @@ import {
   Allow,
   IsBoolean,
   IsIn,
+  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   MaxLength,
+  Min,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { PagedQueryDto } from '../../common/validation/paged-query.dto';
@@ -125,4 +128,36 @@ export class AdminRevokeBiometricConsentDto {
     message: `El motivo no puede exceder los ${REVOKE_NOTE_MAX_LENGTH} caracteres`,
   })
   reason?: string;
+}
+
+/** Body de `POST /biometrics/derived/regenerate` (job de la galería degradada). */
+export class RegenerateDerivedGalleryDto {
+  @ApiPropertyOptional({
+    description:
+      'Condominio. Obligatorio para el super-administrador; se ignora para el administrador de condominio',
+    format: 'uuid',
+  })
+  @IsOptional()
+  @IsUUID('all', { message: 'organizationId debe ser un UUID' })
+  organizationId?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Continuar después de esta persona (el nextAfterUserId de la llamada anterior)',
+    format: 'uuid',
+  })
+  @IsOptional()
+  @IsUUID('all', { message: 'afterUserId debe ser un UUID' })
+  afterUserId?: string;
+
+  @ApiPropertyOptional({
+    description: 'Personas por llamada (1..50, default 20)',
+    minimum: 1,
+    maximum: 50,
+  })
+  @IsOptional()
+  @IsInt({ message: 'limit debe ser un entero' })
+  @Min(1)
+  @Max(50)
+  limit?: number;
 }

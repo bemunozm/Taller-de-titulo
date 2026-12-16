@@ -36,6 +36,7 @@ import {
 } from '../test-utils/pedestrian-passages.doubles';
 import { User } from '../users/entities/user.entity';
 import { PedestrianPassage } from './entities/pedestrian-passage.entity';
+import { PedestrianPassageFaceShot } from './entities/pedestrian-passage-face-shot.entity';
 import { PedestrianPassagesController } from './pedestrian-passages.controller';
 import { PedestrianPassagesService } from './pedestrian-passages.service';
 import { MediaService } from '../storage/media.service';
@@ -227,6 +228,10 @@ async function buildApp(options: { withThrottler: boolean }) {
       { provide: StorageService, useValue: new StorageService(driver) },
       { provide: getRepositoryToken(MediaOutboxItem), useValue: outbox },
       { provide: getRepositoryToken(PedestrianPassage), useValue: passages },
+      {
+        provide: getRepositoryToken(PedestrianPassageFaceShot),
+        useValue: { insert: jest.fn(), delete: jest.fn() },
+      },
       { provide: getRepositoryToken(Camera), useValue: cameras },
       { provide: VisionAnalysisService, useValue: visionAnalysis },
       { provide: NotificationsGateway, useValue: gateway },

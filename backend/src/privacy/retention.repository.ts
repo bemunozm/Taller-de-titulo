@@ -369,7 +369,7 @@ export class RetentionRepository {
   private static readonly INACTIVE_BIOMETRICS_WHERE = `c."revokedAt" IS NULL AND
     GREATEST(
       c."grantedAt",
-      COALESCE((SELECT max(e."createdAt") FROM "face_enrollments" e WHERE e."userId" = c."userId" AND e."organizationId" = c."organizationId"), c."grantedAt"),
+      COALESCE((SELECT max(e."createdAt") FROM "face_enrollments" e WHERE e."userId" = c."userId" AND e."organizationId" = c."organizationId" AND e."source" = 'selfie'), c."grantedAt"),
       COALESCE((SELECT max(s."updatedAt") FROM "session" s WHERE s."userId" = c."userId"), c."grantedAt")
     ) < now() - make_interval(days => $1::int)`;
 

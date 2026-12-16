@@ -1,4 +1,10 @@
 import {
+  MAX_FACE_SHOTS,
+  MAX_FACE_SHOT_B64_LENGTH,
+  MAX_PASSAGE_FACE_B64_LENGTH,
+  MAX_PASSAGE_SNAPSHOT_B64_LENGTH,
+} from '../../pedestrian-passages/pedestrian-passage.types';
+import {
   Body,
   type CanActivate,
   Controller,
@@ -414,6 +420,38 @@ describe('Límites del body (Fase 4 · P7 / P9)', () => {
         .send({ cameraId: 'cam-1', snapshot_jpeg_b64: 'A'.repeat(3 * MB) });
 
       expect(response.status).toBe(201);
+    });
+
+    it('el peor caso legítimo cabe: foto de 3.000.000 caracteres + rostro de 200.000 + 5 recortes de 64 KB (87.384 caracteres c/u) + identidad con 16 crops', async () => {
+      const response = await post(PATH)
+        .set('x-api-key', VALID_KEY)
+        .send({
+          cameraId: 'cam-1',
+          snapshot_jpeg_b64: 'A'.repeat(MAX_PASSAGE_SNAPSHOT_B64_LENGTH),
+          face_jpeg_b64: 'A'.repeat(MAX_PASSAGE_FACE_B64_LENGTH),
+          face_shots: Array.from({ length: MAX_FACE_SHOTS }, () => ({
+            jpeg_b64: 'A'.repeat(MAX_FACE_SHOT_B64_LENGTH),
+            quality: 0.5,
+            det_score: 0.9,
+            norm: 20.5,
+            dt: -0.3,
+          })),
+          identity: {
+            crops: Array.from({ length: 16 }, () => ({
+              top1_user_id: '7c9e6679-7425-40de-944b-e07fc1f90ae7',
+              top1: 0.5,
+              top2: 0.4,
+            })),
+          },
+        });
+
+      expect(response.status).toBe(201);
+      // Con holgura: el cuerpo real queda bajo el tope de 4 MiB.
+      const bytes =
+        MAX_PASSAGE_SNAPSHOT_B64_LENGTH +
+        MAX_PASSAGE_FACE_B64_LENGTH +
+        MAX_FACE_SHOTS * MAX_FACE_SHOT_B64_LENGTH;
+      expect(bytes).toBeLessThan(4 * 1024 * 1024 - 400 * KB);
     });
 
     it('con 5 MB (cabe en la ingesta del LPR, no acá): 413', async () => {

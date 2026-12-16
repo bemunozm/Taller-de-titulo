@@ -5,6 +5,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { resolvePaging } from '../common/validation/paged-query.dto';
+import type { MediaImage } from '../storage/media.service';
+import { MediaService } from '../storage/media.service';
 import { CONDOMINIUM_VIEW_ALL_PERMISSION } from '../common/constants/default-permissions.constant';
 import {
   hasActorPermission,
@@ -17,11 +19,14 @@ import {
   ReviewPassageDto,
   ReviewPeopleQueryDto,
 } from './dto/face-review.dto';
+import { FaceCameraLearningService } from './face-camera-learning.service';
+import type { CameraVectorSummary } from './face-camera-learning.repository';
 import { findDuplicatePairs, type DuplicatesResult } from './face-duplicates';
 import {
   DEFAULT_DUPLICATE_MIN_SIMILARITY,
   REVIEW_PEOPLE_DEFAULT_LIMIT,
   REVIEW_PEOPLE_SEARCH_MIN,
+  type FaceAggregation,
   type ReviewOutcome,
   type StoredIdentificationReason,
 } from './face-identification.constants';
@@ -33,8 +38,10 @@ import {
   FaceReviewRepository,
   type ConfirmedPersonRef,
   type PersonRef,
+  type ProposalCrop,
   type ReviewPerson,
   type ReviewRow,
+  type ReviewShotMeta,
 } from './face-review.repository';
 
 /** Un paso de la revisión (contrato: `contracts/biometrics.json` -> `shadow.review`). */
@@ -46,6 +53,13 @@ export interface ReviewItem {
   crossedAt: string;
   hasFace: boolean;
   hasSnapshot: boolean;
+  /**
+   * Recortes alineados que el worker adjuntó para auditar el paso (hasta 5),
+   * por posición. La imagen se pide a `GET .../passages/:passageId/shots/:position`;
+   * los puntajes de cada recorte contra la galería van en la propuesta
+   * (`proposal.crops`), no acá, para no romper la revisión a ciegas.
+   */
+  faceShots: ReviewShotMeta[];
   /**
    * Con `proposalHidden: true` (paso PENDIENTE cuya propuesta no se ha visto)
    * `matched`, `score`, `margin`, `votes`, `frames` y `reason` van en null.
@@ -85,6 +99,10 @@ export interface ReviewPage {
 /** Propuesta del sistema para un paso (`GET .../passages/:passageId/proposal`). */
 export interface ReviewProposal {
   passageId: string;
+  /** Cómo el worker juntó los cuadros (`vote` | `mean` | `topk`); null si no lo informó. */
+  aggregation: FaceAggregation | null;
+  /** Resultado por recorte (alineado con `faceShots`); null si el worker no lo mandó. */
+  crops: ProposalCrop[] | null;
   matched: PersonRef | null;
   score: number | null;
   margin: number | null;
@@ -180,6 +198,7 @@ function toItem(row: ReviewRow): ReviewItem {
     crossedAt: row.crossedAt.toISOString(),
     hasFace: row.hasFace,
     hasSnapshot: row.hasSnapshot,
+    faceShots: row.shots,
     identification: {
       matched: hidden ? null : row.matched,
       score: hidden ? null : row.score,
@@ -214,7 +233,11 @@ function toItem(row: ReviewRow): ReviewItem {
  */
 @Injectable()
 export class FaceReviewService {
-  constructor(private readonly repository: FaceReviewRepository) {}
+  constructor(
+    private readonly repository: FaceReviewRepository,
+    private readonly media: MediaService,
+    private readonly learning: FaceCameraLearningService,
+  ) {}
 
   async listPassages(
     actor: TenantActor,
@@ -268,6 +291,28 @@ export class FaceReviewService {
           ? row.proposalSeenAt.toISOString()
           : null,
       },
+    };
+  }
+
+  /**
+   * Bytes del recorte de auditoría `position` de un paso (mismos permisos que
+   * revelar la propuesta: `biometrics.review` + poder ver las fotos del paso).
+   * `null` (404 en el controlador) si el paso no tiene identificación en el
+   * condominio, el recorte no existe, venció o está marcado para borrar; no se
+   * distingue cuál. Devuelve también el condominio para la auditoría.
+   */
+  async shotImage(
+    actor: TenantActor,
+    passageId: string,
+    position: number,
+    organizationId?: string,
+  ): Promise<{ image: MediaImage | null; organizationId: string }> {
+    this.requireImageAccess(actor);
+    const scope = this.scopeOf(actor, organizationId);
+    const key = await this.repository.findShotKey(scope, passageId, position);
+    return {
+      organizationId: scope,
+      image: key ? await this.media.readImage(key) : null,
     };
   }
 
@@ -347,6 +392,23 @@ export class FaceReviewService {
     if (!row) {
       throw new NotFoundException('Identificación no encontrada');
     }
+    // Aprendizaje desde confirmaciones: DESPUÉS de guardar la decisión, en
+    // segundo plano y sin lanzar nunca (no bloquea ni falla la revisión). Con
+    // la misma confirmación repetida sirve para reintentar un aprendizaje
+    // pendiente (es idempotente).
+    if (saved.changed || dto.outcome === 'confirmed') {
+      this.learning.onReviewSaved({
+        organizationId: scope,
+        passageId,
+        reviewerId: actor.userId,
+        previous: {
+          outcome: saved.previous.reviewOutcome,
+          confirmedUserId: saved.previous.confirmedUserId,
+        },
+        outcome: dto.outcome,
+        confirmedUserId,
+      });
+    }
     return {
       item: toItem(row),
       changed: saved.changed,
@@ -424,6 +486,45 @@ export class FaceReviewService {
     ) {
       throw new ForbiddenException(REVIEW_NEEDS_IMAGES_MESSAGE);
     }
+  }
+
+  /**
+   * Vectores de cámara ACTIVOS de una persona del condominio (sin vector ni
+   * imagen: id, fecha, calidad y paso de origen) para elegir cuál retirar.
+   */
+  async listCameraVectors(
+    actor: TenantActor,
+    userId: string,
+    organizationId?: string,
+  ): Promise<{ organizationId: string; items: CameraVectorSummary[] }> {
+    const scope = this.scopeOf(actor, organizationId);
+    return {
+      organizationId: scope,
+      items: await this.learning.listCameraVectors(scope, userId),
+    };
+  }
+
+  /**
+   * Retiro administrativo de los vectores de cámara de una persona (todos o
+   * uno) en el condominio del actor. No depende de `face_identifications`: sirve
+   * aunque el paso ya venciera. 404 si se pide uno y no existe/ya está de baja.
+   */
+  async retractCameraVectors(
+    actor: TenantActor,
+    userId: string,
+    enrollmentId: string | null,
+    organizationId?: string,
+  ): Promise<{ organizationId: string; removed: number }> {
+    const scope = this.scopeOf(actor, organizationId);
+    const removed = await this.learning.retractCameraVectors(
+      scope,
+      userId,
+      enrollmentId,
+    );
+    if (enrollmentId !== null && removed === 0) {
+      throw new NotFoundException('Vector no encontrado');
+    }
+    return { organizationId: scope, removed };
   }
 
   /**
