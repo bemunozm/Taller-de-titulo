@@ -16,6 +16,8 @@ import {
   registerDecorator,
 } from 'class-validator';
 import {
+  FACE_AGGREGATIONS,
+  FACE_AGGREGATION_MAX_LENGTH,
   GALLERY_VERSION_MAX_LENGTH,
   IDENTIFICATION_MODEL_MAX_LENGTH,
   IDENTITY_MARGIN_RANGE,
@@ -25,8 +27,12 @@ import {
   type WorkerIdentificationReason,
 } from '../../biometrics/face-identification.constants';
 import {
+  FACE_SHOT_DT_RANGE,
+  FACE_SHOT_NORM_MAX,
   MAX_CROSSED_AT_FUTURE_SKEW_MS,
   MAX_CROSSED_AT_PAST_AGE_MS,
+  MAX_FACE_SHOTS,
+  MAX_FACE_SHOT_B64_LENGTH,
   MAX_PASSAGE_FACE_B64_LENGTH,
   MAX_PASSAGE_SNAPSHOT_B64_LENGTH,
   MAX_TRACK_ID,
@@ -110,6 +116,89 @@ function IsPlausibleCrossedAt(): PropertyDecorator {
       },
     });
   };
+}
+
+/**
+ * Un recorte alineado (112x112 JPEG) que el worker adjunta al paso para
+ * auditarlo (`face_shots`, hasta 5). Solo documenta la forma esperada: la
+ * validación es del servicio y es TOLERANTE (un recorte que no cumple se
+ * descarta, nunca rechaza el paso).
+ */
+export class FaceShotDto {
+  @ApiProperty({
+    description: `Recorte alineado 112x112: JPEG en base64 sin prefijo data: (máx. ${MAX_FACE_SHOT_B64_LENGTH} caracteres)`,
+    maxLength: MAX_FACE_SHOT_B64_LENGTH,
+  })
+  @IsString()
+  jpeg_b64: string;
+
+  @ApiProperty({
+    minimum: 0,
+    maximum: 1,
+    description: 'Calidad 0..1 del rostro',
+  })
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(0)
+  @Max(1)
+  quality: number;
+
+  @ApiProperty({
+    minimum: 0,
+    maximum: 1,
+    description: 'Confianza 0..1 del detector',
+  })
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(0)
+  @Max(1)
+  det_score: number;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    minimum: 0,
+    maximum: FACE_SHOT_NORM_MAX,
+    description:
+      'Norma del vector SIN normalizar (indicador de calidad), o null',
+  })
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(0)
+  @Max(FACE_SHOT_NORM_MAX)
+  norm?: number | null;
+
+  @ApiProperty({
+    minimum: FACE_SHOT_DT_RANGE.min,
+    maximum: FACE_SHOT_DT_RANGE.max,
+    description: 'Segundos del cuadro respecto del cruce (negativo = antes)',
+  })
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(FACE_SHOT_DT_RANGE.min)
+  @Max(FACE_SHOT_DT_RANGE.max)
+  dt: number;
+}
+
+/**
+ * Resultado de comparar UN recorte con la galería (`identity.crops[i]` va
+ * alineado con `face_shots[i]`).
+ */
+export class PassageIdentityCropDto {
+  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @IsOptional()
+  @IsUUID('all')
+  top1_user_id?: string | null;
+
+  @ApiPropertyOptional({ minimum: -1, maximum: 1, nullable: true })
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(IDENTITY_SCORE_RANGE.min)
+  @Max(IDENTITY_SCORE_RANGE.max)
+  top1?: number | null;
+
+  @ApiPropertyOptional({ minimum: -1, maximum: 1, nullable: true })
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(IDENTITY_SCORE_RANGE.min)
+  @Max(IDENTITY_SCORE_RANGE.max)
+  top2?: number | null;
 }
 
 /**
@@ -206,6 +295,25 @@ export class PassageIdentityDto {
   @Min(0)
   @Max(1)
   minMargin: number;
+
+  @ApiPropertyOptional({
+    enum: FACE_AGGREGATIONS,
+    nullable: true,
+    maxLength: FACE_AGGREGATION_MAX_LENGTH,
+    description:
+      'Cómo juntó los cuadros el worker: vote (mayoría), mean (promedio) o topk. Dato accesorio: un valor desconocido se descarta (no se rechaza la identificación)',
+  })
+  @IsOptional()
+  aggregation?: unknown;
+
+  @ApiPropertyOptional({
+    type: [PassageIdentityCropDto],
+    nullable: true,
+    description:
+      'Resultado por recorte, alineado con face_shots (mismo largo si el paso trae recortes). Máx. 16. Dato accesorio: si es inválido o su largo no calza, se descarta (no se rechaza la identificación)',
+  })
+  @IsOptional()
+  crops?: unknown;
 }
 
 export class CreatePedestrianPassageDto {
@@ -274,6 +382,16 @@ export class CreatePedestrianPassageDto {
   @Min(0)
   @Max(1)
   face_quality?: number | null;
+
+  @ApiPropertyOptional({
+    type: [FaceShotDto],
+    nullable: true,
+    maxItems: MAX_FACE_SHOTS,
+    description:
+      'Hasta 5 recortes alineados 112x112 (JPEG) para AUDITAR el paso: se guardan en R2 con la misma retención que face_jpeg_b64 y solo los lee la revisión. Dato accesorio: cada recorte inválido se descarta (el paso se guarda igual); con la cámara sin rostro se descartan todos en silencio',
+  })
+  @IsOptional()
+  face_shots?: unknown;
 
   @ApiPropertyOptional({
     type: PassageIdentityDto,

@@ -90,3 +90,21 @@ export const MAX_METRICS_ROWS = 20_000;
 
 export const REVIEW_PAGE_MAX_LIMIT = 100;
 export const REVIEW_PAGE_DEFAULT_LIMIT = 25;
+
+/** Cómo el worker juntó los cuadros de un paso en la decisión (campo `aggregation`, opcional). */
+export const FACE_AGGREGATIONS = ['vote', 'mean', 'topk'] as const;
+export type FaceAggregation = (typeof FACE_AGGREGATIONS)[number];
+export const FACE_AGGREGATION_MAX_LENGTH = 8;
+
+/**
+ * Un `crop` es el resultado de comparar UN recorte del paso con la galería
+ * (alineado por posición con `face_shots`). `top1UserId` es a quién se parecía
+ * más ese recorte, aunque la decisión final del paso no lo aceptara: se
+ * guarda SOLO dentro de la fila de `face_identifications` (que vive
+ * `RETENTION_IMAGES_DAYS` y se anula/borra al revocar a esa persona).
+ */
+export interface StoredFaceCrop {
+  top1UserId: string | null;
+  top1: number | null;
+  top2: number | null;
+}

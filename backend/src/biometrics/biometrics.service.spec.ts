@@ -50,6 +50,7 @@ import {
   type NewEnrollment,
 } from './biometrics.repository';
 import { BiometricsService } from './biometrics.service';
+import type { FaceDerivedService } from './face-derived.service';
 
 const ORG = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
 const OTHER_ORG = '9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d';
@@ -151,6 +152,15 @@ class FakeRepository {
           e.organizationId === organizationId,
       ),
     );
+  }
+
+  learned = {
+    cameraConfirmed: { count: 0, lastAt: null as Date | null },
+    derived: { count: 0, lastAt: null as Date | null },
+  };
+
+  summarizeLearnedVectors() {
+    return Promise.resolve(this.learned);
   }
 
   grantConsent(input: {
@@ -408,6 +418,10 @@ function build(
     faceConsentGranted: jest.fn().mockResolvedValue(undefined),
     faceConsentRevoked: jest.fn().mockResolvedValue(undefined),
   };
+  const derived = {
+    isEnabled: jest.fn().mockReturnValue(false),
+    regenerateForOrganization: jest.fn(),
+  };
   const service = new BiometricsService(
     repository as unknown as BiometricsRepository,
     config,
@@ -417,8 +431,18 @@ function build(
     limiter,
     { log: auditLog } as unknown as AuditService,
     mail as unknown as MailService,
+    derived as unknown as FaceDerivedService,
   );
-  return { service, repository, kit, analyzeFace, auditLog, limiter, mail };
+  return {
+    service,
+    repository,
+    kit,
+    analyzeFace,
+    auditLog,
+    limiter,
+    mail,
+    derived,
+  };
 }
 
 async function consent(service: BiometricsService, who = actor()) {
@@ -450,7 +474,28 @@ describe('BiometricsService', () => {
         minPoses: 3,
         maxEnrollments: 8,
         enrolled: false,
+        learnedVectors: {
+          cameraConfirmed: { count: 0, lastAt: null },
+          derived: { count: 0, lastAt: null },
+        },
       });
+    });
+
+    it('learnedVectors: la persona ve cuántos vectores de cámara y derivados tiene y la fecha del último (sin ids ni imágenes)', async () => {
+      const { service, repository } = build();
+      const last = new Date('2026-12-01T10:00:00Z');
+      repository.learned = {
+        cameraConfirmed: { count: 3, lastAt: last },
+        derived: { count: 12, lastAt: null },
+      };
+
+      const state = await service.getState(actor());
+
+      expect(state.learnedVectors).toEqual({
+        cameraConfirmed: { count: 3, lastAt: last },
+        derived: { count: 12, lastAt: null },
+      });
+      expect(JSON.stringify(state)).not.toMatch(/photoKey|embedding/i);
     });
 
     it('con el interruptor apagado (o sin definir) responde enabled:false y sigue siendo legible', async () => {
@@ -2011,6 +2056,83 @@ describe('BiometricsService', () => {
       await new Promise((resolve) => setImmediate(resolve));
       expect(mail.faceConsentGranted).toHaveBeenCalledTimes(1);
       expect(mail.faceConsentRevoked).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('galería degradada (job de administración)', () => {
+    const admin = (overrides: Partial<TenantActor> = {}) =>
+      actor({
+        userId: ADMIN,
+        permissionNames: new Set(['biometrics.manage']),
+        ...overrides,
+      });
+    const jobResult = {
+      processed: 1,
+      generated: 1,
+      vectors: 6,
+      skipped: 0,
+      failed: 0,
+      nextAfterUserId: null,
+    };
+
+    it('apagado (default): 409 FACE_DERIVED_DISABLED y no llama al job', async () => {
+      const { service, derived } = build();
+      derived.isEnabled.mockReturnValue(false);
+
+      const attempt = service.regenerateDerivedGallery(admin(), {});
+
+      await expect(attempt).rejects.toBeInstanceOf(ConflictException);
+      await expect(attempt).rejects.toMatchObject({
+        response: { code: 'FACE_DERIVED_DISABLED' },
+      });
+      expect(derived.regenerateForOrganization).not.toHaveBeenCalled();
+    });
+
+    it('el administrador usa SIEMPRE el condominio de su sesión (el del cliente se ignora)', async () => {
+      const { service, derived } = build();
+      derived.isEnabled.mockReturnValue(true);
+      derived.regenerateForOrganization.mockResolvedValue(jobResult);
+
+      const out = await service.regenerateDerivedGallery(admin(), {
+        organizationId: OTHER_ORG,
+        afterUserId: USER,
+        limit: 5,
+      });
+
+      expect(out).toEqual({ organizationId: ORG, result: jobResult });
+      expect(derived.regenerateForOrganization).toHaveBeenCalledWith(
+        ORG,
+        USER,
+        5,
+      );
+    });
+
+    it('el super-administrador debe indicar el condominio (400) y entonces lo usa', async () => {
+      const { service, derived } = build();
+      derived.isEnabled.mockReturnValue(true);
+      derived.regenerateForOrganization.mockResolvedValue(jobResult);
+      const superAdmin = admin({ organizationId: null, isSuperAdmin: true });
+
+      await expect(
+        service.regenerateDerivedGallery(superAdmin, {}),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      await service.regenerateDerivedGallery(superAdmin, {
+        organizationId: OTHER_ORG,
+      });
+
+      expect(derived.regenerateForOrganization).toHaveBeenCalledWith(
+        OTHER_ORG,
+        null,
+        undefined,
+      );
+    });
+
+    it('guardar o borrar una selfie NO dispara ninguna generación automática', async () => {
+      const { service, derived } = build();
+      await consent(service);
+
+      expect(Object.keys(derived)).not.toContain('scheduleRegeneration');
+      expect(derived.regenerateForOrganization).not.toHaveBeenCalled();
     });
   });
 });

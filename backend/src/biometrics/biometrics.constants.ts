@@ -9,15 +9,76 @@ export const REQUIRED_POSES: readonly FacePose[] = ['front'];
 export const MIN_POSES = 3;
 
 /**
- * Tope de enrolamientos activos por persona y condominio. Hoy hay una sola
- * pose activa por tipo (5), así que el tope no se alcanza; protege si algún
- * día se agregan poses o fuentes (`camera`).
+ * Poses que guarda la columna `face_enrollments.pose`: las 5 del registro
+ * propio más `camera` (recortes que vienen de la cámara del condominio y no
+ * tienen pose pedida). `camera` NUNCA se pide ni se muestra al residente: solo
+ * existe en filas con `source = 'camera_confirmed'`.
+ */
+export const ENROLLMENT_POSES = [...FACE_POSES, 'camera'] as const;
+export type EnrollmentPose = (typeof ENROLLMENT_POSES)[number];
+
+/**
+ * Tope de enrolamientos activos `selfie` por persona y condominio (las 5 poses
+ * del registro propio, más holgura). NO cuenta las fuentes de cámara.
  */
 export const MAX_ENROLLMENTS = 8;
 
-/** Origen de la imagen. `camera` queda previsto (cámara del condominio), sin implementar. */
-export const ENROLLMENT_SOURCES = ['selfie', 'camera'] as const;
+/**
+ * Origen del vector:
+ *  - `selfie`: foto subida por la persona (registro propio). Es la ÚNICA fuente
+ *    que cuenta para estar "registrada" (`enrolled`, `MIN_POSES`, UNIQUE por pose).
+ *  - `camera_confirmed`: recorte de la cámara de Acceso que un administrador
+ *    CONFIRMÓ como esa persona en la revisión (aprendizaje desde confirmaciones).
+ *  - `selfie_derived`: vector derivado degradando sus propias selfies (simula la
+ *    baja resolución de la cámara). Apagado por `FACE_GALLERY_DERIVED_ENABLED`.
+ *  - `camera`: reservado (sin uso).
+ * Solo `selfie` es visible para el residente (estado, listado, borrado propio).
+ */
+export const ENROLLMENT_SOURCES = [
+  'selfie',
+  'camera',
+  'camera_confirmed',
+  'selfie_derived',
+] as const;
 export type EnrollmentSource = (typeof ENROLLMENT_SOURCES)[number];
+
+/** Fuentes que entran a la galería del worker cuando el interruptor de derivados está apagado. */
+export const GALLERY_BASE_SOURCES: readonly EnrollmentSource[] = [
+  'selfie',
+  'camera_confirmed',
+];
+
+/**
+ * Tope de vectores `camera_confirmed` ACTIVOS por persona y condominio (los 10
+ * más recientes; al llegar uno nuevo se da de baja el más viejo).
+ */
+export const MAX_CAMERA_CONFIRMED_PER_PERSON = 10;
+/** Recortes de un paso confirmado que se aprenden (los de mejor calidad). */
+export const MAX_CAMERA_LEARN_SHOTS_PER_CONFIRMATION = 3;
+/**
+ * Recortes de un paso que deben pasar la compuerta de identidad para aprender
+ * algo (con menos, no se aprende nada del paso).
+ */
+export const MIN_CAMERA_LEARN_ACCEPTED_SHOTS = 2;
+/** Tope de vectores `selfie_derived` ACTIVOS por persona y condominio. */
+export const MAX_DERIVED_PER_PERSON = 20;
+/** Recortes por llamada a `POST /face/embed-aligned` (contrato del manager). */
+export const EMBED_ALIGNED_MAX_CROPS = 10;
+
+/**
+ * Tope de vectores de UNA persona en la galería del worker: sus selfies
+ * (`MAX_ENROLLMENTS`) + los aprendidos de cámara + los derivados. Orden de
+ * prioridad al recortar: selfie, camera_confirmed (más recientes), derivados.
+ */
+export const MAX_VECTORS_PER_PERSON =
+  MAX_ENROLLMENTS + MAX_CAMERA_CONFIRMED_PER_PERSON + MAX_DERIVED_PER_PERSON;
+
+/**
+ * Tope de vectores de TODA la galería (~2 KB c/u: 20.000 = 40 MB, ~55 MB en
+ * base64). Superado, se descartan los de menor prioridad (derivados, luego los
+ * de cámara); las selfies nunca se descartan por este tope.
+ */
+export const FACE_GALLERY_MAX_VECTORS = 20_000;
 
 /** Motivos de la revocación de un consentimiento (conjunto cerrado). */
 export const REVOKE_REASONS = [

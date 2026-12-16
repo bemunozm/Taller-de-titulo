@@ -21,8 +21,10 @@ import {
  *    con una API key de servicio VERIFICADA;
  *  - 4 MB en la ingesta de la bitácora peatonal
  *    (`POST /api/v1/pedestrian-passages`): trae UNA foto HD, acotada a 3.000.000
- *    caracteres de base64 por el DTO (contracts/media-storage.json), así que
- *    10 MB sería holgura inútil.
+ *    caracteres de base64 por el DTO (contracts/media-storage.json), más el
+ *    recorte del rostro (200.000) y hasta 5 recortes de auditoría de 64 KB
+ *    (87.384 caracteres c/u): ~3,64 MB en el peor caso, bajo los 4 MiB; 10 MB
+ *    sería holgura inútil.
  *    Mismo tratamiento que las otras (solo con key VERIFICADA; sin key, 100 kb).
  *
  * Fase 4 · P9 (corrección cyber BAJO): antes bastaba con que la request

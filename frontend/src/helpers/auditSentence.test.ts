@@ -44,6 +44,9 @@ const CATALOG: Case[] = [
   ['BIOMETRICS READ (listado)', { module: 'BIOMETRICS', action: 'READ', entityType: 'BiometricConsent', entityLabel: null }, 'Carla Rojas consultó la lista de personas con reconocimiento en el acceso'],
   ['BIOMETRICS READ (recorte)', { module: 'BIOMETRICS', action: 'READ', entityType: 'FaceEnrollment', entityLabel: null }, 'Carla Rojas consultó el recorte de una de sus tomas'],
   ['BIOMETRICS FACE_IDENTIFICATION_REVIEW', { module: 'BIOMETRICS', action: 'FACE_IDENTIFICATION_REVIEW', entityType: 'FaceIdentification', entityLabel: null, newValue: { outcome: 'confirmed' } }, 'Carla Rojas revisó una identificación facial'],
+  ['BIOMETRICS FACE_CAMERA_LEARN', { module: 'BIOMETRICS', action: 'FACE_CAMERA_LEARN', entityType: 'FaceIdentification', entityLabel: null }, 'Carla Rojas confirmó un paso y el sistema aprendió de la cámara para reconocer mejor a esa persona'],
+  ['BIOMETRICS FACE_CAMERA_RETRACT', { module: 'BIOMETRICS', action: 'FACE_CAMERA_RETRACT', entityType: 'FaceIdentification', entityLabel: null }, 'Carla Rojas corrigió un paso y el sistema retiró lo que había aprendido de la cámara con esa confirmación'],
+  ['BIOMETRICS FACE_DERIVED_GENERATE', { module: 'BIOMETRICS', action: 'FACE_DERIVED_GENERATE', entityType: 'BiometricConsent', entityLabel: null }, 'Carla Rojas generó versiones adicionales de las tomas registradas para reconocer mejor con la cámara'],
   ['BIOMETRICS READ (revisión, listado)', { module: 'BIOMETRICS', action: 'READ', entityType: 'FaceIdentification', entityLabel: null, description: 'Consulta de la revisión de la identificación facial en sombra' }, 'Carla Rojas consultó los pasos con identificación facial para revisar'],
   ['BIOMETRICS READ (revisión, resultados)', { module: 'BIOMETRICS', action: 'READ', entityType: 'FaceIdentification', entityLabel: null, description: 'Consulta de las métricas de la identificación facial en sombra' }, 'Carla Rojas consultó los resultados de la identificación facial en revisión'],
   ['BIOMETRICS READ (revisión, duplicados)', { module: 'BIOMETRICS', action: 'READ', entityType: 'FaceIdentification', entityLabel: null, description: 'Consulta de rostros duplicados entre cuentas' }, 'Carla Rojas buscó rostros parecidos entre cuentas'],
@@ -397,6 +400,29 @@ describe('registro del rostro', () => {
     expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { outcome: 'unusable' } })).detail).toBe('La marcó como inutilizable')
     expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { outcome: 'otra' } })).detail ?? null).toBeNull()
     expect(buildAuditSentence(makeAuditRow({ ...base })).plain).toBe('Carla Rojas revisó una identificación facial')
+  })
+
+  it('el aprendizaje desde la cámara cuenta tomas, sin nombres ni imágenes', () => {
+    const learn = { module: 'BIOMETRICS', action: 'FACE_CAMERA_LEARN', entityType: 'FaceIdentification', entityLabel: null } as const
+    expect(buildAuditSentence(makeAuditRow({ ...learn, newValue: { passageId: 'p1', vectorsAdded: 3, vectorsEvicted: 0 } })).detail).toBe('Se sumaron 3 tomas de cámara')
+    expect(buildAuditSentence(makeAuditRow({ ...learn, newValue: { passageId: 'p1', vectorsAdded: 1, vectorsEvicted: 1 } })).detail).toBe('Se sumó 1 toma de cámara y se reemplazó 1 antigua')
+    expect(buildAuditSentence(makeAuditRow({ ...learn, newValue: { passageId: 'p1', vectorsAdded: 2, vectorsEvicted: 2 } })).detail).toBe('Se sumaron 2 tomas de cámara y se reemplazaron 2 antiguas')
+    expect(buildAuditSentence(makeAuditRow({ ...learn, newValue: { vectorsAdded: 'x' } })).detail ?? null).toBeNull()
+    const retract = { module: 'BIOMETRICS', action: 'FACE_CAMERA_RETRACT', entityType: 'FaceIdentification', entityLabel: null } as const
+    expect(buildAuditSentence(makeAuditRow({ ...retract, newValue: { passageId: 'p1', vectorsRemoved: 2 } })).detail).toBe('Se retiraron 2 tomas de cámara')
+    expect(buildAuditSentence(makeAuditRow({ ...retract, newValue: { passageId: 'p1', vectorsRemoved: 1 } })).detail).toBe('Se retiró 1 toma de cámara')
+  })
+
+  it('la generación de versiones adicionales resume cuántas personas se procesaron', () => {
+    const base = { module: 'BIOMETRICS', action: 'FACE_DERIVED_GENERATE', entityType: 'BiometricConsent', entityLabel: null } as const
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { processed: 10, generated: 8, vectors: 40, skipped: 1, failed: 1 } })).detail).toBe('10 personas revisadas · 8 con versiones nuevas · 1 con error')
+    expect(buildAuditSentence(makeAuditRow({ ...base, newValue: { processed: 1, generated: 1, failed: 0 } })).detail).toBe('1 persona revisada · 1 con versiones nuevas')
+    expect(buildAuditSentence(makeAuditRow({ ...base })).detail ?? null).toBeNull()
+  })
+
+  it('el aprendizaje sin autor (lo hace el sistema) lo dice sin sujeto', () => {
+    const row = makeAuditRow({ module: 'BIOMETRICS', action: 'FACE_CAMERA_LEARN', entityType: 'FaceIdentification', entityLabel: null, userId: null, user: null })
+    expect(buildAuditSentence(row).plain).toMatch(/^El sistema aprendió de la cámara/)
   })
 
   it('el área se llama "Reconocimiento facial"', () => {

@@ -71,3 +71,60 @@ export function decodeOptionalJpegBase64(
   if (value === undefined || value === null || value === '') return undefined;
   return decodeJpegBase64(value, field, maxLength);
 }
+
+/** Marcadores SOF (inicio de cuadro): llevan el alto y el ancho. */
+function isStartOfFrame(marker: number): boolean {
+  return (
+    marker >= 0xc0 &&
+    marker <= 0xcf &&
+    marker !== 0xc4 && // DHT
+    marker !== 0xc8 && // JPG (reservado)
+    marker !== 0xcc // DAC
+  );
+}
+
+/**
+ * Ancho y alto de un JPEG leyendo SOLO sus cabeceras (recorrido de segmentos,
+ * sin decodificar píxeles). `null` si no es un JPEG bien formado: sin SOI, con
+ * un segmento que se sale del archivo, sin cuadro (SOF) antes de los datos
+ * (SOS) o sin el marcador final EOI (`FF D9`). Cada vuelta avanza al menos 2
+ * bytes: termina siempre.
+ */
+export function readJpegDimensions(
+  bytes: Buffer,
+): { width: number; height: number } | null {
+  if (!hasJpegSignature(bytes)) return null;
+  if (bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
+    return null;
+  }
+  let offset = 2;
+  while (offset + 3 < bytes.length) {
+    if (bytes[offset] !== 0xff) return null;
+    const marker = bytes[offset + 1];
+    if (marker === 0xff) {
+      // Relleno entre segmentos.
+      offset += 1;
+      continue;
+    }
+    if (
+      marker === 0xd8 ||
+      marker === 0x01 ||
+      (marker >= 0xd0 && marker <= 0xd7)
+    ) {
+      // Marcadores sin largo.
+      offset += 2;
+      continue;
+    }
+    const length = bytes.readUInt16BE(offset + 2);
+    if (length < 2 || offset + 2 + length > bytes.length) return null;
+    if (isStartOfFrame(marker)) {
+      if (length < 8) return null;
+      const height = bytes.readUInt16BE(offset + 5);
+      const width = bytes.readUInt16BE(offset + 7);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (marker === 0xda) return null; // datos antes de un SOF
+    offset += 2 + length;
+  }
+  return null;
+}

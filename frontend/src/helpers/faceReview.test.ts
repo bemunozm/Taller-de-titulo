@@ -15,7 +15,12 @@ import {
   distributionShares,
   duplicatePairHouseholds,
   duplicatesNotices,
+  bestShotPosition,
+  faceReviewAggregationLabel,
   faceReviewImagePaths,
+  faceReviewShotPath,
+  formatShotOffset,
+  formatShotQuality,
   faceReviewReasonExplanation,
   faceReviewReasonLabel,
   faceReviewStatus,
@@ -418,5 +423,76 @@ describe('duplicados', () => {
     expect(duplicatesNotices({ peopleTruncated: false, pairsTruncated: false })).toEqual([])
     expect(duplicatesNotices({ peopleTruncated: true, pairsTruncated: true })).toHaveLength(2)
     expect(duplicatesNotices({ peopleTruncated: false, pairsTruncated: true })).toHaveLength(1)
+  })
+})
+
+describe('recortes del paso', () => {
+  it('la ruta del recorte codifica el paso y agrega el condominio solo si se indica', () => {
+    expect(faceReviewShotPath('p 1', 2)).toBe('/biometrics/review/passages/p%201/shots/2')
+    expect(faceReviewShotPath('p1', 0, 'org 1')).toBe('/biometrics/review/passages/p1/shots/0?organizationId=org%201')
+  })
+
+  it('la calidad se muestra en porcentaje entero y se acota a 0..100', () => {
+    expect(formatShotQuality(0.623)).toBe('62\u00a0%')
+    expect(formatShotQuality(1.4)).toBe('100\u00a0%')
+    expect(formatShotQuality(-1)).toBe('0\u00a0%')
+    expect(formatShotQuality(Number.NaN)).toBe(NO_VALUE)
+  })
+
+  it('el momento respecto del cruce usa signo menos real y coma', () => {
+    expect(formatShotOffset(-0.4)).toBe('\u22120,4\u00a0s')
+    expect(formatShotOffset(0.26)).toBe('+0,3\u00a0s')
+    expect(formatShotOffset(0)).toBe('0,0\u00a0s')
+    expect(formatShotOffset(-0.01)).toBe('0,0\u00a0s')
+    expect(formatShotOffset(null)).toBe(NO_VALUE)
+  })
+
+  it('nombra la combinación y devuelve null si no se informó', () => {
+    expect(faceReviewAggregationLabel('topk')).toBe('Combinación de los mejores recortes')
+    expect(faceReviewAggregationLabel('vote')).toBe('Votación entre los recortes')
+    expect(faceReviewAggregationLabel('mean')).toBe('Promedio de los recortes')
+    expect(faceReviewAggregationLabel(null)).toBeNull()
+  })
+
+  describe('bestShotPosition', () => {
+    const shots = [
+      { position: 0, quality: 0.5 },
+      { position: 1, quality: 0.9 },
+      { position: 2, quality: 0.7 },
+    ]
+    const person = (id: string) => ({ id, name: id })
+
+    it('sin recortes no hay mejor', () => {
+      expect(bestShotPosition([], null, null)).toBeNull()
+    })
+
+    it('sin puntajes elige la mejor calidad (no revela la propuesta)', () => {
+      expect(bestShotPosition(shots, null, null)).toEqual({ position: 1, basis: 'quality' })
+    })
+
+    it('con puntajes elige el más parecido a la persona propuesta', () => {
+      const crops = [
+        { position: 0, top1User: person('u2'), top1: 0.9, top2: 0.1 },
+        { position: 1, top1User: person('u1'), top1: 0.5, top2: 0.1 },
+        { position: 2, top1User: person('u1'), top1: 0.6, top2: 0.1 },
+      ]
+      expect(bestShotPosition(shots, crops, 'u1')).toEqual({ position: 2, basis: 'similarity' })
+    })
+
+    it('sin propuesta elige el más parecido de todos; en empate gana el primero', () => {
+      const crops = [
+        { position: 0, top1User: person('u2'), top1: 0.6, top2: null },
+        { position: 1, top1User: person('u1'), top1: 0.6, top2: null },
+      ]
+      expect(bestShotPosition(shots, crops, null)).toEqual({ position: 0, basis: 'similarity' })
+    })
+
+    it('ignora puntajes nulos y crops de recortes que ya no existen; sin nada útil vuelve a la calidad', () => {
+      const crops = [
+        { position: 0, top1User: null, top1: null, top2: null },
+        { position: 4, top1User: person('u1'), top1: 0.99, top2: null },
+      ]
+      expect(bestShotPosition(shots, crops, 'u1')).toEqual({ position: 1, basis: 'quality' })
+    })
   })
 })

@@ -283,7 +283,13 @@ describe('PrivacyErasureService (Fase 4 · P7.R)', () => {
       const result = await service.erase({ rut: RUT }, actor());
 
       expect(result.imagesPendingDeletion).toBe(1);
-      expect(execute).not.toHaveBeenCalled();
+      // No se vació ninguna fila de poses; solo se consultaron los recortes de
+      // auditoría marcados (sin tocar `face_enrollments`).
+      expect(
+        (execute.mock.calls as Array<[string]>).filter(([sql]) =>
+          sql.includes('"face_enrollments"'),
+        ),
+      ).toHaveLength(0);
     });
 
     it('la respuesta (que guarda la auditoría) no trae el RUT', async () => {

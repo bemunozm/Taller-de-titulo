@@ -61,3 +61,39 @@ export function rejectedAnalysisBody(
     ...overrides,
   };
 }
+
+/**
+ * JPEG con cabeceras bien formadas (SOI, SOF0 con `width` x `height`, SOS y EOI)
+ * pero sin datos de imagen reales: suficiente para el validador de cabeceras
+ * (`readJpegDimensions`), que no decodifica píxeles.
+ */
+export function headerJpeg(width = 112, height = 112): Buffer {
+  const sof = Buffer.from([
+    0xff,
+    0xc0,
+    0x00,
+    0x11,
+    0x08,
+    height >> 8,
+    height & 0xff,
+    width >> 8,
+    width & 0xff,
+    0x03,
+    0x01,
+    0x22,
+    0x00,
+    0x02,
+    0x11,
+    0x01,
+    0x03,
+    0x11,
+    0x01,
+  ]);
+  const sos = Buffer.from([0xff, 0xda, 0x00, 0x04, 0x00, 0x00, 0x11, 0x22]);
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8]),
+    sof,
+    sos,
+    Buffer.from([0xff, 0xd9]),
+  ]);
+}

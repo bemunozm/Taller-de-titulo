@@ -11,7 +11,7 @@
   },
   "ingest": {
     "description": "POST /pedestrian-passages (API key de servicio, header x-api-key). Responde 201 { id }. Rechaza con 400 claves desconocidas (forbidNonWhitelisted) y con 403 una cámara ajena al condominio de la key.",
-    "keys": ["cameraId", "direction", "crossedAt", "trackId", "confidence", "snapshot_jpeg_b64", "face_jpeg_b64", "face_quality", "identity"],
+    "keys": ["cameraId", "direction", "crossedAt", "trackId", "confidence", "snapshot_jpeg_b64", "face_jpeg_b64", "face_quality", "face_shots", "identity"],
     "required": ["cameraId", "direction", "crossedAt"],
     "directions": ["entry", "exit"],
     "example": {
@@ -23,7 +23,8 @@
       "snapshot_jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
       "face_jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==",
       "face_quality": 0.62,
-      "identity": { "userId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "candidateUserId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "score": 0.62, "margin": 0.21, "votes": 5, "frames": 7, "reason": "identified", "model": "face-model", "galleryVersion": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "threshold": 0.40, "minMargin": 0.05 }
+      "face_shots": [{ "jpeg_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2Q==", "quality": 0.62, "det_score": 0.91, "norm": 23.4, "dt": -0.3 }],
+      "identity": { "userId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "candidateUserId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "score": 0.62, "margin": 0.21, "votes": 5, "frames": 7, "reason": "identified", "model": "face-model", "galleryVersion": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "threshold": 0.40, "minMargin": 0.05, "aggregation": "vote", "crops": [{ "top1_user_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "top1": 0.62, "top2": 0.41 }] }
     },
     "rules": {
       "crossedAt": "milisegundos desde epoch (entero)",
@@ -32,11 +33,12 @@
       "snapshot_jpeg_b64": "JPEG en base64 sin prefijo data:, opcional, hasta 3.000.000 caracteres; el backend lo sube a R2 y guarda solo la clave",
       "face_jpeg_b64": "recorte del rostro (nivel bestshot): JPEG en base64 sin prefijo data:, opcional, lado mayor <= 320 px, hasta 200.000 caracteres; el backend lo sube a R2 y guarda solo la clave (faceKey). Un worker con el rostro apagado no lo manda",
       "face_quality": "número 0..1, opcional; calidad del rostro elegido",
+      "face_shots": "arreglo opcional de HASTA 5 recortes alineados para AUDITAR el paso: { jpeg_b64, quality (0..1), det_score (0..1), norm (>= 0, <= 1000, o null/ausente: norma del vector sin normalizar), dt (segundos respecto del cruce, -600..600) }. Cada jpeg_b64 es un JPEG en base64 sin prefijo data: de EXACTAMENTE 112x112 (se valida firma, cabeceras y marcador final; hasta 65.536 bytes = 87.384 caracteres); DATO ACCESORIO, nunca causa 400 ni pierde el paso: cada recorte que incumpla (no es objeto, base64/JPEG invalido, sobre el tope, no 112x112, metadatos fuera de rango) se DESCARTA por separado con un aviso acotado en el log (sin contenido), los demas se guardan, los que pasen de 5 se descartan y las claves desconocidas se ignoran; si ninguno es valido el paso se guarda sin recortes. MINIMIZACION: solo se guardan si el paso trae identidad y se guarda (camara en shadow con la funcion encendida e identity valida); en otro caso (rostro apagado, bestshot sin identidad, paso sin identity) se descartan en silencio y el paso se registra igual. El backend los sube a R2 (clave org/{org}/pedestrian-passages/{yyyy}/{mm}/{dd}/{uuid}-shot.jpg, misma retencion que face_jpeg_b64: fila y objeto a RETENTION_IMAGES_DAYS) y guarda la fila (position = su orden entre los recortes CONSERVADOS (se renumera 0..n-1), quality, det_score, norm, dt). Un fallo al registrarlos nunca impide registrar el paso. Solo los lee la revision (biometrics.review).",
       "identity": "objeto opcional (solo nivel shadow; en otro nivel se descarta en silencio y el paso se registra igual). Claves desconocidas: 400. Un arreglo, un texto u otro valor que no sea objeto: 400. Ver identity más abajo"
     },
     "identity": {
       "description": "Resultado de la identificación facial EN SOMBRA que el worker manda con el paso. El backend lo guarda en una tabla aparte (face_identifications) SOLO si la cámara está en shadow Y el interruptor global FACE_ENROLLMENT_ENABLED está encendido (si no, se descarta en silencio y el paso se registra igual). No abre ni decide nada.",
-      "keys": ["userId", "candidateUserId", "score", "margin", "votes", "frames", "reason", "model", "galleryVersion", "threshold", "minMargin"],
+      "keys": ["userId", "candidateUserId", "score", "margin", "votes", "frames", "reason", "model", "galleryVersion", "threshold", "minMargin", "aggregation", "crops"],
       "required": ["votes", "frames", "reason", "model", "galleryVersion", "threshold", "minMargin"],
       "example": { "userId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "candidateUserId": "7c9e6679-7425-40de-944b-e07fc1f90ae7", "score": 0.62, "margin": 0.21, "votes": 5, "frames": 7, "reason": "identified", "model": "face-model", "galleryVersion": "0123abcd...(64 hex)", "threshold": 0.40, "minMargin": 0.05 },
       "rules": {
@@ -50,9 +52,11 @@
         "model": "string 1..64 (modelo con el que se comparó)",
         "galleryVersion": "string 1..64 (version devuelta por GET /workers/face-gallery)",
         "threshold": "número 0..1 (umbral de similitud con el que decidió el worker)",
-        "minMargin": "número 0..1 (margen mínimo con el que decidió el worker)"
+        "minMargin": "número 0..1 (margen mínimo con el que decidió el worker)",
+        "aggregation": "'vote' | 'mean' | 'topk' | null, opcional: cómo juntó los cuadros el worker (mayoría de votos, promedio o top-k). Dato accesorio: otro valor se descarta (null) y la identificacion se guarda igual, nunca 400",
+        "crops": "arreglo opcional (máx. 16) de { top1_user_id: uuid | null, top1: -1..1 | null, top2: -1..1 | null }: el resultado de comparar CADA recorte con la galería (a quién se parecía más y los dos mejores puntajes). Va ALINEADO con face_shots: si el paso trae recortes y crops, deben tener el MISMO largo; si no, se DESCARTAN los crops (la identificacion se guarda sin ellos, nunca 400). Si un recorte se descarta por invalido se quita tambien su crop. Un crop con elementos defectuosos queda como sin dato; crops[i] describe face_shots[i]. Se guarda en face_identifications.crops (jsonb) y SOLO se lee en la propuesta de la revisión. MINIMIZACIÓN: top1_user_id es a quién se parecía ese recorte aunque el paso no se identificara; se guarda en null si esa persona ya no está registrada al llegar el paso, vive lo que la fila y se pone en null al revocarla. Se ignora (no se guarda) con la identidad descartada (cámara fuera de shadow o función apagada)."
       },
-      "identifiedCoherence": "Con reason 'identified' los números deben ser coherentes con las reglas del worker, o 400 (y no se guarda ni el paso): score >= threshold, margin >= minMargin (ambos no nulos), 1 <= votes <= frames y votes*2 > frames. El worker redondea a 4 decimales: se compara con tolerancia 1e-4. Solo se valida cuando la identidad se va a guardar (shadow + interruptor encendido).",
+      "identifiedCoherence": "Con reason 'identified' los números deben ser coherentes con las reglas del worker, o 400 (y no se guarda ni el paso): score >= threshold, margin >= minMargin (ambos no nulos), 1 <= votes <= frames y, SOLO con aggregation 'vote' o ausente (o invalida, que se descarta), votes*2 > frames (mayoria); con 'topk' o 'mean' basta 1 <= votes <= frames (p. ej. votes 2 de frames 5 es valido). El worker redondea a 4 decimales: se compara con tolerancia 1e-4. Solo se valida cuando la identidad se va a guardar (shadow + interruptor encendido).",
       "alwaysStored": "score, margin, votes, frames, reason, model, galleryVersion, threshold y minMargin se guardan siempre (son números; sirven para calibrar).",
       "revocationDefence": "userId debe ser una persona REGISTRADA (consentimiento vigente de la versión actual del texto, cuenta activa, pose front y al menos 3 poses activas del model) del MISMO condominio EN ESE MOMENTO. Si ya no lo es (revocó entre la galería y el paso) NO se inserta ninguna fila: no queda rastro de quien revocó (el paso se registra igual, sin identidad). Revocar el registro también BORRA las filas ya guardadas donde esa persona fue identificada o confirmada.",
       "neverBlocksPassage": "Una identidad nunca se guarda sin el paso, y un fallo al guardarla no impide registrar el paso."

@@ -2,7 +2,13 @@ import { Logger } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import { unitEmbedding } from '../test-utils/face-fixtures';
 import { BIOMETRIC_CONSENT_TEXT_VERSION } from './biometric-consent-version';
-import { EMBEDDING_BYTES, MAX_ENROLLMENTS } from './biometrics.constants';
+import {
+  EMBEDDING_BYTES,
+  MAX_CAMERA_CONFIRMED_PER_PERSON,
+  MAX_DERIVED_PER_PERSON,
+  MAX_ENROLLMENTS,
+  MAX_VECTORS_PER_PERSON,
+} from './biometrics.constants';
 import { FACE_GALLERY_MAX_PEOPLE } from './face-identification.constants';
 import type { BiometricsRepository } from './biometrics.repository';
 import {
@@ -17,7 +23,13 @@ const U2 = 'a0000000-0000-4000-8000-000000000002';
 const T = new Date('2026-12-10T12:00:00Z');
 
 function pose(id: string, userId: string, seed = 1, createdAt = T) {
-  return { id, userId, createdAt, embedding: unitEmbedding(seed) };
+  return {
+    id,
+    userId,
+    createdAt,
+    source: 'selfie' as const,
+    embedding: unitEmbedding(seed),
+  };
 }
 
 describe('faceGalleryVersion', () => {
@@ -71,6 +83,84 @@ describe('groupByPerson', () => {
   });
 });
 
+describe('groupByPerson: fuentes y topes', () => {
+  const row = (
+    id: string,
+    userId: string,
+    source: 'selfie' | 'camera_confirmed' | 'selfie_derived',
+    seed: number,
+    ageMs = 0,
+  ) => ({
+    id,
+    userId,
+    createdAt: new Date(T.getTime() + ageMs),
+    source,
+    embedding: unitEmbedding(seed),
+  });
+
+  it('las selfies salen primero, luego las de cámara (más recientes primero), luego los derivados', () => {
+    const rows = [
+      row('s1', U1, 'selfie', 1),
+      row('c-old', U1, 'camera_confirmed', 2, 1),
+      row('c-new', U1, 'camera_confirmed', 3, 9),
+      row('d1', U1, 'selfie_derived', 4),
+    ];
+
+    const [person] = groupByPerson(rows);
+
+    expect(person.vectors.map((v) => Buffer.from(v, 'base64'))).toEqual([
+      unitEmbedding(1),
+      unitEmbedding(3),
+      unitEmbedding(2),
+      unitEmbedding(4),
+    ]);
+  });
+
+  it('tope por fuente y persona: 10 de cámara (los más recientes) y 20 derivados', () => {
+    const rows = [
+      ...Array.from({ length: 14 }, (_, i) =>
+        row(`c${i}`, U1, 'camera_confirmed', i + 1, i),
+      ),
+      ...Array.from({ length: 30 }, (_, i) =>
+        row(`d${String(i).padStart(2, '0')}`, U1, 'selfie_derived', 100 + i, i),
+      ),
+    ];
+
+    const [person] = groupByPerson(rows);
+
+    expect(person.vectors).toHaveLength(
+      MAX_CAMERA_CONFIRMED_PER_PERSON + MAX_DERIVED_PER_PERSON,
+    );
+    // Se queda con los 10 más recientes de cámara (semillas 5..14).
+    const camera = person.vectors.slice(0, MAX_CAMERA_CONFIRMED_PER_PERSON);
+    expect(camera.map((v) => Buffer.from(v, 'base64'))).toEqual(
+      Array.from({ length: 10 }, (_, i) => unitEmbedding(14 - i)),
+    );
+    expect(person.vectors.length).toBeLessThanOrEqual(MAX_VECTORS_PER_PERSON);
+  });
+
+  it('con el tope total de la galería se descartan primero los derivados y luego los de cámara; las selfies nunca', () => {
+    const rows = [
+      row('s1', U1, 'selfie', 1),
+      row('s2', U2, 'selfie', 2),
+      row('c1', U1, 'camera_confirmed', 3),
+      row('c2', U2, 'camera_confirmed', 4),
+      row('d1', U1, 'selfie_derived', 5),
+      row('d2', U2, 'selfie_derived', 6),
+    ];
+
+    const people = groupByPerson(rows, 3);
+
+    // 2 selfies + 1 de cámara (cabe una sola) y ningún derivado.
+    expect(people.flatMap((p) => p.vectors)).toHaveLength(3);
+    expect(
+      people.flatMap((p) => p.vectors).map((v) => Buffer.from(v, 'base64')),
+    ).toEqual(expect.arrayContaining([unitEmbedding(1), unitEmbedding(2)]));
+    const none = groupByPerson(rows, 1);
+    expect(none.flatMap((p) => p.vectors)).toHaveLength(2);
+  });
+});
+
 describe('FaceGalleryService', () => {
   const execute = jest.fn();
   const repo = { execute } as unknown as BiometricsRepository;
@@ -113,7 +203,7 @@ describe('FaceGalleryService', () => {
 
   it('sin ninguna cámara del condominio en shadow: galería vacía con su versión y sin cargar vectores', async () => {
     shadowCameras = [];
-    eligibility = [[{ id: 'p1', userId: U1, createdAt: T }]];
+    eligibility = [[{ id: 'p1', userId: U1, createdAt: T, source: 'selfie' }]];
     const service = new FaceGalleryService(config('true'), repo);
 
     const result = await service.getGallery(ORG, 'm');
@@ -136,7 +226,7 @@ describe('FaceGalleryService', () => {
     const off = await service.getGallery(ORG, 'm');
     shadowCameras = [{ ok: 1 }];
     eligibility = [
-      [{ id: 'p1', userId: U1, createdAt: T }],
+      [{ id: 'p1', userId: U1, createdAt: T, source: 'selfie' }],
       [pose('p1', U1, 5)],
     ];
 
@@ -156,6 +246,7 @@ describe('FaceGalleryService', () => {
         id: `p${i}`,
         userId: `u-${String(i).padStart(5, '0')}`,
         createdAt: T,
+        source: 'selfie',
       }),
     );
     eligibility = [
@@ -177,7 +268,7 @@ describe('FaceGalleryService', () => {
   });
 
   it('con la versión vigente responde unchanged y NO carga los vectores', async () => {
-    eligibility = [[{ id: 'p1', userId: U1, createdAt: T }]];
+    eligibility = [[{ id: 'p1', userId: U1, createdAt: T, source: 'selfie' }]];
     const service = new FaceGalleryService(config('true'), repo);
     const version = faceGalleryVersion(
       ORG,
@@ -195,7 +286,7 @@ describe('FaceGalleryService', () => {
 
   it('con otra versión entrega personas y vectores, y la versión de lo entregado', async () => {
     eligibility = [
-      [{ id: 'p1', userId: U1, createdAt: T }],
+      [{ id: 'p1', userId: U1, createdAt: T, source: 'selfie' }],
       [pose('p1', U1, 5)],
     ];
     const service = new FaceGalleryService(config('true'), repo);
@@ -209,6 +300,74 @@ describe('FaceGalleryService', () => {
         { id: 'p1', createdAt: T },
       ]),
     );
+  });
+
+  describe('fuentes de vectores (selfie, cámara, derivados)', () => {
+    const sourcesOf = (call: [string, unknown[]]) => call[1][6] as string[];
+
+    it('sin el interruptor de derivados pide selfie y camera_confirmed (NO selfie_derived)', async () => {
+      eligibility = [[]];
+      const onlyEnrollment = {
+        get: (name: string) =>
+          name === 'FACE_ENROLLMENT_ENABLED' ? 'true' : undefined,
+      } as unknown as ConfigService;
+      const service = new FaceGalleryService(onlyEnrollment, repo);
+
+      await service.getGallery(ORG, 'm', 'otra');
+
+      expect(sourcesOf(eligibilityCalls()[0])).toEqual([
+        'selfie',
+        'camera_confirmed',
+      ]);
+    });
+
+    it('con FACE_GALLERY_DERIVED_ENABLED encendido también pide selfie_derived', async () => {
+      eligibility = [[]];
+      const enabledBoth = {
+        get: (name: string) =>
+          name === 'FACE_GALLERY_DERIVED_ENABLED' ||
+          name === 'FACE_ENROLLMENT_ENABLED'
+            ? 'true'
+            : undefined,
+      } as unknown as ConfigService;
+      const service = new FaceGalleryService(enabledBoth, repo);
+
+      await service.getGallery(ORG, 'm', 'otra');
+
+      expect(sourcesOf(eligibilityCalls()[0])).toEqual([
+        'selfie',
+        'camera_confirmed',
+        'selfie_derived',
+      ]);
+    });
+
+    it('la entrega junta selfies, vectores de cámara y derivados de una persona, por prioridad', async () => {
+      const at = (n: number) => new Date(T.getTime() + n);
+      const rows = [
+        { ...pose('a', U1, 1, at(1)), source: 'selfie' as const },
+        { ...pose('d', U1, 2, at(4)), source: 'selfie_derived' as const },
+        { ...pose('c', U1, 3, at(3)), source: 'camera_confirmed' as const },
+      ];
+      eligibility = [
+        rows.map(({ id, userId, createdAt, source }) => ({
+          id,
+          userId,
+          createdAt,
+          source,
+        })),
+        rows,
+      ];
+      const service = new FaceGalleryService(config('true'), repo);
+
+      const result = await service.getGallery(ORG, 'm', 'otra');
+
+      // (config('true') enciende todo, incluidos los derivados.)
+      expect('people' in result && result.people[0].vectors).toEqual([
+        unitEmbedding(1).toString('base64'),
+        unitEmbedding(3).toString('base64'),
+        unitEmbedding(2).toString('base64'),
+      ]);
+    });
   });
 
   it('sin personas elegibles: people vacío (aunque el cliente tenga otra versión)', async () => {

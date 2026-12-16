@@ -1,6 +1,6 @@
 """Deterministic face-quality score in [0, 1] from landmarks, the aligned crop and the detector score.
 
-    score = base * pose_gate * size_gate
+    score = base * pose_gate * size_gate * bars_gate
     base      = W_SIZE * size + W_SHARPNESS * sharpness + W_DETECTOR * detector_score   (weights sum to 1)
     pose_gate = FRONTAL_FLOOR + (1 - FRONTAL_FLOOR) * frontal
     size_gate = min(1, size / SIZE_GATE_KNEE)
@@ -30,8 +30,21 @@ Components
     - pitch : ratio (eye-midpoint -> nose) / (nose -> mouth-midpoint) along the face's vertical axis,
               compared in log scale with the frontal reference PITCH_REFERENCE_RATIO (the ArcFace
               template gives ~0.98). Score = 1 - |log(ratio / ref)| / PITCH_MAX_LOG_DEV.
-* sharpness : variance of the Laplacian of the ALIGNED gray crop (always 112x112, so comparable
-              between faces), saturating at SHARPNESS_FULL.
+* sharpness : DIRECTIONAL sharpness of the ALIGNED gray crop (always 112x112, so comparable between
+              faces), saturating at SHARPNESS_FULL: 4 * min(var(d2/dx2), var(d2/dy2)). The plain variance of the
+              Laplacian (still available as `sharpness_variance`, used by enrolment) was measured to REWARD
+              the hard vertical edges of a gate's bars (Laplacian variance 185 -> 282 when bars are
+              added over the same face), so the "best shot" ended up being the one seen through the grille.
+              The min of the two second-derivative variances is blind to an edge field that lives in one
+              direction only: bars add nothing to the y term and the min ignores them (40.8 -> 26.0 on the same
+              synthetic pair, i.e. it no longer improves). Same scale as the Laplacian on both white noise and
+              smooth isotropic content (factor 4), so SHARPNESS_FULL and the min-quality gate keep meaning.
+* bars      : occlusion by a periodic/vertical edge field (bars, grille). `bars_ratio` = energy of the
+              horizontal gradient / energy of the vertical gradient (Sobel 3x3, mean squares). A face has
+              0.3-0.7 (eyes, brows and mouth are horizontal features); bars give 12-120 even when tilted
+              8 degrees by the alignment roll or faint. `bars` in [0, 1] goes from 0 at BAR_RATIO_FREE to 1 at
+              BAR_RATIO_FULL (log scale) and is gated by the absolute contrast of the horizontal gradient
+              (a faint pattern does not penalise). It multiplies the score by (1 - BAR_MAX_PENALTY * bars).
 * detector  : SCRFD score clipped to [0, 1].
 """
 from dataclasses import asdict, dataclass
@@ -54,6 +67,12 @@ W_SIZE = 0.40
 W_SHARPNESS = 0.35
 W_DETECTOR = 0.25
 FRONTAL_FLOOR = 0.25
+BAR_RATIO_FREE = 1.8               # horizontal/vertical gradient energy up to this is a normal face (0.3-0.7 measured)
+BAR_RATIO_FULL = 10.0              # ... and at this (bars measured 12-120) the occlusion is total
+BAR_CONTRAST_FREE_RMS = 20.0       # rms of the horizontal gradient below this: too faint to penalise
+BAR_CONTRAST_FULL_RMS = 50.0       # ... and from this one the ratio counts fully
+BAR_MAX_PENALTY = 0.8
+DIRECTIONAL_SHARPNESS_FACTOR = 4.0  # matches the Laplacian variance on white noise (20 vs 6*4) and on smooth content
 _RAW_CAP = 99.0                    # keeps the raw measures finite/serialisable on degenerate landmarks
 
 
@@ -71,6 +90,8 @@ class FaceQuality:
     sharpness_var: float
     sharpness: float
     detector: float
+    bars_ratio: float = 1.0
+    bars: float = 0.0
 
     def as_dict(self) -> Dict[str, float]:
         return {k: round(float(v), 4) for k, v in asdict(self).items()}
@@ -122,22 +143,52 @@ def sharpness_variance(aligned_bgr: np.ndarray) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
+def _gray(aligned_bgr: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2GRAY) if aligned_bgr.ndim == 3 else aligned_bgr
+
+
+def directional_sharpness(aligned_bgr: np.ndarray) -> float:
+    """Sharpness that a one-directional edge field (bars) cannot inflate: 4 * min(var(Dxx), var(Dyy)) with
+    plain [1, -2, 1] second derivatives. Zero on a flat crop; monotonic with blur."""
+    gray = _gray(aligned_bgr).astype(np.float64)
+    dxx = cv2.filter2D(gray, cv2.CV_64F, np.array([[1.0, -2.0, 1.0]]))
+    dyy = cv2.filter2D(gray, cv2.CV_64F, np.array([[1.0], [-2.0], [1.0]]))
+    return float(DIRECTIONAL_SHARPNESS_FACTOR * min(dxx[:, 1:-1].var(), dyy[1:-1, :].var()))
+
+
+def bar_occlusion(aligned_bgr: np.ndarray) -> Dict[str, float]:
+    """`{'ratio', 'strength'}`: how much the crop looks like it is seen through vertical bars (see the module
+    docstring). `ratio` is horizontal/vertical gradient energy; `strength` in [0, 1] already includes the
+    contrast gate."""
+    gray = _gray(aligned_bgr).astype(np.float64)
+    gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+    ex, ey = float((gx ** 2).mean()), float((gy ** 2).mean())
+    ratio = min(_RAW_CAP, (ex + 1.0) / (ey + 1.0))
+    span = float(np.log(BAR_RATIO_FULL / BAR_RATIO_FREE))
+    shape = _clip01(float(np.log(max(ratio, 1e-9) / BAR_RATIO_FREE)) / span)
+    contrast = _clip01((ex ** 0.5 - BAR_CONTRAST_FREE_RMS) / (BAR_CONTRAST_FULL_RMS - BAR_CONTRAST_FREE_RMS))
+    return {'ratio': ratio, 'strength': shape * contrast}
+
+
 def compute_quality(landmarks: np.ndarray, detector_score: float, aligned_bgr: np.ndarray) -> FaceQuality:
     iod = interocular_px(landmarks)
     scale = face_scale_px(landmarks)
     size = _clip01((scale - SCALE_MIN_PX) / (SCALE_FULL_PX - SCALE_MIN_PX))
     pose = pose_scores(landmarks)
     frontal = float(np.sqrt(pose['yaw'] * pose['pitch']))
-    sharp_var = sharpness_variance(aligned_bgr)
+    sharp_var = directional_sharpness(aligned_bgr)
     sharp = _clip01(sharp_var / SHARPNESS_FULL)
     det = _clip01(detector_score)
+    occlusion = bar_occlusion(aligned_bgr)
     base = W_SIZE * size + W_SHARPNESS * sharp + W_DETECTOR * det
     pose_gate = FRONTAL_FLOOR + (1.0 - FRONTAL_FLOOR) * frontal
     size_gate = min(1.0, size / SIZE_GATE_KNEE)
-    return FaceQuality(score=_clip01(base * pose_gate * size_gate), interocular_px=iod, face_scale_px=scale,
-                       size=size, yaw_ratio=pose['yaw_ratio'], yaw=pose['yaw'], pitch_dev=pose['pitch_dev'],
-                       pitch=pose['pitch'], frontal=frontal, sharpness_var=sharp_var, sharpness=sharp,
-                       detector=det)
+    bars_gate = 1.0 - BAR_MAX_PENALTY * occlusion['strength']
+    return FaceQuality(score=_clip01(base * pose_gate * size_gate * bars_gate), interocular_px=iod,
+                       face_scale_px=scale, size=size, yaw_ratio=pose['yaw_ratio'], yaw=pose['yaw'],
+                       pitch_dev=pose['pitch_dev'], pitch=pose['pitch'], frontal=frontal, sharpness_var=sharp_var,
+                       sharpness=sharp, detector=det, bars_ratio=occlusion['ratio'], bars=occlusion['strength'])
 
 
 def signed_pose(landmarks: np.ndarray) -> Dict[str, float]:

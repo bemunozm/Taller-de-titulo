@@ -2,12 +2,17 @@ import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { LogsService } from '../logs/logs.service';
 import { v4 as uuidv4 } from 'uuid';
-import type { FacePose } from '../biometrics/biometrics.constants';
+import {
+  EMBED_ALIGNED_MAX_CROPS,
+  type FacePose,
+} from '../biometrics/biometrics.constants';
 import {
   FaceAnalysisBusyError,
   FaceAnalysisImageError,
   FaceAnalysisUnavailableError,
+  parseEmbedAligned,
   parseFaceAnalysis,
+  type EmbeddedCrop,
   type FaceAnalysis,
 } from './face-analysis';
 
@@ -184,6 +189,46 @@ export class WorkerNotifierService {
     imageJpeg: Buffer,
     expectedPose: FacePose,
   ): Promise<FaceAnalysis> {
+    const data = await this.postFace('/face/analyze', {
+      image_b64: imageJpeg.toString('base64'),
+      expected_pose: expectedPose,
+    });
+    // `parseFaceAnalysis` lanza `FaceAnalysisInvalidResponseError` (sin contenido).
+    return parseFaceAnalysis(data);
+  }
+
+  /**
+   * Vectores de recortes YA ALINEADOS (112x112 JPEG) en el manager
+   * (`POST /face/embed-aligned`): sin detección ni validación de pose, solo
+   * el modelo de reconocimiento. Hasta `EMBED_ALIGNED_MAX_CROPS` por llamada;
+   * con `degrade: true` cada resultado trae además `derived` (versiones
+   * degradadas del mismo recorte, para simular la baja resolución de la
+   * cámara). Mismos errores tipados y misma autenticación que `analyzeFace`.
+   * NUNCA registra los recortes ni los vectores.
+   */
+  async embedAligned(
+    crops: readonly Buffer[],
+    degrade: boolean,
+  ): Promise<EmbeddedCrop[]> {
+    if (crops.length === 0 || crops.length > EMBED_ALIGNED_MAX_CROPS) {
+      throw new FaceAnalysisImageError(400);
+    }
+    const data = await this.postFace('/face/embed-aligned', {
+      crops_b64: crops.map((crop) => crop.toString('base64')),
+      degrade,
+    });
+    return parseEmbedAligned(data, crops.length);
+  }
+
+  /**
+   * POST JSON al manager con el secreto (`/face/*`). Traduce 400/413, 429/«busy»,
+   * 401/403/5xx y red a errores tipados; nunca registra el cuerpo (foto o
+   * recortes) ni el error crudo de axios.
+   */
+  private async postFace(
+    path: '/face/analyze' | '/face/embed-aligned',
+    body: Record<string, unknown>,
+  ): Promise<unknown> {
     if (!this.baseUrl) {
       throw new FaceAnalysisUnavailableError(
         'WORKER_MANAGER_URL no configurada',
@@ -194,14 +239,10 @@ export class WorkerNotifierService {
     };
     if (this.secret) headers['Authorization'] = `Bearer ${this.secret}`;
 
-    let data: unknown;
     try {
       const response = await axios.post<unknown>(
-        `${this.baseUrl.replace(/\/$/, '')}/face/analyze`,
-        {
-          image_b64: imageJpeg.toString('base64'),
-          expected_pose: expectedPose,
-        },
+        `${this.baseUrl.replace(/\/$/, '')}${path}`,
+        body,
         {
           timeout: faceTimeoutMs(),
           headers,
@@ -226,14 +267,12 @@ export class WorkerNotifierService {
       }
       if (response.status !== 200) {
         // 401/403: el secreto no coincide; 503: modelos no disponibles; 5xx.
-        this.logger.warn(
-          `El manager respondió ${response.status} a /face/analyze`,
-        );
+        this.logger.warn(`El manager respondió ${response.status} a ${path}`);
         throw new FaceAnalysisUnavailableError(
           `El manager respondió ${response.status}`,
         );
       }
-      data = response.data;
+      return response.data;
     } catch (error) {
       if (
         error instanceof FaceAnalysisImageError ||
@@ -243,11 +282,9 @@ export class WorkerNotifierService {
         throw error;
       }
       const code = axios.isAxiosError(error) ? (error.code ?? 'ERR') : 'ERR';
-      this.logger.warn(`No se pudo llamar a /face/analyze (${code})`);
+      this.logger.warn(`No se pudo llamar a ${path} (${code})`);
       throw new FaceAnalysisUnavailableError(`Manager inalcanzable (${code})`);
     }
-    // `parseFaceAnalysis` lanza `FaceAnalysisInvalidResponseError` (sin contenido).
-    return parseFaceAnalysis(data);
   }
 
   /**

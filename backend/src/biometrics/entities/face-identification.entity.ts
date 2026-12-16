@@ -10,11 +10,14 @@ import {
 import { PedestrianPassage } from '../../pedestrian-passages/entities/pedestrian-passage.entity';
 import { User } from '../../users/entities/user.entity';
 import {
+  FACE_AGGREGATION_MAX_LENGTH,
   GALLERY_VERSION_MAX_LENGTH,
   IDENTIFICATION_MODEL_MAX_LENGTH,
   IDENTIFICATION_REASON_MAX_LENGTH,
   IDENTIFICATION_REVIEW_OUTCOME_MAX_LENGTH,
+  type FaceAggregation,
   type ReviewOutcome,
+  type StoredFaceCrop,
   type StoredIdentificationReason,
 } from '../face-identification.constants';
 
@@ -43,6 +46,8 @@ import {
 @Index('IDX_face_identifications_matched', ['matchedUserId'])
 @Index('IDX_face_identifications_confirmed', ['confirmedUserId'])
 @Index('IDX_face_identifications_reviewed_by', ['reviewedById'])
+// Parcial (lo crea la migración): confirmadas de las que aún no se aprendió.
+@Index('IDX_face_identifications_learn_pending', { synchronize: false })
 export class FaceIdentification {
   @PrimaryGeneratedColumn('uuid', {
     primaryKeyConstraintName: 'PK_face_identifications',
@@ -104,6 +109,32 @@ export class FaceIdentification {
 
   @Column({ type: 'varchar', length: GALLERY_VERSION_MAX_LENGTH })
   galleryVersion: string;
+
+  /** Cómo el worker juntó los cuadros (`vote` | `mean` | `topk`); NULL si no lo informó. */
+  @Column({
+    type: 'varchar',
+    length: FACE_AGGREGATION_MAX_LENGTH,
+    nullable: true,
+  })
+  aggregation: FaceAggregation | null;
+
+  /**
+   * Resultado por recorte (alineado con `pedestrian_passage_face_shots.position`):
+   * a quién se parecía más cada uno y con qué puntaje. `top1UserId` es un dato
+   * de MINIMIZACIÓN delicado (a quién se parecía alguien NO identificado): vive
+   * lo que la fila (`RETENTION_IMAGES_DAYS`) y al revocar a esa persona se pone
+   * en null. Solo lo lee la revisión tras revelar la propuesta.
+   */
+  @Column({ type: 'jsonb', nullable: true })
+  crops: StoredFaceCrop[] | null;
+
+  /**
+   * Cuándo se aprendió de la confirmación (vectores `camera_confirmed`) o se
+   * decidió que no había nada que aprender. NULL = pendiente (el barrido lo
+   * reintenta mientras la revisión sea reciente).
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  cameraLearnedAt: Date | null;
 
   /** Umbral de similitud con el que el worker decidió. */
   @Column({ type: 'double precision' })

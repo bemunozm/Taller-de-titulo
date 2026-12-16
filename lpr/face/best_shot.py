@@ -7,7 +7,9 @@ different looks, not 5 near-identical consecutive frames.
 Policy when a new candidate arrives:
   * if it is within `min_separation_s` of kept candidates, it replaces them only if it beats ALL of
     them; otherwise it is dropped;
-  * otherwise it is added; if that exceeds K, the lowest quality one is dropped (possibly itself).
+  * otherwise it is added; if that exceeds K, the lowest quality one is dropped (possibly itself), but
+    never one of the `recent_reserve` MOST RECENT candidates (the crossing time is unknown while the person
+    is followed, so quality alone would evict every late candidate and leave the crossing window empty).
 
 Memory is bounded: at most `max_tracks` live tracks (the least recently seen is evicted and handed
 back through `expire`) and tracks idle for more than `idle_expiry_s` are returned by `expire(now)`.
@@ -23,6 +25,15 @@ DEFAULT_K = 5
 DEFAULT_MIN_SEPARATION_S = 0.2
 DEFAULT_MAX_TRACKS = 64
 DEFAULT_IDLE_EXPIRY_S = 5.0
+# Two timestamps closer than the separation by less than this are NOT too close: at 5 fps the frames are 0.2 s
+# apart, but in floating point 18.4 - 18.2 = 0.19999999999999929 < 0.2, which silently dropped every other
+# frame (measured on production clips, 2026-12-16: the pool of an identified passage went from 3 to 9).
+SEPARATION_TOLERANCE_S = 1e-3
+
+
+def too_close(a: float, b: float, separation_s: float) -> bool:
+    """True when two instants are closer than `separation_s` (with `SEPARATION_TOLERANCE_S` of slack)."""
+    return abs(float(a) - float(b)) < float(separation_s) - SEPARATION_TOLERANCE_S
 
 
 @dataclass(eq=False)
@@ -43,13 +54,15 @@ class _Track:
 
 class BestShotCollector:
     def __init__(self, k: int = DEFAULT_K, min_separation_s: float = DEFAULT_MIN_SEPARATION_S,
-                 max_tracks: int = DEFAULT_MAX_TRACKS, idle_expiry_s: float = DEFAULT_IDLE_EXPIRY_S):
+                 max_tracks: int = DEFAULT_MAX_TRACKS, idle_expiry_s: float = DEFAULT_IDLE_EXPIRY_S,
+                 recent_reserve: int = 0):
         if k < 1 or max_tracks < 1:
             raise ValueError('k and max_tracks must be >= 1')
         self.k = int(k)
         self.min_separation_s = float(min_separation_s)
         self.max_tracks = int(max_tracks)
         self.idle_expiry_s = float(idle_expiry_s)
+        self.recent_reserve = max(0, min(int(recent_reserve), self.k - 1))   # one slot always left to quality
         self._tracks: Dict[int, _Track] = {}
         self._evicted: List[Tuple[int, List[FaceCandidate]]] = []
 
@@ -72,14 +85,15 @@ class BestShotCollector:
             self._make_room()
             track = self._tracks[track_id] = _Track()
         track.last_seen = max(track.last_seen, candidate.timestamp)
-        close = [s for s in track.shots if abs(s.timestamp - candidate.timestamp) < self.min_separation_s]
+        close = [s for s in track.shots if too_close(s.timestamp, candidate.timestamp, self.min_separation_s)]
         if close:
             if candidate.quality <= max(s.quality for s in close):
                 return False
             track.shots = [s for s in track.shots if s not in close]
         track.shots.append(candidate)
         if len(track.shots) > self.k:
-            worst = min(track.shots, key=lambda s: s.quality)
+            protected = sorted(track.shots, key=lambda s: -s.timestamp)[:self.recent_reserve]
+            worst = min((s for s in track.shots if not any(s is p for p in protected)), key=lambda s: s.quality)
             track.shots.remove(worst)
             if worst is candidate:
                 return False

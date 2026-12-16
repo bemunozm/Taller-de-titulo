@@ -1,6 +1,7 @@
 import { pedestrianPassageFacePath, pedestrianPassageSnapshotPath } from '@/helpers/mediaPaths'
 import { householdUnitLabel } from '@/types/household'
 import {
+  AGGREGATION_LABELS,
   AGREEMENT_LABELS,
   BUCKET_TEXT,
   CLASSIFICATION_LABELS,
@@ -17,6 +18,9 @@ import {
 import { FACE_REVIEW_PEOPLE_MAX_SEARCH, FACE_REVIEW_PEOPLE_MIN_SEARCH, isFaceReviewOutcome } from '@/types/faceReview'
 import type {
   FaceDuplicatePair,
+  FaceReviewAggregation,
+  FaceReviewCrop,
+  FaceReviewShot,
   FaceDuplicates,
   FaceReviewItem,
   FaceReviewMetrics,
@@ -251,6 +255,60 @@ export function distributionShares(distribution: ScoreDistribution): { label: st
 export function faceReviewImagePaths(item: Pick<FaceReviewItem, 'passageId' | 'hasFace' | 'hasSnapshot'>): { face: string | null; snapshot: string | null } {
   const source = { id: item.passageId, hasFace: item.hasFace, hasSnapshot: item.hasSnapshot }
   return { face: pedestrianPassageFacePath(source), snapshot: pedestrianPassageSnapshotPath(source) }
+}
+
+/**
+ * Ruta del recorte `position` de un paso (`GET /biometrics/review/passages/:passageId/shots/:position`). Dato biométrico:
+ * se pide con el cliente autenticado. El super-administrador debe indicar `organizationId`; para el resto se ignora.
+ */
+export function faceReviewShotPath(passageId: string, position: number, organizationId?: string): string {
+  const base = `/biometrics/review/passages/${encodeURIComponent(passageId)}/shots/${position}`
+  return organizationId ? `${base}?organizationId=${encodeURIComponent(organizationId)}` : base
+}
+
+/** Calidad 0..1 como porcentaje entero: `0.623` -> `62 %`. Fuera de rango se acota; no finito -> `—`. */
+export function formatShotQuality(quality: number | null | undefined): string {
+  if (quality === null || quality === undefined || !Number.isFinite(quality)) return NO_VALUE
+  return `${Math.round(Math.min(1, Math.max(0, quality)) * 100)}\u00a0%`
+}
+
+/** Momento del recorte respecto del cruce: `-0.4` -> `−0,4 s` (signo menos real), `0.4` -> `+0,4 s`, `0` -> `0,0 s`. `null` -> `—`. */
+export function formatShotOffset(dt: number | null | undefined): string {
+  if (dt === null || dt === undefined || !Number.isFinite(dt)) return NO_VALUE
+  const rounded = Math.round(dt * 10) / 10
+  const text = Math.abs(rounded).toFixed(1).replace('.', ',')
+  if (rounded < 0) return `\u2212${text}\u00a0s`
+  return `${rounded > 0 ? '+' : ''}${text}\u00a0s`
+}
+
+/** Cómo se combinaron los recortes, en palabras; `null` si el worker no lo informó. */
+export function faceReviewAggregationLabel(aggregation: FaceReviewAggregation | null): string | null {
+  return aggregation === null ? null : AGGREGATION_LABELS[aggregation]
+}
+
+/**
+ * Recorte que mejor representa el paso:
+ *  - con puntajes (`crops`): el de mayor similitud (si el sistema propuso a alguien, entre los que se parecían a esa persona);
+ *  - sin ellos: el de mayor calidad (no revela la propuesta, sirve en la revisión a ciegas).
+ * En empate gana el primero (orden en que vienen). `null` si no hay recortes.
+ */
+export function bestShotPosition(
+  shots: readonly Pick<FaceReviewShot, 'position' | 'quality'>[],
+  crops: readonly FaceReviewCrop[] | null,
+  matchedId: string | null,
+): { position: number; basis: 'similarity' | 'quality' } | null {
+  if (shots.length === 0) return null
+  const scored = (crops ?? []).filter((crop) => crop.top1 !== null && shots.some((shot) => shot.position === crop.position))
+  if (scored.length > 0) {
+    const ofMatched = matchedId === null ? [] : scored.filter((crop) => crop.top1User?.id === matchedId)
+    const pool = ofMatched.length > 0 ? ofMatched : scored
+    let best = pool[0]
+    for (const crop of pool) if ((crop.top1 ?? -Infinity) > (best.top1 ?? -Infinity)) best = crop
+    return { position: best.position, basis: 'similarity' }
+  }
+  let best = shots[0]
+  for (const shot of shots) if (shot.quality > best.quality) best = shot
+  return { position: best.position, basis: 'quality' }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -117,6 +117,29 @@ export interface FaceReviewDecision {
   proposalSeen: boolean
 }
 
+/** Cómo el worker juntó los recortes de un paso en la decisión (`aggregation` de la propuesta). */
+export const FACE_REVIEW_AGGREGATIONS = ['topk', 'vote', 'mean'] as const
+export type FaceReviewAggregation = (typeof FACE_REVIEW_AGGREGATIONS)[number]
+
+/** Tope de recortes por paso (`MAX_FACE_SHOTS` del servidor): `position` va de 0 a 4. */
+export const FACE_REVIEW_MAX_SHOTS = 5
+
+/**
+ * Metadatos de un recorte alineado (112x112) con que se auditó el paso (`faceShots[]` del listado). La imagen NO viene:
+ * se pide a `GET /biometrics/review/passages/:passageId/shots/:position` (ver `faceReviewShotPath`). Los puntajes contra la
+ * galería no van aquí sino en la propuesta (`FaceReviewProposal.crops`), para no romper la revisión a ciegas.
+ */
+export interface FaceReviewShot {
+  /** 0..4. */
+  position: number
+  /** Calidad del recorte, 0..1. */
+  quality: number
+  detScore: number | null
+  norm: number | null
+  /** Segundos respecto del cruce (negativo = antes). `null` si el worker no lo informó. */
+  dt: number | null
+}
+
 export interface FaceReviewItem {
   passageId: string
   cameraId: string
@@ -127,6 +150,8 @@ export interface FaceReviewItem {
   hasFace: boolean
   /** Hay foto del paso: `GET /pedestrian-passages/:id/snapshot`. */
   hasSnapshot: boolean
+  /** Recortes de auditoría vivos del paso, por posición, tal como vienen. `[]` en pasos antiguos o sin recortes (o si el servidor no los informó). */
+  faceShots: FaceReviewShot[]
   identification: FaceIdentification
   /** `null`: pendiente de revisión. */
   review: FaceReviewDecision | null
@@ -242,18 +267,36 @@ const itemSchema = z.object({
   crossedAt: z.string().catch(''),
   hasFace: z.boolean().catch(false),
   hasSnapshot: z.boolean().catch(false),
+  faceShots: z.unknown(),
   identification: identificationSchema,
   // Una revisión que no se entiende NO se lee como "pendiente": la fila se descarta.
   review: decisionSchema.nullable(),
 })
 
+const shotSchema = z.object({
+  position: z.number().int().min(0).max(FACE_REVIEW_MAX_SHOTS - 1),
+  quality: z.number().finite(),
+  detScore: finiteOrNull,
+  norm: finiteOrNull,
+  dt: finiteOrNull,
+})
+
+/** Recortes del paso en el orden en que vienen; ausente (backend anterior) o ilegible -> `[]`, y un recorte ilegible se descarta. */
+function parseFaceReviewShots(data: unknown): FaceReviewShot[] {
+  return (Array.isArray(data) ? data : []).flatMap((entry) => {
+    const parsed = shotSchema.safeParse(entry)
+    return parsed.success ? [parsed.data] : []
+  })
+}
+
 /** Un elemento del listado (y la respuesta de `PUT`), o `null` si no se puede leer. */
 export function parseFaceReviewItem(data: unknown): FaceReviewItem | null {
   const parsed = itemSchema.safeParse(data)
   if (!parsed.success) return null
-  const { cameraName, review, identification, ...rest } = parsed.data
+  const { cameraName, review, identification, faceShots, ...rest } = parsed.data
   return {
     ...rest,
+    faceShots: parseFaceReviewShots(faceShots),
     identification: buildIdentification(identification, review !== null),
     cameraName: cameraName ?? null,
     review: review ? { ...review, outcome: review.outcome as FaceReviewOutcome } : null,
@@ -285,8 +328,22 @@ export function parseFaceReviewPage(data: unknown, fallback: { page: number; lim
 // ---------------------------------------------------------------------------------------------
 
 /** Lo que propuso el sistema para un paso (`GET /biometrics/review/passages/:passageId/proposal`). */
+/** Resultado de comparar UN recorte con la galería (`crops[]` de la propuesta), alineado por `position` con `faceShots`. */
+export interface FaceReviewCrop {
+  position: number
+  /** A quién se parecía más ese recorte, aunque el paso no se identificara; `null` si esa persona ya no está registrada. */
+  top1User: FaceReviewPersonRef | null
+  /** Similitud con el más parecido y con el segundo (-1..1); `null` si no hubo. */
+  top1: number | null
+  top2: number | null
+}
+
 export interface FaceReviewProposal {
   passageId: string
+  /** Cómo se juntaron los recortes; `null` si el worker no lo informó (o un valor que este cliente no conoce). */
+  aggregation: FaceReviewAggregation | null
+  /** Resultado por recorte; `null` si el worker no lo mandó. */
+  crops: FaceReviewCrop[] | null
   matched: FaceReviewPersonRef | null
   score: number | null
   margin: number | null
@@ -297,8 +354,29 @@ export interface FaceReviewProposal {
   proposalSeenAt: string | null
 }
 
+const cropSchema = z.object({
+  position: z.number().int().min(0).max(FACE_REVIEW_MAX_SHOTS - 1),
+  top1User: nullablePerson,
+  top1: finiteOrNull,
+  top2: finiteOrNull,
+})
+
+function toFaceReviewAggregation(value: unknown): FaceReviewAggregation | null {
+  return typeof value === 'string' && (FACE_REVIEW_AGGREGATIONS as readonly string[]).includes(value) ? (value as FaceReviewAggregation) : null
+}
+
+function parseFaceReviewCrops(data: unknown): FaceReviewCrop[] | null {
+  if (!Array.isArray(data)) return null
+  return data.flatMap((entry) => {
+    const parsed = cropSchema.safeParse(entry)
+    return parsed.success ? [parsed.data] : []
+  })
+}
+
 const proposalSchema = z.object({
   passageId: z.string().min(1),
+  aggregation: z.unknown().transform(toFaceReviewAggregation),
+  crops: z.unknown().transform(parseFaceReviewCrops),
   matched: nullablePerson,
   score: finiteOrNull,
   margin: finiteOrNull,

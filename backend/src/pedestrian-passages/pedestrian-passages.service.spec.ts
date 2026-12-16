@@ -10,6 +10,7 @@ import type { ConfigService } from '@nestjs/config';
 import type { Repository } from 'typeorm';
 import type { FaceIdentificationRecorder } from '../biometrics/face-identification.recorder';
 import type { Camera } from '../cameras/entities/camera.entity';
+import { headerJpeg } from '../test-utils/face-fixtures';
 import type { TenantActor } from '../common/tenant/tenant-actor';
 import {
   createCamerasRepositoryDouble,
@@ -17,6 +18,7 @@ import {
 } from '../test-utils/pedestrian-passages.doubles';
 import type { CreatePedestrianPassageDto } from './dto/create-pedestrian-passage.dto';
 import type { PedestrianPassage } from './entities/pedestrian-passage.entity';
+import type { PedestrianPassageFaceShot } from './entities/pedestrian-passage-face-shot.entity';
 import { PedestrianPassagesModule } from './pedestrian-passages.module';
 import { PedestrianPassagesService } from './pedestrian-passages.service';
 import type { MediaService } from '../storage/media.service';
@@ -128,6 +130,10 @@ function actor(overrides: Partial<TenantActor> = {}): TenantActor {
 }
 
 const recorder = { record: jest.fn().mockResolvedValue(true) };
+const shotsRepo = {
+  insert: jest.fn().mockResolvedValue(undefined),
+  delete: jest.fn().mockResolvedValue(undefined),
+};
 const RESIDENT = actor({ permissionNames: new Set(['detections.read']) });
 const SUPER_ADMIN = actor({ organizationId: null, isSuperAdmin: true });
 
@@ -159,6 +165,8 @@ describe('PedestrianPassagesService', () => {
   beforeEach(() => {
     storeImage.mockReset().mockResolvedValue('stored');
     resolveImage.mockReset();
+    shotsRepo.insert.mockReset().mockResolvedValue(undefined);
+    shotsRepo.delete.mockReset().mockResolvedValue(undefined);
     // Como `MediaService.storeImageInBackground`: sube sin esperar y, si ni R2 ni
     // la cola la reciben (`dropped`), avisa para soltar la clave.
     storeImageInBackground
@@ -189,6 +197,7 @@ describe('PedestrianPassagesService', () => {
       } as unknown as MediaService,
       recorder as unknown as FaceIdentificationRecorder,
       config,
+      shotsRepo as unknown as Repository<PedestrianPassageFaceShot>,
     );
   });
 
@@ -297,6 +306,7 @@ describe('PedestrianPassagesService', () => {
         real,
         recorder as unknown as FaceIdentificationRecorder,
         config,
+        shotsRepo as unknown as Repository<PedestrianPassageFaceShot>,
       );
 
       const { id } = await slow.createPassage(
@@ -477,6 +487,7 @@ describe('PedestrianPassagesService', () => {
         'MediaService',
         'FaceIdentificationRecorder',
         'ConfigService',
+        'Repository',
       ]);
     });
 
@@ -646,6 +657,31 @@ describe('PedestrianPassagesService', () => {
         expect(recorder.record).not.toHaveBeenCalled();
       },
     );
+
+    it('aggregation topk/mean con votes 2 de frames 5 identificado: se guarda (201); con vote o sin aggregation: 400', async () => {
+      for (const aggregation of ['topk', 'mean']) {
+        await expect(
+          service.createPassage(
+            dto({
+              cameraId: CAM_SHADOW,
+              identity: identity({ votes: 2, frames: 5, aggregation }),
+            }),
+            ORG_A,
+          ),
+        ).resolves.toBeDefined();
+      }
+      for (const patch of [{ aggregation: 'vote' }, {}]) {
+        await expect(
+          service.createPassage(
+            dto({
+              cameraId: CAM_SHADOW,
+              identity: identity({ votes: 2, frames: 5, ...patch }),
+            }),
+            ORG_A,
+          ),
+        ).rejects.toBeInstanceOf(BadRequestException);
+      }
+    });
 
     it('el redondeo a 4 decimales del worker se tolera (score 0.39996 con umbral 0.4)', async () => {
       await expect(
@@ -1400,6 +1436,319 @@ describe('PedestrianPassagesService', () => {
       const stats = await service.statsForActor(actor(), RANGE);
 
       expect(Object.keys(stats).sort()).toEqual(['entries', 'exits']);
+    });
+  });
+
+  describe('recortes de auditoría (face_shots)', () => {
+    const SHOT_KEY_RE = new RegExp(
+      `^org/${ORG_A}/pedestrian-passages/2026/12/04/[0-9a-f-]{36}-shot[.]jpg$`,
+    );
+    const shotDto = (quality = 0.7) => ({
+      jpeg_b64: headerJpeg().toString('base64'),
+      quality,
+      det_score: 0.9,
+      norm: 21,
+      dt: -0.3,
+    });
+    const U1 = '7C9E6679-7425-40DE-944B-E07FC1F90AE7';
+    // Los recortes solo se guardan si el paso trae identidad y se guarda
+    // (cámara en shadow): `shadowDto` es ese paso.
+    const identityBody = {
+      votes: 0,
+      frames: 2,
+      reason: 'low_score' as const,
+      model: 'm',
+      galleryVersion: 'v',
+      threshold: 0.4,
+      minMargin: 0.05,
+    };
+    const shadowDto = (extra: Record<string, unknown> = {}) =>
+      dto({ cameraId: CAM_SHADOW, identity: identityBody, ...extra });
+
+    it('con la cámara en shadow y una identidad guarda una fila por recorte (posición, metadatos, clave -shot) y los sube a R2 sin esperar', async () => {
+      await service.createPassage(
+        shadowDto({ face_shots: [shotDto(0.7), shotDto(0.4)] }),
+        ORG_A,
+      );
+      await flush();
+
+      expect(shotsRepo.insert).toHaveBeenCalledTimes(1);
+      const rows = shotsRepo.insert.mock.calls[0][0] as Array<
+        Record<string, unknown>
+      >;
+      expect(rows.map((r) => r.position)).toEqual([0, 1]);
+      expect(rows[0]).toMatchObject({
+        organizationId: ORG_A,
+        quality: 0.7,
+        detScore: 0.9,
+        norm: 21,
+        dt: -0.3,
+      });
+      for (const row of rows) expect(row.key).toMatch(SHOT_KEY_RE);
+      const uploads = (storeImage.mock.calls as Array<[string, Buffer]>).map(
+        ([key]) => key,
+      );
+      expect(uploads).toEqual(
+        expect.arrayContaining(rows.map((r) => r.key as string)),
+      );
+      // La fila del paso nunca lleva las imágenes.
+      expect(JSON.stringify(passages.create.mock.calls[0][0])).not.toContain(
+        'jpeg_b64',
+      );
+    });
+
+    it('con el rostro apagado se descartan en silencio (ni se validan ni se guardan)', async () => {
+      await service.createPassage(
+        dto({
+          cameraId: CAM_A2,
+          face_shots: [{ ...shotDto(), jpeg_b64: 'basura' }],
+        }),
+        ORG_A,
+      );
+
+      expect(shotsRepo.insert).not.toHaveBeenCalled();
+    });
+
+    it('minimización: sin identidad (bestshot, o shadow sin identity) los recortes se descartan en silencio y el paso se guarda', async () => {
+      const bestshot = await service.createPassage(
+        dto({ face_shots: [shotDto()] }),
+        ORG_A,
+      );
+      const noIdentity = await service.createPassage(
+        dto({ cameraId: CAM_SHADOW, face_shots: [shotDto()] }),
+        ORG_A,
+      );
+      await flush();
+
+      expect(bestshot.id).toBeDefined();
+      expect(noIdentity.id).toBeDefined();
+      expect(shotsRepo.insert).not.toHaveBeenCalled();
+      expect(storeImage).not.toHaveBeenCalled();
+    });
+
+    it('con la identidad apagada (función apagada) tampoco se guardan los recortes', async () => {
+      faceFlag = 'false';
+
+      await service.createPassage(
+        shadowDto({ face_shots: [shotDto()] }),
+        ORG_A,
+      );
+
+      expect(shotsRepo.insert).not.toHaveBeenCalled();
+    });
+
+    it('un recorte inválido se descarta con un aviso sin contenido y el paso se guarda igual con los demás', async () => {
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      const badB64 = headerJpeg(64, 64).toString('base64');
+
+      const result = await service.createPassage(
+        shadowDto({
+          face_shots: [
+            shotDto(0.7),
+            { ...shotDto(), jpeg_b64: badB64 },
+            shotDto(0.4),
+          ],
+        }),
+        ORG_A,
+      );
+      await flush();
+
+      expect(result.id).toBeDefined();
+      expect(passages.save).toHaveBeenCalledTimes(1);
+      const rows = shotsRepo.insert.mock.calls[0][0] as Array<
+        Record<string, unknown>
+      >;
+      expect(rows.map((r) => [r.position, r.quality])).toEqual([
+        [0, 0.7],
+        [1, 0.4],
+      ]);
+      const logged = warn.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(logged).toContain('face_shot_wrong_size_or_malformed_jpeg');
+      expect(logged).not.toContain(badB64);
+    });
+
+    it('si TODOS los recortes son inválidos el paso se guarda sin recortes', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+      const result = await service.createPassage(
+        shadowDto({ face_shots: [{ ...shotDto(), jpeg_b64: 'basura' }] }),
+        ORG_A,
+      );
+
+      expect(result.id).toBeDefined();
+      expect(shotsRepo.insert).not.toHaveBeenCalled();
+    });
+
+    it('si registrar los recortes falla, el paso queda guardado igual', async () => {
+      shotsRepo.insert.mockRejectedValue(new Error('db'));
+
+      const result = await service.createPassage(
+        shadowDto({ face_shots: [shotDto()] }),
+        ORG_A,
+      );
+
+      expect(result.id).toBeDefined();
+      await flush();
+      expect(storeImage).not.toHaveBeenCalled();
+    });
+
+    it('si ni R2 ni la cola reciben un recorte, se borra su fila', async () => {
+      storeImage.mockResolvedValue('dropped');
+
+      await service.createPassage(
+        shadowDto({ face_shots: [shotDto()] }),
+        ORG_A,
+      );
+      await flush();
+
+      const key = (
+        shotsRepo.insert.mock.calls[0][0] as Array<{ key: string }>
+      )[0].key;
+      expect(shotsRepo.delete).toHaveBeenCalledWith({ key });
+    });
+
+    describe('identity.crops y aggregation', () => {
+      const identity = (extra: Record<string, unknown> = {}) => ({
+        userId: null,
+        score: 0.2,
+        margin: 0.1,
+        votes: 0,
+        frames: 2,
+        reason: 'low_score' as const,
+        model: 'm',
+        galleryVersion: 'v',
+        threshold: 0.4,
+        minMargin: 0.05,
+        ...extra,
+      });
+
+      beforeEach(() => {
+        recorder.record.mockClear();
+      });
+
+      it('los pasa al guardado (ids en minúsculas) cuando la cámara es shadow', async () => {
+        await service.createPassage(
+          dto({
+            cameraId: CAM_SHADOW,
+            face_shots: [shotDto(), shotDto()],
+            identity: identity({
+              aggregation: 'topk',
+              crops: [
+                { top1_user_id: U1, top1: 0.2, top2: 0.1 },
+                { top1_user_id: null },
+              ],
+            }),
+          }),
+          ORG_A,
+        );
+
+        const stored = recorder.record.mock.calls[0][3] as Record<
+          string,
+          unknown
+        >;
+        expect(stored.aggregation).toBe('topk');
+        expect(stored.crops).toEqual([
+          { top1UserId: U1.toLowerCase(), top1: 0.2, top2: 0.1 },
+          { top1UserId: null, top1: null, top2: null },
+        ]);
+      });
+
+      it('crops de largo distinto al de los recortes: se descartan y la identificación se guarda sin ellos', async () => {
+        jest
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => undefined);
+
+        const result = await service.createPassage(
+          dto({
+            cameraId: CAM_SHADOW,
+            face_shots: [shotDto(), shotDto()],
+            identity: identity({ aggregation: 'topk', crops: [{ top1: 0.1 }] }),
+          }),
+          ORG_A,
+        );
+
+        expect(result.id).toBeDefined();
+        const stored = recorder.record.mock.calls[0][3] as Record<
+          string,
+          unknown
+        >;
+        expect(stored.crops).toBeNull();
+        expect(stored.aggregation).toBe('topk');
+      });
+
+      it('un recorte inválido arrastra su crop: quedan alineados los conservados', async () => {
+        jest
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => undefined);
+
+        await service.createPassage(
+          dto({
+            cameraId: CAM_SHADOW,
+            face_shots: [
+              shotDto(),
+              { ...shotDto(), jpeg_b64: 'basura' },
+              shotDto(),
+            ],
+            identity: identity({
+              crops: [{ top1: 0.1 }, { top1: 0.2 }, { top1: 0.3 }],
+            }),
+          }),
+          ORG_A,
+        );
+
+        const stored = recorder.record.mock.calls[0][3] as {
+          crops: Array<{ top1: number }>;
+        };
+        expect(stored.crops.map((c) => c.top1)).toEqual([0.1, 0.3]);
+      });
+
+      it('aggregation inválida se descarta y la identificación se guarda', async () => {
+        jest
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => undefined);
+
+        await service.createPassage(
+          dto({
+            cameraId: CAM_SHADOW,
+            identity: identity({ aggregation: 'max' }),
+          }),
+          ORG_A,
+        );
+
+        expect(
+          (recorder.record.mock.calls[0][3] as { aggregation: unknown })
+            .aggregation,
+        ).toBeNull();
+      });
+
+      it('sin recortes los crops se aceptan tal cual (no hay con qué alinear)', async () => {
+        await service.createPassage(
+          dto({
+            cameraId: CAM_SHADOW,
+            identity: identity({ crops: [{ top1: 0.1 }, { top1: 0.2 }] }),
+          }),
+          ORG_A,
+        );
+
+        expect(
+          (recorder.record.mock.calls[0][3] as { crops: unknown[] }).crops,
+        ).toHaveLength(2);
+      });
+
+      it('fuera de shadow la identidad (y sus crops) se descarta; el paso se guarda y los recortes también se descartan (sin identidad no se guardan)', async () => {
+        await service.createPassage(
+          dto({
+            face_shots: [shotDto()],
+            identity: identity({ crops: [{ top1: 0.1 }] }),
+          }),
+          ORG_A,
+        );
+
+        expect(recorder.record).not.toHaveBeenCalled();
+        expect(shotsRepo.insert).not.toHaveBeenCalled();
+      });
     });
   });
 });

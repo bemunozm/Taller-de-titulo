@@ -1,5 +1,6 @@
 import {
   ALIGNED_CROP_MAX_BYTES,
+  EMBED_ALIGNED_MAX_CROPS,
   EMBEDDING_BYTES,
   EMBEDDING_DIMENSIONS,
   FACE_MODEL_MAX_LENGTH,
@@ -216,4 +217,98 @@ export function parseFaceAnalysis(data: unknown): FaceAnalysis {
     embedding: decodeEmbedding(data.embedding_b64),
     alignedJpeg: decodeAlignedJpeg(data.aligned_jpeg_b64),
   };
+}
+
+/** Un vector derivado de un recorte (versión degradada). */
+export interface DerivedEmbedding {
+  embedding: Buffer;
+  norm: number | null;
+  /** Etiqueta de la degradación que informe el manager (texto corto), si la hay. */
+  kind: string | null;
+}
+
+/** Resultado de un recorte en `POST /face/embed-aligned`. */
+export interface EmbeddedCrop {
+  /** 512 float32 (2048 bytes), norma ~1. */
+  embedding: Buffer;
+  /** Norma del vector SIN normalizar, si el manager la informa. */
+  norm: number | null;
+  model: string;
+  /** Vacío salvo con `degrade: true`. */
+  derived: DerivedEmbedding[];
+}
+
+function invalidEmbed(detail: string): never {
+  throw new FaceAnalysisInvalidResponseError(
+    `Respuesta de /face/embed-aligned inválida: ${detail}`,
+  );
+}
+
+/** Tope de derivados por recorte que se aceptan (defensa ante una respuesta desmedida). */
+const MAX_DERIVED_PER_CROP = 8;
+
+function parseDerivedEmbedding(value: unknown): DerivedEmbedding {
+  if (typeof value === 'string') {
+    return { embedding: decodeEmbedding(value), norm: null, kind: null };
+  }
+  if (!isRecord(value)) {
+    return invalidEmbed('un derivado no es texto ni objeto');
+  }
+  const norm = nullableNumber(value, 'norm');
+  const kindRaw = value.kind ?? value.variant ?? null;
+  if (
+    kindRaw !== null &&
+    (typeof kindRaw !== 'string' || kindRaw.length > 32)
+  ) {
+    return invalidEmbed('kind de un derivado no es texto corto');
+  }
+  return {
+    embedding: decodeEmbedding(value.embedding_b64),
+    norm,
+    kind: typeof kindRaw === 'string' ? kindRaw : null,
+  };
+}
+
+/**
+ * Valida (sin confiar en la forma) el cuerpo de `POST /face/embed-aligned`:
+ * `{ results: [{ embedding_b64, norm, model, derived }] }` con EXACTAMENTE un
+ * resultado por recorte enviado, en el mismo orden. Cada vector debe medir 2048
+ * bytes finitos de norma ~1 (`decodeEmbedding`). Lanza
+ * `FaceAnalysisInvalidResponseError` (sin contenido) si algo no cumple.
+ */
+export function parseEmbedAligned(
+  data: unknown,
+  expected: number,
+): EmbeddedCrop[] {
+  if (!isRecord(data) || !Array.isArray(data.results)) {
+    return invalidEmbed('falta results');
+  }
+  if (expected > EMBED_ALIGNED_MAX_CROPS || data.results.length !== expected) {
+    return invalidEmbed('results no tiene un elemento por recorte');
+  }
+  return data.results.map((item: unknown): EmbeddedCrop => {
+    if (!isRecord(item)) {
+      return invalidEmbed('un resultado no es un objeto');
+    }
+    if (
+      typeof item.model !== 'string' ||
+      item.model.trim() === '' ||
+      item.model.length > FACE_MODEL_MAX_LENGTH
+    ) {
+      return invalidEmbed('model ausente o demasiado largo');
+    }
+    const derivedRaw = item.derived ?? [];
+    if (
+      !Array.isArray(derivedRaw) ||
+      derivedRaw.length > MAX_DERIVED_PER_CROP
+    ) {
+      return invalidEmbed('derived no es una lista acotada');
+    }
+    return {
+      embedding: decodeEmbedding(item.embedding_b64),
+      norm: nullableNumber(item, 'norm'),
+      model: item.model,
+      derived: derivedRaw.map(parseDerivedEmbedding),
+    };
+  });
 }

@@ -693,6 +693,85 @@ async def face_analyze(request: Request, auth: bool = Depends(_check_secret)):
         raise HTTPException(status_code=500, detail='face analysis failed')
 
 
+def _run_embed_aligned(raws, degrade: bool, spec, gate, deadline: float):
+    """Wait for a turn, decode the crops + embed them (+ their degraded variants) and build the answer. Same
+    ownership of the admission slot, same errors and same models/lock as `_run_enroll_analysis`."""
+    from lpr.face import embed_aligned as ea
+    from lpr.face.enroll_request import EnrollRequestError
+    from lpr.face.enroll_service import EnrollmentTimeout, EnrollmentUnavailable
+    started = time.monotonic()
+    wait = max(0.0, min(float(settings.LPR_FACE_ENROLL_WAIT_SECONDS), deadline - started))
+    try:
+        if not gate.acquire_turn(wait):
+            raise HTTPException(status_code=503, detail='face analysis timed out')
+        try:
+            if time.monotonic() >= deadline:
+                raise HTTPException(status_code=503, detail='face analysis timed out')
+            crops = [ea.decode_crop(raw) for raw in raws]
+            base, derived = _get_enroll_service().embed_aligned(
+                crops, spec if degrade else None, lock_timeout=float(settings.LPR_FACE_ENROLL_WAIT_SECONDS),
+                deadline=deadline)
+            body = ea.build_response(_enroll_model_id(), base, derived)
+        finally:
+            gate.release_turn()
+    except EnrollRequestError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+    except EnrollmentTimeout:
+        raise HTTPException(status_code=503, detail='face analysis timed out')
+    except EnrollmentUnavailable:
+        raise HTTPException(status_code=503, detail='face models unavailable')
+    finally:
+        gate.leave()
+    # One line per request; never a crop or a vector.
+    logger.info('[FACE-EMBED] crops=%d degrade=%s variants=%d ms=%d', len(raws), degrade,
+                0 if not derived else len(derived), int((time.monotonic() - started) * 1000))
+    return body
+
+
+@APP.post('/face/embed-aligned')
+async def face_embed_aligned(request: Request, auth: bool = Depends(_check_secret)):
+    """AdaFace vectors of <= 10 already-aligned 112x112 crops (optionally with degraded variants).
+
+    Same contract of errors and the same admission/queue/budget as `POST /face/analyze`: 200 | 400 invalid
+    body/crop | 413 too large | 429 `face analysis busy` | 503 `face analysis timed out` / `face models
+    unavailable` | 500. Body and answer: `lpr/face/embed_aligned.py`."""
+    from lpr.face import embed_aligned as ea
+    from lpr.face.enroll_request import EnrollRequestError
+    deadline = time.monotonic() + float(settings.LPR_FACE_ENROLL_REQUEST_BUDGET_SECONDS)
+    limit = ea.max_body_bytes()
+    gate = _get_enroll_gate()
+    if not gate.try_admit():
+        await _discard_body(request, limit)
+        raise HTTPException(status_code=429, detail='face analysis busy')
+    handed_off = False
+    try:
+        body = await _read_limited_body(request, limit)
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail='body must be valid JSON')
+        try:
+            raws, degrade, spec = ea.parse_payload(payload)
+        except EnrollRequestError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail)
+        del body, payload
+        job = asyncio.ensure_future(run_in_threadpool(_run_embed_aligned, raws, degrade, spec, gate, deadline))
+        handed_off = True
+    finally:
+        if not handed_off:
+            gate.leave()
+    job.add_done_callback(_log_enroll_job_failure)
+    try:
+        return await asyncio.wait_for(asyncio.shield(job), timeout=max(0.0, deadline - time.monotonic()))
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail='face analysis timed out')
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception('[FACE-EMBED] embedding failed')
+        raise HTTPException(status_code=500, detail='face embedding failed')
+
+
 @APP.get('/')
 def index():
     return {'ok': True}

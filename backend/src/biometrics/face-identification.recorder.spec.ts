@@ -88,6 +88,37 @@ describe('assertCoherentIdentity: números de un identificado', () => {
     expect(() => check(numbers)).toThrow(BadRequestException);
   });
 
+  it('la mayoría de votos solo se exige con aggregation vote o ausente; con topk/mean basta 1 <= votes <= frames', () => {
+    const withAggregation = (aggregation: string | null | undefined) =>
+      assertCoherentIdentity({
+        userId: U1,
+        candidateUserId: U1,
+        reason: 'identified',
+        ...GOOD_NUMBERS,
+        votes: 2,
+        frames: 5,
+        aggregation,
+      });
+
+    expect(() => withAggregation('topk')).not.toThrow();
+    expect(() => withAggregation('mean')).not.toThrow();
+    expect(() => withAggregation('vote')).toThrow(BadRequestException);
+    expect(() => withAggregation(null)).toThrow(BadRequestException);
+    expect(() => withAggregation(undefined)).toThrow(BadRequestException);
+    // Con topk/mean siguen valiendo el resto de las reglas.
+    expect(() =>
+      assertCoherentIdentity({
+        userId: U1,
+        candidateUserId: U1,
+        reason: 'identified',
+        ...GOOD_NUMBERS,
+        votes: 6,
+        frames: 5,
+        aggregation: 'topk',
+      }),
+    ).toThrow(BadRequestException);
+  });
+
   it('un no identificado no se valida contra el umbral', () => {
     expect(() =>
       assertCoherentIdentity({

@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  makeFaceCropWire,
   makeFaceReviewConfirmedPersonWire,
   makeFaceReviewDecisionWire,
   makeFaceReviewItemWire,
@@ -10,6 +11,7 @@ import {
   makeFaceReviewMetricsWire,
   makeFaceReviewPersonWire,
   makeFaceReviewProposalWire,
+  makeFaceShotWire,
   makeHiddenFaceReviewItemWire,
   makeHiddenIdentificationWire,
 } from '@/test/faceReviewFixtures'
@@ -990,6 +992,121 @@ describe('FaceReviewView: imágenes y propuesta', () => {
     expect(await screen.findByRole('img', { name: /Foto del paso/ })).toBeInTheDocument()
     expect(calls(/\/pedestrian-passages\/p1\/face$/)).toHaveLength(2)
     expect(calls(/\/pedestrian-passages\/p1\/snapshot$/)).toHaveLength(2)
+  })
+})
+
+const SHOTS = [
+  makeFaceShotWire({ position: 0, quality: 0.55, dt: -0.4 }),
+  makeFaceShotWire({ position: 1, quality: 0.91, dt: 0.1 }),
+  makeFaceShotWire({ position: 2, quality: 0.7, dt: 0.5 }),
+]
+const CROPS = [
+  makeFaceCropWire({ position: 0, top1: 0.48, top2: 0.4 }),
+  makeFaceCropWire({ position: 1, top1: 0.66, top2: 0.3 }),
+  makeFaceCropWire({ position: 2, top1User: null, top1: 0.52, top2: null }),
+]
+
+/** Agrega al servidor simulado la ruta de recortes y una propuesta con `aggregation` y `crops`. */
+function installShots() {
+  const base = apiMock.get.getMockImplementation()
+  apiMock.get.mockImplementation(async (url: string, config?: { params?: Record<string, unknown> }) => {
+    if (/^\/biometrics\/review\/passages\/[^/]+\/shots\/\d$/.test(url)) {
+      const position = Number(url.split('/').pop())
+      if (position === 2) throw http(404)
+      return { data: imageBlob() }
+    }
+    if (/^\/biometrics\/review\/passages\/[^/]+\/proposal$/.test(url)) {
+      return { data: makeFaceReviewProposalWire({ passageId: url.split('/')[4], aggregation: 'topk', crops: CROPS }) }
+    }
+    return base!(url, config)
+  })
+}
+
+describe('FaceReviewView: recortes del paso', () => {
+  it('en un paso con la propuesta oculta muestra calidad y momento, pero no a quién se parece cada recorte', async () => {
+    server.passages = [makeHiddenFaceReviewItemWire({ passageId: 'p1', faceShots: SHOTS })]
+    installShots()
+    await renderView()
+    const region = await screen.findByRole('region', { name: 'Recortes del paso' })
+    expect(await within(region).findAllByRole('listitem')).toHaveLength(3)
+    expect(within(region).getByText('Calidad 91 %')).toBeInTheDocument()
+    expect(within(region).getByText('\u22120,4 s del cruce')).toBeInTheDocument()
+    expect(within(region).getByText('Mejor calidad')).toBeInTheDocument()
+    expect(within(region).queryByText(/Ana Pérez/)).not.toBeInTheDocument()
+    expect(within(region).queryByText(/Combinación/)).not.toBeInTheDocument()
+    expect(calls(/\/proposal$/)).toHaveLength(0)
+    expect(calls(/\/shots\/\d$/)).toHaveLength(3)
+  })
+
+  it('al revelar la propuesta agrega el parecido y el margen de cada recorte, marca el más parecido y nombra la combinación', async () => {
+    server.passages = [makeHiddenFaceReviewItemWire({ passageId: 'p1', faceShots: SHOTS })]
+    installShots()
+    const { user } = await renderView()
+    await screen.findByRole('region', { name: 'Recortes del paso' })
+    await user.click(screen.getByRole('button', { name: 'Ver lo que propuso el sistema' }))
+    const region = screen.getByRole('region', { name: 'Recortes del paso' })
+    expect(await within(region).findByText('Combinación de los mejores recortes')).toBeInTheDocument()
+    expect(within(region).getByText('Ana Pérez · 66,0 %')).toBeInTheDocument()
+    expect(within(region).getByText('margen 0,36')).toBeInTheDocument()
+    expect(within(region).getByText('Persona ya no registrada · 52,0 %')).toBeInTheDocument()
+    const best = within(region).getAllByRole('listitem').filter((item) => item.hasAttribute('data-best'))
+    expect(best).toHaveLength(1)
+    expect(within(best[0]).getByText('Recorte 2')).toBeInTheDocument()
+    expect(within(best[0]).getByText('Más parecido')).toBeInTheDocument()
+    expect(calls(/\/proposal$/)).toHaveLength(1)
+  })
+
+  it('un recorte que ya no existe lo dice y no rompe el resto; las imágenes llevan texto alternativo neutro', async () => {
+    server.passages = [makeHiddenFaceReviewItemWire({ passageId: 'p1', faceShots: SHOTS })]
+    installShots()
+    await renderView()
+    const region = await screen.findByRole('region', { name: 'Recortes del paso' })
+    expect(await within(region).findByText('Ya no está disponible')).toBeInTheDocument()
+    expect(within(region).getAllByRole('img').map((img) => img.getAttribute('alt'))).toEqual(['Recorte 1 del rostro', 'Recorte 2 del rostro'])
+  })
+
+  it('en un paso ya visto pide la propuesta solo al mirarla, no al abrir el paso', async () => {
+    server.passages = [makeFaceReviewItemWire({ passageId: 'p1', faceShots: SHOTS })]
+    installShots()
+    const { user } = await renderView()
+    const region = await screen.findByRole('region', { name: 'Recortes del paso' })
+    await within(region).findAllByRole('img')
+    expect(calls(/\/proposal$/)).toHaveLength(0)
+    await user.click(screen.getByRole('button', { name: 'Mostrar la propuesta' }))
+    expect(await within(region).findByText('Ana Pérez · 66,0 %')).toBeInTheDocument()
+    expect(calls(/\/proposal$/)).toHaveLength(1)
+  })
+
+  it('sin recortes (pasos antiguos) la vista queda como antes', async () => {
+    server.passages = [makeHiddenFaceReviewItemWire({ passageId: 'p1' })]
+    installShots()
+    await renderView()
+    await screen.findByRole('img', { name: /Recorte del rostro/ })
+    expect(screen.queryByRole('region', { name: 'Recortes del paso' })).not.toBeInTheDocument()
+    expect(calls(/\/shots\/\d$/)).toHaveLength(0)
+  })
+
+  it('sin permiso para ver imágenes no pide ningún recorte', async () => {
+    session.permissions = ['biometrics.review']
+    server.passages = [makeHiddenFaceReviewItemWire({ passageId: 'p1', faceShots: SHOTS })]
+    installShots()
+    await renderView()
+    await screen.findByText('No puedes revisar este paso')
+    expect(screen.queryByRole('region', { name: 'Recortes del paso' })).not.toBeInTheDocument()
+    expect(calls(/\/shots\/\d$/)).toHaveLength(0)
+  })
+
+  it('al cerrar el paso se liberan las URLs de los recortes', async () => {
+    server.passages = [makeHiddenFaceReviewItemWire({ passageId: 'p1', faceShots: SHOTS })]
+    installShots()
+    const revoke = vi.spyOn(URL, 'revokeObjectURL')
+    const { unmount } = await renderView()
+    const region = await screen.findByRole('region', { name: 'Recortes del paso' })
+    await within(region).findAllByRole('img')
+    revoke.mockClear()
+    unmount()
+    expect(revoke.mock.calls.length).toBeGreaterThanOrEqual(2)
+    revoke.mockRestore()
   })
 })
 

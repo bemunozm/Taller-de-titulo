@@ -786,6 +786,7 @@ describe('Retención (Fase 4 · P7.R)', () => {
       RETENTION_DISABLED_USERS_DAYS: 30,
       RETENTION_INVITATIONS_CLOSED_DAYS: 90,
       RETENTION_INVITATIONS_APPROVED_DAYS: 30,
+      FACE_CAMERA_LEARNED_TTL_DAYS: 180,
       RETENTION_BIOMETRICS_INACTIVE_DAYS: 365,
       RETENTION_BIOMETRIC_EVIDENCE_DAYS: 365,
     });
@@ -1929,6 +1930,40 @@ describe('OPENAI_LIVE_* (voz Live del kiosko)', () => {
     ).toThrow(/OPENAI_LIVE_MAX_CALL_SECONDS/);
     expect(() => parseOpenAiLiveConfig({ OPENAI_LIVE_VOICE: 'a b' })).toThrow(
       /OPENAI_LIVE_VOICE/,
+    );
+  });
+});
+
+describe('aprendizaje de cámara (precisión facial)', () => {
+  it.each([
+    ['FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION', '2.0', true],
+    ['FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION', '2.1', true],
+    ['FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION', '', true],
+    ['FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION', 'dos', false],
+    ['FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION', '2.x', false],
+    ['FACE_CAMERA_LEARNING_MIN_SIMILARITY', '0.30', true],
+    ['FACE_CAMERA_LEARNING_MIN_SIMILARITY', '1', true],
+    ['FACE_CAMERA_LEARNING_MIN_SIMILARITY', '0', true],
+    ['FACE_CAMERA_LEARNING_MIN_SIMILARITY', '1.5', false],
+    ['FACE_CAMERA_LEARNING_MIN_SIMILARITY', '-0.1', false],
+    ['FACE_CAMERA_LEARNING_MIN_SIMILARITY', 'alta', false],
+    ['FACE_CAMERA_LEARNED_TTL_DAYS', '180', true],
+    ['FACE_CAMERA_LEARNED_TTL_DAYS', '0', false],
+    ['FACE_CAMERA_LEARNED_TTL_DAYS', '99999', false],
+    ['FACE_CAMERA_LEARNING_ENABLED', 'true', true],
+    ['FACE_CAMERA_LEARNING_ENABLED', 'si', false],
+  ])('%s=%j: válido=%s', (name, value, valid) => {
+    const run = () => validateEnv(validEnv({ [name]: value }));
+    if (valid) {
+      expect(run).not.toThrow();
+    } else {
+      expect(run).toThrow(name);
+    }
+  });
+
+  it('el TTL de los vectores de cámara tiene su plazo de retención (default 180 días)', () => {
+    expect(parseRetentionDays('FACE_CAMERA_LEARNED_TTL_DAYS', undefined)).toBe(
+      180,
     );
   });
 });

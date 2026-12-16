@@ -26,7 +26,7 @@ siempre. Aqui:
 import logging
 import threading
 import time
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -63,6 +63,13 @@ class _SerializedEmbedder:
     def embed(self, aligned_faces: Sequence[np.ndarray]) -> np.ndarray:
         with self._lock:
             return self._inner.embed(aligned_faces)
+
+    def embed_with_norm(self, aligned_faces: Sequence[np.ndarray]) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        with self._lock:
+            inner = getattr(self._inner, 'embed_with_norm', None)
+            if inner is None:               # an embedder without the feature norm (older / test double)
+                return self._inner.embed(aligned_faces), None
+            return inner(aligned_faces)
 
 
 class _LazyModel:
