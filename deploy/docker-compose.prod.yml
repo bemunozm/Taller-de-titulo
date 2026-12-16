@@ -136,6 +136,13 @@ services:
       WORKER_MANAGER_SECRET: ${WORKER_MANAGER_SECRET:?WORKER_MANAGER_SECRET is required}
       # Resident face enrollment (biometrics module). Optional, off by default.
       FACE_ENROLLMENT_ENABLED: ${FACE_ENROLLMENT_ENABLED:-false}
+      # Face accuracy: derived (degraded) selfie vectors in the gallery (off by default)
+      # and learning camera vectors from reviewer confirmations (OFF by default: pending a legal decision).
+      FACE_GALLERY_DERIVED_ENABLED: ${FACE_GALLERY_DERIVED_ENABLED:-false}
+      FACE_CAMERA_LEARNING_ENABLED: ${FACE_CAMERA_LEARNING_ENABLED:-false}
+      FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION: ${FACE_CAMERA_LEARNING_MIN_CONSENT_VERSION:-2.0}
+      FACE_CAMERA_LEARNING_MIN_SIMILARITY: ${FACE_CAMERA_LEARNING_MIN_SIMILARITY:-0.30}
+      FACE_CAMERA_LEARNED_TTL_DAYS: ${FACE_CAMERA_LEARNED_TTL_DAYS:-180}
       WORKER_FACE_TIMEOUT_MS: ${WORKER_FACE_TIMEOUT_MS:-30000}
       FACE_ANALYSIS_MAX_CONCURRENT: ${FACE_ANALYSIS_MAX_CONCURRENT:-2}
       RETENTION_BIOMETRICS_INACTIVE_DAYS: ${RETENTION_BIOMETRICS_INACTIVE_DAYS:-365}
@@ -342,6 +349,15 @@ services:
       LPR_FACE_MATCH_THRESHOLD: ${LPR_FACE_MATCH_THRESHOLD:-0.35}
       LPR_FACE_MATCH_MIN_MARGIN: ${LPR_FACE_MATCH_MIN_MARGIN:-0.05}
       LPR_FACE_MATCH_BUDGET_SECONDS: ${LPR_FACE_MATCH_BUDGET_SECONDS:-3}
+      # Aggregation of the crops of a passage (topk | vote | mean), K of topk, share of the person box used as
+      # the head region, and the audit detail sent to the backend (face_shots + identity.crops; the per-crop
+      # top1_user_id travels only when top1 >= threshold - MARGIN; USER_IDS=false = never). All optional.
+      LPR_FACE_AGGREGATION: ${LPR_FACE_AGGREGATION:-topk}
+      LPR_FACE_TOPK: ${LPR_FACE_TOPK:-3}
+      LPR_FACE_HEAD_FRACTION: ${LPR_FACE_HEAD_FRACTION:-0.4}
+      LPR_FACE_SEND_AUDIT_DETAIL: ${LPR_FACE_SEND_AUDIT_DETAIL:-true}
+      LPR_FACE_AUDIT_CROP_USER_IDS: ${LPR_FACE_AUDIT_CROP_USER_IDS:-true}
+      LPR_FACE_AUDIT_CROP_MARGIN: ${LPR_FACE_AUDIT_CROP_MARGIN:-0.10}
       # OPTIONAL sha256 (64 hex) of the weight files. Empty = not verified (ONE log notice).
       # Set and different from the file = the face module stays off in the worker (it keeps running).
       LPR_FACE_DETECTOR_SHA256: ${LPR_FACE_DETECTOR_SHA256:-}
