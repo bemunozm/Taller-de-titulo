@@ -72,7 +72,7 @@ describe('PendingActionsBanner: autorización del rostro', () => {
     const user = userEvent.setup()
     renderBanner()
 
-    expect(await screen.findByText('Tu autorización del reconocimiento en el acceso cambió. Revísala para que el portón te reconozca.')).toBeInTheDocument()
+    expect(await screen.findByText('Tu autorización del reconocimiento en el acceso cambió. Revísala para que la puerta te reconozca.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Ahora no' })).not.toBeInTheDocument()
     const link = screen.getByRole('link', { name: 'Revisar' })
     expect(link).toHaveAttribute('href', '/my-profile#reconocimiento')
@@ -87,7 +87,7 @@ describe('PendingActionsBanner: autorización del rostro', () => {
     serve(INCOMPLETE)
     renderBanner()
 
-    expect(await screen.findByText('Te faltan 2 fotos de tu rostro para que el portón te reconozca.')).toBeInTheDocument()
+    expect(await screen.findByText('Te faltan 2 fotos de tu rostro para que la puerta te reconozca.')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Completar' })).toHaveAttribute('href', '/my-profile#reconocimiento')
     expect(screen.queryByRole('button', { name: 'Ahora no' })).not.toBeInTheDocument()
   })
@@ -96,7 +96,7 @@ describe('PendingActionsBanner: autorización del rostro', () => {
     const user = userEvent.setup()
     const { unmount } = renderBanner()
 
-    expect(await screen.findByText('Si quieres, el portón puede reconocerte por tu rostro. Es opcional.')).toBeInTheDocument()
+    expect(await screen.findByText('Si quieres, la puerta peatonal puede reconocerte por tu rostro. Es opcional.')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Conocer' })).toHaveAttribute('href', '/my-profile#reconocimiento')
 
     await user.click(screen.getByRole('button', { name: 'Ahora no' }))
@@ -114,7 +114,7 @@ describe('PendingActionsBanner: autorización del rostro', () => {
     window.localStorage.setItem(inviteSnoozeKey(resident().id), String(Date.now() - INVITE_SNOOZE_MS - 1000))
     renderBanner()
 
-    expect(await screen.findByText('Si quieres, el portón puede reconocerte por tu rostro. Es opcional.')).toBeInTheDocument()
+    expect(await screen.findByText('Si quieres, la puerta peatonal puede reconocerte por tu rostro. Es opcional.')).toBeInTheDocument()
   })
 
   it('un valor ilegible en el almacenamiento no la oculta', async () => {
@@ -260,7 +260,7 @@ describe('PendingActionsBanner: política del personal', () => {
     await user.click(more)
     expect(screen.getByText(/Tu autorización del reconocimiento/)).toBeInTheDocument()
     expect(screen.getAllByRole('link', { name: 'Revisar' })).toHaveLength(2)
-    expect(screen.getByRole('button', { name: 'Ocultar' })).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('button', { name: 'Ver menos' })).toHaveAttribute('aria-expanded', 'true')
   })
 })
 
@@ -271,7 +271,7 @@ describe('PendingActionsBanner: plegar', () => {
     renderBanner()
 
     await screen.findByText(/Tu autorización del reconocimiento/)
-    await user.click(screen.getByRole('button', { name: 'Plegar el aviso' }))
+    await user.click(screen.getByRole('button', { name: 'Ocultar pendientes' }))
     expect(screen.queryByText(/Tu autorización del reconocimiento/)).not.toBeInTheDocument()
     expect(screen.getByText('Tienes 1 pendiente.')).toBeInTheDocument()
 

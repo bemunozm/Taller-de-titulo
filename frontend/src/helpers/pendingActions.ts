@@ -68,7 +68,7 @@ function faceAction(state: BiometricState, invite: boolean, inviteSnoozed: boole
     case 'consent_outdated':
       return {
         id: 'face-review',
-        message: 'Tu autorización del reconocimiento en el acceso cambió. Revísala para que el portón te reconozca.',
+        message: 'Tu autorización del reconocimiento en el acceso cambió. Revísala para que la puerta te reconozca.',
         actionLabel: 'Revisar',
         to: FACE_PROFILE_ROUTE,
         dismissible: false,
@@ -79,7 +79,7 @@ function faceAction(state: BiometricState, invite: boolean, inviteSnoozed: boole
       const missing = remaining === 1 ? 'Te falta 1 foto de tu rostro' : remaining > 1 ? `Te faltan ${remaining} fotos de tu rostro` : 'Te faltan fotos de tu rostro'
       return {
         id: 'face-finish',
-        message: `${missing} para que el portón te reconozca.`,
+        message: `${missing} para que la puerta te reconozca.`,
         actionLabel: 'Completar',
         to: FACE_PROFILE_ROUTE,
         dismissible: false,
@@ -90,7 +90,7 @@ function faceAction(state: BiometricState, invite: boolean, inviteSnoozed: boole
       if (inviteSnoozed || onHome) return null
       return {
         id: 'face-invite',
-        message: 'Si quieres, el portón puede reconocerte por tu rostro. Es opcional.',
+        message: 'Si quieres, la puerta peatonal puede reconocerte por tu rostro. Es opcional.',
         actionLabel: 'Conocer',
         to: FACE_PROFILE_ROUTE,
         dismissible: true,

@@ -23,13 +23,19 @@ interface PendingRowProps {
 function PendingRow({ action, onSnooze, onFold, more, compact = false }: PendingRowProps) {
   const Icon = action.tone === 'warning' ? ExclamationTriangleIcon : InformationCircleIcon
   return (
-    <div className={clsx('flex flex-wrap items-center gap-x-1 sm:flex-nowrap sm:gap-x-3', compact ? 'py-1' : 'py-0', !onFold && 'sm:pr-11')}>
-      <p className="flex min-w-0 basis-full items-start sm:basis-0 sm:flex-1 gap-2 py-2 text-sm leading-snug text-fg">
+    // Celular: texto arriba (con el botón de ocultar a la derecha, a la altura de su primera línea) y la acción debajo,
+    // alineada al texto. Desde `sm`: una sola fila (texto, acciones, ocultar).
+    <div className={clsx('grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-1 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-center sm:gap-x-3', compact ? 'py-1' : 'py-0', !onFold && 'sm:pr-11')}>
+      <p className="col-start-1 row-start-1 flex min-w-0 items-start gap-2 py-3 text-sm leading-snug text-fg sm:py-2">
         <Icon aria-hidden="true" className={clsx('mt-0.5 size-4 shrink-0', action.tone === 'warning' ? 'text-warning' : 'text-accent')} />
         <span>{action.message}</span>
       </p>
-      <div className="-ml-2 flex shrink-0 items-center sm:ml-0">
-        <Link to={action.to} state={action.from ? { from: action.from } : undefined} className={clsx('inline-flex min-h-11 shrink-0 items-center rounded-lg px-2 text-sm font-semibold text-accent pointer-fine:hover:underline', FOCUS)}>
+      <div className="col-start-1 row-start-2 flex flex-wrap items-center gap-x-1 gap-y-0 pb-2 pl-6 sm:col-start-2 sm:row-start-1 sm:pb-0 sm:pl-0">
+        <Link
+          to={action.to}
+          state={action.from ? { from: action.from } : undefined}
+          className={clsx('inline-flex min-h-11 shrink-0 items-center rounded-lg border border-hairline bg-surface px-4 text-sm font-semibold text-accent sm:border-0 sm:bg-transparent sm:px-2 pointer-fine:hover:underline', FOCUS)}
+        >
           {action.actionLabel}
         </Link>
         {action.dismissible && onSnooze ? (
@@ -42,12 +48,17 @@ function PendingRow({ action, onSnooze, onFold, more, compact = false }: Pending
             {more.label}
           </button>
         ) : null}
-        {onFold ? (
-          <button type="button" onClick={onFold} aria-label="Plegar el aviso" className={clsx('inline-flex size-11 shrink-0 items-center justify-center rounded-lg text-fg-muted pointer-fine:hover:text-fg', FOCUS)}>
-            <ChevronUpIcon aria-hidden="true" className="size-4" />
-          </button>
-        ) : null}
       </div>
+      {onFold ? (
+        <button
+          type="button"
+          onClick={onFold}
+          aria-label="Ocultar pendientes"
+          className={clsx('col-start-2 row-start-1 inline-flex size-11 shrink-0 items-center justify-center rounded-lg text-fg-muted sm:col-start-3 pointer-fine:hover:text-fg', FOCUS)}
+        >
+          <ChevronUpIcon aria-hidden="true" className="size-4" />
+        </button>
+      ) : null}
     </div>
   )
 }
@@ -84,7 +95,7 @@ export function PendingActionsBanner() {
               compact
               onSnooze={snoozeInvitation}
               onFold={() => setFolded(true)}
-              more={rest.length > 0 ? { label: listOpen ? 'Ocultar' : `y ${rest.length} más`, expanded: listOpen, onToggle: () => setListOpen((open) => !open) } : undefined}
+              more={rest.length > 0 ? { label: listOpen ? 'Ver menos' : `y ${rest.length} más`, expanded: listOpen, onToggle: () => setListOpen((open) => !open) } : undefined}
             />
             {rest.length > 0 && listOpen ? (
               <ul className="divide-y divide-hairline border-t border-hairline">
