@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  makeFaceCropWire,
   makeFaceReviewConfirmedPersonWire,
   makeFaceReviewDecisionWire,
   makeFaceReviewItemWire,
@@ -7,6 +8,7 @@ import {
   makeFaceReviewMetricsWire,
   makeFaceReviewPersonWire,
   makeFaceReviewProposalWire,
+  makeFaceShotWire,
   makeHiddenFaceReviewItemWire,
   makeHiddenIdentificationWire,
 } from '@/test/faceReviewFixtures'
@@ -356,6 +358,8 @@ describe('parseFaceReviewProposal', () => {
   it('lee la propuesta completa', () => {
     expect(parseFaceReviewProposal(makeFaceReviewProposalWire())).toEqual({
       passageId: 'p1',
+      aggregation: null,
+      crops: null,
       matched: { id: 'u1', name: 'Ana Pérez' },
       score: 0.62,
       margin: 0.21,
@@ -375,6 +379,8 @@ describe('parseFaceReviewProposal', () => {
     expect(parseFaceReviewProposal(makeFaceReviewProposalWire({ proposalSeenAt: null }))?.proposalSeenAt).toBeNull()
     expect(parseFaceReviewProposal({ passageId: 'p9' })).toEqual({
       passageId: 'p9',
+      aggregation: null,
+      crops: null,
       matched: null,
       score: null,
       margin: null,
@@ -415,5 +421,61 @@ describe('parseFaceReviewPeople', () => {
 
   it('las constantes del buscador son las del contrato', () => {
     expect([FACE_REVIEW_PEOPLE_MIN_SEARCH, FACE_REVIEW_PEOPLE_MAX_SEARCH, FACE_REVIEW_PEOPLE_DEFAULT_LIMIT, FACE_REVIEW_PEOPLE_MAX_LIMIT]).toEqual([2, 80, 10, 20])
+  })
+})
+
+describe('recortes del paso (faceShots)', () => {
+  it('un paso sin faceShots (backend anterior) se lee con una lista vacía', () => {
+    const wire = makeFaceReviewItemWire()
+    delete wire.faceShots
+    expect(parseFaceReviewItem(wire)?.faceShots).toEqual([])
+  })
+
+  it('conserva el orden en que vienen y los metadatos de cada recorte', () => {
+    const item = parseFaceReviewItem(
+      makeFaceReviewItemWire({ faceShots: [makeFaceShotWire({ position: 2, quality: 0.9, dt: 0.3 }), makeFaceShotWire({ position: 0, quality: 0.4, detScore: null, norm: null, dt: null })] }),
+    )
+    expect(item?.faceShots).toEqual([
+      { position: 2, quality: 0.9, detScore: 0.91, norm: 23.4, dt: 0.3 },
+      { position: 0, quality: 0.4, detScore: null, norm: null, dt: null },
+    ])
+  })
+
+  it('descarta un recorte ilegible o fuera de 0..4 sin perder el paso', () => {
+    const item = parseFaceReviewItem(
+      makeFaceReviewItemWire({ faceShots: [makeFaceShotWire({ position: 7 }), { position: 1 }, 'x', makeFaceShotWire({ position: 1, quality: 0.5 })] }),
+    )
+    expect(item?.faceShots.map((shot) => shot.position)).toEqual([1])
+  })
+
+  it('un faceShots que no es lista se lee como vacío', () => {
+    expect(parseFaceReviewItem(makeFaceReviewItemWire({ faceShots: 'nope' }))?.faceShots).toEqual([])
+  })
+})
+
+describe('propuesta: aggregation y crops', () => {
+  it('lee la combinación y el resultado por recorte', () => {
+    const proposal = parseFaceReviewProposal(
+      makeFaceReviewProposalWire({ aggregation: 'topk', crops: [makeFaceCropWire(), makeFaceCropWire({ position: 1, top1User: null, top1: 0.3, top2: null })] }),
+    )
+    expect(proposal?.aggregation).toBe('topk')
+    expect(proposal?.crops).toEqual([
+      { position: 0, top1User: { id: 'u1', name: 'Ana Pérez' }, top1: 0.62, top2: 0.41 },
+      { position: 1, top1User: null, top1: 0.3, top2: null },
+    ])
+  })
+
+  it('ausentes o desconocidos quedan en null', () => {
+    const wire = makeFaceReviewProposalWire({ aggregation: 'magia', crops: 'x' })
+    expect(parseFaceReviewProposal(wire)).toMatchObject({ aggregation: null, crops: null })
+    const old = makeFaceReviewProposalWire()
+    delete old.aggregation
+    delete old.crops
+    expect(parseFaceReviewProposal(old)).toMatchObject({ aggregation: null, crops: null })
+  })
+
+  it('un crop ilegible se descarta y un puntaje no numérico queda en null', () => {
+    const proposal = parseFaceReviewProposal(makeFaceReviewProposalWire({ crops: [{ position: 9 }, makeFaceCropWire({ position: 2, top1: 'alto' })] }))
+    expect(proposal?.crops).toEqual([{ position: 2, top1User: { id: 'u1', name: 'Ana Pérez' }, top1: null, top2: 0.41 }])
   })
 })

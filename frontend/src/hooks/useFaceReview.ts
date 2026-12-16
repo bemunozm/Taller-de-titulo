@@ -26,6 +26,9 @@ export const FACE_REVIEW_PASSAGES_KEY = [...FACE_REVIEW_KEY, 'passages'] as cons
 export const FACE_REVIEW_METRICS_KEY = [...FACE_REVIEW_KEY, 'metrics'] as const
 export const FACE_REVIEW_DUPLICATES_KEY = [...FACE_REVIEW_KEY, 'duplicates'] as const
 export const FACE_REVIEW_PEOPLE_KEY = [...FACE_REVIEW_KEY, 'people'] as const
+export const FACE_REVIEW_PROPOSAL_KEY = [...FACE_REVIEW_KEY, 'proposal'] as const
+/** Cada lectura de la propuesta queda en la auditoría: una propuesta ya visible no se vuelve a pedir en 5 minutos. */
+const FACE_REVIEW_PROPOSAL_STALE_MS = 5 * 60_000
 
 /**
  * Cada lectura de la revisión deja un `READ` en la auditoría y los duplicados tienen tope de 6 por minuto: ni el foco de la
@@ -87,6 +90,22 @@ export function useFaceReviewPassages(params: FaceReviewListParams = {}, options
     ...resolveQueryOptions(options, FACE_REVIEW_STALE_MS),
     retry: false,
     placeholderData: keepPreviousData,
+  })
+}
+
+/**
+ * Propuesta de un paso cuya propuesta YA no está oculta (revisado, o ya visto), para leer el resultado por recorte
+ * (`crops`) y la combinación usada. NUNCA se habilita para un paso con la propuesta oculta: esa primera lectura marca el
+ * paso como visto y solo la hace `useRevealFaceProposal`, por una acción explícita del revisor.
+ */
+export function useFaceReviewProposalDetail(passageId: string, organizationId: string | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: [...FACE_REVIEW_PROPOSAL_KEY, definedOnly({ passageId, organizationId })] as const,
+    queryFn: ({ signal }) => getFaceReviewProposal(passageId, { organizationId }, signal),
+    enabled,
+    retry: false,
+    staleTime: FACE_REVIEW_PROPOSAL_STALE_MS,
+    refetchOnWindowFocus: false,
   })
 }
 

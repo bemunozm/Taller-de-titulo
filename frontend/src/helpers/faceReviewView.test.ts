@@ -209,7 +209,7 @@ describe('describeReviewOutcome', () => {
   it('con la propuesta aún oculta no inventa nada; con la revelada por separado, sí', () => {
     const item = reviewed(decision(), HIDDEN_IDENTIFICATION)
     expect(describeReviewOutcome(item)).toBeNull()
-    const proposal = { passageId: 'p1', matched: { id: 'u1', name: 'Ana Pérez' }, score: 0.62, margin: 0.2, votes: 5, frames: 7, reason: 'identified' as const, proposalSeenAt: null }
+    const proposal = { passageId: 'p1', aggregation: null, crops: null, matched: { id: 'u1', name: 'Ana Pérez' }, score: 0.62, margin: 0.2, votes: 5, frames: 7, reason: 'identified' as const, proposalSeenAt: null }
     expect(describeReviewOutcome(item, proposal)?.title).toBe('Coincide con el sistema')
     expect(describeReviewOutcome(item, { ...proposal, passageId: 'otro' })).toBeNull()
   })

@@ -500,6 +500,41 @@ function faceReviewDetail(newValue: Record<string, unknown> | null): string | nu
   return typeof outcome === 'string' ? (FACE_REVIEW_OUTCOME_DETAIL[outcome] ?? null) : null
 }
 
+function countOf(newValue: Record<string, unknown> | null, key: string): number | null {
+  const value = newValue?.[key]
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`
+}
+
+/** Cuántas tomas de cámara se sumaron (y cuántas antiguas se dejaron ir para hacer espacio). Sin nombres ni imágenes. */
+function cameraLearnDetail(newValue: Record<string, unknown> | null): string | null {
+  const added = countOf(newValue, 'vectorsAdded')
+  if (added === null) return null
+  const evicted = countOf(newValue, 'vectorsEvicted')
+  const base = `Se ${added === 1 ? 'sumó' : 'sumaron'} ${plural(added, 'toma de cámara', 'tomas de cámara')}`
+  return evicted !== null && evicted > 0 ? `${base} y se ${evicted === 1 ? 'reemplazó' : 'reemplazaron'} ${plural(evicted, 'antigua', 'antiguas')}` : base
+}
+
+function cameraRetractDetail(newValue: Record<string, unknown> | null): string | null {
+  const removed = countOf(newValue, 'vectorsRemoved')
+  return removed === null ? null : `Se ${removed === 1 ? 'retiró' : 'retiraron'} ${plural(removed, 'toma de cámara', 'tomas de cámara')}`
+}
+
+/** Resumen del trabajo de generación: personas procesadas, con versiones nuevas y con problemas. */
+function derivedGenerateDetail(newValue: Record<string, unknown> | null): string | null {
+  const processed = countOf(newValue, 'processed')
+  if (processed === null) return null
+  const generated = countOf(newValue, 'generated')
+  const failed = countOf(newValue, 'failed')
+  const parts = [plural(processed, 'persona revisada', 'personas revisadas')]
+  if (generated !== null) parts.push(`${generated} con versiones nuevas`)
+  if (failed !== null && failed > 0) parts.push(`${failed} con error`)
+  return parts.join(' · ')
+}
+
 /** El texto de la descripción llega sin tildes y en minúsculas (ver `ctx.description`). */
 function faceIdentificationReadPhrase(description: string): string {
   if (description.includes('metricas')) return 'consultó los resultados de la identificación facial en revisión'
@@ -546,6 +581,16 @@ function resolveBiometrics(ctx: Context): Phrase | null {
       return { subject: 'actor', parts: [plainPart('acumuló muchos intentos rechazados al registrar su rostro')], detail: 'No se guardó ninguna imagen' }
     case 'FACE_IDENTIFICATION_REVIEW':
       return { subject: 'actor', parts: [plainPart('revisó una identificación facial')], detail: faceReviewDetail(ctx.newValue) }
+    case 'FACE_CAMERA_LEARN':
+      return ctx.actor === null
+        ? { subject: 'none', parts: [plainPart('El sistema aprendió de la cámara para reconocer mejor a una persona, a partir de un paso confirmado')], detail: cameraLearnDetail(ctx.newValue) }
+        : { subject: 'actor', parts: [plainPart('confirmó un paso y el sistema aprendió de la cámara para reconocer mejor a esa persona')], detail: cameraLearnDetail(ctx.newValue) }
+    case 'FACE_CAMERA_RETRACT':
+      return ctx.actor === null
+        ? { subject: 'none', parts: [plainPart('El sistema retiró lo que había aprendido de la cámara con un paso que se corrigió')], detail: cameraRetractDetail(ctx.newValue) }
+        : { subject: 'actor', parts: [plainPart('corrigió un paso y el sistema retiró lo que había aprendido de la cámara con esa confirmación')], detail: cameraRetractDetail(ctx.newValue) }
+    case 'FACE_DERIVED_GENERATE':
+      return { subject: 'actor', parts: [plainPart('generó versiones adicionales de las tomas registradas para reconocer mejor con la cámara')], detail: derivedGenerateDetail(ctx.newValue) }
     case 'READ':
       // La revisión de la identificación en sombra (listado, resultados o rostros parecidos): lecturas sobre FaceIdentification.
       if (ctx.log.entityType === 'FaceIdentification') return { subject: 'actor', parts: [plainPart(faceIdentificationReadPhrase(ctx.description))] }

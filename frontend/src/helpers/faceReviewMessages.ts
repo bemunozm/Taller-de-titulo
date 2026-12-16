@@ -89,6 +89,13 @@ export const FORM_ERRORS = {
 
 export const NO_VALUE = '—'
 
+/** Cómo el sistema juntó los recortes de un paso en una sola decisión. */
+export const AGGREGATION_LABELS = {
+  topk: 'Combinación de los mejores recortes',
+  vote: 'Votación entre los recortes',
+  mean: 'Promedio de los recortes',
+} as const
+
 /** Texto de un tramo de parecido ("menos de 0,15", "0,15 a 0,20", "0,60 o más"). */
 export const BUCKET_TEXT = {
   below: (to: string) => `menos de ${to}`,
