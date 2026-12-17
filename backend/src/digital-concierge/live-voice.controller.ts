@@ -38,6 +38,7 @@ import {
   type ConciergeSessionOrigin,
   DigitalConciergeService,
 } from './services/digital-concierge.service';
+import { DirectCallService } from './direct-call/direct-call.service';
 import { liveCallDeviceKey } from './services/live-call.registry';
 import { LiveSidebandService } from './services/live-sideband.service';
 import { LiveVoiceSessionService } from './services/live-voice-session.service';
@@ -85,6 +86,7 @@ export class LiveVoiceController {
     private readonly authorizedContextFactory: AuthorizedContextFactory,
     private readonly config: LiveVoiceConfig,
     private readonly admission: VirtualCallAdmissionService,
+    private readonly directCalls: DirectCallService,
   ) {}
 
   /**
@@ -271,7 +273,16 @@ export class LiveVoiceController {
     this.logger.log(
       `Cierre pedido por ${req.hub ? 'el dispositivo' : 'un usuario'}: sesión ${sessionId.slice(0, 8)} motivo=${reason}`,
     );
-    await this.sideband.end(sessionId, FINAL_STATUS_BY_REASON[reason]);
+    const finalStatus = FINAL_STATUS_BY_REASON[reason];
+    if (this.directCalls.hasDirectCall(sessionId)) {
+      // Handed over to a direct call: Sofía's voice may still be saying the
+      // handover phrase (closed by `sideband.end`), and the session no longer
+      // closes with it. Leaving the whole session ends the direct call too.
+      await this.sideband.end(sessionId, finalStatus);
+      await this.directCalls.abandon(sessionId, finalStatus);
+      return;
+    }
+    await this.sideband.end(sessionId, finalStatus);
   }
 
   /**

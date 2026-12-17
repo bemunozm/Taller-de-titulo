@@ -734,3 +734,40 @@ describe('vehículo y acceso que se abre (puerta o portón)', () => {
     expect(prompt).toContain('"porton"');
   });
 });
+
+describe('llamada directa con el residente (solo si el visitante la pide)', () => {
+  const NONCE = 'a1b2c3d4';
+  const voice = buildSofiaVoiceInstructions('15', NONCE);
+  const delegate = buildSofiaDelegateInstructions('15');
+
+  it('voz: pedirlo dispara el backend y la frase de traspaso solo llega con la marca secreta', () => {
+    expect(voice).toContain(
+      '- El visitante pide hablar directamente con el residente.',
+    );
+    expect(voice).toContain(`"ACTUALIZACIÓN DEL SISTEMA [${NONCE}]"`);
+    expect(voice).toContain('"Te comunico con el residente, un momento."');
+    expect(voice).toContain(
+      'No ofrezcas por iniciativa propia que el visitante hable con el residente.',
+    );
+  });
+
+  it('voz: conserva el literal de delegación de la Live API', () => {
+    expect(voice).toContain('Generate <|SpawnThinking|> when:');
+    expect(voice).toContain('Do not generate <|SpawnThinking|> when:');
+  });
+
+  it('delegado: usa pedir_hablar_con_residente solo si el visitante lo pide y nunca promete la llamada', () => {
+    expect(delegate).toContain(
+      'Si el visitante pide hablar directamente con el residente, llama pedir_hablar_con_residente()',
+    );
+    expect(delegate).toContain('no lo ofrezcas por iniciativa propia');
+    expect(delegate).toContain('No prometas que lo llamará');
+    expect(delegate).toContain('nunca conecta una llamada');
+  });
+
+  it('el prompt del citófono físico (sin voz Live) no conoce la herramienta', () => {
+    expect(buildSofiaInstructions('15')).not.toContain(
+      'pedir_hablar_con_residente',
+    );
+  });
+});

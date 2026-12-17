@@ -81,6 +81,11 @@ import { findUnitIdentifierOfUsers } from '../../units/unit-identifier.lookup';
 import type { DoorAccessType } from '../../hub/hub-access-type';
 import { accessForVisitType, conciergeVisitType } from '../concierge-access';
 import { buildIntercomCallPushCopy } from '../intercom-call-push';
+import {
+  DIRECT_CALL_ERROR_CODES,
+  DIRECT_CALL_REQUEST_NOT_WAITING_MESSAGE,
+  directCallConflict,
+} from '../direct-call/direct-call.dto';
 
 /**
  * Origen de una sesión, resuelto por el controller a partir de
@@ -246,6 +251,14 @@ export interface ConciergeRequestDetail {
   visitorMessage: string | null;
   /** `true` mientras la solicitud espera respuesta y no ha vencido. */
   awaitingResponse: boolean;
+  /**
+   * The resident can start a direct call now (Hablar): the request is
+   * waiting, the visitor is still on a live voice call and nobody took a
+   * direct call for this session.
+   */
+  canTalk: boolean;
+  /** The visitor asked Sofía to talk with the resident. */
+  visitorWantsToTalk: boolean;
   visitorName: string;
   /** Patente completa que declaró el visitante; `null` si no dio una. */
   plate: string | null;
@@ -260,6 +273,20 @@ export interface ConciergeRequestDetail {
   /** Cuándo vence la solicitud (el mismo instante que el aviso). */
   expiresAt: string;
   serverNow: string;
+}
+
+/** What `authorizeDirectCall` verified, for `DirectCallService.start`. */
+export interface DirectCallAuthorization {
+  conciergeSessionId: string;
+  /** `ConciergeSession.id` (primary key). */
+  sessionRowId: string;
+  organizationId: string;
+  notifiedResidentIds: string[];
+  /** The session already had a direct call (`directCallStartedAt`). */
+  alreadyStarted: boolean;
+  /** Who took that earlier direct call (`directCallAnsweredByUserId`), if any. */
+  answeredByUserId: string | null;
+  requestExpiresAt: Date;
 }
 
 /** Actividad de una sesión (vigente y sin respuesta). */
@@ -326,11 +353,23 @@ export const RESIDENT_REQUESTS_EXHAUSTED_MESSAGE =
 /** Insistencia tras un rechazo sin mensaje para el residente. */
 export const INSIST_NEEDS_MESSAGE =
   'Para insistir, primero pídele al visitante un mensaje breve para el residente (quién es o por qué viene) y guárdalo con guardar_datos_visitante(motivo). Luego vuelve a llamar reenviar_notificacion.';
+/** Title of the notice when the visitor asks to talk with the resident (`pedir_hablar_con_residente`). */
+export const TALK_INTERCOM_CALL_TITLE = 'La visita pide hablar contigo';
+/** `pedir_hablar_con_residente`: marked and the resident was notified again. */
+export const TALK_REQUEST_NOTIFIED_MESSAGE =
+  'Le avisé al residente que quieres hablar con él. Si puede, te llamará desde su app; mientras tanto seguimos esperando su respuesta.';
+/** `pedir_hablar_con_residente`: marked, without a new notice (no quota or cooldown). */
+export const TALK_REQUEST_MARKED_MESSAGE =
+  'Quedó anotado que quieres hablar con el residente: lo verá en su app y, si puede, te llamará desde ahí. Seguimos esperando su respuesta.';
+/** `pedir_hablar_con_residente` without a request waiting for the resident. */
+export const TALK_REQUEST_NOT_WAITING_MESSAGE =
+  'No hay una solicitud esperando al residente: primero hay que avisarle con notificar_residente.';
+
 /** Insistencia aceptada (segunda y última solicitud). */
 export const INSIST_SENT_MESSAGE =
   'Se le volvió a avisar al residente con el mensaje del visitante (es la última solicitud de esta llamada). Dile al visitante que le avisaste de nuevo y que sigues esperando su respuesta.';
 /** Tipo de aviso de llegada: original, recordatorio de la misma solicitud o insistencia tras un rechazo. */
-export type IntercomCallKind = 'original' | 'reminder' | 'insist';
+export type IntercomCallKind = 'original' | 'reminder' | 'insist' | 'talk';
 /** Título de la solicitud posterior a un rechazo (la visita insiste; última). */
 export const INSIST_INTERCOM_CALL_TITLE = 'La visita insiste';
 /** Largo máximo del mensaje del visitante que se muestra al residente (dentro de la app). */
@@ -1061,6 +1100,12 @@ export class DigitalConciergeService {
   async getRequestDetail(
     sessionId: string,
     actor: HumanConciergeActor,
+    /**
+     * Can a resident take a direct call for this session right now (live voice
+     * call, no direct call yet)? Provided by `DirectCallService.canTalk`;
+     * without it `canTalk` is `false`.
+     */
+    talkProbe?: (sessionId: string, alreadyStarted: boolean) => boolean,
   ): Promise<ConciergeRequestDetail> {
     const session = await this.findSessionById(sessionId);
     if (!(await this.canReadSession(session, actor))) {
@@ -1085,15 +1130,22 @@ export class DigitalConciergeService {
       (session.residentsNotified ?? []).map((resident) => resident.id),
     ).catch(() => null);
     const attempt = this.requestAttempt(session);
+    const awaitingResponse =
+      request.status === VisitStatus.AWAITING_APPROVAL &&
+      expiresAt.getTime() > now.getTime();
     return {
       sessionId: session.sessionId,
       visitId: request.id,
       attempt,
       visitorMessage:
         attempt === 2 ? cleanVisitorMessage(request.reason) : null,
-      awaitingResponse:
-        request.status === VisitStatus.AWAITING_APPROVAL &&
-        expiresAt.getTime() > now.getTime(),
+      awaitingResponse,
+      canTalk:
+        awaitingResponse &&
+        session.status === SessionStatus.ACTIVE &&
+        (talkProbe?.(session.sessionId, session.directCallStartedAt != null) ??
+          false),
+      visitorWantsToTalk: session.visitorWantsToTalk === true,
       visitorName: request.visitorName || 'Visitante',
       plate: request.requestedPlate ?? null,
       unitIdentifier,
@@ -1104,6 +1156,267 @@ export class DigitalConciergeService {
       expiresAt: expiresAt.toISOString(),
       serverNow: now.toISOString(),
     };
+  }
+
+  /**
+   * Direct call (`POST /concierge/session/:id/direct-call`): who may take it
+   * and when. Same authorization as `respondToVisitor` (active notified
+   * resident or concierge manager of the session's condominium, else 403;
+   * session without condominium -> 403) and only while the request is waiting
+   * for an answer (active session, request AWAITING_APPROVAL and not expired,
+   * else 409). The live checks (voice call alive, atomic claim) are done by
+   * `DirectCallService.start`.
+   */
+  async authorizeDirectCall(
+    sessionId: string,
+    actor: HumanConciergeActor,
+  ): Promise<DirectCallAuthorization> {
+    const session = await this.findSessionById(sessionId);
+    if (!(await this.canRespond(session, actor))) {
+      throw new ForbiddenException(
+        'No estás autorizado para hablar con esta visita',
+      );
+    }
+    const organizationId = session.organizationId;
+    if (!organizationId) {
+      throw new ForbiddenException(
+        'La sesión no pertenece a ningún condominio',
+      );
+    }
+    const request = session.createdVisit;
+    const now = new Date();
+    const expiresAt = intercomCallExpiresAt(
+      request?.createdAt,
+      this.visitApprovalTtlMinutes,
+      now,
+    );
+    const residentResponse = this.effectiveResidentResponse(session);
+    if (
+      session.status !== SessionStatus.ACTIVE ||
+      !request ||
+      request.status !== VisitStatus.AWAITING_APPROVAL ||
+      expiresAt.getTime() <= now.getTime() ||
+      (residentResponse !== null && residentResponse !== 'pending')
+    ) {
+      throw directCallConflict(
+        DIRECT_CALL_ERROR_CODES.REQUEST_NOT_WAITING,
+        DIRECT_CALL_REQUEST_NOT_WAITING_MESSAGE,
+      );
+    }
+    return {
+      conciergeSessionId: session.sessionId,
+      sessionRowId: session.id,
+      organizationId,
+      notifiedResidentIds: (session.residentsNotified ?? []).map(
+        (resident) => resident.id,
+      ),
+      alreadyStarted: session.directCallStartedAt != null,
+      answeredByUserId: session.directCallAnsweredByUserId ?? null,
+      requestExpiresAt: expiresAt,
+    };
+  }
+
+  /**
+   * Fresh read for `DirectCallService.start` (review F): after the claim is
+   * confirmed and BEFORE Sofía hands over, is the request still waiting (active
+   * session, request AWAITING_APPROVAL, not expired, no answer)? A decision
+   * that landed between `authorizeDirectCall` and the claim makes it `false`.
+   */
+  async isRequestStillWaiting(sessionId: string): Promise<boolean> {
+    const session = await this.findSessionById(sessionId);
+    const request = session.createdVisit;
+    const now = new Date();
+    const expiresAt = intercomCallExpiresAt(
+      request?.createdAt,
+      this.visitApprovalTtlMinutes,
+      now,
+    );
+    const residentResponse = this.effectiveResidentResponse(session);
+    return (
+      session.status === SessionStatus.ACTIVE &&
+      request != null &&
+      request.status === VisitStatus.AWAITING_APPROVAL &&
+      expiresAt.getTime() > now.getTime() &&
+      (residentResponse === null || residentResponse === 'pending')
+    );
+  }
+
+  /**
+   * Boot cleanup (review A): a session handed over to a direct call that was
+   * live when the backend stopped (`directCallStartedAt` without
+   * `directCallEndedAt`, still ACTIVE) has nobody left to close it (Sofía is
+   * gone and the call state lived in memory). Each one is stamped as ended and
+   * closed as CANCELLED through the regular path (its request expires and the
+   * residents' notices are resolved). Returns how many were closed.
+   */
+  async cancelOrphanedDirectCallSessions(): Promise<number> {
+    const orphans = await this.sessionRepository.find({
+      where: {
+        status: SessionStatus.ACTIVE,
+        directCallStartedAt: Not(IsNull()),
+        directCallEndedAt: IsNull(),
+      },
+      select: { id: true, sessionId: true },
+    });
+    let closed = 0;
+    for (const orphan of orphans) {
+      try {
+        await this.sessionRepository.update(
+          { id: orphan.id, directCallEndedAt: IsNull() },
+          { directCallEndedAt: new Date() },
+        );
+        if (
+          await this.endSessionIfActive(
+            orphan.sessionId,
+            SessionStatus.CANCELLED,
+          )
+        ) {
+          closed += 1;
+        }
+      } catch (error: unknown) {
+        this.logger.error(
+          `No se pudo cerrar la sesión huérfana de llamada directa ${orphan.sessionId.slice(0, 8)}: ${errorMessage(error)}`,
+        );
+      }
+    }
+    return closed;
+  }
+
+  /**
+   * Who may use the signaling and hang-up routes of a direct call: the
+   * device that owns the session (fixed kiosk or the visitor's phone, see
+   * `isOwningDevice`) or a human allowed to respond. Else 403. Whether the
+   * human is the one who TOOK the call is checked by `DirectCallService`.
+   */
+  async authorizeDirectCallParticipant(
+    sessionId: string,
+    actor: ConciergeActor,
+  ): Promise<ConciergeSession> {
+    const session = await this.findSessionById(sessionId);
+    const allowed =
+      actor.kind === 'device'
+        ? this.isOwningDevice(session, actor)
+        : await this.canRespond(session, actor);
+    if (!allowed) {
+      throw new ForbiddenException(
+        'No estás autorizado para usar la llamada de esta sesión',
+      );
+    }
+    return session;
+  }
+
+  /** Active notified resident or concierge manager of the session (same rule as `/respond`). */
+  private async canRespond(
+    session: ConciergeSession,
+    actor: HumanConciergeActor,
+  ): Promise<boolean> {
+    return (
+      this.isConciergeManager(session, actor) ||
+      (await this.isActiveNotifiedResident(session, actor.userId))
+    );
+  }
+
+  /**
+   * `pedir_hablar_con_residente` (Sofía, only when the visitor asks): marks the
+   * waiting request with `visitorWantsToTalk` and, ONLY if the call still has
+   * its extra request (same quota and same per-request send cap as
+   * `reenviar_notificacion`), notifies the residents again with "La visita
+   * pide hablar contigo". Never connects anything: the resident calls from the
+   * app if they want to.
+   */
+  async requestDirectTalk(session: ConciergeSession): Promise<{
+    marcado: boolean;
+    avisado: boolean;
+    mensaje: string;
+  }> {
+    const request = session.createdVisit;
+    const organizationId = session.organizationId;
+    if (
+      !request ||
+      request.status !== VisitStatus.AWAITING_APPROVAL ||
+      session.status !== SessionStatus.ACTIVE ||
+      !organizationId
+    ) {
+      return {
+        marcado: false,
+        avisado: false,
+        mensaje: TALK_REQUEST_NOT_WAITING_MESSAGE,
+      };
+    }
+    if (session.visitorWantsToTalk !== true) {
+      await this.sessionRepository.update(
+        { id: session.id },
+        { visitorWantsToTalk: true },
+      );
+      session.visitorWantsToTalk = true;
+    }
+    const notified = await this.notifyTalkRequest(
+      session,
+      request,
+      organizationId,
+    );
+    return {
+      marcado: true,
+      avisado: notified,
+      mensaje: notified
+        ? TALK_REQUEST_NOTIFIED_MESSAGE
+        : TALK_REQUEST_MARKED_MESSAGE,
+    };
+  }
+
+  /** The "wants to talk" notice, within the quota; `false` if it was not sent. */
+  private async notifyTalkRequest(
+    session: ConciergeSession,
+    request: Visit,
+    organizationId: string,
+  ): Promise<boolean> {
+    const residentIds = (session.residentsNotified ?? []).map(
+      (resident) => resident.id,
+    );
+    if (
+      residentIds.length === 0 ||
+      (session.residentRequestCount ?? 0) >= MAX_RESIDENT_REQUESTS_PER_SESSION
+    ) {
+      return false;
+    }
+    let attempt: number | null = null;
+    try {
+      const sends = await this.notificationsService.countSendsByRef(
+        { type: 'concierge-request', id: request.id },
+        'intercom.call',
+      );
+      if (sends >= MAX_INTERCOM_RESENDS + 1) {
+        return false;
+      }
+      attempt = await this.reserveResidentRequest(session);
+      if (attempt === null) {
+        return false;
+      }
+      const created = await this.sendIntercomCall(
+        organizationId,
+        residentIds,
+        session.sessionId,
+        request,
+        session.source,
+        'talk',
+      );
+      if (created === 0) {
+        await this.releaseResidentRequest(session, attempt);
+        return false;
+      }
+      this.logger.log(
+        `📬 La visita pide hablar con el residente: solicitud ${attempt} enviada (sesión ${session.sessionId})`,
+      );
+      return true;
+    } catch (error) {
+      this.logger.error(
+        `Error al avisar que la visita pide hablar: ${errorMessage(error)}`,
+      );
+      if (attempt !== null) {
+        await this.releaseResidentRequest(session, attempt);
+      }
+      return false;
+    }
   }
 
   /**
@@ -2215,6 +2528,7 @@ export class DigitalConciergeService {
     // (con el mensaje de la visita, SOLO dentro de la app). Un recordatorio
     // de la misma solicitud sale con el texto normal y la clave original.
     const insist = kind === 'insist';
+    const talk = kind === 'talk';
     const visitorMessage = insist ? cleanVisitorMessage(request.reason) : null;
     const baseMessage = virtual
       ? `${visitorName} llama desde el QR del acceso${plateNote}. ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}`
@@ -2224,12 +2538,16 @@ export class DigitalConciergeService {
       recipients: { organizationId, userIds: residentIds },
       title: insist
         ? INSIST_INTERCOM_CALL_TITLE
-        : virtual
-          ? VIRTUAL_INTERCOM_CALL_TITLE
-          : 'Visitante en portería',
+        : talk
+          ? TALK_INTERCOM_CALL_TITLE
+          : virtual
+            ? VIRTUAL_INTERCOM_CALL_TITLE
+            : 'Visitante en portería',
       message: insist
         ? `${visitorName} insiste en ingresar${plateNote}.${visitorMessage ? ` Mensaje: «${visitorMessage}».` : ''} Es la última solicitud de esta llamada.${virtual ? ` ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}` : ''}`
-        : baseMessage,
+        : talk
+          ? `${visitorName} pide hablar contigo antes de que decidas${plateNote}. Puedes llamarle desde la solicitud.${virtual ? ` ${VIRTUAL_INTERCOM_CALL_DISCLAIMER}` : ''}`
+          : baseMessage,
       // Con la app cerrada (pantalla bloqueada): solo el nombre que dio la
       // visita, si viene en vehículo y si insiste; nunca la patente, el RUT
       // ni el mensaje.
@@ -2238,6 +2556,7 @@ export class DigitalConciergeService {
         vehicular: request.type === VisitType.VEHICULAR,
         virtual,
         insist,
+        talk,
       }),
       data: {
         sessionId,
@@ -2247,6 +2566,7 @@ export class DigitalConciergeService {
         ...(insist
           ? { attempt: 2, ...(visitorMessage ? { visitorMessage } : {}) }
           : {}),
+        ...(talk ? { visitorWantsToTalk: true } : {}),
       },
       routeParams: { sessionId },
       response: {
@@ -2260,9 +2580,12 @@ export class DigitalConciergeService {
       // vuelve a sonar. El primer aviso no tiene antecedente, no se omite.
       dedupe: {
         // La segunda solicitud es otro hecho: no la tapa el aviso original.
+        // "Wants to talk" is another fact too (own key, once per request).
         key: insist
           ? `intercom-call:${request.id}:2`
-          : `intercom-call:${request.id}`,
+          : talk
+            ? `intercom-call:${request.id}:talk`
+            : `intercom-call:${request.id}`,
         windowSeconds: INTERCOM_RESEND_COOLDOWN_SECONDS,
       },
     });

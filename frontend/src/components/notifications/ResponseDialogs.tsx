@@ -5,6 +5,7 @@ import { isActionable, responseKind } from '@/helpers/notifications'
 import { usePendingResponses } from '@/hooks/useNotifications'
 import { useServerNow } from '@/hooks/useServerNow'
 import { serverNowMs } from '@/helpers/serverClock'
+import { residentDirectCall } from '@/services/residentDirectCall'
 import { ResponseCard, RESPONSE_SURFACE } from './ResponseCard'
 import { responseDialog, useIsResponseHeld, useOpenResponseId } from './responseDialogStore'
 
@@ -63,8 +64,15 @@ export function ResponseDialogs() {
     return () => window.clearTimeout(timer)
   }, [settled, held, openId, resolvedByMe])
 
+  // Cerrar el aviso con una llamada directa en curso la cuelga: sin la hoja no queda cómo colgar.
+  const close = () => {
+    const sessionId = typeof item?.data.sessionId === 'string' ? item.data.sessionId : null
+    if (sessionId !== null && residentDirectCall.getState().sessionId === sessionId) residentDirectCall.hangUp()
+    responseDialog.close()
+  }
+
   return (
-    <BottomSheet open={item !== null} onClose={() => responseDialog.close()} size="md" desktopSurface="surface">
+    <BottomSheet open={item !== null} onClose={close} size="md" desktopSurface="surface">
       <BottomSheetHeader title={item?.title || 'Aviso que espera tu respuesta'} closeLabel="Cerrar sin responder" />
       <BottomSheetBody safeArea>
         {item ? (

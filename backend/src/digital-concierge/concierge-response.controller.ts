@@ -35,6 +35,7 @@ import {
   RespondToVisitorResponseDto,
 } from './dto/respond-to-visitor.dto';
 import { toHumanConciergeActor } from './concierge-actor';
+import { DirectCallService } from './direct-call/direct-call.service';
 
 type HumanRequest = Request & AuthorizedContextRequest;
 
@@ -60,6 +61,7 @@ export class ConciergeResponseController {
   constructor(
     private readonly conciergeService: DigitalConciergeService,
     private readonly authorizedContextFactory: AuthorizedContextFactory,
+    private readonly directCalls: DirectCallService,
   ) {}
 
   @Get('session/:sessionId/request')
@@ -67,7 +69,7 @@ export class ConciergeResponseController {
   @ApiOperation({
     summary: 'Detalle de la solicitud de visita de una sesión del citófono',
     description:
-      'Solo sesión humana. Para el aviso `intercom.call`: nombre del visitante, patente y unidad, sin RUT ni teléfono. Autoriza a los residentes notificados y a quien tiene "digital-concierge.manage" en el condominio.',
+      'Solo sesión humana. Para el aviso `intercom.call`: nombre del visitante, patente y unidad, sin RUT ni teléfono, y si se puede hablar con la visita (canTalk) o si pidió hablar (visitorWantsToTalk). Autoriza a los residentes notificados y a quien tiene "digital-concierge.manage" en el condominio.',
   })
   @ApiOkResponse({
     description: 'Detalle de la solicitud (ConciergeRequestDetail)',
@@ -83,7 +85,11 @@ export class ConciergeResponseController {
     const actor = toHumanConciergeActor(
       this.authorizedContextFactory.fromRequest(req),
     );
-    return await this.conciergeService.getRequestDetail(sessionId, actor);
+    return await this.conciergeService.getRequestDetail(
+      sessionId,
+      actor,
+      (id, alreadyStarted) => this.directCalls.canTalk(id, alreadyStarted),
+    );
   }
 
   @Post('session/:sessionId/respond')

@@ -1,5 +1,6 @@
 import { useLocation } from 'react-router-dom'
 import { ResponseDialogs } from '@/components/notifications/ResponseDialogs'
+import { ResidentDirectCallHost } from '@/components/notifications/ResidentDirectCallHost'
 import { useAuth } from '@/hooks/useAuth'
 import { isKioskRoute } from '@/helpers/kiosk'
 
@@ -20,5 +21,11 @@ export function GlobalApprovalDialogs() {
     return null
   }
 
-  return <ResponseDialogs key={user.id} />
+  return (
+    <>
+      <ResponseDialogs key={user.id} />
+      {/* Llamada directa con una visita ("Hablar"): audio, eventos del socket y aviso con vibración. */}
+      <ResidentDirectCallHost key={`direct-call-${user.id}`} />
+    </>
+  )
 }

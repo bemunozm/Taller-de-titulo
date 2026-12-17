@@ -10,6 +10,7 @@ import { Hub, HubType } from '../../hub/entities/hub.entity';
 import { ConciergeDeviceController } from '../concierge-device.controller';
 import { ConciergeResponseController } from '../concierge-response.controller';
 import { DigitalConciergeController } from '../digital-concierge.controller';
+import { DirectCallController } from '../direct-call/direct-call.controller';
 import { ConciergeAuthGuard } from '../guards/concierge-auth.guard';
 import { KioskQrController } from '../kiosk-qr.controller';
 import { LiveVoiceController } from '../live-voice.controller';
@@ -46,6 +47,7 @@ describe('Sesión de visitante: denegar por defecto', () => {
     AgentController,
     KioskQrController,
     LiveVoiceController,
+    DirectCallController,
   ];
   /** Controladores que NUNCA pasan por `ConciergeAuthGuard`: el header del visitante ni se lee. */
   const OTHER_CONTROLLERS: Constructor[] = [
@@ -124,11 +126,16 @@ describe('Sesión de visitante: denegar por defecto', () => {
 
   /**
    * The ONLY routes a visitor session may use: the code redeem, the voice call
-   * (start and end of ITS call) and the status poll of ITS call. Everything
-   * else (legacy Realtime routes, agent config, tools, agent chat...) is 403.
+   * (start and end of ITS call), the status poll of ITS call and, in the
+   * direct call with a resident, hang up and the WHIP/WHEP of ITS side (never
+   * taking the call: that is the resident's). Everything else (legacy Realtime
+   * routes, agent config, tools, agent chat...) is 403.
    */
   const VISITOR_ROUTES = [
     'DigitalConciergeController.getSessionStatus',
+    'DirectCallController.end',
+    'DirectCallController.whep',
+    'DirectCallController.whip',
     'KioskQrController.redeem',
     'LiveVoiceController.createSession',
     'LiveVoiceController.endSession',
@@ -192,6 +199,8 @@ describe('Sesión de visitante: denegar por defecto', () => {
       'DigitalConciergeController.endSession',
       'DigitalConciergeController.getHouseContext',
       'AgentController.chat',
+      // Taking the direct call is the resident's (human session) only.
+      'DirectCallController.start',
     ];
     for (const label of closed) {
       const route = transportRoutes.find((r) => r.label === label);
@@ -246,6 +255,7 @@ describe('Sesión de visitante: denegar por defecto', () => {
       [
         'agent.controller.ts',
         'digital-concierge.controller.ts',
+        'direct-call.controller.ts',
         'kiosk-qr.controller.ts',
         'live-voice.controller.ts',
       ].sort(),

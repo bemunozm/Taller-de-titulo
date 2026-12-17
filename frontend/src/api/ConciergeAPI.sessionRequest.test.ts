@@ -24,7 +24,20 @@ beforeEach(() => {
 describe('parseSessionRequest', () => {
   it('lee los datos de quien llama', () => {
     // Sin `attempt` (backend anterior): solicitud original, sin mensaje.
-    expect(parseSessionRequest(RAW)).toEqual({ ...RAW, attempt: 1, visitorMessage: null })
+    // Sin `canTalk`/`visitorWantsToTalk` (backend anterior): no se puede hablar y nadie lo pidió.
+    expect(parseSessionRequest(RAW)).toEqual({
+      ...RAW,
+      attempt: 1,
+      visitorMessage: null,
+      canTalk: false,
+      visitorWantsToTalk: false,
+      channel: undefined,
+    })
+  })
+
+  it('canTalk y visitorWantsToTalk (llamada directa) solo son verdaderos cuando el servidor lo dice', () => {
+    expect(parseSessionRequest({ ...RAW, canTalk: true, visitorWantsToTalk: true })).toMatchObject({ canTalk: true, visitorWantsToTalk: true })
+    expect(parseSessionRequest({ ...RAW, canTalk: 'true', visitorWantsToTalk: 1 })).toMatchObject({ canTalk: false, visitorWantsToTalk: false })
   })
 
   it('segunda solicitud: attempt 2 con el mensaje de la visita; en la original el mensaje se descarta', () => {

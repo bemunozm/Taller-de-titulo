@@ -23,7 +23,18 @@ class FakePeer {
   ontrack: ((event: unknown) => void) | null = null
   localDescription: { sdp: string } | null = null
   channels: Array<{ label: string; channel: FakeChannel }> = []
-  addTrack = vi.fn()
+  senders: Array<{ track: unknown; replaceTrack: ReturnType<typeof vi.fn> }> = []
+  addTrack = vi.fn((track: unknown) => {
+    const sender = {
+      track,
+      replaceTrack: vi.fn(async (next: unknown) => {
+        sender.track = next
+      }),
+    }
+    this.senders.push(sender)
+    return sender
+  })
+  getSenders = () => this.senders
   close = vi.fn()
   setRemoteDescription = vi.fn(async () => undefined)
   createOffer = vi.fn(async () => ({ type: 'offer', sdp: 'v=0 m=audio' }))
@@ -84,6 +95,28 @@ async function connect(callbacks: LiveVoiceCallbacks = {}, negotiate = vi.fn(asy
 }
 
 describe('liveVoiceTransport', () => {
+  it('muteOutgoing deja de enviarle el micrófono a Sofía con replaceTrack(null), sin detener ni deshabilitar la pista', async () => {
+    const { promise, peer, channel, mic } = await connect()
+    channel.emit({ type: 'session.started' })
+    const connection = await promise
+    const enabledTrack = mic.track as { stop: ReturnType<typeof vi.fn>; enabled?: boolean }
+
+    connection.muteOutgoing?.()
+    await Promise.resolve()
+
+    expect(peer.senders[0].replaceTrack).toHaveBeenCalledWith(null)
+    expect(peer.senders[0].track).toBeNull()
+    expect(mic.track.stop).not.toHaveBeenCalled()
+    expect(enabledTrack.enabled).toBeUndefined()
+    // Idempotente: un emisor ya vacío no se vuelve a tocar.
+    connection.muteOutgoing?.()
+    expect(peer.senders[0].replaceTrack).toHaveBeenCalledTimes(1)
+    // Tras cerrar, no hace nada.
+    connection.close({ keepMicrophone: true })
+    connection.muteOutgoing?.()
+    expect(peer.senders[0].replaceTrack).toHaveBeenCalledTimes(1)
+  })
+
   it('crea el data channel oai-events antes del offer, agrega el micrófono y envía el offer al backend', async () => {
     const { promise, peer, channel, mic, negotiate } = await connect()
     expect(peer.channels[0].label).toBe(LIVE_VOICE_EVENTS_CHANNEL)

@@ -7,8 +7,10 @@ export const ALLOW_VISITOR_SESSIONS_KEY = 'concierge:allow-visitor-sessions';
  * Lista blanca EXPLÍCITA de rutas HTTP que aceptan la sesión de un visitante
  * (kiosco virtual: el celular personal de quien escanea el QR impreso).
  * Hoy: `POST /concierge/qr/redeem`, `POST /concierge/voice/sessions`,
- * `POST /concierge/voice/sessions/:sessionId/end` y
- * `POST /concierge/session/:sessionId/status`.
+ * `POST /concierge/voice/sessions/:sessionId/end`,
+ * `POST /concierge/session/:sessionId/status` y, de la llamada directa con el
+ * residente, `POST /concierge/session/:sessionId/direct-call/{end,whip,whep}`
+ * (tomar la llamada es solo del residente).
  *
  * Denegar por defecto: la sesión de visitante la obtiene cualquiera que vea el
  * afiche, así que `VisitorSessionGuard` responde 403 en toda ruta que no lleve

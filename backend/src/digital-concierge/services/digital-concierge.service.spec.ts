@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
@@ -19,6 +20,10 @@ import {
   RESIDENT_REQUESTS_EXHAUSTED_MESSAGE,
   INSIST_NEEDS_MESSAGE,
   INSIST_SENT_MESSAGE,
+  TALK_INTERCOM_CALL_TITLE,
+  TALK_REQUEST_MARKED_MESSAGE,
+  TALK_REQUEST_NOTIFIED_MESSAGE,
+  TALK_REQUEST_NOT_WAITING_MESSAGE,
   INSIST_INTERCOM_CALL_TITLE,
   VIRTUAL_HOUSE_BLOCKED_TOOL_MESSAGE,
   VIRTUAL_INTERCOM_CALL_DISCLAIMER,
@@ -40,6 +45,7 @@ import { UsersService } from '../../users/users.service';
 import { FamiliesService } from '../../families/families.service';
 import { VisitsService } from '../../visits/visits.service';
 import { ResidentDecisionBus } from './resident-decision.bus';
+import { DIRECT_CALL_ERROR_CODES } from '../direct-call/direct-call.dto';
 import { VIRTUAL_CALL_MAX_PER_HOUSE } from '../virtual-access/virtual-call-limits';
 import { ConciergeEventRouter } from '../virtual-access/concierge-event-router';
 import type { VisitorGateway } from '../virtual-access/visitor.gateway';
@@ -640,6 +646,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
   let service: DigitalConciergeService;
   let sessionRepository: {
     save: jest.Mock;
+    find: jest.Mock;
     findOne: jest.Mock;
     update: jest.Mock;
   };
@@ -782,6 +789,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
   beforeEach(() => {
     sessionRepository = {
       save: jest.fn((session: ConciergeSession) => Promise.resolve(session)),
+      find: jest.fn().mockResolvedValue([]),
       findOne: jest.fn(),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
@@ -2626,8 +2634,13 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
           'serverNow',
           'attempt',
           'visitorMessage',
+          'canTalk',
+          'visitorWantsToTalk',
         ].sort(),
       );
+      // Sin sonda de llamada directa (ni llamada de voz viva): no se puede hablar.
+      expect(detail.canTalk).toBe(false);
+      expect(detail.visitorWantsToTalk).toBe(false);
       // Solicitud original: sin mensaje de la visita (el motivo no se expone).
       expect(detail.attempt).toBe(1);
       expect(detail.visitorMessage).toBeNull();
@@ -4313,6 +4326,346 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
         expect(visitorResponseCalls()).toHaveLength(1);
         expect(visitorGateway.sendVisitorResponse).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('llamada directa: autorización, detalle y "la visita pide hablar"', () => {
+    const recent = () =>
+      makeVisit({ createdAt: new Date(Date.now() - 60_000) });
+    const waiting = (overrides: Partial<ConciergeSession> = {}) =>
+      makeSession({ createdVisit: recent(), ...overrides });
+
+    it('authorizeDirectCall: residente notificado y activo -> contexto para tomarla', async () => {
+      useSession(waiting());
+      const result = await service.authorizeDirectCall(SESSION_ID, RESIDENT);
+      expect(result).toMatchObject({
+        conciergeSessionId: SESSION_ID,
+        sessionRowId: 'session-row-1',
+        organizationId: ORG,
+        notifiedResidentIds: ['resident-1'],
+        alreadyStarted: false,
+      });
+      expect(result.requestExpiresAt.getTime()).toBeGreaterThan(Date.now());
+    });
+
+    it('authorizeDirectCall: quien gestiona la conserjería del condominio también puede', async () => {
+      useSession(waiting());
+      await expect(
+        service.authorizeDirectCall(
+          SESSION_ID,
+          human('conserje-1', { scopes: ['digital-concierge.manage'] }),
+        ),
+      ).resolves.toMatchObject({ conciergeSessionId: SESSION_ID });
+    });
+
+    it.each([
+      ['un vecino no notificado', () => human('neighbor-1')],
+      [
+        'un gestor de OTRO condominio',
+        () =>
+          human('conserje-2', {
+            scopes: ['digital-concierge.manage'],
+            tenantId: 'condo-B',
+          }),
+      ],
+    ])('authorizeDirectCall: %s -> 403', async (_label, actor) => {
+      useSession(waiting());
+      await expect(
+        service.authorizeDirectCall(SESSION_ID, actor()),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('authorizeDirectCall: residente notificado que ya no es miembro activo -> 403', async () => {
+      usersService.isActiveMemberOfOrganization.mockResolvedValue(false);
+      useSession(waiting());
+      await expect(
+        service.authorizeDirectCall(SESSION_ID, RESIDENT),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it.each([
+      [
+        'solicitud ya resuelta',
+        () =>
+          waiting({
+            createdVisit: makeVisit({
+              status: VisitStatus.PENDING,
+              createdAt: new Date(),
+            }),
+          }),
+      ],
+      ['sesión cerrada', () => waiting({ status: SessionStatus.COMPLETED })],
+      [
+        'solicitud vencida',
+        () =>
+          waiting({
+            createdVisit: makeVisit({
+              createdAt: new Date(Date.now() - 24 * 3_600_000),
+            }),
+          }),
+      ],
+      [
+        'respuesta ya registrada',
+        () => waiting({ residentResponse: 'denied' }),
+      ],
+      ['sin solicitud', () => waiting({ createdVisit: null })],
+    ])('authorizeDirectCall: %s -> 409', async (_label, session) => {
+      useSession(session());
+      await expect(
+        service.authorizeDirectCall(SESSION_ID, RESIDENT),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('authorizeDirectCall: informa si la sesión ya tuvo una llamada directa', async () => {
+      useSession(waiting({ directCallStartedAt: new Date() }));
+      await expect(
+        service.authorizeDirectCall(SESSION_ID, RESIDENT),
+      ).resolves.toMatchObject({ alreadyStarted: true });
+    });
+
+    it('authorizeDirectCall: el 409 lleva code request_not_waiting y se informa quién tomó la anterior', async () => {
+      useSession(waiting({ status: SessionStatus.COMPLETED }));
+      const error = await service
+        .authorizeDirectCall(SESSION_ID, RESIDENT)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(ConflictException);
+      expect((error as ConflictException).getResponse()).toMatchObject({
+        statusCode: 409,
+        code: DIRECT_CALL_ERROR_CODES.REQUEST_NOT_WAITING,
+      });
+      useSession(
+        waiting({
+          directCallStartedAt: new Date(),
+          directCallAnsweredByUserId: 'resident-1',
+        }),
+      );
+      await expect(
+        service.authorizeDirectCall(SESSION_ID, RESIDENT),
+      ).resolves.toMatchObject({ answeredByUserId: 'resident-1' });
+    });
+
+    it('isRequestStillWaiting: relee la BD (revisión F)', async () => {
+      useSession(waiting());
+      await expect(service.isRequestStillWaiting(SESSION_ID)).resolves.toBe(
+        true,
+      );
+      useSession(
+        waiting({
+          createdVisit: makeVisit({
+            status: VisitStatus.ACTIVE,
+            respondedAt: new Date(),
+            createdAt: new Date(),
+          }),
+        }),
+      );
+      await expect(service.isRequestStillWaiting(SESSION_ID)).resolves.toBe(
+        false,
+      );
+      useSession(waiting({ residentResponse: 'approved' }));
+      await expect(service.isRequestStillWaiting(SESSION_ID)).resolves.toBe(
+        false,
+      );
+      useSession(waiting({ status: SessionStatus.TIMEOUT }));
+      await expect(service.isRequestStillWaiting(SESSION_ID)).resolves.toBe(
+        false,
+      );
+    });
+
+    it('cancelOrphanedDirectCallSessions: cierra como CANCELLED las traspasadas que quedaron vivas por un reinicio', async () => {
+      sessionRepository.find.mockResolvedValue([
+        { id: 'session-row-1', sessionId: SESSION_ID },
+      ]);
+      useSession(waiting({ directCallStartedAt: new Date() }));
+
+      await expect(service.cancelOrphanedDirectCallSessions()).resolves.toBe(1);
+
+      const [[query]] = sessionRepository.find.mock.calls as Array<
+        [{ where: Record<string, unknown> }]
+      >;
+      expect(query.where).toMatchObject({ status: SessionStatus.ACTIVE });
+      expect(query.where).toHaveProperty('directCallStartedAt');
+      expect(query.where).toHaveProperty('directCallEndedAt');
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        {
+          id: 'session-row-1',
+          directCallEndedAt: expect.anything() as unknown,
+        },
+        { directCallEndedAt: expect.any(Date) as Date },
+      );
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1', status: SessionStatus.ACTIVE },
+        { status: SessionStatus.CANCELLED, endTime: expect.any(Date) as Date },
+      );
+      // La solicitud que esperaba expira por el camino de siempre.
+      expect(visitsService.expireRequest).toHaveBeenCalled();
+    });
+
+    it('cancelOrphanedDirectCallSessions: un fallo en una no corta las demás', async () => {
+      jest.spyOn(Logger.prototype, 'error').mockImplementation();
+      sessionRepository.find.mockResolvedValue([
+        { id: 'row-a', sessionId: 'a' },
+        { id: 'session-row-1', sessionId: SESSION_ID },
+      ]);
+      sessionRepository.findOne.mockImplementation(
+        ({ where }: { where: { sessionId: string } }) =>
+          where.sessionId === 'a'
+            ? Promise.reject(new Error('db'))
+            : Promise.resolve(waiting({ directCallStartedAt: new Date() })),
+      );
+      await expect(service.cancelOrphanedDirectCallSessions()).resolves.toBe(1);
+    });
+
+    it('authorizeDirectCallParticipant: el dispositivo dueño sí; otro hub o un visitante ajeno no', async () => {
+      useSession(waiting());
+      await expect(
+        service.authorizeDirectCallParticipant(SESSION_ID, {
+          kind: 'device',
+          hubId: 'hub-1',
+          organizationId: ORG,
+        }),
+      ).resolves.toMatchObject({ sessionId: SESSION_ID });
+      await expect(
+        service.authorizeDirectCallParticipant(SESSION_ID, {
+          kind: 'device',
+          hubId: 'hub-2',
+          organizationId: ORG,
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+
+      useSession(waiting({ source: 'virtual-kiosk', visitorId: 'visitor-1' }));
+      await expect(
+        service.authorizeDirectCallParticipant(SESSION_ID, {
+          kind: 'device',
+          hubId: 'hub-1',
+          organizationId: ORG,
+          visitorId: 'visitor-2',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(
+        service.authorizeDirectCallParticipant(SESSION_ID, {
+          kind: 'device',
+          hubId: 'hub-1',
+          organizationId: ORG,
+          visitorId: 'visitor-1',
+        }),
+      ).resolves.toMatchObject({ sessionId: SESSION_ID });
+    });
+
+    it('authorizeDirectCallParticipant: un humano no notificado -> 403', async () => {
+      useSession(waiting());
+      await expect(
+        service.authorizeDirectCallParticipant(SESSION_ID, human('neighbor-1')),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('getRequestDetail: canTalk sale de la sonda (y solo con la solicitud esperando); visitorWantsToTalk de la sesión', async () => {
+      useSession(waiting({ visitorWantsToTalk: true }));
+      const probe = jest.fn().mockReturnValue(true);
+      const detail = await service.getRequestDetail(
+        SESSION_ID,
+        RESIDENT,
+        probe,
+      );
+      expect(detail.canTalk).toBe(true);
+      expect(detail.visitorWantsToTalk).toBe(true);
+      expect(probe).toHaveBeenCalledWith(SESSION_ID, false);
+
+      useSession(
+        waiting({
+          createdVisit: makeVisit({
+            status: VisitStatus.DENIED,
+            createdAt: new Date(),
+          }),
+        }),
+      );
+      const denied = await service.getRequestDetail(
+        SESSION_ID,
+        RESIDENT,
+        probe,
+      );
+      expect(denied.canTalk).toBe(false);
+    });
+
+    it('requestDirectTalk con cupo: marca la solicitud y avisa "La visita pide hablar contigo" usando la solicitud extra', async () => {
+      const session = waiting({ residentRequestCount: 1 });
+      const result = await service.requestDirectTalk(session);
+
+      expect(result).toEqual({
+        marcado: true,
+        avisado: true,
+        mensaje: TALK_REQUEST_NOTIFIED_MESSAGE,
+      });
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1' },
+        { visitorWantsToTalk: true },
+      );
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1', residentRequestCount: 1 },
+        { residentRequestCount: 2 },
+      );
+      const [notice] = notificationsService.notify.mock.calls[0] as [
+        {
+          title: string;
+          data: Record<string, unknown>;
+          dedupe: { key: string };
+          pushCopy: { title: string };
+        },
+      ];
+      expect(notice.title).toBe(TALK_INTERCOM_CALL_TITLE);
+      expect(notice.pushCopy.title).toBe('La visita pide hablar contigo');
+      expect(notice.data.visitorWantsToTalk).toBe(true);
+      expect(notice.dedupe.key).toBe(`intercom-call:${VISIT_ID}:talk`);
+    });
+
+    it('requestDirectTalk sin cupo: solo marca, sin aviso ni reserva', async () => {
+      const session = waiting({ residentRequestCount: 2 });
+      const result = await service.requestDirectTalk(session);
+      expect(result).toEqual({
+        marcado: true,
+        avisado: false,
+        mensaje: TALK_REQUEST_MARKED_MESSAGE,
+      });
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+      expect(sessionRepository.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('requestDirectTalk con el tope de envíos de la solicitud alcanzado: solo marca', async () => {
+      notificationsService.countSendsByRef.mockResolvedValue(
+        MAX_INTERCOM_RESENDS + 1,
+      );
+      const result = await service.requestDirectTalk(
+        waiting({ residentRequestCount: 1 }),
+      );
+      expect(result.avisado).toBe(false);
+      expect(notificationsService.notify).not.toHaveBeenCalled();
+    });
+
+    it('requestDirectTalk deduplicado (aviso no creado): devuelve la solicitud al cupo', async () => {
+      notificationsService.notify.mockResolvedValue([]);
+      const result = await service.requestDirectTalk(
+        waiting({ residentRequestCount: 1 }),
+      );
+      expect(result.avisado).toBe(false);
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1', residentRequestCount: 2 },
+        { residentRequestCount: 1 },
+      );
+    });
+
+    it('requestDirectTalk sin solicitud esperando: no marca nada', async () => {
+      const result = await service.requestDirectTalk(
+        waiting({
+          createdVisit: makeVisit({
+            status: VisitStatus.DENIED,
+          }),
+        }),
+      );
+      expect(result).toEqual({
+        marcado: false,
+        avisado: false,
+        mensaje: TALK_REQUEST_NOT_WAITING_MESSAGE,
+      });
+      expect(sessionRepository.update).not.toHaveBeenCalled();
     });
   });
 });

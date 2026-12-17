@@ -50,7 +50,9 @@ export type ClosingCause =
   | 'silence'
   | 'weak_silence'
   | 'post_outcome_max'
-  | 'tool';
+  | 'tool'
+  /** A resident took a direct call: Sofía says one phrase and hands over. */
+  | 'direct_call';
 
 /**
  * Causa final del cierre de una llamada (log de observabilidad, sin
@@ -144,6 +146,7 @@ function closingReasonOf(cause: ClosingCause): LiveVoiceClosingReason {
     case 'post_outcome_max':
       return 'max';
     case 'tool':
+    case 'direct_call':
       return 'tool';
   }
 }
@@ -368,6 +371,38 @@ export class LiveCallClosing {
       return;
     }
     this.beginWrap('tool');
+  }
+
+  /**
+   * A resident took a direct call (the sideband already asked Sofía for ONE
+   * handover phrase): from any phase, close as soon as she finishes saying it
+   * (same speech estimation and grace as a farewell, hard cap `WRAP_MAX_MS`).
+   * Not cancellable (the visitor talking does not stop it) and no `closing`
+   * event: the client gets the `direct_call` events instead.
+   */
+  onDirectCallHandoff(): void {
+    if (this.phase === 'done') {
+      return;
+    }
+    for (const key of [
+      'silenceTimer',
+      'maxTimer',
+      'announceTimer',
+      'graceTimer',
+      'backupTimer',
+    ] as const) {
+      this.clear(key);
+    }
+    // The handover phrase supersedes any pending farewell request.
+    this.farewellRequested = false;
+    this.pendingFarewell = false;
+    this.weakArmed = false;
+    this.phase = 'wrapping';
+    this.cause = 'direct_call';
+    this.cancellable = false;
+    // Waits for the phrase (or the end of what she is saying, then the phrase).
+    this.wrapStage = 'await-speech';
+    this.restart('backupTimer', () => this.finish(), WRAP_MAX_MS);
   }
 
   /** Limpia todos los temporizadores (fin de la llamada por cualquier vía). */

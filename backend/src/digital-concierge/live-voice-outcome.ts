@@ -197,3 +197,23 @@ export function buildDelegateOutcomeNote(
     'No cierres la llamada por iniciativa propia: responde dudas breves del trámite y llama finalizar_llamada solo cuando el visitante se despida o diga que no necesita nada más.'
   );
 }
+
+/** What Sofía says when a resident takes a direct call (one phrase, nothing more). */
+export const DIRECT_CALL_HANDOFF_PHRASE =
+  'Te comunico con el residente, un momento.';
+
+/**
+ * System update (with the call's secret mark, `session.commentary.append`)
+ * telling the voice that a resident takes the call: Sofía says ONLY the
+ * handover phrase. Without personal data.
+ */
+export function buildDirectCallHandoffContext(nonce: string): string {
+  return (
+    `${systemPrefix(nonce)} El residente quiere hablar directamente con el visitante y la llamada se le va a transferir. ` +
+    `Di solo esta frase, tal cual y sin agregar nada: "${DIRECT_CALL_HANDOFF_PHRASE}" ` +
+    'No digas nada más después ni respondas otras preguntas: la conversación sigue con el residente.'
+  );
+}
+
+/** Behavior guidance that goes with the update (`session.instructions.append`). */
+export const DIRECT_CALL_HANDOFF_INSTRUCTION = `Un residente va a hablar directamente con el visitante. Di ahora UNA sola frase: "${DIRECT_CALL_HANDOFF_PHRASE}" y luego quédate en silencio.`;

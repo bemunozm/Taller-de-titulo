@@ -29,10 +29,14 @@ import { useKioskPwa } from '@/hooks/kiosk/useKioskPwa';
 import { useWakeLock } from '@/hooks/kiosk/useWakeLock';
 import {
   buildResidentOutcomeMessages,
+  interpretKioskSessionStatus,
   interpretResidentResponsePayload,
   readResidentResponseAccess,
   type KioskWaitOutcome,
 } from '@/helpers/kioskResidentResponse';
+import type { DirectCallVisitorEvent } from '@/helpers/directCall';
+import { VisitorDirectCall, type VisitorDirectCallState } from '@/services/visitorDirectCall';
+import { KioskDirectCallStatus } from '@/components/concierge/KioskDirectCallStatus';
 import { RATE_LIMIT_MESSAGE, getUserFacingErrorMessage } from '@/helpers/httpErrors';
 import { describeNotifiedResidents, maskHubId } from '@/helpers/kiosk';
 import {
@@ -71,6 +75,10 @@ import { Button } from '@/components/ui/Button';
 
 /** Gesto de operador sobre el identificador del dispositivo para desemparejar. */
 const UNPAIR_LONG_PRESS_MS = 3_000;
+/** Tras la llamada directa sin decisión, `/status` se consulta con esta cadencia (el socket es lo principal). */
+export const KIOSK_DIRECT_CALL_STATUS_POLL_MS = 3_000;
+/** `call_ended handoff` sin su `direct_call ringing`: pasado esto se cierra como una llamada terminada. */
+export const KIOSK_HANDOFF_WITHOUT_RINGING_MS = 5_000;
 
 const VOICE_BUSY_MESSAGE = 'Este kiosko ya tiene una llamada en curso. Espera un momento e intenta de nuevo.';
 const VOICE_TRANSPORT_ERROR_MESSAGE = 'Hubo un problema con la conexión de voz.';
@@ -165,6 +173,8 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   // Aviso a pantalla completa (hoy solo el corte de conexión); vuelve solo al inicio.
   const [notice, setNotice] = useState<'connection-lost' | null>(null);
   const [isScreensaverOn, setIsScreensaverOn] = useState(false);
+  // Llamada directa con el residente (Sofía ya no está en la llamada).
+  const [directCall, setDirectCall] = useState<VisitorDirectCallState | null>(null);
   const { status: connectivityStatus } = useKioskConnectivity();
   // Inicio: sin llamada ni casa marcada (teclado o lector de QR).
   const isIdleAtDialPad = !isConnected && !targetHouse;
@@ -200,6 +210,14 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
   const connectingRef = useRef(false);
   // `call_ended` que llegó por el socket antes de conocer el sessionId (la respuesta del POST).
   const earlyCallEndedRef = useRef<Map<string, VoiceCallEndReason>>(new Map());
+  // Micrófono de la llamada: tras el traspaso lo publica la llamada directa y este componente lo detiene al final.
+  const microphoneRef = useRef<MediaStream | null>(null);
+  const directCallRef = useRef<VisitorDirectCall | null>(null);
+  // Sofía ya no está (`call_ended handoff`): su fin no es el de la sesión.
+  const handedOffRef = useRef(false);
+  const handoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // `/status` de respaldo mientras se espera la decisión tras la llamada directa.
+  const directStatusPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   /**
    * Cierra la sesión de voz en el backend, una sola vez (idempotente allá).
@@ -217,6 +235,11 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     clearTimer(transportErrorTimerRef);
     clearTimer(maxCallTimerRef);
     clearTimer(sessionClosedTimerRef);
+    clearTimer(handoffTimerRef);
+    if (directStatusPollRef.current !== null) {
+      clearInterval(directStatusPollRef.current);
+      directStatusPollRef.current = null;
+    }
   }, []);
 
   /** Cierra la conexión WebRTC local (canal, peer, micrófono y audio). */
@@ -235,6 +258,16 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     } catch {
       // La voz ya estaba cerrada.
     }
+    // La llamada directa y el micrófono que quedó tras el traspaso se liberan con todo lo demás.
+    const direct = directCallRef.current;
+    directCallRef.current = null;
+    direct?.dispose();
+    if (handedOffRef.current) {
+      microphoneRef.current?.getTracks().forEach((track) => track.stop());
+    }
+    microphoneRef.current = null;
+    handedOffRef.current = false;
+    setDirectCall(null);
   }, []);
 
   /** Vuelve al inicio sin tocar la llamada: borra lo que escribió el visitante y los avisos. */
@@ -313,8 +346,16 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     },
   });
 
-  /** Cuelga la llamada ("Terminar llamada", ya confirmada): cierra la voz y la sesión del backend. */
+  /**
+   * Cuelga la llamada ("Terminar llamada", ya confirmada): cierra la voz y la sesión del backend. Hablando con el
+   * residente, cuelga SOLO esa conversación: la solicitud sigue esperando su decisión.
+   */
   const disconnectSession = useCallback(async () => {
+    const direct = directCallRef.current;
+    if (direct?.isLive()) {
+      direct.hangUp();
+      return;
+    }
     connectAttemptRef.current += 1;
     clearCallTimers();
     closeVoice();
@@ -441,6 +482,11 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     const messages = buildResidentOutcomeMessages(outcome, access);
     setCollectedData((prev) => ({ ...prev, residentResponse: messages.panelResponse }));
     addSystemNotice(messages.transcript);
+    // Tras el traspaso nadie más cierra la llamada: con la conversación terminada, este es el final.
+    const direct = directCallRef.current;
+    if (handedOffRef.current && (direct === null || !direct.isLive())) {
+      finishAfterDirectCall();
+    }
   };
 
   /**
@@ -501,6 +547,10 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
         }
         break;
       case 'closing':
+        // Con la llamada directa no hay cierre ordenado de Sofía: el aviso no aparece.
+        if (handedOffRef.current || directCallRef.current !== null) {
+          break;
+        }
         // Cierre ordenado: aviso en pantalla y corte asistido por el audio real (si se puede medir).
         callActivity.reset();
         setIsClosingSoon(true);
@@ -511,17 +561,185 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
         closingAssistRef.current?.cancelClosing();
         break;
       case 'call_ended':
+        if (event.reason === 'handoff') {
+          handOffToResident();
+          break;
+        }
+        // Tras el traspaso la llamada de Sofía ya no existe: su fin no es el de la sesión.
+        if (handedOffRef.current || directCallRef.current !== null) {
+          break;
+        }
         handleCallEnded(event.reason);
         break;
+      case 'direct_call':
+        if (event.phase === 'ringing') {
+          startDirectCall(event);
+        } else {
+          directCallRef.current?.handle(event);
+        }
+        break;
     }
+  };
+
+  // ------------------------------------------------------- llamada directa (§17)
+
+  /** Detiene el micrófono que quedó tras el traspaso (idempotente). */
+  const stopDirectCallMicrophone = () => {
+    const microphone = microphoneRef.current;
+    microphoneRef.current = null;
+    microphone?.getTracks().forEach((track) => track.stop());
+  };
+
+  /**
+   * Terminó SOLO la voz de Sofía: se cierra su par de OpenAI. El micrófono queda para el residente solo si la llamada
+   * directa sigue viva (o aún no llega su `ringing`); si ya terminó, se detiene ahora (revisión G).
+   */
+  const handOffToResident = () => {
+    if (!isConnected || handedOffRef.current) {
+      return;
+    }
+    handedOffRef.current = true;
+    const keepMicrophone = directCallRef.current === null || directCallRef.current.isLive();
+    clearTimer(sessionClosedTimerRef);
+    clearTimer(transportErrorTimerRef);
+    // Su tope era el de la llamada con Sofía; la llamada directa trae el suyo.
+    clearTimer(maxCallTimerRef);
+    closingAssistRef.current?.stop();
+    closingAssistRef.current = null;
+    setIsClosingSoon(false);
+    const voice = voiceRef.current;
+    voiceRef.current = null;
+    try {
+      voice?.close(keepMicrophone ? { keepMicrophone: true } : undefined);
+    } catch {
+      // Ya estaba cerrada.
+    }
+    if (!keepMicrophone) {
+      stopDirectCallMicrophone();
+    }
+    setConversationState('idle');
+    setError(null);
+    callActivity.reset();
+    if (directCallRef.current === null) {
+      // El `ringing` va antes que el traspaso; si no llegó, se espera un momento y se cierra.
+      handoffTimerRef.current = setTimeout(() => {
+        handoffTimerRef.current = null;
+        if (directCallRef.current === null) {
+          handleCallEnded('closed');
+        }
+      }, KIOSK_HANDOFF_WITHOUT_RINGING_MS);
+    }
+  };
+
+  const startDirectCall = (event: Extract<DirectCallVisitorEvent, { phase: 'ringing' }>) => {
+    const currentSessionId = sessionIdRef.current;
+    const microphone = microphoneRef.current;
+    if (directCallRef.current !== null || currentSessionId === null || microphone === null) {
+      return;
+    }
+    clearTimer(maxCallTimerRef);
+    clearTimer(handoffTimerRef);
+    closingAssistRef.current?.stop();
+    closingAssistRef.current = null;
+    setIsClosingSoon(false);
+    // Revisión H: Sofía ya no debe oír a la visita tras su frase de traspaso (misma pista que irá por WHIP).
+    voiceRef.current?.muteOutgoing?.();
+    // El residente suena en su propio elemento: Sofía puede estar terminando su frase.
+    const audio = new Audio();
+    audio.autoplay = true;
+    const direct = new VisitorDirectCall(event, {
+      api: {
+        signal: (kind, callId, offer) => ConciergeAPI.kioskSignalDirectCall(currentSessionId, kind, callId, offer),
+        end: async () => {
+          await ConciergeAPI.kioskEndDirectCall(currentSessionId);
+        },
+      },
+      microphone,
+      audio,
+      onChange: (state) => directChangeHandlerRef.current(direct, state),
+    });
+    directCallRef.current = direct;
+    setDirectCall(direct.getState());
+    addSystemNotice('El residente tomó la llamada.');
+    callActivity.reset();
+    direct.start();
+  };
+
+  const handleDirectCallChange = (direct: VisitorDirectCall, state: VisitorDirectCallState) => {
+    if (directCallRef.current !== direct || !mountedRef.current) {
+      return;
+    }
+    setDirectCall(state);
+    callActivity.reset();
+    if (state.phase !== 'ended') {
+      return;
+    }
+    // La conversación terminó: el micrófono ya no hace falta, tampoco durante la espera de la decisión. Antes del
+    // traspaso sigue siendo de la voz de Sofía (se detiene en `handOffToResident`).
+    if (handedOffRef.current) {
+      stopDirectCallMicrophone();
+    }
+    if (residentOutcomeShownRef.current) {
+      finishAfterDirectCall();
+      return;
+    }
+    if (state.requestPending) {
+      addSystemNotice('Terminó la conversación con el residente.');
+      awaitingResidentRef.current = true;
+      setCollectedData((prev) => ({ ...prev, residentResponse: 'pending' }));
+      startDirectStatusPoll();
+      return;
+    }
+    if (state.cause === 'decided') {
+      // La decisión llega por `visitor:response`; `/status` de respaldo.
+      startDirectStatusPoll();
+      return;
+    }
+    handleCallEnded('closed');
+  };
+
+  /** La decisión ya se mostró y la conversación terminó: fin de la llamada (nadie más la cierra). */
+  const finishAfterDirectCall = () => {
+    handleCallEnded('finalized');
+  };
+
+  const startDirectStatusPoll = () => {
+    if (directStatusPollRef.current !== null) {
+      return;
+    }
+    directStatusPollRef.current = setInterval(() => {
+      const currentSessionId = sessionIdRef.current;
+      if (currentSessionId === null) {
+        return;
+      }
+      ConciergeAPI.getKioskSessionStatus(currentSessionId).then(
+        (status) => {
+          if (sessionIdRef.current !== currentSessionId) {
+            return;
+          }
+          const reading = interpretKioskSessionStatus(status);
+          if (reading.kind === 'resolved') {
+            residentOutcomeHandlerRef.current(reading.outcome, readResidentResponseAccess(status));
+          } else if (reading.kind === 'closed') {
+            handleCallEnded('closed');
+          } else {
+            // El backend acota la espera (vence la solicitud): mientras tanto el vigía no corta.
+            callActivity.reset();
+          }
+        },
+        () => undefined,
+      );
+    }, KIOSK_DIRECT_CALL_STATUS_POLL_MS);
   };
 
   // Los listeners del socket se registran una vez y leen siempre la versión vigente.
   const voiceEventHandlerRef = useRef(handleVoiceEvent);
   const residentOutcomeHandlerRef = useRef(showResidentOutcome);
+  const directChangeHandlerRef = useRef(handleDirectCallChange);
   useEffect(() => {
     voiceEventHandlerRef.current = handleVoiceEvent;
     residentOutcomeHandlerRef.current = showResidentOutcome;
+    directChangeHandlerRef.current = handleDirectCallChange;
   });
 
   // Eventos de la llamada ejecutados por el backend (`concierge:voice_event`).
@@ -598,6 +816,9 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
         return;
       }
 
+      microphoneRef.current = microphone;
+      handedOffRef.current = false;
+
       // 1. Casa marcada
       setConsentHouse(null);
       setTargetHouse(houseNumber);
@@ -660,7 +881,7 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
             setSpeechTurns((prev) => appendTranscriptDelta(prev, speaker, delta, Date.now(), timing));
           },
           onConnectionStateChange: (state) => {
-            if (!isCurrentAttempt() || voiceRef.current === null) {
+            if (!isCurrentAttempt() || voiceRef.current === null || directCallRef.current !== null) {
               return;
             }
             if (state === 'failed' || state === 'closed') {
@@ -674,7 +895,7 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
           },
           onError: () => {
             // El mensaje/código del servidor (OpenAI) no se muestra en la pantalla pública.
-            if (!isCurrentAttempt()) {
+            if (!isCurrentAttempt() || directCallRef.current !== null || handedOffRef.current) {
               return;
             }
             setError(VOICE_TRANSPORT_ERROR_MESSAGE);
@@ -682,12 +903,21 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
             armTransportErrorCut();
           },
           onSessionClosed: () => {
-            if (!isCurrentAttempt() || voiceRef.current === null || sessionClosedTimerRef.current !== null) {
+            if (
+              !isCurrentAttempt() ||
+              voiceRef.current === null ||
+              directCallRef.current !== null ||
+              sessionClosedTimerRef.current !== null
+            ) {
               return;
             }
             // El `call_ended` del socket trae el motivo real; si no llega, se cierra igual.
             sessionClosedTimerRef.current = setTimeout(() => {
               sessionClosedTimerRef.current = null;
+              // Traspaso al residente: Sofía cerró su sesión, la llamada sigue.
+              if (handedOffRef.current || directCallRef.current !== null) {
+                return;
+              }
               handleCallEnded('closed');
             }, KIOSK_SESSION_CLOSED_GRACE_MS);
           },
@@ -1029,13 +1259,22 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
                 aria-label="Estado de la llamada"
                 className="shrink-0 rounded-2xl border border-zinc-200 bg-white p-3 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
               >
+                {directCall !== null && !callEnded ? (
+                  <KioskDirectCallStatus
+                    direct={directCall}
+                    decided={collectedData.residentResponse !== undefined && collectedData.residentResponse !== 'pending'}
+                    onHangUp={() => directCallRef.current?.hangUp()}
+                    onResumePlayback={() => directCallRef.current?.resumePlayback()}
+                  />
+                ) : (
                 <ConversationStatus
                   state={conversationState}
                   isConnected={isConnected}
                   awaitingResident={isAwaitingResident}
                   ended={callEnded}
                 />
-                {isConnected && isClosingSoon && (
+                )}
+                {isConnected && isClosingSoon && directCall === null && (
                   <div role="status" className="mt-2 rounded-xl bg-zinc-100 px-3 py-2 dark:bg-zinc-800">
                     <p className="text-sm font-medium text-zinc-700 dark:text-zinc-200">La llamada terminará en unos segundos</p>
                     <div aria-hidden="true" className="mt-1.5 h-1 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
@@ -1044,7 +1283,7 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
                   </div>
                 )}
                 {/* Sin micrófono tras terminar: el visualizador solo existe con la llamada. */}
-                {!callEnded && (
+                {!callEnded && directCall === null && (
                 <div className="mt-2">
                   <AudioVisualizer
                     compact

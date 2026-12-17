@@ -44,7 +44,7 @@ vi.mock('react-toastify', () => ({ toast: { success: vi.fn(), info: vi.fn(), err
 vi.mock('@/hooks/useGateSafetyStatus', () => ({ useGateSafetyStatus: () => 'clear' }))
 vi.mock('@/components/media/AuthenticatedImage', () => ({ AuthenticatedImage: () => <img alt="Imagen del vehículo en el portón" /> }))
 vi.mock('@/services/WebSocketService', () => ({
-  webSocketService: { onStatusChange: () => () => undefined, getStatus: () => 'connected' },
+  webSocketService: { onStatusChange: () => () => undefined, getStatus: () => 'connected', onDirectCall: () => () => undefined },
 }))
 
 function ArrivalCardStub() {

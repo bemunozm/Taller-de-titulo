@@ -20,7 +20,9 @@ import { SessionStatus } from '../entities/concierge-session.entity';
 import { LiveVoiceConfig } from '../live-voice.config';
 import {
   buildDelegateOutcomeNote,
+  buildDirectCallHandoffContext,
   buildResidentOutcomeContext,
+  DIRECT_CALL_HANDOFF_INSTRUCTION,
   type ResidentOutcome,
 } from '../live-voice-outcome';
 import {
@@ -81,6 +83,7 @@ const STALL_NUDGE_TEXT =
 const FINALIZAR_LLAMADA = 'finalizar_llamada';
 const NOTIFICAR_RESIDENTE = 'notificar_residente';
 const REENVIAR_NOTIFICACION = 'reenviar_notificacion';
+const PEDIR_HABLAR_CON_RESIDENTE = 'pedir_hablar_con_residente';
 
 /** Cuántos `event_id` recientes se recuerdan para el replay de 3 s del sideband. */
 const MAX_SEEN_EVENT_IDS = 2000;
@@ -257,6 +260,7 @@ export class LiveSidebandService implements LiveCallOwner {
       peerSeen: false,
       closing: this.createClosing(() => liveRef),
       endCause: null,
+      handedOff: false,
       closedByClient: false,
       connectTimer: null,
       watchdogTimer: null,
@@ -383,6 +387,52 @@ export class LiveSidebandService implements LiveCallOwner {
     call.reason ??= 'error';
     call.endCause ??= 'error';
     this.requestClose(call);
+  }
+
+  /**
+   * `LiveCallOwner`: a resident took a direct call (`DirectCallService`). The
+   * resident's wait is paused (no "no response" while they talk), Sofía gets
+   * ONE handover phrase through the authenticated system update
+   * (`outcomeNonce`) and the call hangs up when she finishes saying it
+   * (`LiveCallClosing.onDirectCallHandoff`, hard cap 8 s). Closing the OpenAI
+   * session ends the voice cost; the `ConciergeSession` and its request stay
+   * open (see `finishSession`).
+   */
+  handOffToDirectCall(call: LiveCall): boolean {
+    if (
+      call.terminated ||
+      call.closeRequested ||
+      call.handedOff ||
+      call.closing.isWrapping()
+    ) {
+      return false;
+    }
+    call.handedOff = true;
+    for (const key of ['residentTimer', 'stallTimer'] as const) {
+      const timer = call[key];
+      if (timer) {
+        clearTimeout(timer);
+        call[key] = null;
+      }
+    }
+    call.awaitingResident = false;
+    this.send(call, {
+      type: 'session.commentary.append',
+      event_id: randomUUID(),
+      delegation_id: null,
+      content: buildDirectCallHandoffContext(call.outcomeNonce),
+    });
+    this.send(call, {
+      type: 'session.instructions.append',
+      event_id: randomUUID(),
+      delegation_id: null,
+      content: DIRECT_CALL_HANDOFF_INSTRUCTION,
+    });
+    call.closing.onDirectCallHandoff();
+    this.logger.log(
+      `Sesión ${call.conciergeSessionId.slice(0, 8)}: traspaso a llamada directa con el residente (Sofía se despide y se cierra la voz)`,
+    );
+    return true;
   }
 
   /** Cierra en OpenAI una sesión creada que nunca se enganchó (best-effort, no lanza). */
@@ -558,6 +608,7 @@ export class LiveSidebandService implements LiveCallOwner {
     return (
       !call.terminated &&
       !call.closeRequested &&
+      !call.handedOff &&
       !call.closing.isWrapping() &&
       !call.awaitingResident &&
       call.outcome === null &&
@@ -673,7 +724,7 @@ export class LiveSidebandService implements LiveCallOwner {
     // Cierre ya pedido (revocación, tope, kiosko colgó): no se ejecuta nada
     // nuevo. Se responde el `function_call_output` de error, sin
     // `response.create` (no debe provocar más habla).
-    if (call.closeRequested) {
+    if (call.closeRequested || call.handedOff) {
       this.logger.warn(
         `Sideband ${call.conciergeSessionId}: function_call ignorado, la llamada se está cerrando`,
       );
@@ -785,6 +836,12 @@ export class LiveSidebandService implements LiveCallOwner {
     if (name === NOTIFICAR_RESIDENTE) {
       return call.outcome !== null;
     }
+    if (name === PEDIR_HABLAR_CON_RESIDENTE) {
+      // Only while the request can still be decided (never after an approval).
+      return (
+        call.outcome === 'admitted' || call.outcome === 'approved-not-opened'
+      );
+    }
     if (name !== REENVIAR_NOTIFICACION) {
       return false;
     }
@@ -833,6 +890,16 @@ export class LiveSidebandService implements LiveCallOwner {
       return;
     }
     if (name === NOTIFICAR_RESIDENTE && data?.notificado === true) {
+      this.startAwaitingResident(call);
+      return;
+    }
+    if (name === PEDIR_HABLAR_CON_RESIDENTE && data?.avisado === true) {
+      // The "wants to talk" notice used the single extra request of the call
+      // (same quota as `reenviar_notificacion`); the resident's wait restarts.
+      call.resendUsed = true;
+      if (call.outcome === 'no-response') {
+        this.rearmAfterResend(call);
+      }
       this.startAwaitingResident(call);
     }
   }
@@ -908,7 +975,7 @@ export class LiveSidebandService implements LiveCallOwner {
 
   /** `LiveCallOwner`: el registro entrega la decisión del residente de esta llamada. */
   handleResidentDecision(call: LiveCall, decision: ResidentDecision): void {
-    if (call.terminated) {
+    if (call.terminated || call.handedOff) {
       return;
     }
     if (call.outcomeDelivered) {
@@ -1167,6 +1234,20 @@ export class LiveSidebandService implements LiveCallOwner {
     call: LiveCall,
     reason: LiveVoiceCallEndReason,
   ): Promise<void> {
+    if (call.handedOff) {
+      // Handed over to a direct call: the session and its request stay open
+      // (the direct call owns the end of the session). The client closes its
+      // OpenAI peer and keeps the microphone for the direct call.
+      this.emit(call, {
+        type: 'call_ended',
+        sessionId: call.conciergeSessionId,
+        reason: 'handoff',
+      });
+      this.logger.log(
+        `Voz Live terminada por traspaso a llamada directa: sesión ${call.conciergeSessionId}`,
+      );
+      return;
+    }
     try {
       await this.conciergeService.endSessionIfActive(
         call.conciergeSessionId,
@@ -1333,6 +1414,7 @@ function finalStatusFor(reason: LiveVoiceCallEndReason): SessionStatus {
       return SessionStatus.CANCELLED;
     case 'finalized':
     case 'closed':
+    case 'handoff':
       return SessionStatus.COMPLETED;
   }
 }

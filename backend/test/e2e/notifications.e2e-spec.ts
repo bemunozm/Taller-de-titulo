@@ -671,8 +671,14 @@ describe('Notificaciones (e2e)', () => {
           'serverNow',
           'attempt',
           'visitorMessage',
+          'canTalk',
+          'visitorWantsToTalk',
         ].sort(),
       );
+      // Sin llamada de voz viva (sesión del flujo legacy): no se puede hablar
+      // con la visita, y la visita no pidió hablar.
+      expect(requestBody.canTalk).toBe(false);
+      expect(requestBody.visitorWantsToTalk).toBe(false);
       expect(
         (await neighbor.http.get(conciergePath(request.sessionId, 'request')))
           .status,

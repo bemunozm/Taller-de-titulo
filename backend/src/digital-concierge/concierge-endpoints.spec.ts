@@ -56,6 +56,7 @@ import { ConciergeDeviceController } from './concierge-device.controller';
 import { ConciergeResponseController } from './concierge-response.controller';
 import { DigitalConciergeController } from './digital-concierge.controller';
 import { LiveSidebandService } from './services/live-sideband.service';
+import { DirectCallService } from './direct-call/direct-call.service';
 import {
   ConciergeSession,
   SessionStatus,
@@ -398,6 +399,15 @@ describe('Endpoints del conserje digital (Fase 4 · P4)', () => {
         AuthorizedContextFactory,
         { provide: DigitalConciergeService, useValue: conciergeService },
         { provide: LiveSidebandService, useValue: sideband },
+        {
+          // Direct call: not exercised here (no voice call is live).
+          provide: DirectCallService,
+          useValue: {
+            canTalk: () => false,
+            hasDirectCall: () => false,
+            abandon: jest.fn(),
+          },
+        },
         { provide: ToolDispatcherService, useValue: toolDispatcher },
         { provide: ToolRegistryService, useValue: toolRegistry },
         {

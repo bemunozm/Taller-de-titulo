@@ -7,6 +7,7 @@ import {
 } from 'class-validator';
 import { IsHouseNumber } from '../../common/validation/house-number';
 import { SdpOfferConstraint } from './sdp-offer.constraint';
+import type { DirectCallVisitorEvent } from '../direct-call/direct-call.types';
 
 /**
  * Contrato del kiosko con la voz Live (OpenAI gpt-live-1), ver
@@ -93,12 +94,18 @@ export interface LiveVoiceErrorResponseDto {
 /** Nombre del evento de socket (canal del kiosko, solo al kiosko dueño de la llamada). */
 export const LIVE_VOICE_EVENT = 'concierge:voice_event';
 
-/** Por qué terminó la llamada. */
+/**
+ * Por qué terminó la llamada. `handoff`: un residente tomó una llamada directa;
+ * terminó SOLO la voz de Sofía (la sesión y la solicitud siguen): el cliente
+ * cierra el par de OpenAI, conserva el micrófono y sigue con los eventos
+ * `direct_call`.
+ */
 export type LiveVoiceCallEndReason =
   | 'finalized'
   | 'timeout'
   | 'closed'
-  | 'error';
+  | 'error'
+  | 'handoff';
 
 /**
  * Por qué el servidor inició el cierre ordenado (`closing`): despedida del
@@ -146,4 +153,6 @@ export type LiveVoiceEvent =
       type: 'call_ended';
       sessionId: string;
       reason: LiveVoiceCallEndReason;
-    };
+    }
+  /** Direct visitor-resident call (`direct-call/direct-call.types.ts`). */
+  | DirectCallVisitorEvent;

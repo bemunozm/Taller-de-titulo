@@ -85,11 +85,19 @@ export interface LiveVoiceOptions<T extends LiveVoiceNegotiation> {
   audio?: HTMLAudioElement;
 }
 
+export interface LiveVoiceCloseOptions {
+  /** No detiene el micrófono: su dueño lo sigue usando (llamada directa) y lo detiene después. */
+  keepMicrophone?: boolean;
+}
+
 export interface LiveVoiceConnection<T extends LiveVoiceNegotiation> {
   /** Respuesta del backend a `negotiate`. */
   session: T;
-  /** Idempotente: cierra data channel, peer connection, micrófono y audio. */
-  close: () => void;
+  /**
+   * Idempotente: cierra data channel, peer connection, micrófono y audio. Con `keepMicrophone` el micrófono queda
+   * vivo para quien lo pidió: el traspaso a la llamada directa con el residente lo reutiliza (`call_ended handoff`).
+   */
+  close: (options?: LiveVoiceCloseOptions) => void;
   /**
    * Micrófono de la llamada (el mismo que va por WebRTC). Opcional para no romper dobles de prueba: lo usa el
    * corte asistido del cierre (`callClosingAssist`) para saber si el visitante está hablando.
@@ -97,6 +105,13 @@ export interface LiveVoiceConnection<T extends LiveVoiceNegotiation> {
   microphone?: MediaStream;
   /** Audio remoto (Sofía) que se está reproduciendo, o `null` si aún no llegó. Opcional, igual que `microphone`. */
   remoteStream?: () => MediaStream | null;
+  /**
+   * Deja de enviarle el micrófono a Sofía SIN detenerlo (`replaceTrack(null)` en los emisores): la llamada directa
+   * con el residente publica esa MISMA pista, así que `track.enabled = false` la callaría también allá. Se usa al
+   * recibir `direct_call ringing`: Sofía ya no debe oír a la visita tras su frase de traspaso. Idempotente; opcional
+   * para no romper dobles de prueba.
+   */
+  muteOutgoing?: () => void;
 }
 
 /** Micrófono para un kiosko en exteriores: sin eco, con supresión de ruido y AGC. */
@@ -163,7 +178,7 @@ export async function connectLiveVoice<T extends LiveVoiceNegotiation>(
     }
   };
 
-  const close = () => {
+  const close = (closeOptions: LiveVoiceCloseOptions = {}) => {
     if (closed) {
       return;
     }
@@ -183,7 +198,9 @@ export async function connectLiveVoice<T extends LiveVoiceNegotiation>(
     } catch {
       // Ya cerrado.
     }
-    microphone.getTracks().forEach((track) => track.stop());
+    if (!closeOptions.keepMicrophone) {
+      microphone.getTracks().forEach((track) => track.stop());
+    }
     audio.pause();
     audio.srcObject = null;
     try {
@@ -319,7 +336,17 @@ export async function connectLiveVoice<T extends LiveVoiceNegotiation>(
       const source = audio.srcObject;
       return source !== null && 'getAudioTracks' in source ? source : null;
     };
-    return { session, close, microphone, remoteStream };
+    const muteOutgoing = () => {
+      if (closed) {
+        return;
+      }
+      for (const sender of peer.getSenders()) {
+        if (sender.track !== null) {
+          void sender.replaceTrack(null).catch(() => undefined);
+        }
+      }
+    };
+    return { session, close, microphone, remoteStream, muteOutgoing };
   } catch (error) {
     close();
     throw error;

@@ -22,6 +22,18 @@ export interface RateLimitVisitorError {
   code: string;
 }
 
+/**
+ * Metadata: how a VISITOR session is counted on a route (see
+ * `@RateLimit(policy, { visitorScope })`). `'ip'` (default) or `'session'`:
+ * `visitorId` + `:sessionId` of the route.
+ */
+export const RATE_LIMIT_VISITOR_SCOPE_KEY = 'vigilia:rate-limit-visitor-scope';
+
+export type RateLimitVisitorScope = 'ip' | 'session';
+
+/** Longest `:sessionId` kept in a tracker key (UUIDs are 36). */
+const MAX_TRACKER_SESSION_ID_LENGTH = 64;
+
 /** `ip:<key>`: IPv4 as is (mapped form included), IPv6 by /64, like every IP limiter. */
 function ipTracker(req: unknown): string {
   return `ip:${clientIpKey(readNonEmptyString(req, 'ip'))}`;
@@ -42,7 +54,9 @@ function readNonEmptyString(obj: unknown, key: string): string | undefined {
 
 /**
  * Identidad que cuenta para el rate limit (Fase 4 · P4.B, D9), en orden:
- *  0. `ip:<req.ip>` si la request trae una sesión de visitante (`req.visitor`).
+ *  0. `ip:<req.ip>` si la request trae una sesión de visitante (`req.visitor`);
+ *     en rutas con `visitorScope: 'session'`,
+ *     `visitor:<visitorId>:session:<:sessionId>`.
  *  1. `hub:<hubId>` si la request trae un dispositivo autenticado (`req.hub`).
  *  2. `user:<id>` si trae una sesión humana (`req.user`).
  *  3. `key:<keyId>` si trae una API key de servicio verificada
@@ -53,11 +67,30 @@ function readNonEmptyString(obj: unknown, key: string): string | undefined {
  * IPv4 tal cual (también la mapeada en IPv6) e IPv6 por /64, para que rotar
  * direcciones dentro de un prefijo no dé un contador nuevo.
  */
-export function rateLimitTracker(req: unknown): string {
+export function rateLimitTracker(
+  req: unknown,
+  visitorScope: RateLimitVisitorScope = 'ip',
+): string {
   // Sesión de visitante (kiosco virtual): todos los celulares comparten el
   // `hubId` del condominio, así que el contador va por IP; si no, un atacante
   // agotaría el límite de todos. `req.ip` respeta `TRUST_PROXY`.
-  if (readNonEmptyString(readProperty(req, 'visitor'), 'visitorId')) {
+  const visitorId = readNonEmptyString(
+    readProperty(req, 'visitor'),
+    'visitorId',
+  );
+  if (visitorId) {
+    // Rutas de UNA llamada (llamada directa): por celular y sesión, no por IP
+    // (varios celulares detrás del mismo CGNAT no se quitan el cupo). El
+    // `visitorId` lo firma el backend. Ojo: la sesión de la ruta se autoriza
+    // DESPUÉS (en el handler), así que un id de sesión ajeno da otro contador,
+    // pero esa request termina en 403/404 sin tocar MediaMTX.
+    const sessionId = readNonEmptyString(
+      readProperty(req, 'params'),
+      'sessionId',
+    );
+    if (visitorScope === 'session' && sessionId) {
+      return `visitor:${visitorId}:session:${sessionId.slice(0, MAX_TRACKER_SESSION_ID_LENGTH)}`;
+    }
     return ipTracker(req);
   }
   const hubId = readNonEmptyString(readProperty(req, 'hub'), 'hubId');
@@ -84,8 +117,17 @@ export function rateLimitTracker(req: unknown): string {
  */
 @Injectable()
 export class VigiliaThrottlerGuard extends ThrottlerGuard {
-  protected getTracker(req: Record<string, unknown>): Promise<string> {
-    return Promise.resolve(rateLimitTracker(req));
+  protected getTracker(
+    req: Record<string, unknown>,
+    context?: ExecutionContext,
+  ): Promise<string> {
+    const visitorScope = context
+      ? this.reflector.get<RateLimitVisitorScope | undefined>(
+          RATE_LIMIT_VISITOR_SCOPE_KEY,
+          context.getHandler(),
+        )
+      : undefined;
+    return Promise.resolve(rateLimitTracker(req, visitorScope));
   }
 
   /**

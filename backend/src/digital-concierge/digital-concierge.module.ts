@@ -1,4 +1,5 @@
 import { forwardRef, Module } from '@nestjs/common';
+import { HttpModule } from '@nestjs/axios';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { DigitalConciergeController } from './digital-concierge.controller';
 import { ConciergeResponseController } from './concierge-response.controller';
@@ -34,6 +35,10 @@ import { AgentModule } from '../agent/agent.module';
 import { AuditModule } from '../audit/audit.module';
 import { ConciergeAuthGuard } from './guards/concierge-auth.guard';
 import { VirtualAccessModule } from './virtual-access/virtual-access.module';
+import { DirectCallController } from './direct-call/direct-call.controller';
+import { DirectCallService } from './direct-call/direct-call.service';
+import { DirectCallSignalingService } from './direct-call/direct-call-signaling.service';
+import { DirectCallStateModule } from './direct-call/direct-call-state.module';
 
 /**
  * `forwardRef(() => AgentModule)` (Fase 1, Bloque A2b —
@@ -59,6 +64,8 @@ import { VirtualAccessModule } from './virtual-access/virtual-access.module';
     AuditModule, // Canje de QR del kiosko: auditoría con actor de máquina
     AuthModule, // Fase 1, Bloque A1 — provee AuthGuard para ConciergeAuthGuard
     VirtualAccessModule, // Kiosco virtual: VisitorSessionGuard, límites, socket `/visitor` y router de eventos
+    HttpModule, // Direct call: WHIP/WHEP forward to MediaMTX
+    DirectCallStateModule, // Direct call: in-memory registry (also read by MediaMTX auth)
     forwardRef(() => AgentModule),
   ],
   // Fase 4 · P4: `/respond` (solo humano, AuthGuard) y `/device` (solo
@@ -69,6 +76,7 @@ import { VirtualAccessModule } from './virtual-access/virtual-access.module';
     ConciergeDeviceController,
     KioskQrController, // canje de QR: kiosko (HubAuthGuard) o visitante (VisitorSessionGuard)
     LiveVoiceController, // voz Live del kiosko (SDP + sideband)
+    DirectCallController, // llamada directa visitante-residente (MediaMTX)
   ],
   providers: [
     DigitalConciergeService,
@@ -90,6 +98,10 @@ import { VirtualAccessModule } from './virtual-access/virtual-access.module';
     // LiveSidebandService. Ver sus docstrings.
     ResidentDecisionBus,
     LiveCallRegistry,
+    // Direct visitor-resident call: lifecycle (timers, decisions, revocations)
+    // and the WHIP/WHEP forward. Singletons too.
+    DirectCallService,
+    DirectCallSignalingService,
     {
       provide: SIDEBAND_CONNECTION_FACTORY,
       useValue: createWsSidebandConnection,

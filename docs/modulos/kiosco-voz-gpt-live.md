@@ -268,3 +268,119 @@ Que la línea de tiempo (`start_ms`/`end_ms`) avance en tiempo real con el audio
 - **Aviso al residente:** título "La visita insiste"; push con la app cerrada: nombre + "insiste en ingresar" + "Es la última solicitud" (nunca el mensaje); dentro de la app (notificación y `GET /concierge/session/:id/request`) `attempt: 2` y `visitorMessage` (sin caracteres de control, ≤ 140). La tarjeta de llegada y la de notificaciones muestran el mensaje y "Es la última solicitud de esta llamada".
 - **Pantallas del visitante:** un `awaiting_resident: true` que llega después de una decisión es una ronda nueva: la decisión anterior deja de mostrarse y se espera la siguiente.
 - **Citófono físico:** comparte las tools, así que el cupo del servidor también lo acota; su prompt legado cierra la llamada justo después de comunicar la decisión, así que en la práctica no insiste.
+
+## 17. Llamada directa con el residente (audio, sin grabación)
+
+Durante la llamada con Sofía (kiosco fijo o celular por QR), el residente puede hablar directamente con la visita. Plan: `~/.claude/plans/llamada-directa-visitante-residente.md`. Código: `backend/src/digital-concierge/direct-call/`.
+
+**Quién inicia.** El RESIDENTE con "Hablar" en la tarjeta de la solicitud. La visita puede PEDIRLO a Sofía (`pedir_hablar_con_residente`, solo `web-kiosk` y `virtual-kiosk`): marca la solicitud (`visitorWantsToTalk`) y, solo si queda la solicitud extra de la llamada (el mismo cupo de 2 de `reenviar_notificacion`), re-notifica "La visita pide hablar contigo". Nunca conecta. Sofía no lo ofrece por iniciativa propia.
+
+**Transporte.** El MediaMTX central hace de relé de audio (sin TURN ni componentes nuevos). Cada llamada tiene dos rutas efímeras: `call/<callId>/visitor` y `call/<callId>/resident` (`callId` = UUID v4). Cada lado PUBLICA su micrófono en su ruta (WHIP) y LEE la del otro (WHEP). La señalización pasa por el backend (igual que el WHEP de cámaras); el audio va por UDP 8189 al MediaMTX. Nada se graba (`record: no`).
+
+### Máquina de estados
+
+```
+requested (solo la marca visitorWantsToTalk; no conecta nada)
+   │  el residente toca "Hablar": POST /direct-call (claim atómico)
+   ▼
+ringing ── Sofía dice UNA frase ("Te comunico con el residente, un momento.") y se cierra su sesión con OpenAI
+   │       (la ConciergeSession y la solicitud SIGUEN abiertas; plazo de espera del residente en pausa;
+   │        el cupo del dispositivo queda retenido: no se puede abrir otra llamada de voz)
+   │  ambos lados publicaron (WHIP 200)                       30 s sin conectar → ended(connect_timeout)
+   ▼
+connected                                                       3 min → ended(max_duration)
+   │  colgar (cualquiera) / decisión del residente / revocación / la visita abandona la sesión
+   ▼
+ended(causa) ── sin decisión (resident_hangup, visitor_hangup, connect_timeout, max_duration): la solicitud
+                queda PENDIENTE en la app del residente (Sofía no vuelve) SOLO 2 min desde el fin de la llamada
+                (DIRECT_CALL_PENDING_DECISION_MS; menos si la solicitud vence antes). Pasado ese plazo la sesión se
+                cierra como TIMEOUT por el camino de siempre (la solicitud expira; una aprobación tardía recibe el
+                409 request_not_waiting y no abre). Con decisión (durante o después): la sesión se cierra
+                COMPLETED. visitor_left / revoked / voice_gone / shutdown no dejan nada pendiente. Una sola
+                llamada directa por sesión (también después de terminar).
+```
+
+Causas de `ended`: `resident_hangup`, `visitor_hangup`, `visitor_left`, `decided`, `connect_timeout`, `max_duration`, `revoked`, `voice_gone`, `shutdown`.
+
+La decisión durante la llamada usa el MISMO `POST /concierge/session/:id/respond` → mismo bus → misma apertura (puerta o portón por tipo de visita, interlock, auditoría). La visita la recibe por `visitor:response` (Sofía ya no está); la llamada directa se cierra sola. Si la decisión llega DESPUÉS de un fin pendiente, se emite otro `ended` con `cause:'decided', requestPending:false` a la visita y a los residentes.
+
+**Carrera decisión/claim.** Tras el claim confirmado en BD y ANTES del traspaso de Sofía, el backend relee la solicitud (`isRequestStillWaiting`: sesión ACTIVE, visita esperando aprobación, no vencida). Si ya se decidió, devuelve el claim (memoria y BD) y responde 409 `request_not_waiting` sin traspasar.
+
+**Reinicio y apagado del backend.** Al arrancar (`onApplicationBootstrap`), las sesiones ACTIVE con `directCallStartedAt` y sin `directCallEndedAt` (traspasadas, sin nadie que las cierre) se marcan terminadas y se cierran CANCELLED con `endSessionIfActive` (la solicitud expira y se resuelven los avisos). Al apagar (`onModuleDestroy`): fin `shutdown` de las llamadas vivas, cierre CANCELLED de toda sesión traspasada (viva o pendiente) y espera de los `DELETE` a MediaMTX y de esos cierres con tope total de 2 s. Si MediaMTX responde sin `Location` válido se registra un warn (sin el valor).
+
+### Contrato (para el frontend)
+
+Rutas bajo `/api/v1`. Guard de transporte `ConciergeAuthGuard`: sesión humana (residente), kiosko web (`X-Hub-Secret` + `X-Hub-Id`) o celular del visitante (`X-Visitor-Token`). El LADO sale de la identidad autenticada, nunca del body: humano = residente, dispositivo dueño de la sesión = visita. Límite `concierge-direct-call`: 60/min por usuario o kiosko; en `end`, `whip` y `whep` el celular del visitante cuenta por `visitorId` + sesión (`@RateLimit(..., { visitorScope: 'session' })`), no por IP (muchas visitas comparten IP por CGNAT).
+
+Todo 409 de estas rutas trae `{ statusCode: 409, message, code }` con `code` estable (`DIRECT_CALL_ERROR_CODES`, espejo en `frontend/src/helpers/directCall.ts`): `direct_call_taken`, `visitor_gone`, `request_not_waiting`, `peer_not_ready`. El cliente decide por `code`; el texto es solo respaldo. Si `direct_call_taken` le llega al MISMO residente que ya habló, el mensaje es "Ya hablaste con esta visita…" (nunca "otro residente").
+
+| Método y ruta | Quién | Body | 2xx | Errores |
+|---|---|---|---|---|
+| `POST /concierge/session/:sessionId/direct-call` | Solo residente notificado y activo del condominio, o gestor (`digital-concierge.manage`) | — | 201 `{ sessionId, callId, side:'resident', phase:'ringing', connectTimeoutMs:30000, maxDurationMs:180000 }` | 401 sin sesión; 403 sin permiso, dispositivo o sesión sin condominio; 409 otro residente la tomó / la visita ya no está en la llamada / la solicitud ya no espera respuesta |
+| `POST .../direct-call/whip` | Residente que la tomó o visita dueña | `{ callId, offer }` | 200 `{ answer }` | 400 SDP inválido; 403; 404 `callId` que no es el de la sesión; 409 llamada terminada; 502 MediaMTX rechazó; 503 MediaMTX sin configurar |
+| `POST .../direct-call/whep` | Ídem | `{ callId, offer }` | 200 `{ answer }` | Ídem + 409 `{ code: 'peer_not_ready' }` mientras el otro lado o el propio no hayan publicado (nadie escucha antes de publicar su audio): reintentar cada 1,5 s dentro de los 30 s |
+| `POST .../direct-call/end` | Residente que la tomó o visita dueña | — | 200 `{ ended: boolean }` (idempotente: `false` si ya había terminado) | 403; 404 la sesión no tuvo llamada directa |
+
+`offer`: SDP de hasta 32 KB que empieza con `v=0`, con `m=audio` y SIN `m=video` ni `m=application` (solo audio). Sin trickle: el navegador espera a reunir los candidatos ICE antes de mandar la oferta (no hay `PATCH`, igual que el WHEP de cámaras). Un reintento del mismo lado reemplaza la sesión anterior.
+
+Cómo se arma en el navegador (verificado en el spike, ver abajo):
+
+```ts
+// Publicar: el MISMO MediaStreamTrack del micrófono que usaba la voz (no pedir permiso otra vez).
+const pub = new RTCPeerConnection();
+pub.addTransceiver(micTrack, { direction: 'sendonly' });
+await pub.setLocalDescription(await pub.createOffer());
+await iceGatheringComplete(pub);            // tope ~3 s
+const { answer } = await post(`/concierge/session/${sessionId}/direct-call/whip`, { callId, offer: pub.localDescription.sdp });
+await pub.setRemoteDescription({ type: 'answer', sdp: answer });
+// Escuchar al otro lado.
+const sub = new RTCPeerConnection();
+sub.addTransceiver('audio', { direction: 'recvonly' });
+sub.ontrack = (e) => { audioEl.srcObject = new MediaStream([e.track]); audioEl.play(); };
+// ...misma secuencia contra .../direct-call/whep, reintentando ante 409 peer_not_ready.
+// Colgar: cerrar ambos peers (MediaMTX libera la ruta) y POST .../direct-call/end.
+```
+
+**Eventos a la visita** (`concierge:voice_event`, mismo canal y dueño que la voz: `/hub` o `/visitor`):
+
+- `{ type:'call_ended', sessionId, reason:'handoff' }`: terminó SOLO la voz de Sofía. Cerrar el par de OpenAI conservando el micrófono; NO es el fin de la sesión.
+- `{ type:'direct_call', sessionId, phase:'ringing', callId, connectTimeoutMs, maxDurationMs }`: empezar WHIP + WHEP (llega antes de que Sofía termine la frase; dejarla sonar).
+- `{ type:'direct_call', sessionId, phase:'connected', callId, maxDurationMs }`.
+- Al recibir `ringing` el cliente deja de enviarle audio a Sofía con `replaceTrack(null)` en el emisor de su par (`muteOutgoing`; no `track.enabled`, que también callaría el WHIP porque es la misma pista).
+- Si `call_ended handoff` llega con la llamada directa ya terminada, la voz se cierra SIN conservar el micrófono.
+- `{ type:'direct_call', sessionId, phase:'ended', callId, cause, requestPending, pendingDecisionMs? }`: cerrar los peers y detener el micrófono (no se conserva durante la espera). `requestPending` es `true` solo con `resident_hangup`, `visitor_hangup`, `connect_timeout` y `max_duration` sin decisión; entonces `pendingDecisionMs` (≤ 2 min) indica cuánto queda abierta la solicitud. Con `requestPending: true` mostrar "Esperando la decisión del residente" y seguir escuchando `visitor:response` (y `/status` de respaldo). No llamar `/voice/sessions/:id/end` salvo que la visita se vaya de verdad: eso termina la llamada directa y cierra la sesión (la solicitud expira).
+
+**Eventos a los residentes** (socket raíz, `concierge:direct_call`, a cada residente notificado): `{ sessionId, callId, phase:'ringing'|'connected'|'ended', answeredByYou, cause?, pendingDecisionMs? }`. `answeredByYou: false` = otro residente la tomó (cerrar el aviso de "Hablar"). Con `pendingDecisionMs`, la tarjeta dice "La llamada terminó. Si no decides en 2 min, la solicitud vence." (sin cuenta regresiva).
+
+**Detalle de la solicitud** (`GET /concierge/session/:id/request`) agrega `canTalk: boolean` (la solicitud espera respuesta, la visita sigue en la llamada de voz y nadie tomó una llamada directa) y `visitorWantsToTalk: boolean`. El aviso `intercom.call` de "pide hablar" trae `data.visitorWantsToTalk: true` y título "La visita pide hablar contigo".
+
+### Frontend
+
+- `frontend/src/helpers/directCall.ts`: espejo del contrato (eventos, causas, códigos de error, ventana de 2 min, parseo). `services/directCallTransport.ts`: WHIP (micrófono, `sendonly`) + WHEP (`recvonly`) con espera de ICE completa, reintento de `peer_not_ready` cada 1,5 s dentro de la ventana, `getStats` para saber si llega audio y quién habla; nunca detiene el micrófono (es de quien lo pidió).
+- Visita: `services/visitorDirectCall.ts` (sin React) lo usan el kiosko fijo (`DigitalConciergeView`) y el celular (`visitorCallController`). `call_ended handoff` cierra el par de OpenAI con `close({ keepMicrophone: true })`; el residente suena en un `<audio>` propio (Sofía puede estar terminando su frase). "Colgar" con el residente en línea cuelga solo esa conversación (`direct-call/end`); después, "Colgar"/"Terminar llamada" sí cierra la sesión. Con `requestPending` se espera la decisión por `visitor:response` y `/status` de respaldo, ya sin micrófono. Si el navegador bloquea la reproducción del audio del residente, el kiosko fijo muestra el botón "Toca para escuchar".
+- Residente: `services/residentDirectCall.ts` (store de la app, una llamada a la vez) + `ResidentDirectCallHost` (audio, `concierge:direct_call`, vibración ante "pide hablar"). "Hablar" en `ArrivalRequestCard` e `IntercomCard` solo con `canTalk`; dentro de la llamada "Dejar entrar", "Rechazar" (mismo `/respond`) y "Colgar". El micrófono se pide ANTES de tomar la llamada: un permiso denegado no le quita la llamada a otro residente. Si el audio no conecta, el residente cuelga solo (no deja a la visita esperando 30 s).
+
+### MediaMTX
+
+- `mediamtx-auth.service.ts` (lista blanca, fail-closed) agrega UNA rama: usuario `vigilia-call-<vence>` + `HMAC-SHA256(MEDIAMTX_AUTH_SECRET, "direct-call:<ruta>:<acción>:<vence>")` (`mediamtx/direct-call-credentials.ts`), solo WebRTC, solo `publish`/`read`, solo `call/<uuid>/visitor|resident` de una llamada VIVA (`DirectCallRegistry`), con vencimiento de 60 s. La credencial la acuña el backend por cada reenvío: `publish` solo de la ruta propia, `read` solo de la del otro (`signalingPathFor`). El navegador nunca la ve. Todo lo demás no cambia; el Basic del backend de cámaras ya no lee nada bajo `call/` (espacio reservado).
+- `deploy/mediamtx.yml` con `logLevel: warn`: en `info`, MediaMTX registra cada sesión WebRTC con la IP del cliente, y aquí serían IPs de visitantes. El `mediamtx/mediamtx.yml` de desarrollo sigue en `info`.
+- `deploy/mediamtx.yml` y `mediamtx/mediamtx.yml`: una entrada estática con regex `~^call/<uuid>/(visitor|resident)$`, `source: publisher`, `record: no`, `maxReaders: 2`. Las rutas de cámaras (registradas por la Control API) no cambian.
+- Al terminar, el backend cierra las sesiones WHIP/WHEP en MediaMTX (`DELETE` del `Location`, verificado en v1.15.2 que no exige credencial); los navegadores también cierran sus peers.
+
+### Despliegue
+
+1. Migración `1791920000000-ConciergeSessionDirectCall` (4 columnas nullable/default, reversible).
+2. **Reinicio manual de MediaMTX**: Dokploy NO recrea el contenedor `mediamtx` cuando solo cambia el `deploy/mediamtx.yml` montado. Tras desplegar: `docker restart <contenedor mediamtx>` y confirmar en su log que cargó la configuración (sin el reinicio, WHIP/WHEP de `call/...` responden "path is not configured" → 502 en el backend). Al reiniciar se cortan unos segundos las cámaras en vivo y el backend las vuelve a registrar.
+3. Sin variables de entorno nuevas (usa `MEDIAMTX_URL` y `MEDIAMTX_AUTH_SECRET`).
+
+### Spike (2026-12-17, local, MediaMTX v1.15.2, dos Chromium headless)
+
+WHIP de solo audio y WHEP cruzados por una ruta dinámica (`paths` con regex, `source: publisher`): las dos partes reciben Opus (`inbound-rtp` creciente, 0-2 paquetes perdidos, jitter 1-2 ms, RTT ~0-2 ms en loopback, jitter buffer ~160-225 ms) y cada una oye el tono del otro (440 Hz ↔ 880 Hz). Auth por ruta: publicar en el lado ajeno o sin credencial → rechazado; ruta fuera del patrón → "path is not configured"; WHEP antes de que el otro publique → 404 "no stream is available" (de ahí `peer_not_ready`). Producción corre v1.22.1: falta repetir la prueba allá (celulares, 4G, iOS).
+
+### Riesgos y límites
+
+- **Una sola instancia del backend**: el estado vivo está en memoria (igual que la voz). Un reinicio corta la llamada y, al volver a arrancar, la sesión huérfana se cierra CANCELLED; la columna `directCallStartedAt` impide una segunda llamada en la misma sesión.
+- **UDP bloqueado** (redes corporativas, algunos Wi-Fi): sin TURN ni `webrtcLocalTCPAddress` no conecta; el cliente verá `connect_timeout`. Mitigación posterior: habilitar TCP de WebRTC en MediaMTX.
+- **iOS / PWA**: la reproducción requiere un gesto previo ("Hablar" lo es para el residente; la visita ya tocó para iniciar la voz). Sin timbre real con la app cerrada (solo la push).
+- La solicitud pendiente tras cortar sigue abriendo si el residente aprueba durante los 2 min siguientes al fin de la llamada (decisión de Benjamin). Pasado ese plazo vence, y una aprobación tardía no abre.
+- Privacidad: se audita inicio, quién contestó, fin y causa; nunca SDP, credenciales ni audio. Es un tratamiento nuevo (conversación de voz entre personas, sin grabación): va a la lista del abogado.

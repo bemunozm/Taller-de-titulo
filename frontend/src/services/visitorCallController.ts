@@ -18,6 +18,9 @@ import {
 import type { LiveVoiceActivity, LiveVoiceConnection, LiveVoiceOptions } from '@/services/liveVoiceTransport'
 import { VisitorAccessGoneError, VisitorRequestError, type VisitorSessionClient } from '@/services/visitorSessionClient'
 import { startCallClosingAssist, type ClosingAssistHandle, type ClosingAssistSource } from '@/services/callClosingAssist'
+import type { DirectCallSignalingKind, DirectCallVisitorEvent } from '@/helpers/directCall'
+import type { DirectCallMedia, DirectCallMediaOptions } from '@/services/directCallTransport'
+import { VisitorDirectCall, type VisitorDirectCallState } from '@/services/visitorDirectCall'
 
 /**
  * La sesión del visitante dura 20 min y una llamada hasta `maxCallSeconds` (360 por defecto): antes de llamar se
@@ -42,6 +45,8 @@ export const CALL_SESSION_CLOSED_GRACE_MS = 3_000
 export const CALL_MAX_MARGIN_MS = 15_000
 /** Última consulta de `/status` al terminar la llamada, para no mostrar un resultado equivocado. */
 export const CALL_FINAL_RECONCILE_TIMEOUT_MS = 4_000
+/** `call_ended handoff` sin el `direct_call ringing` que lo acompaña: pasado esto se cierra como una llamada terminada. */
+export const CALL_HANDOFF_WITHOUT_RINGING_MS = 5_000
 
 export type VisitorCallProblem =
   | VisitorCallRejectionCode
@@ -100,6 +105,11 @@ export interface VisitorCallState {
   unstable: boolean
   /** El backend anunció el cierre ordenado (`closing`): "La llamada terminará en unos segundos". */
   closing: boolean
+  /**
+   * Llamada directa con el residente (Sofía ya no está): `ringing` "Te estamos comunicando", `connected`
+   * "Hablando con el residente", `ended` (con `requestPending`: "Esperando la decisión del residente").
+   */
+  direct: VisitorDirectCallState | null
 }
 
 export const INITIAL_CALL_STATE: VisitorCallState = {
@@ -118,6 +128,7 @@ export const INITIAL_CALL_STATE: VisitorCallState = {
   audioBlocked: false,
   unstable: false,
   closing: false,
+  direct: null,
 }
 
 export interface VisitorCallSocket {
@@ -137,6 +148,12 @@ export interface VisitorCallApi {
   endOnUnload: (visitorToken: string, sessionId: string) => void
 }
 
+/** Señalización de la llamada directa con la sesión del visitante (`X-Visitor-Token`). */
+export interface VisitorDirectCallHttp {
+  signal: (visitorToken: string, sessionId: string, kind: DirectCallSignalingKind, callId: string, offer: string) => Promise<string>
+  end: (visitorToken: string, sessionId: string) => Promise<void>
+}
+
 export interface VisitorCallDeps {
   session: Pick<VisitorSessionClient, 'ensureSession' | 'renew' | 'request' | 'peekSession'>
   api: VisitorCallApi
@@ -149,6 +166,10 @@ export interface VisitorCallDeps {
   isPageVisible?: () => boolean
   /** Corte asistido del cierre (por defecto, Web Audio). Inyectable para pruebas. */
   startClosingAssist?: (source: ClosingAssistSource, onHangUp: () => void) => ClosingAssistHandle | null
+  /** Llamada directa con el residente. Sin ella, un `direct_call` no se puede atender (se espera la decisión). */
+  directCall?: VisitorDirectCallHttp
+  /** Medios de la llamada directa (por defecto, WHIP/WHEP reales). Inyectable para pruebas. */
+  connectDirectMedia?: (options: DirectCallMediaOptions) => Promise<DirectCallMedia>
 }
 
 type Timer = ReturnType<typeof setTimeout>
@@ -221,6 +242,14 @@ export class VisitorCallController {
   private unsubscribeResponse: (() => void) | null = null
   private audio: HTMLAudioElement | null = null
   private closingAssist: ClosingAssistHandle | null = null
+  /** Micrófono de la llamada: tras el traspaso lo usa la llamada directa y lo detiene este controlador. */
+  private microphone: MediaStream | null = null
+  /** Dónde suena el residente (activado en el mismo toque que el de Sofía). */
+  private directAudio: HTMLAudioElement | null = null
+  private directCall: VisitorDirectCall | null = null
+  /** Sofía ya no está (`call_ended handoff`): la sesión sigue con el residente. */
+  private handedOff = false
+  private handoffTimer: Timer | null = null
 
   private pollTimer: Timer | null = null
   private transportTimer: Timer | null = null
@@ -252,11 +281,13 @@ export class VisitorCallController {
    * Inicia la llamada. Se llama DESPUÉS del "Continuar" del aviso de privacidad: es el único lugar que pide el
    * micrófono. `audio` es el elemento ya activado por ese toque (políticas de reproducción de iOS).
    */
-  async start(houseNumber: string, audio: HTMLAudioElement | null = null): Promise<void> {
+  async start(houseNumber: string, audio: HTMLAudioElement | null = null, directAudio: HTMLAudioElement | null = null): Promise<void> {
     if (this.disposed || this.isActive()) return
     const attempt = ++this.attempt
     const isCurrent = () => !this.disposed && this.attempt === attempt
     this.audio = audio
+    this.directAudio = directAudio
+    this.handedOff = false
     this.resetCallMemory()
     this.set({ ...INITIAL_CALL_STATE, phase: 'starting', startStep: 'microphone', house: houseNumber })
 
@@ -290,6 +321,7 @@ export class VisitorCallController {
 
       this.connecting = true
       this.connectAbort = abort
+      this.microphone = microphone
       const connection = await this.deps.connectVoice({
         microphone,
         signal: abort.signal,
@@ -327,7 +359,7 @@ export class VisitorCallController {
             this.set({ turns: appendTranscriptDelta(this.state.turns, speaker, delta, this.now(), timing) })
           },
           onConnectionStateChange: (connectionState) => {
-            if (!isCurrent() || this.voice === null) return
+            if (!isCurrent() || this.voice === null || this.directCall !== null) return
             this.lastConnectionState = connectionState
             if (connectionState === 'failed' || connectionState === 'closed') {
               this.connectionLost()
@@ -341,13 +373,15 @@ export class VisitorCallController {
             }
           },
           onError: () => {
-            if (isCurrent() && this.voice !== null && this.isPageVisible()) this.armTransportCut()
+            if (isCurrent() && this.voice !== null && this.directCall === null && this.isPageVisible()) this.armTransportCut()
           },
           onSessionClosed: () => {
-            if (!isCurrent() || this.voice === null || this.sessionClosedTimer !== null) return
+            if (!isCurrent() || this.voice === null || this.directCall !== null || this.sessionClosedTimer !== null) return
             // El `call_ended` del socket trae el motivo real; si no llega, se cierra igual.
             this.sessionClosedTimer = setTimeout(() => {
               this.sessionClosedTimer = null
+              // Traspaso al residente: Sofía cerró su sesión, la llamada sigue.
+              if (this.directCall !== null || this.handedOff) return
               void this.finishFromBackend('closed')
             }, CALL_SESSION_CLOSED_GRACE_MS)
           },
@@ -418,9 +452,16 @@ export class VisitorCallController {
     this.set({ ...INITIAL_CALL_STATE })
   }
 
-  /** "Colgar", ya confirmado. */
+  /**
+   * "Colgar", ya confirmado. Hablando con el residente cuelga SOLO esa conversación (la solicitud sigue esperando
+   * su decisión); en cualquier otro momento termina la llamada completa.
+   */
   hangUp(): void {
     if (!this.isActive()) return
+    if (this.directCall?.isLive()) {
+      this.directCall.hangUp()
+      return
+    }
     const decision = this.state.decision
     this.attempt += 1
     this.clearCallTimers()
@@ -438,6 +479,10 @@ export class VisitorCallController {
 
   /** Un toque del visitante reactiva el sonido que el navegador bloqueó. */
   resumeAudio(): void {
+    if (this.directCall !== null) {
+      this.directCall.resumePlayback()
+      return
+    }
     const audio = this.audio
     if (!audio) return
     void audio.play().then(
@@ -542,6 +587,8 @@ export class VisitorCallController {
         this.set({ awaitingResident: event.waiting && this.state.decision === null })
         break
       case 'closing':
+        // Con la llamada directa no hay cierre ordenado de Sofía: el aviso no aparece.
+        if (this.directCall !== null || this.handedOff) break
         this.set({ closing: true })
         this.closingAssist?.beginClosing(event.expectFarewell)
         break
@@ -550,9 +597,144 @@ export class VisitorCallController {
         this.closingAssist?.cancelClosing()
         break
       case 'call_ended':
+        if (event.reason === 'handoff') {
+          this.handOff()
+          break
+        }
+        // Tras el traspaso la llamada de Sofía ya no existe: su fin no es el de la sesión.
+        if (this.handedOff || this.directCall !== null) break
         void this.finishFromBackend(event.reason)
         break
+      case 'direct_call':
+        this.handleDirectCall(event)
+        break
     }
+  }
+
+  // ------------------------------------------------------- llamada directa (§17)
+
+  /**
+   * Terminó SOLO la voz de Sofía: se cierra su par de OpenAI. El micrófono queda para el residente solo si la
+   * llamada directa sigue viva (o aún no llega su `ringing`); si ya terminó, se detiene con la voz (revisión G).
+   */
+  private handOff(): void {
+    if (this.state.phase !== 'live' || this.handedOff) return
+    this.handedOff = true
+    const keepMicrophone = this.directCall === null || this.directCall.isLive()
+    this.clearTimer('sessionClosedTimer')
+    this.clearTimer('transportTimer')
+    // Su tope era el de la llamada con Sofía; la llamada directa trae el suyo.
+    this.clearTimer('maxCallTimer')
+    this.closingAssist?.stop()
+    this.closingAssist = null
+    const voice = this.voice
+    this.voice = null
+    this.lastConnectionState = null
+    try {
+      voice?.close(keepMicrophone ? { keepMicrophone: true } : undefined)
+    } catch {
+      // Ya estaba cerrada.
+    }
+    if (!keepMicrophone) this.releaseMicrophone()
+    this.set({ activity: 'idle', closing: false, unstable: false, audioBlocked: false })
+    if (this.directCall === null) {
+      // El `ringing` va antes que el traspaso; si no llegó, se espera un momento y luego se concilia.
+      this.handoffTimer = setTimeout(() => {
+        this.handoffTimer = null
+        if (this.directCall === null && this.state.phase === 'live') void this.finishFromBackend('closed')
+      }, CALL_HANDOFF_WITHOUT_RINGING_MS)
+    }
+  }
+
+  private handleDirectCall(event: DirectCallVisitorEvent): void {
+    if (this.state.phase !== 'live') return
+    if (event.phase === 'ringing') {
+      if (this.directCall !== null) return
+      this.startDirectCall(event)
+      return
+    }
+    this.directCall?.handle(event)
+  }
+
+  private startDirectCall(event: Extract<DirectCallVisitorEvent, { phase: 'ringing' }>): void {
+    const sessionId = this.sessionId
+    const http = this.deps.directCall
+    const microphone = this.microphone
+    // Sin micrófono (no debería pasar tras el traspaso) no hay qué publicar: se espera la decisión.
+    if (sessionId === null || microphone === null) return
+    this.clearTimer('maxCallTimer')
+    if (this.handoffTimer !== null) {
+      clearTimeout(this.handoffTimer)
+      this.handoffTimer = null
+    }
+    // El aviso de cierre de Sofía no aplica mientras se habla con el residente.
+    this.closingAssist?.stop()
+    this.closingAssist = null
+    // Revisión H: Sofía ya no debe oír a la visita tras su frase de traspaso (misma pista que irá por WHIP).
+    this.voice?.muteOutgoing?.()
+    const audio = this.directAudio ?? (typeof Audio === 'function' ? new Audio() : null)
+    if (audio !== null) audio.autoplay = true
+    const directCall = new VisitorDirectCall(event, {
+      api: {
+        signal: (kind, callId, offer) => {
+          if (!http) return Promise.reject(new Error('direct call not supported'))
+          return this.deps.session.request((token) => http.signal(token, sessionId, kind, callId, offer))
+        },
+        end: () => (http ? this.deps.session.request((token) => http.end(token, sessionId)) : Promise.resolve()),
+      },
+      microphone,
+      audio: audio ?? document.createElement('audio'),
+      onChange: (direct) => this.onDirectCallChange(directCall, direct),
+      ...(this.deps.connectDirectMedia ? { connectMedia: this.deps.connectDirectMedia } : {}),
+      now: this.now,
+    })
+    this.directCall = directCall
+    this.set({ direct: directCall.getState(), closing: false })
+    directCall.start()
+  }
+
+  private onDirectCallChange(directCall: VisitorDirectCall, direct: VisitorDirectCallState): void {
+    if (this.directCall !== directCall || this.state.phase !== 'live') return
+    this.set({ direct })
+    if (direct.phase !== 'ended') return
+    // La conversación terminó: el micrófono ya no hace falta.
+    this.releaseMicrophone()
+    if (this.state.decision !== null) {
+      this.finishAfterDirectCall()
+      return
+    }
+    if (direct.requestPending) {
+      // Sofía no vuelve: la respuesta llega por `visitor:response` (y `/status` de respaldo).
+      this.notified = true
+      this.set({ awaitingResident: true })
+      this.startPolling()
+      return
+    }
+    if (direct.cause !== 'decided') void this.finishFromBackend('closed')
+    // Con `decided` la decisión llega por `visitor:response` (o `/status`).
+    else this.startPolling()
+  }
+
+  /** La decisión llegó con la conversación ya terminada: fin de la llamada con ese resultado. */
+  private finishAfterDirectCall(): void {
+    const decision = this.state.decision
+    this.attempt += 1
+    this.clearCallTimers()
+    this.closeVoice()
+    this.sessionId = null
+    this.stopResidentResponse()
+    this.set({ phase: 'ended', startStep: null, activity: 'idle', awaitingResident: false, unstable: false, outcome: decision })
+  }
+
+  /**
+   * La conversación con el residente terminó: el micrófono ya no hace falta. Antes del traspaso sigue siendo de la
+   * voz de Sofía (se detiene cuando ella cierra, ver `handOff`); después, de este controlador.
+   */
+  private releaseMicrophone(): void {
+    if (!this.handedOff) return
+    const microphone = this.microphone
+    this.microphone = null
+    if (microphone) stopTracks(microphone)
   }
 
   /** Solo presentación: el fin de la llamada llega en `call_ended`, no se deduce de una tool. */
@@ -588,6 +770,9 @@ export class VisitorCallController {
       return
     }
     this.set({ decision: outcome, access, awaitingResident: false })
+    // Tras el traspaso nadie más cierra la llamada: si la conversación ya terminó, este es el final.
+    if (this.directCall !== null && !this.directCall.isLive()) this.finishAfterDirectCall()
+    else if (this.handedOff && this.directCall === null) this.finishAfterDirectCall()
   }
 
   // ----------------------------------------------------------- consulta de estado
@@ -753,6 +938,7 @@ export class VisitorCallController {
     this.closingAssist?.stop()
     this.closingAssist = null
     if (this.state.closing) this.set({ closing: false })
+    this.closeDirectCall()
     const pending = this.connectAbort
     this.connectAbort = null
     pending?.abort()
@@ -764,6 +950,20 @@ export class VisitorCallController {
     } catch {
       // Ya estaba cerrada.
     }
+  }
+
+  /** Libera la llamada directa y el micrófono que quedó tras el traspaso (todos los cierres pasan por aquí). */
+  private closeDirectCall(): void {
+    if (this.handoffTimer !== null) {
+      clearTimeout(this.handoffTimer)
+      this.handoffTimer = null
+    }
+    const directCall = this.directCall
+    this.directCall = null
+    directCall?.dispose()
+    this.releaseMicrophone()
+    this.microphone = null
+    this.handedOff = false
   }
 
   // ------------------------------------------------------------------- sesión

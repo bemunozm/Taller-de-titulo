@@ -2,6 +2,7 @@ import { isAxiosError } from 'axios'
 import api from '@/lib/axios'
 import { toApiError } from '@/helpers/httpErrors'
 import { UnexpectedVisitorResponseError, VISITOR_REQUEST_TIMEOUT_MS, VISITOR_TOKEN_HEADER } from '@/api/VisitorAccessAPI'
+import type { DirectCallSignalingKind } from '@/helpers/directCall'
 
 /**
  * Llamada de voz del kiosco virtual (el celular de un visitante): `POST /concierge/voice/sessions`,
@@ -139,5 +140,49 @@ export function endVisitorCallOnUnload(visitorToken: string, sessionId: string):
     }).catch(() => undefined)
   } catch {
     // La página se está cerrando: no hay a quién avisarle.
+  }
+}
+
+// ------------------------------------------------------------ llamada directa con el residente (§17)
+
+/** WHIP/WHEP pasan por el backend hasta MediaMTX: algo más que su propio plazo. */
+export const VISITOR_DIRECT_CALL_SIGNALING_TIMEOUT_MS = 15_000
+
+function directCallPath(sessionId: string, action: string): string {
+  return `/concierge/session/${encodeURIComponent(sessionId)}/direct-call/${action}`
+}
+
+/**
+ * WHIP (publicar el micrófono) o WHEP (escuchar al residente) del celular de la visita. Devuelve el answer SDP;
+ * `409 { code: 'peer_not_ready' }` sale como `ApiError` con ese `code` (el transporte reintenta).
+ */
+export async function signalVisitorDirectCall(
+  visitorToken: string,
+  sessionId: string,
+  kind: DirectCallSignalingKind,
+  callId: string,
+  offer: string,
+): Promise<string> {
+  try {
+    const { data } = await api.post<unknown>(
+      directCallPath(sessionId, kind),
+      { callId, offer },
+      visitorConfig(visitorToken, VISITOR_DIRECT_CALL_SIGNALING_TIMEOUT_MS),
+    )
+    const answer = isRecord(data) ? data.answer : undefined
+    if (typeof answer !== 'string' || !answer.startsWith('v=0')) throw new UnexpectedVisitorResponseError()
+    return answer
+  } catch (error) {
+    if (error instanceof UnexpectedVisitorResponseError) throw error
+    throw toApiError(error, 'No pudimos conectar con el residente.')
+  }
+}
+
+/** Cuelga SOLO la conversación con el residente (idempotente); la solicitud sigue esperando su decisión. */
+export async function endVisitorDirectCall(visitorToken: string, sessionId: string): Promise<void> {
+  try {
+    await api.post<unknown>(directCallPath(sessionId, 'end'), undefined, visitorConfig(visitorToken, VISITOR_REQUEST_TIMEOUT_MS))
+  } catch (error) {
+    throw toApiError(error, 'No pudimos colgar la llamada con el residente.')
   }
 }

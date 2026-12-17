@@ -36,6 +36,7 @@ const OFFERED_TOOLS = [
   'notificar_residente',
   'reenviar_notificacion',
   'finalizar_llamada',
+  'pedir_hablar_con_residente',
 ];
 const AUDIO_MARKER = 'QVVESU9fUEFZTE9BRF9TRUNSRVRP';
 
@@ -2221,6 +2222,177 @@ describe('LiveSidebandService', () => {
     it('delega en el cierre efímero', async () => {
       await service.closeUpstream('live_u2_zzz');
       expect(closerClose).toHaveBeenCalledWith('live_u2_zzz');
+    });
+  });
+
+  describe('traspaso a llamada directa con el residente', () => {
+    const live = () => {
+      const call = registry.get(SESSION);
+      if (!call) {
+        throw new Error('sin llamada');
+      }
+      return call;
+    };
+    /** Sofía habla: un delta de salida que termina `endMs` después del inicio. */
+    const sofiaSays = (id: string, endMs: number): void =>
+      connection.receive({
+        type: 'session.output_transcript.delta',
+        event_id: id,
+        delta: 'Te comunico con el residente',
+        start_ms: Math.max(0, endMs - 800),
+        end_ms: endMs,
+      });
+
+    async function waitingCall(): Promise<void> {
+      attach();
+      await runTool('notificar_residente', { notificado: true, mensaje: 'ok' });
+    }
+
+    it('inyecta UNA frase con la marca secreta (commentary + instrucción) y pausa la espera del residente', async () => {
+      await waitingCall();
+
+      expect(live().residentTimer).not.toBeNull();
+      expect(service.handOffToDirectCall(live())).toBe(true);
+      expect(live().residentTimer).toBeNull();
+      expect(live().handedOff).toBe(true);
+
+      const [commentary] = connection.sentOfType('session.commentary.append');
+      expect(commentary).toMatchObject({ delegation_id: null });
+      expect(commentary.content).toContain(`[${NONCE}]`);
+      expect(commentary.content).toContain(
+        '"Te comunico con el residente, un momento."',
+      );
+      const instruction = connection
+        .sentOfType('session.instructions.append')
+        .at(-1);
+      expect(instruction?.content).toContain(
+        'Te comunico con el residente, un momento.',
+      );
+      // La espera del residente quedó pausada: nunca llega "sin respuesta".
+      await jest.advanceTimersByTimeAsync(WAIT_SECONDS * 1000 + 1);
+      expect(
+        connection
+          .sentOfType('session.commentary.append')
+          .filter((m) => String(m.content).includes('SIN RESPUESTA')),
+      ).toHaveLength(0);
+    });
+
+    it('cuelga la voz cuando Sofía termina la frase, SIN cerrar la sesión ni la solicitud', async () => {
+      await waitingCall();
+      service.handOffToDirectCall(live());
+
+      sofiaSays('h1', 1500);
+      expect(connection.sentOfType('session.close')).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(4000);
+      expect(connection.sentOfType('session.close')).toHaveLength(1);
+
+      connection.receive({ type: 'session.closed', event_id: 'c1' });
+      await flush();
+      expect(endSessionIfActive).not.toHaveBeenCalled();
+      expect(service.hasCall(SESSION)).toBe(false);
+      expect(events().at(-1)).toEqual({
+        type: 'call_ended',
+        sessionId: SESSION,
+        reason: 'handoff',
+      });
+      // Sin evento "closing": el cliente sigue con los eventos direct_call.
+      expect(events().filter((e) => e.type === 'closing')).toHaveLength(0);
+    });
+
+    it('si Sofía no llega a hablar, el respaldo de 8 s cierra la voz igual', async () => {
+      await waitingCall();
+      service.handOffToDirectCall(live());
+      await jest.advanceTimersByTimeAsync(7999);
+      expect(connection.sentOfType('session.close')).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(connection.sentOfType('session.close')).toHaveLength(1);
+    });
+
+    it('el visitante hablando no cancela el traspaso (no es una despedida cancelable)', async () => {
+      await waitingCall();
+      service.handOffToDirectCall(live());
+      connection.receive({
+        type: 'session.input_transcript.delta',
+        event_id: 'v1',
+        delta: 'hola, ¿aló?',
+        start_ms: 500,
+        end_ms: 900,
+      });
+      await jest.advanceTimersByTimeAsync(8000);
+      expect(connection.sentOfType('session.close')).toHaveLength(1);
+      expect(events().filter((e) => e.type === 'closing_cancelled')).toEqual(
+        [],
+      );
+    });
+
+    it('una decisión durante el traspaso no se le inyecta a Sofía (es de la llamada directa)', async () => {
+      await waitingCall();
+      service.handOffToDirectCall(live());
+      listener({ sessionId: SESSION, outcome: 'admitted' });
+      expect(
+        connection
+          .sentOfType('session.commentary.append')
+          .filter((m) => String(m.content).includes('DECISIÓN')),
+      ).toHaveLength(0);
+    });
+
+    it('una tool que llega durante el traspaso no se ejecuta', async () => {
+      await waitingCall();
+      service.handOffToDirectCall(live());
+      execute.mockClear();
+      connection.receive(functionCallEvent('buscar_residente', 'late-1', {}));
+      await flush();
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('solo una vez, y nunca con la llamada ya cerrándose', async () => {
+      await waitingCall();
+      expect(service.handOffToDirectCall(live())).toBe(true);
+      expect(service.handOffToDirectCall(live())).toBe(false);
+    });
+
+    it('con el cierre ya pedido no traspasa', async () => {
+      attach();
+      await service.end(SESSION);
+      expect(service.handOffToDirectCall(live())).toBe(false);
+    });
+
+    it('pedir_hablar_con_residente con aviso enviado usa la solicitud extra: reenviar_notificacion queda vetada', async () => {
+      await waitingCall();
+      await runTool('pedir_hablar_con_residente', {
+        marcado: true,
+        avisado: true,
+        mensaje: 'ok',
+      });
+      execute.mockClear();
+      connection.receive(functionCallEvent('reenviar_notificacion', 'r1', {}));
+      await flush();
+      expect(execute).not.toHaveBeenCalled();
+    });
+
+    it('pedir_hablar_con_residente sin aviso (solo marca) no gasta la solicitud extra', async () => {
+      await waitingCall();
+      await runTool('pedir_hablar_con_residente', {
+        marcado: true,
+        avisado: false,
+        mensaje: 'ok',
+      });
+      await runTool('reenviar_notificacion', {
+        reenviado: true,
+        mensaje: 'ok',
+      });
+      expect(execute).toHaveBeenCalledTimes(3);
+    });
+
+    it('pedir_hablar_con_residente queda vetada tras una aprobación', async () => {
+      await waitingCall();
+      listener({ sessionId: SESSION, outcome: 'admitted' });
+      execute.mockClear();
+      connection.receive(
+        functionCallEvent('pedir_hablar_con_residente', 'p1', {}),
+      );
+      await flush();
+      expect(execute).not.toHaveBeenCalled();
     });
   });
 });

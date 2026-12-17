@@ -9,6 +9,7 @@ import { ConsultarVisitasTool } from './tools/consultar-visitas.tool';
 import { FinalizarLlamadaTool } from './tools/finalizar-llamada.tool';
 import { GuardarDatosVisitanteTool } from './tools/guardar-datos-visitante.tool';
 import { NotificarResidenteTool } from './tools/notificar-residente.tool';
+import { PedirHablarConResidenteTool } from './tools/pedir-hablar-con-residente.tool';
 import { ReenviarNotificacionTool } from './tools/reenviar-notificacion.tool';
 import type { VigiliaTool } from './types/vigilia-tool.type';
 
@@ -33,6 +34,8 @@ export const VIGILIA_TOOL_CLASSES = [
   ConsultarAccesosRecientesTool,
   // Voz Live del kiosko: verdad del estado de la solicitud (solo `web-kiosk`).
   ConsultarEstadoSolicitudTool,
+  // Direct call: the visitor asks to talk with the resident (voice kiosks only; never connects).
+  PedirHablarConResidenteTool,
   // Fase 2, Bloque F2.2 (docs/modulos/agente-cerebro.md §12): apertura física
   // de accesos con autonomía condicional (`requiresApproval` dinámico).
   AbrirAccesoTool,

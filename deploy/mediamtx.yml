@@ -26,7 +26,10 @@
 # Global settings -> General
 
 # Verbosity of the program; available values are "error", "warn", "info", "debug".
-logLevel: info
+# Vigilia: "warn" in production. At "info" MediaMTX logs every WebRTC/WHIP/WHEP
+# session with the client's IP; with the direct visitor-resident call those
+# are visitors' IPs, which must not be kept (docs/modulos/kiosco-voz-gpt-live.md §17).
+logLevel: warn
 # Destinations of log messages; available values are "stdout", "file" and "syslog".
 logDestinations: [stdout]
 # If "file" is in logDestinations, this is the file which will receive the logs.
@@ -822,7 +825,25 @@ pathDefaults:
 # again (POST /api/v1/cameras/:id/register). Without a catch-all, a request
 # for an unknown path is rejected before reaching the auth endpoint and nobody
 # can publish to an arbitrary path.
-paths: {}
+#
+# Vigilia (direct visitor-resident call, docs/modulos/kiosco-voz-gpt-live.md
+# "Llamada directa con el residente"): ONE static regex entry for the
+# ephemeral audio paths call/<callId>/visitor and call/<callId>/resident
+# (callId = UUID). Each side publishes its microphone (WHIP) to its own path
+# and reads the other one (WHEP). They exist only while someone publishes
+# (source: publisher), nothing is recorded (record: no), and only the backend
+# can publish or read them: every request is authorized by the backend with a
+# credential bound to that path, that action and a live call (fail-closed).
+# A camera path never matches this pattern (cameras use their mount or UUID).
+# maxReaders 2: the other side plus a retry that overlaps the previous reader.
+# DEPLOY NOTE: MediaMTX reads this file only at start; Dokploy does not
+# recreate the container when only this mounted file changes, so run
+# docker restart on the mediamtx container after deploying a change here.
+paths:
+  '~^call/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(visitor|resident)$':
+    source: publisher
+    record: no
+    maxReaders: 2
   # example:
   # my_camera:
   #   source: rtsp://my_camera

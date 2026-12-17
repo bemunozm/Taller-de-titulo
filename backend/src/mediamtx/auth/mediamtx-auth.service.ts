@@ -23,6 +23,13 @@ import {
   secretsMatch,
   visionPathPassword,
 } from '../mediamtx-credentials';
+import {
+  DIRECT_CALL_MEDIAMTX_USER_PREFIX,
+  isDirectCallNamespace,
+  parseDirectCallPath,
+  verifyDirectCallCredential,
+} from '../direct-call-credentials';
+import { DirectCallRegistry } from '../../digital-concierge/direct-call/direct-call.registry';
 
 /**
  * Cuerpo que MediaMTX manda con `authMethod: http` (verificado contra el
@@ -57,7 +64,9 @@ export type MediamtxAuthDenialReason =
   | 'action-not-allowed'
   | 'protocol-not-allowed'
   | 'unknown-path'
-  | 'lookup-error';
+  | 'lookup-error'
+  | 'credential-expired'
+  | 'call-not-live';
 
 export type MediamtxAuthDecision =
   | { allowed: true }
@@ -74,6 +83,8 @@ const API_ACTION = 'api';
 const ALLOWED_PROTOCOL = 'webrtc';
 /** Único protocolo del lector de visión (lpr): RTSP contra el MediaMTX central. */
 const VISION_PROTOCOL = 'rtsp';
+/** Direct call: publish own audio (WHIP). */
+const PUBLISH_ACTION = 'publish';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -135,6 +146,8 @@ export class MediamtxAuthService {
   constructor(
     @InjectRepository(Camera)
     private readonly cameraRepository: Repository<Camera>,
+    /** Live direct calls (dependency-free singleton). */
+    private readonly directCalls: DirectCallRegistry,
   ) {}
 
   async authorize(body: unknown): Promise<MediamtxAuthDecision> {
@@ -164,6 +177,10 @@ export class MediamtxAuthService {
       return this.authorizeVision(request);
     }
 
+    if (request.user.startsWith(DIRECT_CALL_MEDIAMTX_USER_PREFIX)) {
+      return this.authorizeDirectCall(request);
+    }
+
     if (!this.secret) {
       this.warnMissingSecretOnce();
       return deny('secret-not-configured');
@@ -185,6 +202,11 @@ export class MediamtxAuthService {
     }
     if (request.protocol !== ALLOWED_PROTOCOL) {
       return deny('protocol-not-allowed');
+    }
+    // `call/...` is reserved for direct calls (their own credential): the
+    // backend's camera credential never reads it, even if a camera had such a mount.
+    if (isDirectCallNamespace(request.path)) {
+      return deny('unknown-path');
     }
 
     try {
@@ -281,6 +303,60 @@ export class MediamtxAuthService {
       );
       return deny('lookup-error');
     }
+  }
+
+  /**
+   * Direct visitor-resident call (docs/modulos/kiosco-voz-gpt-live.md,
+   * "Llamada directa con el residente"). Allows ONLY, in this order (each
+   * step denies with the generic 401):
+   *  a) shape: WebRTC, `publish` or `read`;
+   *  b) the credential: `vigilia-call-<exp>` +
+   *     HMAC(MEDIAMTX_AUTH_SECRET, "direct-call:<path>:<action>:<exp>"), bound to
+   *     THIS path and action, not expired (compared in constant time, also for
+   *     a path that is not a call path);
+   *  c) the path is `call/<uuid>/visitor|resident` of a call that is still LIVE
+   *     (`DirectCallRegistry`, ringing or connected).
+   * The backend mints a `publish` only for the caller's own side and a `read`
+   * only for the other side (`signalingPathFor`), so the HMAC binding is what
+   * keeps each side on its path. Never the camera paths, `api` or RTSP.
+   */
+  private authorizeDirectCall(
+    request: MediamtxAuthRequest,
+  ): MediamtxAuthDecision {
+    if (!this.secret) {
+      this.warnMissingSecretOnce();
+      return deny('secret-not-configured');
+    }
+    if (request.protocol !== ALLOWED_PROTOCOL) {
+      return deny('protocol-not-allowed');
+    }
+    const action =
+      request.action === PUBLISH_ACTION
+        ? 'publish'
+        : request.action === READ_ACTION
+          ? 'read'
+          : null;
+    if (action === null) {
+      return deny('action-not-allowed');
+    }
+    const verdict = verifyDirectCallCredential(this.secret, {
+      user: request.user,
+      password: request.password,
+      path: request.path,
+      action,
+    });
+    const callPath = parseDirectCallPath(request.path);
+    if (!verdict.valid) {
+      return deny(
+        verdict.reason === 'expired' ? 'credential-expired' : 'bad-credentials',
+      );
+    }
+    if (callPath === null) {
+      return deny('unknown-path');
+    }
+    return this.directCalls.isLive(callPath.callId)
+      ? { allowed: true }
+      : deny('call-not-live');
   }
 
   /**
