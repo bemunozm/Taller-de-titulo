@@ -842,6 +842,9 @@ pathDefaults:
 paths:
   '~^call/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/(visitor|resident)$':
     source: publisher
+    # pathDefaults sets sourceOnDemand: yes, which MediaMTX 1.22 rejects
+    # for publisher paths (the server refuses to start).
+    sourceOnDemand: no
     record: no
     maxReaders: 2
   # example:
