@@ -21,7 +21,7 @@ import { KIOSK_SCREENSAVER_AFTER_MS } from '@/components/concierge/KioskScreensa
 import { KIOSK_PING_FAILURES_BEFORE_DOWN, KIOSK_PING_INTERVAL_MS, KIOSK_PING_RECHECK_MS, KIOSK_PING_RECOVERY_MS } from '@/hooks/kiosk/useKioskConnectivity'
 import { KIOSK_QR_RESULT_MS, KIOSK_QR_SCAN_TIMEOUT_MS } from '@/hooks/kiosk/useKioskQrRedeem'
 import type { LiveVoiceCallbacks, LiveVoiceOptions } from '@/services/liveVoiceTransport'
-import { DigitalConciergeView } from './DigitalConciergeView'
+import { DigitalConciergeView, KIOSK_DIRECT_CALL_STATUS_POLL_MS } from './DigitalConciergeView'
 
 interface VoiceSessionInfo {
   sessionId: string
@@ -2284,5 +2284,140 @@ describe('DigitalConciergeView: QR de visitas (camino del inicio)', () => {
     expect(kioskCredentialStore.get()).toBeNull()
     expect(screen.getByRole('heading', { name: 'Emparejar este kiosko' })).toBeInTheDocument()
     expect(qrScanner.stop).toHaveBeenCalled()
+  })
+})
+
+// ------------------------------------------------------------ llamada directa con el residente (§17)
+
+const directMedia = vi.hoisted(() => ({
+  options: [] as Array<{ microphoneTrack: unknown; signaling: { publish: (offer: string) => Promise<string>; listen: (offer: string) => Promise<string> } }>,
+  close: vi.fn(),
+}))
+vi.mock('@/services/directCallTransport', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/services/directCallTransport')>()
+  return {
+    ...actual,
+    connectDirectCallMedia: vi.fn(async (options: (typeof directMedia.options)[number]) => {
+      directMedia.options.push(options)
+      return { close: directMedia.close, resumePlayback: async () => true }
+    }),
+  }
+})
+
+describe('DigitalConciergeView: llamada directa con el residente', () => {
+  const CALL_ID = '0f8b2c1e-3333-4333-8333-333333333333'
+  const DIRECT_END_URL = `/concierge/session/${SESSION_ID}/direct-call/end`
+  const micTrack = { kind: 'audio', stop: vi.fn() }
+  let statusBody: Record<string, unknown>
+
+  beforeEach(() => {
+    kioskCredentialStore.save(CREDENTIAL)
+    directMedia.options.length = 0
+    statusBody = { active: true, residentResponse: 'pending', visitId: 'v-1', entryRegistered: null }
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: vi.fn(async () => ({ getTracks: () => [micTrack], getAudioTracks: () => [micTrack] })) },
+    })
+    mockBackend()
+    const base = apiMock.request.getMockImplementation()
+    apiMock.request.mockImplementation(async (config: RequestConfig) => {
+      const url = config.url ?? ''
+      if (url.includes('/direct-call/whip') || url.includes('/direct-call/whep')) return { data: { answer: 'v=0 answer' } }
+      if (url === DIRECT_END_URL) return { data: { ended: true } }
+      if (url === `/concierge/session/${SESSION_ID}/status`) return { data: statusBody }
+      return base?.(config)
+    })
+  })
+
+  async function startDirectCall(): Promise<FakeVoiceConnection> {
+    const connection = await startCall()
+    runTool('notificar_residente')
+    emitVoiceEvent({ type: 'direct_call', phase: 'ringing', callId: CALL_ID, connectTimeoutMs: 30_000, maxDurationMs: 180_000 })
+    emitVoiceEvent({ type: 'call_ended', reason: 'handoff' })
+    await flush()
+    return connection
+  }
+
+  it('el handoff cierra solo a Sofía (conserva el micrófono) y muestra "Comunicando con el residente"', async () => {
+    const connection = await startDirectCall()
+
+    expect(connection.close).toHaveBeenCalledWith({ keepMicrophone: true })
+    expect(micTrack.stop).not.toHaveBeenCalled()
+    expect(screen.getByText('Comunicando con el residente')).toBeInTheDocument()
+    // La sesión sigue: nadie llamó a /voice/sessions/:id/end ni volvió al inicio.
+    expect(requestsTo(END_URL)).toHaveLength(0)
+    expect(screen.getByRole('button', { name: /Terminar llamada/ })).toBeInTheDocument()
+    // WHIP/WHEP con el mismo micrófono y la credencial del kiosko.
+    expect(directMedia.options[0].microphoneTrack).toBe(micTrack)
+    await directMedia.options[0].signaling.publish('v=0 offer')
+    expect(requestsTo('/direct-call/whip')[0].data).toEqual({ callId: CALL_ID, offer: 'v=0 offer' })
+  })
+
+  it('connected → "Hablando con el residente"; Colgar cuelga SOLO esa conversación y queda esperando la decisión', async () => {
+    await startDirectCall()
+    emitVoiceEvent({ type: 'direct_call', phase: 'connected', callId: CALL_ID, maxDurationMs: 180_000 })
+
+    expect(screen.getByText('Hablando con el residente')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Colgar' }))
+    await flush()
+
+    expect(requestsTo(DIRECT_END_URL)).toHaveLength(1)
+    expect(requestsTo(END_URL)).toHaveLength(0)
+    expect(directMedia.close).toHaveBeenCalled()
+    expect(micTrack.stop).toHaveBeenCalled()
+    expect(screen.getByText('Esperando la decisión del residente')).toBeInTheDocument()
+    expect(screen.getByText(/Colgaste\./)).toBeInTheDocument()
+  })
+
+  it('"Terminar llamada" hablando con el residente también cuelga solo esa conversación', async () => {
+    await startDirectCall()
+    emitVoiceEvent({ type: 'direct_call', phase: 'connected', callId: CALL_ID, maxDurationMs: 180_000 })
+    hangUp()
+    await flush()
+    expect(requestsTo(DIRECT_END_URL)).toHaveLength(1)
+    expect(requestsTo(END_URL)).toHaveLength(0)
+  })
+
+  it('ended con requestPending: espera; la decisión llega por visitor:response y la llamada termina con ese resultado', async () => {
+    await startDirectCall()
+    emitVoiceEvent({ type: 'direct_call', phase: 'connected', callId: CALL_ID, maxDurationMs: 180_000 })
+    emitVoiceEvent({ type: 'direct_call', phase: 'ended', callId: CALL_ID, cause: 'resident_hangup', requestPending: true })
+
+    expect(screen.getByText('Esperando la decisión del residente')).toBeInTheDocument()
+    expect(screen.getByText(/El residente terminó la conversación/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Colgar' })).not.toBeInTheDocument()
+
+    emitResidentResponse({ approved: true, entryRegistered: true, access: 'pedestrian' })
+    await flush()
+
+    expect(screen.getByText('Llamada terminada')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Volver al inicio' })).toBeInTheDocument()
+    expect(requestsTo(END_URL)).toHaveLength(0)
+  })
+
+  it('pendiente tras cortar: /status de respaldo trae la decisión si el socket no la entrega', async () => {
+    await startDirectCall()
+    emitVoiceEvent({ type: 'direct_call', phase: 'ended', callId: CALL_ID, cause: 'connect_timeout', requestPending: true })
+    statusBody = { active: true, residentResponse: 'denied', visitId: 'v-1', entryRegistered: null }
+    await flush(KIOSK_DIRECT_CALL_STATUS_POLL_MS)
+    await flush()
+    expect(screen.getByText('Llamada terminada')).toBeInTheDocument()
+  })
+
+  it('el aviso de cierre automático (closing) no aparece durante la llamada directa', async () => {
+    await startDirectCall()
+    emitVoiceEvent({ type: 'closing', reason: 'silence', deadlineMs: 8_000, expectFarewell: false })
+    expect(screen.queryByText('La llamada terminará en unos segundos')).not.toBeInTheDocument()
+  })
+
+  it('session.closed de Sofía tras el traspaso no corta la llamada', async () => {
+    await startCall()
+    emitVoiceEvent({ type: 'direct_call', phase: 'ringing', callId: CALL_ID, connectTimeoutMs: 30_000, maxDurationMs: 180_000 })
+    act(() => {
+      voiceCallbacks().onSessionClosed?.()
+    })
+    emitVoiceEvent({ type: 'call_ended', reason: 'handoff' })
+    await flush(KIOSK_SESSION_CLOSED_GRACE_MS + 1_000)
+    expect(screen.getByText('Comunicando con el residente')).toBeInTheDocument()
   })
 })

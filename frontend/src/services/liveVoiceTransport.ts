@@ -85,11 +85,19 @@ export interface LiveVoiceOptions<T extends LiveVoiceNegotiation> {
   audio?: HTMLAudioElement;
 }
 
+export interface LiveVoiceCloseOptions {
+  /** No detiene el micrófono: su dueño lo sigue usando (llamada directa) y lo detiene después. */
+  keepMicrophone?: boolean;
+}
+
 export interface LiveVoiceConnection<T extends LiveVoiceNegotiation> {
   /** Respuesta del backend a `negotiate`. */
   session: T;
-  /** Idempotente: cierra data channel, peer connection, micrófono y audio. */
-  close: () => void;
+  /**
+   * Idempotente: cierra data channel, peer connection, micrófono y audio. Con `keepMicrophone` el micrófono queda
+   * vivo para quien lo pidió: el traspaso a la llamada directa con el residente lo reutiliza (`call_ended handoff`).
+   */
+  close: (options?: LiveVoiceCloseOptions) => void;
   /**
    * Micrófono de la llamada (el mismo que va por WebRTC). Opcional para no romper dobles de prueba: lo usa el
    * corte asistido del cierre (`callClosingAssist`) para saber si el visitante está hablando.
@@ -163,7 +171,7 @@ export async function connectLiveVoice<T extends LiveVoiceNegotiation>(
     }
   };
 
-  const close = () => {
+  const close = (closeOptions: LiveVoiceCloseOptions = {}) => {
     if (closed) {
       return;
     }
@@ -183,7 +191,9 @@ export async function connectLiveVoice<T extends LiveVoiceNegotiation>(
     } catch {
       // Ya cerrado.
     }
-    microphone.getTracks().forEach((track) => track.stop());
+    if (!closeOptions.keepMicrophone) {
+      microphone.getTracks().forEach((track) => track.stop());
+    }
     audio.pause();
     audio.srcObject = null;
     try {

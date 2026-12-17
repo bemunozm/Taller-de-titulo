@@ -342,6 +342,12 @@ sub.ontrack = (e) => { audioEl.srcObject = new MediaStream([e.track]); audioEl.p
 
 **Detalle de la solicitud** (`GET /concierge/session/:id/request`) agrega `canTalk: boolean` (la solicitud espera respuesta, la visita sigue en la llamada de voz y nadie tomó una llamada directa) y `visitorWantsToTalk: boolean`. El aviso `intercom.call` de "pide hablar" trae `data.visitorWantsToTalk: true` y título "La visita pide hablar contigo".
 
+### Frontend
+
+- `frontend/src/helpers/directCall.ts`: espejo del contrato (eventos, causas, parseo). `services/directCallTransport.ts`: WHIP (micrófono, `sendonly`) + WHEP (`recvonly`) con espera de ICE completa, reintento de `peer_not_ready` cada 1 s dentro de la ventana, `getStats` para saber si llega audio y quién habla; nunca detiene el micrófono (es de quien lo pidió).
+- Visita: `services/visitorDirectCall.ts` (sin React) lo usan el kiosko fijo (`DigitalConciergeView`) y el celular (`visitorCallController`). `call_ended handoff` cierra el par de OpenAI con `close({ keepMicrophone: true })`; el residente suena en un `<audio>` propio (Sofía puede estar terminando su frase). "Colgar" con el residente en línea cuelga solo esa conversación (`direct-call/end`); después, "Colgar"/"Terminar llamada" sí cierra la sesión. Con `requestPending` se espera la decisión por `visitor:response` y `/status` de respaldo.
+- Residente: `services/residentDirectCall.ts` (store de la app, una llamada a la vez) + `ResidentDirectCallHost` (audio, `concierge:direct_call`, vibración ante "pide hablar"). "Hablar" en `ArrivalRequestCard` e `IntercomCard` solo con `canTalk`; dentro de la llamada "Dejar entrar", "Rechazar" (mismo `/respond`) y "Colgar". El micrófono se pide ANTES de tomar la llamada: un permiso denegado no le quita la llamada a otro residente. Si el audio no conecta, el residente cuelga solo (no deja a la visita esperando 30 s).
+
 ### MediaMTX
 
 - `mediamtx-auth.service.ts` (lista blanca, fail-closed) agrega UNA rama: usuario `vigilia-call-<vence>` + `HMAC-SHA256(MEDIAMTX_AUTH_SECRET, "direct-call:<ruta>:<acción>:<vence>")` (`mediamtx/direct-call-credentials.ts`), solo WebRTC, solo `publish`/`read`, solo `call/<uuid>/visitor|resident` de una llamada VIVA (`DirectCallRegistry`), con vencimiento de 60 s. La credencial la acuña el backend por cada reenvío: `publish` solo de la ruta propia, `read` solo de la del otro (`signalingPathFor`). El navegador nunca la ve. Todo lo demás no cambia; el Basic del backend de cámaras ya no lee nada bajo `call/` (espacio reservado).

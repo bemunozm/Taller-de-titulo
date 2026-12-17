@@ -2,6 +2,12 @@ import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import api from '@/lib/axios';
 import { KIOSK_VOICE_START_REQUEST_TIMEOUT_MS } from '@/helpers/kioskTimings';
 import { syncServerClockFrom } from '@/helpers/serverClock';
+import { toApiError } from '@/helpers/httpErrors';
+import {
+  parseDirectCallStartResponse,
+  type DirectCallSignalingKind,
+  type DirectCallStartResponse,
+} from '@/helpers/directCall';
 import { kioskCredentialStore, type KioskCredential } from '@/services/kioskCredentialStore';
 
 // El contrato del evento de voz vive en un módulo puro que también usa el kiosco virtual (sin esta API).
@@ -71,6 +77,13 @@ export interface SessionRequestDetail {
   visitorMessage: string | null;
   /** `false`: ya se respondió o venció. */
   awaitingResponse: boolean;
+  /**
+   * Se puede hablar ahora con la visita ("Hablar"): la solicitud espera, la visita sigue en la llamada de voz y
+   * nadie tomó una llamada directa. Ausente en un backend anterior: `false`.
+   */
+  canTalk: boolean;
+  /** La visita le pidió a Sofía hablar con el residente. */
+  visitorWantsToTalk: boolean;
   visitorName: string;
   /** Patente completa que declaró el visitante; `null` si no dio una. */
   plate: string | null;
@@ -112,6 +125,8 @@ export function parseSessionRequest(raw: unknown): SessionRequestDetail | null {
     attempt: data.attempt === 2 ? 2 : 1,
     visitorMessage: data.attempt === 2 ? nonEmptyString(data.visitorMessage) : null,
     awaitingResponse: data.awaitingResponse !== false,
+    canTalk: data.canTalk === true,
+    visitorWantsToTalk: data.visitorWantsToTalk === true,
     visitorName: nonEmptyString(data.visitorName) ?? 'Visitante',
     plate: nonEmptyString(data.plate),
     unitIdentifier: nonEmptyString(data.unitIdentifier),
@@ -270,6 +285,24 @@ function sessionPath(sessionId: string, action: string): string {
   return `/concierge/session/${encodeURIComponent(sessionId)}/${action}`;
 }
 
+/** WHIP/WHEP go through the backend to MediaMTX: a little more than its forward timeout. */
+export const DIRECT_CALL_SIGNALING_TIMEOUT_MS = 15_000;
+
+/** Never the SDP nor the backend's raw text: the UI picks its words by status and `code`. */
+const DIRECT_CALL_ERROR_FALLBACK = 'No se pudo conectar la llamada con la visita.';
+
+function readAnswer(data: unknown): string {
+  const answer = typeof data === 'object' && data !== null ? (data as Record<string, unknown>).answer : undefined;
+  if (typeof answer !== 'string' || !answer.startsWith('v=0')) {
+    throw new Error('Respuesta inválida de la señalización de la llamada directa');
+  }
+  return answer;
+}
+
+function readEnded(data: unknown): boolean {
+  return typeof data === 'object' && data !== null && (data as Record<string, unknown>).ended === true;
+}
+
 /**
  * API del Conserje Digital.
  *
@@ -367,6 +400,84 @@ export class ConciergeAPI {
     const detail = parseSessionRequest(response.data);
     if (!detail) throw new Error('Respuesta inválida del detalle de la solicitud');
     return detail;
+  }
+
+  // ------------------------------------------------------------ llamada directa (§17)
+
+  /**
+   * El residente toma la llamada directa ("Hablar"). 409: otro residente la tomó, la visita ya no está en la
+   * llamada o la solicitud ya no espera (sin `code`: se distingue por el mensaje, ver `classifyStartConflict`).
+   * Los errores salen como `ApiError`.
+   */
+  static async startDirectCall(sessionId: string): Promise<DirectCallStartResponse> {
+    let data: unknown;
+    try {
+      ({ data } = await api.post<unknown>(sessionPath(sessionId, 'direct-call')));
+    } catch (error) {
+      throw toApiError(error, DIRECT_CALL_ERROR_FALLBACK);
+    }
+    const parsed = parseDirectCallStartResponse(data);
+    if (!parsed) throw new Error('Respuesta inválida al tomar la llamada directa');
+    return parsed;
+  }
+
+  /** WHIP/WHEP del residente: devuelve el answer SDP. `409 peer_not_ready` sale como `ApiError` con ese `code`. */
+  static async signalDirectCall(
+    sessionId: string,
+    kind: DirectCallSignalingKind,
+    callId: string,
+    offer: string,
+  ): Promise<string> {
+    try {
+      const { data } = await api.post<unknown>(
+        sessionPath(sessionId, `direct-call/${kind}`),
+        { callId, offer },
+        { timeout: DIRECT_CALL_SIGNALING_TIMEOUT_MS },
+      );
+      return readAnswer(data);
+    } catch (error) {
+      throw toApiError(error, DIRECT_CALL_ERROR_FALLBACK);
+    }
+  }
+
+  /** Colgar la llamada directa (residente). Idempotente: `false` si ya había terminado. */
+  static async endDirectCall(sessionId: string): Promise<boolean> {
+    try {
+      const { data } = await api.post<unknown>(sessionPath(sessionId, 'direct-call/end'));
+      return readEnded(data);
+    } catch (error) {
+      throw toApiError(error, DIRECT_CALL_ERROR_FALLBACK);
+    }
+  }
+
+  /** WHIP/WHEP del kiosko fijo (lado de la visita, credencial del dispositivo). */
+  static async kioskSignalDirectCall(
+    sessionId: string,
+    kind: DirectCallSignalingKind,
+    callId: string,
+    offer: string,
+  ): Promise<string> {
+    try {
+      const data = await kioskRequest<unknown>({
+        method: 'POST',
+        url: sessionPath(sessionId, `direct-call/${kind}`),
+        data: { callId, offer },
+        timeout: DIRECT_CALL_SIGNALING_TIMEOUT_MS,
+      });
+      return readAnswer(data);
+    } catch (error) {
+      throw toApiError(error, DIRECT_CALL_ERROR_FALLBACK);
+    }
+  }
+
+  /** Colgar la llamada directa desde el kiosko fijo (solo esa conversación; la sesión sigue). */
+  static async kioskEndDirectCall(sessionId: string): Promise<boolean> {
+    try {
+      const data = await kioskRequest<unknown>({ method: 'POST', url: sessionPath(sessionId, 'direct-call/end') });
+      return readEnded(data);
+    } catch (error) {
+      throw toApiError(error, DIRECT_CALL_ERROR_FALLBACK);
+    }
   }
 
   /**

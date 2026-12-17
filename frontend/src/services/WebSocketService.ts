@@ -1,10 +1,12 @@
 import { io, type ManagerOptions, type Socket, type SocketOptions } from 'socket.io-client'
 import { parseAnomalyHighlight, parseAnomalyUpdate, type AnomalyHighlight, type AnomalyUpdate } from '@/helpers/securityAlerts'
+import { DIRECT_CALL_RESIDENT_EVENT, parseDirectCallResidentEvent, type DirectCallResidentEvent } from '@/helpers/directCall'
 
 type SocketFactory = (url: string, options: Partial<ManagerOptions & SocketOptions>) => Socket
 type NotificationHandler = (payload: unknown) => void
 type AnomalyHighlightHandler = (highlight: AnomalyHighlight) => void
 type AnomalyUpdateHandler = (update: AnomalyUpdate) => void
+type DirectCallHandler = (event: DirectCallResidentEvent) => void
 type StatusListener = () => void
 
 /**
@@ -102,6 +104,7 @@ export class WebSocketService {
   private readonly notificationCounterHandlers = new Set<NotificationHandler>()
   private readonly anomalyHandlers = new Set<AnomalyHighlightHandler>()
   private readonly anomalyUpdateHandlers = new Set<AnomalyUpdateHandler>()
+  private readonly directCallHandlers = new Set<DirectCallHandler>()
   private readonly statusListeners = new Set<StatusListener>()
 
   constructor(createSocket: SocketFactory = io) {
@@ -200,6 +203,20 @@ export class WebSocketService {
       })
     })
 
+    socket.on(DIRECT_CALL_RESIDENT_EVENT, (payload: unknown) => {
+      const event = parseDirectCallResidentEvent(payload)
+      if (!event) {
+        return
+      }
+      this.directCallHandlers.forEach((handler) => {
+        try {
+          handler(event)
+        } catch {
+          // Aislado a propósito: el error es del handler, no del socket.
+        }
+      })
+    })
+
     socket.on(ANOMALY_UPDATED_EVENT, (payload: unknown) => {
       const update = parseAnomalyUpdate(payload)
       if (!update) {
@@ -287,6 +304,14 @@ export class WebSocketService {
     this.anomalyUpdateHandlers.add(handler)
     return () => {
       this.anomalyUpdateHandlers.delete(handler)
+    }
+  }
+
+  /** `concierge:direct_call` (llamada directa con una visita) ya validado; lo demás se descarta. */
+  onDirectCall(handler: DirectCallHandler): () => void {
+    this.directCallHandlers.add(handler)
+    return () => {
+      this.directCallHandlers.delete(handler)
     }
   }
 

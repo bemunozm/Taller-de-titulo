@@ -7,6 +7,7 @@ import { useRegisterArrivalCard } from '@/hooks/arrivalCardPresence'
 import {
   countPendingArrivals,
   findPendingArrival,
+  toPendingArrival,
   useArrivalRequest,
   type PendingArrival,
 } from '@/hooks/useArrivalRequest'
@@ -17,6 +18,8 @@ import { INSIST_REQUEST_TITLE, IntercomInsistNotice } from '@/components/notific
 import { LicensePlate } from '@/components/visits/LicensePlate'
 import { displayPlate } from '@/helpers/notifications'
 import { useSessionRequest } from '@/hooks/useSessionRequest'
+import { residentDirectCall, useIsAnyDirectCallLive, useResidentDirectCall } from '@/services/residentDirectCall'
+import { ResidentCallPanel, TalkButton, TalkRequestNote } from '@/components/direct-call/ResidentCallPanel'
 import { BRAND_BUTTON_FIT, SECONDARY_BUTTON } from './visitButtonStyles'
 
 /** Cuánto se queda visible el resultado antes de que la tarjeta se retire. */
@@ -29,7 +32,8 @@ type Outcome = 'approved' | 'denied'
 
 /**
  * "Hay alguien en la entrada": la solicitud de llegada del citófono, con el
- * tiempo que queda para responder y los botones Rechazar / Dejar entrar. Se
+ * tiempo que queda para responder y los botones Rechazar / Dejar entrar (y
+ * Hablar, mientras la visita sigue en la llamada con Sofía). Se
  * alimenta de las mismas notificaciones `VISITOR_ARRIVAL` que el diálogo global
  * (que se aparta mientras esta tarjeta esté en pantalla).
  */
@@ -49,15 +53,26 @@ export function ArrivalRequestCard() {
     }
   }, [notifications, arrival, dismissedIds])
 
+  // Avisos de la MISMA visita (el original, "insiste", "pide hablar contigo"): son una sola solicitud.
+  const sameVisitIds = useCallback(
+    (sessionId: string) => notifications.filter((item) => toPendingArrival(item)?.sessionId === sessionId).map((item) => item.id),
+    [notifications],
+  )
+
   const handleDismiss = useCallback(() => {
-    if (arrival) setDismissedIds((current) => new Set(current).add(arrival.notificationId))
+    if (arrival) {
+      setDismissedIds((current) => new Set([...current, arrival.notificationId, ...sameVisitIds(arrival.sessionId)]))
+    }
     setArrival(null)
-  }, [arrival])
+  }, [arrival, sameVisitIds])
 
   if (!arrival) return null
 
-  // Las demás solicitudes que esperan su turno (la de la tarjeta no cuenta).
-  const moreWaiting = countPendingArrivals(notifications, new Set([...dismissedIds, arrival.notificationId]))
+  // Las demás solicitudes que esperan su turno (la de la tarjeta y otros avisos de la misma visita no cuentan).
+  const moreWaiting = countPendingArrivals(
+    notifications,
+    new Set([...dismissedIds, arrival.notificationId, ...sameVisitIds(arrival.sessionId)]),
+  )
 
   return (
     <ArrivalCard
@@ -92,6 +107,12 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
   const now = useServerNow(15_000)
   const [outcome, setOutcome] = useState<Outcome | null>(null)
   const cardRef = useRef<HTMLElement>(null)
+  // Llamada directa con la visita ("Hablar"): vive en un store de la app, no en esta tarjeta.
+  const call = useResidentDirectCall(arrival.sessionId)
+  const anyCallLive = useIsAnyDirectCallLive()
+  const callLive = call !== null && (call.phase === 'starting' || call.phase === 'ringing' || call.phase === 'connected')
+  // El aviso o el detalle: la marca no se borra una vez puesta.
+  const visitorWantsToTalk = detail?.visitorWantsToTalk === true || arrival.visitorWantsToTalk === true
 
   // La tarjeta reemplaza al diálogo global: una solicitud nueva no puede pasar
   // inadvertida aunque el residente esté mirando más abajo en la lista. Se monta
@@ -122,6 +143,10 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
     const result = await request.respond(approved)
     if (!result) return
 
+    if (result.status === 'approved' || result.status === 'approved-not-opened' || result.status === 'denied') {
+      // Decidido dentro de la llamada: el backend la cierra solo; aquí se deja de sonar de inmediato.
+      residentDirectCall.afterDecision(arrival.sessionId)
+    }
     if (result.status === 'approved') {
       setOutcome('approved')
       toast.success(result.message)
@@ -142,6 +167,28 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
     minutesAgo < 1 ? `${arrivedVerb} hace un momento` : `${arrivedVerb} hace ${minutesAgo} ${minutesAgo === 1 ? 'minuto' : 'minutos'}`
 
   const actionsDisabled = isProcessing || !sessionStatus?.active || isExpired
+  const canTalk = detail?.canTalk === true && !anyCallLive && !actionsDisabled
+
+  const rejectButton = (
+    <button
+      type="button"
+      className={`${SECONDARY_BUTTON} flex-1 lg:flex-none`}
+      disabled={actionsDisabled}
+      onClick={() => void handleRespond(false)}
+    >
+      {pendingAnswer === false ? 'Rechazando…' : 'Rechazar'}
+    </button>
+  )
+  const admitButton = (
+    <Button
+      color="brand"
+      className={`${BRAND_BUTTON_FIT} flex-1 lg:flex-none`}
+      disabled={actionsDisabled}
+      onClick={() => void handleRespond(true)}
+    >
+      {pendingAnswer === true ? 'Abriendo…' : 'Dejar entrar'}
+    </Button>
+  )
 
   return (
     <section
@@ -184,6 +231,13 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
         />
       ) : null}
 
+      {visitorWantsToTalk && !isClosed && !callLive ? (
+        <TalkRequestNote
+          sessionId={arrival.sessionId}
+          className="flex items-start gap-2.5 rounded-xl bg-accent/12 p-3 text-sm font-semibold text-accent lg:w-full"
+        />
+      ) : null}
+
       {fromQr && !isClosed ? (
         <p role="note" className="flex items-start gap-2.5 rounded-xl bg-warning/16 p-3 text-sm font-semibold text-warning lg:w-full">
           <ExclamationTriangleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
@@ -217,25 +271,28 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
         <p role="status" className="text-sm text-fg-muted">
           La solicitud venció. El visitante ya no está esperando respuesta.
         </p>
+      ) : callLive ? (
+        <div className="flex flex-col gap-2 lg:w-full">
+          <ResidentCallPanel call={call} tone="surface" decisionActions={<>{rejectButton}{admitButton}</>} />
+          {error ? (
+            <p role="alert" className="text-sm text-danger">
+              {error}
+            </p>
+          ) : null}
+        </div>
       ) : (
         <div className="flex flex-col gap-2 lg:items-end">
+          {call !== null ? <ResidentCallPanel call={call} tone="surface" decisionActions={null} /> : null}
+          {canTalk ? (
+            <TalkButton
+              sessionId={arrival.sessionId}
+              requested={visitorWantsToTalk}
+              className={`${SECONDARY_BUTTON} w-full ${visitorWantsToTalk ? 'border-accent text-accent' : ''}`}
+            />
+          ) : null}
           <div className="flex gap-2.5">
-            <button
-              type="button"
-              className={`${SECONDARY_BUTTON} flex-1 lg:flex-none`}
-              disabled={actionsDisabled}
-              onClick={() => void handleRespond(false)}
-            >
-              {pendingAnswer === false ? 'Rechazando…' : 'Rechazar'}
-            </button>
-            <Button
-              color="brand"
-              className={`${BRAND_BUTTON_FIT} flex-1 lg:flex-none`}
-              disabled={actionsDisabled}
-              onClick={() => void handleRespond(true)}
-            >
-              {pendingAnswer === true ? 'Abriendo…' : 'Dejar entrar'}
-            </Button>
+            {rejectButton}
+            {admitButton}
           </div>
           {error ? (
             <p role="alert" className="text-sm text-danger">

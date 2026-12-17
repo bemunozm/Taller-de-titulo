@@ -11,6 +11,7 @@ import { renderWithProviders } from '@/test/renderWithProviders'
 import type { NotificationItem } from '@/types/notifications'
 import { ResponseCard } from './ResponseCard'
 import { responseDialog, useOpenResponseId } from './responseDialogStore'
+import { residentDirectCall } from '@/services/residentDirectCall'
 
 const detections = vi.hoisted(() => ({
   respondToPendingDetection: vi.fn(),
@@ -750,5 +751,113 @@ describe('ResponseCard: otras variantes', () => {
     expect(screen.getByText('2:00')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Ver' }))
     expect(screen.getByTestId('path')).toHaveTextContent('/notifications')
+  })
+})
+
+describe('ResponseCard: hablar con la visita (llamada directa)', () => {
+  const CALL_ID = '0f8b2c1e-5555-4555-8555-555555555555'
+  const respondCalls = () => apiMock.post.mock.calls.filter(([url]) => String(url).endsWith('/respond'))
+
+  function mockConcierge() {
+    apiMock.post.mockImplementation((url: string) => {
+      if (url.endsWith('/status')) return Promise.resolve({ data: { active: true, residentResponse: 'pending' } })
+      if (url.endsWith('/respond')) return Promise.resolve({ data: { entryRegistered: true } })
+      return Promise.reject(new Error(`URL inesperada: ${url}`))
+    })
+  }
+
+  function fakeCall() {
+    const track = { kind: 'audio', stop: vi.fn() }
+    const media = { close: vi.fn(), resumePlayback: vi.fn(async () => true) }
+    const api = {
+      start: vi.fn(async () => ({
+        sessionId: 'session-1',
+        callId: CALL_ID,
+        side: 'resident' as const,
+        phase: 'ringing' as const,
+        connectTimeoutMs: 30_000,
+        maxDurationMs: 180_000,
+      })),
+      signal: vi.fn(async () => 'v=0 answer'),
+      end: vi.fn(async () => true),
+    }
+    residentDirectCall.reset({
+      api,
+      requestMicrophone: async () => ({ getAudioTracks: () => [track], getTracks: () => [track] }) as unknown as MediaStream,
+      connectMedia: async () => media,
+      isSupported: () => true,
+      now: () => Date.now(),
+    })
+    return { api, media }
+  }
+
+  afterEach(() => {
+    residentDirectCall.reset()
+  })
+
+  it('sin canTalk no ofrece "Hablar"', async () => {
+    mockConcierge()
+    fakeCall()
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ canTalk: false }) }))
+    renderCard(intercom(), 'dialog')
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sí, que pase' })).toBeEnabled())
+    expect(screen.queryByRole('button', { name: 'Hablar' })).not.toBeInTheDocument()
+  })
+
+  it('"La visita pide hablar contigo" (aviso o detalle) y "Hablar" con canTalk', async () => {
+    mockConcierge()
+    fakeCall()
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ canTalk: true }) }))
+    renderCard(makeIntercomCall({ createdAt: iso(-120_000), expiresAt: iso(14 * 60_000 + 40_000) }, { visitorWantsToTalk: true }), 'dialog')
+    expect(await screen.findByText('La visita pide hablar contigo')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Hablar' })).toBeEnabled()
+  })
+
+  it('en el pop-up: Hablar → en llamada con Dejar entrar, Rechazar y Colgar; Rechazar decide y deja de sonar', async () => {
+    mockConcierge()
+    const { api, media } = fakeCall()
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ canTalk: true }) }))
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    renderCard(intercom(), 'dialog')
+
+    await user.click(await screen.findByRole('button', { name: 'Hablar' }))
+    expect(api.start).toHaveBeenCalledWith('session-1')
+    act(() => {
+      residentDirectCall.handleEvent({ sessionId: 'session-1', callId: CALL_ID, phase: 'connected', answeredByYou: true })
+    })
+    const panel = screen.getByRole('region', { name: 'Llamada con la visita' })
+    expect(within(panel).getByText('En llamada con la visita')).toBeInTheDocument()
+    expect(within(panel).getByRole('button', { name: 'Dejar entrar' })).toBeInTheDocument()
+    expect(within(panel).getByRole('button', { name: 'Colgar' })).toBeInTheDocument()
+
+    await user.click(within(panel).getByRole('button', { name: 'Rechazar' }))
+    await waitFor(() => expect(respondCalls()).toHaveLength(1))
+    expect(respondCalls()[0][1]).toEqual({ approved: false, visitId: '11111111-1111-4111-8111-111111111111' })
+    expect(media.close).toHaveBeenCalled()
+  })
+
+  it('desde la lista, "Hablar" abre el pop-up para ver la llamada en grande', async () => {
+    mockConcierge()
+    fakeCall()
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ canTalk: true }) }))
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    renderCard(intercom({ id: 'intercom-9' }))
+    await user.click(await screen.findByRole('button', { name: 'Hablar' }))
+    expect(screen.getByTestId('dialog-id')).toHaveTextContent('intercom-9')
+  })
+
+  it('otro residente tomó la llamada: el aviso del socket la cierra y "Hablar" desaparece al refrescar', async () => {
+    mockConcierge()
+    fakeCall()
+    let canTalk = true
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ canTalk }) }))
+    const { queryClient } = renderCard(intercom(), 'dialog')
+    expect(await screen.findByRole('button', { name: 'Hablar' })).toBeInTheDocument()
+    canTalk = false
+    await act(async () => {
+      residentDirectCall.handleEvent({ sessionId: 'session-1', callId: CALL_ID, phase: 'ringing', answeredByYou: false })
+      await queryClient.invalidateQueries({ queryKey: ['concierge', 'session-request'] })
+    })
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Hablar' })).not.toBeInTheDocument())
   })
 })

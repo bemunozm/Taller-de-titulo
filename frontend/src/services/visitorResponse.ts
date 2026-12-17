@@ -22,6 +22,8 @@ export interface VisitorArrivalData {
   attempt?: 1 | 2
   /** Con `attempt: 2`: mensaje que la visita dejó para el residente (solo dentro de la app). */
   visitorMessage?: string
+  /** Aviso "La visita pide hablar contigo" (`data.visitorWantsToTalk: true`). Ausente en los demás. */
+  visitorWantsToTalk?: true
 }
 
 export type VisitorResponseErrorReason =
@@ -101,6 +103,8 @@ export function parseVisitorArrivalData(data: unknown): VisitorArrivalData | nul
     ...(data.attempt === 2
       ? { attempt: 2 as const, visitorMessage: optionalString(data.visitorMessage)?.slice(0, 140) }
       : {}),
+    // Pide hablar con el residente: sin el campo el aviso queda exactamente como antes.
+    ...(data.visitorWantsToTalk === true ? { visitorWantsToTalk: true as const } : {}),
   }
 }
 

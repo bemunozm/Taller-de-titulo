@@ -4,11 +4,15 @@ import {
   CheckCircleIcon,
   ExclamationTriangleIcon,
   MicrophoneIcon,
+  PhoneArrowUpRightIcon,
   PhoneXMarkIcon,
   SpeakerWaveIcon,
+  UserIcon,
   XCircleIcon,
 } from '@heroicons/react/24/outline'
 import { describeCallOutcome } from '@/helpers/visitorCallMessages'
+import { describeVisitorCallEnd, VISITOR_DIRECT_CALL_TEXT } from '@/helpers/directCallMessages'
+import { CallDuration } from '@/components/direct-call/CallDuration'
 import type { VisitorCallState } from '@/services/visitorCallController'
 import { VISITOR_ENTER, VISITOR_SECONDARY_BUTTON } from '../visitorStyles'
 
@@ -52,6 +56,37 @@ function presenceOf(call: VisitorCallState): Presence {
     const icon = call.decision === 'admitted' ? CheckCircleIcon : call.decision === 'denied' ? XCircleIcon : ExclamationTriangleIcon
     return { label: message.title, hint: message.detail, icon, ring: 'still', tone }
   }
+  const direct = call.direct
+  if (direct !== null) {
+    if (direct.phase === 'ringing') {
+      return {
+        label: VISITOR_DIRECT_CALL_TEXT.ringingTitle,
+        hint: direct.mediaProblem ? VISITOR_DIRECT_CALL_TEXT.ringingProblem : VISITOR_DIRECT_CALL_TEXT.ringingDetail,
+        icon: PhoneArrowUpRightIcon,
+        ring: 'wait',
+        tone: direct.mediaProblem ? 'warning' : 'accent',
+      }
+    }
+    if (direct.phase === 'connected') {
+      return {
+        label: VISITOR_DIRECT_CALL_TEXT.connectedTitle,
+        hint: direct.activity.remoteFlowing ? VISITOR_DIRECT_CALL_TEXT.connectedDetail : VISITOR_DIRECT_CALL_TEXT.connectedNoAudio,
+        icon: UserIcon,
+        ring: direct.activity.remoteSpeaking ? 'talk' : direct.activity.localSpeaking ? 'listen' : 'still',
+        tone: 'success',
+      }
+    }
+    if (direct.requestPending) {
+      return {
+        label: VISITOR_DIRECT_CALL_TEXT.pendingTitle,
+        hint: `${describeVisitorCallEnd(direct.cause)} Su respuesta aparecerá aquí: mantén esta página abierta.`,
+        icon: BellAlertIcon,
+        ring: 'wait',
+        tone: 'accent',
+      }
+    }
+    return { label: VISITOR_DIRECT_CALL_TEXT.decidedTitle, hint: VISITOR_DIRECT_CALL_TEXT.decidedDetail, icon: BellAlertIcon, ring: 'wait', tone: 'accent' }
+  }
   if (call.unstable) {
     return { label: 'Recuperando la conexión…', hint: 'No cierres esta página.', icon: ExclamationTriangleIcon, ring: 'wait', tone: 'warning' }
   }
@@ -81,6 +116,8 @@ function announcementOf(call: VisitorCallState): string {
   if (call.phase === 'ended') return 'Terminando la llamada.'
   if (call.phase !== 'live') return 'Conectando con Sofía.'
   if (call.decision !== null) return describeCallOutcome(call.decision, call.access).detail
+  if (call.direct?.phase === 'ringing') return 'Te estamos comunicando con el residente.'
+  if (call.direct?.phase === 'connected') return 'Hablando con el residente.'
   if (call.awaitingResident) return 'Esperando la respuesta del residente.'
   return 'En llamada con Sofía, la conserje digital.'
 }
@@ -121,6 +158,8 @@ export function VisitorCallScreen({ call, confirmingHangUp, onAskHangUp, onCance
   const turnCount = call.turns.length
   const lastLength = call.turns[turnCount - 1]?.text.length ?? 0
   const canHangUp = call.phase === 'starting' || call.phase === 'live'
+  // Con el residente en línea, "Colgar" termina solo esa conversación: la solicitud sigue esperando su decisión.
+  const talkingToResident = call.direct !== null && (call.direct.phase === 'ringing' || call.direct.phase === 'connected')
 
   useEffect(() => {
     headingRef.current?.focus({ preventScroll: true })
@@ -172,13 +211,20 @@ export function VisitorCallScreen({ call, confirmingHangUp, onAskHangUp, onCance
         </div>
         <div aria-hidden="true" className="mt-5 min-w-0 [@media(max-height:480px)]:mt-0">
           <p className="text-[1.5rem] leading-tight font-semibold tracking-[-0.02em] text-balance">{presence.label}</p>
+          {call.direct?.phase === 'connected' && call.direct.connectedAt !== null && call.decision === null ? (
+            <CallDuration
+              since={call.direct.connectedAt}
+              maxDurationMs={call.direct.maxDurationMs}
+              className="mt-1 block text-base font-semibold text-success"
+            />
+          ) : null}
           <p className="mx-auto mt-2 min-h-10 max-w-xs text-sm text-pretty text-fg-muted [@media(max-height:480px)]:mx-0 [@media(max-height:480px)]:min-h-0">
             {presence.hint}
           </p>
         </div>
       </div>
 
-      {call.phase === 'live' && call.closing ? (
+      {call.phase === 'live' && call.closing && call.direct === null ? (
         <div role="status" className="mt-4 rounded-2xl bg-surface p-3 ring-1 ring-hairline">
           <p className="text-sm font-medium text-fg">La llamada terminará en unos segundos</p>
           <div aria-hidden="true" className="mt-2 h-1 overflow-hidden rounded-full bg-hairline">
@@ -187,9 +233,13 @@ export function VisitorCallScreen({ call, confirmingHangUp, onAskHangUp, onCance
         </div>
       ) : null}
 
-      {call.audioBlocked ? (
+      {call.audioBlocked || call.direct?.playbackBlocked ? (
         <div role="alert" className="mt-4 flex flex-col gap-3 rounded-2xl bg-warning/10 p-4 ring-1 ring-warning/30">
-          <p className="text-sm text-fg">Tu navegador silenció la llamada. Toca el botón para escuchar a Sofía.</p>
+          <p className="text-sm text-fg">
+            {call.direct?.playbackBlocked
+              ? 'Tu navegador silenció la llamada. Toca el botón para escuchar al residente.'
+              : 'Tu navegador silenció la llamada. Toca el botón para escuchar a Sofía.'}
+          </p>
           <button type="button" onClick={onResumeAudio} className={VISITOR_SECONDARY_BUTTON}>
             <SpeakerWaveIcon aria-hidden="true" className="size-5" />
             Activar sonido
@@ -241,10 +291,16 @@ export function VisitorCallScreen({ call, confirmingHangUp, onAskHangUp, onCance
         {confirmingHangUp ? (
           <div role="alertdialog" aria-labelledby={confirmTitleId} className="rounded-[22px] border border-border bg-surface p-4 shadow-card">
             <p id={confirmTitleId} className="text-base font-semibold text-fg">
-              ¿Terminar la llamada?
+              {talkingToResident ? '¿Colgar al residente?' : '¿Terminar la llamada?'}
             </p>
             <p className="mt-1 text-sm text-fg-muted">
-              {call.awaitingResident ? 'Si cuelgas ahora, el residente ya no podrá responderte.' : 'La llamada con Sofía se cortará.'}
+              {talkingToResident
+                ? 'La conversación terminará, pero el residente todavía podrá decidir si entras.'
+                : call.awaitingResident
+                  ? 'Si cuelgas ahora, el residente ya no podrá responderte.'
+                  : call.direct !== null
+                    ? 'La llamada terminará.'
+                    : 'La llamada con Sofía se cortará.'}
             </p>
             <div className="mt-3 grid grid-cols-1 gap-2 min-[440px]:grid-cols-2">
               <button ref={keepRef} type="button" onClick={onCancelHangUp} className={VISITOR_SECONDARY_BUTTON}>

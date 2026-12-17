@@ -4,13 +4,19 @@
  * arrastrar la API del kiosko fijo.
  */
 
+import { parseDirectCallVisitorEvent, type DirectCallVisitorEvent } from '@/helpers/directCall';
+
 export interface ToolExecutionResponse {
   success: boolean;
   data?: unknown;
   error?: string;
 }
 
-export type VoiceCallEndReason = 'finalized' | 'timeout' | 'closed' | 'error';
+/**
+ * `handoff`: a resident took a direct call; ONLY Sofía's voice ended (the session and the request go on). The
+ * client closes the OpenAI peer, keeps the microphone and follows the `direct_call` events.
+ */
+export type VoiceCallEndReason = 'finalized' | 'timeout' | 'closed' | 'error' | 'handoff';
 
 /** Por qué el backend inició el cierre ordenado (espejo de `LiveVoiceClosingReason`). */
 export type VoiceClosingReason = 'farewell' | 'silence' | 'max' | 'tool';
@@ -27,11 +33,13 @@ export type ConciergeVoiceEvent =
   | { type: 'closing'; sessionId: string; reason: VoiceClosingReason; deadlineMs: number; expectFarewell: boolean }
   /** El cierre anunciado se canceló: el aviso desaparece y el cliente no cuelga. */
   | { type: 'closing_cancelled'; sessionId: string }
-  | { type: 'call_ended'; sessionId: string; reason: VoiceCallEndReason };
+  | { type: 'call_ended'; sessionId: string; reason: VoiceCallEndReason }
+  /** Direct visitor-resident call (`helpers/directCall.ts`). */
+  | DirectCallVisitorEvent;
 
 export const CONCIERGE_VOICE_EVENT = 'concierge:voice_event';
 
-const VOICE_END_REASONS: readonly string[] = ['finalized', 'timeout', 'closed', 'error'];
+const VOICE_END_REASONS: readonly string[] = ['finalized', 'timeout', 'closed', 'error', 'handoff'];
 const VOICE_CLOSING_REASONS: readonly string[] = ['farewell', 'silence', 'max', 'tool'];
 /** Tope defensivo del plazo anunciado (el backend usa 8 s o OPENAI_LIVE_HANGUP_DELAY_MS, máx. 60 s). */
 const MAX_CLOSING_DEADLINE_MS = 60_000;
@@ -86,6 +94,8 @@ export function parseConciergeVoiceEvent(payload: unknown): ConciergeVoiceEvent 
       return typeof event.reason === 'string' && VOICE_END_REASONS.includes(event.reason)
         ? { type: 'call_ended', sessionId: event.sessionId, reason: event.reason as VoiceCallEndReason }
         : null;
+    case 'direct_call':
+      return parseDirectCallVisitorEvent(event, event.sessionId);
     default:
       return null;
   }

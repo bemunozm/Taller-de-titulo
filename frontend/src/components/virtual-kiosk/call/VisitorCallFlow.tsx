@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { endVisitorCall, endVisitorCallOnUnload, fetchVisitorCallStatus, startVisitorCall } from '@/api/VisitorCallAPI'
+import {
+  endVisitorCall,
+  endVisitorCallOnUnload,
+  endVisitorDirectCall,
+  fetchVisitorCallStatus,
+  signalVisitorDirectCall,
+  startVisitorCall,
+} from '@/api/VisitorCallAPI'
 import { CALL_UNSUPPORTED_MESSAGE, describeCallOutcome, describeCallProblem, HOUSE_UNAVAILABLE_MESSAGE } from '@/helpers/visitorCallMessages'
 import { useCallWakeLock } from '@/hooks/visitor/useCallWakeLock'
 import { connectLiveVoice, requestKioskMicrophone } from '@/services/liveVoiceTransport'
@@ -59,6 +66,7 @@ function useCallController(client: VisitorSessionClient, onGone: () => void): Vi
       socket: new VisitorSocketClient({ getToken }),
       connectVoice: connectLiveVoice,
       requestMicrophone: requestKioskMicrophone,
+      directCall: { signal: signalVisitorDirectCall, end: endVisitorDirectCall },
       onGone: () => onGoneRef.current(),
     })
     setController(created)
@@ -84,6 +92,8 @@ export function VisitorCallFlow({ client, onExit, onGone, onActiveChange, backAt
   const controller = useCallController(client, onGone)
   const call: VisitorCallState = useSyncExternalStore(controller?.subscribe ?? subscribeNothing, controller?.getState ?? getInitialState)
   const audioRef = useRef<HTMLAudioElement>(null)
+  // El residente suena en su propio elemento: Sofía puede estar terminando su frase cuando él ya contesta.
+  const directAudioRef = useRef<HTMLAudioElement>(null)
   const [stage, setStage] = useState<Stage>('house')
   const [houseInput, setHouseInput] = useState('')
   const [houseNumber, setHouseNumber] = useState<string | null>(null)
@@ -140,7 +150,8 @@ export function VisitorCallFlow({ client, onExit, onGone, onActiveChange, backAt
     (house: string) => {
       // Dentro del toque del visitante: activa el audio y recién entonces se pide el micrófono.
       primeAudio(audioRef.current)
-      void controller?.start(house, audioRef.current)
+      primeAudio(directAudioRef.current)
+      void controller?.start(house, audioRef.current, directAudioRef.current)
     },
     [controller],
   )
@@ -201,7 +212,11 @@ export function VisitorCallFlow({ client, onExit, onGone, onActiveChange, backAt
         confirmingHangUp={confirmingHangUp}
         onAskHangUp={() => setConfirmingHangUp(true)}
         onCancelHangUp={() => setConfirmingHangUp(false)}
-        onHangUp={() => controller?.hangUp()}
+        onHangUp={() => {
+          // Con el residente en línea "Colgar" termina solo esa conversación y la llamada sigue: la confirmación se cierra aquí.
+          setConfirmingHangUp(false)
+          controller?.hangUp()
+        }}
         onResumeAudio={() => controller?.resumeAudio()}
       />
     )
@@ -255,6 +270,8 @@ export function VisitorCallFlow({ client, onExit, onGone, onActiveChange, backAt
       {content}
       {/* Vive toda la llamada y se activa con el toque de "Continuar": así iOS Safari deja sonar a Sofía. */}
       <audio ref={audioRef} autoPlay playsInline className="hidden" />
+      {/* Igual para la voz del residente en la llamada directa: se activa en el mismo toque. */}
+      <audio ref={directAudioRef} autoPlay playsInline className="hidden" />
     </>
   )
 }

@@ -49,6 +49,8 @@ import { useVehicleAttempt } from '@/hooks/useVehicleAttempt'
 import { useVehicleResponse } from '@/hooks/useVehicleResponse'
 import { formatChileClock } from '@/helpers/chileTime'
 import type { NotificationItem } from '@/types/notifications'
+import { residentDirectCall, useIsAnyDirectCallLive, useResidentDirectCall } from '@/services/residentDirectCall'
+import { ResidentCallPanel, TalkButton, TalkRequestNote } from '@/components/direct-call/ResidentCallPanel'
 import { responseDialog, useIsResponseHeld } from './responseDialogStore'
 
 export type ResponseCardLayout = 'card' | 'dialog'
@@ -414,6 +416,29 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
   // Segunda y última solicitud de la llamada: la visita insiste (con su mensaje, si dejó uno).
   const insists = (info?.attempt ?? arrival.attempt ?? 1) === 2
   const insistMessage = info?.visitorMessage ?? arrival.visitorMessage ?? null
+  // Llamada directa con la visita ("Hablar"): vive en un store de la app; la tarjeta y el pop-up la muestran igual.
+  const call = useResidentDirectCall(arrival.sessionId)
+  const anyCallLive = useIsAnyDirectCallLive()
+  const callLive = call !== null && (call.phase === 'starting' || call.phase === 'ringing' || call.phase === 'connected')
+  // El aviso o el detalle: la marca no se borra una vez puesta.
+  const wantsToTalk = info?.visitorWantsToTalk === true || arrival.visitorWantsToTalk === true
+  const canTalk = info?.canTalk === true && !anyCallLive && !disabled
+
+  const respond = async (approved: boolean) => {
+    const result = await request.respond(approved)
+    // Decidido dentro de la llamada: el backend la cierra solo; aquí se deja de sonar de inmediato.
+    if (result && result.status !== 'error') residentDirectCall.afterDecision(arrival.sessionId)
+  }
+  const admitButton = (
+    <button type="button" className={clsx(FULL_PRIMARY, isDialog && !callLive && 'min-h-14 text-base')} disabled={disabled} onClick={() => void respond(true)}>
+      {request.pendingAnswer === true ? 'Abriendo…' : callLive ? 'Dejar entrar' : 'Sí, que pase'}
+    </button>
+  )
+  const rejectButton = (
+    <button type="button" className={SECONDARY_ON_PASS} disabled={disabled} onClick={() => void respond(false)}>
+      {request.pendingAnswer === false ? 'Rechazando…' : callLive ? 'Rechazar' : 'No la conozco'}
+    </button>
+  )
 
   return (
     <article aria-label={insists ? INSIST_REQUEST_TITLE : fromQr ? QR_CALL_TITLE : 'Tu visita está en portería'} className={CARD}>
@@ -441,6 +466,9 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
       {isPending ? (
         <>
           {insists ? <IntercomInsistNotice message={insistMessage} className="flex flex-col gap-1" /> : null}
+          {wantsToTalk && !callLive ? (
+            <TalkRequestNote sessionId={arrival.sessionId} className="flex items-start gap-2 text-sm font-semibold text-pass-tone-accent" />
+          ) : null}
           {fromQr ? (
             <p role="note" className="flex items-start gap-2 text-sm font-semibold text-pass-tone-warning">
               <ExclamationTriangleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
@@ -458,19 +486,26 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
               {request.error}
             </p>
           ) : null}
-          <div className={clsx('grid gap-2', isDialog ? 'grid-cols-1' : 'grid-cols-2')}>
-            <button
-              type="button"
-              className={clsx(FULL_PRIMARY, isDialog && 'min-h-14 text-base')}
-              disabled={disabled}
-              onClick={() => void request.respond(true)}
-            >
-              {request.pendingAnswer === true ? 'Abriendo…' : 'Sí, que pase'}
-            </button>
-            <button type="button" className={SECONDARY_ON_PASS} disabled={disabled} onClick={() => void request.respond(false)}>
-              {request.pendingAnswer === false ? 'Rechazando…' : 'No la conozco'}
-            </button>
-          </div>
+          {callLive ? (
+            <ResidentCallPanel call={call} tone="pass" decisionActions={<>{rejectButton}{admitButton}</>} />
+          ) : (
+            <>
+              {call !== null ? <ResidentCallPanel call={call} tone="pass" decisionActions={null} /> : null}
+              <div className={clsx('grid gap-2', isDialog ? 'grid-cols-1' : 'grid-cols-2')}>
+                {admitButton}
+                {rejectButton}
+                {canTalk ? (
+                  <TalkButton
+                    sessionId={arrival.sessionId}
+                    requested={wantsToTalk}
+                    // Desde la lista, la llamada se ve en el pop-up (más grande, con todo a mano).
+                    onStart={isDialog ? undefined : () => responseDialog.open(item.id)}
+                    className={clsx(SECONDARY_ON_PASS, !isDialog && 'col-span-2', wantsToTalk && 'ring-2 ring-pass-tone-accent')}
+                  />
+                ) : null}
+              </div>
+            </>
+          )}
         </>
       ) : (
         <SettledLine
