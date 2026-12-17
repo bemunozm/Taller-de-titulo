@@ -1,4 +1,5 @@
 import { type INestApplication, Logger, ValidationPipe } from '@nestjs/common';
+import { DirectCallRegistry } from '../../digital-concierge/direct-call/direct-call.registry';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { ThrottlerModule } from '@nestjs/throttler';
@@ -147,6 +148,7 @@ describe('POST /internal/mediamtx/auth — lector de visión (RTSP)', () => {
       controllers: [MediamtxAuthController],
       providers: [
         MediamtxAuthService,
+        DirectCallRegistry,
         { provide: getRepositoryToken(Camera), useValue: cameraRepository },
       ],
     }).compile();

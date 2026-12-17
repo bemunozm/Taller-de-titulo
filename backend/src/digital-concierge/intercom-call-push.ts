@@ -7,6 +7,9 @@ export const INTERCOM_PUSH_TITLE = 'Visita esperando en la entrada';
 export const VIRTUAL_INTERCOM_PUSH_TITLE = 'Visita por el QR del acceso';
 /** Segunda y última solicitud de la misma llamada (reenvío o insistencia). */
 export const INSIST_INTERCOM_PUSH_TITLE = 'La visita insiste';
+/** The visitor asked Sofía to talk with the resident (`pedir_hablar_con_residente`). */
+export const TALK_INTERCOM_PUSH_TITLE = 'La visita pide hablar contigo';
+const TALK_ACTION_HINT = 'Toca para hablar, aprobar o rechazar.';
 const LAST_REQUEST_NOTE = 'Es la última solicitud.';
 const ACTION_HINT = 'Toca para aprobar o rechazar.';
 const VIRTUAL_PRESENCE_NOTE = 'No confirma que esté en la entrada.';
@@ -23,6 +26,8 @@ export interface IntercomCallPushInput {
    * dice que insiste: el mensaje de la visita se ve únicamente dentro de la app.
    */
   insist?: boolean;
+  /** The visitor asks to talk with the resident (same request, own notice). */
+  talk?: boolean;
 }
 
 /** Nombre apto para una línea de aviso: sin caracteres de control, acotado. */
@@ -54,6 +59,13 @@ export function buildIntercomCallPushCopy(
     return {
       title: INSIST_INTERCOM_PUSH_TITLE,
       body: `${who} insiste en ingresar${vehicle}. ${LAST_REQUEST_NOTE}${presence} ${ACTION_HINT}`,
+    };
+  }
+  if (input.talk) {
+    const presence = input.virtual ? ` ${VIRTUAL_PRESENCE_NOTE}` : '';
+    return {
+      title: TALK_INTERCOM_PUSH_TITLE,
+      body: `${who} pide hablar contigo${vehicle}.${presence} ${TALK_ACTION_HINT}`,
     };
   }
   if (input.virtual) {

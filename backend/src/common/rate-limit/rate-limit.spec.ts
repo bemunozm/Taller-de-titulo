@@ -10,6 +10,7 @@ import { ConciergeResponseController } from '../../digital-concierge/concierge-r
 import { DigitalConciergeController } from '../../digital-concierge/digital-concierge.controller';
 import { KioskQrController } from '../../digital-concierge/kiosk-qr.controller';
 import { LiveVoiceController } from '../../digital-concierge/live-voice.controller';
+import { DirectCallController } from '../../digital-concierge/direct-call/direct-call.controller';
 import { VirtualAccessController } from '../../digital-concierge/virtual-access/virtual-access.controller';
 import { VisitorSessionController } from '../../digital-concierge/virtual-access/visitor-session.controller';
 import { MediamtxAuthController } from '../../mediamtx/auth/mediamtx-auth.controller';
@@ -442,6 +443,30 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'concierge-session',
     ],
     [
+      'POST /concierge/session/:sessionId/direct-call',
+      DirectCallController,
+      'start',
+      'concierge-direct-call',
+    ],
+    [
+      'POST /concierge/session/:sessionId/direct-call/end',
+      DirectCallController,
+      'end',
+      'concierge-direct-call',
+    ],
+    [
+      'POST /concierge/session/:sessionId/direct-call/whip',
+      DirectCallController,
+      'whip',
+      'concierge-direct-call',
+    ],
+    [
+      'POST /concierge/session/:sessionId/direct-call/whep',
+      DirectCallController,
+      'whep',
+      'concierge-direct-call',
+    ],
+    [
       'POST /concierge/visitor/sessions',
       VisitorSessionController,
       'open',
@@ -498,11 +523,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     FeedbackController,
     KioskQrController,
     LiveVoiceController,
+    DirectCallController,
     VisitorSessionController,
     VirtualAccessController,
   ];
 
-  it('exactamente estas 75 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 79 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -521,7 +547,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(75);
+    expect(limited).toHaveLength(79);
   });
 
   it.each(ROUTES)(
@@ -568,6 +594,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'concierge-visitor-session': { limit: 10, ttl: minute },
       'concierge-virtual-access-manage': { limit: 20, ttl: minute },
       'concierge-session': { limit: 30, ttl: minute },
+      'concierge-direct-call': { limit: 60, ttl: minute },
       'agent-chat': { limit: 20, ttl: minute },
       'pending-action-resolve': { limit: 20, ttl: minute },
       'auth-password': { limit: 5, ttl: 15 * minute },

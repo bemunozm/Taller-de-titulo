@@ -51,6 +51,7 @@ import { DigitalConciergeService } from './services/digital-concierge.service';
 import { LiveCallRegistry } from './services/live-call.registry';
 import type { LiveSessionCloser } from './services/live-session-closer';
 import { LiveSidebandService } from './services/live-sideband.service';
+import { DirectCallService } from './direct-call/direct-call.service';
 import { LiveVoiceSessionService } from './services/live-voice-session.service';
 import type { RealtimeVoiceTokenService } from './services/realtime-voice-token.service';
 import { ResidentDecisionBus } from './services/resident-decision.bus';
@@ -620,6 +621,15 @@ describe('Llamadas de voz desde el kiosco virtual (HTTP)', () => {
         AuthorizedContextFactory,
         { provide: DigitalConciergeService, useValue: conciergeService },
         { provide: LiveSidebandService, useValue: sideband },
+        {
+          // Direct call: not exercised here (no voice call is live).
+          provide: DirectCallService,
+          useValue: {
+            canTalk: () => false,
+            hasDirectCall: () => false,
+            abandon: jest.fn(),
+          },
+        },
         {
           provide: LiveVoiceSessionService,
           useValue: { start: liveStart },

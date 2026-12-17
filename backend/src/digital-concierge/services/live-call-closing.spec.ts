@@ -187,4 +187,42 @@ describe('LiveCallClosing', () => {
     jest.advanceTimersByTime(900 + 1200);
     expect(hooks.hangUp).toHaveBeenCalledWith('post_outcome_max');
   });
+
+  describe('traspaso a llamada directa', () => {
+    it('cuelga al terminar Sofía la frase (sin evento closing) y la causa es direct_call', () => {
+      closing.onDirectCallHandoff();
+      expect(closing.isWrapping()).toBe(true);
+      expect(closing.closingCause()).toBe('direct_call');
+      sofia(1500);
+      jest.advanceTimersByTime(1500 + 1200 + 1);
+      expect(hooks.hangUp).toHaveBeenCalledWith('direct_call');
+      expect(hooks.emitClosing).not.toHaveBeenCalled();
+      expect(hooks.sendFarewellInstruction).not.toHaveBeenCalled();
+    });
+
+    it('no es cancelable: el visitante hablando no lo detiene; respaldo duro de 8 s', () => {
+      closing.onDirectCallHandoff();
+      visitor('aló, ¿hola?');
+      jest.advanceTimersByTime(7999);
+      expect(hooks.hangUp).not.toHaveBeenCalled();
+      expect(hooks.emitClosingCancelled).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      expect(hooks.hangUp).toHaveBeenCalledTimes(1);
+    });
+
+    it('desde la fase de cierre de un desenlace: anula sus timers y cuelga una sola vez', () => {
+      closing.onOutcomeDelivered('no-response');
+      closing.onDirectCallHandoff();
+      jest.advanceTimersByTime(120_000);
+      expect(hooks.hangUp).toHaveBeenCalledTimes(1);
+      expect(hooks.hangUp).toHaveBeenCalledWith('direct_call');
+    });
+
+    it('tras dispose no hace nada', () => {
+      closing.dispose();
+      closing.onDirectCallHandoff();
+      jest.advanceTimersByTime(10_000);
+      expect(hooks.hangUp).not.toHaveBeenCalled();
+    });
+  });
 });

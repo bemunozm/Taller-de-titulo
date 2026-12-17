@@ -21,6 +21,7 @@ import type { DigitalConciergeService } from './services/digital-concierge.servi
 import type { LiveSidebandService } from './services/live-sideband.service';
 import type { LiveVoiceSessionService } from './services/live-voice-session.service';
 import type { VirtualCallAdmissionService } from './services/virtual-call-admission.service';
+import type { DirectCallService } from './direct-call/direct-call.service';
 
 const SDP = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n';
 
@@ -104,6 +105,8 @@ describe('LiveVoiceController', () => {
   let reject: jest.Mock;
   let recordStarted: jest.Mock;
   let assertIpAllowed: jest.Mock;
+  let hasDirectCall: jest.Mock;
+  let abandon: jest.Mock;
   let controller: LiveVoiceController;
 
   const kioskReq = {
@@ -140,6 +143,8 @@ describe('LiveVoiceController', () => {
     reject = jest.fn();
     recordStarted = jest.fn().mockResolvedValue(undefined);
     assertIpAllowed = jest.fn().mockResolvedValue(undefined);
+    hasDirectCall = jest.fn().mockReturnValue(false);
+    abandon = jest.fn().mockResolvedValue(undefined);
     controller = new LiveVoiceController(
       {
         startVoiceSession,
@@ -164,6 +169,7 @@ describe('LiveVoiceController', () => {
         recordStarted,
         assertIpAllowed,
       } as unknown as VirtualCallAdmissionService,
+      { hasDirectCall, abandon } as unknown as DirectCallService,
     );
     jest.spyOn(Logger.prototype, 'error').mockImplementation();
   });
@@ -598,6 +604,20 @@ describe('LiveVoiceController', () => {
         controller.endSession('sess-1', { user: { id: 'u1' } } as never),
       ).rejects.toBeInstanceOf(ForbiddenException);
       expect(end).not.toHaveBeenCalled();
+    });
+
+    it('sin llamada directa no toca la llamada directa', async () => {
+      await controller.endSession('sess-1', kioskReq as never);
+      expect(abandon).not.toHaveBeenCalled();
+    });
+
+    it('con llamada directa (traspasada): cierra la voz y abandona la llamada directa con el estado pedido', async () => {
+      hasDirectCall.mockReturnValue(true);
+      await controller.endSession('sess-1', kioskReq as never, {
+        reason: 'cancelled',
+      });
+      expect(end).toHaveBeenCalledWith('sess-1', SessionStatus.CANCELLED);
+      expect(abandon).toHaveBeenCalledWith('sess-1', SessionStatus.CANCELLED);
     });
   });
 });

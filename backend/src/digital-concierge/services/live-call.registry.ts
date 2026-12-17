@@ -96,6 +96,12 @@ export interface LiveCall {
   readonly closing: LiveCallClosing;
   /** Causa final del cierre (solo para el log de observabilidad). */
   endCause: LiveCallEndCause | null;
+  /**
+   * A resident took a direct call (`DirectCallService`): Sofía says one phrase
+   * and her session with OpenAI is closed WITHOUT ending the
+   * `ConciergeSession` (the request stays open for the resident's decision).
+   */
+  handedOff: boolean;
   /** El cierre lo completó el cliente (`/end` durante un `closing`). */
   closedByClient: boolean;
   connectTimer: NodeJS.Timeout | null;
@@ -115,6 +121,13 @@ export interface LiveCallOwner {
   handleResidentDecision(call: LiveCall, decision: ResidentDecision): void;
   handleDeviceRevoked(call: LiveCall): void;
   shutdownCall(call: LiveCall): Promise<void>;
+  /**
+   * Hands the call over to a direct visitor-resident call: pauses the
+   * resident's wait, makes Sofía say one phrase and then closes the OpenAI
+   * session without closing the `ConciergeSession`. Synchronous; `false` if
+   * the call can no longer hand over (ending, already handed over).
+   */
+  handOffToDirectCall(call: LiveCall): boolean;
 }
 
 /**
@@ -142,6 +155,12 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
    * sesión y cierra upstream.
    */
   private readonly revokedReservations = new Set<string>();
+  /**
+   * Devices whose visitor is on a direct call with a resident (device key ->
+   * `conciergeSessionId`): Sofía's call is gone, but the device must not start
+   * another voice call until the direct call ends.
+   */
+  private readonly directCallHolds = new Map<string, string>();
   private unsubscribeDecisions: (() => void) | null = null;
   private unsubscribeRevocations: (() => void) | null = null;
 
@@ -192,7 +211,10 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
    * `deviceKey` es el `hubId` de un kiosko fijo (ver `liveCallDeviceKey`).
    */
   reserveDevice(deviceKey: string): boolean {
-    if (this.callByDevice.has(deviceKey)) {
+    if (
+      this.callByDevice.has(deviceKey) ||
+      this.directCallHolds.has(deviceKey)
+    ) {
       return false;
     }
     this.callByDevice.set(deviceKey, '');
@@ -209,7 +231,10 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
    */
   reserveVisitor(hubId: string, visitorId: string): VisitorCallReservation {
     const deviceKey = liveCallDeviceKey(hubId, visitorId);
-    if (this.callByDevice.has(deviceKey)) {
+    if (
+      this.callByDevice.has(deviceKey) ||
+      this.directCallHolds.has(deviceKey)
+    ) {
       return 'device-busy';
     }
     if (this.visitorCallCount(hubId) >= VIRTUAL_CALL_MAX_CONCURRENT_PER_HUB) {
@@ -273,6 +298,18 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /** Keeps the device busy while its visitor talks with a resident. */
+  holdForDirectCall(deviceKey: string, conciergeSessionId: string): void {
+    this.directCallHolds.set(deviceKey, conciergeSessionId);
+  }
+
+  /** Releases the hold of THAT direct call (a newer hold of the device stays). */
+  releaseDirectCallHold(deviceKey: string, conciergeSessionId: string): void {
+    if (this.directCallHolds.get(deviceKey) === conciergeSessionId) {
+      this.directCallHolds.delete(deviceKey);
+    }
+  }
+
   get(conciergeSessionId: string): LiveCall | undefined {
     return this.calls.get(conciergeSessionId);
   }
@@ -316,7 +353,9 @@ export class LiveCallRegistry implements OnModuleInit, OnModuleDestroy {
 
   private dispatchDecision(decision: ResidentDecision): void {
     const call = this.calls.get(decision.sessionId);
-    if (!call || call.terminated) {
+    // Handed over to a direct call: Sofía is leaving and the decision belongs
+    // to the direct call (`DirectCallService` listens to the same bus).
+    if (!call || call.terminated || call.handedOff) {
       return;
     }
     this.safely(call, () => call.owner.handleResidentDecision(call, decision));

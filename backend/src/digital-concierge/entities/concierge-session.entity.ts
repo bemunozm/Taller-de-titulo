@@ -163,6 +163,31 @@ export class ConciergeSession {
   @Column({ type: 'timestamptz', nullable: true })
   voiceEstablishedAt: Date | null;
 
+  /**
+   * Direct visitor-resident call (docs/modulos/kiosco-voz-gpt-live.md,
+   * "Llamada directa con el residente"): when a resident took it. At most one
+   * per session; the conditional UPDATE on `IS NULL` is the claim that
+   * survives restarts. The live state lives in memory (`DirectCallRegistry`).
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  directCallStartedAt: Date | null;
+
+  /** When the direct call ended (any cause; the cause goes to the audit). */
+  @Column({ type: 'timestamptz', nullable: true })
+  directCallEndedAt: Date | null;
+
+  /** Resident who took the direct call. No FK: a traceability reference. */
+  @Column({ type: 'uuid', nullable: true })
+  directCallAnsweredByUserId: string | null;
+
+  /**
+   * The visitor asked Sofía to talk with the resident
+   * (`pedir_hablar_con_residente`): the resident sees "La visita pide hablar
+   * contigo". It never connects anything by itself.
+   */
+  @Column({ type: 'boolean', default: false })
+  visitorWantsToTalk: boolean;
+
   // Fase 1, Bloque A1 (docs/modulos/agente-cerebro.md §7): tenant de la
   // sesión, derivado del Hub físico (`Hub.organizationId`, ver
   // ConciergeAuthGuard/HubAuthGuard) o de la sesión de usuario humano

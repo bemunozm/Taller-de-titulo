@@ -197,6 +197,10 @@ export interface RateLimitPolicy {
  *    servicio). Es el UNICO camino por el que un vector sale del backend: 30 por
  *    minuto cubre el sondeo del worker (que manda `version` y recibe `unchanged`)
  *    y frena un uso como servicio de consulta.
+ *  - `concierge-direct-call`: llamada directa visitante-residente (tomar,
+ *    colgar y señalización WHIP/WHEP, por usuario o dispositivo). La lectura
+ *    del otro lado se reintenta mientras ese lado no publica (hasta 30 s):
+ *    60 por minuto cubre esos reintentos y frena un lazo abusivo.
  *  - `feedback-send`: "Enviar comentarios" (`POST /feedback`, por usuario). Cada
  *    comentario sale por correo al equipo de la plataforma: 5 por hora por
  *    usuario. El mecanismo cuenta por ruta Y por quién llama (un solo contador),
@@ -212,6 +216,7 @@ export const RATE_LIMIT_POLICIES = {
   'concierge-visitor-session': { limit: 10, ttl: MINUTE_MS },
   'concierge-virtual-access-manage': { limit: 20, ttl: MINUTE_MS },
   'concierge-session': { limit: 30, ttl: MINUTE_MS },
+  'concierge-direct-call': { limit: 60, ttl: MINUTE_MS },
   'agent-chat': { limit: 20, ttl: MINUTE_MS },
   'pending-action-resolve': { limit: 20, ttl: MINUTE_MS },
   'auth-password': { limit: 5, ttl: 15 * MINUTE_MS },

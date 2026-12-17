@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { DirectCallRegistry } from '../../digital-concierge/direct-call/direct-call.registry';
 import { FindOperator, type Repository } from 'typeorm';
 import { Camera } from '../../cameras/entities/camera.entity';
 import { encryptString } from '../../utils/crypto.util';
@@ -133,9 +134,12 @@ describe('MediamtxAuthService — path sub de la vista previa', () => {
   });
 
   function service(): MediamtxAuthService {
-    return new MediamtxAuthService({
-      findOne,
-    } as unknown as Repository<Camera>);
+    return new MediamtxAuthService(
+      {
+        findOne,
+      } as unknown as Repository<Camera>,
+      new DirectCallRegistry(),
+    );
   }
 
   function backendRead(
