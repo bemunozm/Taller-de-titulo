@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
@@ -44,6 +45,7 @@ import { UsersService } from '../../users/users.service';
 import { FamiliesService } from '../../families/families.service';
 import { VisitsService } from '../../visits/visits.service';
 import { ResidentDecisionBus } from './resident-decision.bus';
+import { DIRECT_CALL_ERROR_CODES } from '../direct-call/direct-call.dto';
 import { VIRTUAL_CALL_MAX_PER_HOUSE } from '../virtual-access/virtual-call-limits';
 import { ConciergeEventRouter } from '../virtual-access/concierge-event-router';
 import type { VisitorGateway } from '../virtual-access/visitor.gateway';
@@ -644,6 +646,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
   let service: DigitalConciergeService;
   let sessionRepository: {
     save: jest.Mock;
+    find: jest.Mock;
     findOne: jest.Mock;
     update: jest.Mock;
   };
@@ -786,6 +789,7 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
   beforeEach(() => {
     sessionRepository = {
       save: jest.fn((session: ConciergeSession) => Promise.resolve(session)),
+      find: jest.fn().mockResolvedValue([]),
       findOne: jest.fn(),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
@@ -4417,6 +4421,98 @@ describe('DigitalConciergeService — solicitudes de visita (Fase 4 · P3)', () 
       await expect(
         service.authorizeDirectCall(SESSION_ID, RESIDENT),
       ).resolves.toMatchObject({ alreadyStarted: true });
+    });
+
+    it('authorizeDirectCall: el 409 lleva code request_not_waiting y se informa quién tomó la anterior', async () => {
+      useSession(waiting({ status: SessionStatus.COMPLETED }));
+      const error = await service
+        .authorizeDirectCall(SESSION_ID, RESIDENT)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(ConflictException);
+      expect((error as ConflictException).getResponse()).toMatchObject({
+        statusCode: 409,
+        code: DIRECT_CALL_ERROR_CODES.REQUEST_NOT_WAITING,
+      });
+      useSession(
+        waiting({
+          directCallStartedAt: new Date(),
+          directCallAnsweredByUserId: 'resident-1',
+        }),
+      );
+      await expect(
+        service.authorizeDirectCall(SESSION_ID, RESIDENT),
+      ).resolves.toMatchObject({ answeredByUserId: 'resident-1' });
+    });
+
+    it('isRequestStillWaiting: relee la BD (revisión F)', async () => {
+      useSession(waiting());
+      await expect(service.isRequestStillWaiting(SESSION_ID)).resolves.toBe(
+        true,
+      );
+      useSession(
+        waiting({
+          createdVisit: makeVisit({
+            status: VisitStatus.ACTIVE,
+            respondedAt: new Date(),
+            createdAt: new Date(),
+          }),
+        }),
+      );
+      await expect(service.isRequestStillWaiting(SESSION_ID)).resolves.toBe(
+        false,
+      );
+      useSession(waiting({ residentResponse: 'approved' }));
+      await expect(service.isRequestStillWaiting(SESSION_ID)).resolves.toBe(
+        false,
+      );
+      useSession(waiting({ status: SessionStatus.TIMEOUT }));
+      await expect(service.isRequestStillWaiting(SESSION_ID)).resolves.toBe(
+        false,
+      );
+    });
+
+    it('cancelOrphanedDirectCallSessions: cierra como CANCELLED las traspasadas que quedaron vivas por un reinicio', async () => {
+      sessionRepository.find.mockResolvedValue([
+        { id: 'session-row-1', sessionId: SESSION_ID },
+      ]);
+      useSession(waiting({ directCallStartedAt: new Date() }));
+
+      await expect(service.cancelOrphanedDirectCallSessions()).resolves.toBe(1);
+
+      const [[query]] = sessionRepository.find.mock.calls as Array<
+        [{ where: Record<string, unknown> }]
+      >;
+      expect(query.where).toMatchObject({ status: SessionStatus.ACTIVE });
+      expect(query.where).toHaveProperty('directCallStartedAt');
+      expect(query.where).toHaveProperty('directCallEndedAt');
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        {
+          id: 'session-row-1',
+          directCallEndedAt: expect.anything() as unknown,
+        },
+        { directCallEndedAt: expect.any(Date) as Date },
+      );
+      expect(sessionRepository.update).toHaveBeenCalledWith(
+        { id: 'session-row-1', status: SessionStatus.ACTIVE },
+        { status: SessionStatus.CANCELLED, endTime: expect.any(Date) as Date },
+      );
+      // La solicitud que esperaba expira por el camino de siempre.
+      expect(visitsService.expireRequest).toHaveBeenCalled();
+    });
+
+    it('cancelOrphanedDirectCallSessions: un fallo en una no corta las demás', async () => {
+      jest.spyOn(Logger.prototype, 'error').mockImplementation();
+      sessionRepository.find.mockResolvedValue([
+        { id: 'row-a', sessionId: 'a' },
+        { id: 'session-row-1', sessionId: SESSION_ID },
+      ]);
+      sessionRepository.findOne.mockImplementation(
+        ({ where }: { where: { sessionId: string } }) =>
+          where.sessionId === 'a'
+            ? Promise.reject(new Error('db'))
+            : Promise.resolve(waiting({ directCallStartedAt: new Date() })),
+      );
+      await expect(service.cancelOrphanedDirectCallSessions()).resolves.toBe(1);
     });
 
     it('authorizeDirectCallParticipant: el dispositivo dueño sí; otro hub o un visitante ajeno no', async () => {

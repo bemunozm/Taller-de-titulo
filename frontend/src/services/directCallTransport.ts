@@ -13,8 +13,11 @@ import { ApiError } from '@/helpers/httpErrors'
 
 /** Wait for the ICE gathering before sending the offer (the spike measured well under this). */
 export const DIRECT_CALL_ICE_GATHERING_TIMEOUT_MS = 3_000
-/** WHEP `409 peer_not_ready`: the other side has not published yet; retried every this. */
-export const DIRECT_CALL_PEER_RETRY_MS = 1_000
+/**
+ * WHEP `409 peer_not_ready`: the other side (or this one) has not published yet; retried every this. 1.5 s keeps the
+ * retries well under the route's rate limit for the whole 30 s window.
+ */
+export const DIRECT_CALL_PEER_RETRY_MS = 1_500
 /** How often `getStats` is read to know if audio arrives and who is talking. */
 export const DIRECT_CALL_STATS_INTERVAL_MS = 400
 /** No new audio bytes for this long: the other side is considered silent/disconnected ("no se oye"). */

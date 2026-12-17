@@ -93,7 +93,7 @@ export class DirectCallController {
   })
   @ApiConflictResponse({
     description:
-      'Otro residente ya la tomó, la visita ya no está en la llamada o la solicitud ya no espera respuesta',
+      '{ statusCode, message, code }: direct_call_taken (otro residente ya la tomó, o este mismo ya habló: una sola por solicitud), visitor_gone (la visita ya no está en la llamada) o request_not_waiting (la solicitud ya no espera respuesta)',
   })
   async start(
     @Param('sessionId') sessionId: string,
@@ -121,6 +121,10 @@ export class DirectCallController {
           status,
         );
       },
+      isRequestStillWaiting: () =>
+        conciergeService.isRequestStillWaiting(
+          authorization.conciergeSessionId,
+        ),
     });
     this.logger.log(
       `Llamada directa tomada: sesión ${sessionId.slice(0, 8)} por el usuario ${resident.userId}`,
@@ -130,7 +134,7 @@ export class DirectCallController {
 
   @Post('end')
   @AllowVisitorSessions()
-  @RateLimit('concierge-direct-call')
+  @RateLimit('concierge-direct-call', { visitorScope: 'session' })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Colgar la llamada directa (residente o visita)',
@@ -150,7 +154,7 @@ export class DirectCallController {
 
   @Post('whip')
   @AllowVisitorSessions()
-  @RateLimit('concierge-direct-call')
+  @RateLimit('concierge-direct-call', { visitorScope: 'session' })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Publicar el micrófono propio en la llamada directa (WHIP)',
@@ -168,12 +172,12 @@ export class DirectCallController {
 
   @Post('whep')
   @AllowVisitorSessions()
-  @RateLimit('concierge-direct-call')
+  @RateLimit('concierge-direct-call', { visitorScope: 'session' })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Escuchar al otro lado de la llamada directa (WHEP)',
     description:
-      '409 con code "peer_not_ready" mientras el otro lado aún no publica: reintentar en 1 s.',
+      '409 con code "peer_not_ready" mientras el otro lado o el propio aún no publican: reintentar cada 1,5 s dentro de la ventana de conexión.',
   })
   @ApiOkResponse({ type: DirectCallSignalingResponseDto })
   @ApiConflictResponse({

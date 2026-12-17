@@ -1,3 +1,4 @@
+import { ConflictException } from '@nestjs/common';
 import { ApiProperty } from '@nestjs/swagger';
 import { IsString, IsUUID, Validate } from 'class-validator';
 import {
@@ -55,4 +56,50 @@ export class DirectCallSignalingDto {
 export class DirectCallSignalingResponseDto {
   @ApiProperty({ description: 'Respuesta SDP de MediaMTX' })
   answer: string;
+}
+
+/**
+ * `code` of the 409 bodies of the direct-call routes (same pattern as
+ * `LIVE_VOICE_ERROR_CODES`). The frontend tells the cases apart by this field;
+ * the message is only a fallback.
+ */
+export const DIRECT_CALL_ERROR_CODES = {
+  /** "Hablar": the session already had a direct call (another resident, or this one already talked). */
+  DIRECT_CALL_TAKEN: 'direct_call_taken',
+  /** "Hablar": the visitor is no longer on the voice call with Sofía. */
+  VISITOR_GONE: 'visitor_gone',
+  /** "Hablar": the request is no longer waiting for an answer (decided, expired or closed). */
+  REQUEST_NOT_WAITING: 'request_not_waiting',
+  /** WHEP: the other side has not published yet; retry within the connect window. */
+  PEER_NOT_READY: 'peer_not_ready',
+} as const;
+
+export type DirectCallErrorCode =
+  (typeof DIRECT_CALL_ERROR_CODES)[keyof typeof DIRECT_CALL_ERROR_CODES];
+
+/** Messages of the direct-call 409s (shown only as a fallback; the client maps `code`). */
+export const DIRECT_CALL_TAKEN_MESSAGE =
+  'Otro residente ya tomó la llamada con esta visita';
+/** The same resident taps "Hablar" again after their call ended (one direct call per request). */
+export const DIRECT_CALL_ALREADY_YOURS_MESSAGE =
+  'Ya hablaste con esta visita: la llamada directa es una sola por solicitud';
+export const DIRECT_CALL_VISITOR_GONE_MESSAGE =
+  'La visita ya no está en la llamada: no se puede hablar con ella ahora';
+export const DIRECT_CALL_REQUEST_NOT_WAITING_MESSAGE =
+  'La solicitud ya no está esperando una respuesta';
+
+/** Error body of a direct-call 409. */
+export interface DirectCallErrorResponseDto {
+  statusCode: 409;
+  message: string;
+  code: DirectCallErrorCode;
+}
+
+/** 409 with the stable `code` (`{ statusCode, message, code }`). */
+export function directCallConflict(
+  code: DirectCallErrorCode,
+  message: string,
+): ConflictException {
+  const body: DirectCallErrorResponseDto = { statusCode: 409, message, code };
+  return new ConflictException(body);
 }

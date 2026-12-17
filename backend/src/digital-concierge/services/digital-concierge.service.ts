@@ -81,6 +81,11 @@ import { findUnitIdentifierOfUsers } from '../../units/unit-identifier.lookup';
 import type { DoorAccessType } from '../../hub/hub-access-type';
 import { accessForVisitType, conciergeVisitType } from '../concierge-access';
 import { buildIntercomCallPushCopy } from '../intercom-call-push';
+import {
+  DIRECT_CALL_ERROR_CODES,
+  DIRECT_CALL_REQUEST_NOT_WAITING_MESSAGE,
+  directCallConflict,
+} from '../direct-call/direct-call.dto';
 
 /**
  * Origen de una sesión, resuelto por el controller a partir de
@@ -279,6 +284,8 @@ export interface DirectCallAuthorization {
   notifiedResidentIds: string[];
   /** The session already had a direct call (`directCallStartedAt`). */
   alreadyStarted: boolean;
+  /** Who took that earlier direct call (`directCallAnsweredByUserId`), if any. */
+  answeredByUserId: string | null;
   requestExpiresAt: Date;
 }
 
@@ -1191,8 +1198,9 @@ export class DigitalConciergeService {
       expiresAt.getTime() <= now.getTime() ||
       (residentResponse !== null && residentResponse !== 'pending')
     ) {
-      throw new ConflictException(
-        'La solicitud ya no está esperando una respuesta',
+      throw directCallConflict(
+        DIRECT_CALL_ERROR_CODES.REQUEST_NOT_WAITING,
+        DIRECT_CALL_REQUEST_NOT_WAITING_MESSAGE,
       );
     }
     return {
@@ -1203,8 +1211,75 @@ export class DigitalConciergeService {
         (resident) => resident.id,
       ),
       alreadyStarted: session.directCallStartedAt != null,
+      answeredByUserId: session.directCallAnsweredByUserId ?? null,
       requestExpiresAt: expiresAt,
     };
+  }
+
+  /**
+   * Fresh read for `DirectCallService.start` (review F): after the claim is
+   * confirmed and BEFORE Sofía hands over, is the request still waiting (active
+   * session, request AWAITING_APPROVAL, not expired, no answer)? A decision
+   * that landed between `authorizeDirectCall` and the claim makes it `false`.
+   */
+  async isRequestStillWaiting(sessionId: string): Promise<boolean> {
+    const session = await this.findSessionById(sessionId);
+    const request = session.createdVisit;
+    const now = new Date();
+    const expiresAt = intercomCallExpiresAt(
+      request?.createdAt,
+      this.visitApprovalTtlMinutes,
+      now,
+    );
+    const residentResponse = this.effectiveResidentResponse(session);
+    return (
+      session.status === SessionStatus.ACTIVE &&
+      request != null &&
+      request.status === VisitStatus.AWAITING_APPROVAL &&
+      expiresAt.getTime() > now.getTime() &&
+      (residentResponse === null || residentResponse === 'pending')
+    );
+  }
+
+  /**
+   * Boot cleanup (review A): a session handed over to a direct call that was
+   * live when the backend stopped (`directCallStartedAt` without
+   * `directCallEndedAt`, still ACTIVE) has nobody left to close it (Sofía is
+   * gone and the call state lived in memory). Each one is stamped as ended and
+   * closed as CANCELLED through the regular path (its request expires and the
+   * residents' notices are resolved). Returns how many were closed.
+   */
+  async cancelOrphanedDirectCallSessions(): Promise<number> {
+    const orphans = await this.sessionRepository.find({
+      where: {
+        status: SessionStatus.ACTIVE,
+        directCallStartedAt: Not(IsNull()),
+        directCallEndedAt: IsNull(),
+      },
+      select: { id: true, sessionId: true },
+    });
+    let closed = 0;
+    for (const orphan of orphans) {
+      try {
+        await this.sessionRepository.update(
+          { id: orphan.id, directCallEndedAt: IsNull() },
+          { directCallEndedAt: new Date() },
+        );
+        if (
+          await this.endSessionIfActive(
+            orphan.sessionId,
+            SessionStatus.CANCELLED,
+          )
+        ) {
+          closed += 1;
+        }
+      } catch (error: unknown) {
+        this.logger.error(
+          `No se pudo cerrar la sesión huérfana de llamada directa ${orphan.sessionId.slice(0, 8)}: ${errorMessage(error)}`,
+        );
+      }
+    }
+    return closed;
   }
 
   /**

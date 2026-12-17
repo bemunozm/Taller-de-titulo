@@ -4,9 +4,11 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  type OnApplicationBootstrap,
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
+import { ContextIdFactory, ModuleRef } from '@nestjs/core';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'crypto';
 import { IsNull, Repository } from 'typeorm';
@@ -35,17 +37,29 @@ import {
   type ConciergeEventTarget,
 } from '../virtual-access/concierge-event-router';
 import { VisitorGateway } from '../virtual-access/visitor.gateway';
+import { DigitalConciergeService } from '../services/digital-concierge.service';
+import {
+  DIRECT_CALL_ALREADY_YOURS_MESSAGE,
+  DIRECT_CALL_ERROR_CODES,
+  DIRECT_CALL_REQUEST_NOT_WAITING_MESSAGE,
+  DIRECT_CALL_TAKEN_MESSAGE,
+  DIRECT_CALL_VISITOR_GONE_MESSAGE,
+  directCallConflict,
+} from './direct-call.dto';
 import {
   DirectCallRegistry,
   type DirectCallRecord,
 } from './direct-call.registry';
 import {
+  DIRECT_CALL_PEER_NOT_READY_MESSAGE,
   type DirectCallNegotiation,
   DirectCallSignalingService,
+  otherSide,
 } from './direct-call-signaling.service';
 import {
   DIRECT_CALL_CONNECT_TIMEOUT_MS,
   DIRECT_CALL_MAX_DURATION_MS,
+  DIRECT_CALL_PENDING_DECISION_MS,
   DIRECT_CALL_RESIDENT_EVENT,
   type DirectCallEndCause,
   type DirectCallResidentEvent,
@@ -55,16 +69,18 @@ import {
   type DirectCallVisitorEvent,
 } from './direct-call.types';
 
-/** Conflict messages (shown to the resident). */
-export const DIRECT_CALL_TAKEN_MESSAGE =
-  'Otro residente ya tomó la llamada con esta visita';
-export const DIRECT_CALL_VISITOR_GONE_MESSAGE =
-  'La visita ya no está en la llamada: no se puede hablar con ella ahora';
 export const DIRECT_CALL_NOT_LIVE_MESSAGE =
   'La llamada directa ya terminó o no existe';
 
 /** Never wait less than this before closing a session left pending. */
 const MIN_PENDING_MS = 5_000;
+
+/**
+ * Shutdown: total wait for the MediaMTX DELETEs and the session closes (the
+ * process is stopping; whatever does not finish in time is left to MediaMTX's
+ * own timeouts and to the boot cleanup of orphaned sessions).
+ */
+export const DIRECT_CALL_SHUTDOWN_TIMEOUT_MS = 2_000;
 
 /** What the resident's request already verified (`DigitalConciergeService.authorizeDirectCall`). */
 export interface DirectCallStartInput {
@@ -76,8 +92,15 @@ export interface DirectCallStartInput {
   notifiedResidentIds: readonly string[];
   /** Session already marked with a direct call in the database. */
   alreadyStarted: boolean;
+  /** Who took that earlier direct call (database), if any. */
+  answeredByUserId: string | null;
   requestExpiresAt: Date;
   closeSession: (status: SessionStatus) => Promise<void>;
+  /**
+   * Fresh database read after the claim (review F): is the request still
+   * waiting for an answer? (`DigitalConciergeService.isRequestStillWaiting`.)
+   */
+  isRequestStillWaiting: () => Promise<boolean>;
 }
 
 /** Who calls a signaling or hang-up route, already authorized for the session. */
@@ -90,19 +113,25 @@ export type DirectCallParticipant =
  * (docs/modulos/kiosco-voz-gpt-live.md, "Llamada directa con el residente").
  *
  * SINGLETON without request-scoped dependencies: the timers (30 s to
- * connect, 3 min of call, request expiry after an end without decision) and
+ * connect, 3 min of call, 2 min to decide after an end without decision) and
  * the subscriptions (resident decisions, device revocations) outlive the
  * request that started the call. The per-call database work that needs the
  * concierge service (closing the session) goes through the record's
- * `closeSession` hook, like `LiveCallOwner` does for the voice.
+ * `closeSession` hook, like `LiveCallOwner` does for the voice. The only
+ * other use, the boot cleanup of orphaned sessions, resolves a throwaway
+ * request-scoped instance through `ModuleRef`.
  *
  * Privacy: audits start, who answered, end and cause; never SDP, credentials
  * or audio. Nothing is recorded (`record: no` on MediaMTX).
  */
 @Injectable()
-export class DirectCallService implements OnModuleInit, OnModuleDestroy {
+export class DirectCallService
+  implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy
+{
   private readonly logger = new Logger(DirectCallService.name);
   private unsubscribers: (() => void)[] = [];
+  /** MediaMTX DELETEs in flight (awaited, with a cap, on shutdown). */
+  private readonly pendingCloses = new Set<Promise<void>>();
 
   constructor(
     private readonly registry: DirectCallRegistry,
@@ -116,6 +145,7 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     private readonly visitorGateway: VisitorGateway,
     @InjectRepository(ConciergeSession)
     private readonly sessionRepository: Repository<ConciergeSession>,
+    private readonly moduleRef: ModuleRef,
   ) {}
 
   onModuleInit(): void {
@@ -126,16 +156,61 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     ];
   }
 
-  onModuleDestroy(): void {
+  /**
+   * Sessions handed over to a direct call that was live when the backend
+   * stopped have nobody left to close them: they are closed as CANCELLED
+   * (`DigitalConciergeService.cancelOrphanedDirectCallSessions`). In the
+   * background: the boot does not wait for the database.
+   */
+  onApplicationBootstrap(): void {
+    void this.cancelOrphanedSessions();
+  }
+
+  /**
+   * Shutdown: ends the live calls (`shutdown`), closes every session that was
+   * handed over (live or ended-but-pending) as CANCELLED, like the voice's
+   * `shutdownCall`, and waits for the MediaMTX DELETEs and the closes for at
+   * most `DIRECT_CALL_SHUTDOWN_TIMEOUT_MS` in total.
+   */
+  async onModuleDestroy(): Promise<void> {
     for (const unsubscribe of this.unsubscribers) {
       unsubscribe();
     }
     this.unsubscribers = [];
+    const sessionCloses: Promise<void>[] = [];
     for (const record of this.registry.all()) {
       if (record.phase !== 'ended') {
         this.finish(record, 'shutdown');
       }
       this.clearTimer(record, 'pendingTimer');
+      if (record.voiceHandedOff) {
+        sessionCloses.push(
+          this.closeSessionOf(record, SessionStatus.CANCELLED),
+        );
+      } else {
+        // Sofía's call still owns the end of the session (her own shutdown).
+        this.registry.forget(record.conciergeSessionId);
+      }
+    }
+    const pending = [...this.pendingCloses, ...sessionCloses];
+    if (pending.length === 0) {
+      return;
+    }
+    let cap: NodeJS.Timeout | null = null;
+    const timedOut = await Promise.race([
+      Promise.allSettled(pending).then(() => false),
+      new Promise<boolean>((resolve) => {
+        cap = setTimeout(() => resolve(true), DIRECT_CALL_SHUTDOWN_TIMEOUT_MS);
+        cap.unref();
+      }),
+    ]);
+    if (cap) {
+      clearTimeout(cap);
+    }
+    if (timedOut) {
+      this.logger.warn(
+        `Apagado: no terminaron a tiempo todos los cierres de llamadas directas (${pending.length} pendientes en total)`,
+      );
     }
   }
 
@@ -169,15 +244,19 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
    * (`LiveCallOwner.handOffToDirectCall`), without ending the request.
    */
   async start(input: DirectCallStartInput): Promise<DirectCallStartResponse> {
-    if (
-      input.alreadyStarted ||
-      this.registry.hasSession(input.conciergeSessionId)
-    ) {
-      throw new ConflictException(DIRECT_CALL_TAKEN_MESSAGE);
+    const existing = this.registry.get(input.conciergeSessionId);
+    if (input.alreadyStarted || existing) {
+      throw takenConflict(
+        (existing?.residentUserId ?? input.answeredByUserId) ===
+          input.residentUserId,
+      );
     }
     const liveCall = this.liveCalls.get(input.conciergeSessionId);
     if (!liveCall || !isHandOffable(liveCall)) {
-      throw new ConflictException(DIRECT_CALL_VISITOR_GONE_MESSAGE);
+      throw directCallConflict(
+        DIRECT_CALL_ERROR_CODES.VISITOR_GONE,
+        DIRECT_CALL_VISITOR_GONE_MESSAGE,
+      );
     }
 
     const now = Date.now();
@@ -206,7 +285,7 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     };
     // Synchronous claim: two residents at the same time cannot both pass.
     if (!this.registry.claim(record)) {
-      throw new ConflictException(DIRECT_CALL_TAKEN_MESSAGE);
+      throw takenConflict(false);
     }
 
     let confirmed = false;
@@ -226,15 +305,29 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     if (!confirmed) {
       // Another process/instance (or a restart) already used the session.
       this.registry.forget(input.conciergeSessionId);
-      throw new ConflictException(DIRECT_CALL_TAKEN_MESSAGE);
+      throw takenConflict(false);
     }
 
+    // Review F: a decision may have landed between `authorizeDirectCall` and
+    // the claim (published before this record existed, so `onDecision` never
+    // saw it). Re-read the request BEFORE Sofía hands over.
+    let stillWaiting = false;
+    if (record.phase !== 'ended') {
+      try {
+        stillWaiting = await input.isRequestStillWaiting();
+      } catch (error: unknown) {
+        await this.releaseClaim(record, input.sessionRowId);
+        throw error;
+      }
+    }
     if (record.phase === 'ended') {
       // The resident decided while the claim was being confirmed: Sofía still
       // has the call (she announces the decision), nothing to hand over.
-      throw new ConflictException(
-        'La solicitud ya no está esperando una respuesta',
-      );
+      throw notWaitingConflict();
+    }
+    if (!stillWaiting) {
+      await this.releaseClaim(record, input.sessionRowId);
+      throw notWaitingConflict();
     }
     // The device stays busy while the direct call lives (no second voice call).
     this.liveCalls.holdForDirectCall(
@@ -249,7 +342,10 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     if (!handedOff) {
       // The visitor left while the claim was being confirmed.
       this.finish(record, 'voice_gone');
-      throw new ConflictException(DIRECT_CALL_VISITOR_GONE_MESSAGE);
+      throw directCallConflict(
+        DIRECT_CALL_ERROR_CODES.VISITOR_GONE,
+        DIRECT_CALL_VISITOR_GONE_MESSAGE,
+      );
     }
     record.voiceHandedOff = true;
 
@@ -298,6 +394,18 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ answer: string }> {
     const record = this.liveRecordFor(conciergeSessionId, callId, participant);
     const side = participant.side;
+    if (
+      kind === 'whep' &&
+      (!record.published[otherSide(side)] || !record.published[side])
+    ) {
+      // Review B: a side listens only once the other side published AND its
+      // own audio is up (the resident cannot hear the visitor without being
+      // heard). The client retries `peer_not_ready` within the connect window.
+      throw directCallConflict(
+        DIRECT_CALL_ERROR_CODES.PEER_NOT_READY,
+        DIRECT_CALL_PEER_NOT_READY_MESSAGE,
+      );
+    }
     const negotiation: DirectCallNegotiation = await this.signaling.negotiate(
       record.callId,
       side,
@@ -307,7 +415,7 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     if (record.phase === 'ended') {
       // Ended while negotiating: close what was just opened.
       if (negotiation.resource) {
-        void this.signaling.closeResource(negotiation.resource);
+        this.closeResource(negotiation.resource);
       }
       throw new ConflictException(DIRECT_CALL_NOT_LIVE_MESSAGE);
     }
@@ -316,7 +424,7 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
       const previous = record.resources.get(key);
       if (previous && previous !== negotiation.resource) {
         // A retry replaces the previous session of the same side and kind.
-        void this.signaling.closeResource(previous);
+        this.closeResource(previous);
       }
       record.resources.set(key, negotiation.resource);
     }
@@ -430,8 +538,9 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
   /**
    * Ends a live call once: timers, MediaMTX sessions, device slot, database
    * stamp, audit and events. Without a decision the request stays pending in
-   * the resident's app until it expires (`pendingTimer`); with one, the
-   * session is closed (Sofía is no longer there to close it).
+   * the resident's app for `DIRECT_CALL_PENDING_DECISION_MS` at most
+   * (`pendingTimer`, then TIMEOUT); with one, the session is closed (Sofía is
+   * no longer there to close it).
    */
   private finish(
     record: DirectCallRecord,
@@ -447,7 +556,10 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     this.clearTimer(record, 'connectTimer');
     this.clearTimer(record, 'maxTimer');
     for (const resource of record.resources.values()) {
-      void this.signaling.closeResource(resource);
+      this.closeResource(
+        resource,
+        cause === 'shutdown' ? DIRECT_CALL_SHUTDOWN_TIMEOUT_MS : undefined,
+      );
     }
     record.resources.clear();
     this.liveCalls.releaseDirectCallHold(
@@ -455,16 +567,26 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
       record.conciergeSessionId,
     );
 
-    const requestPending = !record.decided && cause !== 'voice_gone';
+    // Only these ends leave the request answerable (for a short window);
+    // revoked, shutdown and voice_gone close (or already closed) the session.
+    const requestPending =
+      !record.decided &&
+      options.keepPending !== false &&
+      record.voiceHandedOff &&
+      PENDING_END_CAUSES.has(cause);
+    const pendingDecisionMs = requestPending
+      ? this.pendingDecisionDelay(record)
+      : null;
     this.emitToVisitor(record, {
       type: 'direct_call',
       sessionId: record.conciergeSessionId,
       phase: 'ended',
       callId: record.callId,
       cause,
-      requestPending: requestPending && options.keepPending !== false,
+      requestPending,
+      ...(pendingDecisionMs !== null ? { pendingDecisionMs } : {}),
     });
-    this.emitToResidents(record, 'ended', cause);
+    this.emitToResidents(record, 'ended', cause, pendingDecisionMs);
     void this.stampEnded(record);
     void this.audit(record, 'ended');
     this.logger.log(
@@ -493,16 +615,52 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
       this.registry.forget(record.conciergeSessionId);
       return;
     }
-    // Pending: the resident can still decide from the app until the request
-    // expires; then the session is closed (and its request expired) as a timeout.
-    const delay = Math.max(
-      MIN_PENDING_MS,
-      record.requestExpiresAt - Date.now(),
-    );
+    // Pending: the resident can still decide from the app for a short window
+    // (`DIRECT_CALL_PENDING_DECISION_MS`, or less if the request expires
+    // first); then the session is closed as a timeout and its request expires,
+    // so a late approval gets the usual 409 and opens nothing.
     record.pendingTimer = this.startTimer(
       () => void this.closeSessionOf(record, SessionStatus.TIMEOUT),
-      delay,
+      pendingDecisionMs ?? this.pendingDecisionDelay(record),
     );
+  }
+
+  /** How long the request stays answerable after an end without decision. */
+  private pendingDecisionDelay(record: DirectCallRecord): number {
+    return Math.min(
+      DIRECT_CALL_PENDING_DECISION_MS,
+      Math.max(MIN_PENDING_MS, record.requestExpiresAt - Date.now()),
+    );
+  }
+
+  /** Best-effort DELETE of a MediaMTX session, tracked for the shutdown wait. */
+  private closeResource(resource: string, timeoutMs?: number): void {
+    const closing = (
+      timeoutMs === undefined
+        ? this.signaling.closeResource(resource)
+        : this.signaling.closeResource(resource, timeoutMs)
+    ).catch(() => undefined);
+    this.pendingCloses.add(closing);
+    void closing.finally(() => this.pendingCloses.delete(closing));
+  }
+
+  private async cancelOrphanedSessions(): Promise<void> {
+    try {
+      const conciergeService = await this.moduleRef.resolve(
+        DigitalConciergeService,
+        ContextIdFactory.create(),
+      );
+      const closed = await conciergeService.cancelOrphanedDirectCallSessions();
+      if (closed > 0) {
+        this.logger.warn(
+          `Arranque: ${closed} sesión(es) con una llamada directa cortada por el reinicio se cerraron como CANCELLED`,
+        );
+      }
+    } catch (error: unknown) {
+      this.logger.error(
+        `No se pudieron cerrar las sesiones huérfanas de llamadas directas: ${errorMessage(error)}`,
+      );
+    }
   }
 
   private onDecision(decision: ResidentDecision): void {
@@ -519,6 +677,16 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     }
     // Decision after the call ended without one: nobody else closes the session.
     record.decided = true;
+    // Review K: the voice client is told explicitly (it also learns the
+    // outcome from `visitor:response`, which stays the source of the result).
+    this.emitToVisitor(record, {
+      type: 'direct_call',
+      sessionId: record.conciergeSessionId,
+      phase: 'ended',
+      callId: record.callId,
+      cause: 'decided',
+      requestPending: false,
+    });
     void this.closeSessionOf(record, SessionStatus.COMPLETED);
   }
 
@@ -547,6 +715,32 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     } catch (error: unknown) {
       this.logger.error(
         `No se pudo cerrar la sesión ${record.conciergeSessionId.slice(0, 8)} tras la llamada directa: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Review F: the claim is given back (memory and database) when the request
+   * turned out to be decided right after it; nothing was handed over or
+   * announced. Best-effort on the database (the session is closing anyway).
+   */
+  private async releaseClaim(
+    record: DirectCallRecord,
+    sessionRowId: string,
+  ): Promise<void> {
+    this.registry.forget(record.conciergeSessionId);
+    try {
+      await this.sessionRepository.update(
+        {
+          id: sessionRowId,
+          directCallAnsweredByUserId: record.residentUserId,
+          directCallEndedAt: IsNull(),
+        },
+        { directCallStartedAt: null, directCallAnsweredByUserId: null },
+      );
+    } catch (error: unknown) {
+      this.logger.warn(
+        `No se pudo liberar el claim de la llamada directa ${record.callId.slice(0, 8)}: ${errorMessage(error)}`,
       );
     }
   }
@@ -623,6 +817,7 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     record: DirectCallRecord,
     phase: DirectCallResidentEvent['phase'],
     cause?: DirectCallEndCause,
+    pendingDecisionMs: number | null = null,
   ): void {
     const recipients = new Set([
       ...record.notifiedResidentIds,
@@ -635,6 +830,7 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
         phase,
         answeredByYou: userId === record.residentUserId,
         ...(cause ? { cause } : {}),
+        ...(pendingDecisionMs !== null ? { pendingDecisionMs } : {}),
       };
       try {
         this.notificationsGateway.sendToUser(
@@ -666,6 +862,33 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
       record[key] = null;
     }
   }
+}
+
+/**
+ * Ends that leave the request answerable for `DIRECT_CALL_PENDING_DECISION_MS`
+ * (`decided` closes it; `visitor_left`, `revoked`, `shutdown` close the
+ * session; `voice_gone` happens before the handover).
+ */
+const PENDING_END_CAUSES: ReadonlySet<DirectCallEndCause> = new Set([
+  'resident_hangup',
+  'visitor_hangup',
+  'connect_timeout',
+  'max_duration',
+]);
+
+/** 409 `direct_call_taken`; `byYou`: the same resident already had the call. */
+function takenConflict(byYou: boolean): ConflictException {
+  return directCallConflict(
+    DIRECT_CALL_ERROR_CODES.DIRECT_CALL_TAKEN,
+    byYou ? DIRECT_CALL_ALREADY_YOURS_MESSAGE : DIRECT_CALL_TAKEN_MESSAGE,
+  );
+}
+
+function notWaitingConflict(): ConflictException {
+  return directCallConflict(
+    DIRECT_CALL_ERROR_CODES.REQUEST_NOT_WAITING,
+    DIRECT_CALL_REQUEST_NOT_WAITING_MESSAGE,
+  );
 }
 
 /** Sofía's call can still hand over: alive, not closing and not handed over yet. */

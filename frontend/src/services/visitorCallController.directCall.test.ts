@@ -58,11 +58,12 @@ function setup(options: { status?: () => Promise<unknown> } = {}) {
   const track = { kind: 'audio', stop: vi.fn(), addEventListener: vi.fn() }
   const microphone = { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream
   const voiceClose = vi.fn<(options?: LiveVoiceCloseOptions) => void>()
+  const voiceMute = vi.fn()
   let callbacks: LiveVoiceCallbacks = {}
   const connectVoice = vi.fn(async (voiceOptions: LiveVoiceOptions<VisitorCallStartResponse>) => {
     callbacks = voiceOptions.callbacks ?? {}
     const negotiated = await voiceOptions.negotiate('v=0 offer')
-    return { session: negotiated, close: voiceClose }
+    return { session: negotiated, close: voiceClose, muteOutgoing: voiceMute }
   })
   const media = { close: vi.fn(), resumePlayback: vi.fn(async () => true) }
   const mediaOptions: DirectCallMediaOptions[] = []
@@ -85,7 +86,7 @@ function setup(options: { status?: () => Promise<unknown> } = {}) {
     directCall,
     connectDirectMedia,
   })
-  return { controller, api, socket, track, voiceClose, media, mediaOptions, connectDirectMedia, directCall, directAudio, callbacks: () => callbacks }
+  return { controller, api, socket, track, voiceClose, voiceMute, media, mediaOptions, connectDirectMedia, directCall, directAudio, callbacks: () => callbacks }
 }
 
 async function flush(): Promise<void> {
@@ -220,6 +221,59 @@ describe('VisitorCallController: llamada directa con el residente', () => {
     await flush()
     expect(context.api.end).toHaveBeenCalledWith('vt-1', SESSION_ID, 'completed')
     expect(context.controller.getState()).toMatchObject({ phase: 'ended', outcome: 'hung-up' })
+  })
+
+  it('revisión H: al recibir ringing, Sofía deja de oír a la visita (replaceTrack vía muteOutgoing) sin detener el micrófono', async () => {
+    const context = setup()
+    await context.controller.start('A-303', null, context.directAudio)
+    expect(context.voiceMute).not.toHaveBeenCalled()
+    context.socket.emit(VOICE_EVENT, ringing)
+    await flush()
+    expect(context.voiceMute).toHaveBeenCalledTimes(1)
+    expect(context.track.stop).not.toHaveBeenCalled()
+    expect(context.voiceClose).not.toHaveBeenCalled()
+  })
+
+  it('revisión G: la llamada directa terminó ANTES del handoff -> el handoff detiene el micrófono (no lo conserva)', async () => {
+    const context = setup()
+    await context.controller.start('A-303', null, context.directAudio)
+    context.socket.emit(VOICE_EVENT, ringing)
+    await flush()
+    context.socket.emit(VOICE_EVENT, ended('connect_timeout', true))
+    await flush()
+    // Antes del traspaso el micrófono es de la voz de Sofía: no se detiene todavía.
+    expect(context.track.stop).not.toHaveBeenCalled()
+
+    context.socket.emit(VOICE_EVENT, { type: 'call_ended', sessionId: SESSION_ID, reason: 'handoff' })
+    await flush()
+    expect(context.voiceClose).toHaveBeenCalledWith(undefined)
+    expect(context.voiceClose).not.toHaveBeenCalledWith({ keepMicrophone: true })
+    expect(context.track.stop).toHaveBeenCalled()
+    expect(context.controller.getState()).toMatchObject({ phase: 'live', awaitingResident: true, direct: { phase: 'ended' } })
+  })
+
+  it('revisión G: con la llamada directa viva en el handoff conserva el micrófono y lo detiene al terminar la conversación', async () => {
+    const context = setup()
+    await startInDirectCall(context)
+    expect(context.voiceClose).toHaveBeenCalledWith({ keepMicrophone: true })
+    expect(context.track.stop).not.toHaveBeenCalled()
+    context.socket.emit(VOICE_EVENT, connected)
+    context.socket.emit(VOICE_EVENT, ended('resident_hangup', true))
+    await flush()
+    // Durante la espera de la decisión ya no hay micrófono abierto.
+    expect(context.track.stop).toHaveBeenCalled()
+  })
+
+  it('revisión K: ended(decided) tras uno pendiente no rompe la espera; la decisión llega por visitor:response', async () => {
+    const context = setup()
+    await startInDirectCall(context)
+    context.socket.emit(VOICE_EVENT, ended('visitor_hangup', true))
+    context.socket.emit(VOICE_EVENT, ended('decided', false))
+    await flush()
+    expect(context.controller.getState()).toMatchObject({ phase: 'live', direct: { phase: 'ended', cause: 'decided', requestPending: false } })
+    context.socket.emit(RESPONSE_EVENT, { sessionId: SESSION_ID, approved: true, entryRegistered: true, access: 'pedestrian' })
+    await flush()
+    expect(context.controller.getState()).toMatchObject({ phase: 'ended', outcome: 'admitted' })
   })
 
   it('un ringing de otra sesión o con datos inválidos se ignora', async () => {

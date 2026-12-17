@@ -8,6 +8,8 @@ import {
 import {
   RATE_LIMIT_MESSAGE_KEY,
   RATE_LIMIT_VISITOR_ERROR_KEY,
+  RATE_LIMIT_VISITOR_SCOPE_KEY,
+  type RateLimitVisitorScope,
   type RateLimitVisitorError,
   VigiliaThrottlerGuard,
 } from './vigilia-throttler.guard';
@@ -29,6 +31,12 @@ export function RateLimit(
     message?: string;
     /** 429 body for visitor sessions (virtual kiosk): same `code` as the route's other limits. */
     visitorError?: RateLimitVisitorError;
+    /**
+     * How a VISITOR session (virtual kiosk) is counted on this route: by IP
+     * (default) or by `visitorId` + the route's `:sessionId` (`'session'`,
+     * for routes of one call where many phones may share an IP behind CGNAT).
+     */
+    visitorScope?: RateLimitVisitorScope;
   } = {},
 ): MethodDecorator & ClassDecorator {
   const { limit, ttl } = RATE_LIMIT_POLICIES[policy];
@@ -41,6 +49,9 @@ export function RateLimit(
       : []),
     ...(options.visitorError !== undefined
       ? [SetMetadata(RATE_LIMIT_VISITOR_ERROR_KEY, options.visitorError)]
+      : []),
+    ...(options.visitorScope !== undefined
+      ? [SetMetadata(RATE_LIMIT_VISITOR_SCOPE_KEY, options.visitorScope)]
       : []),
   );
 }

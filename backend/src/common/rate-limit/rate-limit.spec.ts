@@ -36,6 +36,7 @@ import {
   type RateLimitPolicyName,
 } from './rate-limit.policies';
 import {
+  RATE_LIMIT_VISITOR_SCOPE_KEY,
   rateLimitTracker,
   VigiliaThrottlerGuard,
 } from './vigilia-throttler.guard';
@@ -735,6 +736,67 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         rateLimitTracker({ hub: { hubId: 'kiosk-1' }, ip: '203.0.113.7' }),
       ).toBe('hub:kiosk-1');
     });
+
+    it("visitorScope 'session' (llamada directa) -> visitor:<visitorId>:session:<sessionId>, no la IP (CGNAT)", () => {
+      const phoneA = {
+        hub: { hubId: 'vk-1' },
+        visitor: { visitorId: 'v-1' },
+        params: { sessionId: 's-1' },
+        ip: '100.64.0.1',
+      };
+      const phoneB = {
+        ...phoneA,
+        visitor: { visitorId: 'v-2' },
+        params: { sessionId: 's-2' },
+      };
+      expect(rateLimitTracker(phoneA, 'session')).toBe(
+        'visitor:v-1:session:s-1',
+      );
+      expect(rateLimitTracker(phoneB, 'session')).toBe(
+        'visitor:v-2:session:s-2',
+      );
+      // Sin :sessionId en la ruta, o con el alcance por defecto: por IP.
+      expect(rateLimitTracker({ ...phoneA, params: {} }, 'session')).toBe(
+        'ip:100.64.0.1',
+      );
+      expect(rateLimitTracker(phoneA)).toBe('ip:100.64.0.1');
+      // Un humano o un kiosco fijo no cambian.
+      expect(
+        rateLimitTracker(
+          { user: { id: 'u1' }, params: { sessionId: 's-1' } },
+          'session',
+        ),
+      ).toBe('user:u1');
+      expect(
+        rateLimitTracker(
+          { hub: { hubId: 'kiosk-1' }, params: { sessionId: 's-1' } },
+          'session',
+        ),
+      ).toBe('hub:kiosk-1');
+      // Un id de sesión gigante se acota.
+      expect(
+        rateLimitTracker(
+          { ...phoneA, params: { sessionId: 'x'.repeat(500) } },
+          'session',
+        ).length,
+      ).toBeLessThan(100);
+    });
+
+    it.each(['end', 'whip', 'whep'] as const)(
+      "las rutas del visitante de la llamada directa (%s) cuentan por visitorScope 'session'; tomarla (start) no",
+      (method) => {
+        const handler = handlerOf(DirectCallController, method);
+        expect(
+          Reflect.getMetadata(RATE_LIMIT_VISITOR_SCOPE_KEY, handler) as unknown,
+        ).toBe('session');
+        expect(
+          Reflect.getMetadata(
+            RATE_LIMIT_VISITOR_SCOPE_KEY,
+            handlerOf(DirectCallController, 'start'),
+          ) as unknown,
+        ).toBeUndefined();
+      },
+    );
 
     it('sin identidad -> ip:<req.ip>', () => {
       expect(rateLimitTracker({ ip: '10.0.0.1' })).toBe('ip:10.0.0.1');

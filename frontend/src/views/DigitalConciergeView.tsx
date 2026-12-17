@@ -583,12 +583,23 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
 
   // ------------------------------------------------------- llamada directa (§17)
 
-  /** Terminó SOLO la voz de Sofía: se cierra su par de OpenAI y el micrófono queda para el residente. */
+  /** Detiene el micrófono que quedó tras el traspaso (idempotente). */
+  const stopDirectCallMicrophone = () => {
+    const microphone = microphoneRef.current;
+    microphoneRef.current = null;
+    microphone?.getTracks().forEach((track) => track.stop());
+  };
+
+  /**
+   * Terminó SOLO la voz de Sofía: se cierra su par de OpenAI. El micrófono queda para el residente solo si la llamada
+   * directa sigue viva (o aún no llega su `ringing`); si ya terminó, se detiene ahora (revisión G).
+   */
   const handOffToResident = () => {
     if (!isConnected || handedOffRef.current) {
       return;
     }
     handedOffRef.current = true;
+    const keepMicrophone = directCallRef.current === null || directCallRef.current.isLive();
     clearTimer(sessionClosedTimerRef);
     clearTimer(transportErrorTimerRef);
     // Su tope era el de la llamada con Sofía; la llamada directa trae el suyo.
@@ -599,9 +610,12 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     const voice = voiceRef.current;
     voiceRef.current = null;
     try {
-      voice?.close({ keepMicrophone: true });
+      voice?.close(keepMicrophone ? { keepMicrophone: true } : undefined);
     } catch {
       // Ya estaba cerrada.
+    }
+    if (!keepMicrophone) {
+      stopDirectCallMicrophone();
     }
     setConversationState('idle');
     setError(null);
@@ -628,6 +642,8 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     closingAssistRef.current?.stop();
     closingAssistRef.current = null;
     setIsClosingSoon(false);
+    // Revisión H: Sofía ya no debe oír a la visita tras su frase de traspaso (misma pista que irá por WHIP).
+    voiceRef.current?.muteOutgoing?.();
     // El residente suena en su propio elemento: Sofía puede estar terminando su frase.
     const audio = new Audio();
     audio.autoplay = true;
@@ -658,9 +674,10 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
     if (state.phase !== 'ended') {
       return;
     }
-    // La conversación terminó: el micrófono ya no hace falta.
+    // La conversación terminó: el micrófono ya no hace falta, tampoco durante la espera de la decisión. Antes del
+    // traspaso sigue siendo de la voz de Sofía (se detiene en `handOffToResident`).
     if (handedOffRef.current) {
-      microphoneRef.current?.getTracks().forEach((track) => track.stop());
+      stopDirectCallMicrophone();
     }
     if (residentOutcomeShownRef.current) {
       finishAfterDirectCall();
@@ -1247,6 +1264,7 @@ function KioskConcierge({ credential }: KioskConciergeProps) {
                     direct={directCall}
                     decided={collectedData.residentResponse !== undefined && collectedData.residentResponse !== 'pending'}
                     onHangUp={() => directCallRef.current?.hangUp()}
+                    onResumePlayback={() => directCallRef.current?.resumePlayback()}
                   />
                 ) : (
                 <ConversationStatus

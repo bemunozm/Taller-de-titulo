@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { parseConciergeVoiceEvent } from './conciergeVoiceEvent'
-import { formatCallDuration, parseDirectCallResidentEvent, parseDirectCallStartResponse } from './directCall'
+import {
+  DIRECT_CALL_ERROR_CODES,
+  formatCallDuration,
+  isDirectCallErrorCode,
+  parseDirectCallResidentEvent,
+  parseDirectCallStartResponse,
+} from './directCall'
+import { describeResidentCallEnd, pendingDecisionNotice } from './directCallMessages'
 
 const CALL_ID = '0f8b2c1e-6666-4666-8666-666666666666'
 
@@ -61,6 +68,36 @@ describe('contrato de la llamada directa (espejo del backend)', () => {
       maxDurationMs: 180_000,
     })
     expect(parseDirectCallStartResponse({ sessionId: 's' })).toBeNull()
+  })
+
+  it('ended trae cuánto espera aún la solicitud (solo con requestPending y en rango)', () => {
+    const base = { type: 'direct_call', sessionId: 's', phase: 'ended', callId: CALL_ID, cause: 'visitor_hangup' }
+    expect(parseConciergeVoiceEvent({ ...base, requestPending: true, pendingDecisionMs: 120_000 })).toMatchObject({ pendingDecisionMs: 120_000 })
+    expect(parseConciergeVoiceEvent({ ...base, requestPending: false, pendingDecisionMs: 120_000 })).not.toHaveProperty('pendingDecisionMs')
+    expect(parseConciergeVoiceEvent({ ...base, requestPending: true, pendingDecisionMs: -1 })).not.toHaveProperty('pendingDecisionMs')
+    expect(parseConciergeVoiceEvent({ ...base, requestPending: true, pendingDecisionMs: 10 * 3_600_000 })).not.toHaveProperty('pendingDecisionMs')
+    expect(
+      parseDirectCallResidentEvent({ sessionId: 's', callId: CALL_ID, phase: 'ended', answeredByYou: true, cause: 'resident_hangup', pendingDecisionMs: 60_000 }),
+    ).toMatchObject({ pendingDecisionMs: 60_000 })
+    expect(parseDirectCallResidentEvent({ sessionId: 's', callId: CALL_ID, phase: 'ringing', answeredByYou: true, pendingDecisionMs: 60_000 })).not.toHaveProperty(
+      'pendingDecisionMs',
+    )
+  })
+
+  it('códigos estables de los 409 (espejo de DIRECT_CALL_ERROR_CODES)', () => {
+    expect(Object.values(DIRECT_CALL_ERROR_CODES).sort()).toEqual(['direct_call_taken', 'peer_not_ready', 'request_not_waiting', 'visitor_gone'])
+    expect(isDirectCallErrorCode('visitor_gone')).toBe(true)
+    expect(isDirectCallErrorCode('otra')).toBe(false)
+    expect(isDirectCallErrorCode(null)).toBe(false)
+  })
+
+  it('texto del residente tras colgar sin decidir: la solicitud vence en 2 min', () => {
+    expect(describeResidentCallEnd('resident_hangup')).toBe('Colgaste. Si no decides en 2 min, la solicitud vence.')
+    expect(describeResidentCallEnd(null)).toBe('La llamada terminó. Si no decides en 2 min, la solicitud vence.')
+    expect(describeResidentCallEnd('visitor_hangup', 60_000)).toBe('La visita colgó. Si no decides en 1 min, la solicitud vence.')
+    expect(describeResidentCallEnd('decided')).toBeNull()
+    expect(describeResidentCallEnd('revoked')).toBe('La llamada terminó.')
+    expect(pendingDecisionNotice(10_000)).toBe('Si no decides en 1 min, la solicitud vence.')
   })
 
   it('duración m:ss', () => {

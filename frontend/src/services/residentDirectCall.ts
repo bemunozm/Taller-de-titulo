@@ -1,10 +1,11 @@
 import { useSyncExternalStore } from 'react'
 import { ConciergeAPI } from '@/api/ConciergeAPI'
-import type {
-  DirectCallEndCause,
-  DirectCallResidentEvent,
-  DirectCallSignalingKind,
-  DirectCallStartResponse,
+import {
+  DIRECT_CALL_ERROR_CODES,
+  type DirectCallEndCause,
+  type DirectCallResidentEvent,
+  type DirectCallSignalingKind,
+  type DirectCallStartResponse,
 } from '@/helpers/directCall'
 import type { ResidentCallProblem } from '@/helpers/directCallMessages'
 import { ApiError } from '@/helpers/httpErrors'
@@ -45,6 +46,8 @@ export interface ResidentCallState {
   maxDurationMs: number
   activity: DirectCallAudioActivity
   cause: DirectCallEndCause | null
+  /** With `ended` without decision: how long the request still waits (backend's `pendingDecisionMs`). */
+  pendingDecisionMs: number | null
   problem: ResidentCallProblem | null
   playbackBlocked: boolean
 }
@@ -57,6 +60,7 @@ export const IDLE_RESIDENT_CALL: ResidentCallState = {
   maxDurationMs: 0,
   activity: SILENT_ACTIVITY,
   cause: null,
+  pendingDecisionMs: null,
   problem: null,
   playbackBlocked: false,
 }
@@ -102,21 +106,33 @@ const DEFAULT_DEPS: ResidentDirectCallDeps = {
 }
 
 /**
- * The 409 of "Hablar" has no `code` (contract §17): the three causes are told apart by the backend's message.
- * Anything unknown counts as "the request no longer waits".
+ * The 409 of "Hablar" (contract §17): by its stable `code`; the backend's message is read only as a fallback (an
+ * older backend without `code`). `talkedBefore`: this app already had THIS session's call, so `direct_call_taken`
+ * means "you already talked", never "another resident". Anything unknown counts as "the request no longer waits".
  */
-export function classifyStartConflict(message: string): ResidentCallProblem {
-  if (/otro residente/i.test(message)) return 'taken'
+export function classifyStartConflict(code: string | null, message: string, talkedBefore = false): ResidentCallProblem {
+  switch (code) {
+    case DIRECT_CALL_ERROR_CODES.DIRECT_CALL_TAKEN:
+      return talkedBefore || /ya hablaste/i.test(message) ? 'already-talked' : 'taken'
+    case DIRECT_CALL_ERROR_CODES.VISITOR_GONE:
+      return 'visitor-gone'
+    case DIRECT_CALL_ERROR_CODES.REQUEST_NOT_WAITING:
+      return 'not-waiting'
+    default:
+      break
+  }
+  if (/ya hablaste/i.test(message)) return 'already-talked'
+  if (/otro residente/i.test(message)) return talkedBefore ? 'already-talked' : 'taken'
   if (/visita ya no est/i.test(message)) return 'visitor-gone'
   return 'not-waiting'
 }
 
-function classifyStartError(error: unknown): ResidentCallProblem {
+function classifyStartError(error: unknown, talkedBefore: boolean): ResidentCallProblem {
   if (!(error instanceof ApiError)) return 'failed'
   if (error.networkFailure) return 'network'
   switch (error.status) {
     case 409:
-      return classifyStartConflict(error.message)
+      return classifyStartConflict(error.code, error.message, talkedBefore)
     case 403:
     case 401:
       return 'forbidden'
@@ -174,6 +190,8 @@ export class ResidentDirectCallStore {
       return
     }
     primeAudioElement(this.audio)
+    // This app already took THIS session's call (ended now): a second "Hablar" is refused as "you already talked".
+    const talkedBefore = this.state.sessionId === sessionId && this.state.callId !== null
     const attempt = ++this.attempt
     const isCurrent = () => this.attempt === attempt
     this.set({ ...IDLE_RESIDENT_CALL, phase: 'starting', sessionId })
@@ -197,7 +215,7 @@ export class ResidentDirectCallStore {
     } catch (error) {
       if (!isCurrent()) return
       this.releaseMicrophone()
-      this.set({ phase: 'failed', problem: classifyStartError(error) })
+      this.set({ phase: 'failed', problem: classifyStartError(error, talkedBefore) })
       return
     }
     if (!isCurrent()) {
@@ -246,12 +264,19 @@ export class ResidentDirectCallStore {
       if (phase === 'ended') {
         // The optimistic local end is corrected by the backend's cause.
         if (event.cause && event.cause !== this.state.cause) this.set({ cause: event.cause })
+        if (event.pendingDecisionMs !== undefined) this.set({ pendingDecisionMs: event.pendingDecisionMs })
         return
       }
       if (!this.isLive()) return
       this.attempt += 1
       this.release()
-      this.set({ phase: 'ended', cause: event.cause ?? null, activity: SILENT_ACTIVITY, playbackBlocked: false })
+      this.set({
+        phase: 'ended',
+        cause: event.cause ?? null,
+        pendingDecisionMs: event.pendingDecisionMs ?? null,
+        activity: SILENT_ACTIVITY,
+        playbackBlocked: false,
+      })
     }
   }
 

@@ -52,6 +52,14 @@ export type DirectCallEndCause =
 export const DIRECT_CALL_CONNECT_TIMEOUT_MS = 30_000;
 /** Maximum duration of a connected direct call. */
 export const DIRECT_CALL_MAX_DURATION_MS = 3 * 60_000;
+/**
+ * After a direct call that ends WITHOUT a decision, the request stays
+ * answerable (and an approval still opens, product rule) only this long from
+ * the end of the call (or less, if the request expires first). Then the
+ * session closes as TIMEOUT and its request expires: a later answer gets the
+ * usual 409 "the request is no longer waiting".
+ */
+export const DIRECT_CALL_PENDING_DECISION_MS = 2 * 60_000;
 
 /** WebRTC signaling operation: publish own audio or read the other side. */
 export type DirectCallSignalingKind = 'whip' | 'whep';
@@ -79,8 +87,15 @@ export type DirectCallVisitorEvent =
       phase: 'ended';
       callId: string;
       cause: DirectCallEndCause;
-      /** `true` when the request is still waiting for the resident's decision. */
+      /**
+       * `true` when the request is still waiting for the resident's decision
+       * (for at most `pendingDecisionMs`). After an end without decision, a
+       * later decision is announced again with `cause: 'decided'` and
+       * `requestPending: false`.
+       */
       requestPending: boolean;
+      /** With `requestPending`: how long the request still waits (ms). */
+      pendingDecisionMs?: number;
     };
 
 /** Socket event for residents (root namespace, `sendToUser`). */
@@ -94,6 +109,11 @@ export interface DirectCallResidentEvent {
   /** `true` only for the resident who took the call. */
   answeredByYou: boolean;
   cause?: DirectCallEndCause;
+  /**
+   * With `ended`: the request still waits for a decision for this long (ms,
+   * `DIRECT_CALL_PENDING_DECISION_MS` or less); absent when it no longer waits.
+   */
+  pendingDecisionMs?: number;
 }
 
 /** Response of `POST /concierge/session/:sessionId/direct-call`. */

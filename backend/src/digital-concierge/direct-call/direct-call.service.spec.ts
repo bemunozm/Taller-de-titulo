@@ -21,18 +21,34 @@ import type { ConciergeEventRouter } from '../virtual-access/concierge-event-rou
 import type { VisitorGateway } from '../virtual-access/visitor.gateway';
 import { DirectCallRegistry } from './direct-call.registry';
 import type { DirectCallSignalingService } from './direct-call-signaling.service';
+import type { ModuleRef } from '@nestjs/core';
 import {
+  DIRECT_CALL_ALREADY_YOURS_MESSAGE,
+  DIRECT_CALL_ERROR_CODES,
   DIRECT_CALL_TAKEN_MESSAGE,
   DIRECT_CALL_VISITOR_GONE_MESSAGE,
+} from './direct-call.dto';
+import {
+  DIRECT_CALL_SHUTDOWN_TIMEOUT_MS,
   DirectCallService,
   type DirectCallStartInput,
 } from './direct-call.service';
 import {
   DIRECT_CALL_CONNECT_TIMEOUT_MS,
   DIRECT_CALL_MAX_DURATION_MS,
+  DIRECT_CALL_PENDING_DECISION_MS,
   DIRECT_CALL_RESIDENT_EVENT,
   type DirectCallVisitorEvent,
 } from './direct-call.types';
+
+/** `code` of a direct-call 409 body. */
+function conflictCode(error: unknown): unknown {
+  if (!(error instanceof ConflictException)) return undefined;
+  const body = error.getResponse();
+  return typeof body === 'object' && body !== null && 'code' in body
+    ? body.code
+    : undefined;
+}
 
 const SESSION = 'concierge-session-1';
 const ROW_ID = 'row-1';
@@ -67,6 +83,9 @@ describe('DirectCallService', () => {
   let bus: ResidentDecisionBus;
   let revoke: (hubId: string) => void;
   let closeSession: jest.Mock;
+  let isRequestStillWaiting: jest.Mock;
+  let moduleRef: { resolve: jest.Mock };
+  let cancelOrphans: jest.Mock;
   let service: DirectCallService;
 
   function newLiveCall(): FakeLiveCall {
@@ -96,8 +115,10 @@ describe('DirectCallService', () => {
       residentUserId: RESIDENT,
       notifiedResidentIds: [RESIDENT, OTHER_RESIDENT],
       alreadyStarted: false,
+      answeredByUserId: null,
       requestExpiresAt: new Date(Date.now() + REQUEST_TTL_MS),
       closeSession,
+      isRequestStillWaiting,
       ...overrides,
     };
   }
@@ -158,6 +179,13 @@ describe('DirectCallService', () => {
     update = jest.fn().mockResolvedValue({ affected: 1 });
     bus = new ResidentDecisionBus();
     closeSession = jest.fn().mockResolvedValue(undefined);
+    isRequestStillWaiting = jest.fn().mockResolvedValue(true);
+    cancelOrphans = jest.fn().mockResolvedValue(0);
+    moduleRef = {
+      resolve: jest.fn().mockResolvedValue({
+        cancelOrphanedDirectCallSessions: cancelOrphans,
+      }),
+    };
     const revocationGateway = {
       onHubRevoked: jest.fn((listener: (hubId: string) => void) => {
         revoke = listener;
@@ -175,12 +203,13 @@ describe('DirectCallService', () => {
       revocationGateway as unknown as HubGateway,
       { onHubRevoked: jest.fn(() => jest.fn()) } as unknown as VisitorGateway,
       { update } as unknown as Repository<ConciergeSession>,
+      moduleRef as unknown as ModuleRef,
     );
     service.onModuleInit();
   });
 
-  afterEach(() => {
-    service.onModuleDestroy();
+  afterEach(async () => {
+    await service.onModuleDestroy();
     jest.useRealTimers();
     jest.restoreAllMocks();
   });
@@ -326,6 +355,91 @@ describe('DirectCallService', () => {
       expect(registry.hasSession(SESSION)).toBe(false);
     });
 
+    it('409 con code estable: direct_call_taken / visitor_gone', async () => {
+      liveCall = undefined;
+      const gone = await service
+        .start(input())
+        .catch((error: unknown) => error);
+      expect(conflictCode(gone)).toBe(DIRECT_CALL_ERROR_CODES.VISITOR_GONE);
+      liveCall = newLiveCall();
+      await startCall();
+      const taken = await service
+        .start(input({ residentUserId: OTHER_RESIDENT }))
+        .catch((error: unknown) => error);
+      expect(conflictCode(taken)).toBe(
+        DIRECT_CALL_ERROR_CODES.DIRECT_CALL_TAKEN,
+      );
+      expect((taken as ConflictException).message).toBe(
+        DIRECT_CALL_TAKEN_MESSAGE,
+      );
+    });
+
+    it('el MISMO residente que ya habló vuelve a tocar Hablar: direct_call_taken sin decir "otro residente"', async () => {
+      await startCall();
+      service.hangUp(SESSION, { side: 'resident', userId: RESIDENT });
+      const again = await service
+        .start(input())
+        .catch((error: unknown) => error);
+      expect(conflictCode(again)).toBe(
+        DIRECT_CALL_ERROR_CODES.DIRECT_CALL_TAKEN,
+      );
+      expect((again as ConflictException).message).toBe(
+        DIRECT_CALL_ALREADY_YOURS_MESSAGE,
+      );
+      // Tras un reinicio solo queda la BD (directCallAnsweredByUserId).
+      registry.forget(SESSION);
+      const fromDb = await service
+        .start(input({ alreadyStarted: true, answeredByUserId: RESIDENT }))
+        .catch((error: unknown) => error);
+      expect((fromDb as ConflictException).message).toBe(
+        DIRECT_CALL_ALREADY_YOURS_MESSAGE,
+      );
+      const otherFromDb = await service
+        .start(
+          input({
+            alreadyStarted: true,
+            answeredByUserId: OTHER_RESIDENT,
+          }),
+        )
+        .catch((error: unknown) => error);
+      expect((otherFromDb as ConflictException).message).toBe(
+        DIRECT_CALL_TAKEN_MESSAGE,
+      );
+    });
+
+    it('revisión F: la solicitud se decidió entre la autorización y el claim -> 409 request_not_waiting, claim liberado y sin traspaso', async () => {
+      isRequestStillWaiting.mockResolvedValueOnce(false);
+      const error = await service
+        .start(input())
+        .catch((caught: unknown) => caught);
+      expect(conflictCode(error)).toBe(
+        DIRECT_CALL_ERROR_CODES.REQUEST_NOT_WAITING,
+      );
+      expect(isRequestStillWaiting).toHaveBeenCalledTimes(1);
+      expect(liveCall?.owner.handOffToDirectCall).not.toHaveBeenCalled();
+      expect(liveCalls.holdForDirectCall).not.toHaveBeenCalled();
+      expect(registry.hasSession(SESSION)).toBe(false);
+      expect(visitorEvents()).toEqual([]);
+      expect(sendToUser).not.toHaveBeenCalled();
+      expect(closeSession).not.toHaveBeenCalled();
+      // El claim en BD se devuelve (solo si sigue siendo el de este residente).
+      expect(update).toHaveBeenLastCalledWith(
+        {
+          id: ROW_ID,
+          directCallAnsweredByUserId: RESIDENT,
+          directCallEndedAt: expect.anything() as unknown,
+        },
+        { directCallStartedAt: null, directCallAnsweredByUserId: null },
+      );
+    });
+
+    it('revisión F: si la relectura falla, se libera el claim y se propaga el error', async () => {
+      isRequestStillWaiting.mockRejectedValueOnce(new Error('db down'));
+      await expect(service.start(input())).rejects.toThrow('db down');
+      expect(registry.hasSession(SESSION)).toBe(false);
+      expect(liveCall?.owner.handOffToDirectCall).not.toHaveBeenCalled();
+    });
+
     it('canTalk: solo con voz viva traspasable y sin llamada directa previa', async () => {
       expect(service.canTalk(SESSION, false)).toBe(true);
       expect(service.canTalk(SESSION, true)).toBe(false);
@@ -347,13 +461,6 @@ describe('DirectCallService', () => {
         'whip',
         'v=0',
       );
-      await service.negotiate(
-        SESSION,
-        callId,
-        { side: 'visitor' },
-        'whep',
-        'v=0',
-      );
       expect(registry.get(SESSION)?.phase).toBe('ringing');
 
       await service.negotiate(
@@ -371,6 +478,13 @@ describe('DirectCallService', () => {
         callId,
         maxDurationMs: DIRECT_CALL_MAX_DURATION_MS,
       });
+      await service.negotiate(
+        SESSION,
+        callId,
+        { side: 'visitor' },
+        'whep',
+        'v=0',
+      );
       expect(signaling.negotiate).toHaveBeenCalledWith(
         callId,
         'visitor',
@@ -411,8 +525,67 @@ describe('DirectCallService', () => {
       expect(signaling.negotiate).not.toHaveBeenCalled();
     });
 
+    it('WHEP antes de que publiquen el otro lado y el propio -> 409 peer_not_ready sin tocar MediaMTX', async () => {
+      const callId = await startCall();
+      // Nadie publicó: el residente no escucha.
+      const early = await service
+        .negotiate(
+          SESSION,
+          callId,
+          { side: 'resident', userId: RESIDENT },
+          'whep',
+          'v=0',
+        )
+        .catch((error: unknown) => error);
+      expect(conflictCode(early)).toBe(DIRECT_CALL_ERROR_CODES.PEER_NOT_READY);
+      // La visita publicó, pero el residente aún no: tampoco puede escuchar.
+      await service.negotiate(
+        SESSION,
+        callId,
+        { side: 'visitor' },
+        'whip',
+        'v=0',
+      );
+      const ownNotPublished = await service
+        .negotiate(
+          SESSION,
+          callId,
+          { side: 'resident', userId: RESIDENT },
+          'whep',
+          'v=0',
+        )
+        .catch((error: unknown) => error);
+      expect(conflictCode(ownNotPublished)).toBe(
+        DIRECT_CALL_ERROR_CODES.PEER_NOT_READY,
+      );
+      expect(signaling.negotiate).not.toHaveBeenCalledWith(
+        callId,
+        'resident',
+        'whep',
+        'v=0',
+      );
+      // Con ambos publicados, sí.
+      await service.negotiate(
+        SESSION,
+        callId,
+        { side: 'resident', userId: RESIDENT },
+        'whip',
+        'v=0',
+      );
+      await expect(
+        service.negotiate(
+          SESSION,
+          callId,
+          { side: 'resident', userId: RESIDENT },
+          'whep',
+          'v=0',
+        ),
+      ).resolves.toEqual({ answer: 'v=0 answer' });
+    });
+
     it('un reintento del mismo lado cierra la sesión anterior en MediaMTX', async () => {
       const callId = await startCall();
+      await connect(callId);
       await service.negotiate(
         SESSION,
         callId,
@@ -482,7 +655,7 @@ describe('DirectCallService', () => {
   });
 
   describe('fin y decisión', () => {
-    it('cortan sin decidir: pendiente hasta que vence la solicitud; ahí la sesión se cierra como TIMEOUT', async () => {
+    it('cortan sin decidir: pendiente SOLO 2 min desde el fin de la llamada; ahí la sesión se cierra como TIMEOUT', async () => {
       await startCall();
       expect(service.hangUp(SESSION, { side: 'visitor' })).toEqual({
         ended: true,
@@ -491,21 +664,81 @@ describe('DirectCallService', () => {
         phase: 'ended',
         cause: 'visitor_hangup',
         requestPending: true,
+        pendingDecisionMs: DIRECT_CALL_PENDING_DECISION_MS,
       });
       expect(sendToUser).toHaveBeenCalledWith(
         RESIDENT,
         DIRECT_CALL_RESIDENT_EVENT,
-        expect.objectContaining({ phase: 'ended', cause: 'visitor_hangup' }),
+        expect.objectContaining({
+          phase: 'ended',
+          cause: 'visitor_hangup',
+          pendingDecisionMs: DIRECT_CALL_PENDING_DECISION_MS,
+        }),
       );
       expect(update).toHaveBeenCalledWith(
         { sessionId: SESSION, directCallEndedAt: expect.anything() as unknown },
         { directCallEndedAt: expect.any(Date) as Date },
       );
-      await jest.advanceTimersByTimeAsync(REQUEST_TTL_MS - 1);
+      await jest.advanceTimersByTimeAsync(DIRECT_CALL_PENDING_DECISION_MS - 1);
       expect(closeSession).not.toHaveBeenCalled();
       await jest.advanceTimersByTimeAsync(1);
+      // TIMEOUT por el camino de siempre (endSessionIfActive): la solicitud
+      // expira y una aprobación posterior recibe el 409 de "ya no espera".
       expect(closeSession).toHaveBeenCalledWith(SessionStatus.TIMEOUT);
+      expect(closeSession).toHaveBeenCalledTimes(1);
       expect(registry.hasSession(SESSION)).toBe(false);
+      // Ya no hay registro: una decisión tardía no reabre nada.
+      bus.publish({ sessionId: SESSION, outcome: 'admitted' });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(closeSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('si la solicitud vence antes de los 2 min, la ventana se acorta a su vencimiento', async () => {
+      await service.start(
+        input({ requestExpiresAt: new Date(Date.now() + 30_000) }),
+      );
+      service.hangUp(SESSION, { side: 'resident', userId: RESIDENT });
+      expect(visitorEvents().at(-1)).toMatchObject({
+        requestPending: true,
+        pendingDecisionMs: 30_000,
+      });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(closeSession).toHaveBeenCalledWith(SessionStatus.TIMEOUT);
+    });
+
+    it.each([
+      ['revoked', () => revoke(HUB)],
+      [
+        'visitor_left',
+        () => void service.abandon(SESSION, SessionStatus.CANCELLED),
+      ],
+    ])(
+      'requestPending es false con %s (la sesión se cierra)',
+      async (cause, act) => {
+        await startCall();
+        act();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(visitorEvents().at(-1)).toMatchObject({
+          phase: 'ended',
+          cause,
+          requestPending: false,
+        });
+        expect(visitorEvents().at(-1)).not.toHaveProperty('pendingDecisionMs');
+      },
+    );
+
+    it('voice_gone: requestPending false (Sofía ya cerró la sesión)', async () => {
+      update.mockImplementationOnce(() => {
+        if (liveCall) liveCall.terminated = true;
+        return Promise.resolve({ affected: 1 });
+      });
+      await expect(service.start(input())).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(visitorEvents().at(-1)).toMatchObject({
+        cause: 'voice_gone',
+        requestPending: false,
+      });
     });
 
     it('colgar es idempotente', async () => {
@@ -551,14 +784,47 @@ describe('DirectCallService', () => {
       expect(closeSession).toHaveBeenCalledTimes(1);
     });
 
-    it('decisión DESPUÉS de cortar sin decidir: cierra la sesión y cancela el vencimiento', async () => {
-      await startCall();
+    it('decisión DESPUÉS de cortar sin decidir (dentro de los 2 min): cierra la sesión, cancela el vencimiento y lo avisa a la visita', async () => {
+      const callId = await startCall();
       service.hangUp(SESSION, { side: 'resident', userId: RESIDENT });
+      await jest.advanceTimersByTimeAsync(DIRECT_CALL_PENDING_DECISION_MS - 1);
       bus.publish({ sessionId: SESSION, outcome: 'denied' });
       await jest.advanceTimersByTimeAsync(0);
       expect(closeSession).toHaveBeenCalledWith(SessionStatus.COMPLETED);
+      // Revisión K: aviso explícito al cliente de voz.
+      expect(visitorEvents().at(-1)).toEqual({
+        type: 'direct_call',
+        sessionId: SESSION,
+        phase: 'ended',
+        callId,
+        cause: 'decided',
+        requestPending: false,
+      });
       await jest.advanceTimersByTimeAsync(REQUEST_TTL_MS + 1);
       expect(closeSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('la visita abandona con la llamada ya terminada y pendiente: cierra la sesión una vez, sin otro evento', async () => {
+      await startCall();
+      service.hangUp(SESSION, { side: 'visitor' });
+      const events = visitorEvents().length;
+      await service.abandon(SESSION, SessionStatus.CANCELLED);
+      expect(closeSession).toHaveBeenCalledWith(SessionStatus.CANCELLED);
+      expect(visitorEvents()).toHaveLength(events);
+      await jest.advanceTimersByTimeAsync(DIRECT_CALL_PENDING_DECISION_MS);
+      expect(closeSession).toHaveBeenCalledTimes(1);
+      expect(registry.hasSession(SESSION)).toBe(false);
+    });
+
+    it('revocar el kiosko con la llamada ya terminada y pendiente: cancela la sesión y el vencimiento', async () => {
+      await startCall();
+      service.hangUp(SESSION, { side: 'resident', userId: RESIDENT });
+      revoke(HUB);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(closeSession).toHaveBeenCalledWith(SessionStatus.CANCELLED);
+      await jest.advanceTimersByTimeAsync(DIRECT_CALL_PENDING_DECISION_MS);
+      expect(closeSession).toHaveBeenCalledTimes(1);
+      expect(registry.hasSession(SESSION)).toBe(false);
     });
 
     it('la decisión de OTRA sesión no toca esta llamada', async () => {
@@ -608,6 +874,104 @@ describe('DirectCallService', () => {
       expect(JSON.stringify(auditLog.mock.calls)).not.toMatch(
         /v=0|whip\/|whep\/|password/,
       );
+    });
+  });
+  describe('apagado y arranque', () => {
+    it('onModuleDestroy: corta la llamada viva, cancela las sesiones traspasadas (viva y pendiente) y espera los DELETE', async () => {
+      // Llamada viva en esta sesión.
+      const callId = await startCall();
+      await connect(callId);
+      // Otra sesión con la llamada ya terminada y pendiente de decisión.
+      const otherClose = jest.fn().mockResolvedValue(undefined);
+      liveCall = newLiveCall();
+      await service.start(
+        input({ conciergeSessionId: 'otra', closeSession: otherClose }),
+      );
+      service.hangUp('otra', { side: 'visitor' });
+
+      let deleted = 0;
+      signaling.closeResource.mockImplementation(
+        () =>
+          new Promise<void>((resolve) =>
+            setTimeout(() => {
+              deleted += 1;
+              resolve();
+            }, 100),
+          ),
+      );
+      const destroying = service.onModuleDestroy();
+      await jest.advanceTimersByTimeAsync(100);
+      await destroying;
+
+      expect(registry.get(SESSION)).toBeUndefined();
+      expect(visitorEvents().at(-1)).toMatchObject({
+        phase: 'ended',
+        cause: 'shutdown',
+        requestPending: false,
+      });
+      expect(deleted).toBe(2);
+      expect(signaling.closeResource).toHaveBeenCalledWith(
+        expect.any(String),
+        DIRECT_CALL_SHUTDOWN_TIMEOUT_MS,
+      );
+      expect(closeSession).toHaveBeenCalledWith(SessionStatus.CANCELLED);
+      expect(otherClose).toHaveBeenCalledWith(SessionStatus.CANCELLED);
+      expect(registry.size).toBe(0);
+      // El vencimiento de la pendiente ya no corre.
+      await jest.advanceTimersByTimeAsync(DIRECT_CALL_PENDING_DECISION_MS);
+      expect(otherClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('onModuleDestroy no espera más del tope aunque MediaMTX no responda', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn');
+      const callId = await startCall();
+      await connect(callId);
+      const hanging: Array<() => void> = [];
+      const hang = () =>
+        new Promise<void>((resolve) => {
+          hanging.push(resolve);
+        });
+      signaling.closeResource.mockImplementation(hang);
+      closeSession.mockImplementation(hang);
+      let done = false;
+      const destroying = service.onModuleDestroy().then(() => {
+        done = true;
+      });
+      await jest.advanceTimersByTimeAsync(DIRECT_CALL_SHUTDOWN_TIMEOUT_MS - 1);
+      expect(done).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      await destroying;
+      expect(done).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Apagado/));
+      hanging.forEach((resolve) => resolve());
+    });
+
+    it('onModuleDestroy: una llamada que no alcanzó a traspasarse la deja a Sofía (no cierra la sesión)', async () => {
+      update.mockImplementationOnce(async () => {
+        await service.onModuleDestroy();
+        return { affected: 1 };
+      });
+      await expect(service.start(input())).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(closeSession).not.toHaveBeenCalled();
+      expect(registry.size).toBe(0);
+    });
+
+    it('onApplicationBootstrap cierra las sesiones huérfanas con una instancia request-scoped propia', async () => {
+      cancelOrphans.mockResolvedValueOnce(2);
+      service.onApplicationBootstrap();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(moduleRef.resolve).toHaveBeenCalledTimes(1);
+      expect(cancelOrphans).toHaveBeenCalledTimes(1);
+    });
+
+    it('un fallo de la limpieza de arranque se registra y no rompe el arranque', async () => {
+      const error = jest.spyOn(Logger.prototype, 'error');
+      cancelOrphans.mockRejectedValueOnce(new Error('db down'));
+      expect(() => service.onApplicationBootstrap()).not.toThrow();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(error).toHaveBeenCalledWith(expect.stringMatching(/huérfanas/));
     });
   });
 });

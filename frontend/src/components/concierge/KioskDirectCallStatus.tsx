@@ -1,4 +1,4 @@
-import { BellAlertIcon, PhoneArrowUpRightIcon, PhoneXMarkIcon, UserIcon } from '@heroicons/react/24/outline';
+import { BellAlertIcon, PhoneArrowUpRightIcon, PhoneXMarkIcon, SpeakerWaveIcon, UserIcon } from '@heroicons/react/24/outline';
 import { Strong } from '@/components/ui/Text';
 import { Button } from '@/components/ui/Button';
 import { CallDuration } from '@/components/direct-call/CallDuration';
@@ -12,13 +12,15 @@ interface KioskDirectCallStatusProps {
   decided: boolean;
   /** Cuelga SOLO la conversación con el residente (la solicitud sigue esperando). */
   onHangUp: () => void;
+  /** El navegador bloqueó el audio del residente (`playbackBlocked`): un toque lo reanuda. */
+  onResumePlayback: () => void;
 }
 
 /**
  * Estado de la llamada directa con el residente en el kiosko fijo (reemplaza al de Sofía en la misma tarjeta, con
  * la misma altura aproximada: la pantalla no se desplaza). "Colgar" solo existe mientras el residente está en línea.
  */
-export function KioskDirectCallStatus({ direct, decided, onHangUp }: KioskDirectCallStatusProps) {
+export function KioskDirectCallStatus({ direct, decided, onHangUp, onResumePlayback }: KioskDirectCallStatusProps) {
   const live = direct.phase === 'ringing' || direct.phase === 'connected';
   let title: string;
   let detail: string;
@@ -78,6 +80,12 @@ export function KioskDirectCallStatus({ direct, decided, onHangUp }: KioskDirect
             state={direct.activity.remoteSpeaking ? 'speaking' : direct.activity.localSpeaking ? 'listening' : 'idle'}
           />
         </div>
+      ) : null}
+      {live && direct.playbackBlocked ? (
+        <Button outline onClick={onResumePlayback} className="mt-2 min-h-12 w-full items-center! text-base!">
+          <SpeakerWaveIcon data-slot="icon" />
+          Toca para escuchar
+        </Button>
       ) : null}
       {live ? (
         <Button color="red" onClick={onHangUp} className="mt-2 min-h-12 w-full items-center! text-base!">

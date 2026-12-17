@@ -105,6 +105,13 @@ export interface LiveVoiceConnection<T extends LiveVoiceNegotiation> {
   microphone?: MediaStream;
   /** Audio remoto (Sofía) que se está reproduciendo, o `null` si aún no llegó. Opcional, igual que `microphone`. */
   remoteStream?: () => MediaStream | null;
+  /**
+   * Deja de enviarle el micrófono a Sofía SIN detenerlo (`replaceTrack(null)` en los emisores): la llamada directa
+   * con el residente publica esa MISMA pista, así que `track.enabled = false` la callaría también allá. Se usa al
+   * recibir `direct_call ringing`: Sofía ya no debe oír a la visita tras su frase de traspaso. Idempotente; opcional
+   * para no romper dobles de prueba.
+   */
+  muteOutgoing?: () => void;
 }
 
 /** Micrófono para un kiosko en exteriores: sin eco, con supresión de ruido y AGC. */
@@ -329,7 +336,17 @@ export async function connectLiveVoice<T extends LiveVoiceNegotiation>(
       const source = audio.srcObject;
       return source !== null && 'getAudioTracks' in source ? source : null;
     };
-    return { session, close, microphone, remoteStream };
+    const muteOutgoing = () => {
+      if (closed) {
+        return;
+      }
+      for (const sender of peer.getSenders()) {
+        if (sender.track !== null) {
+          void sender.replaceTrack(null).catch(() => undefined);
+        }
+      }
+    };
+    return { session, close, microphone, remoteStream, muteOutgoing };
   } catch (error) {
     close();
     throw error;

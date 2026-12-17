@@ -67,7 +67,7 @@ export function ResidentCallPanel({ call, tone, decisionActions }: ResidentCallP
   const live = call.phase === 'starting' || call.phase === 'ringing' || call.phase === 'connected'
 
   if (!live) {
-    const text = call.problem ? describeResidentCallProblem(call.problem) : describeResidentCallEnd(call.cause)
+    const text = call.problem ? describeResidentCallProblem(call.problem) : describeResidentCallEnd(call.cause, call.pendingDecisionMs ?? undefined)
     if (!text) return null
     return (
       <p role="status" className={clsx('flex items-start gap-2 text-sm font-semibold', call.problem ? t.warn : t.muted)}>

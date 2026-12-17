@@ -198,9 +198,11 @@ export interface RateLimitPolicy {
  *    minuto cubre el sondeo del worker (que manda `version` y recibe `unchanged`)
  *    y frena un uso como servicio de consulta.
  *  - `concierge-direct-call`: llamada directa visitante-residente (tomar,
- *    colgar y señalización WHIP/WHEP, por usuario o dispositivo). La lectura
- *    del otro lado se reintenta mientras ese lado no publica (hasta 30 s):
- *    60 por minuto cubre esos reintentos y frena un lazo abusivo.
+ *    colgar y señalización WHIP/WHEP, por usuario o dispositivo; el celular
+ *    del visitante cuenta por `visitorId` + sesión, no por IP, para que un
+ *    CGNAT no mezcle llamadas). La lectura del otro lado se reintenta cada
+ *    1,5 s mientras no publica (hasta 30 s): 60 por minuto cubre esos
+ *    reintentos y frena un lazo abusivo.
  *  - `feedback-send`: "Enviar comentarios" (`POST /feedback`, por usuario). Cada
  *    comentario sale por correo al equipo de la plataforma: 5 por hora por
  *    usuario. El mecanismo cuenta por ruta Y por quién llama (un solo contador),

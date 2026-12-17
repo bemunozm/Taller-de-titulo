@@ -87,7 +87,7 @@ describe('ResidentDirectCallStore', () => {
     const { store, mic, deps } = setup({
       api: {
         start: vi.fn(async () => {
-          throw new ApiError('Otro residente ya tomó la llamada con esta visita', 409)
+          throw new ApiError('Otro residente ya tomó la llamada con esta visita', 409, null, null, false, 'direct_call_taken')
         }),
         signal: vi.fn(),
         end: vi.fn(),
@@ -99,10 +99,61 @@ describe('ResidentDirectCallStore', () => {
     expect(mic.track.stop).toHaveBeenCalled()
   })
 
-  it('distingue los tres 409 por el mensaje del backend', () => {
-    expect(classifyStartConflict('Otro residente ya tomó la llamada con esta visita')).toBe('taken')
-    expect(classifyStartConflict('La visita ya no está en la llamada: no se puede hablar con ella ahora')).toBe('visitor-gone')
-    expect(classifyStartConflict('La solicitud ya no está esperando una respuesta')).toBe('not-waiting')
+  it('distingue los 409 por su code estable (el mensaje no cuenta)', () => {
+    expect(classifyStartConflict('direct_call_taken', 'cualquiera')).toBe('taken')
+    expect(classifyStartConflict('visitor_gone', 'Otro residente')).toBe('visitor-gone')
+    expect(classifyStartConflict('request_not_waiting', 'Otro residente')).toBe('not-waiting')
+    // El mismo residente que ya habló: nunca "otro residente".
+    expect(classifyStartConflict('direct_call_taken', 'Otro residente ya tomó la llamada', true)).toBe('already-talked')
+    expect(classifyStartConflict('direct_call_taken', 'Ya hablaste con esta visita')).toBe('already-talked')
+  })
+
+  it('sin code (backend anterior): el mensaje es solo el respaldo', () => {
+    expect(classifyStartConflict(null, 'Otro residente ya tomó la llamada con esta visita')).toBe('taken')
+    expect(classifyStartConflict(null, 'La visita ya no está en la llamada: no se puede hablar con ella ahora')).toBe('visitor-gone')
+    expect(classifyStartConflict(null, 'La solicitud ya no está esperando una respuesta')).toBe('not-waiting')
+    expect(classifyStartConflict('otro_codigo', 'algo raro')).toBe('not-waiting')
+  })
+
+  it('el mismo residente vuelve a tocar Hablar tras colgar: already-talked', async () => {
+    const { store, api } = setup()
+    await store.start(SESSION)
+    store.hangUp()
+    api.start.mockRejectedValueOnce(new ApiError('Otro residente ya tomó la llamada con esta visita', 409, null, null, false, 'direct_call_taken'))
+    await store.start(SESSION)
+    expect(store.getState()).toMatchObject({ phase: 'failed', problem: 'already-talked' })
+  })
+
+  it('ended con answeredByYou mientras aún está en starting: suelta el micrófono y no conecta medios tarde', async () => {
+    let resolveStart: (value: DirectCallStartResponse) => void = () => undefined
+    const { store, api, mic, deps } = setup()
+    api.start.mockImplementationOnce(
+      () =>
+        new Promise<DirectCallStartResponse>((resolve) => {
+          resolveStart = resolve
+        }),
+    )
+    const starting = store.start(SESSION)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.getState().phase).toBe('starting')
+
+    store.handleEvent({ sessionId: SESSION, callId: CALL, phase: 'ended', answeredByYou: true, cause: 'voice_gone' })
+    expect(store.getState()).toMatchObject({ phase: 'ended', cause: 'voice_gone' })
+    expect(mic.track.stop).toHaveBeenCalled()
+
+    resolveStart(STARTED)
+    await starting
+    // La respuesta tardía no revive la llamada: se avisa el fin (idempotente) y no se conectan medios.
+    expect(store.getState()).toMatchObject({ phase: 'ended', cause: 'voice_gone' })
+    expect(deps.connectMedia).not.toHaveBeenCalled()
+    expect(api.end).toHaveBeenCalledWith(SESSION)
+  })
+
+  it('ended sin decisión guarda cuánto espera aún la solicitud (pendingDecisionMs)', async () => {
+    const { store } = setup()
+    await store.start(SESSION)
+    store.handleEvent({ sessionId: SESSION, callId: CALL, phase: 'ended', answeredByYou: true, cause: 'visitor_hangup', pendingDecisionMs: 90_000 })
+    expect(store.getState()).toMatchObject({ phase: 'ended', cause: 'visitor_hangup', pendingDecisionMs: 90_000 })
   })
 
   it('micrófono denegado: no toma la llamada (otro residente aún puede)', async () => {

@@ -32,6 +32,7 @@ interface VoiceSessionInfo {
 interface FakeVoiceConnection {
   session: VoiceSessionInfo
   close: ReturnType<typeof vi.fn>
+  muteOutgoing: ReturnType<typeof vi.fn>
 }
 
 // Transporte WebRTC falso: registra las opciones (callbacks) y las conexiones abiertas.
@@ -68,7 +69,7 @@ vi.mock('@/services/liveVoiceTransport', async (importOriginal) => {
           options.signal?.addEventListener('abort', () => reject(new Error('Conexión de voz cancelada')))
         })
       }
-      const connection: FakeVoiceConnection = { session, close: vi.fn() }
+      const connection: FakeVoiceConnection = { session, close: vi.fn(), muteOutgoing: vi.fn() }
       voice.connections.push(connection)
       return connection
     }),
@@ -2290,8 +2291,13 @@ describe('DigitalConciergeView: QR de visitas (camino del inicio)', () => {
 // ------------------------------------------------------------ llamada directa con el residente (§17)
 
 const directMedia = vi.hoisted(() => ({
-  options: [] as Array<{ microphoneTrack: unknown; signaling: { publish: (offer: string) => Promise<string>; listen: (offer: string) => Promise<string> } }>,
+  options: [] as Array<{
+    microphoneTrack: unknown
+    signaling: { publish: (offer: string) => Promise<string>; listen: (offer: string) => Promise<string> }
+    onPlaybackBlocked?: () => void
+  }>,
   close: vi.fn(),
+  resumePlayback: vi.fn(async () => true),
 }))
 vi.mock('@/services/directCallTransport', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/services/directCallTransport')>()
@@ -2299,7 +2305,7 @@ vi.mock('@/services/directCallTransport', async (importOriginal) => {
     ...actual,
     connectDirectCallMedia: vi.fn(async (options: (typeof directMedia.options)[number]) => {
       directMedia.options.push(options)
-      return { close: directMedia.close, resumePlayback: async () => true }
+      return { close: directMedia.close, resumePlayback: directMedia.resumePlayback }
     }),
   }
 })
@@ -2402,6 +2408,64 @@ describe('DigitalConciergeView: llamada directa con el residente', () => {
     await flush(KIOSK_DIRECT_CALL_STATUS_POLL_MS)
     await flush()
     expect(screen.getByText('Llamada terminada')).toBeInTheDocument()
+  })
+
+  it('revisión H: al recibir ringing, Sofía deja de oír a la visita (muteOutgoing) sin cerrar su voz todavía', async () => {
+    const connection = await startCall()
+    runTool('notificar_residente')
+    emitVoiceEvent({ type: 'direct_call', phase: 'ringing', callId: CALL_ID, connectTimeoutMs: 30_000, maxDurationMs: 180_000 })
+    await flush()
+    expect(connection.muteOutgoing).toHaveBeenCalledTimes(1)
+    expect(connection.close).not.toHaveBeenCalled()
+    expect(micTrack.stop).not.toHaveBeenCalled()
+  })
+
+  it('revisión G: la llamada directa terminó ANTES del handoff -> el handoff no conserva el micrófono', async () => {
+    const connection = await startCall()
+    runTool('notificar_residente')
+    emitVoiceEvent({ type: 'direct_call', phase: 'ringing', callId: CALL_ID, connectTimeoutMs: 30_000, maxDurationMs: 180_000 })
+    await flush()
+    emitVoiceEvent({ type: 'direct_call', phase: 'ended', callId: CALL_ID, cause: 'connect_timeout', requestPending: true })
+    await flush()
+    expect(micTrack.stop).not.toHaveBeenCalled()
+
+    emitVoiceEvent({ type: 'call_ended', reason: 'handoff' })
+    await flush()
+    expect(connection.close).toHaveBeenCalledWith(undefined)
+    expect(connection.close).not.toHaveBeenCalledWith({ keepMicrophone: true })
+    expect(micTrack.stop).toHaveBeenCalled()
+    expect(screen.getByText('Esperando la decisión del residente')).toBeInTheDocument()
+  })
+
+  it('pendiente → /status resuelve → finalizado: el micrófono se detiene al terminar la conversación, no al final', async () => {
+    await startDirectCall()
+    emitVoiceEvent({ type: 'direct_call', phase: 'connected', callId: CALL_ID, maxDurationMs: 180_000 })
+    emitVoiceEvent({ type: 'direct_call', phase: 'ended', callId: CALL_ID, cause: 'visitor_hangup', requestPending: true, pendingDecisionMs: 120_000 })
+    await flush()
+    // Durante la espera de la decisión ya no hay micrófono abierto.
+    expect(micTrack.stop).toHaveBeenCalled()
+    expect(directMedia.close).toHaveBeenCalled()
+    expect(screen.getByText('Esperando la decisión del residente')).toBeInTheDocument()
+
+    statusBody = { active: true, residentResponse: 'approved', visitId: 'v-1', entryRegistered: true }
+    await flush(KIOSK_DIRECT_CALL_STATUS_POLL_MS)
+    await flush()
+    expect(screen.getByText('Llamada terminada')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Volver al inicio' })).toBeInTheDocument()
+    // Sofía ya no estaba: nadie llama a /voice/sessions/:id/end.
+    expect(requestsTo(END_URL)).toHaveLength(0)
+  })
+
+  it('audio del residente bloqueado: muestra "Toca para escuchar" y lo reanuda', async () => {
+    await startDirectCall()
+    act(() => {
+      directMedia.options[0].onPlaybackBlocked?.()
+    })
+    const button = screen.getByRole('button', { name: 'Toca para escuchar' })
+    fireEvent.click(button)
+    await flush()
+    expect(directMedia.resumePlayback).toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: 'Toca para escuchar' })).not.toBeInTheDocument()
   })
 
   it('el aviso de cierre automático (closing) no aparece durante la llamada directa', async () => {

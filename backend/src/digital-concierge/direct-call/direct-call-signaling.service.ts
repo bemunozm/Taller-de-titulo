@@ -1,7 +1,6 @@
 import { HttpService } from '@nestjs/axios';
 import {
   BadGatewayException,
-  ConflictException,
   Injectable,
   Logger,
   ServiceUnavailableException,
@@ -18,13 +17,19 @@ import {
 } from '../../mediamtx/direct-call-credentials';
 import { readMediamtxAuthSecret } from '../../mediamtx/mediamtx-credentials';
 import { describeMediamtxErrorBody } from '../../mediamtx/mediamtx-redaction.util';
+import { DIRECT_CALL_ERROR_CODES, directCallConflict } from './direct-call.dto';
 import type {
   DirectCallSide,
   DirectCallSignalingKind,
 } from './direct-call.types';
 
 /** Error code of a WHEP read whose other side is not publishing yet (client retries). */
-export const DIRECT_CALL_PEER_NOT_READY = 'peer_not_ready';
+export const DIRECT_CALL_PEER_NOT_READY =
+  DIRECT_CALL_ERROR_CODES.PEER_NOT_READY;
+
+/** Message of the `peer_not_ready` 409. */
+export const DIRECT_CALL_PEER_NOT_READY_MESSAGE =
+  'El otro lado todavía no se conecta';
 
 /** Timeout of one forward to MediaMTX. */
 const FORWARD_TIMEOUT_MS = 10_000;
@@ -102,10 +107,14 @@ export class DirectCallSignalingService {
           .pipe(timeout(FORWARD_TIMEOUT_MS)),
       );
       const location: unknown = response.headers?.location;
-      return {
-        answer: response.data,
-        resource: validResource(location, path, kind),
-      };
+      const resource = validResource(location, path, kind);
+      if (resource === null) {
+        // Never log the Location itself: its last segment is the session secret.
+        this.logger.warn(
+          `Llamada directa ${callId.slice(0, 8)}: MediaMTX respondió ${kind} del lado ${side} sin un Location válido; esa sesión no se podrá cerrar desde el backend`,
+        );
+      }
+      return { answer: response.data, resource };
     } catch (error: unknown) {
       const status = isAxiosError(error) ? error.response?.status : undefined;
       const mediamtxError = isAxiosError(error)
@@ -116,11 +125,10 @@ export class DirectCallSignalingService {
         mediamtxError !== undefined &&
         /no stream is available/i.test(mediamtxError)
       ) {
-        throw new ConflictException({
-          statusCode: 409,
-          message: 'El otro lado todavía no se conecta',
-          code: DIRECT_CALL_PEER_NOT_READY,
-        });
+        throw directCallConflict(
+          DIRECT_CALL_PEER_NOT_READY,
+          DIRECT_CALL_PEER_NOT_READY_MESSAGE,
+        );
       }
       this.logger.warn(
         `Llamada directa ${callId.slice(0, 8)}: MediaMTX rechazó ${kind} del lado ${side} (status=${status ?? 'n/a'}${mediamtxError ? ` error="${mediamtxError}"` : ''}): ${errorMessage(error).slice(0, 200)}`,
@@ -134,9 +142,12 @@ export class DirectCallSignalingService {
   /**
    * Closes a WHIP/WHEP session on MediaMTX (`DELETE` of its resource, WHIP/WHEP
    * standard). Best-effort: the browsers also close their peers when they get
-   * the `ended` event. Never throws.
+   * the `ended` event. Never throws. `timeoutMs`: a shorter cap on shutdown.
    */
-  async closeResource(resource: string): Promise<void> {
+  async closeResource(
+    resource: string,
+    timeoutMs: number = FORWARD_TIMEOUT_MS,
+  ): Promise<void> {
     const match =
       /^\/(call\/[0-9a-f-]{36}\/(?:visitor|resident))\/(whip|whep)\//.exec(
         resource,
@@ -158,7 +169,7 @@ export class DirectCallSignalingService {
               Authorization: directCallBasicAuthorization(credential),
             },
           })
-          .pipe(timeout(FORWARD_TIMEOUT_MS)),
+          .pipe(timeout(timeoutMs)),
       );
     } catch (error: unknown) {
       const status = isAxiosError(error) ? error.response?.status : undefined;

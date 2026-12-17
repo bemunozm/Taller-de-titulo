@@ -613,10 +613,14 @@ export class VisitorCallController {
 
   // ------------------------------------------------------- llamada directa (§17)
 
-  /** Terminó SOLO la voz de Sofía: se cierra su par de OpenAI y el micrófono queda para el residente. */
+  /**
+   * Terminó SOLO la voz de Sofía: se cierra su par de OpenAI. El micrófono queda para el residente solo si la
+   * llamada directa sigue viva (o aún no llega su `ringing`); si ya terminó, se detiene con la voz (revisión G).
+   */
   private handOff(): void {
     if (this.state.phase !== 'live' || this.handedOff) return
     this.handedOff = true
+    const keepMicrophone = this.directCall === null || this.directCall.isLive()
     this.clearTimer('sessionClosedTimer')
     this.clearTimer('transportTimer')
     // Su tope era el de la llamada con Sofía; la llamada directa trae el suyo.
@@ -627,10 +631,11 @@ export class VisitorCallController {
     this.voice = null
     this.lastConnectionState = null
     try {
-      voice?.close({ keepMicrophone: true })
+      voice?.close(keepMicrophone ? { keepMicrophone: true } : undefined)
     } catch {
       // Ya estaba cerrada.
     }
+    if (!keepMicrophone) this.releaseMicrophone()
     this.set({ activity: 'idle', closing: false, unstable: false, audioBlocked: false })
     if (this.directCall === null) {
       // El `ringing` va antes que el traspaso; si no llegó, se espera un momento y luego se concilia.
@@ -665,6 +670,8 @@ export class VisitorCallController {
     // El aviso de cierre de Sofía no aplica mientras se habla con el residente.
     this.closingAssist?.stop()
     this.closingAssist = null
+    // Revisión H: Sofía ya no debe oír a la visita tras su frase de traspaso (misma pista que irá por WHIP).
+    this.voice?.muteOutgoing?.()
     const audio = this.directAudio ?? (typeof Audio === 'function' ? new Audio() : null)
     if (audio !== null) audio.autoplay = true
     const directCall = new VisitorDirectCall(event, {
@@ -719,10 +726,15 @@ export class VisitorCallController {
     this.set({ phase: 'ended', startStep: null, activity: 'idle', awaitingResident: false, unstable: false, outcome: decision })
   }
 
+  /**
+   * La conversación con el residente terminó: el micrófono ya no hace falta. Antes del traspaso sigue siendo de la
+   * voz de Sofía (se detiene cuando ella cierra, ver `handOff`); después, de este controlador.
+   */
   private releaseMicrophone(): void {
+    if (!this.handedOff) return
     const microphone = this.microphone
     this.microphone = null
-    if (microphone && this.handedOff) stopTracks(microphone)
+    if (microphone) stopTracks(microphone)
   }
 
   /** Solo presentación: el fin de la llamada llega en `call_ended`, no se deduce de una tool. */

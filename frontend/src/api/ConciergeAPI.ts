@@ -405,8 +405,8 @@ export class ConciergeAPI {
   // ------------------------------------------------------------ llamada directa (§17)
 
   /**
-   * El residente toma la llamada directa ("Hablar"). 409: otro residente la tomó, la visita ya no está en la
-   * llamada o la solicitud ya no espera (sin `code`: se distingue por el mensaje, ver `classifyStartConflict`).
+   * El residente toma la llamada directa ("Hablar"). 409 con `code` estable (`DIRECT_CALL_ERROR_CODES`):
+   * `direct_call_taken`, `visitor_gone` o `request_not_waiting` (ver `classifyStartConflict`).
    * Los errores salen como `ApiError`.
    */
   static async startDirectCall(sessionId: string): Promise<DirectCallStartResponse> {

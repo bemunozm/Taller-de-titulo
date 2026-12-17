@@ -28,17 +28,37 @@ export type DirectCallSignalingKind = 'whip' | 'whep'
 /** Defaults of the backend (`DIRECT_CALL_CONNECT_TIMEOUT_MS`, `DIRECT_CALL_MAX_DURATION_MS`). */
 export const DIRECT_CALL_CONNECT_TIMEOUT_MS = 30_000
 export const DIRECT_CALL_MAX_DURATION_MS = 3 * 60_000
+/**
+ * After an end without decision the request stays answerable this long at most (backend
+ * `DIRECT_CALL_PENDING_DECISION_MS`); then it expires.
+ */
+export const DIRECT_CALL_PENDING_DECISION_MS = 2 * 60_000
 
 /** Defensive caps for values that come from the server. */
 const MAX_CONNECT_TIMEOUT_MS = 120_000
 const MAX_DURATION_CAP_MS = 15 * 60_000
 const MAX_CALL_ID_LENGTH = 64
+const MAX_PENDING_DECISION_MS = 15 * 60_000
 
 /** Socket event for residents (root namespace). */
 export const DIRECT_CALL_RESIDENT_EVENT = 'concierge:direct_call'
 
+/** `code` of the direct-call 409s (backend `DIRECT_CALL_ERROR_CODES`). The UI switches on it, never on the message. */
+export const DIRECT_CALL_ERROR_CODES = {
+  /** "Hablar": the session already had its direct call (another resident, or this one already talked). */
+  DIRECT_CALL_TAKEN: 'direct_call_taken',
+  /** "Hablar": the visitor is no longer on the voice call. */
+  VISITOR_GONE: 'visitor_gone',
+  /** "Hablar": the request no longer waits for an answer. */
+  REQUEST_NOT_WAITING: 'request_not_waiting',
+  /** WHEP: the other side (or this one) has not published yet; retry. */
+  PEER_NOT_READY: 'peer_not_ready',
+} as const
+
+export type DirectCallErrorCode = (typeof DIRECT_CALL_ERROR_CODES)[keyof typeof DIRECT_CALL_ERROR_CODES]
+
 /** `409 { code: 'peer_not_ready' }` of WHEP while the other side has not published yet. */
-export const DIRECT_CALL_PEER_NOT_READY = 'peer_not_ready'
+export const DIRECT_CALL_PEER_NOT_READY = DIRECT_CALL_ERROR_CODES.PEER_NOT_READY
 
 /** `concierge:voice_event` of type `direct_call` (visitor side: `/hub` or `/visitor`). */
 export type DirectCallVisitorEvent =
@@ -57,8 +77,10 @@ export type DirectCallVisitorEvent =
       phase: 'ended'
       callId: string
       cause: DirectCallEndCause
-      /** `true`: the request still waits for the resident's decision. */
+      /** `true`: the request still waits for the resident's decision (for `pendingDecisionMs` at most). */
       requestPending: boolean
+      /** With `requestPending`: how long the request still waits (ms). */
+      pendingDecisionMs?: number
     }
 
 /** `concierge:direct_call` payload sent to each notified resident. */
@@ -69,6 +91,8 @@ export interface DirectCallResidentEvent {
   /** `true` only for the resident who took the call. */
   answeredByYou: boolean
   cause?: DirectCallEndCause
+  /** With `ended` and the request still waiting: how long it waits (ms). */
+  pendingDecisionMs?: number
 }
 
 /** `POST /concierge/session/:sessionId/direct-call` (resident). */
@@ -90,7 +114,11 @@ function readCallId(value: unknown): string | null {
 }
 
 function readDuration(value: unknown, cap: number, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= cap ? value : fallback
+  return readOptionalDuration(value, cap) ?? fallback
+}
+
+function readOptionalDuration(value: unknown, cap: number): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= cap ? value : null
 }
 
 export function isDirectCallEndCause(value: unknown): value is DirectCallEndCause {
@@ -122,9 +150,19 @@ export function parseDirectCallVisitorEvent(event: Record<string, unknown>, sess
         callId,
         maxDurationMs: readDuration(event.maxDurationMs, MAX_DURATION_CAP_MS, DIRECT_CALL_MAX_DURATION_MS),
       }
-    case 'ended':
+    case 'ended': {
       if (!isDirectCallEndCause(event.cause) || typeof event.requestPending !== 'boolean') return null
-      return { type: 'direct_call', sessionId, phase: 'ended', callId, cause: event.cause, requestPending: event.requestPending }
+      const pendingDecisionMs = readOptionalDuration(event.pendingDecisionMs, MAX_PENDING_DECISION_MS)
+      return {
+        type: 'direct_call',
+        sessionId,
+        phase: 'ended',
+        callId,
+        cause: event.cause,
+        requestPending: event.requestPending,
+        ...(event.requestPending && pendingDecisionMs !== null ? { pendingDecisionMs } : {}),
+      }
+    }
     default:
       return null
   }
@@ -134,6 +172,7 @@ export function parseDirectCallVisitorEvent(event: Record<string, unknown>, sess
 export function parseDirectCallResidentEvent(payload: unknown): DirectCallResidentEvent | null {
   if (!isRecord(payload)) return null
   const { sessionId, phase, answeredByYou, cause } = payload
+  const pendingDecisionMs = phase === 'ended' ? readOptionalDuration(payload.pendingDecisionMs, MAX_PENDING_DECISION_MS) : null
   const callId = readCallId(payload.callId)
   if (typeof sessionId !== 'string' || sessionId === '' || callId === null || typeof answeredByYou !== 'boolean') return null
   if (phase !== 'ringing' && phase !== 'connected' && phase !== 'ended') return null
@@ -143,7 +182,13 @@ export function parseDirectCallResidentEvent(payload: unknown): DirectCallReside
     phase,
     answeredByYou,
     ...(isDirectCallEndCause(cause) ? { cause } : {}),
+    ...(pendingDecisionMs !== null ? { pendingDecisionMs } : {}),
   }
+}
+
+/** Is it one of the stable `code`s of a direct-call 409? */
+export function isDirectCallErrorCode(value: unknown): value is DirectCallErrorCode {
+  return typeof value === 'string' && (Object.values(DIRECT_CALL_ERROR_CODES) as string[]).includes(value)
 }
 
 /** Validates the start response; `null` when it does not meet the contract. */

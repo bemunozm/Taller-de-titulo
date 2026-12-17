@@ -99,7 +99,7 @@ async function renderReady() {
   return result
 }
 
-function emitResidentEvent(phase: 'connected' | 'ended', cause?: string) {
+function emitResidentEvent(phase: 'connected' | 'ended', cause?: string, pendingDecisionMs?: number) {
   act(() => {
     residentDirectCall.handleEvent({
       sessionId: SESSION_ID,
@@ -107,6 +107,7 @@ function emitResidentEvent(phase: 'connected' | 'ended', cause?: string) {
       phase,
       answeredByYou: true,
       ...(cause ? { cause: cause as 'decided' } : {}),
+      ...(pendingDecisionMs !== undefined ? { pendingDecisionMs } : {}),
     })
   })
 }
@@ -189,7 +190,8 @@ describe('ArrivalRequestCard: Hablar con la visita', () => {
 
     await user.click(screen.getByRole('button', { name: 'Colgar' }))
     expect(api.end).toHaveBeenCalledWith(SESSION_ID)
-    expect(screen.getByText('Colgaste. Aún puedes dejarla entrar o rechazar.')).toBeInTheDocument()
+    // Revisión A: tras colgar, la solicitud vence pronto si no decide.
+    expect(screen.getByText('Colgaste. Si no decides en 2 min, la solicitud vence.')).toBeInTheDocument()
     expect(screen.queryByRole('region', { name: 'Llamada con la visita' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Dejar entrar' })).toBeEnabled()
   })
@@ -201,14 +203,14 @@ describe('ArrivalRequestCard: Hablar con la visita', () => {
     await renderReady()
     await user.click(await screen.findByRole('button', { name: 'Hablar' }))
     emitResidentEvent('connected')
-    emitResidentEvent('ended', 'visitor_hangup')
-    expect(screen.getByText('La visita colgó. Aún puedes dejarla entrar o rechazar.')).toBeInTheDocument()
+    emitResidentEvent('ended', 'visitor_hangup', 120_000)
+    expect(screen.getByText('La visita colgó. Si no decides en 2 min, la solicitud vence.')).toBeInTheDocument()
   })
 
-  it('otro residente la tomó (409): lo dice claro', async () => {
+  it('otro residente la tomó (409 direct_call_taken): lo dice claro', async () => {
     fakeCallDeps({
       start: vi.fn(async () => {
-        throw new ApiError('Otro residente ya tomó la llamada con esta visita', 409)
+        throw new ApiError('mensaje cualquiera', 409, null, null, false, 'direct_call_taken')
       }),
     })
     mockRequestDetail()
@@ -216,6 +218,23 @@ describe('ArrivalRequestCard: Hablar con la visita', () => {
     await renderReady()
     await user.click(await screen.findByRole('button', { name: 'Hablar' }))
     expect(await screen.findByText('Otro residente ya está hablando con la visita.')).toBeInTheDocument()
+  })
+
+  it('el MISMO residente que ya colgó vuelve a tocar Hablar: no dice "otro residente"', async () => {
+    const { api } = fakeCallDeps()
+    mockRequestDetail()
+    const user = userEvent.setup()
+    await renderReady()
+    await user.click(await screen.findByRole('button', { name: 'Hablar' }))
+    emitResidentEvent('connected')
+    await user.click(screen.getByRole('button', { name: 'Colgar' }))
+    vi.mocked(api.start).mockRejectedValueOnce(new ApiError('x', 409, null, null, false, 'direct_call_taken'))
+    // Una tarjeta vieja todavía muestra Hablar (canTalk aún no se refrescó).
+    await act(async () => {
+      await residentDirectCall.start(SESSION_ID)
+    })
+    expect(await screen.findByText(/Ya hablaste con esta visita/)).toBeInTheDocument()
+    expect(screen.queryByText(/Otro residente/)).not.toBeInTheDocument()
   })
 
   it('micrófono denegado: explica cómo permitirlo y no toma la llamada', async () => {
@@ -260,6 +279,6 @@ describe('ArrivalRequestCard: Hablar con la visita', () => {
     await user.click(await screen.findByRole('button', { name: 'Hablar' }))
     emitResidentEvent('connected')
     emitResidentEvent('ended', 'max_duration')
-    expect(screen.getByText('Se cumplió el máximo de 3 minutos de conversación. Aún puedes responder.')).toBeInTheDocument()
+    expect(screen.getByText('Se cumplió el máximo de 3 minutos de conversación. Si no decides en 2 min, la solicitud vence.')).toBeInTheDocument()
   })
 })
