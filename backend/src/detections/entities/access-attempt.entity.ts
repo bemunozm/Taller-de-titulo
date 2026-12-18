@@ -13,6 +13,14 @@ import { User } from '../../users/entities/user.entity';
 import { VehiclePassage } from './vehicle-passage.entity';
 
 @Entity({ name: 'access_attempts' })
+// Tiempo de respuesta de apertura (`gateResponse`): intentos con la apertura confirmada por el ESP32.
+@Index(
+  'IDX_access_attempts_org_open_confirmed',
+  ['organizationId', 'openConfirmedAt'],
+  {
+    where: '"openConfirmedAt" IS NOT NULL',
+  },
+)
 // Listados por condominio y fecha (trazabilidad). La migración lo crea con
 // `createdAt DESC`; TypeORM no modela el orden del índice y no lo compara.
 @Index('IDX_access_attempts_org_created_at', ['organizationId', 'createdAt'])
@@ -97,4 +105,33 @@ export class AccessAttempt {
   // Métrica de rendimiento: tiempo entre detección y decisión
   @Column({ type: 'int', nullable: true })
   responseTimeMs: number | null; // Tiempo de respuesta en milisegundos (T2 - T1)
+
+  // Instantes del camino de apertura AUTOMÁTICA por patente (contracts/metrics-lpr.json ->
+  // gateResponse). Solo los llena la decisión automática (no las aprobaciones del conserje).
+  // vehicleFirstSeenAt / wokeAt / firstPlateReadAt / crossedAt vienen del worker (`meta.timing`);
+  // emittedAt = `detectionTimestamp`; decidedAt, openOrderedAt y openConfirmedAt los fija el backend
+  // (esta última al recibir `relay_pulsed` del hub con el commandId de la orden).
+  @Column({ type: 'timestamptz', nullable: true })
+  vehicleFirstSeenAt: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  wokeAt: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  firstPlateReadAt: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  crossedAt: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  emittedAt: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  decidedAt: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  openOrderedAt: Date | null;
+
+  @Column({ type: 'timestamptz', nullable: true })
+  openConfirmedAt: Date | null;
 }

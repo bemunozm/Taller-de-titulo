@@ -36,12 +36,14 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       Object.fromEntries(SET_BASED_SWEEPS.map((s) => [s.category, s.period])),
     ).toEqual({
       anomalyImages: 'RETENTION_IMAGES_DAYS',
+      vehicleCrossingImages: 'RETENTION_IMAGES_DAYS',
       pedestrianPassageImages: 'RETENTION_IMAGES_DAYS',
       pedestrianPassageFaceShots: 'RETENTION_IMAGES_DAYS',
       faceIdentifications: 'RETENTION_IMAGES_DAYS',
       visits: 'RETENTION_VISITS_DAYS',
       conciergeSessions: 'RETENTION_VISITS_DAYS',
       visitorVehicles: 'RETENTION_VISITS_DAYS',
+      vehicleCrossingsAnonymize: 'RETENTION_ACCESS_LOG_DAYS',
       anomalies: 'RETENTION_ANOMALIES_DAYS',
       pedestrianPassages: 'RETENTION_ANOMALIES_DAYS',
       householdInvitationsClosed: 'RETENTION_INVITATIONS_CLOSED_DAYS',
@@ -67,12 +69,14 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       Object.fromEntries(SET_BASED_SWEEPS.map((s) => [s.category, s.action])),
     ).toEqual({
       anomalyImages: 'purge-images',
+      vehicleCrossingImages: 'purge-images',
       pedestrianPassageImages: 'purge-images',
       pedestrianPassageFaceShots: 'delete',
       faceIdentifications: 'delete',
       visits: 'anonymize',
       conciergeSessions: 'anonymize',
       visitorVehicles: 'delete',
+      vehicleCrossingsAnonymize: 'anonymize',
       anomalies: 'delete',
       pedestrianPassages: 'delete',
       householdInvitationsClosed: 'anonymize',
@@ -114,12 +118,14 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       ),
     ).toEqual([
       'anomalyImages',
+      'vehicleCrossingImages',
       'pedestrianPassageImages',
       'pedestrianPassageFaceShots',
       'faceIdentifications',
       'visits',
       'conciergeSessions',
       'visitorVehicles',
+      'vehicleCrossingsAnonymize',
       'anomalies',
       'pedestrianPassages',
       'householdInvitationsClosed',
@@ -396,11 +402,12 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
   });
 
   describe('categorías con imagen en R2 (mediaKeyColumn)', () => {
-    it('solo anomalías, pasos (imágenes y filas), sus recortes de auditoría y los recortes biométricos dados de baja llevan la columna de la clave', () => {
+    it('solo anomalías, cruces de vehículo, pasos (imágenes y filas), sus recortes de auditoría y los recortes biométricos dados de baja llevan la columna de la clave', () => {
       expect(
         SET_BASED_SWEEPS.filter((s) => s.mediaKeyColumn).map((s) => s.category),
       ).toEqual([
         'anomalyImages',
+        'vehicleCrossingImages',
         'pedestrianPassageImages',
         'pedestrianPassageFaceShots',
         'anomalies',
@@ -497,13 +504,14 @@ describe('retention-sql (Fase 4 · P7.R)', () => {
       expect(params).toEqual([['a1'], [null]]);
     });
 
-    it('los pasos peatonales (imágenes y filas) borran también faceKey, y nadie más lo hace', () => {
+    it('los pasos peatonales borran también faceKey y los cruces de vehículo frameKey, y nadie más lo hace', () => {
       expect(
         SET_BASED_SWEEPS.filter((s) => s.extraMediaKeyColumns).map((s) => [
           s.category,
           s.extraMediaKeyColumns,
         ]),
       ).toEqual([
+        ['vehicleCrossingImages', ['frameKey']],
         ['pedestrianPassageImages', ['faceKey']],
         ['pedestrianPassages', ['faceKey']],
       ]);

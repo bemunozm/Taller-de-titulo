@@ -318,6 +318,45 @@ export const DEFAULT_LPR_PASSAGE_WINDOW_SECONDS = 60;
 export const MAX_LPR_PASSAGE_WINDOW_SECONDS = 600;
 
 /**
+ * LPR_CROSSING_MATCH_SECONDS (cruces de vehículo): ventana (± segundos) en que
+ * un cruce contado sin patente en el evento se vincula a una pasada leída por
+ * cualquier cámara del condominio (`contracts/vehicle-crossings.json`).
+ * Opcional; default 30, entre 1 y 300.
+ */
+export const DEFAULT_LPR_CROSSING_MATCH_SECONDS = 30;
+export const MAX_LPR_CROSSING_MATCH_SECONDS = 300;
+
+/**
+ * METRICS_DAYTIME_START / METRICS_DAYTIME_END: franja diurna (HH:MM, hora de
+ * Chile; inicio inclusivo, fin exclusivo) de la métrica de lectura de
+ * patentes. OPCIONALES: sin ellas rige 07:00-20:00. Un valor mal formado o
+ * con inicio >= fin hace fallar la validación del arranque (nunca se ignora).
+ */
+export const DEFAULT_METRICS_DAYTIME_START = '07:00';
+export const DEFAULT_METRICS_DAYTIME_END = '20:00';
+const HHMM_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/** Minutos desde medianoche de un `HH:MM` válido, o `null` si no lo es. */
+export function hhmmToMinutes(value: string): number | null {
+  const match = HHMM_PATTERN.exec(value.trim());
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+}
+
+function daytimeTime() {
+  return z
+    .string()
+    .trim()
+    .superRefine((value, ctx) => {
+      if (hhmmToMinutes(value) === null) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'debe tener el formato HH:MM de 24 horas (p. ej. 07:00)',
+        });
+      }
+    });
+}
+
+/**
  * LPR_PASSAGE_REVERSE_MIN_SECONDS: segundos mínimos desde el inicio de una
  * pasada para que una lectura con la dirección contraria (ambas medidas por
  * cruce de línea) abra una pasada NUEVA (el auto que entra y sale enseguida).
@@ -1299,6 +1338,15 @@ const envFieldsSchema = z.object({
     integerDuration(MAX_LPR_PASSAGE_WINDOW_SECONDS, 'segundos'),
   ),
 
+  // Ventana (± segundos) para vincular un cruce de vehículo sin patente a una pasada.
+  LPR_CROSSING_MATCH_SECONDS: optionalNonBlank(
+    integerDuration(MAX_LPR_CROSSING_MATCH_SECONDS, 'segundos'),
+  ),
+
+  // Franja diurna (HH:MM, hora de Chile) de la métrica de lectura de patentes.
+  METRICS_DAYTIME_START: optionalNonBlank(daytimeTime()),
+  METRICS_DAYTIME_END: optionalNonBlank(daytimeTime()),
+
   // Segundos mínimos desde el inicio de una pasada para que una dirección
   // contraria (por línea) abra otra pasada.
   LPR_PASSAGE_REVERSE_MIN_SECONDS: optionalNonBlank(
@@ -1548,6 +1596,25 @@ export const envSchema = envFieldsSchema.superRefine((env, ctx) => {
       path: ['WORKER_MANAGER_SECRET'],
       message:
         'es obligatoria cuando WORKER_MANAGER_URL está definida (genera una con `openssl rand -base64 32`)',
+    });
+  }
+  // Franja diurna: inicio estrictamente anterior al fin (con los defaults si falta alguno).
+  const daytimeStart = hhmmToMinutes(
+    env.METRICS_DAYTIME_START ?? DEFAULT_METRICS_DAYTIME_START,
+  );
+  const daytimeEnd = hhmmToMinutes(
+    env.METRICS_DAYTIME_END ?? DEFAULT_METRICS_DAYTIME_END,
+  );
+  if (
+    daytimeStart !== null &&
+    daytimeEnd !== null &&
+    daytimeStart >= daytimeEnd
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['METRICS_DAYTIME_END'],
+      message:
+        'debe ser posterior a METRICS_DAYTIME_START (la franja diurna no cruza la medianoche)',
     });
   }
   if (usesMediamtx(env) && !env.MEDIAMTX_AUTH_SECRET) {
@@ -1867,6 +1934,52 @@ export function parseLprPassageWindowSeconds(raw: string | undefined): number {
     MAX_LPR_PASSAGE_WINDOW_SECONDS,
     'segundos',
   );
+}
+
+/** Interpreta LPR_CROSSING_MATCH_SECONDS (default 30). Inválido lanza. */
+export function parseLprCrossingMatchSeconds(raw: string | undefined): number {
+  return parseIntegerDuration(
+    'LPR_CROSSING_MATCH_SECONDS',
+    raw,
+    DEFAULT_LPR_CROSSING_MATCH_SECONDS,
+    MAX_LPR_CROSSING_MATCH_SECONDS,
+    'segundos',
+  );
+}
+
+/** Franja diurna de la métrica de lectura de patentes, en minutos desde medianoche. */
+export interface DaytimeBand {
+  start: string;
+  end: string;
+  startMinutes: number;
+  endMinutes: number;
+}
+
+/**
+ * Interpreta METRICS_DAYTIME_START / _END (defaults 07:00 y 20:00). Ausente o
+ * vacío -> default. Un valor inválido (formato o inicio >= fin) lanza
+ * (fail-closed), aunque `validateEnv` ya lo haya rechazado al arrancar.
+ */
+export function parseMetricsDaytimeBand(
+  rawStart: string | undefined,
+  rawEnd: string | undefined,
+): DaytimeBand {
+  const start = rawStart?.trim() || DEFAULT_METRICS_DAYTIME_START;
+  const end = rawEnd?.trim() || DEFAULT_METRICS_DAYTIME_END;
+  const startMinutes = hhmmToMinutes(start);
+  const endMinutes = hhmmToMinutes(end);
+  if (startMinutes === null) {
+    throw new Error('METRICS_DAYTIME_START: debe tener el formato HH:MM');
+  }
+  if (endMinutes === null) {
+    throw new Error('METRICS_DAYTIME_END: debe tener el formato HH:MM');
+  }
+  if (startMinutes >= endMinutes) {
+    throw new Error(
+      'METRICS_DAYTIME_END: debe ser posterior a METRICS_DAYTIME_START',
+    );
+  }
+  return { start, end, startMinutes, endMinutes };
 }
 
 /** Interpreta LPR_PASSAGE_REVERSE_MIN_SECONDS (default 15). Inválido lanza. */

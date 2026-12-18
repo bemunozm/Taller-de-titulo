@@ -14,6 +14,7 @@ import { Family } from '../families/entities/family.entity';
 import { AuditLog } from '../audit/entities/audit-log.entity';
 import { SystemLog } from '../logs/entities/system-log.entity';
 import { Vehicle } from '../vehicles/entities/vehicle.entity';
+import { VehicleCrossing } from '../detections/entities/vehicle-crossing.entity';
 
 @Module({
   imports: [
@@ -27,6 +28,7 @@ import { Vehicle } from '../vehicles/entities/vehicle.entity';
       SystemLog,
       Vehicle,
       AccessAttempt,
+      VehicleCrossing,
       PedestrianPassage,
       AnomalyEvent,
     ]),

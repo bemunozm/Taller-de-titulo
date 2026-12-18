@@ -91,6 +91,8 @@ function fakeTransaction(matches: Matches) {
         accessAttempts: detectionIds.length,
       }),
     ),
+    findCrossings: jest.fn().mockResolvedValue([]),
+    anonymizeCrossings: jest.fn().mockResolvedValue(0),
     anonymizePassages: jest.fn().mockResolvedValue(0),
     findVisitorVehicles: jest.fn(
       (_request: SubjectErasureRequest, scope: MatchScope, limit: number) =>

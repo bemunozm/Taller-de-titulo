@@ -291,6 +291,33 @@ export class PrivacyErasureService {
       // Todas anonimizadas: nada que reintentar.
       if (round_.detections >= detections.rows.length) break;
     }
+    // Cruces de vehículo con esa patente (la emitida o la de la pasada enlazada): su foto
+    // muestra el vehículo. ANTES de enmascarar las pasadas, por las que se los encuentra.
+    for (let round = 0; round < DETECTION_ERASURE_ROUNDS; round++) {
+      const crossings = await boundedBatch((n) => tx.findCrossings(request, n));
+      truncated ||= crossings.truncated;
+      if (crossings.rows.length === 0) break;
+      const crossingKeys = crossings.rows.flatMap((c) =>
+        [c.snapshotKey, c.frameKey].filter(
+          (key): key is string => key !== null,
+        ),
+      );
+      const { failed: failedCrossingKeys } =
+        await this.media.deleteImages(crossingKeys);
+      failedCrossingKeys.forEach((key) => failedKeys.add(key));
+      const keyOk = (key: string | null): boolean =>
+        key === null || !failedCrossingKeys.includes(key);
+      const done = await tx.anonymizeCrossings({
+        read: crossings.rows,
+        snapshotIds: crossings.rows
+          .filter((c) => keyOk(c.snapshotKey))
+          .map((c) => c.id),
+        frameIds: crossings.rows
+          .filter((c) => keyOk(c.frameKey))
+          .map((c) => c.id),
+      });
+      if (done >= crossings.rows.length) break;
+    }
     // Las pasadas de esa patente (vehicle_passages) también, siempre.
     await tx.anonymizePassages(request);
     result.anonymized.detections = anonymizedDetections.detections;

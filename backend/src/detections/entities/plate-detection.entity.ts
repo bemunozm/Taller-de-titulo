@@ -102,6 +102,16 @@ export class PlateDetection {
      * backend.
      */
     access_skipped_reason?: string;
+    /**
+     * Instantes del vehículo que mandó el worker (epoch ms; contracts/plate-track-meta.json).
+     * Las columnas de `access_attempts` guardan la versión validada.
+     */
+    timing?: {
+      firstSeenAt: number;
+      wokeAt?: number;
+      firstPlateReadAt: number;
+      crossedAt?: number;
+    };
     track?: {
       id: number;
       /** Id del track del VEHÍCULO (ByteTrack) en el worker; opcional. */

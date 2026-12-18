@@ -155,6 +155,16 @@ interface PendingDoorCommand {
   emittedAt: number;
 }
 
+/** Confirmación del módulo (`relay_pulsed`) de una orden de apertura del backend. */
+export interface DoorOpenConfirmation {
+  commandId: string;
+  hubId: string;
+  organizationId: string | null;
+  accessType: DoorAccessType;
+  /** Instante en que el backend recibió la confirmación (epoch ms). */
+  confirmedAt: number;
+}
+
 /** Prefijo del evento con la respuesta del residente (`visitor:response:<sessionId>`). */
 export const VISITOR_RESPONSE_EVENT_PREFIX = 'visitor:response:';
 
@@ -355,6 +365,10 @@ export class HubGateway
   private readonly pendingCommands = new Map<string, PendingDoorCommand>();
   /** Suscriptores de revocación (p. ej. el sideband de voz Live del kiosko). */
   private readonly revocationListeners = new Set<(hubId: string) => void>();
+  /** Suscriptores de la confirmación de aperturas (`relay_pulsed`). */
+  private readonly confirmationListeners = new Set<
+    (confirmation: DoorOpenConfirmation) => void
+  >();
 
   constructor(
     @InjectRepository(Hub)
@@ -1001,6 +1015,13 @@ export class HubGateway
       this.logger.log(
         `Orden ${logSafe(commandId)} (${pending.accessType}) EJECUTADA por el hub ${hubId}`,
       );
+      this.notifyConfirmed({
+        commandId,
+        hubId,
+        organizationId: pending.organizationId,
+        accessType: pending.accessType,
+        confirmedAt: Date.now(),
+      });
       return;
     }
     this.logger.warn(
@@ -1281,6 +1302,35 @@ export class HubGateway
     return () => {
       this.revocationListeners.delete(listener);
     };
+  }
+
+  /**
+   * Suscribe a la confirmación (`relay_pulsed`) de las órdenes de apertura
+   * que este backend emitió. Evita una dependencia circular con quien persiste
+   * el instante (detecciones). Un suscriptor que lanza no afecta a los demás
+   * ni al hub.
+   *
+   * @returns función para cancelar la suscripción.
+   */
+  onDoorOpenConfirmed(
+    listener: (confirmation: DoorOpenConfirmation) => void,
+  ): () => void {
+    this.confirmationListeners.add(listener);
+    return () => {
+      this.confirmationListeners.delete(listener);
+    };
+  }
+
+  private notifyConfirmed(confirmation: DoorOpenConfirmation): void {
+    for (const listener of this.confirmationListeners) {
+      try {
+        listener(confirmation);
+      } catch (error: unknown) {
+        this.logger.error(
+          `Listener de confirmación de la orden ${logSafe(confirmation.commandId)} falló: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
   }
 
   private notifyRevoked(hubId: string): void {

@@ -1,6 +1,7 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import {
+  DEFAULT_LPR_CROSSING_MATCH_SECONDS,
   DEFAULT_LPR_PASSAGE_WINDOW_SECONDS,
   DEFAULT_OPENAI_API_BASE_URL,
   DEFAULT_VISIT_APPROVAL_TTL_MINUTES,
@@ -13,6 +14,9 @@ import {
   parseGateSafetyMaxHoldMs,
   parseGateSafetyOnNoSignal,
   parseGateSafetyStaleMs,
+  hhmmToMinutes,
+  parseLprCrossingMatchSeconds,
+  parseMetricsDaytimeBand,
   parseLprPassageFuzzySeconds,
   parseLprPassageOrphanSeconds,
   parseLprPassageReverseMinSeconds,
@@ -634,6 +638,125 @@ describe('LPR_PASSAGE_WINDOW_SECONDS', () => {
     expect(() => parseLprPassageWindowSeconds('601')).toThrow(
       /LPR_PASSAGE_WINDOW_SECONDS/,
     );
+  });
+});
+
+describe('LPR_CROSSING_MATCH_SECONDS', () => {
+  it.each(['1', '30', ' 45 ', '300', '', '   '])('acepta %p', (value) => {
+    expect(() =>
+      validateEnv(validEnv({ LPR_CROSSING_MATCH_SECONDS: value })),
+    ).not.toThrow();
+  });
+
+  it.each(['0', '301', '-5', '1.5', 'treinta'])(
+    'rechaza %p y nombra la variable',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ LPR_CROSSING_MATCH_SECONDS: value })),
+      ).toThrow(
+        /LPR_CROSSING_MATCH_SECONDS: debe ser un entero de segundos entre 1 y 300/,
+      );
+    },
+  );
+
+  it('parseLprCrossingMatchSeconds: default 30, valor válido y fail-closed', () => {
+    expect(DEFAULT_LPR_CROSSING_MATCH_SECONDS).toBe(30);
+    expect(parseLprCrossingMatchSeconds(undefined)).toBe(30);
+    expect(parseLprCrossingMatchSeconds(' 45 ')).toBe(45);
+    expect(() => parseLprCrossingMatchSeconds('301')).toThrow(
+      /LPR_CROSSING_MATCH_SECONDS/,
+    );
+  });
+});
+
+describe('METRICS_DAYTIME_START / METRICS_DAYTIME_END (franja diurna, opcionales)', () => {
+  it('NO son obligatorias: sin ellas el entorno es válido y rige 07:00-20:00', () => {
+    expect(() => validateEnv(validEnv())).not.toThrow();
+    expect(parseMetricsDaytimeBand(undefined, undefined)).toEqual({
+      start: '07:00',
+      end: '20:00',
+      startMinutes: 420,
+      endMinutes: 1200,
+    });
+    expect(parseMetricsDaytimeBand('', '  ')).toMatchObject({
+      start: '07:00',
+      end: '20:00',
+    });
+  });
+
+  it.each([
+    ['06:30', '19:45'],
+    ['00:00', '23:59'],
+    [' 08:00 ', ' 18:00 '],
+  ])('acepta %p - %p', (start, end) => {
+    expect(() =>
+      validateEnv(
+        validEnv({ METRICS_DAYTIME_START: start, METRICS_DAYTIME_END: end }),
+      ),
+    ).not.toThrow();
+  });
+
+  it.each(['7:00', '24:00', '07:60', '0700', '07h', 'amanecer', '07:00:00'])(
+    'rechaza el formato %p y nombra la variable',
+    (value) => {
+      expect(() =>
+        validateEnv(validEnv({ METRICS_DAYTIME_START: value })),
+      ).toThrow(/METRICS_DAYTIME_START: debe tener el formato HH:MM/);
+      expect(() =>
+        validateEnv(validEnv({ METRICS_DAYTIME_END: value })),
+      ).toThrow(/METRICS_DAYTIME_END: debe tener el formato HH:MM/);
+    },
+  );
+
+  it('rechaza inicio >= fin (con los defaults de la otra si falta)', () => {
+    expect(() =>
+      validateEnv(
+        validEnv({
+          METRICS_DAYTIME_START: '20:00',
+          METRICS_DAYTIME_END: '07:00',
+        }),
+      ),
+    ).toThrow(
+      /METRICS_DAYTIME_END: debe ser posterior a METRICS_DAYTIME_START/,
+    );
+    expect(() =>
+      validateEnv(
+        validEnv({
+          METRICS_DAYTIME_START: '10:00',
+          METRICS_DAYTIME_END: '10:00',
+        }),
+      ),
+    ).toThrow(/METRICS_DAYTIME_END/);
+    expect(() =>
+      validateEnv(validEnv({ METRICS_DAYTIME_START: '21:00' })),
+    ).toThrow(/METRICS_DAYTIME_END/);
+    expect(() =>
+      validateEnv(validEnv({ METRICS_DAYTIME_END: '06:00' })),
+    ).toThrow(/METRICS_DAYTIME_END/);
+  });
+
+  it('parseMetricsDaytimeBand es fail-closed ante un valor inválido', () => {
+    expect(parseMetricsDaytimeBand(' 06:15 ', '21:30')).toEqual({
+      start: '06:15',
+      end: '21:30',
+      startMinutes: 375,
+      endMinutes: 1290,
+    });
+    expect(() => parseMetricsDaytimeBand('x', undefined)).toThrow(
+      /METRICS_DAYTIME_START/,
+    );
+    expect(() => parseMetricsDaytimeBand(undefined, '25:00')).toThrow(
+      /METRICS_DAYTIME_END/,
+    );
+    expect(() => parseMetricsDaytimeBand('20:00', '07:00')).toThrow(
+      /posterior/,
+    );
+  });
+
+  it('hhmmToMinutes', () => {
+    expect(hhmmToMinutes('00:00')).toBe(0);
+    expect(hhmmToMinutes('23:59')).toBe(1439);
+    expect(hhmmToMinutes('24:00')).toBeNull();
   });
 });
 

@@ -70,6 +70,7 @@ export interface LargeBodyRoute {
  */
 export const LARGE_BODY_ROUTES: readonly LargeBodyRoute[] = Object.freeze([
   { method: 'POST', path: '/api/v1/detections/plates' },
+  { method: 'POST', path: '/api/v1/detections/vehicle-crossings' },
   { method: 'POST', path: '/api/v1/anomalies' },
   {
     method: 'POST',

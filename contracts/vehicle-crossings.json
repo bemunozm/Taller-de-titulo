@@ -1,0 +1,107 @@
+{
+  "description": "Cruces de vehiculos (con o sin patente leida). Un 'cruce' es un vehiculo que cruzo la linea de direccion de una camara LPR, medido por el worker sobre el track del VEHICULO (no de la patente). Sirve para el total de vehiculos que entran o salen y, con el, el porcentaje de lectura de patentes. Contrato compartido por el worker LPR (lpr/), el backend y el frontend. Definiciones de metricas: contracts/metrics-lpr.json y docs/modulos/metricas-lpr.md.",
+  "enums": {
+    "direction": {
+      "values": ["entry", "exit"],
+      "note": "Un cruce siempre tiene sentido medido (cruce de la linea). 'unknown' no existe: sin cruce no hay evento."
+    },
+    "readBy": {
+      "values": ["self", "other_camera", "none"],
+      "self": "el propio cruce llego con patente (el worker ya la habia emitido para ese vehiculo) o se vinculo a una pasada de la misma camara",
+      "other_camera": "el cruce no trajo patente pero se vinculo a una pasada leida por OTRA camara del condominio dentro de la ventana de vinculacion",
+      "none": "ninguna lectura vinculada: vehiculo identificado, patente no leida"
+    }
+  },
+  "ingest": {
+    "endpoint": "POST /api/v1/detections/vehicle-crossings",
+    "auth": "API key de servicio (header x-api-key, ServiceApiKeyGuard) igual que POST /detections/plates; la camara debe ser del condominio de la key (403 si no)",
+    "validation": "estricta: forbidNonWhitelisted (clave desconocida = 400), whitelist. Las imagenes son TOLERANTES: una imagen invalida o sobre el tope NO pierde el cruce (se guarda sin esa imagen y se loguea).",
+    "body": {
+      "cameraId": "string, id (UUID) o mountPath de la camara (igual que plates)",
+      "vehicleUid": "entero >= 0 y <= 2147483647: id canonico del vehiculo en el worker (el mismo que meta.track.vehicle_uid)",
+      "direction": "'entry' | 'exit'",
+      "crossedAt": "entero epoch ms (instante del cruce de la linea); <= ahora + 60 s y >= ahora - 24 h, si no 400",
+      "firstSeenAt": "entero epoch ms: primer cuadro del vehiculo dentro de la zona; <= crossedAt",
+      "wokeAt": "opcional, entero epoch ms: despertar del modo reposo que lo cubrio",
+      "plate": "opcional, string <= 16: patente que el worker ya emitio para ESTE vehiculo (se normaliza como en plates). Ausente = el worker no habia emitido patente al cruzar.",
+      "snapshot_jpeg_b64": "opcional, JPEG base64 sin prefijo data: (empieza con /9j/, <= 3.000.000 caracteres): recorte del vehiculo",
+      "full_frame_jpeg_b64": "opcional, igual regla: cuadro completo (caja del vehiculo dibujada)"
+    },
+    "example": {
+      "cameraId": "porton-hd",
+      "vehicleUid": 42,
+      "direction": "entry",
+      "crossedAt": 1766000002500,
+      "firstSeenAt": 1766000000000,
+      "wokeAt": 1765999999400,
+      "plate": "ABCD12"
+    },
+    "response": "201 { id, readBy, counted, passageId } (passageId null si no se vinculo). El worker solo mira el codigo HTTP. Reenvio idempotente: la tupla (organizationId, cameraId, vehicleUid, crossedAt) es unica; repetirla responde 201 con el registro existente.",
+    "workerBehavior": [
+      "una emision por vehiculo (antirrebote con relink de ids de ByteTrack), en TODAS las camaras LPR que tengan directionLine valida; sin linea no hay evento",
+      "envio asincrono en un hilo aparte con cola acotada: jamas bloquea el pipeline; si la cola se llena descarta con contador",
+      "se apaga con LPR_EMIT_VEHICLE_CROSSINGS=false (default true)"
+    ]
+  },
+  "linking": {
+    "description": "El backend vincula cada cruce CONTADO sin patente a una pasada vehicular (vehicle_passages). Solo los cruces de camaras con lprSettings.countsTraffic=true se vinculan; los demas quedan counted=false y NO consumen pasadas (readBy self si traen patente, none si no).",
+    "windowSeconds": { "env": "LPR_CROSSING_MATCH_SECONDS", "default": 30, "min": 1, "max": 300 },
+    "rules": [
+      "1) con patente: readBy=self y se enlaza a la pasada de esa patente (mismo condominio) mas cercana en el tiempo dentro de la ventana; si la pasada aun no existe queda passageId=null y se enlaza cuando llegue",
+      "2) sin patente: pasada del mismo condominio y MISMO sentido (passage.direction == direction) cuyo intervalo [firstSeenAt, lastSeenAt] toca [crossedAt - ventana, crossedAt + ventana], leida por cualquier camara y no enlazada a otro cruce; gana la de menor distancia de crossedAt al intervalo (desempate: |firstSeenAt - crossedAt|) -> readBy=other_camera",
+      "3) si no hay candidata -> readBy=none",
+      "4) re-vinculacion tardia: al crear o actualizar una pasada se reintenta con los cruces contados sin pasada de la ventana (none -> other_camera; self sin pasada -> self con pasada)",
+      "5) una pasada se enlaza a lo sumo a UN cruce (indice unico parcial sobre passageId + candado de fila)"
+    ]
+  },
+  "list": {
+    "endpoint": "GET /api/v1/detections/vehicle-crossings",
+    "auth": "sesion humana, permiso detections.read, alcance por condominio (TenantContext). Solo para quien ve TODA la trazabilidad del condominio (sin restrictToFamilyPlates: el residente con alcance de familia recibe una pagina vacia { items: [], total: 0 }, nunca cruces de otros).",
+    "query": {
+      "from": "ISO 8601 con zona, opcional (crossedAt >=)",
+      "to": "ISO 8601 con zona, opcional (crossedAt <=)",
+      "cameraId": "uuid de la camara, opcional",
+      "readBy": "'self' | 'other_camera' | 'none', opcional",
+      "counted": "'true' | 'false', opcional (default: ambos). La trazabilidad del frontend pide counted=true",
+      "limit": "1..100, default 50",
+      "offset": "entero >= 0, default 0"
+    },
+    "order": "crossedAt DESC, id ASC",
+    "response": "{ items: VehicleCrossingItem[], total: number }",
+    "item": {
+      "id": "uuid",
+      "cameraId": "uuid de la camara",
+      "cameraName": "string | null (null si la camara se elimino)",
+      "direction": "'entry' | 'exit'",
+      "crossedAt": "ISO UTC",
+      "firstSeenAt": "ISO UTC",
+      "wokeAt": "ISO UTC | null",
+      "readBy": "'self' | 'other_camera' | 'none'",
+      "counted": "boolean",
+      "passageId": "uuid | null: la pasada vinculada; el frontend la usa para NO duplicar la fila si ya muestra el intento de esa pasada",
+      "hasSnapshot": "boolean: GET /detections/vehicle-crossings/:id/snapshot",
+      "hasFrame": "boolean: GET /detections/vehicle-crossings/:id/frame"
+    },
+    "neverExposed": ["plate", "snapshotKey", "frameKey", "organizationId", "vehicleUid", "anonymizedAt"],
+    "export": {
+      "endpoint": "GET /api/v1/detections/vehicle-crossings/export",
+      "auth": "igual que la lista: sesion, detections.read, condominio del actor y condominium.view-all (con alcance de familia: { items: [] }); auditada como DATA_EXPORT",
+      "query": "los mismos filtros que la lista (from, to, cameraId, readBy, counted); limit y offset se aceptan pero se ignoran (sin paginar)",
+      "response": "{ items: VehicleCrossingItem[] } con el MISMO item que la lista, del mas nuevo al mas antiguo, tope duro de 5000 filas. Sin patente, claves de R2 ni ids internos del worker. Es lo que el frontend usa para el CSV."
+    },
+    "images": {
+      "endpoints": ["GET /api/v1/detections/vehicle-crossings/:id/snapshot", "GET /api/v1/detections/vehicle-crossings/:id/frame"],
+      "rules": "image/jpeg, Cache-Control private no-store, misma autorizacion y alcance que el listado; ajeno, anonimizado, inexistente o sin imagen: 404 'Imagen no encontrada'. Auditoria de lectura como las de plates."
+    }
+  },
+  "storage": {
+    "table": "vehicle_crossings",
+    "objectKeys": {
+      "vehicleCrossingSnapshot": "org/{organizationId}/crossings/{yyyy}/{mm}/{dd}/{uuid}-vehicle.jpg",
+      "vehicleCrossingFrame": "org/{organizationId}/crossings/{yyyy}/{mm}/{dd}/{uuid}-frame.jpg"
+    },
+    "columns": ["id", "organizationId", "cameraId", "vehicleUid", "direction", "crossedAt", "firstSeenAt", "wokeAt", "plate", "passageId", "readBy", "counted", "snapshotKey", "frameKey", "anonymizedAt", "createdAt"],
+    "indexes": ["(organizationId, crossedAt)", "UNIQUE (organizationId, cameraId, vehicleUid, crossedAt)", "UNIQUE parcial (passageId) WHERE passageId IS NOT NULL"],
+    "retention": "igual que plate_detections: las imagenes se borran a los RETENTION_IMAGES_DAYS y la patente se enmascara ('******') a los RETENTION_ACCESS_LOG_DAYS (o por supresion); la fila sigue para que las metricas cuenten. El cruce contado NO se borra con la retencion de acceso."
+  }
+}

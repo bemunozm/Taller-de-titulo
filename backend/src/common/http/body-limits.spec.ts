@@ -44,6 +44,7 @@ import {
   verifyServiceApiKey,
 } from '../../auth/service-api-key.verification';
 import { DetectionsController } from '../../detections/detections.controller';
+import { VehicleCrossingsController } from '../../detections/vehicle-crossings.controller';
 import { PedestrianPassagesController } from '../../pedestrian-passages/pedestrian-passages.controller';
 import {
   bodyErrorResponse,
@@ -687,6 +688,7 @@ describe('isLargeBodyRoute / largeBodyApiKey', () => {
   it('las rutas grandes existen en los controllers reales y exigen ServiceApiKeyGuard', () => {
     const handlers: Array<[object, string, string]> = [
       [DetectionsController, 'detections', 'createDetection'],
+      [VehicleCrossingsController, 'detections', 'ingest'],
       [AnomaliesController, 'anomalies', 'handleAnomaly'],
       [PedestrianPassagesController, 'pedestrian-passages', 'createPassage'],
     ];

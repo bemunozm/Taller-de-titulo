@@ -131,6 +131,12 @@ services:
       # concierge's approval at the street cameras reached the gate camera 65 s later and
       # was split into two passages (two approval requests for one car).
       LPR_PASSAGE_WINDOW_SECONDS: ${LPR_PASSAGE_WINDOW_SECONDS:-120}
+      # Seconds around a vehicle crossing (no plate in the event) in which the backend links it to a
+      # plate read by any camera of the condominium (readBy other_camera / self). See docs/modulos/metricas-lpr.md.
+      LPR_CROSSING_MATCH_SECONDS: ${LPR_CROSSING_MATCH_SECONDS:-30}
+      # Daytime band of the plate-read-rate metric (America/Santiago, HH:MM, start inclusive, end exclusive).
+      METRICS_DAYTIME_START: ${METRICS_DAYTIME_START:-07:00}
+      METRICS_DAYTIME_END: ${METRICS_DAYTIME_END:-20:00}
       # LPR / Guardian manager
       WORKER_MANAGER_URL: http://lpr:8000
       WORKER_MANAGER_SECRET: ${WORKER_MANAGER_SECRET:?WORKER_MANAGER_SECRET is required}
@@ -299,6 +305,9 @@ services:
       # change. With 2 a camera can run two inferences at once: see LPR_INFERENCE_THREADS above and
       # docs/modulos/vision.md ("Pipeline de dos etapas").
       LPR_PIPELINE_STAGES: ${LPR_PIPELINE_STAGES:-2}
+      # Vehicle crossings (with or without a plate read): one POST /detections/vehicle-crossings per vehicle
+      # that crosses the camera's direction line (denominator of the plate read rate). false = off.
+      LPR_EMIT_VEHICLE_CROSSINGS: ${LPR_EMIT_VEHICLE_CROSSINGS:-true}
       # Guardian YOLO input (longest side). 960 = what ran before; lowering it is faster but
       # misses far-away people.
       LPR_GUARDIAN_IMGSZ: ${LPR_GUARDIAN_IMGSZ:-960}

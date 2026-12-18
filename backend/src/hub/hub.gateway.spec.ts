@@ -1503,6 +1503,112 @@ describe('HubGateway', () => {
       expect(eventAuditor.recordDoorOpenRejected).not.toHaveBeenCalled();
     });
 
+    describe('onDoorOpenConfirmed (tiempo de respuesta de apertura)', () => {
+      it('relay_pulsed con el commandId entrega la confirmación UNA vez, con el instante de recepción', async () => {
+        const socket = await connectHub(
+          'gate-A',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          's',
+          'vehicular',
+        );
+        const listener = jest.fn();
+        gateway.onDoorOpenConfirmed(listener);
+        const id = emitTo();
+        const before = Date.now();
+
+        gateway.handleStateChange(asHubSocket(socket), {
+          state: 'relay_pulsed',
+          commandId: id,
+        });
+        gateway.handleStateChange(asHubSocket(socket), {
+          state: 'relay_pulsed',
+          commandId: id,
+        });
+
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(listener).toHaveBeenCalledWith({
+          commandId: id,
+          hubId: 'gate-A',
+          organizationId: ORG_A,
+          accessType: 'vehicular',
+          confirmedAt: expect.any(Number) as number,
+        });
+        const [{ confirmedAt }] = listener.mock.calls[0] as [
+          { confirmedAt: number },
+        ];
+        expect(confirmedAt).toBeGreaterThanOrEqual(before);
+      });
+
+      it('un rechazo, un commandId desconocido o de otro hub NO confirman', async () => {
+        const socket = await connectHub(
+          'gate-A',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          's-a',
+          'vehicular',
+        );
+        const other = await connectHub(
+          'gate-B',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          's-b',
+          'pedestrian',
+        );
+        const listener = jest.fn();
+        gateway.onDoorOpenConfirmed(listener);
+        const id = emitTo('vehicular');
+
+        gateway.handleStateChange(asHubSocket(socket), {
+          state: 'pulse_rejected',
+          reason: 'cooldown',
+          commandId: id,
+        });
+        gateway.handleStateChange(asHubSocket(socket), {
+          state: 'relay_pulsed',
+          commandId: id,
+        }); // ya cerrada
+        gateway.handleStateChange(asHubSocket(socket), {
+          state: 'relay_pulsed',
+          commandId: 'desconocido',
+        });
+        const second = emitTo('vehicular');
+        gateway.handleStateChange(asHubSocket(other), {
+          state: 'relay_pulsed',
+          commandId: second,
+        });
+
+        expect(listener).not.toHaveBeenCalled();
+      });
+
+      it('un suscriptor que lanza no afecta al hub ni a los demás; cancelar la suscripción la quita', async () => {
+        const socket = await connectHub(
+          'gate-A',
+          ORG_A,
+          HubType.PHYSICAL_HUB,
+          's',
+          'vehicular',
+        );
+        const broken = jest.fn(() => {
+          throw new Error('boom');
+        });
+        const healthy = jest.fn();
+        const cancelled = jest.fn();
+        gateway.onDoorOpenConfirmed(broken);
+        gateway.onDoorOpenConfirmed(healthy);
+        gateway.onDoorOpenConfirmed(cancelled)();
+
+        gateway.handleStateChange(asHubSocket(socket), {
+          state: 'relay_pulsed',
+          commandId: emitTo(),
+        });
+
+        expect(broken).toHaveBeenCalledTimes(1);
+        expect(healthy).toHaveBeenCalledTimes(1);
+        expect(cancelled).not.toHaveBeenCalled();
+      });
+    });
+
     it('solo el MISMO hub al que se emitió puede cerrar la orden', async () => {
       await connectHub(
         'gate-A',

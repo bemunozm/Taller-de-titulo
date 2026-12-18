@@ -97,6 +97,30 @@ export function plateFrameKey(
   return `org/${organizationId}/plates/${datePath(at)}/${uuid()}-frame.jpg`;
 }
 
+/**
+ * Foto del VEHÍCULO de un cruce (con o sin patente leída). Mismo prefijo `org/`
+ * y misma retención de imágenes que las de las detecciones; el sufijo
+ * `-vehicle` la distingue del cuadro (`-frame`).
+ */
+export function vehicleCrossingSnapshotKey(
+  organizationId: string,
+  at: Date,
+  uuid: UuidSource = randomUUID,
+): string {
+  assertId('organizationId', organizationId);
+  return `org/${organizationId}/crossings/${datePath(at)}/${uuid()}-vehicle.jpg`;
+}
+
+/** Cuadro completo (con la caja del vehículo) de un cruce. */
+export function vehicleCrossingFrameKey(
+  organizationId: string,
+  at: Date,
+  uuid: UuidSource = randomUUID,
+): string {
+  assertId('organizationId', organizationId);
+  return `org/${organizationId}/crossings/${datePath(at)}/${uuid()}-frame.jpg`;
+}
+
 /** Extensiones de foto de perfil aceptadas. */
 export type ProfilePictureExtension = 'jpg' | 'png' | 'webp';
 
@@ -141,6 +165,9 @@ const KEY_PATTERNS: readonly RegExp[] = [
   ),
   new RegExp(
     `^org/${UUID}/plates/\\d{4}/\\d{2}/\\d{2}/${UUID}-(crop|frame)\\.jpg$`,
+  ),
+  new RegExp(
+    `^org/${UUID}/crossings/\\d{4}/\\d{2}/\\d{2}/${UUID}-(vehicle|frame)\\.jpg$`,
   ),
   new RegExp(`^users/${UUID}/profile/${UUID}\\.(jpg|png|webp)$`),
   new RegExp(`^users/${UUID}/face/${UUID}\\.jpg$`),
