@@ -15,7 +15,14 @@ import type { AuthorizedContext } from '../../agent/types/authorized-context.typ
 import { buildIntercomCallPushCopy } from '../intercom-call-push';
 import type { DigitalConciergeService } from '../services/digital-concierge.service';
 import { DirectCallController } from './direct-call.controller';
-import { DirectCallSignalingDto } from './direct-call.dto';
+import {
+  DIRECT_CALL_ERROR_CODES,
+  DirectCallCameraOfferDto,
+  DirectCallSignalingDto,
+  directCallConflict,
+} from './direct-call.dto';
+import type { EntranceCamerasService } from '../entrance-cameras/entrance-cameras.service';
+import type { StreamsService } from '../../streams/streams.service';
 import {
   DIRECT_CALL_PEER_NOT_READY,
   DirectCallSignalingService,
@@ -27,6 +34,11 @@ const SESSION = 'concierge-session-1';
 const CALL_ID = '0d6a3c1e-8a4b-4f2e-9c1d-7b5e3a2f1c0d';
 const AUDIO_OFFER =
   'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n';
+const VIDEO_OFFER =
+  'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n';
+const CAMERA = { id: '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b', name: 'Acceso' };
+const CAMERA_RESOURCE =
+  '/acceso__sub/whep/11111111-1111-4111-8111-111111111111';
 
 function ctx(overrides: Partial<AuthorizedContext>): AuthorizedContext {
   return {
@@ -48,6 +60,11 @@ describe('DirectCallController', () => {
   let start: jest.Mock;
   let negotiate: jest.Mock;
   let hangUp: jest.Mock;
+  let forSessionHub: jest.Mock;
+  let authorizeEntranceCamera: jest.Mock;
+  let attachEntranceCamera: jest.Mock;
+  let isStillEntranceCamera: jest.Mock;
+  let forwardOfferToMediaMtx: jest.Mock;
   let controller: DirectCallController;
 
   const kioskReq = {
@@ -69,20 +86,45 @@ describe('DirectCallController', () => {
       notifiedResidentIds: ['resident-1'],
       alreadyStarted: false,
       requestExpiresAt: new Date(),
+      hubId: 'kiosk-1',
     });
     authorizeDirectCallParticipant = jest.fn().mockResolvedValue({});
     endSessionIfActive = jest.fn().mockResolvedValue(true);
     start = jest.fn().mockResolvedValue({ callId: CALL_ID });
     negotiate = jest.fn().mockResolvedValue({ answer: 'ANSWER' });
     hangUp = jest.fn().mockReturnValue({ ended: true });
+    forSessionHub = jest.fn().mockResolvedValue([CAMERA]);
+    authorizeEntranceCamera = jest.fn().mockReturnValue({
+      camera: CAMERA,
+      organizationId: 'org-1',
+      hubId: 'kiosk-1',
+    });
+    isStillEntranceCamera = jest.fn().mockResolvedValue(true);
+    attachEntranceCamera = jest.fn();
+    forwardOfferToMediaMtx = jest.fn().mockResolvedValue({
+      answer: 'VIDEO_ANSWER',
+      quality: 'sub',
+      resource: CAMERA_RESOURCE,
+    });
     controller = new DirectCallController(
       {
         authorizeDirectCall,
         authorizeDirectCallParticipant,
         endSessionIfActive,
       } as unknown as DigitalConciergeService,
-      { start, negotiate, hangUp } as unknown as DirectCallService,
+      {
+        start,
+        negotiate,
+        hangUp,
+        authorizeEntranceCamera,
+        attachEntranceCamera,
+      } as unknown as DirectCallService,
       { fromRequest },
+      {
+        forSessionHub,
+        isStillEntranceCamera,
+      } as unknown as EntranceCamerasService,
+      { forwardOfferToMediaMtx } as unknown as StreamsService,
     );
   });
 
@@ -132,6 +174,179 @@ describe('DirectCallController', () => {
         ForbiddenException,
       );
       expect(start).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('cámaras de la entrada', () => {
+    const dto = {
+      callId: CALL_ID,
+      cameraId: CAMERA.id,
+      offer: VIDEO_OFFER,
+    };
+
+    it('al tomar la llamada se pasan las cámaras del kiosco de la sesión', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      await controller.start(SESSION, humanReq);
+      expect(forSessionHub).toHaveBeenCalledWith('org-1', 'kiosk-1');
+      expect(start).toHaveBeenCalledWith(
+        expect.objectContaining({ entranceCameras: [CAMERA] }),
+      );
+    });
+
+    it('si leer las cámaras falla, la llamada sigue sin video', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      forSessionHub.mockRejectedValue(new Error('db down'));
+      await controller.start(SESSION, humanReq);
+      expect(start).toHaveBeenCalledWith(
+        expect.objectContaining({ entranceCameras: [] }),
+      );
+    });
+
+    it('el residente: autoriza, reenvía por el mismo WHEP del mosaico en sub-stream y guarda la sesión', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).resolves.toEqual({ answer: 'VIDEO_ANSWER', quality: 'sub' });
+      expect(authorizeDirectCallParticipant).toHaveBeenCalledWith(
+        SESSION,
+        expect.objectContaining({ kind: 'human', userId: 'resident-1' }),
+      );
+      expect(authorizeEntranceCamera).toHaveBeenCalledWith(
+        SESSION,
+        CALL_ID,
+        { side: 'resident', userId: 'resident-1' },
+        CAMERA.id,
+      );
+      expect(isStillEntranceCamera).toHaveBeenCalledWith(
+        'org-1',
+        'kiosk-1',
+        CAMERA.id,
+      );
+      expect(forwardOfferToMediaMtx).toHaveBeenCalledWith(
+        VIDEO_OFFER,
+        CAMERA.id,
+        'sub',
+        { requireSessionResource: true },
+      );
+      expect(attachEntranceCamera).toHaveBeenCalledWith(
+        SESSION,
+        CALL_ID,
+        CAMERA,
+        CAMERA_RESOURCE,
+      );
+    });
+
+    it('el cliente no puede pedir la calidad principal: siempre sub (el servicio cae a main solo sin sub-stream)', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      const withQuality = { ...dto, quality: 'main' } as typeof dto;
+      await controller.watchEntranceCamera(SESSION, withQuality, humanReq);
+      expect(forwardOfferToMediaMtx).toHaveBeenCalledWith(
+        VIDEO_OFFER,
+        CAMERA.id,
+        'sub',
+        { requireSessionResource: true },
+      );
+    });
+
+    it('la cámara ya no está en la lista actual del kiosco (o fue desactivada/borrada) -> 403 sin reenviar', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      isStillEntranceCamera.mockResolvedValue(false);
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
+      expect(attachEntranceCamera).not.toHaveBeenCalled();
+    });
+
+    it('si la revalidación falla (BD caída) se niega el video (503) sin reenviar', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      isStillEntranceCamera.mockRejectedValue(new Error('db down'));
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
+    });
+
+    it('MediaMTX sin sesión cerrable -> 502 sin respuesta SDP ni sesión guardada', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      forwardOfferToMediaMtx.mockRejectedValue(new BadGatewayException());
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).rejects.toBeInstanceOf(BadGatewayException);
+      expect(attachEntranceCamera).not.toHaveBeenCalled();
+    });
+
+    it('llamada aún no conectada -> 409 peer_not_ready sin revalidar ni reenviar', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      const notReady = directCallConflict(
+        DIRECT_CALL_ERROR_CODES.PEER_NOT_READY,
+        'aún no',
+      );
+      authorizeEntranceCamera.mockImplementationOnce(() => {
+        throw notReady;
+      });
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).rejects.toBe(notReady);
+      expect(isStillEntranceCamera).not.toHaveBeenCalled();
+      expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
+    });
+
+    it('un dispositivo (kiosco o celular de la visita) -> 403 sin reenviar', async () => {
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, kioskReq),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, visitorReq),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
+    });
+
+    it('residente de otra casa (no puede responder la solicitud) -> 403 sin reenviar', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'neighbor-1' }),
+      );
+      authorizeDirectCallParticipant.mockRejectedValue(
+        new ForbiddenException(),
+      );
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(authorizeEntranceCamera).not.toHaveBeenCalled();
+      expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
+    });
+
+    it('el servicio niega (otro residente, cámara fuera de la lista, llamada terminada) -> no se reenvía', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-2' }),
+      );
+      for (const error of [new ForbiddenException(), new ConflictException()]) {
+        authorizeEntranceCamera.mockImplementationOnce(() => {
+          throw error;
+        });
+        await expect(
+          controller.watchEntranceCamera(SESSION, dto, humanReq),
+        ).rejects.toBe(error);
+      }
+      expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
     });
   });
 
@@ -223,6 +438,42 @@ describe('DirectCallSignalingDto (oferta solo de audio)', () => {
 
   it('rechaza un callId que no es uuid', () => {
     expect(errors({ callId: 'call-1', offer: AUDIO_OFFER }).length).toBe(1);
+  });
+});
+
+describe('DirectCallCameraOfferDto (oferta solo de video)', () => {
+  // Same options as the global ValidationPipe (main.ts).
+  const errors = (body: Record<string, unknown>) =>
+    validateSync(plainToInstance(DirectCallCameraOfferDto, body), {
+      whitelist: true,
+      forbidNonWhitelisted: true,
+    });
+  const valid = { callId: CALL_ID, cameraId: CAMERA.id, offer: VIDEO_OFFER };
+
+  it('acepta una oferta de video recvonly', () => {
+    expect(errors(valid)).toHaveLength(0);
+  });
+
+  it('rechaza cualquier calidad: la ruta siempre sirve el sub-stream', () => {
+    expect(errors({ ...valid, quality: 'main' }).length).toBe(1);
+    expect(errors({ ...valid, quality: 'sub' }).length).toBe(1);
+  });
+
+  it.each([
+    ['con audio', AUDIO_OFFER],
+    ['video y audio', `${VIDEO_OFFER}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n`],
+    [
+      'con data channel',
+      `${VIDEO_OFFER}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n`,
+    ],
+    ['que no es SDP', 'hola m=video '],
+    ['demasiado grande', `${VIDEO_OFFER}${'a=x\r\n'.repeat(8000)}`],
+  ])('rechaza una oferta %s', (_label, offer) => {
+    expect(errors({ ...valid, offer }).length).toBeGreaterThan(0);
+  });
+
+  it('rechaza una cámara que no es uuid', () => {
+    expect(errors({ ...valid, cameraId: 'live/cam1' }).length).toBe(1);
   });
 });
 
@@ -364,6 +615,30 @@ describe('DirectCallSignalingService', () => {
     );
     del.mockClear();
     await build().closeResource('/porton-a/whep/x');
+    expect(del).not.toHaveBeenCalled();
+  });
+
+  it('cerrar una cámara de la entrada: DELETE con el Basic del backend, nunca rutas de llamada', async () => {
+    await build().closeCameraResource(CAMERA_RESOURCE);
+    const [url, options] = del.mock.calls[0] as [
+      string,
+      { headers: Record<string, string> },
+    ];
+    expect(url).toBe(`http://mediamtx:8889${CAMERA_RESOURCE}`);
+    const basic = Buffer.from(
+      options.headers.Authorization.replace('Basic ', ''),
+      'base64',
+    ).toString('utf8');
+    expect(basic).toBe('vigilia-backend:secreto-de-prueba');
+    del.mockClear();
+    for (const bad of [
+      `/call/${CALL_ID}/visitor/whep/11111111-2222-4333-8444-555555555555`,
+      '/../v3/config/whep/11111111-2222-4333-8444-555555555555',
+      'http://otro-host/acceso/whep/11111111-2222-4333-8444-555555555555',
+      '/acceso/whep/x',
+    ]) {
+      await build().closeCameraResource(bad);
+    }
     expect(del).not.toHaveBeenCalled();
   });
 });

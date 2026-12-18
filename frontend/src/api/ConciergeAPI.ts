@@ -5,6 +5,7 @@ import { syncServerClockFrom } from '@/helpers/serverClock';
 import { toApiError } from '@/helpers/httpErrors';
 import {
   parseDirectCallStartResponse,
+  type DirectCallCameraAnswer,
   type DirectCallSignalingKind,
   type DirectCallStartResponse,
 } from '@/helpers/directCall';
@@ -436,6 +437,35 @@ export class ConciergeAPI {
       );
       return readAnswer(data);
     } catch (error) {
+      throw toApiError(error, DIRECT_CALL_ERROR_FALLBACK);
+    }
+  }
+
+  /**
+   * WHEP de una cámara de la entrada durante la llamada directa (solo el residente que la tomó y mientras dure).
+   * Siempre el sub-stream (lo decide el servidor; el cliente no puede pedir el principal). Solo con la llamada
+   * conectada: antes, `409 peer_not_ready`. 403/409/502 salen como `ApiError`; `signal`
+   * aborta la petición al cambiar de cámara u ocultar el video.
+   */
+  static async watchDirectCallCamera(
+    sessionId: string,
+    request: { callId: string; cameraId: string; offer: string; signal?: AbortSignal },
+  ): Promise<DirectCallCameraAnswer> {
+    try {
+      const { data } = await api.post<unknown>(
+        sessionPath(sessionId, 'direct-call/entrance-camera/whep'),
+        {
+          callId: request.callId,
+          cameraId: request.cameraId,
+          offer: request.offer,
+          // No `quality`: the route always serves the sub-stream (main only if the camera has none).
+        },
+        { timeout: DIRECT_CALL_SIGNALING_TIMEOUT_MS, signal: request.signal },
+      );
+      const quality = typeof data === 'object' && data !== null && (data as Record<string, unknown>).quality === 'main' ? 'main' : 'sub';
+      return { answer: readAnswer(data), quality };
+    } catch (error) {
+      if (isAxiosError(error) && error.code === 'ERR_CANCELED') throw error;
       throw toApiError(error, DIRECT_CALL_ERROR_FALLBACK);
     }
   }

@@ -8,6 +8,7 @@ import {
   Param,
   Post,
   Req,
+  ServiceUnavailableException,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -26,6 +27,8 @@ import {
   type AuthorizedContextRequest,
 } from '../../agent/authorized-context.factory';
 import { RateLimit } from '../../common/rate-limit/rate-limit.decorator';
+import { errorMessage } from '../../common/utils/error-message.util';
+import { StreamsService } from '../../streams/streams.service';
 import {
   toDeviceConciergeActor,
   toHumanConciergeActor,
@@ -35,14 +38,20 @@ import { DigitalConciergeService } from '../services/digital-concierge.service';
 import { AllowVisitorSessions } from '../virtual-access/allow-visitor-sessions.decorator';
 import type { AuthenticatedVisitor } from '../virtual-access/visitor-session.guard';
 import {
+  DirectCallCameraAnswerDto,
+  DirectCallCameraOfferDto,
   DirectCallSignalingDto,
   DirectCallSignalingResponseDto,
 } from './direct-call.dto';
+import { EntranceCamerasService } from '../entrance-cameras/entrance-cameras.service';
 import {
+  DIRECT_CALL_CAMERA_NOT_ALLOWED_MESSAGE,
   type DirectCallParticipant,
   DirectCallService,
 } from './direct-call.service';
 import type {
+  DirectCallEntranceCamera,
+  DirectCallEntranceCameraGrant,
   DirectCallSignalingKind,
   DirectCallStartResponse,
 } from './direct-call.types';
@@ -76,6 +85,8 @@ export class DirectCallController {
     private readonly conciergeService: DigitalConciergeService,
     private readonly directCalls: DirectCallService,
     private readonly authorizedContextFactory: AuthorizedContextFactory,
+    private readonly entranceCameras: EntranceCamerasService,
+    private readonly streams: StreamsService,
   ) {}
 
   @Post()
@@ -112,8 +123,14 @@ export class DirectCallController {
       resident,
     );
     const conciergeService = this.conciergeService;
+    const entranceCameras = await this.entranceCamerasOf(
+      authorization.organizationId,
+      authorization.hubId,
+    );
     const response = await this.directCalls.start({
       ...authorization,
+      hubId: authorization.hubId,
+      entranceCameras,
       residentUserId: resident.userId,
       closeSession: async (status) => {
         await conciergeService.endSessionIfActive(
@@ -191,6 +208,109 @@ export class DirectCallController {
     @Req() req: DirectCallRequest,
   ): Promise<DirectCallSignalingResponseDto> {
     return this.signal(sessionId, dto, req, 'whep');
+  }
+
+  @Post('entrance-camera/whep')
+  @RateLimit('concierge-direct-call')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Ver en vivo una cámara de la entrada durante la llamada directa (WHEP)',
+    description:
+      'Solo el residente que tomó la llamada, solo con la llamada CONECTADA (409 peer_not_ready antes: reintentar) y solo una cámara que siga en la lista ACTUAL de la entrada del kiosco de la visita (activa y no borrada; se revisa en cada petición). Mismo reenvío WHEP que el mosaico, siempre el sub-stream (si la cámara no lo tiene, el principal). Una cámara a la vez: abrir otra cierra la anterior, y al terminar la llamada el backend cierra la sesión en MediaMTX; si MediaMTX no devuelve una sesión cerrable, 502 sin respuesta SDP. Sin grabación ni capturas.',
+  })
+  @ApiOkResponse({ type: DirectCallCameraAnswerDto })
+  @ApiForbiddenResponse({
+    description:
+      'No es el residente que tomó la llamada, o la cámara no es de la entrada',
+  })
+  @ApiNotFoundResponse({
+    description: 'La sesión no tiene esa llamada directa',
+  })
+  @ApiConflictResponse({
+    description:
+      'La llamada aún no está conectada (peer_not_ready, reintentar) o ya terminó',
+  })
+  @ApiBadGatewayResponse({
+    description: 'MediaMTX no devolvió una sesión de video cerrable',
+  })
+  async watchEntranceCamera(
+    @Param('sessionId') sessionId: string,
+    @Body() dto: DirectCallCameraOfferDto,
+    @Req() req: DirectCallRequest,
+  ): Promise<DirectCallCameraAnswerDto> {
+    if (req.hub) {
+      throw new ForbiddenException(
+        'Solo el residente que tomó la llamada puede ver las cámaras',
+      );
+    }
+    const participant = await this.participantOf(sessionId, req);
+    const grant = this.directCalls.authorizeEntranceCamera(
+      sessionId,
+      dto.callId,
+      participant,
+      dto.cameraId,
+    );
+    const camera = grant.camera;
+    await this.assertStillEntranceCamera(grant);
+    // Always the light sub-stream (the client cannot ask for the main one);
+    // without a sub-stream the streams service falls back to the main one.
+    const negotiation = await this.streams.forwardOfferToMediaMtx(
+      dto.offer,
+      camera.id,
+      'sub',
+      { requireSessionResource: true },
+    );
+    this.directCalls.attachEntranceCamera(
+      sessionId,
+      dto.callId,
+      camera,
+      negotiation.resource,
+    );
+    return { answer: negotiation.answer, quality: negotiation.quality };
+  }
+
+  /**
+   * The list was frozen when the call started: on every request the camera
+   * must still be in the CURRENT list of the kiosk, active and not deleted.
+   * A lookup failure denies the video (fail-closed).
+   */
+  private async assertStillEntranceCamera(
+    grant: DirectCallEntranceCameraGrant,
+  ): Promise<void> {
+    let stillListed: boolean;
+    try {
+      stillListed = await this.entranceCameras.isStillEntranceCamera(
+        grant.organizationId,
+        grant.hubId,
+        grant.camera.id,
+      );
+    } catch (error: unknown) {
+      this.logger.warn(
+        `No se pudo revalidar la cámara de la entrada (se niega el video): ${errorMessage(error)}`,
+      );
+      throw new ServiceUnavailableException(
+        'No se pudo verificar la cámara de la entrada',
+      );
+    }
+    if (!stillListed) {
+      throw new ForbiddenException(DIRECT_CALL_CAMERA_NOT_ALLOWED_MESSAGE);
+    }
+  }
+
+  /** The visitor's entrance cameras; a lookup failure only means "no video". */
+  private async entranceCamerasOf(
+    organizationId: string,
+    hubId: string | null,
+  ): Promise<DirectCallEntranceCamera[]> {
+    try {
+      return await this.entranceCameras.forSessionHub(organizationId, hubId);
+    } catch (error: unknown) {
+      this.logger.warn(
+        `No se pudieron leer las cámaras de la entrada (la llamada sigue sin video): ${errorMessage(error)}`,
+      );
+      return [];
+    }
   }
 
   private async signal(

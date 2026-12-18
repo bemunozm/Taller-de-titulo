@@ -287,6 +287,8 @@ export interface DirectCallAuthorization {
   /** Who took that earlier direct call (`directCallAnsweredByUserId`), if any. */
   answeredByUserId: string | null;
   requestExpiresAt: Date;
+  /** `ConciergeSession.hubId` (`Hub.hubId`): the visitor's kiosk, for its entrance cameras. */
+  hubId: string | null;
 }
 
 /** Actividad de una sesión (vigente y sin respuesta). */
@@ -1213,6 +1215,7 @@ export class DigitalConciergeService {
       alreadyStarted: session.directCallStartedAt != null,
       answeredByUserId: session.directCallAnsweredByUserId ?? null,
       requestExpiresAt: expiresAt,
+      hubId: session.hubId ?? null,
     };
   }
 

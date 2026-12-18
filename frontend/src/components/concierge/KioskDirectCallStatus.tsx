@@ -1,4 +1,4 @@
-import { BellAlertIcon, PhoneArrowUpRightIcon, PhoneXMarkIcon, SpeakerWaveIcon, UserIcon } from '@heroicons/react/24/outline';
+import { BellAlertIcon, PhoneArrowUpRightIcon, PhoneXMarkIcon, SpeakerWaveIcon, UserIcon, VideoCameraIcon } from '@heroicons/react/24/outline';
 import { Strong } from '@/components/ui/Text';
 import { Button } from '@/components/ui/Button';
 import { CallDuration } from '@/components/direct-call/CallDuration';
@@ -71,6 +71,12 @@ export function KioskDirectCallStatus({ direct, decided, onHangUp, onResumePlayb
           />
         ) : null}
       </div>
+      {live && direct.entranceCamerasVisible ? (
+        <p className="mt-2 flex items-center gap-2 rounded-lg bg-zinc-100 px-3 py-2 text-sm/5 font-medium text-zinc-800 dark:bg-zinc-800 dark:text-zinc-100">
+          <VideoCameraIcon aria-hidden="true" className="size-5 shrink-0" />
+          <span>{VISITOR_DIRECT_CALL_TEXT.cameraNotice}</span>
+        </p>
+      ) : null}
       {direct.phase === 'connected' ? (
         // En pantallas bajas se omite: la tarjeta no debe empujar los datos fuera de la vista sin scroll.
         <div className="mt-2 [@media(max-height:700px)]:hidden">

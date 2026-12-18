@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { isAxiosError } from 'axios'
 import api from '@/lib/axios'
+import { ApiError } from '@/helpers/httpErrors'
 import type { StreamQuality } from '@/types/index'
 
 export type WhepStatus = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'failed'
@@ -25,6 +26,40 @@ export const WHEP_DISCONNECT_GRACE_MS = 3000
 export const WHEP_LOST_DELAY_MS = 250
 
 const ICE_SERVERS: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }]
+
+/** What a negotiation needs: the browser's offer (ICE already gathered) and the requested quality. */
+export interface WhepNegotiationRequest {
+  cameraId: string
+  offer: string
+  quality: StreamQuality
+  signal: AbortSignal
+}
+
+/** The SDP answer and the quality the server really served. */
+export interface WhepNegotiationResult {
+  answer: string
+  quality: StreamQuality
+}
+
+/**
+ * Sends the offer to the backend and returns the answer. By default the camera wall's `POST /streams/whep`; the
+ * direct call injects its own route (entrance cameras, only for the resident who answered). A 403 (axios error or
+ * `ApiError`) is a final "forbidden"; anything else is retried with the usual backoff.
+ */
+export type WhepNegotiator = (request: WhepNegotiationRequest) => Promise<WhepNegotiationResult>
+
+/** `POST /streams/whep` (camera wall). Auth by httpOnly cookie (better-auth): `api` already sends `withCredentials`. */
+export const negotiateCameraWhep: WhepNegotiator = async ({ cameraId, offer, quality, signal }) => {
+  const response = await api.post('/streams/whep', { offer, cameraMount: cameraId, ...(quality === 'sub' ? { quality } : {}) }, { signal })
+  const answer: unknown = response.data?.answer ?? response.data
+  if (typeof answer !== 'string') throw new Error('invalid-whep-answer')
+  // Un backend viejo no informa la calidad: era la principal.
+  return { answer, quality: response.data?.quality === 'sub' ? 'sub' : 'main' }
+}
+
+function isForbidden(error: unknown): boolean {
+  return (isAxiosError(error) && error.response?.status === 403) || (error instanceof ApiError && error.status === 403)
+}
 
 const IDLE: WhepState = { status: 'idle', attempt: 0, failure: null }
 const CONNECTING: WhepState = { status: 'connecting', attempt: 0, failure: null }
@@ -54,6 +89,8 @@ interface UseWhepStreamOptions {
   quality?: StreamQuality
   /** Fuente de azar del jitter del backoff (inyectable en tests). */
   random?: () => number
+  /** Negociación propia (p. ej. las cámaras de la entrada durante una llamada directa). Por defecto `/streams/whep`. */
+  negotiate?: WhepNegotiator
 }
 
 interface WhepStream extends WhepState {
@@ -111,6 +148,7 @@ export function useWhepStream({
   startDelayMs = 0,
   quality = 'main',
   random = Math.random,
+  negotiate = negotiateCameraWhep,
 }: UseWhepStreamOptions): WhepStream {
   const [state, setState] = useState<WhepState>(enabled ? CONNECTING : IDLE)
   const [servedQuality, setServedQuality] = useState<StreamQuality>('main')
@@ -120,6 +158,9 @@ export function useWhepStream({
   startDelayRef.current = startDelayMs
   const randomRef = useRef(random)
   randomRef.current = random
+  // La negociación no reinicia la conexión por cambiar de identidad (la cámara y la calidad sí).
+  const negotiateRef = useRef(negotiate)
+  negotiateRef.current = negotiate
 
   const retry = useCallback(() => setSession((current) => current + 1), [])
 
@@ -207,28 +248,21 @@ export function useWhepStream({
         await waitForIceGathering(current, abort.signal)
         if (pc !== current) return
 
-        // Auth por cookie httpOnly (better-auth): `api` ya envía `withCredentials`.
-        const response = await api.post(
-          '/streams/whep',
-          {
-            offer: current.localDescription?.sdp ?? offer.sdp,
-            cameraMount: cameraId,
-            ...(quality === 'sub' ? { quality } : {}),
-          },
-          { signal: abort.signal },
-        )
+        const negotiation = await negotiateRef.current({
+          cameraId,
+          offer: current.localDescription?.sdp ?? offer.sdp ?? '',
+          quality,
+          signal: abort.signal,
+        })
         if (pc !== current) return
 
-        const answer: unknown = response.data?.answer ?? response.data
-        if (typeof answer !== 'string') throw new Error('invalid-whep-answer')
         // Antes de aplicar la respuesta: `live` solo llega después, así que nunca se ve "en vivo" con la calidad aún por conocer.
-        // Un backend viejo no informa la calidad: era la principal.
-        setServedQuality(response.data?.quality === 'sub' ? 'sub' : 'main')
-        await current.setRemoteDescription({ type: 'answer', sdp: answer })
+        setServedQuality(negotiation.quality)
+        await current.setRemoteDescription({ type: 'answer', sdp: negotiation.answer })
       } catch (error) {
         // Una conexión reemplazada o cerrada ya no es asunto de nadie.
         if (pc !== current || disposed) return
-        if (isAxiosError(error) && error.response?.status === 403) {
+        if (isForbidden(error)) {
           fail('forbidden')
         } else {
           scheduleRetry()

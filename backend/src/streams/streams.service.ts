@@ -1,4 +1,5 @@
 import {
+  BadGatewayException,
   Injectable,
   Logger,
   InternalServerErrorException,
@@ -29,13 +30,34 @@ import {
   redactUrlCredentials,
 } from '../mediamtx/mediamtx-redaction.util';
 import { MediamtxService } from '../mediamtx/mediamtx.service';
+import { cameraWhepResource } from '../mediamtx/camera-whep-resource';
 import type { StreamQuality } from './dto/whep-offer.dto';
 
 /** Resultado de la negociación: la respuesta SDP y la calidad REALMENTE servida. */
 export interface WhepNegotiation {
   answer: string;
   quality: StreamQuality;
+  /**
+   * MediaMTX session URL (`Location`, validated by `cameraWhepResource`) or
+   * `null`. The camera wall ignores it; the entrance cameras of a direct call
+   * keep it to close the session when the call ends.
+   */
+  resource: string | null;
 }
+
+/** Options of `forwardOfferToMediaMtx`. */
+export interface WhepForwardOptions {
+  /**
+   * The caller must be able to close the MediaMTX session later (entrance
+   * cameras of a direct call): without a valid `Location` the answer is
+   * discarded and the request gets 502 (fail-closed), never an SDP.
+   */
+  requireSessionResource?: boolean;
+}
+
+/** 502 of a negotiation whose MediaMTX session cannot be closed by the backend. */
+export const WHEP_NO_SESSION_RESOURCE_MESSAGE =
+  'El gateway de medios no devolvió una sesión de video válida';
 
 @Injectable()
 export class StreamsService {
@@ -81,11 +103,14 @@ export class StreamsService {
    * @param requestedQuality `sub`: se negocia con el path compañero
    *   (`<mount>__sub`) si la cámara lo tiene; si no, o si el sub falla, se cae
    *   a `main` sin error. `quality` en la respuesta es la servida.
+   * @param options `requireSessionResource`: 502 sin SDP si MediaMTX no
+   *   devolvió una sesión (`Location`) válida.
    */
   async forwardOfferToMediaMtx(
     offerSdp: string,
     cameraIdOrMount: string,
     requestedQuality: StreamQuality = 'main',
+    options: WhepForwardOptions = {},
   ): Promise<WhepNegotiation> {
     if (!cameraIdOrMount || typeof cameraIdOrMount !== 'string') {
       this.logger.warn('Se indicó un cameraMount inválido');
@@ -115,6 +140,7 @@ export class StreamsService {
     const secret = this.mediamtxAuthSecret;
     let mountPath = mainPath;
     let servedQuality: StreamQuality = 'main';
+    let negotiation: WhepNegotiation;
     try {
       let resp: AxiosResponse<string> | null = null;
       if (subPath !== null) {
@@ -198,7 +224,11 @@ export class StreamsService {
         correlationId,
       });
 
-      return { answer: resp.data, quality: servedQuality };
+      negotiation = {
+        answer: resp.data,
+        quality: servedQuality,
+        resource: cameraWhepResource(resp.headers?.location, mountPath),
+      };
     } catch (err: unknown) {
       const responseTime = Date.now() - startTime;
       // Fase 4 · P6.M (corrección QA): el motivo de MediaMTX (campo `error`,
@@ -242,6 +272,19 @@ export class StreamsService {
         'Error negociando con el gateway de medios',
       );
     }
+
+    if (options.requireSessionResource && negotiation.resource === null) {
+      // Fail-closed: a session the backend cannot close could outlive the
+      // caller (the direct call). There is no valid URL to DELETE, so nothing
+      // more can be closed here: MediaMTX drops the session when its WebRTC
+      // handshake times out, since the client never gets the answer. The
+      // `Location` itself is not logged (it carries the session secret).
+      this.logger.warn(
+        `MediaMTX no devolvió una sesión WHEP válida (Location ausente o inesperada) para camera=${paths.cameraId}: se descarta la respuesta [${correlationId}]`,
+      );
+      throw new BadGatewayException(WHEP_NO_SESSION_RESOURCE_MESSAGE);
+    }
+    return negotiation;
   }
 
   /**

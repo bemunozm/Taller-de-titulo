@@ -8,6 +8,7 @@ import {
   PhoneXMarkIcon,
   SpeakerWaveIcon,
   UserIcon,
+  VideoCameraIcon,
   XCircleIcon,
 } from '@heroicons/react/24/outline'
 import { describeCallOutcome } from '@/helpers/visitorCallMessages'
@@ -223,6 +224,13 @@ export function VisitorCallScreen({ call, confirmingHangUp, onAskHangUp, onCance
           </p>
         </div>
       </div>
+
+      {talkingToResident && call.direct?.entranceCamerasVisible ? (
+        <p className="mt-4 flex items-center gap-2.5 rounded-2xl bg-surface px-4 py-3 text-sm font-medium text-fg ring-1 ring-hairline">
+          <VideoCameraIcon aria-hidden="true" className="size-5 shrink-0 text-fg-muted" />
+          <span>{VISITOR_DIRECT_CALL_TEXT.cameraNotice}</span>
+        </p>
+      ) : null}
 
       {call.phase === 'live' && call.closing && call.direct === null ? (
         <div role="status" className="mt-4 rounded-2xl bg-surface p-3 ring-1 ring-hairline">

@@ -11,6 +11,7 @@ import {
 import { VirtualAccessConfirmDialog, type VirtualAccessConfirmKind } from '@/components/virtual-access/VirtualAccessConfirmDialog'
 import { VirtualAccessPoster, POSTER_HEIGHT, POSTER_WIDTH } from '@/components/virtual-access/VirtualAccessPoster'
 import { VirtualAccessPrint } from '@/components/virtual-access/VirtualAccessPrint'
+import { EntranceCamerasSection } from '@/components/virtual-access/EntranceCamerasSection'
 import { ModuleHeader } from '@/components/settings/ModuleHeader'
 import { StatusChip } from '@/components/onboarding/StatusChip'
 import { Button } from '@/components/ui/Button'
@@ -72,7 +73,10 @@ export function VirtualAccessView() {
     <div>
       <ModuleHeader title={VIRTUAL_ACCESS_TITLE} subtitle="Un afiche con QR en la entrada para que tus visitas abran la puerta desde su celular." />
       {allowed ? (
-        <VirtualAccessPanel />
+        <>
+          <VirtualAccessPanel />
+          <EntranceCamerasSection />
+        </>
       ) : (
         <StateBox
           icon={LockClosedIcon}

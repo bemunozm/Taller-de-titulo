@@ -109,4 +109,6 @@ export const VISITOR_DIRECT_CALL_TEXT = {
   pendingTitle: 'Esperando la decisión del residente',
   decidedTitle: 'El residente ya decidió',
   decidedDetail: 'Un momento, estamos confirmando su respuesta.',
+  /** While the call lives and the kiosk has entrance cameras (`entranceCamerasVisible`). */
+  cameraNotice: 'El residente puede verte por la cámara de la entrada.',
 } as const

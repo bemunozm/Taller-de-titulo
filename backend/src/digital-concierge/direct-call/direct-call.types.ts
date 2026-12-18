@@ -73,6 +73,11 @@ export type DirectCallVisitorEvent =
       callId: string;
       connectTimeoutMs: number;
       maxDurationMs: number;
+      /**
+       * The kiosk has entrance cameras the resident may watch during the call:
+       * the visitor's screen shows a notice. Never ids or names of cameras.
+       */
+      entranceCamerasVisible: boolean;
     }
   | {
       type: 'direct_call';
@@ -80,6 +85,8 @@ export type DirectCallVisitorEvent =
       phase: 'connected';
       callId: string;
       maxDurationMs: number;
+      /** Same as in `ringing`. */
+      entranceCamerasVisible: boolean;
     }
   | {
       type: 'direct_call';
@@ -116,6 +123,24 @@ export interface DirectCallResidentEvent {
   pendingDecisionMs?: number;
 }
 
+/** A camera of the entrance the resident may watch during the call. */
+export interface DirectCallEntranceCamera {
+  id: string;
+  name: string;
+}
+
+/**
+ * What `authorizeEntranceCamera` grants: the camera (from the snapshot taken at
+ * the start of the call) and where to re-check that it is still an entrance
+ * camera of the visitor's kiosk (`EntranceCamerasService.isStillEntranceCamera`).
+ */
+export interface DirectCallEntranceCameraGrant {
+  camera: DirectCallEntranceCamera;
+  organizationId: string;
+  /** `Hub.hubId` of the visitor's kiosk (`null`: no kiosk, never any camera). */
+  hubId: string | null;
+}
+
 /** Response of `POST /concierge/session/:sessionId/direct-call`. */
 export interface DirectCallStartResponse {
   sessionId: string;
@@ -124,4 +149,11 @@ export interface DirectCallStartResponse {
   phase: 'ringing';
   connectTimeoutMs: number;
   maxDurationMs: number;
+  /**
+   * Cameras of the entrance of the visitor's kiosk, in the administrator's
+   * order (`Hub.entranceCameraIds`). Empty: no video. Only the resident who
+   * took the call can watch them, and only while it lives
+   * (`POST .../direct-call/entrance-camera/whep`).
+   */
+  entranceCameras: DirectCallEntranceCamera[];
 }

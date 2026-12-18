@@ -5,7 +5,9 @@ import {
   formatCallDuration,
   isDirectCallErrorCode,
   parseDirectCallResidentEvent,
+  MAX_ENTRANCE_CAMERAS,
   parseDirectCallStartResponse,
+  parseEntranceCameras,
 } from './directCall'
 import { describeResidentCallEnd, pendingDecisionNotice } from './directCallMessages'
 
@@ -23,13 +25,32 @@ describe('contrato de la llamada directa (espejo del backend)', () => {
   it('direct_call ringing / connected / ended', () => {
     expect(
       parseConciergeVoiceEvent({ type: 'direct_call', sessionId: 's', phase: 'ringing', callId: CALL_ID, connectTimeoutMs: 30_000, maxDurationMs: 180_000 }),
-    ).toEqual({ type: 'direct_call', sessionId: 's', phase: 'ringing', callId: CALL_ID, connectTimeoutMs: 30_000, maxDurationMs: 180_000 })
+    ).toEqual({
+      type: 'direct_call',
+      sessionId: 's',
+      phase: 'ringing',
+      callId: CALL_ID,
+      connectTimeoutMs: 30_000,
+      maxDurationMs: 180_000,
+      entranceCamerasVisible: false,
+    })
     expect(parseConciergeVoiceEvent({ type: 'direct_call', sessionId: 's', phase: 'connected', callId: CALL_ID, maxDurationMs: 180_000 })).toMatchObject({
       phase: 'connected',
     })
     expect(
       parseConciergeVoiceEvent({ type: 'direct_call', sessionId: 's', phase: 'ended', callId: CALL_ID, cause: 'max_duration', requestPending: true }),
     ).toMatchObject({ phase: 'ended', cause: 'max_duration', requestPending: true })
+  })
+
+  it('entranceCamerasVisible: solo true literal lo activa (ringing y connected); nunca viajan ids ni nombres', () => {
+    const base = { type: 'direct_call', sessionId: 's', callId: CALL_ID, maxDurationMs: 180_000 }
+    expect(parseConciergeVoiceEvent({ ...base, phase: 'ringing', connectTimeoutMs: 30_000, entranceCamerasVisible: true })).toMatchObject({
+      entranceCamerasVisible: true,
+    })
+    expect(parseConciergeVoiceEvent({ ...base, phase: 'connected', entranceCamerasVisible: true })).toMatchObject({ entranceCamerasVisible: true })
+    expect(parseConciergeVoiceEvent({ ...base, phase: 'connected', entranceCamerasVisible: 'true' })).toMatchObject({ entranceCamerasVisible: false })
+    const parsed = parseConciergeVoiceEvent({ ...base, phase: 'connected', entranceCamerasVisible: true, cameras: [{ id: 'cam-1', name: 'Acceso' }] })
+    expect(JSON.stringify(parsed)).not.toContain('Acceso')
   })
 
   it('descarta lo que no cumple: causa desconocida, sin requestPending, sin callId, fase rara', () => {
@@ -68,6 +89,33 @@ describe('contrato de la llamada directa (espejo del backend)', () => {
       maxDurationMs: 180_000,
     })
     expect(parseDirectCallStartResponse({ sessionId: 's' })).toBeNull()
+  })
+
+  it('cámaras de la entrada de "Hablar": en orden, sin repetidas ni basura, hasta 6; ausentes = sin video', () => {
+    const base = { sessionId: 's', callId: CALL_ID, side: 'resident', phase: 'ringing', connectTimeoutMs: 30_000, maxDurationMs: 180_000 }
+    expect(parseDirectCallStartResponse(base)?.entranceCameras).toEqual([])
+    expect(
+      parseDirectCallStartResponse({
+        ...base,
+        entranceCameras: [
+          { id: 'b', name: 'Exterior' },
+          { id: 'a', name: '  Acceso ' },
+          { id: 'b', name: 'Repetida' },
+          { id: 42, name: 'Mala' },
+          { id: 'c' },
+          'x',
+          { id: 'd', name: '' },
+        ],
+      })?.entranceCameras,
+    ).toEqual([
+      { id: 'b', name: 'Exterior' },
+      { id: 'a', name: 'Acceso' },
+      { id: 'd', name: 'Cámara' },
+    ])
+    expect(parseEntranceCameras(Array.from({ length: 9 }, (_, index) => ({ id: `c${index}`, name: `C${index}` })))).toHaveLength(
+      MAX_ENTRANCE_CAMERAS,
+    )
+    expect(parseEntranceCameras('nope')).toEqual([])
   })
 
   it('ended trae cuánto espera aún la solicitud (solo con requestPending y en rango)', () => {

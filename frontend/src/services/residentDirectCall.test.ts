@@ -15,6 +15,7 @@ const STARTED: DirectCallStartResponse = {
   phase: 'ringing',
   connectTimeoutMs: 30_000,
   maxDurationMs: 180_000,
+  entranceCameras: [],
 }
 
 function fakeMicrophone() {
@@ -217,6 +218,25 @@ describe('ResidentDirectCallStore', () => {
     await vi.advanceTimersByTimeAsync(180_000 + 10_000)
     expect(api.end).toHaveBeenCalledWith(SESSION)
     expect(store.getState()).toMatchObject({ phase: 'ended', cause: 'max_duration' })
+  })
+
+  it('guarda las cámaras de la entrada que trae "Hablar" (las ve solo mientras la llamada vive)', async () => {
+    const cameras = [
+      { id: 'cam-acceso', name: 'Acceso' },
+      { id: 'cam-exterior', name: 'Exterior' },
+    ]
+    const { store } = setup({
+      api: {
+        start: vi.fn(async () => ({ ...STARTED, entranceCameras: cameras })),
+        signal: vi.fn(async () => 'v=0 answer'),
+        end: vi.fn(async () => true),
+      },
+    })
+    expect(store.getState().entranceCameras).toEqual([])
+    await store.start(SESSION)
+    expect(store.getState()).toMatchObject({ phase: 'ringing', entranceCameras: cameras })
+    store.reset()
+    expect(store.getState().entranceCameras).toEqual([])
   })
 
   it('solo una llamada a la vez', async () => {

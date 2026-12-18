@@ -12,6 +12,7 @@ import { KioskQrController } from '../../digital-concierge/kiosk-qr.controller';
 import { LiveVoiceController } from '../../digital-concierge/live-voice.controller';
 import { DirectCallController } from '../../digital-concierge/direct-call/direct-call.controller';
 import { VirtualAccessController } from '../../digital-concierge/virtual-access/virtual-access.controller';
+import { EntranceCamerasController } from '../../digital-concierge/entrance-cameras/entrance-cameras.controller';
 import { VisitorSessionController } from '../../digital-concierge/virtual-access/visitor-session.controller';
 import { MediamtxAuthController } from '../../mediamtx/auth/mediamtx-auth.controller';
 import { StreamsController } from '../../streams/streams.controller';
@@ -468,6 +469,12 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'concierge-direct-call',
     ],
     [
+      'POST /concierge/session/:sessionId/direct-call/entrance-camera/whep',
+      DirectCallController,
+      'watchEntranceCamera',
+      'concierge-direct-call',
+    ],
+    [
       'POST /concierge/visitor/sessions',
       VisitorSessionController,
       'open',
@@ -495,6 +502,18 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
       'POST /concierge/virtual-access/disable',
       VirtualAccessController,
       'disable',
+      'concierge-virtual-access-manage',
+    ],
+    [
+      'GET /concierge/entrance-cameras',
+      EntranceCamerasController,
+      'overview',
+      'concierge-virtual-access-manage',
+    ],
+    [
+      'PUT /concierge/entrance-cameras/:kioskId',
+      EntranceCamerasController,
+      'update',
       'concierge-virtual-access-manage',
     ],
   ];
@@ -527,9 +546,10 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
     DirectCallController,
     VisitorSessionController,
     VirtualAccessController,
+    EntranceCamerasController,
   ];
 
-  it('exactamente estas 79 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
+  it('exactamente estas 82 rutas tienen @RateLimit (ninguna sin declarar en la tabla)', () => {
     const limited = CONTROLLERS.flatMap((controller) =>
       Object.getOwnPropertyNames(controller.prototype)
         .filter((method) => method !== 'constructor')
@@ -548,7 +568,7 @@ describe('Rate limit (Fase 4 · P4.B, D9)', () => {
         ([, controller, method]) => `${controller.name}.${method}`,
       ).sort(),
     );
-    expect(limited).toHaveLength(79);
+    expect(limited).toHaveLength(82);
   });
 
   it.each(ROUTES)(

@@ -3,6 +3,7 @@ import { ConciergeAPI } from '@/api/ConciergeAPI'
 import {
   DIRECT_CALL_ERROR_CODES,
   type DirectCallEndCause,
+  type DirectCallEntranceCamera,
   type DirectCallResidentEvent,
   type DirectCallSignalingKind,
   type DirectCallStartResponse,
@@ -50,6 +51,8 @@ export interface ResidentCallState {
   pendingDecisionMs: number | null
   problem: ResidentCallProblem | null
   playbackBlocked: boolean
+  /** Cameras of the visitor's entrance the resident can watch while the call lives (empty: no video). */
+  entranceCameras: DirectCallEntranceCamera[]
 }
 
 export const IDLE_RESIDENT_CALL: ResidentCallState = {
@@ -63,6 +66,7 @@ export const IDLE_RESIDENT_CALL: ResidentCallState = {
   pendingDecisionMs: null,
   problem: null,
   playbackBlocked: false,
+  entranceCameras: [],
 }
 
 export interface ResidentDirectCallApi {
@@ -223,7 +227,12 @@ export class ResidentDirectCallStore {
       void this.deps.api.end(sessionId).catch(() => undefined)
       return
     }
-    this.set({ phase: 'ringing', callId: started.callId, maxDurationMs: started.maxDurationMs })
+    this.set({
+      phase: 'ringing',
+      callId: started.callId,
+      maxDurationMs: started.maxDurationMs,
+      entranceCameras: started.entranceCameras,
+    })
     this.armSafety(started.connectTimeoutMs + RESIDENT_DIRECT_CALL_EVENT_MARGIN_MS, attempt)
     await this.connect(sessionId, started, attempt)
   }
