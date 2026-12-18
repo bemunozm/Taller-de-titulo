@@ -34,6 +34,7 @@ const STARTED: DirectCallStartResponse = {
   phase: 'ringing',
   connectTimeoutMs: 30_000,
   maxDurationMs: 180_000,
+  entranceCameras: [],
 }
 
 function mockRequestDetail(overrides: Record<string, unknown> = {}) {

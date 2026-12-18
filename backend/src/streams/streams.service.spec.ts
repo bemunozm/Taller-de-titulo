@@ -2,6 +2,7 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { HttpService } from '@nestjs/axios';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import {
+  BadGatewayException,
   ForbiddenException,
   InternalServerErrorException,
   Logger,
@@ -123,7 +124,11 @@ describe('StreamsService — usa el CamerasService real (P5.B)', () => {
   it('cámara pedida por id: negocia con el mountPath de ESA cámara', async () => {
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A),
-    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: null,
+    });
 
     expect(post).toHaveBeenCalledWith(
       expect.stringMatching(/\/porton-a\/whep$/),
@@ -258,7 +263,11 @@ describe('StreamsService — recuperación tras reiniciar MediaMTX', () => {
 
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A),
-    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: null,
+    });
 
     expect(camerasService.reregisterInMediamtx).toHaveBeenCalledWith(CAM_A);
     expect(mediamtxService.waitForPathReady).toHaveBeenCalledWith('porton-a');
@@ -448,23 +457,114 @@ describe('StreamsService — calidad sub (vista previa)', () => {
   it('quality ausente -> main', async () => {
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A),
-    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: null,
+    });
     expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a\/whep$/);
   });
 
   it("'main' explícito -> main aunque la cámara tenga compañero", async () => {
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'main'),
-    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: null,
+    });
     expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a\/whep$/);
   });
 
   it("'sub' con compañero -> negocia con <mount>__sub y responde quality sub", async () => {
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
-    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'sub' });
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'sub',
+      resource: null,
+    });
     expect(post).toHaveBeenCalledTimes(1);
     expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a__sub\/whep$/);
+  });
+
+  it('devuelve el Location de la sesión servida (solo si es /<path>/whep/<uuid>)', async () => {
+    post.mockReturnValueOnce(
+      of({
+        status: 201,
+        data: 'v=0 answer',
+        headers: {
+          location: '/porton-a__sub/whep/11111111-2222-4333-8444-555555555555',
+        },
+      }),
+    );
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'sub',
+      resource: '/porton-a__sub/whep/11111111-2222-4333-8444-555555555555',
+    });
+    post.mockReturnValueOnce(
+      of({
+        status: 201,
+        data: 'v=0 answer',
+        headers: { location: 'http://otro/x' },
+      }),
+    );
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).resolves.toMatchObject({ resource: null });
+  });
+
+  it('requireSessionResource: sin Location válido -> 502 sin SDP, warn sin el Location', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn');
+    const leaked = '/otro-path/whep/11111111-2222-4333-8444-555555555555';
+    for (const headers of [
+      undefined,
+      { location: leaked },
+      { location: 'http://otro/x' },
+    ]) {
+      post.mockReturnValueOnce(
+        of({ status: 201, data: 'v=0 answer', headers }),
+      );
+      await expect(
+        service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub', {
+          requireSessionResource: true,
+        }),
+      ).rejects.toBeInstanceOf(BadGatewayException);
+    }
+    const warned = warn.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(warned).toMatch(/no devolvió una sesión WHEP válida/);
+    expect(warned).not.toContain('11111111-2222');
+    expect(warned).not.toContain('http://otro');
+  });
+
+  it('requireSessionResource: con Location válido responde igual (también cayendo a main sin sub-stream)', async () => {
+    camerasService.getWhepPaths.mockResolvedValue({
+      cameraId: CAM_A,
+      mountPath: 'porton-a',
+      subMountPath: null,
+    });
+    const location = '/porton-a/whep/11111111-2222-4333-8444-555555555555';
+    post.mockReturnValueOnce(
+      of({ status: 201, data: 'v=0 answer', headers: { location } }),
+    );
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub', {
+        requireSessionResource: true,
+      }),
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: location,
+    });
+  });
+
+  it('sin requireSessionResource (mosaico) un Location ausente no es error', async () => {
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).resolves.toMatchObject({ resource: null });
   });
 
   it("'sub' sin compañero -> principal y quality main, sin error", async () => {
@@ -475,7 +575,11 @@ describe('StreamsService — calidad sub (vista previa)', () => {
 
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
-    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: null,
+    });
     expect(post).toHaveBeenCalledTimes(1);
     expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a\/whep$/);
   });
@@ -488,7 +592,11 @@ describe('StreamsService — calidad sub (vista previa)', () => {
 
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
-    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: null,
+    });
     expect(camerasService.reregisterInMediamtx).not.toHaveBeenCalled();
     expect(mediamtxService.waitForPathReady).not.toHaveBeenCalled();
     expect(post).toHaveBeenCalledTimes(2);
@@ -514,7 +622,11 @@ describe('StreamsService — calidad sub (vista previa)', () => {
 
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
-    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: null,
+    });
     expect(post).toHaveBeenCalledTimes(3);
     expect(camerasService.reregisterInMediamtx).toHaveBeenCalledTimes(1);
     expect(mediamtxService.waitForPathReady).toHaveBeenCalledTimes(1);
@@ -528,7 +640,11 @@ describe('StreamsService — calidad sub (vista previa)', () => {
 
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
-    ).resolves.toEqual({ answer: 'v=0 answer', quality: 'main' });
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: null,
+    });
     expect(post).toHaveBeenCalledTimes(2);
     expect(urlOf(post.mock.calls[0])).toMatch(/\/porton-a__sub\/whep$/);
     expect(urlOf(post.mock.calls[1])).toMatch(/\/porton-a\/whep$/);

@@ -1,4 +1,11 @@
-import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, UpdateDateColumn, Index } from 'typeorm';
+import {
+  Entity,
+  PrimaryGeneratedColumn,
+  Column,
+  CreateDateColumn,
+  UpdateDateColumn,
+  Index,
+} from 'typeorm';
 
 /**
  * Tipo de dispositivo que provisiona/autentica este `Hub` (tarea "kiosko web
@@ -82,6 +89,19 @@ export class Hub {
 
   @Column({ type: 'jsonb', nullable: true })
   config: any; // {relayPins: [17,27,22,23], audioDevice: "plughw:1,0"}
+
+  /**
+   * Kiosks only (`web-kiosk`, `virtual-kiosk`): ordered ids of the cameras of
+   * the entrance this kiosk serves. During a direct call the resident who
+   * answered may watch ONLY these, and only while the call lives
+   * (docs/modulos/kiosco-voz-gpt-live.md §17, "Cámaras de la entrada"). The
+   * condominium administrator chooses them (`EntranceCamerasService`). No FK
+   * (Postgres arrays cannot have one): reads keep only the active cameras of
+   * the same condominium, so a camera removed later simply disappears. Empty =
+   * no video in the call.
+   */
+  @Column({ type: 'uuid', array: true, default: () => "'{}'" })
+  entranceCameraIds: string[];
 
   @Column({ type: 'timestamptz', nullable: true })
   lastSeen: Date | null;

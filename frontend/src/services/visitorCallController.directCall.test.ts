@@ -154,6 +154,24 @@ describe('VisitorCallController: llamada directa con el residente', () => {
     expect(state.closing).toBe(false)
   })
 
+  it('entranceCamerasVisible del backend llega al estado (aviso a la visita) y no se apaga a mitad de llamada', async () => {
+    vi.useFakeTimers()
+    const context = setup()
+    await context.controller.start('A-303', null, context.directAudio)
+    context.socket.emit(VOICE_EVENT, { ...ringing, entranceCamerasVisible: true })
+    expect(context.controller.getState().direct).toMatchObject({ phase: 'ringing', entranceCamerasVisible: true })
+    context.socket.emit(VOICE_EVENT, { ...connected, entranceCamerasVisible: false })
+    expect(context.controller.getState().direct).toMatchObject({ phase: 'connected', entranceCamerasVisible: true })
+  })
+
+  it('sin cámaras en el kiosco: entranceCamerasVisible false', async () => {
+    vi.useFakeTimers()
+    const context = setup()
+    await context.controller.start('A-303', null, context.directAudio)
+    context.socket.emit(VOICE_EVENT, ringing)
+    expect(context.controller.getState().direct).toMatchObject({ entranceCamerasVisible: false })
+  })
+
   it('Colgar durante la llamada directa cuelga SOLO esa conversación: la solicitud queda esperando', async () => {
     const context = setup()
     await startInDirectCall(context)

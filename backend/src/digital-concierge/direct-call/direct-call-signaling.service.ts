@@ -15,7 +15,11 @@ import {
   type DirectCallMediamtxAction,
   mintDirectCallCredential,
 } from '../../mediamtx/direct-call-credentials';
-import { readMediamtxAuthSecret } from '../../mediamtx/mediamtx-credentials';
+import {
+  mediamtxBasicAuthorization,
+  readMediamtxAuthSecret,
+} from '../../mediamtx/mediamtx-credentials';
+import { isCameraWhepResource } from '../../mediamtx/camera-whep-resource';
 import { describeMediamtxErrorBody } from '../../mediamtx/mediamtx-redaction.util';
 import { DIRECT_CALL_ERROR_CODES, directCallConflict } from './direct-call.dto';
 import type {
@@ -177,6 +181,37 @@ export class DirectCallSignalingService {
       if (status !== 404) {
         this.logger.debug(
           `No se pudo cerrar una sesión de la llamada directa en MediaMTX (status=${status ?? 'n/a'})`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Closes the WHEP session of an entrance camera watched during a direct call
+   * (`DELETE` of its resource, authenticated as the backend like the camera
+   * forward). Best-effort and never throws: the video must not outlive the
+   * call even if the resident's browser keeps its peer open.
+   */
+  async closeCameraResource(
+    resource: string,
+    timeoutMs: number = FORWARD_TIMEOUT_MS,
+  ): Promise<void> {
+    if (!this.secret || !isCameraWhepResource(resource)) {
+      return;
+    }
+    try {
+      await lastValueFrom(
+        this.http
+          .delete(`${this.mediamtxUrl}${resource}`, {
+            headers: { Authorization: mediamtxBasicAuthorization(this.secret) },
+          })
+          .pipe(timeout(timeoutMs)),
+      );
+    } catch (error: unknown) {
+      const status = isAxiosError(error) ? error.response?.status : undefined;
+      if (status !== 404) {
+        this.logger.debug(
+          `No se pudo cerrar una cámara de la entrada en MediaMTX (status=${status ?? 'n/a'})`,
         );
       }
     }

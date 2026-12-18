@@ -39,6 +39,11 @@ import { DirectCallController } from './direct-call/direct-call.controller';
 import { DirectCallService } from './direct-call/direct-call.service';
 import { DirectCallSignalingService } from './direct-call/direct-call-signaling.service';
 import { DirectCallStateModule } from './direct-call/direct-call-state.module';
+import { EntranceCamerasController } from './entrance-cameras/entrance-cameras.controller';
+import { EntranceCamerasService } from './entrance-cameras/entrance-cameras.service';
+import { Hub } from '../hub/entities/hub.entity';
+import { Camera } from '../cameras/entities/camera.entity';
+import { StreamsModule } from '../streams/streams.module';
 
 /**
  * `forwardRef(() => AgentModule)` (Fase 1, Bloque A2b —
@@ -54,7 +59,8 @@ import { DirectCallStateModule } from './direct-call/direct-call-state.module';
  */
 @Module({
   imports: [
-    TypeOrmModule.forFeature([ConciergeSession]),
+    // Hub + Camera: entrance cameras of a kiosk (direct call video).
+    TypeOrmModule.forFeature([ConciergeSession, Hub, Camera]),
     UsersModule,
     FamiliesModule,
     VisitsModule,
@@ -66,6 +72,7 @@ import { DirectCallStateModule } from './direct-call/direct-call-state.module';
     VirtualAccessModule, // Kiosco virtual: VisitorSessionGuard, límites, socket `/visitor` y router de eventos
     HttpModule, // Direct call: WHIP/WHEP forward to MediaMTX
     DirectCallStateModule, // Direct call: in-memory registry (also read by MediaMTX auth)
+    StreamsModule, // Direct call: entrance cameras over the same WHEP forward as the camera wall
     forwardRef(() => AgentModule),
   ],
   // Fase 4 · P4: `/respond` (solo humano, AuthGuard) y `/device` (solo
@@ -77,9 +84,11 @@ import { DirectCallStateModule } from './direct-call/direct-call-state.module';
     KioskQrController, // canje de QR: kiosko (HubAuthGuard) o visitante (VisitorSessionGuard)
     LiveVoiceController, // voz Live del kiosko (SDP + sideband)
     DirectCallController, // llamada directa visitante-residente (MediaMTX)
+    EntranceCamerasController, // cámaras de la entrada de cada kiosco (administrador)
   ],
   providers: [
     DigitalConciergeService,
+    EntranceCamerasService,
     RealtimeVoiceTokenService,
     KioskQrService,
     KioskTypedCodeLimiter,

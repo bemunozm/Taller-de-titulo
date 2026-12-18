@@ -202,7 +202,10 @@ export interface RateLimitPolicy {
  *    del visitante cuenta por `visitorId` + sesión, no por IP, para que un
  *    CGNAT no mezcle llamadas). La lectura del otro lado se reintenta cada
  *    1,5 s mientras no publica (hasta 30 s): 60 por minuto cubre esos
- *    reintentos y frena un lazo abusivo.
+ *    reintentos y frena un lazo abusivo. La cámara de la entrada durante la
+ *    llamada (`direct-call/entrance-camera/whep`, solo el residente) usa la
+ *    misma política con su propio contador (ruta + usuario): cambiar de
+ *    cámara y los 3 reintentos del visor caben holgados.
  *  - `feedback-send`: "Enviar comentarios" (`POST /feedback`, por usuario). Cada
  *    comentario sale por correo al equipo de la plataforma: 5 por hora por
  *    usuario. El mecanismo cuenta por ruta Y por quién llama (un solo contador),

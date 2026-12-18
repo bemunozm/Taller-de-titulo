@@ -37,6 +37,11 @@ export interface VisitorDirectCallState {
   mediaProblem: boolean
   /** The browser blocked playback: a tap is needed. */
   playbackBlocked: boolean
+  /**
+   * The kiosk has entrance cameras the resident may watch (`entranceCamerasVisible` of the backend): while the call
+   * lives the screen tells the visitor. Never which cameras.
+   */
+  entranceCamerasVisible: boolean
 }
 
 export interface VisitorDirectCallApi {
@@ -82,6 +87,7 @@ export class VisitorDirectCall {
       requestPending: true,
       mediaProblem: false,
       playbackBlocked: false,
+      entranceCamerasVisible: ringing.entranceCamerasVisible,
     }
   }
 
@@ -109,7 +115,14 @@ export class VisitorDirectCall {
     if (this.disposed || event.callId !== this.state.callId) return
     if (event.phase === 'connected') {
       if (this.state.phase !== 'ringing') return
-      this.set({ phase: 'connected', connectedAt: this.now(), maxDurationMs: event.maxDurationMs, mediaProblem: false })
+      this.set({
+        phase: 'connected',
+        connectedAt: this.now(),
+        maxDurationMs: event.maxDurationMs,
+        mediaProblem: false,
+        // Never hide a notice already shown during the same call.
+        entranceCamerasVisible: this.state.entranceCamerasVisible || event.entranceCamerasVisible,
+      })
       this.armSafety(event.maxDurationMs + VISITOR_DIRECT_CALL_EVENT_MARGIN_MS, 'max_duration')
       return
     }
