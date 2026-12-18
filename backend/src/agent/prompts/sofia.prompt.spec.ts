@@ -771,3 +771,78 @@ describe('llamada directa con el residente (solo si el visitante la pide)', () =
     );
   });
 });
+
+describe('bloqueo de idioma de la voz Live (español de Chile)', () => {
+  const voice = buildSofiaVoiceInstructions('15', 'a1b2c3d4');
+  const start = buildSofiaStartInstruction();
+  const delegate = buildSofiaDelegateInstructions('15');
+
+  it('voz: habla siempre en español de Chile y no cambia por nombres, palabras sueltas ni ruido', () => {
+    expect(voice).toContain('# Idioma\n');
+    expect(voice).toContain(
+      '- Habla SIEMPRE en español de Chile, durante toda la llamada',
+    );
+    expect(voice).toContain('Nunca cambies de idioma por tu cuenta.');
+    expect(voice).toContain(
+      'Los nombres, apellidos, palabras sueltas o frases cortas en otro idioma, el acento del visitante y las muletillas no son motivo para cambiar',
+    );
+    expect(voice).toContain(
+      'El ruido, la música, las toses y las conversaciones ajenas no son el visitante hablando otro idioma',
+    );
+  });
+
+  it('voz: solo cambia a inglés si el visitante lo pide explícitamente, ningún otro idioma', () => {
+    expect(voice).toContain(
+      'Solo si el visitante te pide explícitamente que le hables en inglés, puedes continuar en inglés. No uses ningún otro idioma.',
+    );
+    expect(voice).toContain(
+      'Si no estás segura de lo que pidió, sigue en español.',
+    );
+  });
+
+  it('voz: ante audio poco claro no adivina y pide en español que repita', () => {
+    expect(voice).toContain(
+      'No adivines lo que dijo a partir de audio poco claro: si no se entendió bien, pídele amablemente, en español, que lo repita.',
+    );
+  });
+
+  it('voz: el tono queda aparte del idioma y sin indicaciones de acento', () => {
+    expect(voice).toContain(
+      '# Tono\n- Natural y cálida, como conversando con un vecino.',
+    );
+    expect(voice).not.toMatch(/acento chileno|entonación de Santiago/i);
+  });
+
+  it('voz: las secciones de política quedan en español salvo el formato de delegación', () => {
+    expect(voice).not.toContain('Stop speaking when the visitor interrupts');
+    expect(voice).not.toContain('Do not guess the result while waiting');
+    expect(voice).toContain(
+      '# Interruption policy\nDeja de hablar cuando el visitante te interrumpa y escucha lo que dice.',
+    );
+  });
+
+  it('voz: el formato de delegación de gpt-live-1 sigue intacto', () => {
+    expect(voice).toContain('# Delegation policy\nBackend tools:');
+    expect(voice).toContain('Generate <|SpawnThinking|> when:');
+    expect(voice).toContain('Do not generate <|SpawnThinking|> when:');
+    expect(voice).toContain(
+      'Generate <|SpawnThinking|> before giving an answer that depends on backend work.',
+    );
+  });
+
+  it('arranque: fija el español de Chile para toda la llamada', () => {
+    expect(start).toContain(
+      'Toda la llamada es en español de Chile: no cambies de idioma por ruido, nombres ni palabras sueltas en otro idioma.',
+    );
+  });
+
+  it('delegado: escribe siempre en español lo que la voz va a decir', () => {
+    expect(delegate).toContain(
+      'IDIOMA: todo lo que escribes la voz lo dice en voz alta, así que escríbelo SIEMPRE en español de Chile.',
+    );
+    expect(delegate).toContain(
+      'Nunca escribas en otro idioma ni traduzcas tus respuestas',
+    );
+    expect(delegate).toContain('tú igual escribes en español');
+  });
+});
