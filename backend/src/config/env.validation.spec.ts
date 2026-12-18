@@ -1792,7 +1792,7 @@ describe('OPENAI_LIVE_* (voz Live del kiosko)', () => {
   it('sin variables, los defaults son los de la brief', () => {
     expect(parseOpenAiLiveConfig({})).toEqual({
       model: 'gpt-live-1',
-      voice: 'marin',
+      voice: 'calandria',
       delegateModel: 'gpt-6-luna',
       maxCallSeconds: 360,
       hangupDelayMs: 6000,
