@@ -170,3 +170,25 @@ describe('plateRotationDeg', () => {
     expect(Object.keys(recommendedPlateFormValues())).not.toContain('plateRotationDeg')
   })
 })
+
+describe('countsTraffic (cuenta los vehículos del acceso) en el formulario LPR', () => {
+  it('ausente se carga apagado y no viaja en el payload', () => {
+    expect(toLprFormValues(null).countsTraffic).toBe(false)
+    expect(toLprFormValues({ action: 'register', countsTraffic: false }).countsTraffic).toBe(false)
+    expect(submit({ action: 'register', countsTraffic: false })).toEqual({ action: 'register' })
+  })
+
+  it('encendido se carga y se reenvía con la configuración del portón, y pasa el esquema estricto', () => {
+    const saved: LprSettings = { action: 'register', direction: 'both', countsTraffic: true, directionLine: LINE }
+    expect(toLprFormValues(saved).countsTraffic).toBe(true)
+    const payload = submit(saved)
+    expect(payload).toEqual(saved)
+    expect(lprSettingsRequestSchema.safeParse(payload).success).toBe(true)
+  })
+
+  it('el esquema de escritura solo acepta un booleano estricto (contracts/lpr-settings.cases.json)', () => {
+    expect(lprSettingsRequestSchema.safeParse({ countsTraffic: true }).success).toBe(true)
+    expect(lprSettingsRequestSchema.safeParse({ countsTraffic: false }).success).toBe(true)
+    for (const bad of ['true', 1, null]) expect(lprSettingsRequestSchema.safeParse({ countsTraffic: bad }).success).toBe(false)
+  })
+})

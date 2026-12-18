@@ -11,6 +11,9 @@ import { ANOMALY_STATUSES } from '@/types/anomaly'
 
 export type TraceTab = 'vehicles' | 'alerts' | 'people'
 
+/** Valor de `?result=` en vehículos para ver solo los que cruzaron sin que se leyera su patente. */
+export const NO_PLATE_RESULT = 'no-plate'
+
 export const TRACE_TABS: ReadonlyArray<TraceTab> = ['vehicles', 'alerts', 'people']
 
 export const TRACE_PARAMS = {
@@ -58,7 +61,7 @@ const DATE_VALUE = /^\d{4}-\d{2}-\d{2}$/
 
 /** Valores válidos del filtro "resultado" de cada pestaña. */
 export function isValidResult(tab: TraceTab, value: string): boolean {
-  if (tab === 'vehicles') return isAccessDecision(value)
+  if (tab === 'vehicles') return isAccessDecision(value) || value === NO_PLATE_RESULT
   if (tab === 'alerts') return (ANOMALY_STATUSES as ReadonlyArray<string>).includes(value)
   return value === 'entry' || value === 'exit'
 }

@@ -1,6 +1,7 @@
 import { AxiosError, type AxiosResponse } from 'axios'
 import type { AccessAttempt, AnomalyEvent, AnomalyListItem } from '@/api/DetectionsAPI'
 import type { PedestrianPassage } from '@/types/pedestrianPassage'
+import type { VehicleCrossingItem } from '@/types/vehicleCrossing'
 import { imageBlob } from './imageBlob'
 
 /** Error como el que lanza axios para un estado HTTP (lo que `toApiError` espera). */
@@ -123,6 +124,25 @@ export function makePassage(overrides: Partial<PedestrianPassage> = {}): Pedestr
     hasSnapshot: true,
     hasFace: false,
     faceQuality: null,
+    ...overrides,
+  }
+}
+
+/** Un vehículo que cruzó sin que se leyera su patente. */
+export function makeCrossing(overrides: Partial<VehicleCrossingItem> = {}): VehicleCrossingItem {
+  return {
+    id: 'c5a1e2d4-0000-4000-8000-000000000001',
+    cameraId: 'cam-1',
+    cameraName: 'Portón HD',
+    direction: 'entry',
+    crossedAt: new Date(2026, 11, 5, 18, 10, 30).toISOString(),
+    firstSeenAt: new Date(2026, 11, 5, 18, 10, 27).toISOString(),
+    wokeAt: null,
+    readBy: 'none',
+    counted: true,
+    passageId: null,
+    hasSnapshot: true,
+    hasFrame: true,
     ...overrides,
   }
 }

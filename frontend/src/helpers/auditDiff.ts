@@ -119,6 +119,8 @@ const DICTIONARIES: Readonly<Record<string, Dictionary>> = {
     'lprSettings.sampleFps': { label: 'Lecturas por segundo', kind: 'number' },
     'lprSettings.confirmReads': { label: 'Lecturas para confirmar', kind: 'number' },
     'lprSettings.plateRotationDeg': { label: 'Giro de la patente (grados)', kind: 'number' },
+    'lprSettings.emitOn': { label: 'Cuándo registra la patente', kind: 'enum', values: { read: 'Al leerla', lineCrossing: 'Solo al cruzar la línea' } },
+    'lprSettings.countsTraffic': { label: 'Cuenta los vehículos del acceso', kind: 'bool', on: 'Sí', off: 'No' },
     'lprSettings.zoneCount': { label: 'Zonas del lector', kind: 'number' },
     'lprSettings.hasDirectionLine': { label: 'Línea de dirección', kind: 'bool', on: 'Dibujada', off: 'Sin línea' },
     'lprSettings.directionLineExitSide': { label: 'Lado de salida de la línea', kind: 'enum', values: { left: 'Izquierda', right: 'Derecha' } },

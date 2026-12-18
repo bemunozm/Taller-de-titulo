@@ -397,6 +397,8 @@ const lprSettingsShape = {
     action: z.enum(LPR_ACTIONS).optional(),
     direction: z.enum(LPR_DIRECTIONS).optional(),
     emitOn: z.enum(LPR_EMIT_ON).optional(),
+    // Cámara que cuenta los vehículos del acceso (regla de métricas del backend; ausente = false)
+    countsTraffic: z.boolean().optional(),
     zone: zonePolygonsSchema.optional(),
     directionLine: directionLineReadSchema.optional(),
     detectorImgsz: z

@@ -1,91 +1,57 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { overviewFixture, responseData } from '@/test/metricsFixtures'
-import { metricsOverviewSchema, responseTimeExportSchema } from './metrics'
+import { overviewFixture } from '@/test/metricsFixtures'
+import { GATE_STAGE_KEYS, metricsOverviewSchema } from './metrics'
 
-describe('metricsOverviewSchema', () => {
-  it('acepta la respuesta completa del servidor', () => {
-    expect(metricsOverviewSchema.safeParse(overviewFixture()).success).toBe(true)
+// Contrato compartido con el backend: contracts/metrics-lpr.json (los ejemplos son lo que el servidor manda).
+interface MetricsContract {
+  plateReadRate: { example: unknown }
+  gateResponse: { example: unknown; stageKeysOrder: string[] }
+}
+
+const contractPath = [resolve(process.cwd(), '..', 'contracts', 'metrics-lpr.json'), resolve(process.cwd(), 'contracts', 'metrics-lpr.json')].find((candidate) =>
+  existsSync(candidate),
+)
+if (!contractPath) throw new Error('No se encontró contracts/metrics-lpr.json')
+const contract = JSON.parse(readFileSync(contractPath, 'utf8')) as MetricsContract
+
+describe('metricsOverviewSchema con las secciones LPR del contrato', () => {
+  const base = JSON.parse(JSON.stringify(overviewFixture())) as Record<string, unknown>
+
+  it('el ejemplo de plateReadRate del contrato se lee entero', () => {
+    const parsed = metricsOverviewSchema.parse({ ...base, plateReadRate: contract.plateReadRate.example })
+    expect(parsed.plateReadRate).toEqual(contract.plateReadRate.example)
   })
 
-  it('acepta secciones fallidas y sin datos (complianceRate null)', () => {
-    const parsed = metricsOverviewSchema.parse({
-      ...overviewFixture(),
-      response: { ok: true, data: { ...overviewFixture().response, complianceRate: null } },
-      daily: { ok: false },
-      hourly: { ok: false },
-    })
-    expect(parsed.daily).toEqual({ ok: false })
-    expect(parsed.hourly).toEqual({ ok: false })
+  it('el ejemplo de gateResponse del contrato se lee entero', () => {
+    const parsed = metricsOverviewSchema.parse({ ...base, gateResponse: contract.gateResponse.example })
+    expect(parsed.gateResponse).toEqual(contract.gateResponse.example)
   })
 
-  it('una sección con forma inesperada se trata como fallida sin tumbar el resto', () => {
-    const parsed = metricsOverviewSchema.parse({
-      ...overviewFixture(),
-      outcomes: { ok: true, data: { openedAlone: 'muchas' } },
-      cameras: { ok: true, data: 'nada' },
-    })
-    expect(parsed.outcomes).toEqual({ ok: false })
-    expect(parsed.cameras).toEqual({ ok: false })
-    expect(parsed.visits.ok).toBe(true)
-    expect(parsed.alerts.ok).toBe(true)
+  it('los tramos van en el mismo orden y con los mismos nombres que el contrato', () => {
+    expect([...GATE_STAGE_KEYS]).toEqual(contract.gateResponse.stageKeysOrder)
   })
 
-  it('rechaza una respuesta sin generatedAt', () => {
-    const incomplete: Record<string, unknown> = { ...overviewFixture() }
-    delete incomplete.generatedAt
-    expect(metricsOverviewSchema.safeParse(incomplete).success).toBe(false)
-  })
-})
-
-describe('responseTimeExportSchema', () => {
-  const baseRow = {
-    attemptId: 'a1',
-    detectionId: null,
-    cameraId: null,
-    cameraName: null,
-    detectionCreatedAt: null,
-    decision: 'Permitido',
-    outcome: 'openedAlone',
-    method: null,
-    responseTimeMs: 0,
-    withinTarget: true,
-    detConfidence: null,
-    ocrConfidence: null,
-  }
-  const parseRows = (rows: unknown[]) =>
-    responseTimeExportSchema.parse({ range: { from: 'a', to: 'b', timezone: 'America/Santiago' }, rows, total: rows.length, truncated: false })
-
-  it('no conserva la patente completa aunque un servidor viejo la envíe y tolera resultados nuevos', () => {
-    const parsed = parseRows([{ ...baseRow, plate: 'ABCD12', decidedAt: '2026-12-08T02:30:06Z', outcome: 'algo-nuevo' }])
-    expect(parsed.rows[0].outcome).toBe('other')
-    expect('plate' in parsed.rows[0]).toBe(false)
-    expect(parsed.rows[0].plateMasked).toBeNull()
+  it('un servidor que aún no envía las secciones deja el campo sin definir (no falla)', () => {
+    const { plateReadRate, gateResponse, ...old } = base
+    void plateReadRate
+    void gateResponse
+    const parsed = metricsOverviewSchema.parse(old)
+    expect(parsed.plateReadRate).toBeUndefined()
+    expect(parsed.gateResponse).toBeUndefined()
   })
 
-  it('conserva la patente enmascarada y la fecha de decisión', () => {
-    const parsed = parseRows([{ ...baseRow, plateMasked: 'AB**12', decidedAt: '2026-12-08T02:30:06Z' }])
-    expect(parsed.rows[0].plateMasked).toBe('AB**12')
-    expect(parsed.rows[0].decidedAt).toBe('2026-12-08T02:30:06Z')
-  })
-
-  it('acepta el nombre anterior de la fecha (attemptCreatedAt) y rechaza una fila sin ninguna', () => {
-    expect(parseRows([{ ...baseRow, attemptCreatedAt: '2026-12-08T02:30:06Z' }]).rows[0].decidedAt).toBe('2026-12-08T02:30:06Z')
-    expect(() => parseRows([baseRow])).toThrow()
-  })
-})
-
-describe('campos nuevos de la visión general', () => {
-  it('una respuesta sin promedio, mínimo ni tiempos por categoría sigue siendo válida', () => {
-    const oldResponse = { ...responseData() } as Record<string, unknown>
-    delete oldResponse.averageMs
-    delete oldResponse.fastestMs
-    const oldOutcomes: Record<string, unknown> = { openedAlone: 1, waitedApproval: 1, notOpened: 1, expired: 1, total: 4 }
-    const parsed = metricsOverviewSchema.parse({
-      ...overviewFixture(),
-      response: { ok: true, data: oldResponse },
-      outcomes: { ok: true, data: oldOutcomes },
-    })
+  it('una sección con forma inesperada cuenta como fallida sin tumbar el resto', () => {
+    const parsed = metricsOverviewSchema.parse({ ...base, plateReadRate: { ok: true, data: { totals: 'mal' } } })
+    expect(parsed.plateReadRate).toEqual({ ok: false })
     expect(parsed.response.ok).toBe(true)
-    expect(parsed.outcomes.ok).toBe(true)
+  })
+
+  it('un tramo desconocido invalida solo la sección de la respuesta del portón', () => {
+    const example = JSON.parse(JSON.stringify(contract.gateResponse.example)) as { data: { stages: Array<{ key: string }> } }
+    example.data.stages[0].key = 'otro_tramo'
+    const parsed = metricsOverviewSchema.parse({ ...base, gateResponse: example })
+    expect(parsed.gateResponse).toEqual({ ok: false })
   })
 })

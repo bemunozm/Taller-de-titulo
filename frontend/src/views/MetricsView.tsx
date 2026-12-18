@@ -7,6 +7,7 @@ import DashboardAPI from '@/api/DashboardAPI'
 import { AlertsSection } from '@/components/metrics/AlertsSection'
 import { CamerasSection } from '@/components/metrics/CamerasSection'
 import { DailyMovementSection } from '@/components/metrics/DailyMovementSection'
+import { GateResponseSection } from '@/components/metrics/GateResponseSection'
 import { HourlyHeatmapSection } from '@/components/metrics/HourlyHeatmapSection'
 import {
   CustomRangePanel,
@@ -15,6 +16,7 @@ import {
 } from '@/components/metrics/MetricsRangeControl'
 import { MetricsSkeleton } from '@/components/metrics/MetricsSkeleton'
 import { OutcomesSection } from '@/components/metrics/OutcomesSection'
+import { PlateReadSection } from '@/components/metrics/PlateReadSection'
 import { ResponseHero } from '@/components/metrics/ResponseHero'
 import { VisitsSection } from '@/components/metrics/VisitsSection'
 import { ModuleHeader } from '@/components/settings/ModuleHeader'
@@ -23,7 +25,14 @@ import { SECONDARY_BUTTON } from '@/components/visits/visitButtonStyles'
 import { useMetricsOverview } from '@/hooks/useMetricsOverview'
 import { formatChileClock } from '@/helpers/chileTime'
 import { saveBlobAsFile } from '@/helpers/download'
-import { buildResponseTimeCsv, responseTimeCsvFilename } from '@/helpers/metricsCsv'
+import {
+  buildGateResponseCsv,
+  buildPlateReadCsv,
+  buildResponseTimeCsv,
+  gateResponseCsvFilename,
+  plateReadCsvFilename,
+  responseTimeCsvFilename,
+} from '@/helpers/metricsCsv'
 import { describeMetricsPeriod, formatCount } from '@/helpers/metricsFormat'
 import { alertsLink } from '@/helpers/metricsLinks'
 import {
@@ -44,6 +53,7 @@ export function MetricsView() {
   const [customOpen, setCustomOpen] = useState(input.preset === 'custom')
   const [draft, setDraft] = useState<CustomRangeDraft>({ from: input.from, to: input.to })
   const [exporting, setExporting] = useState(false)
+  const [exportingSection, setExportingSection] = useState<'plateRead' | 'gate' | null>(null)
 
   const query = useMetricsOverview(input)
   const overview = query.data
@@ -77,22 +87,25 @@ export function MetricsView() {
     applyRange({ preset: 'custom', from: draft.from, to: draft.to })
   }
 
-  const handleExport = async () => {
-    if (exporting) return
+  // Cada exportación pide sus filas, arma el CSV y lo descarga; el aviso de tope es el mismo en las tres.
+  const runExport = async <Row,>(
+    kind: 'response' | 'plateRead' | 'gate',
+    fetchRows: (from: string, to: string) => Promise<{ rows: Row[]; total: number; truncated: boolean }>,
+    toFile: (rows: Row[], fromKey: string, toKey: string) => { csv: string; filename: string },
+  ) => {
+    if (exporting || exportingSection !== null) return
     const fresh = resolveMetricsRange(input)
     if (!fresh.ok) return
-    setExporting(true)
+    if (kind === 'response') setExporting(true)
+    else setExportingSection(kind)
     try {
-      const result = await DashboardAPI.getResponseTimeExport(fresh.from, fresh.to)
+      const result = await fetchRows(fresh.from, fresh.to)
       if (result.rows.length === 0) {
         toast.error('No hay registros para exportar en este período.')
         return
       }
-      const csv = buildResponseTimeCsv(result.rows)
-      saveBlobAsFile(
-        new Blob([csv], { type: 'text/csv;charset=utf-8' }),
-        responseTimeCsvFilename(fresh.fromKey, fresh.toKey),
-      )
+      const file = toFile(result.rows, fresh.fromKey, fresh.toKey)
+      saveBlobAsFile(new Blob([file.csv], { type: 'text/csv;charset=utf-8' }), file.filename)
       if (result.truncated) {
         toast.info(
           `Se exportaron los primeros ${formatCount(result.rows.length)} de ${formatCount(result.total)}. Acota el período para el resto.`,
@@ -104,8 +117,25 @@ export function MetricsView() {
       toast.error('No pudimos exportar. Inténtalo de nuevo.')
     } finally {
       setExporting(false)
+      setExportingSection(null)
     }
   }
+
+  const handleExport = () =>
+    runExport('response', DashboardAPI.getResponseTimeExport, (rows, fromKey, toKey) => ({
+      csv: buildResponseTimeCsv(rows),
+      filename: responseTimeCsvFilename(fromKey, toKey),
+    }))
+  const handleExportPlateRead = () =>
+    runExport('plateRead', DashboardAPI.getPlateReadRateExport, (rows, fromKey, toKey) => ({
+      csv: buildPlateReadCsv(rows),
+      filename: plateReadCsvFilename(fromKey, toKey),
+    }))
+  const handleExportGate = () =>
+    runExport('gate', DashboardAPI.getGateResponseExport, (rows, fromKey, toKey) => ({
+      csv: buildGateResponseCsv(rows),
+      filename: gateResponseCsvFilename(fromKey, toKey),
+    }))
 
   const retry = () => {
     void query.refetch()
@@ -203,6 +233,25 @@ export function MetricsView() {
           updating && 'opacity-60',
         )}
       >
+        {overview.plateReadRate ? (
+          <PlateReadSection
+            section={overview.plateReadRate}
+            periodLabel={periodLabel}
+            exporting={exportingSection === 'plateRead'}
+            onExport={handleExportPlateRead}
+            onRetry={retry}
+          />
+        ) : null}
+        {overview.gateResponse ? (
+          <GateResponseSection
+            section={overview.gateResponse}
+            periodLabel={periodLabel}
+            exporting={exportingSection === 'gate'}
+            onExport={handleExportGate}
+            onRetry={retry}
+          />
+        ) : null}
+
         <ResponseHero section={overview.response} onRetry={retry} />
 
         {/* En celular las secciones van apiladas en este orden; en PC se reparten en dos columnas. */}

@@ -148,12 +148,13 @@ interface FilterControlsProps {
   onChange: (filters: TraceFilterValues) => void
   now: Date
   variant: 'pill' | 'field'
+  withNoPlate: boolean
 }
 
-function FilterControls({ tab, filters, cameras, onChange, now, variant }: FilterControlsProps) {
+function FilterControls({ tab, filters, cameras, onChange, now, variant, withNoPlate }: FilterControlsProps) {
   const rangeOptions = RANGE_PRESETS.map((preset) => ({ value: preset, label: RANGE_LABELS[preset] }))
   const cameraOptions = [{ value: '', label: 'Todas las cámaras' }, ...cameras.map((camera) => ({ value: camera.id, label: camera.name }))]
-  const resultOptions = getResultOptions(tab)
+  const resultOptions = getResultOptions(tab, withNoPlate)
 
   const changeRange = (preset: RangePreset) =>
     onChange({
@@ -203,14 +204,16 @@ interface TraceFiltersProps {
   onChange: (filters: TraceFilterValues) => void
   onClear: () => void
   now: Date
+  /** Ofrece "Sin patente leída" en vehículos (quien ve toda la trazabilidad). */
+  withNoPlate?: boolean
 }
 
 /** Filtros en una línea (PC). El filtro activo se pinta celeste y se quita con su X. */
-export function TraceFilters({ tab, filters, cameras, onChange, onClear, now }: TraceFiltersProps) {
+export function TraceFilters({ tab, filters, cameras, onChange, onClear, now, withNoPlate = false }: TraceFiltersProps) {
   return (
     <div role="group" aria-label="Filtros" className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2.5">
-        <FilterControls tab={tab} filters={filters} cameras={cameras} onChange={onChange} now={now} variant="pill" />
+        <FilterControls tab={tab} filters={filters} cameras={cameras} onChange={onChange} now={now} variant="pill" withNoPlate={withNoPlate} />
         {hasActiveFilters(filters) ? (
           <button type="button" className={TEXT_BUTTON} onClick={onClear}>
             Limpiar filtros
@@ -228,12 +231,12 @@ interface TraceFilterSheetProps extends TraceFiltersProps {
 }
 
 /** Filtros del celular: una hoja inferior con los mismos controles a ancho completo. */
-export function TraceFilterSheet({ open, onClose, tab, filters, cameras, onChange, onClear, now }: TraceFilterSheetProps) {
+export function TraceFilterSheet({ open, onClose, tab, filters, cameras, onChange, onClear, now, withNoPlate = false }: TraceFilterSheetProps) {
   return (
     <BottomSheet open={open} onClose={onClose} size="md">
       <BottomSheetHeader title="Filtros" showClose={false} />
       <BottomSheetBody className="flex flex-col gap-4">
-        <FilterControls tab={tab} filters={filters} cameras={cameras} onChange={onChange} now={now} variant="field" />
+        <FilterControls tab={tab} filters={filters} cameras={cameras} onChange={onChange} now={now} variant="field" withNoPlate={withNoPlate} />
         {filters.range.preset === 'custom' ? <DateInputs filters={filters} onChange={onChange} now={now} /> : null}
       </BottomSheetBody>
       <BottomSheetFooter className="flex gap-2.5">

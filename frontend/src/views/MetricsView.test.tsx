@@ -7,7 +7,12 @@ import { renderWithProviders } from '@/test/renderWithProviders'
 import type { ResponseTimeExport } from '@/types/metrics'
 import { MetricsView } from './MetricsView'
 
-const api = vi.hoisted(() => ({ getMetricsOverview: vi.fn(), getResponseTimeExport: vi.fn() }))
+const api = vi.hoisted(() => ({
+  getMetricsOverview: vi.fn(),
+  getResponseTimeExport: vi.fn(),
+  getPlateReadRateExport: vi.fn(),
+  getGateResponseExport: vi.fn(),
+}))
 vi.mock('@/api/DashboardAPI', () => ({ default: api }))
 
 const toastMock = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }))
@@ -85,7 +90,7 @@ describe('MetricsView: carga y período', () => {
     vi.useFakeTimers({ toFake: ['Date'], now: NOW })
     renderView()
 
-    expect(await screen.findByRole('heading', { name: '¿El portón responde a tiempo?' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '¿El sistema decide a tiempo?' })).toBeInTheDocument()
     expect(api.getMetricsOverview).toHaveBeenCalledTimes(1)
     expect(api.getMetricsOverview).toHaveBeenCalledWith('2026-11-08T03:00:00.000Z', '2026-12-08T02:30:00.000Z')
     expect(screen.getByRole('heading', { level: 1, name: 'Métricas' })).toBeInTheDocument()
@@ -109,7 +114,7 @@ describe('MetricsView: carga y período', () => {
     vi.useFakeTimers({ toFake: ['Date'], now: NOW })
     const user = userEvent.setup()
     renderView()
-    await screen.findByRole('heading', { name: '¿El portón responde a tiempo?' })
+    await screen.findByRole('heading', { name: '¿El sistema decide a tiempo?' })
 
     api.getMetricsOverview.mockReturnValue(new Promise(() => undefined))
     await user.click(screen.getByRole('button', { name: 'Hoy' }))
@@ -125,7 +130,7 @@ describe('MetricsView: carga y período', () => {
   it('volver al período por defecto deja la URL limpia', async () => {
     const user = userEvent.setup()
     renderView('/metrics?range=7d')
-    await screen.findByRole('heading', { name: '¿El portón responde a tiempo?' })
+    await screen.findByRole('heading', { name: '¿El sistema decide a tiempo?' })
     expect(screen.getByRole('button', { name: '7 días' })).toHaveAttribute('aria-pressed', 'true')
     await user.click(screen.getByRole('button', { name: '30 días' }))
     expect(screen.getByTestId('search')).toBeEmptyDOMElement()
@@ -142,7 +147,7 @@ describe('MetricsView: período "Otro"', () => {
     vi.useFakeTimers({ toFake: ['Date'], now: NOW })
     const user = userEvent.setup()
     renderView()
-    await screen.findByRole('heading', { name: '¿El portón responde a tiempo?' })
+    await screen.findByRole('heading', { name: '¿El sistema decide a tiempo?' })
 
     await user.click(screen.getByRole('button', { name: 'Otro' }))
     const form = screen.getByRole('form', { name: 'Elegir fechas' })
@@ -172,7 +177,7 @@ describe('MetricsView: período "Otro"', () => {
     vi.useFakeTimers({ toFake: ['Date'], now: NOW })
     const user = userEvent.setup()
     renderView()
-    await screen.findByRole('heading', { name: '¿El portón responde a tiempo?' })
+    await screen.findByRole('heading', { name: '¿El sistema decide a tiempo?' })
 
     await user.click(screen.getByRole('button', { name: 'Otro' }))
     const form = screen.getByRole('form', { name: 'Elegir fechas' })
@@ -238,7 +243,7 @@ describe('MetricsView: estados', () => {
     expect(screen.queryByText(/Network Error/)).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Reintentar' }))
-    expect(await screen.findByRole('heading', { name: '¿El portón responde a tiempo?' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '¿El sistema decide a tiempo?' })).toBeInTheDocument()
   })
 })
 
@@ -273,7 +278,7 @@ describe('MetricsView: exportar', () => {
   async function loadAndExport() {
     const user = userEvent.setup()
     renderView()
-    await screen.findByRole('heading', { name: '¿El portón responde a tiempo?' })
+    await screen.findByRole('heading', { name: '¿El sistema decide a tiempo?' })
     await user.click(screen.getByRole('button', { name: 'Exportar' }))
   }
 
@@ -321,3 +326,91 @@ describe('MetricsView: exportar', () => {
   })
 })
 
+
+describe('MetricsView: métricas LPR de la tesis', () => {
+  it('muestra "Lectura de patentes" y "Respuesta del portón" además de "Decisión del sistema"', async () => {
+    renderView()
+
+    expect(await screen.findByRole('heading', { name: 'Lectura de patentes' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Respuesta del portón' })).toBeInTheDocument()
+    const hero = screen.getByRole('heading', { name: '¿El sistema decide a tiempo?' }).closest('section') as HTMLElement
+    expect(hero).toHaveTextContent('Decisión del sistema')
+    expect(hero).toHaveTextContent('desde que la patente queda confirmada hasta que el sistema decide')
+  })
+
+  it('un servidor que aún no envía las secciones nuevas no rompe la página', async () => {
+    const { plateReadRate, gateResponse, ...old } = overviewFixture()
+    void plateReadRate
+    void gateResponse
+    api.getMetricsOverview.mockResolvedValue(old)
+    renderView()
+
+    expect(await screen.findByRole('heading', { name: '¿El sistema decide a tiempo?' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Lectura de patentes' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Respuesta del portón' })).not.toBeInTheDocument()
+  })
+
+  it('si una sección nueva falla, la otra y el resto siguen y ofrece reintentar', async () => {
+    api.getMetricsOverview.mockResolvedValue(overviewFixture({ plateReadRate: { ok: false } }))
+    renderView()
+
+    await screen.findByRole('heading', { name: 'Respuesta del portón' })
+    expect(screen.getByRole('heading', { name: 'Lectura de patentes' })).toBeInTheDocument()
+    expect(screen.getAllByText('No pudimos cargar esta parte.')).toHaveLength(1)
+    expect(screen.getByRole('heading', { name: 'Movimiento por día' })).toBeInTheDocument()
+  })
+
+  it('exporta la lectura de patentes con su CSV (sin patente) y su nombre de archivo', async () => {
+    api.getPlateReadRateExport.mockResolvedValue({
+      range: { from: 'a', to: 'b', timezone: 'America/Santiago' },
+      rows: [
+        {
+          crossingId: 'x1',
+          crossedAt: '2026-12-08T15:30:05Z',
+          cameraId: 'c1',
+          cameraName: 'Portón 1',
+          direction: 'entry',
+          readBy: 'none',
+          readingCameraId: null,
+          readingCameraName: null,
+          daytime: true,
+        },
+      ],
+      total: 1,
+      truncated: false,
+    })
+    const user = userEvent.setup()
+    renderView()
+
+    await user.click(await screen.findByRole('button', { name: 'Exportar lectura de patentes' }))
+
+    await waitFor(() => expect(download.saveBlobAsFile).toHaveBeenCalledTimes(1))
+    const [blob, filename] = download.saveBlobAsFile.mock.calls[0] as [Blob, string]
+    expect(filename).toMatch(/^lectura_patentes_\d{4}-\d{2}-\d{2}_a_\d{4}-\d{2}-\d{2}\.csv$/)
+    expect(await blob.text()).toContain('x1,2026-12-08 12:30:05,Portón 1,Entrada,Sin patente leída,,Diurno')
+    expect(api.getResponseTimeExport).not.toHaveBeenCalled()
+    expect(toastMock.success).toHaveBeenCalledWith('Registros exportados')
+  })
+
+  it('exporta la respuesta del portón; sin filas avisa y no descarga', async () => {
+    api.getGateResponseExport.mockResolvedValue({ range: { from: 'a', to: 'b', timezone: 'America/Santiago' }, rows: [], total: 0, truncated: false })
+    const user = userEvent.setup()
+    renderView()
+
+    await user.click(await screen.findByRole('button', { name: 'Exportar respuesta del portón' }))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('No hay registros para exportar en este período.'))
+    expect(download.saveBlobAsFile).not.toHaveBeenCalled()
+  })
+
+  it('si la exportación falla lo dice sin descargar nada', async () => {
+    api.getGateResponseExport.mockRejectedValue(new Error('boom'))
+    const user = userEvent.setup()
+    renderView()
+
+    await user.click(await screen.findByRole('button', { name: 'Exportar respuesta del portón' }))
+
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('No pudimos exportar. Inténtalo de nuevo.'))
+    expect(download.saveBlobAsFile).not.toHaveBeenCalled()
+  })
+})

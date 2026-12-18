@@ -12,8 +12,11 @@ import {
   type AccessAttempt,
   type AnomalyListItem,
 } from '@/api/DetectionsAPI'
+import { listAllVehicleCrossings, listVehicleCrossings } from '@/api/VehicleCrossingsAPI'
 import { getPedestrianPassageStats, listPedestrianPassages } from '@/api/PedestrianPassagesAPI'
 import { AlertDetail } from '@/components/traceability/AlertDetail'
+import { CrossingDetail } from '@/components/traceability/CrossingDetail'
+import { DetailLoading } from '@/components/traceability/DetailStates'
 import { LiveIndicator } from '@/components/traceability/LiveIndicator'
 import { PersonDetail } from '@/components/traceability/PersonDetail'
 import { ModuleBreadcrumb } from '@/components/settings/ModuleBreadcrumb'
@@ -27,7 +30,7 @@ import {
   TraceNoResults,
   TraceRangeError,
 } from '@/components/traceability/TracePageStates'
-import { AlertRow, PersonRow, VehicleRow } from '@/components/traceability/TraceRows'
+import { AlertRow, CrossingRow, PersonRow, VehicleRow } from '@/components/traceability/TraceRows'
 import { TraceSearch } from '@/components/traceability/TraceSearch'
 import { TraceTotals, type TraceTotal } from '@/components/traceability/TraceTotals'
 import { VehicleDetail } from '@/components/traceability/VehicleDetail'
@@ -36,10 +39,12 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { ANOMALY_AI_POLL_MAX_UPDATES, ANOMALY_AI_POLL_MS } from '@/helpers/anomaly'
 import { saveBlobAsFile, toLocalIsoDate } from '@/helpers/download'
 import { buildVehicleCsv } from '@/helpers/traceCsv'
+import { crossingIdFromRowId, vehicleRowId, vehicleRowTime } from '@/helpers/traceVehicleRows'
 import { DEFAULT_RANGE_PRESET, resolveRange, todayInputValue } from '@/helpers/traceRange'
 import {
   filterChanges,
   hasActiveFilters,
+  NO_PLATE_RESULT,
   parseTab,
   readFilters,
   readInitialQuery,
@@ -52,6 +57,8 @@ import { useIsDesktop } from '@/hooks/useMediaQuery'
 import { useNow } from '@/hooks/useNow'
 import { usePermissions } from '@/hooks/usePermissions'
 import { TRACE_REFRESH_MS, useTraceFeed } from '@/hooks/useTraceFeed'
+import { useVehicleTraceFeed } from '@/hooks/useVehicleTraceFeed'
+import type { VehicleCrossingItem } from '@/types/vehicleCrossing'
 import type { PedestrianPassageListItem } from '@/types/pedestrianPassage'
 
 const TRACE_PATH = '/traceability'
@@ -65,6 +72,8 @@ const attemptTime = (attempt: AccessAttempt) => attempt.createdAt
 const alertTime = (alert: AnomalyListItem) => alert.timestamp
 const personTime = (passage: PedestrianPassageListItem) => passage.crossedAt
 const attemptId = (attempt: AccessAttempt) => attempt.id
+const crossingTime = (crossing: VehicleCrossingItem) => crossing.crossedAt
+const crossingId = (crossing: VehicleCrossingItem) => crossing.id
 const alertId = (alert: AnomalyListItem) => alert.id
 const personId = (passage: PedestrianPassageListItem) => passage.id
 
@@ -111,7 +120,12 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
   const tab = parseTab(params.get(TRACE_PARAMS.tab)) ?? routeTab ?? 'vehicles'
   const itemId = params.get(TRACE_PARAMS.item) ?? routeId ?? null
   const openedFromList = (location.state as OpenedFromList | null)?.traceOpened === true
-  const filters = useMemo(() => readFilters(params, tab), [params, tab])
+  // Quien solo ve las patentes de su familia no ve vehículos sin patente: ni se consultan ni se ofrece el filtro.
+  const canSeeUnread = isSuperAdmin || hasPermission('condominium.view-all')
+  const filters = useMemo(() => {
+    const read = readFilters(params, tab)
+    return !canSeeUnread && read.result === NO_PLATE_RESULT ? { ...read, result: '' } : read
+  }, [params, tab, canSeeUnread])
 
   // `?q=` (p. ej. la patente desde Vehículos) es solo la búsqueda de partida: se toma una vez.
   const [search, setSearch] = useState(() => readInitialQuery(params))
@@ -198,11 +212,16 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
   )
 
   // --- Listas (solo la de la pestaña abierta consulta) ---
-  const vehicles = useTraceFeed<AccessAttempt>({
+  // Vehículos = intentos con patente + vehículos que cruzaron sin patente leída (si se ve toda la trazabilidad).
+  const onlyNoPlate = filters.result === NO_PLATE_RESULT
+  const attemptsEnabled = tab === 'vehicles' && range !== null && !onlyNoPlate
+  const crossingsEnabled =
+    tab === 'vehicles' && range !== null && canSeeUnread && (filters.result === '' || onlyNoPlate) && query === ''
+  const attempts = useTraceFeed<AccessAttempt>({
     queryKey: ['detections', 'attempts', rangeKey, filters.camera, filters.result, query],
     fetchPage: (offset, limit) =>
       listAccessAttempts({
-        decision: filters.result,
+        decision: onlyNoPlate ? '' : filters.result,
         cameraId: filters.camera,
         from: range?.from,
         to: range?.to,
@@ -212,9 +231,19 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
       }),
     getId: attemptId,
     getTime: attemptTime,
-    enabled: tab === 'vehicles' && range !== null,
+    enabled: attemptsEnabled,
     probeInterval: TRACE_REFRESH_MS,
   })
+  const crossings = useTraceFeed<VehicleCrossingItem>({
+    queryKey: ['detections', 'vehicle-crossings', rangeKey, filters.camera],
+    fetchPage: (offset, limit) =>
+      listVehicleCrossings({ readBy: 'none', counted: true, cameraId: filters.camera, from: range?.from, to: range?.to, limit, offset }),
+    getId: crossingId,
+    getTime: crossingTime,
+    enabled: crossingsEnabled,
+    probeInterval: TRACE_REFRESH_MS,
+  })
+  const vehicles = useVehicleTraceFeed({ attempts, crossings, attemptsEnabled, crossingsEnabled })
   const alerts = useTraceFeed<AnomalyListItem>({
     queryKey: ['anomalies', 'list', rangeKey, filters.camera, filters.result, query],
     fetchPage: (offset, limit) =>
@@ -259,7 +288,7 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
   const vehicleStats = useQuery({
     queryKey: ['detections', 'stats', rangeKey],
     queryFn: () => getAttemptStats({ from: range?.from, to: range?.to }),
-    enabled: tab === 'vehicles' && range !== null,
+    enabled: attemptsEnabled,
     refetchInterval: TRACE_REFRESH_MS,
     retry: false,
   })
@@ -286,6 +315,7 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
           { value: vehicleStats.data?.total ?? null, label: `pasos${when}` },
           { value: vehicleStats.data?.denied ?? null, label: 'denegados', tone: 'danger' },
           { value: vehicleStats.data?.pending ?? null, label: 'por aprobar', tone: 'warning' },
+          ...(crossingsEnabled ? [{ value: crossings.isLoading ? null : crossings.total, label: 'sin patente leída', tone: 'warning' } as const] : []),
         ]
       : tab === 'alerts'
         ? [
@@ -302,15 +332,27 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
     if (exporting || !range) return
     setExporting(true)
     try {
-      const result = await listAllAttempts({ decision: filters.result, cameraId: filters.camera, from: range.from, to: range.to, search: query })
-      if (result.items.length === 0) {
+      const [result, unread] = await Promise.all([
+        attemptsEnabled
+          ? listAllAttempts({ decision: filters.result, cameraId: filters.camera, from: range.from, to: range.to, search: query })
+          : Promise.resolve({ items: [] as AccessAttempt[], total: 0, truncated: false }),
+        crossingsEnabled
+          ? listAllVehicleCrossings({ readBy: 'none', counted: true, cameraId: filters.camera, from: range.from, to: range.to })
+          : Promise.resolve({ items: [] as VehicleCrossingItem[], total: 0, truncated: false }),
+      ])
+      if (result.items.length === 0 && unread.items.length === 0) {
         toast.error('No hay registros para exportar con estos filtros.')
         return
       }
-      const csv = buildVehicleCsv(result.items, new Date())
+      const csv = buildVehicleCsv(result.items, new Date(), unread.items)
       saveBlobAsFile(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `vehiculos_${toLocalIsoDate(new Date())}.csv`)
-      if (result.truncated) toast.info(`Se exportaron los primeros ${result.items.length} de ${result.total}. Acota el rango para el resto.`)
-      else toast.success('Registros exportados')
+      if (result.truncated || unread.truncated) {
+        toast.info(
+          `Se exportaron los primeros ${result.items.length + unread.items.length} de ${result.total + unread.total}. Acota el rango para el resto.`,
+        )
+      } else {
+        toast.success('Registros exportados')
+      }
     } catch {
       toast.error('No se pudieron exportar los registros. Inténtalo de nuevo.')
     } finally {
@@ -357,11 +399,15 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
       <TraceList
         {...listProps}
         rows={vehicles.rows}
-        getId={attemptId}
-        getTime={attemptTime}
-        renderRow={(attempt) => (
-          <VehicleRow attempt={attempt} now={now} href={hrefFor(attempt.id)} selected={attempt.id === itemId} {...rowLink} />
-        )}
+        getId={vehicleRowId}
+        getTime={vehicleRowTime}
+        renderRow={(row) =>
+          row.kind === 'attempt' ? (
+            <VehicleRow attempt={row.attempt} now={now} href={hrefFor(row.id)} selected={row.id === itemId} {...rowLink} />
+          ) : (
+            <CrossingRow crossing={row.crossing} rowId={row.id} href={hrefFor(row.id)} selected={row.id === itemId} {...rowLink} />
+          )
+        }
       />
     )
   } else if (tab === 'alerts') {
@@ -389,9 +435,18 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
   // --- Detalle ---
   let detail: ReactNode = null
   if (itemId) {
+    const openCrossingId = tab === 'vehicles' ? crossingIdFromRowId(itemId) : null
     detail =
       tab === 'vehicles' ? (
-        <VehicleDetail key={itemId} id={itemId} initial={vehicles.rows.find((row) => row.id === itemId)} onClose={closeDetail} />
+        openCrossingId !== null ? (
+          crossings.isLoading ? (
+            <DetailLoading label="Detalle de un vehículo sin patente leída" onClose={closeDetail} />
+          ) : (
+            <CrossingDetail key={itemId} crossing={crossings.rows.find((row) => row.id === openCrossingId) ?? null} onClose={closeDetail} />
+          )
+        ) : (
+          <VehicleDetail key={itemId} id={itemId} initial={attempts.rows.find((row) => row.id === itemId)} onClose={closeDetail} />
+        )
       ) : tab === 'alerts' ? (
         <AlertDetail
           key={itemId}
@@ -463,7 +518,15 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
             onChange={changeTab}
           />
           {isDesktop ? (
-            <TraceFilters tab={tab} filters={filters} cameras={cameraOptions} onChange={changeFilters} onClear={clearFilters} now={now} />
+            <TraceFilters
+              tab={tab}
+              filters={filters}
+              cameras={cameraOptions}
+              onChange={changeFilters}
+              onClear={clearFilters}
+              now={now}
+              withNoPlate={canSeeUnread}
+            />
           ) : null}
         </div>
         <TraceTotals totals={totals} />
@@ -494,6 +557,7 @@ export function TraceabilityView({ routeTab }: TraceabilityViewProps) {
           onChange={changeFilters}
           onClear={clearFilters}
           now={now}
+          withNoPlate={canSeeUnread}
         />
       ) : null}
     </div>
