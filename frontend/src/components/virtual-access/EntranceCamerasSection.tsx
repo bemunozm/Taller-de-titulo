@@ -50,6 +50,9 @@ export function EntranceCamerasSection() {
         Cuando un residente habla con una visita, puede ver estas cámaras en vivo mientras dura la llamada, aunque no tenga permiso de
         cámaras. Solo quien contesta, solo mientras dura y sin grabar.
       </p>
+      <p className="text-sm font-medium text-warning">
+        Cualquier residente que conteste una llamada de ese kiosco podrá ver estas cámaras: elige solo las que muestran la entrada.
+      </p>
 
       {overview.isPending ? (
         <div role="status" aria-busy="true" className="h-24 animate-pulse rounded-xl bg-surface-2 motion-reduce:animate-none">

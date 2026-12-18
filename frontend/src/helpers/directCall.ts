@@ -69,8 +69,13 @@ export type DirectCallVisitorEvent =
       callId: string
       connectTimeoutMs: number
       maxDurationMs: number
+      /**
+       * The kiosk has entrance cameras the resident may watch during the call: the visitor's screen shows a notice.
+       * Never camera ids or names. Absent or invalid: `false`.
+       */
+      entranceCamerasVisible: boolean
     }
-  | { type: 'direct_call'; sessionId: string; phase: 'connected'; callId: string; maxDurationMs: number }
+  | { type: 'direct_call'; sessionId: string; phase: 'connected'; callId: string; maxDurationMs: number; entranceCamerasVisible: boolean }
   | {
       type: 'direct_call'
       sessionId: string
@@ -181,6 +186,7 @@ export function parseDirectCallVisitorEvent(event: Record<string, unknown>, sess
         callId,
         connectTimeoutMs: readDuration(event.connectTimeoutMs, MAX_CONNECT_TIMEOUT_MS, DIRECT_CALL_CONNECT_TIMEOUT_MS),
         maxDurationMs: readDuration(event.maxDurationMs, MAX_DURATION_CAP_MS, DIRECT_CALL_MAX_DURATION_MS),
+        entranceCamerasVisible: event.entranceCamerasVisible === true,
       }
     case 'connected':
       return {
@@ -189,6 +195,7 @@ export function parseDirectCallVisitorEvent(event: Record<string, unknown>, sess
         phase: 'connected',
         callId,
         maxDurationMs: readDuration(event.maxDurationMs, MAX_DURATION_CAP_MS, DIRECT_CALL_MAX_DURATION_MS),
+        entranceCamerasVisible: event.entranceCamerasVisible === true,
       }
     case 'ended': {
       if (!isDirectCallEndCause(event.cause) || typeof event.requestPending !== 'boolean') return null

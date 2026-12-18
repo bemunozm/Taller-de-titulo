@@ -29,9 +29,11 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function renderViewer(cameras = CAMERAS) {
-  return render(<EntranceCameraViewer sessionId={SESSION} callId={CALL} cameras={cameras} tone="pass" />)
+function renderViewer(cameras = CAMERAS, connected = true) {
+  return render(<EntranceCameraViewer sessionId={SESSION} callId={CALL} cameras={cameras} tone="pass" connected={connected} />)
 }
+
+const peerNotReady = () => new ApiError('aún no', 409, null, null, false, 'peer_not_ready')
 
 describe('EntranceCameraViewer', () => {
   it('arranca en la primera cámara, en sub-stream, por la ruta de la llamada', async () => {
@@ -41,8 +43,10 @@ describe('EntranceCameraViewer', () => {
     expect(watchMock).toHaveBeenCalledTimes(1)
     expect(watchMock).toHaveBeenCalledWith(
       SESSION,
-      expect.objectContaining({ callId: CALL, cameraId: 'cam-acceso', quality: 'sub', offer: 'offer-sdp' }),
+      expect.objectContaining({ callId: CALL, cameraId: 'cam-acceso', offer: 'offer-sdp' }),
     )
+    // The client never asks for a quality: the route always serves the sub-stream.
+    expect(watchMock.mock.calls[0]?.[1]).not.toHaveProperty('quality')
     expect(screen.getByRole('button', { name: 'Acceso' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Exterior' })).toHaveAttribute('aria-pressed', 'false')
     expect(FakePeerConnection.last.remoteAnswer).toBe('v=0 answer')
@@ -96,6 +100,42 @@ describe('EntranceCameraViewer', () => {
 
     expect(watchMock).toHaveBeenCalledTimes(1)
     expect(screen.getByText('No tienes acceso a esta cámara')).toBeInTheDocument()
+  })
+
+  it('sin la llamada conectada no pide video: muestra una línea neutra, sin error', async () => {
+    renderViewer(CAMERAS, false)
+    await act(() => vi.advanceTimersByTimeAsync(10_000))
+    expect(watchMock).not.toHaveBeenCalled()
+    expect(FakePeerConnection.instances).toHaveLength(0)
+    expect(screen.getByText('El video se abre al conectar la llamada.')).toBeInTheDocument()
+  })
+
+  it('409 peer_not_ready: reintenta en silencio cada 1,5 s y abre el video, sin mostrar error', async () => {
+    watchMock.mockRejectedValueOnce(peerNotReady()).mockRejectedValueOnce(peerNotReady())
+    renderViewer()
+    await flush()
+    expect(watchMock).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText(/No tienes acceso|no está disponible|No se pudo/i)).not.toBeInTheDocument()
+
+    await act(() => vi.advanceTimersByTimeAsync(1_500))
+    expect(watchMock).toHaveBeenCalledTimes(2)
+    await act(() => vi.advanceTimersByTimeAsync(1_500))
+    expect(watchMock).toHaveBeenCalledTimes(3)
+    expect(FakePeerConnection.last.remoteAnswer).toBe('v=0 answer')
+  })
+
+  it('los reintentos de peer_not_ready se cortan al cambiar de cámara (sin peticiones huérfanas)', async () => {
+    watchMock.mockRejectedValue(peerNotReady())
+    renderViewer()
+    await flush()
+    expect(watchMock).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Exterior' }))
+    await flush()
+    const calls = watchMock.mock.calls.length
+    await act(() => vi.advanceTimersByTimeAsync(1_500))
+    // Only the new camera keeps retrying.
+    const later = watchMock.mock.calls.slice(calls).map((call) => (call[1] as { cameraId: string }).cameraId)
+    expect(later.every((cameraId) => cameraId === 'cam-exterior')).toBe(true)
   })
 
   it('con una sola cámara no muestra selector, pero sí se puede ocultar', async () => {

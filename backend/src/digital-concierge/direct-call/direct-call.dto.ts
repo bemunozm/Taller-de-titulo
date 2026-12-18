@@ -1,6 +1,6 @@
 import { ConflictException } from '@nestjs/common';
 import { ApiProperty } from '@nestjs/swagger';
-import { IsIn, IsOptional, IsString, IsUUID, Validate } from 'class-validator';
+import { IsString, IsUUID, Validate } from 'class-validator';
 import {
   STREAM_QUALITIES,
   type StreamQuality,
@@ -102,16 +102,8 @@ export class DirectCallCameraOfferDto {
   @Validate(EntranceCameraSdpOfferConstraint)
   offer: string;
 
-  @ApiProperty({
-    description:
-      "Calidad pedida. Por defecto 'sub' (sub-stream liviano, pensado para 4G); si la cámara no lo tiene se sirve 'main'.",
-    enum: STREAM_QUALITIES,
-    required: false,
-    default: 'sub',
-  })
-  @IsOptional()
-  @IsIn(STREAM_QUALITIES)
-  quality?: StreamQuality;
+  // No `quality`: this route always serves the sub-stream (the main one
+  // only when the camera has no sub-stream); the client cannot ask for main.
 }
 
 /** Answer of the entrance camera WHEP. */

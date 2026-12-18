@@ -96,10 +96,21 @@ describe('ResidentCallPanel con cámaras de la entrada', () => {
     expect(hangUp.parentElement).toBe(panel)
   })
 
-  it('mientras suena ya se ve la entrada', async () => {
-    renderPanel(call({ phase: 'ringing', connectedAt: null }))
-    await act(() => vi.advanceTimersByTimeAsync(0))
+  it('mientras suena el marco de la entrada espera sin pedir video; al conectar se abre', async () => {
+    const view = renderPanel(call({ phase: 'ringing', connectedAt: null }))
+    await act(() => vi.advanceTimersByTimeAsync(5_000))
     expect(screen.getByRole('region', { name: 'Cámaras de la entrada' })).toBeInTheDocument()
+    expect(screen.getByText('El video se abre al conectar la llamada.')).toBeInTheDocument()
+    expect(watchMock).not.toHaveBeenCalled()
+
+    view.rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <ResidentCallPanel call={call()} tone="pass" decisionActions={null} />
+      </QueryClientProvider>,
+    )
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    expect(watchMock).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText('El video se abre al conectar la llamada.')).not.toBeInTheDocument()
   })
 
   it('sin cámaras configuradas: solo audio, sin visor', () => {

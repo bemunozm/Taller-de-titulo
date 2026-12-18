@@ -108,6 +108,36 @@ export class EntranceCamerasService {
     }));
   }
 
+  /**
+   * Re-check on EVERY entrance camera request of a direct call (the list was
+   * frozen when the call started): is `cameraId` still in the CURRENT list of
+   * the kiosk and still an active, existing camera of the condominium? Two
+   * indexed single-row reads. No kiosk (`hubId` null): never.
+   */
+  async isStillEntranceCamera(
+    organizationId: string,
+    hubId: string | null,
+    cameraId: string,
+  ): Promise<boolean> {
+    if (!hubId) {
+      return false;
+    }
+    const hub = await this.hubRepository.findOne({
+      where: {
+        hubId,
+        organizationId,
+        type: In([...ENTRANCE_CAMERA_KIOSK_TYPES]),
+      },
+      select: { id: true, entranceCameraIds: true },
+    });
+    if (!(hub?.entranceCameraIds ?? []).includes(cameraId)) {
+      return false;
+    }
+    return this.cameraRepository.exists({
+      where: { id: cameraId, organizationId, active: true },
+    });
+  }
+
   /** Administrator's view: the condominium's kiosks and the cameras to choose from. */
   async overview(organizationId: string): Promise<EntranceCamerasOverview> {
     const [hubs, cameras] = await Promise.all([

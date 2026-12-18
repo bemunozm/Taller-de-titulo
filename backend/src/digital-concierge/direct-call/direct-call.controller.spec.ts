@@ -16,8 +16,10 @@ import { buildIntercomCallPushCopy } from '../intercom-call-push';
 import type { DigitalConciergeService } from '../services/digital-concierge.service';
 import { DirectCallController } from './direct-call.controller';
 import {
+  DIRECT_CALL_ERROR_CODES,
   DirectCallCameraOfferDto,
   DirectCallSignalingDto,
+  directCallConflict,
 } from './direct-call.dto';
 import type { EntranceCamerasService } from '../entrance-cameras/entrance-cameras.service';
 import type { StreamsService } from '../../streams/streams.service';
@@ -61,6 +63,7 @@ describe('DirectCallController', () => {
   let forSessionHub: jest.Mock;
   let authorizeEntranceCamera: jest.Mock;
   let attachEntranceCamera: jest.Mock;
+  let isStillEntranceCamera: jest.Mock;
   let forwardOfferToMediaMtx: jest.Mock;
   let controller: DirectCallController;
 
@@ -91,7 +94,12 @@ describe('DirectCallController', () => {
     negotiate = jest.fn().mockResolvedValue({ answer: 'ANSWER' });
     hangUp = jest.fn().mockReturnValue({ ended: true });
     forSessionHub = jest.fn().mockResolvedValue([CAMERA]);
-    authorizeEntranceCamera = jest.fn().mockReturnValue(CAMERA);
+    authorizeEntranceCamera = jest.fn().mockReturnValue({
+      camera: CAMERA,
+      organizationId: 'org-1',
+      hubId: 'kiosk-1',
+    });
+    isStillEntranceCamera = jest.fn().mockResolvedValue(true);
     attachEntranceCamera = jest.fn();
     forwardOfferToMediaMtx = jest.fn().mockResolvedValue({
       answer: 'VIDEO_ANSWER',
@@ -112,7 +120,10 @@ describe('DirectCallController', () => {
         attachEntranceCamera,
       } as unknown as DirectCallService,
       { fromRequest },
-      { forSessionHub } as unknown as EntranceCamerasService,
+      {
+        forSessionHub,
+        isStillEntranceCamera,
+      } as unknown as EntranceCamerasService,
       { forwardOfferToMediaMtx } as unknown as StreamsService,
     );
   });
@@ -171,7 +182,7 @@ describe('DirectCallController', () => {
       callId: CALL_ID,
       cameraId: CAMERA.id,
       offer: VIDEO_OFFER,
-    } as DirectCallCameraOfferDto;
+    };
 
     it('al tomar la llamada se pasan las cámaras del kiosco de la sesión', async () => {
       fromRequest.mockReturnValue(
@@ -213,10 +224,16 @@ describe('DirectCallController', () => {
         { side: 'resident', userId: 'resident-1' },
         CAMERA.id,
       );
+      expect(isStillEntranceCamera).toHaveBeenCalledWith(
+        'org-1',
+        'kiosk-1',
+        CAMERA.id,
+      );
       expect(forwardOfferToMediaMtx).toHaveBeenCalledWith(
         VIDEO_OFFER,
         CAMERA.id,
         'sub',
+        { requireSessionResource: true },
       );
       expect(attachEntranceCamera).toHaveBeenCalledWith(
         SESSION,
@@ -226,20 +243,71 @@ describe('DirectCallController', () => {
       );
     });
 
-    it('la calidad principal solo si se pide', async () => {
+    it('el cliente no puede pedir la calidad principal: siempre sub (el servicio cae a main solo sin sub-stream)', async () => {
       fromRequest.mockReturnValue(
         ctx({ channel: 'human', userId: 'resident-1' }),
       );
-      await controller.watchEntranceCamera(
-        SESSION,
-        { ...dto, quality: 'main' },
-        humanReq,
-      );
+      const withQuality = { ...dto, quality: 'main' } as typeof dto;
+      await controller.watchEntranceCamera(SESSION, withQuality, humanReq);
       expect(forwardOfferToMediaMtx).toHaveBeenCalledWith(
         VIDEO_OFFER,
         CAMERA.id,
-        'main',
+        'sub',
+        { requireSessionResource: true },
       );
+    });
+
+    it('la cámara ya no está en la lista actual del kiosco (o fue desactivada/borrada) -> 403 sin reenviar', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      isStillEntranceCamera.mockResolvedValue(false);
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
+      expect(attachEntranceCamera).not.toHaveBeenCalled();
+    });
+
+    it('si la revalidación falla (BD caída) se niega el video (503) sin reenviar', async () => {
+      jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      isStillEntranceCamera.mockRejectedValue(new Error('db down'));
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
+    });
+
+    it('MediaMTX sin sesión cerrable -> 502 sin respuesta SDP ni sesión guardada', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      forwardOfferToMediaMtx.mockRejectedValue(new BadGatewayException());
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).rejects.toBeInstanceOf(BadGatewayException);
+      expect(attachEntranceCamera).not.toHaveBeenCalled();
+    });
+
+    it('llamada aún no conectada -> 409 peer_not_ready sin revalidar ni reenviar', async () => {
+      fromRequest.mockReturnValue(
+        ctx({ channel: 'human', userId: 'resident-1' }),
+      );
+      const notReady = directCallConflict(
+        DIRECT_CALL_ERROR_CODES.PEER_NOT_READY,
+        'aún no',
+      );
+      authorizeEntranceCamera.mockImplementationOnce(() => {
+        throw notReady;
+      });
+      await expect(
+        controller.watchEntranceCamera(SESSION, dto, humanReq),
+      ).rejects.toBe(notReady);
+      expect(isStillEntranceCamera).not.toHaveBeenCalled();
+      expect(forwardOfferToMediaMtx).not.toHaveBeenCalled();
     });
 
     it('un dispositivo (kiosco o celular de la visita) -> 403 sin reenviar', async () => {
@@ -374,14 +442,21 @@ describe('DirectCallSignalingDto (oferta solo de audio)', () => {
 });
 
 describe('DirectCallCameraOfferDto (oferta solo de video)', () => {
+  // Same options as the global ValidationPipe (main.ts).
   const errors = (body: Record<string, unknown>) =>
-    validateSync(plainToInstance(DirectCallCameraOfferDto, body));
+    validateSync(plainToInstance(DirectCallCameraOfferDto, body), {
+      whitelist: true,
+      forbidNonWhitelisted: true,
+    });
   const valid = { callId: CALL_ID, cameraId: CAMERA.id, offer: VIDEO_OFFER };
 
-  it('acepta una oferta de video recvonly, con o sin calidad', () => {
+  it('acepta una oferta de video recvonly', () => {
     expect(errors(valid)).toHaveLength(0);
-    expect(errors({ ...valid, quality: 'sub' })).toHaveLength(0);
-    expect(errors({ ...valid, quality: 'main' })).toHaveLength(0);
+  });
+
+  it('rechaza cualquier calidad: la ruta siempre sirve el sub-stream', () => {
+    expect(errors({ ...valid, quality: 'main' }).length).toBe(1);
+    expect(errors({ ...valid, quality: 'sub' }).length).toBe(1);
   });
 
   it.each([
@@ -397,9 +472,8 @@ describe('DirectCallCameraOfferDto (oferta solo de video)', () => {
     expect(errors({ ...valid, offer }).length).toBeGreaterThan(0);
   });
 
-  it('rechaza una cámara que no es uuid y una calidad desconocida', () => {
+  it('rechaza una cámara que no es uuid', () => {
     expect(errors({ ...valid, cameraId: 'live/cam1' }).length).toBe(1);
-    expect(errors({ ...valid, quality: 'hd' }).length).toBe(1);
   });
 });
 

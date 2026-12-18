@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { INITIAL_CALL_STATE, type VisitorCallState } from '@/services/visitorCallController'
 import { SILENT_ACTIVITY } from '@/services/directCallTransport'
@@ -18,7 +18,10 @@ const DIRECT: VisitorDirectCallState = {
   requestPending: true,
   mediaProblem: false,
   playbackBlocked: false,
+  entranceCamerasVisible: false,
 }
+
+const CAMERA_NOTICE = 'El residente puede verte por la cámara de la entrada.'
 
 function renderScreen(call: Partial<VisitorCallState>, confirmingHangUp = false) {
   const handlers = { onAskHangUp: vi.fn(), onCancelHangUp: vi.fn(), onHangUp: vi.fn(), onResumeAudio: vi.fn() }
@@ -50,6 +53,22 @@ describe('VisitorCallScreen: llamada directa con el residente', () => {
     renderScreen({ direct: { ...DIRECT, phase: 'connected', connectedAt: Date.now() } }, true)
     expect(screen.getByText('¿Colgar al residente?')).toBeInTheDocument()
     expect(screen.getByText(/el residente todavía podrá decidir si entras/)).toBeInTheDocument()
+  })
+
+  it('con cámaras de la entrada: el aviso se ve sonando y conectada, y desaparece al terminar', () => {
+    renderScreen({ direct: { ...DIRECT, entranceCamerasVisible: true } })
+    expect(screen.getByText(CAMERA_NOTICE)).toBeVisible()
+    cleanup()
+    renderScreen({ direct: { ...DIRECT, phase: 'connected', connectedAt: Date.now(), entranceCamerasVisible: true } })
+    expect(screen.getByText(CAMERA_NOTICE)).toBeVisible()
+    cleanup()
+    renderScreen({ direct: { ...DIRECT, phase: 'ended', cause: 'resident_hangup', entranceCamerasVisible: true } })
+    expect(screen.queryByText(CAMERA_NOTICE)).not.toBeInTheDocument()
+  })
+
+  it('sin cámaras de la entrada no hay aviso', () => {
+    renderScreen({ direct: { ...DIRECT, phase: 'connected', connectedAt: Date.now() } })
+    expect(screen.queryByText(CAMERA_NOTICE)).not.toBeInTheDocument()
   })
 
   it('ended con requestPending: "Esperando la decisión del residente" y por qué terminó', () => {

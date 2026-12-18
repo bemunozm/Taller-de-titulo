@@ -39,6 +39,20 @@ const CAMERAS: FakeCamera[] = [
   },
 ];
 
+/** Minimal `exists` over the fake cameras (exact id, organization and `active`). */
+function cameraExists(options: {
+  where: { id: string; organizationId: string; active: boolean };
+}): Promise<boolean> {
+  return Promise.resolve(
+    CAMERAS.some(
+      (camera) =>
+        camera.id === options.where.id &&
+        camera.organizationId === options.where.organizationId &&
+        camera.active === options.where.active,
+    ),
+  );
+}
+
 /** Minimal `find` over the fake cameras honoring `id: In([...])`, organization and `active`. */
 function findCameras(options: {
   where: {
@@ -76,6 +90,7 @@ describe('EntranceCamerasService', () => {
   let hubFind: jest.Mock;
   let hubUpdate: jest.Mock;
   let auditLog: jest.Mock;
+  let exists: jest.Mock;
   let service: EntranceCamerasService;
 
   beforeEach(() => {
@@ -84,13 +99,14 @@ describe('EntranceCamerasService', () => {
     hubFind = jest.fn().mockResolvedValue([]);
     hubUpdate = jest.fn().mockResolvedValue({ affected: 1 });
     auditLog = jest.fn().mockResolvedValue({});
+    exists = jest.fn(cameraExists);
     service = new EntranceCamerasService(
       {
         findOne: hubFindOne,
         find: hubFind,
         update: hubUpdate,
       } as unknown as Repository<Hub>,
-      { find: jest.fn(findCameras) } as unknown as Repository<Camera>,
+      { find: jest.fn(findCameras), exists } as unknown as Repository<Camera>,
       { log: auditLog } as unknown as AuditService,
     );
   });
@@ -139,6 +155,70 @@ describe('EntranceCamerasService', () => {
       await expect(service.forSessionHub(ORG, 'kiosk-x')).resolves.toEqual([]);
       hubFindOne.mockResolvedValue(hub());
       await expect(service.forSessionHub(ORG, 'kiosk-1')).resolves.toEqual([]);
+    });
+  });
+
+  describe('isStillEntranceCamera (revalidación en cada petición de video)', () => {
+    it('sigue en la lista actual y activa del condominio -> true', async () => {
+      hubFindOne.mockResolvedValue(
+        hub({ entranceCameraIds: [ACCESS, EXTERIOR] }),
+      );
+      await expect(
+        service.isStillEntranceCamera(ORG, 'kiosk-1', EXTERIOR),
+      ).resolves.toBe(true);
+      expect(hubFindOne).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            hubId: 'kiosk-1',
+            organizationId: ORG,
+            type: In([HubType.WEB_KIOSK, HubType.VIRTUAL_KIOSK]),
+          },
+        }),
+      );
+      expect(exists).toHaveBeenCalledWith({
+        where: { id: EXTERIOR, organizationId: ORG, active: true },
+      });
+    });
+
+    it('el administrador la quitó de la lista a mitad de la llamada -> false sin leer la cámara', async () => {
+      hubFindOne.mockResolvedValue(hub({ entranceCameraIds: [ACCESS] }));
+      await expect(
+        service.isStillEntranceCamera(ORG, 'kiosk-1', EXTERIOR),
+      ).resolves.toBe(false);
+      expect(exists).not.toHaveBeenCalled();
+    });
+
+    it('desactivada, borrada o de otro condominio (aunque siga en la lista) -> false', async () => {
+      const gone = 'c0000000-0000-4000-8000-00000000dead';
+      hubFindOne.mockResolvedValue(
+        hub({ entranceCameraIds: [ACCESS, gone, OTHER_ORG_CAMERA] }),
+      );
+      await expect(
+        service.isStillEntranceCamera(ORG, 'kiosk-1', gone),
+      ).resolves.toBe(false);
+      await expect(
+        service.isStillEntranceCamera(ORG, 'kiosk-1', OTHER_ORG_CAMERA),
+      ).resolves.toBe(false);
+      const deactivated = CAMERAS[0];
+      deactivated.active = false;
+      try {
+        await expect(
+          service.isStillEntranceCamera(ORG, 'kiosk-1', ACCESS),
+        ).resolves.toBe(false);
+      } finally {
+        deactivated.active = true;
+      }
+    });
+
+    it('sin kiosco, kiosco ajeno o borrado -> false', async () => {
+      await expect(
+        service.isStillEntranceCamera(ORG, null, ACCESS),
+      ).resolves.toBe(false);
+      expect(hubFindOne).not.toHaveBeenCalled();
+      hubFindOne.mockResolvedValue(null);
+      await expect(
+        service.isStillEntranceCamera(ORG, 'kiosk-x', ACCESS),
+      ).resolves.toBe(false);
     });
   });
 

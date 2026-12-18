@@ -1,4 +1,5 @@
 import {
+  BadGatewayException,
   ConflictException,
   ForbiddenException,
   Logger,
@@ -40,6 +41,16 @@ import {
   DIRECT_CALL_RESIDENT_EVENT,
   type DirectCallVisitorEvent,
 } from './direct-call.types';
+
+/** The error `fn` throws (`undefined` if it does not throw). */
+function catchError(fn: () => unknown): unknown {
+  try {
+    fn();
+  } catch (error: unknown) {
+    return error;
+  }
+  return undefined;
+}
 
 /** `code` of a direct-call 409 body. */
 function conflictCode(error: unknown): unknown {
@@ -235,21 +246,93 @@ describe('DirectCallService', () => {
 
     async function startWithCameras(): Promise<string> {
       const response = await service.start(
-        input({ entranceCameras: [ACCESS, EXTERIOR] }),
+        input({ entranceCameras: [ACCESS, EXTERIOR], hubId: HUB }),
       );
       expect(response.entranceCameras).toEqual([ACCESS, EXTERIOR]);
       return response.callId;
     }
 
-    it('el residente que contestó puede ver una cámara de la lista (sonando y conectada)', async () => {
+    it('el residente que contestó ve una cámara de la lista solo con la llamada conectada', async () => {
       const callId = await startWithCameras();
-      expect(
-        service.authorizeEntranceCamera(SESSION, callId, answerer, ACCESS.id),
-      ).toEqual(ACCESS);
       await connect(callId);
       expect(
         service.authorizeEntranceCamera(SESSION, callId, answerer, EXTERIOR.id),
-      ).toEqual(EXTERIOR);
+      ).toEqual({ camera: EXTERIOR, organizationId: 'org-1', hubId: HUB });
+    });
+
+    it('sonando (nadie o solo un lado publicó su audio) -> 409 peer_not_ready, el cliente reintenta', async () => {
+      const callId = await startWithCameras();
+      const attempt = (): unknown =>
+        service.authorizeEntranceCamera(SESSION, callId, answerer, ACCESS.id);
+      expect(conflictCode(catchError(attempt))).toBe(
+        DIRECT_CALL_ERROR_CODES.PEER_NOT_READY,
+      );
+      // Only the resident published: the visitor's side is not up yet.
+      await service.negotiate(SESSION, callId, answerer, 'whip', 'v=0');
+      expect(registry.get(SESSION)?.published).toEqual({
+        visitor: false,
+        resident: true,
+      });
+      expect(conflictCode(catchError(attempt))).toBe(
+        DIRECT_CALL_ERROR_CODES.PEER_NOT_READY,
+      );
+    });
+
+    it('solo la visita publicó (el residente aún no se oye) -> 409 peer_not_ready', async () => {
+      const callId = await startWithCameras();
+      await service.negotiate(
+        SESSION,
+        callId,
+        { side: 'visitor' },
+        'whip',
+        'v=0',
+      );
+      expect(
+        conflictCode(
+          catchError(() =>
+            service.authorizeEntranceCamera(
+              SESSION,
+              callId,
+              answerer,
+              ACCESS.id,
+            ),
+          ),
+        ),
+      ).toBe(DIRECT_CALL_ERROR_CODES.PEER_NOT_READY);
+    });
+
+    it('sin kiosco conocido la concesión lleva hubId null (la revalidación la niega)', async () => {
+      const response = await service.start(
+        input({ entranceCameras: [ACCESS] }),
+      );
+      await connect(response.callId);
+      expect(
+        service.authorizeEntranceCamera(
+          SESSION,
+          response.callId,
+          answerer,
+          ACCESS.id,
+        ),
+      ).toEqual({ camera: ACCESS, organizationId: 'org-1', hubId: null });
+    });
+
+    it('el aviso a la visita: entranceCamerasVisible en ringing y connected, sin ids ni nombres', async () => {
+      const callId = await startWithCameras();
+      await connect(callId);
+      const events = visitorEvents().filter(
+        (event) => event.phase === 'ringing' || event.phase === 'connected',
+      );
+      expect(events.map((event) => event.phase)).toEqual([
+        'ringing',
+        'connected',
+      ]);
+      for (const event of events) {
+        expect(event).toMatchObject({ entranceCamerasVisible: true });
+        const serialized = JSON.stringify(event);
+        expect(serialized).not.toContain(ACCESS.id);
+        expect(serialized).not.toContain(ACCESS.name);
+        expect(serialized).not.toContain(EXTERIOR.name);
+      }
     });
 
     it('otro residente (aunque fue notificado) -> 403', async () => {
@@ -341,6 +424,26 @@ describe('DirectCallService', () => {
       expect(signaling.closeCameraResource).toHaveBeenCalledWith(RES_1);
     });
 
+    it('fail-closed: sin sesión de MediaMTX cerrable -> 502, se cierra la cámara anterior y no se audita', async () => {
+      const callId = await startWithCameras();
+      service.attachEntranceCamera(SESSION, callId, ACCESS, RES_1);
+      auditLog.mockClear();
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      expect(() =>
+        service.attachEntranceCamera(SESSION, callId, EXTERIOR, null),
+      ).toThrow(BadGatewayException);
+      expect(signaling.closeCameraResource).toHaveBeenCalledWith(RES_1);
+      expect(registry.get(SESSION)?.cameraResource).toBeNull();
+      await Promise.resolve();
+      expect(auditLog).not.toHaveBeenCalled();
+      expect(
+        warn.mock.calls.map((call) => String(call[0])).join('\n'),
+      ).not.toMatch(/whep\//);
+      signaling.closeCameraResource.mockClear();
+      service.hangUp(SESSION, answerer);
+      expect(signaling.closeCameraResource).not.toHaveBeenCalled();
+    });
+
     it('si la llamada terminó mientras se negociaba: se cierra lo recién abierto y 409', async () => {
       const callId = await startWithCameras();
       service.hangUp(SESSION, answerer);
@@ -405,6 +508,7 @@ describe('DirectCallService', () => {
           callId: response.callId,
           connectTimeoutMs: DIRECT_CALL_CONNECT_TIMEOUT_MS,
           maxDurationMs: DIRECT_CALL_MAX_DURATION_MS,
+          entranceCamerasVisible: false,
         },
       ]);
       expect(sendToUser).toHaveBeenCalledWith(
@@ -639,6 +743,7 @@ describe('DirectCallService', () => {
         phase: 'connected',
         callId,
         maxDurationMs: DIRECT_CALL_MAX_DURATION_MS,
+        entranceCamerasVisible: false,
       });
       await service.negotiate(
         SESSION,

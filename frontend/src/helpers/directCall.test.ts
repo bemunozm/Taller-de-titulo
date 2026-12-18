@@ -25,13 +25,32 @@ describe('contrato de la llamada directa (espejo del backend)', () => {
   it('direct_call ringing / connected / ended', () => {
     expect(
       parseConciergeVoiceEvent({ type: 'direct_call', sessionId: 's', phase: 'ringing', callId: CALL_ID, connectTimeoutMs: 30_000, maxDurationMs: 180_000 }),
-    ).toEqual({ type: 'direct_call', sessionId: 's', phase: 'ringing', callId: CALL_ID, connectTimeoutMs: 30_000, maxDurationMs: 180_000 })
+    ).toEqual({
+      type: 'direct_call',
+      sessionId: 's',
+      phase: 'ringing',
+      callId: CALL_ID,
+      connectTimeoutMs: 30_000,
+      maxDurationMs: 180_000,
+      entranceCamerasVisible: false,
+    })
     expect(parseConciergeVoiceEvent({ type: 'direct_call', sessionId: 's', phase: 'connected', callId: CALL_ID, maxDurationMs: 180_000 })).toMatchObject({
       phase: 'connected',
     })
     expect(
       parseConciergeVoiceEvent({ type: 'direct_call', sessionId: 's', phase: 'ended', callId: CALL_ID, cause: 'max_duration', requestPending: true }),
     ).toMatchObject({ phase: 'ended', cause: 'max_duration', requestPending: true })
+  })
+
+  it('entranceCamerasVisible: solo true literal lo activa (ringing y connected); nunca viajan ids ni nombres', () => {
+    const base = { type: 'direct_call', sessionId: 's', callId: CALL_ID, maxDurationMs: 180_000 }
+    expect(parseConciergeVoiceEvent({ ...base, phase: 'ringing', connectTimeoutMs: 30_000, entranceCamerasVisible: true })).toMatchObject({
+      entranceCamerasVisible: true,
+    })
+    expect(parseConciergeVoiceEvent({ ...base, phase: 'connected', entranceCamerasVisible: true })).toMatchObject({ entranceCamerasVisible: true })
+    expect(parseConciergeVoiceEvent({ ...base, phase: 'connected', entranceCamerasVisible: 'true' })).toMatchObject({ entranceCamerasVisible: false })
+    const parsed = parseConciergeVoiceEvent({ ...base, phase: 'connected', entranceCamerasVisible: true, cameras: [{ id: 'cam-1', name: 'Acceso' }] })
+    expect(JSON.stringify(parsed)).not.toContain('Acceso')
   })
 
   it('descarta lo que no cumple: causa desconocida, sin requestPending, sin callId, fase rara', () => {

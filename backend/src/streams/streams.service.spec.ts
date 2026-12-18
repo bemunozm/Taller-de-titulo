@@ -2,6 +2,7 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { HttpService } from '@nestjs/axios';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import {
+  BadGatewayException,
   ForbiddenException,
   InternalServerErrorException,
   Logger,
@@ -511,6 +512,56 @@ describe('StreamsService — calidad sub (vista previa)', () => {
         headers: { location: 'http://otro/x' },
       }),
     );
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
+    ).resolves.toMatchObject({ resource: null });
+  });
+
+  it('requireSessionResource: sin Location válido -> 502 sin SDP, warn sin el Location', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn');
+    const leaked = '/otro-path/whep/11111111-2222-4333-8444-555555555555';
+    for (const headers of [
+      undefined,
+      { location: leaked },
+      { location: 'http://otro/x' },
+    ]) {
+      post.mockReturnValueOnce(
+        of({ status: 201, data: 'v=0 answer', headers }),
+      );
+      await expect(
+        service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub', {
+          requireSessionResource: true,
+        }),
+      ).rejects.toBeInstanceOf(BadGatewayException);
+    }
+    const warned = warn.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(warned).toMatch(/no devolvió una sesión WHEP válida/);
+    expect(warned).not.toContain('11111111-2222');
+    expect(warned).not.toContain('http://otro');
+  });
+
+  it('requireSessionResource: con Location válido responde igual (también cayendo a main sin sub-stream)', async () => {
+    camerasService.getWhepPaths.mockResolvedValue({
+      cameraId: CAM_A,
+      mountPath: 'porton-a',
+      subMountPath: null,
+    });
+    const location = '/porton-a/whep/11111111-2222-4333-8444-555555555555';
+    post.mockReturnValueOnce(
+      of({ status: 201, data: 'v=0 answer', headers: { location } }),
+    );
+    await expect(
+      service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub', {
+        requireSessionResource: true,
+      }),
+    ).resolves.toEqual({
+      answer: 'v=0 answer',
+      quality: 'main',
+      resource: location,
+    });
+  });
+
+  it('sin requireSessionResource (mosaico) un Location ausente no es error', async () => {
     await expect(
       service.forwardOfferToMediaMtx('v=0 offer', CAM_A, 'sub'),
     ).resolves.toMatchObject({ resource: null });

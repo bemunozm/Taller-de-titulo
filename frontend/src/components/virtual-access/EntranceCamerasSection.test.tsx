@@ -73,6 +73,11 @@ describe('EntranceCamerasSection', () => {
     )
   })
 
+  it('advierte que cualquier residente que conteste una llamada de ese kiosco verá las cámaras', async () => {
+    renderSection()
+    expect(await screen.findByText(/Cualquier residente que conteste una llamada de ese kiosco podrá ver estas cámaras/)).toBeVisible()
+  })
+
   it('las ya elegidas no se ofrecen otra vez', async () => {
     renderSection()
     const select = await screen.findByLabelText('Agregar cámara')

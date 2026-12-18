@@ -100,7 +100,14 @@ export function ResidentCallPanel({ call, tone, decisionActions }: ResidentCallP
   return (
     <section aria-label="Llamada con la visita" className={clsx('flex flex-col rounded-2xl p-3', showCameras ? 'gap-2' : 'gap-3', t.frame)}>
       {showCameras && call.sessionId !== null && call.callId !== null ? (
-        <EntranceCameraViewer key={call.callId} sessionId={call.sessionId} callId={call.callId} cameras={call.entranceCameras} tone={tone} />
+        <EntranceCameraViewer
+          key={call.callId}
+          sessionId={call.sessionId}
+          callId={call.callId}
+          cameras={call.entranceCameras}
+          tone={tone}
+          connected={call.phase === 'connected'}
+        />
       ) : null}
       <div className="flex items-center gap-3">
         <span className={clsx('relative flex shrink-0 items-center justify-center', showCameras ? 'size-9' : 'size-11')}>

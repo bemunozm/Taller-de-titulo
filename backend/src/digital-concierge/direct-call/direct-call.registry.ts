@@ -20,6 +20,11 @@ export interface DirectCallRecord {
   /** `ConciergeSession.sessionId` (public id). */
   readonly conciergeSessionId: string;
   readonly organizationId: string;
+  /**
+   * `ConciergeSession.hubId` (`Hub.hubId`) of the visitor's kiosk: where each
+   * entrance camera request re-checks the CURRENT list (`null`: no kiosk).
+   */
+  readonly hubId: string | null;
   /** Resident who took the call (the only human allowed on the resident side). */
   readonly residentUserId: string;
   /** Residents notified of the request (they get the phase events). */

@@ -443,12 +443,13 @@ export class ConciergeAPI {
 
   /**
    * WHEP de una cámara de la entrada durante la llamada directa (solo el residente que la tomó y mientras dure).
-   * Por defecto el sub-stream (`quality` solo viaja si es `main`). 403/409 salen como `ApiError`; `signal`
+   * Siempre el sub-stream (lo decide el servidor; el cliente no puede pedir el principal). Solo con la llamada
+   * conectada: antes, `409 peer_not_ready`. 403/409/502 salen como `ApiError`; `signal`
    * aborta la petición al cambiar de cámara u ocultar el video.
    */
   static async watchDirectCallCamera(
     sessionId: string,
-    request: { callId: string; cameraId: string; offer: string; quality: 'main' | 'sub'; signal?: AbortSignal },
+    request: { callId: string; cameraId: string; offer: string; signal?: AbortSignal },
   ): Promise<DirectCallCameraAnswer> {
     try {
       const { data } = await api.post<unknown>(
@@ -457,7 +458,7 @@ export class ConciergeAPI {
           callId: request.callId,
           cameraId: request.cameraId,
           offer: request.offer,
-          ...(request.quality === 'main' ? { quality: 'main' } : {}),
+          // No `quality`: the route always serves the sub-stream (main only if the camera has none).
         },
         { timeout: DIRECT_CALL_SIGNALING_TIMEOUT_MS, signal: request.signal },
       );

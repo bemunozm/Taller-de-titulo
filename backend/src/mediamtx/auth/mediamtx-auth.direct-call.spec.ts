@@ -36,6 +36,7 @@ function record(
     callId,
     conciergeSessionId: `session-${callId.slice(0, 4)}`,
     organizationId: 'org-1',
+    hubId: 'kiosk-1',
     residentUserId: 'resident-1',
     notifiedResidentIds: ['resident-1'],
     visitorTarget: { kind: 'hub', hubId: 'kiosk-1', organizationId: 'org-1' },
