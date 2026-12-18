@@ -78,6 +78,14 @@ export interface LprSettings {
    * sin giro.
    */
   plateRotationDeg?: number;
+  /**
+   * Esta cámara CUENTA los vehículos que entran o salen del condominio (hoy:
+   * Portón HD). Es una regla de métricas del backend: el worker la ignora.
+   * Solo las cámaras con `true` alimentan el total de la lectura de patentes;
+   * los cruces de las demás se guardan como diagnóstico (`counted = false`).
+   * Ausente = `false`.
+   */
+  countsTraffic?: boolean;
 }
 
 /** Respuesta de `GET /workers/cameras/:id/lpr-settings` (contrato con el worker). */

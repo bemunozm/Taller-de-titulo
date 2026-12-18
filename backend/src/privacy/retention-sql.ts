@@ -3,7 +3,7 @@ import { SessionStatus } from '../digital-concierge/entities/concierge-session.e
 import { VehicleAccessLevel } from '../vehicles/vehicle-access';
 import { VisitStatus } from '../visits/entities/visit.entity';
 import type { RetentionPeriodName } from '../config/env.validation';
-import { ANONYMIZED_MARKER } from './privacy-identifiers';
+import { ANONYMIZED_MARKER, MASKED_PLATE } from './privacy-identifiers';
 import type { SqlStatement } from './sql-rows';
 
 /**
@@ -115,12 +115,14 @@ function cutoff(param: string): string {
 
 export type SetBasedCategory =
   | 'anomalyImages'
+  | 'vehicleCrossingImages'
   | 'pedestrianPassageImages'
   | 'pedestrianPassageFaceShots'
   | 'faceIdentifications'
   | 'visits'
   | 'conciergeSessions'
   | 'visitorVehicles'
+  | 'vehicleCrossingsAnonymize'
   | 'anomalies'
   | 'pedestrianPassages'
   | 'householdInvitationsClosed'
@@ -199,6 +201,23 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     orderBy: '"timestamp"',
     set: '"snapshotKey" = NULL, "snapshotJpegB64" = NULL',
     mediaKeyColumn: 'snapshotKey',
+  },
+  {
+    // Cruces de vehículo (con o sin patente leída): la foto del vehículo y el cuadro vencen
+    // junto con las de las detecciones (RETENTION_IMAGES_DAYS); la fila sigue (las métricas
+    // cuentan los cruces) y se anonimiza con RETENTION_ACCESS_LOG_DAYS. También se barren las
+    // imágenes de una fila ya anonimizada cuyo objeto en R2 no se pudo borrar.
+    category: 'vehicleCrossingImages',
+    kind: 'personal',
+    action: 'purge-images',
+    period: 'RETENTION_IMAGES_DAYS',
+    table: 'vehicle_crossings',
+    where: `("snapshotKey" IS NOT NULL OR "frameKey" IS NOT NULL) AND ("crossedAt" < ${cutoff('$1')} OR "anonymizedAt" IS NOT NULL)`,
+    params: DAYS_PARAM,
+    orderBy: '"crossedAt"',
+    set: '"snapshotKey" = NULL, "frameKey" = NULL',
+    mediaKeyColumn: 'snapshotKey',
+    extraMediaKeyColumns: ['frameKey'],
   },
   {
     // Bitácora peatonal: la foto del cuadro vence junto con las demás
@@ -280,6 +299,21 @@ export const SET_BASED_SWEEPS: readonly SetBasedSweep[] = Object.freeze([
     where: `"updatedAt" < ${cutoff('$1')} AND ${orphanVisitorVehicleSql('"vehicles"')}`,
     params: DAYS_PARAM,
     orderBy: '"updatedAt"',
+  },
+  {
+    // Cruces de vehículo: la patente que el worker ya había emitido se enmascara con el plazo del
+    // registro de accesos, igual que la detección (la fila sigue: las métricas la cuentan).
+    category: 'vehicleCrossingsAnonymize',
+    kind: 'personal',
+    action: 'anonymize',
+    period: 'RETENTION_ACCESS_LOG_DAYS',
+    table: 'vehicle_crossings',
+    where: `"anonymizedAt" IS NULL AND "plate" IS NOT NULL AND "crossedAt" < ${cutoff('$1')}`,
+    params: DAYS_PARAM,
+    orderBy: '"crossedAt"',
+    // La patente enmascarada va como parámetro ($3: días y límite antes).
+    set: '"plate" = $3, "anonymizedAt" = now()',
+    setParams: [MASKED_PLATE],
   },
   {
     category: 'anomalies',

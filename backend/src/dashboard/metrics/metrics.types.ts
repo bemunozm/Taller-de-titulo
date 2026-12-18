@@ -1,4 +1,8 @@
-import type { RESPONSE_BUCKET_KEYS } from './metrics.constants';
+import type {
+  GATE_STAGE_KEYS,
+  GATE_TOTAL_KEY,
+  RESPONSE_BUCKET_KEYS,
+} from './metrics.constants';
 
 export type ResponseBucketKey = (typeof RESPONSE_BUCKET_KEYS)[number];
 
@@ -107,6 +111,10 @@ export interface MetricsOverview {
   cameras: MetricsSection<CameraCount[]>;
   visits: MetricsSection<VisitsSectionData>;
   alerts: MetricsSection<AlertsSectionData>;
+  /** Lectura de patentes sobre los vehículos contados (contracts/metrics-lpr.json). */
+  plateReadRate: MetricsSection<PlateReadRateSectionData>;
+  /** Respuesta de apertura de aparición a confirmación del relé (contracts/metrics-lpr.json). */
+  gateResponse: MetricsSection<GateResponseSectionData>;
 }
 
 export type AttemptOutcome =
@@ -145,6 +153,126 @@ export interface ResponseTimeExport {
   range: MetricsRange;
   rows: ResponseTimeExportRow[];
   /** Filas que cumplen el filtro (puede superar `rows.length`). */
+  total: number;
+  truncated: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Métricas LPR de la tesis (contracts/metrics-lpr.json)
+// ---------------------------------------------------------------------------
+
+/** Totales de cruces contados (un cruce = un vehículo que entró o salió). */
+export interface PlateReadTotals {
+  crossings: number;
+  read: number;
+  unread: number;
+  /** % (0-100, 1 decimal) de `crossings` con patente leída; null si no hay cruces. */
+  readRate: number | null;
+}
+
+export interface PlateReadDailyPoint {
+  /** Día calendario de Chile, `YYYY-MM-DD`. */
+  date: string;
+  crossings: number;
+  read: number;
+  readRate: number | null;
+  daytimeCrossings: number;
+  daytimeRead: number;
+  daytimeReadRate: number | null;
+}
+
+export interface PlateReadHourlyCell {
+  /** 1 = lunes … 7 = domingo (ISO). */
+  weekday: number;
+  /** 0-23, hora de Chile. */
+  hour: number;
+  crossings: number;
+  read: number;
+}
+
+export interface PlateReadRateSectionData {
+  targetRate: number;
+  band: {
+    start: string;
+    end: string;
+    startMinutes: number;
+    endMinutes: number;
+    timezone: string;
+  };
+  /** Cámaras que hoy cuentan los vehículos (`lprSettings.countsTraffic`). */
+  countingCameras: Array<{ id: string; name: string }>;
+  totals: PlateReadTotals & { bySelf: number; byOtherCamera: number };
+  daytime: PlateReadTotals & { meetsTarget: boolean | null };
+  nighttime: PlateReadTotals;
+  daily: PlateReadDailyPoint[];
+  /** Siempre 168 celdas (7 días x 24 horas). */
+  hourly: PlateReadHourlyCell[];
+  byReadingCamera: Array<{ id: string; name: string; read: number }>;
+}
+
+export type GateStageKey = (typeof GATE_STAGE_KEYS)[number];
+
+export interface GateStageStats {
+  key: GateStageKey | typeof GATE_TOTAL_KEY;
+  medianMs: number | null;
+  p95Ms: number | null;
+  averageMs: number | null;
+}
+
+export interface GateResponseSectionData {
+  /** Intentos medidos (apertura automática con la cadena de instantes completa y monótona). */
+  n: number;
+  medianMs: number | null;
+  p95Ms: number | null;
+  averageMs: number | null;
+  withinTarget: number;
+  /** % (0-100, 1 decimal) de `n` con total <= `targetMs`; null si n = 0. */
+  withinTargetPct: number | null;
+  targetMs: number;
+  targetRate: number;
+  /** Aperturas automáticas confirmadas sin timing completo o con la cadena no monótona. */
+  excluded: number;
+  stages: GateStageStats[];
+  total: GateStageStats & { key: typeof GATE_TOTAL_KEY };
+}
+
+export interface PlateReadExportRow {
+  crossingId: string;
+  crossedAt: string;
+  cameraId: string | null;
+  cameraName: string | null;
+  direction: 'entry' | 'exit';
+  readBy: 'self' | 'other_camera' | 'none';
+  readingCameraId: string | null;
+  readingCameraName: string | null;
+  daytime: boolean;
+}
+
+export interface PlateReadExport {
+  range: MetricsRange;
+  rows: PlateReadExportRow[];
+  total: number;
+  truncated: boolean;
+}
+
+export interface GateResponseExportRow {
+  attemptId: string;
+  cameraId: string | null;
+  cameraName: string | null;
+  vehicleFirstSeenAt: string;
+  openConfirmedAt: string;
+  totalMs: number;
+  appearToFirstReadMs: number;
+  firstReadToEmitMs: number;
+  emitToDecisionMs: number;
+  decisionToOrderMs: number;
+  orderToConfirmMs: number;
+  withinTarget: boolean;
+}
+
+export interface GateResponseExport {
+  range: MetricsRange;
+  rows: GateResponseExportRow[];
   total: number;
   truncated: boolean;
 }

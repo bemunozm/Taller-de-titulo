@@ -13,6 +13,8 @@
     "pedestrianPassageFace": "org/{organizationId}/pedestrian-passages/{yyyy}/{mm}/{dd}/{uuid}-face.jpg",
     "plateCrop": "org/{organizationId}/plates/{yyyy}/{mm}/{dd}/{uuid}-crop.jpg",
     "plateFrame": "org/{organizationId}/plates/{yyyy}/{mm}/{dd}/{uuid}-frame.jpg",
+    "vehicleCrossingSnapshot": "org/{organizationId}/crossings/{yyyy}/{mm}/{dd}/{uuid}-vehicle.jpg",
+    "vehicleCrossingFrame": "org/{organizationId}/crossings/{yyyy}/{mm}/{dd}/{uuid}-frame.jpg",
     "profilePicture": "users/{userId}/profile/{uuid}.{ext}",
     "faceEnrollment": "users/{userId}/face/{uuid}.jpg",
     "lifecycle": "El bucket borra solo los objetos bajo org/ con más de 120 días: es una red de seguridad para huérfanos, NO la retención (esa la aplica el backend)."
@@ -21,6 +23,7 @@
     "anomaly_events": ["snapshotKey"],
     "pedestrian_passages": ["snapshotKey", "faceKey"],
     "plate_detections": ["plateCropKey", "fullFrameKey"],
+    "vehicle_crossings": ["snapshotKey", "frameKey"],
     "user": ["profilePictureKey"],
     "face_enrollments": ["photoKey"],
     "legacy": "anomaly_events.snapshotJpegB64, pedestrian_passages.snapshotJpegB64, plate_detections.meta.snapshot_jpeg_b64, plate_detections.full_frame_path y user.profilePicture/image dejan de escribirse. Un traspaso idempotente mueve su contenido a R2 y los deja en null; las columnas se eliminan en un PR posterior."
@@ -29,6 +32,7 @@
     "description": "Lo que el worker envía (API key de servicio). Las fotos siguen viajando en base64 dentro del JSON; cambia lo que el backend hace con ellas.",
     "anomaly": "POST /anomalies — meta.snapshot_jpeg_b64 (cuadro completo anotado), sin cambios de forma.",
     "pedestrianPassage": "POST /pedestrian-passages — snapshot_jpeg_b64 (cuadro completo anotado). Tope nuevo: 3.000.000 caracteres de base64; body de la ruta 4 MB. Opcional: face_jpeg_b64 (recorte del rostro, lado mayor <= 320 px, tope propio de 200.000 caracteres).",
+    "vehicleCrossing": "POST /detections/vehicle-crossings — snapshot_jpeg_b64 (recorte del vehiculo) y full_frame_jpeg_b64 (cuadro con la caja). A diferencia de las demas, una imagen invalida o sobre el tope NO se rechaza: se ignora y el cruce se guarda sin ella (contracts/vehicle-crossings.json).",
     "plate": "POST /detections/plates — meta.snapshot_jpeg_b64 (recorte de la patente) y, NUEVO, meta.full_frame_jpeg_b64 (cuadro completo anotado). El worker ya NO envía full_frame_path.",
     "imageRules": "JPEG en base64 sin prefijo data: (empieza con /9j/). Tope por imagen: 3.000.000 caracteres. Una imagen inválida o sobre el tope se rechaza con 400.",
     "uploadFailure": "Si R2 falla al subir, el registro se guarda igual y la imagen queda en una cola interna (media_outbox) que se reintenta; no se pierde ni el registro ni la foto."

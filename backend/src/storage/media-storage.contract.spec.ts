@@ -9,6 +9,8 @@ import {
   pedestrianPassageSnapshotKey,
   plateCropKey,
   plateFrameKey,
+  vehicleCrossingFrameKey,
+  vehicleCrossingSnapshotKey,
   profilePictureKey,
 } from './object-keys';
 import { MAX_IMAGE_B64_LENGTH } from './jpeg-image';
@@ -74,6 +76,14 @@ describe('contracts/media-storage.json', () => {
       ],
       [contract.objectKeys.plateCrop, plateCropKey(UUID, AT)],
       [contract.objectKeys.plateFrame, plateFrameKey(UUID, AT)],
+      [
+        contract.objectKeys.vehicleCrossingSnapshot,
+        vehicleCrossingSnapshotKey(UUID, AT),
+      ],
+      [
+        contract.objectKeys.vehicleCrossingFrame,
+        vehicleCrossingFrameKey(UUID, AT),
+      ],
       [contract.objectKeys.profilePicture, profilePictureKey(UUID, 'png')],
       [contract.objectKeys.faceEnrollment, faceEnrollmentKey(UUID)],
     ];

@@ -63,6 +63,7 @@ def _redact_dto_for_log(dto: dict) -> dict:
     """Copia del DTO apta para logs: patente enmascarada y sin la imagen base64."""
     safe = dict(dto)
     safe.pop('snapshot_jpeg_b64', None)  # bitácora peatonal: la foto viaja al nivel raíz
+    safe.pop('full_frame_jpeg_b64', None)  # cruce de vehículo: el cuadro también va al nivel raíz
     safe.pop('face_jpeg_b64', None)      # y el recorte del rostro (modulo de rostro)
     if 'face_shots' in safe:             # recortes alineados de auditoria: solo cuantos viajan, nunca las imagenes
         shots = safe['face_shots']
@@ -292,7 +293,7 @@ def post_event(backend_url: str, payload: dict, dry_run: bool = True) -> int:
     # `snapshot_jpeg_b64` = recorte de la patente; `full_frame_jpeg_b64` = cuadro completo
     # anotado (`contracts/media-storage.json`). El worker YA NO envía `full_frame_path`.
     allowed_meta = ['bbox', 'snapshot_jpeg_b64', 'full_frame_jpeg_b64', 'char_confidences', 'char_conf_min', 'char_conf_mean',
-                    'confirmed_by', 'direction', 'direction_source', 'track']
+                    'confirmed_by', 'direction', 'direction_source', 'track', 'timing']
     for k in allowed_meta:
         if k in payload: meta[k] = payload.get(k)
     
@@ -304,8 +305,30 @@ def post_event(backend_url: str, payload: dict, dry_run: bool = True) -> int:
     if meta: dto['meta'] = meta
 
     return _post_degrading_images(url, dto, dry_run,
-                                  stages=[[('meta', 'full_frame_jpeg_b64')], [('meta', 'snapshot_jpeg_b64')]],
+                                  stages=[[('meta', 'full_frame_jpeg_b64')], [('meta', 'snapshot_jpeg_b64')],
+                                          # Ultimo escalon: un backend sin actualizar rechaza con 400 la clave
+                                          # nueva `meta.timing`; la lectura vale mas que sus instantes.
+                                          [('meta', 'timing')]],
                                   what='la patente')
+
+# Claves del cuerpo de `POST /detections/vehicle-crossings` (contracts/vehicle-crossings.json, `ingest.body`).
+VEHICLE_CROSSING_DTO_KEYS = ('cameraId', 'vehicleUid', 'direction', 'crossedAt', 'firstSeenAt', 'wokeAt', 'plate',
+                             'snapshot_jpeg_b64', 'full_frame_jpeg_b64')
+
+
+def post_vehicle_crossing(backend_url: str, payload: dict, dry_run: bool = True) -> int:
+    """Envía un cruce de vehículo (con o sin patente leída) a `POST /detections/vehicle-crossings`.
+
+    Contrato: `contracts/vehicle-crossings.json` (`ingest`). El backend rechaza claves desconocidas, por
+    eso el DTO se arma con una lista cerrada; los opcionales ausentes no se mandan. Si rechaza el cuerpo
+    por tamaño o por no conocer una clave (400/413) se reintenta sin el cuadro y luego sin el recorte: el
+    cruce vale más que sus fotos. Devuelve el código HTTP o `STATUS_NOT_SENT`/`STATUS_MAYBE_SENT`."""
+    url = f'{backend_base_url(backend_url)}/detections/vehicle-crossings'
+    dto = {key: payload[key] for key in VEHICLE_CROSSING_DTO_KEYS if payload.get(key) is not None}
+    return _post_degrading_images(url, dto, dry_run,
+                                  stages=[[('full_frame_jpeg_b64',)], [('snapshot_jpeg_b64',)]],
+                                  what='el cruce de vehículo')
+
 
 def passage_delivery_settled(status_code: int) -> bool:
     """¿El paso de la bitácora peatonal queda resuelto (no se reintenta)?

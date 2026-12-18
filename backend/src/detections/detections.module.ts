@@ -4,9 +4,12 @@ import { PlateDetection } from './entities/plate-detection.entity';
 import { AccessAttempt } from './entities/access-attempt.entity';
 import { VehiclePassage } from './entities/vehicle-passage.entity';
 import { VehiclePassagesService } from './vehicle-passages.service';
+import { VehicleCrossing } from './entities/vehicle-crossing.entity';
+import { VehicleCrossingsService } from './vehicle-crossings.service';
 import { Camera } from '../cameras/entities/camera.entity';
 import { DetectionsService } from './detections.service';
 import { DetectionsController } from './detections.controller';
+import { VehicleCrossingsController } from './vehicle-crossings.controller';
 import { VehiclesModule } from '../vehicles/vehicles.module';
 import { VisitsModule } from '../visits/visits.module';
 import { NotificationsModule } from '../notifications/notifications.module';
@@ -26,6 +29,7 @@ import { AuditModule } from '../audit/audit.module';
       PlateDetection,
       AccessAttempt,
       VehiclePassage,
+      VehicleCrossing,
       Camera,
     ]),
     VehiclesModule,
@@ -38,8 +42,12 @@ import { AuditModule } from '../audit/audit.module';
     AuditModule,
     forwardRef(() => VisitsModule),
   ],
-  providers: [DetectionsService, VehiclePassagesService],
-  controllers: [DetectionsController],
-  exports: [DetectionsService],
+  providers: [
+    DetectionsService,
+    VehiclePassagesService,
+    VehicleCrossingsService,
+  ],
+  controllers: [DetectionsController, VehicleCrossingsController],
+  exports: [DetectionsService, VehicleCrossingsService],
 })
 export class DetectionsModule {}

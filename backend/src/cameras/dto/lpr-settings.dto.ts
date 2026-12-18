@@ -4,6 +4,7 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsDefined,
   IsIn,
   IsInt,
@@ -451,6 +452,14 @@ export class LprSettingsDto {
   @Min(MIN_PLATE_ROTATION_DEG)
   @Max(MAX_PLATE_ROTATION_DEG)
   plateRotationDeg?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'La cámara CUENTA los vehículos que entran o salen del condominio (alimenta el total de la lectura de patentes). Regla de métricas: el worker la ignora. Ausente = false. Solo booleano estricto',
+  })
+  @IfDefined()
+  @IsBoolean()
+  countsTraffic?: boolean;
 }
 
 /** Body de `PATCH /cameras/:id/lpr-settings`. */
@@ -502,5 +511,6 @@ export function toStoredLprSettings(dto: LprSettingsDto): LprSettings | null {
   if (dto.plateRotationDeg !== undefined) {
     out.plateRotationDeg = dto.plateRotationDeg;
   }
+  if (dto.countsTraffic !== undefined) out.countsTraffic = dto.countsTraffic;
   return Object.keys(out).length > 0 ? out : null;
 }

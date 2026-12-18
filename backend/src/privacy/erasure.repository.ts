@@ -56,6 +56,24 @@ export interface MatchedDetection extends MatchedRecord {
   fullFrameKey: string | null;
 }
 
+/** Cruce de vehículo cuya foto o patente corresponde al titular. */
+export interface MatchedCrossing extends MatchedRecord {
+  /** Claves de las imágenes en R2 (la supresión las borra por clave). */
+  snapshotKey: string | null;
+  frameKey: string | null;
+}
+
+/**
+ * Claves de R2 de cruces ya borradas (o inexistentes) que se pueden vaciar,
+ * por separado (un fallo en una conserva solo su referencia). `read` son las
+ * claves LEÍDAS: el UPDATE se condiciona a ellas.
+ */
+export interface ClearedCrossingKeys {
+  read: readonly MatchedCrossing[];
+  snapshotIds: readonly string[];
+  frameIds: readonly string[];
+}
+
 /** Vínculos de una notificación con registros (en `data`). */
 export interface NotificationLinks {
   visitIds: readonly string[];
@@ -87,6 +105,18 @@ export interface ErasureTransaction {
     ids: readonly string[],
     cleared: ClearedDetectionKeys,
   ) => Promise<AnonymizedDetections>;
+  /**
+   * Cruces de vehículo (solo por patente) cuya patente emitida, o la de la
+   * pasada a la que se enlazaron, es la del titular: su foto muestra el
+   * vehículo. Debe correr ANTES de `anonymizePassages` (que enmascara la
+   * patente por la que se encuentran los cruces enlazados).
+   */
+  findCrossings: (
+    request: SubjectErasureRequest,
+    limit: number,
+  ) => Promise<MatchedCrossing[]>;
+  /** Enmascara la patente y vacía las claves de R2 ya borradas; devuelve cuántos. */
+  anonymizeCrossings: (cleared: ClearedCrossingKeys) => Promise<number>;
   /**
    * Enmascara SIEMPRE (sin la excepción de ventana de la retención) las
    * pasadas (`vehicle_passages`) de esa patente, salvo las que esperan al
@@ -316,6 +346,61 @@ export function createErasureTransaction(
       return anonymizeDetectionsWith(execute, detectionIds, cleared, {
         ignorePassageWindow: true,
       });
+    },
+
+    async findCrossings(request, limit) {
+      if (request.kind !== 'plate') {
+        return [];
+      }
+      const rows = rowsOf(
+        await execute(
+          `SELECT c."id", c."snapshotKey", c."frameKey"
+           FROM "vehicle_crossings" c
+           WHERE c."organizationId" = $1 AND c."anonymizedAt" IS NULL
+             AND (${plateKeySql('c."plate"')} = $2
+               OR c."passageId" IN (
+                 SELECT p."id" FROM "vehicle_passages" p
+                 WHERE p."organizationId" = $1 AND ${plateKeySql('p."plate"')} = $2))
+           ORDER BY c."crossedAt" LIMIT $3`,
+          [request.organizationId, request.key, limit],
+        ),
+      );
+      return rows.map((row) => ({
+        id: requiredString(row.id, 'id'),
+        snapshotKey: stringOrNull(row.snapshotKey),
+        frameKey: stringOrNull(row.frameKey),
+      }));
+    },
+
+    async anonymizeCrossings(cleared) {
+      if (cleared.read.length === 0) {
+        return 0;
+      }
+      const [row] = rowsOf(
+        await execute(
+          `WITH updated AS (
+             UPDATE "vehicle_crossings" c
+             SET "plate" = CASE WHEN c."plate" IS NULL THEN NULL ELSE $1 END,
+                 "snapshotKey" = CASE WHEN c."id" = ANY($2::uuid[]) THEN NULL ELSE c."snapshotKey" END,
+                 "frameKey" = CASE WHEN c."id" = ANY($3::uuid[]) THEN NULL ELSE c."frameKey" END,
+                 "anonymizedAt" = now()
+             FROM unnest($4::uuid[], $5::text[], $6::text[]) AS r("rowId", "rowSnapshot", "rowFrame")
+             WHERE c."id" = r."rowId" AND c."anonymizedAt" IS NULL
+               AND c."snapshotKey" IS NOT DISTINCT FROM r."rowSnapshot"
+               AND c."frameKey" IS NOT DISTINCT FROM r."rowFrame"
+             RETURNING 1
+           ) SELECT count(*)::int AS "affected" FROM updated`,
+          [
+            MASKED_PLATE,
+            [...cleared.snapshotIds],
+            [...cleared.frameIds],
+            cleared.read.map((c) => c.id),
+            cleared.read.map((c) => c.snapshotKey),
+            cleared.read.map((c) => c.frameKey),
+          ],
+        ),
+      );
+      return firstNumber([row], 'affected');
     },
 
     async anonymizePassages(request) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { makeAttempt } from '@/test/traceFixtures'
+import { makeAttempt, makeCrossing } from '@/test/traceFixtures'
 import { buildVehicleCsv, escapeCsvCell, formatLocalDateTime, VEHICLE_CSV_HEADERS } from './traceCsv'
 
 const NOW = new Date(2026, 11, 5, 19, 0, 0)
@@ -60,5 +60,28 @@ describe('formatLocalDateTime', () => {
   it('usa la hora local, no UTC', () => {
     expect(formatLocalDateTime(new Date(2026, 0, 2, 3, 4, 5).toISOString())).toBe('2026-01-02 03:04:05')
     expect(formatLocalDateTime('basura')).toBe('')
+  })
+})
+
+describe('buildVehicleCsv con vehículos sin patente leída', () => {
+  it('agrega la fila con fecha, cámara y sentido; sin patente ni quién, y la mezcla por hora', () => {
+    const attempt = makeAttempt() // 18:04:12
+    const crossing = makeCrossing({ crossedAt: new Date(2026, 11, 5, 18, 10, 30).toISOString(), direction: 'exit', cameraName: 'Portón HD' })
+
+    const csv = buildVehicleCsv([attempt], NOW, [crossing])
+    const lines = csv.slice(1).split('\r\n')
+
+    expect(lines[1]).toBe('2026-12-05 18:10:30,Vehículo sin patente leída,,,Portón HD,Salida,,,,Sí')
+    expect(lines[2].startsWith('2026-12-05 18:04:12,Permitido,KJTR42')).toBe(true)
+  })
+
+  it('sin foto dice "No" y sin nombre de cámara usa el id', () => {
+    const csv = buildVehicleCsv([], NOW, [makeCrossing({ hasSnapshot: false, hasFrame: false, cameraName: null, cameraId: 'cam-7' })])
+
+    expect(csv.split('\r\n')[1]).toBe('2026-12-05 18:10:30,Vehículo sin patente leída,,,cam-7,Entrada,,,,No')
+  })
+
+  it('sin cruces el resultado es el de siempre', () => {
+    expect(buildVehicleCsv([makeAttempt()], NOW, [])).toBe(buildVehicleCsv([makeAttempt()], NOW))
   })
 })

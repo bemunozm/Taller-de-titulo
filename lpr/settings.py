@@ -310,6 +310,11 @@ class Settings(BaseSettings):
     # Un id nuevo que nace cerca de uno perdido hace <= estos segundos hereda su id
     # canonico (el vehiculo es el mismo). 0 = sin reenlace.
     LPR_VEHICLE_RELINK_SECONDS: float = Field(2.0, ge=0, le=10)
+    # Cruces de vehiculo (con o sin patente): cada vehiculo que cruza la linea de direccion de una
+    # camara LPR se envia UNA vez a POST /detections/vehicle-crossings (total de vehiculos que entran
+    # o salen, base del porcentaje de lectura de patentes). False = el worker no emite cruces. Solo por
+    # entorno. Las camaras sin directionLine valida nunca emiten cruces.
+    LPR_EMIT_VEHICLE_CROSSINGS: bool = True
     # Tras confirmar la patente de un vehiculo vivo con participacion ganadora < 0.8,
     # espera hasta estos segundos por mas lecturas antes de emitir. 0 = no esperar.
     LPR_VOTE_SETTLE_SECONDS: float = Field(1.0, ge=0, le=10)

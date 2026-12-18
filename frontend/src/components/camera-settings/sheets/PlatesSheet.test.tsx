@@ -1053,6 +1053,49 @@ describe('PlatesSheet: solo lectura', () => {
   })
 })
 
+describe('PlatesSheet: cuenta los vehículos del acceso', () => {
+  const COUNTS = { name: 'Cuenta los vehículos del acceso' }
+
+  it('sin configuración está apagado, con su ayuda, y no viaja al guardar', async () => {
+    const { user } = await renderSheet(null)
+
+    expect(screen.getByRole('switch', COUNTS)).toHaveAttribute('aria-checked', 'false')
+    expect(screen.getByText('Úsalo solo en la cámara del portón; las exteriores ven la calle.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', SAVE))
+    await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
+    expect(lastSavedPayload()).toEqual({ action: 'register' })
+  })
+
+  it('al encenderlo viaja countsTraffic true junto al resto de la configuración', async () => {
+    const { user } = await renderSheet({ action: 'register', direction: 'both', directionLine: LINE })
+
+    await user.click(screen.getByRole('switch', COUNTS))
+    expect(screen.getByRole('switch', COUNTS)).toHaveAttribute('aria-checked', 'true')
+    await user.click(screen.getByRole('button', SAVE))
+
+    await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
+    expect(lastSavedPayload()).toEqual({ action: 'register', direction: 'both', countsTraffic: true, directionLine: LINE })
+  })
+
+  it('carga encendido, y al apagarlo se guarda sin la clave (ausente = no cuenta)', async () => {
+    const { user } = await renderSheet({ action: 'register', countsTraffic: true })
+
+    expect(screen.getByRole('switch', COUNTS)).toHaveAttribute('aria-checked', 'true')
+    await user.click(screen.getByRole('switch', COUNTS))
+    await user.click(screen.getByRole('button', SAVE))
+
+    await waitFor(() => expect(cameraApi.updateCameraLprSettings).toHaveBeenCalledTimes(1))
+    expect(lastSavedPayload()).toEqual({ action: 'register' })
+  })
+
+  it('sin permiso para editar queda deshabilitado', async () => {
+    await renderSheet({ action: 'register', countsTraffic: true }, { canEdit: false })
+
+    expect(screen.getByRole('switch', COUNTS)).toBeDisabled()
+    expect(screen.getByRole('switch', COUNTS)).toHaveAttribute('aria-checked', 'true')
+  })
+})
+
 describe('PlatesSheet: recarga automática', () => {
   it('no vuelve a pedir la configuración al recuperar la conexión ni al volver a la ventana', async () => {
     const { queryClient } = await renderSheet({ action: 'register' })

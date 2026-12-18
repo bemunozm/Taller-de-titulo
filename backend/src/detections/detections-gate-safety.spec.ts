@@ -51,6 +51,16 @@ const GATE_CAMERA = {
 
 const dto: CreatePlateDetectionDto = { cameraId: CAMERA_ID, plate: 'ABCD12' };
 
+/** Ningún `update` del repositorio toca la decisión ni el motivo: solo `openOrderedAt`. */
+function expectOnlyOpenOrderedWritten(repo: { update: jest.Mock }): void {
+  const calls = repo.update.mock.calls as Array<
+    [unknown, Record<string, unknown>]
+  >;
+  for (const [, set] of calls) {
+    expect(Object.keys(set)).toEqual(['openOrderedAt']);
+  }
+}
+
 /**
  * Punto de integración del interlock en `DetectionsService`: con un
  * `GateSafetyService` REAL y la señal de presencia controlada por el test.
@@ -252,8 +262,9 @@ describe('DetectionsService — interlock de la puerta peatonal (apertura por pa
     expect(writes[writes.length - 1]).toMatch(
       /Apertura retenida \d+ s: persona en la puerta peatonal$/,
     );
-    // La decisión del intento NO se reescribe (solo el texto del motivo).
-    expect(attemptsRepo.update).not.toHaveBeenCalled();
+    // La decisión del intento NO se reescribe (solo el texto del motivo); lo único que se
+    // escribe con `update` es el instante de la orden (`openOrderedAt`, métrica de respuesta).
+    expectOnlyOpenOrderedWritten(attemptsRepo);
     // El desenlace reemplaza al sufijo de "retenida" en la misma sentencia (un solo sufijo al final).
     expect(reasonQb.qb.set).toHaveBeenCalledTimes(2);
     expect(reasonQb.qb.setParameters).toHaveBeenLastCalledWith(
@@ -334,7 +345,7 @@ describe('DetectionsService — interlock de la puerta peatonal (apertura por pa
     await reportPresence(false);
     await jest.advanceTimersByTimeAsync(500);
 
-    expect(attemptsRepo.update).not.toHaveBeenCalled();
+    expectOnlyOpenOrderedWritten(attemptsRepo);
     const sets = reasonQb.qb.set.mock.calls.map((call) =>
       (call[0] as { reason: () => string }).reason(),
     );

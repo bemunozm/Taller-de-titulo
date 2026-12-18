@@ -1,4 +1,4 @@
-import type { MetricsOverview, ResponseMetrics } from '@/types/metrics'
+import type { GateResponseMetrics, MetricsOverview, PlateReadRateMetrics, ResponseMetrics } from '@/types/metrics'
 
 export function responseData(overrides: Partial<ResponseMetrics> = {}): ResponseMetrics {
   return {
@@ -33,6 +33,64 @@ export function hourlyCells() {
   return data
 }
 
+/** 168 celdas: de día entra y sale gente; de noche menos y se lee menos. */
+export function plateReadHourlyCells(): PlateReadRateMetrics['hourly'] {
+  const cells: PlateReadRateMetrics['hourly'] = []
+  for (let weekday = 1; weekday <= 7; weekday += 1) {
+    for (let hour = 0; hour < 24; hour += 1) {
+      const day = hour >= 7 && hour < 20
+      const crossings = day ? 4 : hour >= 22 || hour < 5 ? 0 : 1
+      cells.push({ weekday, hour, crossings, read: day ? (hour === 8 ? 3 : 4) : crossings })
+    }
+  }
+  return cells
+}
+
+export function plateReadRateData(overrides: Partial<PlateReadRateMetrics> = {}): PlateReadRateMetrics {
+  return {
+    targetRate: 80,
+    band: { start: '07:00', end: '20:00', startMinutes: 420, endMinutes: 1200, timezone: 'America/Santiago' },
+    countingCameras: [{ id: 'c1', name: 'Portón 1' }],
+    totals: { crossings: 100, read: 84, unread: 16, readRate: 84, bySelf: 70, byOtherCamera: 14 },
+    daytime: { crossings: 80, read: 68, unread: 12, readRate: 85, meetsTarget: true },
+    nighttime: { crossings: 20, read: 16, unread: 4, readRate: 80 },
+    daily: [
+      { date: '2026-12-03', crossings: 40, read: 34, readRate: 85, daytimeCrossings: 32, daytimeRead: 28, daytimeReadRate: 87.5 },
+      { date: '2026-12-04', crossings: 60, read: 50, readRate: 83.3, daytimeCrossings: 48, daytimeRead: 38, daytimeReadRate: 79.2 },
+      { date: '2026-12-05', crossings: 0, read: 0, readRate: null, daytimeCrossings: 0, daytimeRead: 0, daytimeReadRate: null },
+    ],
+    hourly: plateReadHourlyCells(),
+    byReadingCamera: [
+      { id: 'c1', name: 'Portón 1', read: 70 },
+      { id: 'c2', name: 'Acceso HD', read: 14 },
+    ],
+    ...overrides,
+  }
+}
+
+export function gateResponseData(overrides: Partial<GateResponseMetrics> = {}): GateResponseMetrics {
+  return {
+    n: 40,
+    medianMs: 3100,
+    p95Ms: 5200,
+    averageMs: 3300,
+    withinTarget: 37,
+    withinTargetPct: 92.5,
+    targetMs: 5000,
+    targetRate: 95,
+    excluded: 2,
+    stages: [
+      { key: 'appear_to_first_read', medianMs: 900, p95Ms: 1800, averageMs: 1000 },
+      { key: 'first_read_to_emit', medianMs: 1200, p95Ms: 2200, averageMs: 1300 },
+      { key: 'emit_to_decision', medianMs: 450, p95Ms: 900, averageMs: 500 },
+      { key: 'decision_to_order', medianMs: 20, p95Ms: 60, averageMs: 30 },
+      { key: 'order_to_confirm', medianMs: 400, p95Ms: 700, averageMs: 470 },
+    ],
+    total: { key: 'appear_to_confirm', medianMs: 3100, p95Ms: 5200, averageMs: 3300 },
+    ...overrides,
+  }
+}
+
 export function overviewFixture(overrides: Partial<MetricsOverview> = {}): MetricsOverview {
   return {
     range: { from: '2026-11-08T03:00:00.000Z', to: '2026-12-08T18:32:00.000Z', timezone: 'America/Santiago' },
@@ -58,6 +116,8 @@ export function overviewFixture(overrides: Partial<MetricsOverview> = {}): Metri
     },
     visits: { ok: true, data: { total: 214, vehicular: 130, pedestrian: 84, typicalStayMinutes: 100 } },
     alerts: { ok: true, data: { total: 18, reviewed: 15, open: 3 } },
+    plateReadRate: { ok: true, data: plateReadRateData() },
+    gateResponse: { ok: true, data: gateResponseData() },
     ...overrides,
   }
 }

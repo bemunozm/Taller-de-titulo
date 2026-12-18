@@ -497,6 +497,14 @@ export class VehiclePassagesService {
           requestedByCameraId: attempt.requestedByCameraId ?? null,
           respondedBy: null,
           respondedAt: null,
+          // Instantes de la apertura automática de la lectura que promovió (gateResponse):
+          // sin ellos la apertura promovida cae en `excluded`.
+          vehicleFirstSeenAt: attempt.vehicleFirstSeenAt ?? null,
+          wokeAt: attempt.wokeAt ?? null,
+          firstPlateReadAt: attempt.firstPlateReadAt ?? null,
+          crossedAt: attempt.crossedAt ?? null,
+          emittedAt: attempt.emittedAt ?? null,
+          decidedAt: attempt.decidedAt ?? null,
         });
         saved = await manager.save(AccessAttempt, existing);
       } else {

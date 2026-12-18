@@ -31,6 +31,8 @@ import { PlatesAdvancedFields, type PlatesAdvancedValues } from './PlatesAdvance
 import {
   ACCESS_WARNING,
   ACTION_HELP,
+  COUNTS_TRAFFIC_HELP,
+  COUNTS_TRAFFIC_LABEL,
   LINE_CROSSING_LABEL,
   LINE_PRIORITY_NOTE,
   MEANING_RADIO_HELP,
@@ -448,6 +450,18 @@ function PlatesSheetForm({ camera, canEdit, initial, onClose, exit }: FormProps)
             {errors.emitOn}
           </p>
         ) : null}
+        <div className="flex items-start justify-between gap-4 pt-1">
+          <div className="flex min-w-0 flex-col gap-1">
+            <span className="text-sm font-semibold text-fg">{COUNTS_TRAFFIC_LABEL}</span>
+            <p className="text-[13px] leading-snug text-fg-muted">{COUNTS_TRAFFIC_HELP}</p>
+          </div>
+          <ToggleSwitch
+            label={COUNTS_TRAFFIC_LABEL}
+            checked={fields.countsTraffic}
+            disabled={!canEdit}
+            onChange={(checked) => update({ countsTraffic: checked })}
+          />
+        </div>
         {state.line && fixedMeaning === null ? (
           <div className="flex flex-col gap-1">
             <RadioChoice<TravelMeaning>

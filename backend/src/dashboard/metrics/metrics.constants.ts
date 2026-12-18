@@ -30,3 +30,29 @@ export const RESPONSE_BUCKET_KEYS = [
   '3to5',
   'gt5',
 ] as const;
+
+/** Meta de tesis: % de vehículos contados cuya patente se leyó, en la franja diurna. */
+export const PLATE_READ_TARGET_RATE = 80;
+
+/**
+ * Meta de la respuesta de apertura (`gateResponse`): desde que el vehículo
+ * aparece hasta que el ESP32 confirma el pulso. Misma meta y mismo
+ * porcentaje que la decisión del sistema (`response`).
+ */
+export const GATE_RESPONSE_TARGET_MS = RESPONSE_TARGET_MS;
+export const GATE_RESPONSE_TARGET_RATE = RESPONSE_TARGET_RATE;
+
+/**
+ * Tramos de la respuesta de apertura, en orden (nombres estables del
+ * contrato `contracts/metrics-lpr.json`).
+ */
+export const GATE_STAGE_KEYS = [
+  'appear_to_first_read',
+  'first_read_to_emit',
+  'emit_to_decision',
+  'decision_to_order',
+  'order_to_confirm',
+] as const;
+
+/** Total desde la aparición hasta la confirmación del relé. */
+export const GATE_TOTAL_KEY = 'appear_to_confirm';

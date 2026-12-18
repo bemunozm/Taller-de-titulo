@@ -95,9 +95,9 @@ export function ResponseHero({ section, onRetry }: ResponseHeroProps) {
     return (
       <section aria-labelledby="metrics-response" className={HERO_CLASS}>
         <div className="flex flex-col gap-1.5">
-          <span className={LABEL_CLASS}>Respuesta del portón</span>
+          <span className={LABEL_CLASS}>Decisión del sistema</span>
           <h2 id="metrics-response" className="text-[22px] font-medium sm:text-[26px]">
-            ¿El portón responde a tiempo?
+            ¿El sistema decide a tiempo?
           </h2>
         </div>
         <div role="alert" className="flex flex-col items-start justify-center gap-3">
@@ -120,10 +120,13 @@ export function ResponseHero({ section, onRetry }: ResponseHeroProps) {
     <section aria-labelledby="metrics-response" className={HERO_CLASS}>
       <div className="flex min-w-0 flex-col gap-[18px]">
         <div className="flex flex-col gap-1.5">
-          <span className={LABEL_CLASS}>Respuesta del portón</span>
+          <span className={LABEL_CLASS}>Decisión del sistema</span>
           <h2 id="metrics-response" className="text-[22px] leading-tight font-medium sm:text-[26px]">
-            ¿El portón responde a tiempo?
+            ¿El sistema decide a tiempo?
           </h2>
+          <p className="max-w-[420px] text-sm text-pass-tone-muted">
+            Mide desde que la patente queda confirmada hasta que el sistema decide si abre. No incluye lo que pasa antes ni la confirmación del portón: eso está en «Respuesta del portón».
+          </p>
         </div>
 
         {rate === null ? (

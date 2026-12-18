@@ -4,10 +4,18 @@ import type { AccessAttempt, AnomalyListItem } from '@/api/DetectionsAPI'
 import { LicensePlate } from '@/components/visits/LicensePlate'
 import { getAttemptDirection, getDirectionLabel, getEffectiveDecision, type AttemptDirection } from '@/helpers/accessDecision'
 import { alertAiText, alertTypeText } from '@/helpers/alertLabels'
-import { anomalySnapshotPath, pedestrianPassageSnapshotPath, plateCropPath, plateFramePath } from '@/helpers/mediaPaths'
+import {
+  anomalySnapshotPath,
+  pedestrianPassageSnapshotPath,
+  plateCropPath,
+  plateFramePath,
+  vehicleCrossingFramePath,
+  vehicleCrossingSnapshotPath,
+} from '@/helpers/mediaPaths'
 import { pedestrianDirectionMeta } from '@/helpers/pedestrianPassage'
 import { getVehicleSummary } from '@/helpers/vehicleSummary'
 import type { PedestrianPassageListItem } from '@/types/pedestrianPassage'
+import type { VehicleCrossingItem } from '@/types/vehicleCrossing'
 import { EventRow } from './EventRow'
 import { AlertRiskTag, AlertStatusTag, DecisionTag, TraceTag } from './TraceTag'
 
@@ -54,6 +62,29 @@ export function VehicleRow({ attempt, now, ...base }: VehicleRowProps) {
       direction={<DirectionCell direction={getAttemptDirection(attempt)} />}
       tags={<DecisionTag decision={decision} reason={attempt.reason} />}
       dimmed={decision === 'Duplicado'}
+    />
+  )
+}
+
+interface CrossingRowProps extends RowBase {
+  crossing: VehicleCrossingItem
+  /** Id de la fila (el del cruce con su prefijo): es el que va en la URL. */
+  rowId: string
+}
+
+/** Un vehículo que pasó por la línea y cuya patente no se pudo leer: sin patente que dibujar. */
+export function CrossingRow({ crossing, rowId, ...base }: CrossingRowProps) {
+  const camera = crossing.cameraName ?? NO_CAMERA
+  return (
+    <EventRow
+      {...base}
+      id={rowId}
+      time={crossing.crossedAt}
+      thumbPath={vehicleCrossingSnapshotPath(crossing) ?? vehicleCrossingFramePath(crossing)}
+      title="Vehículo sin patente leída"
+      subtitle={`${camera} · ${crossing.direction === 'entry' ? 'Entró' : 'Salió'} sin que se leyera la patente`}
+      direction={<DirectionCell direction={crossing.direction} />}
+      tags={<TraceTag label="Sin patente" tone="warning" />}
     />
   )
 }

@@ -208,6 +208,19 @@ describe('buildAuditDiff: formas nuevas del contrato', () => {
     ])
   })
 
+  it('ajustes del lector: "cuenta los vehículos del acceso" y "cuándo registra" con rótulos propios', () => {
+    const diff = buildAuditDiff({
+      action: 'UPDATE',
+      entityType: 'Camera',
+      oldValue: { enableLpr: true, lprSettings: { countsTraffic: false, emitOn: 'read' } },
+      newValue: { enableLpr: true, lprSettings: { countsTraffic: true, emitOn: 'lineCrossing' } },
+    })
+    expect(rows(diff).map((row) => [row.label, row.before?.text, row.after?.text])).toEqual([
+      ['Cuándo registra la patente', 'Al leerla', 'Solo al cruzar la línea'],
+      ['Cuenta los vehículos del acceso', 'No', 'Sí'],
+    ])
+  })
+
   it('miembros de una familia: memberCount antes y después', () => {
     const diff = buildAuditDiff({ action: 'UPDATE', entityType: 'Family', oldValue: { id: 'f', memberCount: 2 }, newValue: { id: 'f', memberCount: 3 } })
     expect(rows(diff)[0]).toMatchObject({ label: 'Miembros', before: { text: '2' }, after: { text: '3' } })

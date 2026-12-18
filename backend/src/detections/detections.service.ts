@@ -4,16 +4,18 @@ import {
   forwardRef,
   Inject,
   Logger,
+  Optional,
   BadRequestException,
   ConflictException,
   ForbiddenException,
   type OnModuleDestroy,
+  type OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash, randomUUID } from 'node:crypto';
 import { hasActiveVisitHost } from '../visits/visit-host';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, type SelectQueryBuilder } from 'typeorm';
+import { IsNull, Repository, type SelectQueryBuilder } from 'typeorm';
 import { MediaService, type MediaImage } from '../storage/media.service';
 import { decodeOptionalJpegBase64 } from '../storage/jpeg-image';
 import { plateCropKey, plateFrameKey } from '../storage/object-keys';
@@ -91,6 +93,9 @@ import {
 } from '../cameras/lpr-settings';
 import { VehiclePassage } from './entities/vehicle-passage.entity';
 import { VehiclePassagesService } from './vehicle-passages.service';
+import { VehicleCrossingsService } from './vehicle-crossings.service';
+import { attemptTimingOf } from './access-timing';
+import type { DoorOpenConfirmation } from '../hub/hub.gateway';
 import {
   directionMismatchReason,
   lineCrossingBlockReason,
@@ -98,6 +103,9 @@ import {
   readDirection,
   verifyReadingSource,
 } from './vehicle-passage-direction';
+
+/** Tope de órdenes de apertura automática recordadas hasta su confirmación. */
+const ORDERED_ATTEMPTS_MAX = 500;
 
 /** Un solo aviso por vehículo de residente sin propietario cada 24 h (no en cada pasada). */
 const RESIDENT_WITHOUT_OWNER_DEDUPE_SECONDS = 24 * 60 * 60;
@@ -229,7 +237,7 @@ function cameraDecidesAccess(
 }
 
 @Injectable()
-export class DetectionsService implements OnModuleDestroy {
+export class DetectionsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(DetectionsService.name);
   /** Subidas de imágenes en vuelo (no bloquean la decisión de acceso). */
   private readonly inFlightUploads = new Set<Promise<void>>();
@@ -257,6 +265,9 @@ export class DetectionsService implements OnModuleDestroy {
     configService: ConfigService,
     private readonly passages: VehiclePassagesService,
     private readonly gateSafety: GateSafetyService,
+    // Cruces de vehículo (re-vinculación tardía al guardar una pasada). Opcional: los
+    // specs que construyen el servicio a mano no lo necesitan.
+    @Optional() private readonly crossings?: VehicleCrossingsService,
   ) {
     this.exitCooldownMs =
       parseVisitExitCooldownMinutes(
@@ -551,8 +562,54 @@ export class DetectionsService implements OnModuleDestroy {
     }
   }
 
+  /** Confirmación del módulo (`relay_pulsed`) -> `openConfirmedAt` del intento que originó la orden. */
+  private unsubscribeConfirmations: (() => void) | null = null;
+  /**
+   * `commandId` de las órdenes de apertura AUTOMÁTICA aún sin confirmar -> id del
+   * intento que las originó (solo en memoria: la confirmación llega en segundos;
+   * acotado, igual que las órdenes pendientes del hub).
+   */
+  private readonly orderedAttempts = new Map<string, string>();
+
+  onModuleInit(): void {
+    if (typeof this.hubGateway.onDoorOpenConfirmed === 'function') {
+      this.unsubscribeConfirmations = this.hubGateway.onDoorOpenConfirmed(
+        (confirmation) => this.recordOpenConfirmed(confirmation),
+      );
+    }
+  }
+
   async onModuleDestroy(): Promise<void> {
+    this.unsubscribeConfirmations?.();
+    this.unsubscribeConfirmations = null;
     await this.flushImageUploads();
+  }
+
+  /**
+   * Guarda el instante en que el ESP32 confirmó la apertura (`relay_pulsed`) en
+   * el intento ligado a la orden, solo la PRIMERA vez (condicionado a
+   * `openConfirmedAt IS NULL`). Fire-and-forget y a prueba de fallos: la
+   * métrica nunca puede afectar al hub.
+   */
+  private recordOpenConfirmed(confirmation: DoorOpenConfirmation): void {
+    const attemptId = this.orderedAttempts.get(confirmation.commandId);
+    if (!attemptId) return;
+    this.orderedAttempts.delete(confirmation.commandId);
+    // `Promise.resolve().then`: un fallo (incluso síncrono) nunca llega al hub.
+    const task = Promise.resolve()
+      .then(() =>
+        this.attemptsRepo.update(
+          { id: attemptId, openConfirmedAt: IsNull() },
+          { openConfirmedAt: new Date(confirmation.confirmedAt) },
+        ),
+      )
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        this.logger.error(
+          `No se pudo guardar la confirmación de la apertura del intento ${attemptId}: ${errorMessage(error)}`,
+        );
+      });
+    this.track(task);
   }
 
   private async ingestDetection(
@@ -621,6 +678,8 @@ export class DetectionsService implements OnModuleDestroy {
       throw error;
     }
     this.settleImages(uploads, claim.detection.id);
+    // Cruces de vehículo sin patente que esperaban esta pasada (fire-and-forget).
+    this.crossings?.relinkPassage(claim.passage.id);
     if (claim.kind === 'sighting') {
       this.logger.log(
         `Detección ${claim.detection.id} (${maskPlate(dto.plate)}) agregada como evidencia de la pasada ${claim.passage.id}`,
@@ -904,7 +963,8 @@ export class DetectionsService implements OnModuleDestroy {
     // Si el LPR envió detectionTimestamp, usar ese valor para mayor precisión
     // Sino, usar createdAt (timestamp de recepción en backend)
     const t1 = saved.detectionTimestamp || saved.createdAt.getTime();
-    const responseTimeMs = Date.now() - t1;
+    const decidedAtMs = Date.now();
+    const responseTimeMs = decidedAtMs - t1;
 
     const att = this.attemptsRepo.create({
       detection: saved,
@@ -918,6 +978,10 @@ export class DetectionsService implements OnModuleDestroy {
       residente,
       responseTimeMs, // Guardar métrica de tiempo de respuesta
       organizationId: saved.organizationId, // Tarea #19: hereda de la detección
+      // Instantes del camino de apertura automática (gateResponse). `openOrderedAt` y
+      // `openConfirmedAt` los completan `openGateWhenSafe` y el hub después.
+      ...attemptTimingOf(dto.meta?.timing, saved.detectionTimestamp),
+      decidedAt: new Date(decidedAtMs),
     });
 
     const result = await this.passages.saveAttempt(att, passage, {
@@ -1104,10 +1168,14 @@ export class DetectionsService implements OnModuleDestroy {
       saved.organizationId,
       () => {
         const commandId = randomUUID();
+        // Instante de la orden (tras el interlock, si lo hubo): fin del tramo "decisión -> orden".
+        const orderedAt = new Date();
+        this.rememberOrderedAttempt(commandId, attempt.id);
         this.orderVehicularOpen(saved.organizationId, plate, commandId, {
           source: 'lpr',
           detectionId: saved.id,
         });
+        this.recordOpenOrdered(attempt.id, orderedAt);
         return commandId;
       },
       (outcome) => {
@@ -1133,6 +1201,34 @@ export class DetectionsService implements OnModuleDestroy {
       );
     }
     await written;
+  }
+
+  private rememberOrderedAttempt(commandId: string, attemptId: string): void {
+    while (this.orderedAttempts.size >= ORDERED_ATTEMPTS_MAX) {
+      const oldest = this.orderedAttempts.keys().next();
+      if (oldest.done) break;
+      this.orderedAttempts.delete(oldest.value);
+    }
+    this.orderedAttempts.set(commandId, attemptId);
+  }
+
+  /** Guarda `openOrderedAt` del intento (best-effort, fuera del camino crítico). */
+  private recordOpenOrdered(attemptId: string, orderedAt: Date): void {
+    // `Promise.resolve().then`: un fallo (incluso síncrono) nunca interrumpe la apertura.
+    const task = Promise.resolve()
+      .then(() =>
+        this.attemptsRepo.update(
+          { id: attemptId },
+          { openOrderedAt: orderedAt },
+        ),
+      )
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        this.logger.error(
+          `No se pudo guardar el instante de la orden de apertura del intento ${attemptId}: ${errorMessage(error)}`,
+        );
+      });
+    this.track(task);
   }
 
   /** Desenlace de una apertura retenida: auditoría, texto del intento y aviso. */

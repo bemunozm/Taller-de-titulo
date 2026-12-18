@@ -1,0 +1,169 @@
+{
+  "description": "Forma EXACTA de las secciones nuevas de GET /api/v1/dashboard/metrics/overview para las dos metricas LPR de la tesis: (1) lectura de patentes diurna >= 80 %, (2) tiempo de respuesta de apertura del porton. Se agregan al objeto existente junto a response, outcomes, daily, hourly, cameras, visits y alerts; cada una viene como MetricsSection { ok: true, data } | { ok: false } (Promise.allSettled: si una falla, el resto se entrega). Definiciones y limitaciones: docs/modulos/metricas-lpr.md. Cruces: contracts/vehicle-crossings.json.",
+  "overviewKeys": {
+    "added": ["plateReadRate", "gateResponse"],
+    "unchanged": ["range", "generatedAt", "response", "outcomes", "daily", "hourly", "cameras", "visits", "alerts"],
+    "responseRename": "La seccion `response` NO cambia de forma ni de nombre en el cable. Su significado real es 'decision del sistema' (de la emision de la patente hasta justo antes de ordenar la apertura, o hasta el aviso al conserje): la UI la rotula 'Decision del sistema' para no confundirla con gateResponse."
+  },
+  "constants": {
+    "targetRate": { "value": 80, "unit": "%", "note": "meta de tesis: patentes leidas / vehiculos contados, en la franja diurna" },
+    "daytimeBand": {
+      "env": ["METRICS_DAYTIME_START", "METRICS_DAYTIME_END"],
+      "format": "HH:MM 24 h, zona America/Santiago",
+      "default": { "start": "07:00", "end": "20:00" },
+      "semantics": "diurno = start <= hora local del cruce < end (start inclusivo, end exclusivo); nocturno = el resto. start < end obligatorio. Opcionales: sin ellas rige el default; un valor invalido hace fallar la validacion del entorno en el arranque (nunca se ignora en silencio).",
+      "minutesOfDay": "startMinutes = HH*60+MM"
+    },
+    "gateTargetMs": { "value": 5000, "note": "la existente RESPONSE_TARGET_MS: desde que el vehiculo aparece hasta que el ESP32 confirma la apertura; cumple si total <= 5000 ms" },
+    "gateTargetRate": { "value": 95, "unit": "%", "note": "la existente RESPONSE_TARGET_RATE" }
+  },
+  "plateReadRate": {
+    "unitOfCount": "un cruce (vehicle_crossings) con counted=true, es decir, de una camara con lprSettings.countsTraffic=true (hoy Porton HD). Un vehiculo = un cruce. Se agrupa por crossedAt en America/Santiago.",
+    "read": "readBy IN ('self','other_camera'); unread = readBy 'none'",
+    "readRate": "read / crossings * 100 redondeado a 1 decimal; null si crossings = 0",
+    "data": {
+      "targetRate": 80,
+      "band": {
+        "start": "'07:00'",
+        "end": "'20:00'",
+        "startMinutes": 420,
+        "endMinutes": 1200,
+        "timezone": "America/Santiago"
+      },
+      "countingCameras": "[{ id: string, name: string }] camaras con countsTraffic=true del condominio (vacio = nada que contar: la UI explica como activarlo)",
+      "totals": {
+        "crossings": "number",
+        "read": "number",
+        "unread": "number",
+        "readRate": "number | null (0-100)",
+        "bySelf": "number: cruces con readBy=self",
+        "byOtherCamera": "number: cruces con readBy=other_camera"
+      },
+      "daytime": {
+        "crossings": "number",
+        "read": "number",
+        "unread": "number",
+        "readRate": "number | null",
+        "meetsTarget": "boolean | null: readRate >= 80; null si no hay cruces diurnos"
+      },
+      "nighttime": {
+        "crossings": "number",
+        "read": "number",
+        "unread": "number",
+        "readRate": "number | null"
+      },
+      "daily": "[{ date: 'YYYY-MM-DD' (dia de Chile, todos los dias del rango, ceros incluidos), crossings, read, readRate: number | null, daytimeCrossings, daytimeRead, daytimeReadRate: number | null }]",
+      "hourly": "EXACTAMENTE 168 celdas [{ weekday: 1..7 (ISO, 1=lunes), hour: 0..23 (hora de Chile), crossings, read }] ordenadas por weekday y luego hour; el % por celda lo calcula quien consume (read/crossings)",
+      "byReadingCamera": "[{ id: string, name: string, read: number }] de la camara que LEYO la patente de los cruces leidos (self = la camara del cruce; other_camera = la camara de la primera lectura de la pasada vinculada), orden por read DESC y nombre; solo camaras existentes (una eliminada se omite)"
+    },
+    "example": {
+      "ok": true,
+      "data": {
+        "targetRate": 80,
+        "band": { "start": "07:00", "end": "20:00", "startMinutes": 420, "endMinutes": 1200, "timezone": "America/Santiago" },
+        "countingCameras": [{ "id": "11111111-1111-4111-8111-111111111111", "name": "Portón HD" }],
+        "totals": { "crossings": 100, "read": 84, "unread": 16, "readRate": 84, "bySelf": 70, "byOtherCamera": 14 },
+        "daytime": { "crossings": 80, "read": 68, "unread": 12, "readRate": 85, "meetsTarget": true },
+        "nighttime": { "crossings": 20, "read": 16, "unread": 4, "readRate": 80 },
+        "daily": [{ "date": "2026-12-18", "crossings": 100, "read": 84, "readRate": 84, "daytimeCrossings": 80, "daytimeRead": 68, "daytimeReadRate": 85 }],
+        "hourly": [{ "weekday": 5, "hour": 8, "crossings": 12, "read": 10 }],
+        "byReadingCamera": [{ "id": "11111111-1111-4111-8111-111111111111", "name": "Portón HD", "read": 70 }]
+      }
+    },
+    "export": {
+      "endpoint": "GET /api/v1/dashboard/metrics/plate-read-rate/detailed?from&to",
+      "permission": "admin.dashboard; auditada como DATA_EXPORT",
+      "response": "{ range, rows, total, truncated } (tope METRICS_EXPORT_MAX_ROWS = 5000, de crossedAt mas nuevo a mas viejo)",
+      "row": {
+        "crossingId": "uuid",
+        "crossedAt": "ISO UTC",
+        "cameraId": "uuid | null",
+        "cameraName": "string | null",
+        "direction": "'entry' | 'exit'",
+        "readBy": "'self' | 'other_camera' | 'none'",
+        "readingCameraId": "uuid | null",
+        "readingCameraName": "string | null",
+        "daytime": "boolean (dentro de la franja diurna)"
+      },
+      "note": "Sin patente en ninguna forma. El CSV lo arma el frontend desde estas filas (mismo molde que response-time/detailed)."
+    }
+  },
+  "gateResponse": {
+    "unitOfCount": "un access_attempt con decision 'Permitido' abierto AUTOMATICAMENTE por la patente (sin respondedAt) que tiene vehicleFirstSeenAt y openConfirmedAt, con la cadena de instantes completa y monotona (vehicleFirstSeenAt <= firstPlateReadAt <= emittedAt <= decidedAt <= openOrderedAt <= openConfirmedAt). Agrupado por openConfirmedAt. Las aprobaciones del conserje, aperturas manuales y pendientes NO cuentan.",
+    "total": "appear_to_confirm = openConfirmedAt - vehicleFirstSeenAt: desde que el vehiculo aparece dentro de la zona de la camara hasta que el ESP32 confirma el pulso del rele (relay_pulsed).",
+    "stagesDefinition": {
+      "appear_to_first_read": "firstPlateReadAt - vehicleFirstSeenAt (aparicion, despertar del reposo y primera lectura)",
+      "first_read_to_emit": "emittedAt - firstPlateReadAt (voto, espera de direccion/asentamiento hasta emitir la patente; emittedAt = detectionTimestamp)",
+      "emit_to_decision": "decidedAt - emittedAt (POST, pasada, busqueda de vehiculo/visita y decision del backend)",
+      "decision_to_order": "openOrderedAt - decidedAt (notificaciones e interlock de la puerta peatonal hasta enviar hub:door_open)",
+      "order_to_confirm": "openConfirmedAt - openOrderedAt (red + hub + ESP32 hasta relay_pulsed)"
+    },
+    "stageKeysOrder": ["appear_to_first_read", "first_read_to_emit", "emit_to_decision", "decision_to_order", "order_to_confirm"],
+    "totalKey": "appear_to_confirm",
+    "data": {
+      "n": "number: intentos medidos",
+      "medianMs": "number | null (PERCENTILE_CONT(0.5) del total, entero)",
+      "p95Ms": "number | null (PERCENTILE_CONT(0.95) del total, entero)",
+      "averageMs": "number | null",
+      "withinTarget": "number: intentos con total <= targetMs",
+      "withinTargetPct": "number | null: withinTarget / n * 100 (1 decimal)",
+      "targetMs": 5000,
+      "targetRate": 95,
+      "excluded": "number: intentos Permitidos automaticos con openConfirmedAt a los que les falta timing o cuya cadena no es monotona (no entran a n; sirve para que la UI avise 'x sin timing completo')",
+      "stages": "[{ key: <uno de stageKeysOrder, en ese orden>, medianMs: number | null, p95Ms: number | null, averageMs: number | null }] siempre 5 entradas",
+      "total": "{ key: 'appear_to_confirm', medianMs, p95Ms, averageMs } (los mismos medianMs/p95Ms/averageMs de arriba; repetidos para que la barra apilada y la leyenda lean un solo tipo)"
+    },
+    "note": "La mediana de los tramos NO suma la mediana del total (las medianas no son aditivas): la barra apilada de la UI debe usar averageMs de cada tramo (que SI suma al averageMs del total) y mostrar las medianas como cifra secundaria.",
+    "example": {
+      "ok": true,
+      "data": {
+        "n": 40,
+        "medianMs": 3100,
+        "p95Ms": 5200,
+        "averageMs": 3300,
+        "withinTarget": 37,
+        "withinTargetPct": 92.5,
+        "targetMs": 5000,
+        "targetRate": 95,
+        "excluded": 2,
+        "stages": [
+          { "key": "appear_to_first_read", "medianMs": 900, "p95Ms": 1800, "averageMs": 1000 },
+          { "key": "first_read_to_emit", "medianMs": 1200, "p95Ms": 2200, "averageMs": 1300 },
+          { "key": "emit_to_decision", "medianMs": 450, "p95Ms": 900, "averageMs": 500 },
+          { "key": "decision_to_order", "medianMs": 20, "p95Ms": 60, "averageMs": 30 },
+          { "key": "order_to_confirm", "medianMs": 400, "p95Ms": 700, "averageMs": 470 }
+        ],
+        "total": { "key": "appear_to_confirm", "medianMs": 3100, "p95Ms": 5200, "averageMs": 3300 }
+      }
+    },
+    "export": {
+      "endpoint": "GET /api/v1/dashboard/metrics/gate-response/detailed?from&to",
+      "permission": "admin.dashboard; auditada como DATA_EXPORT",
+      "response": "{ range, rows, total, truncated } (tope 5000, de openConfirmedAt mas nuevo a mas viejo)",
+      "row": {
+        "attemptId": "uuid",
+        "cameraId": "uuid | null",
+        "cameraName": "string | null",
+        "vehicleFirstSeenAt": "ISO UTC",
+        "openConfirmedAt": "ISO UTC",
+        "totalMs": "number",
+        "appearToFirstReadMs": "number",
+        "firstReadToEmitMs": "number",
+        "emitToDecisionMs": "number",
+        "decisionToOrderMs": "number",
+        "orderToConfirmMs": "number",
+        "withinTarget": "boolean (totalMs <= targetMs)"
+      }
+    }
+  },
+  "traceabilityFields": {
+    "description": "Campos nuevos que el frontend necesita en la trazabilidad (ademas de GET /detections/vehicle-crossings, contracts/vehicle-crossings.json -> list).",
+    "attemptsEndpointUnchanged": "GET /detections/plates/attempts no cambia de forma ni de alcance.",
+    "vehicleCrossingItem": ["id", "cameraId", "cameraName", "direction", "crossedAt", "firstSeenAt", "wokeAt", "readBy", "counted", "passageId", "hasSnapshot", "hasFrame"],
+    "rowsToShow": "fila 'Vehiculo sin patente leida' = item con readBy === 'none' (y counted === true en la vista por defecto). Los items con readBy self/other_camera YA tienen su intento de patente en la lista: el frontend NO los repite como fila (pueden usar passageId para enlazar o para un contador 'N cruces / M leidos').",
+    "filter": "filtro 'Sin patente' = pedir readBy=none; el CSV usa las mismas columnas del item (sin patente).",
+    "imageEndpoints": ["GET /detections/vehicle-crossings/:id/snapshot", "GET /detections/vehicle-crossings/:id/frame"],
+    "lprSettings": "lprSettings.countsTraffic (boolean, opcional) en GET/PATCH /cameras/:id/lpr-settings; interruptor 'Cuenta los vehiculos del acceso'. Regla en contracts/lpr-settings.cases.json.",
+    "cameraResponse": "El objeto de camara que ya incluye lprSettings lo devuelve con countsTraffic cuando esta definido."
+  }
+}

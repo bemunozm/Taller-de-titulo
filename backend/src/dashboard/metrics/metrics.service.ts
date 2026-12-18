@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import type { Repository, SelectQueryBuilder } from 'typeorm';
 import {
@@ -16,6 +17,9 @@ import { VehiclePassage } from '../../detections/entities/vehicle-passage.entity
 import { applyPassDefinition } from './pass-definition';
 import { AccessAttempt } from '../../detections/entities/access-attempt.entity';
 import { PlateDetection } from '../../detections/entities/plate-detection.entity';
+import { VehicleCrossing } from '../../detections/entities/vehicle-crossing.entity';
+import { parseMetricsDaytimeBand } from '../../config/env.validation';
+import { LprMetrics } from './lpr-metrics';
 import { PedestrianPassage } from '../../pedestrian-passages/entities/pedestrian-passage.entity';
 import { Visit, VisitType } from '../../visits/entities/visit.entity';
 import {
@@ -31,6 +35,10 @@ import type {
   AttemptOutcome,
   CameraCount,
   DailyPoint,
+  GateResponseExport,
+  GateResponseSectionData,
+  PlateReadExport,
+  PlateReadRateSectionData,
   HourlyCell,
   HourlySection,
   MetricsOverview,
@@ -218,7 +226,51 @@ export class DashboardMetricsService {
     private readonly visitsRepository: Repository<Visit>,
     @InjectRepository(Camera)
     private readonly camerasRepository: Repository<Camera>,
+    // Métricas LPR de la tesis (plateReadRate, gateResponse). Opcionales: sin ellos esas
+    // dos secciones salen `{ ok: false }` y el resto de la pantalla no se entera.
+    @Optional()
+    @InjectRepository(VehicleCrossing)
+    private readonly crossingsRepository?: Repository<VehicleCrossing>,
+    @Optional() private readonly configService?: ConfigService,
   ) {}
+
+  /** Calculador de las métricas LPR (la franja diurna se lee del entorno en cada uso). */
+  private lprMetrics(): LprMetrics {
+    if (!this.crossingsRepository) {
+      throw new Error(
+        'Las métricas LPR no están disponibles (sin repositorio de cruces)',
+      );
+    }
+    return new LprMetrics(
+      this.attemptsRepository,
+      this.crossingsRepository,
+      this.camerasRepository,
+      parseMetricsDaytimeBand(
+        this.configService?.get<string>('METRICS_DAYTIME_START'),
+        this.configService?.get<string>('METRICS_DAYTIME_END'),
+      ),
+    );
+  }
+
+  /** Detalle exportable de los cruces contados (lectura de patentes). */
+  async getPlateReadExport(
+    fromIso: string,
+    toIso: string,
+    ctx: TenantContext,
+  ): Promise<PlateReadExport> {
+    const { from, to } = parseMetricsRange(fromIso, toIso);
+    return await this.lprMetrics().plateReadExport(from, to, ctx);
+  }
+
+  /** Detalle exportable de las aperturas medidas (respuesta de apertura). */
+  async getGateResponseExport(
+    fromIso: string,
+    toIso: string,
+    ctx: TenantContext,
+  ): Promise<GateResponseExport> {
+    const { from, to } = parseMetricsRange(fromIso, toIso);
+    return await this.lprMetrics().gateResponseExport(from, to, ctx);
+  }
 
   async getOverview(
     fromIso: string,
@@ -240,16 +292,27 @@ export class DashboardMetricsService {
     // Evita "unhandled rejection" si ninguna sección llega a esperarlo.
     cameras.catch(() => undefined);
 
-    const [response, outcomes, daily, hourly, cameraCounts, visits, alerts] =
-      await Promise.allSettled([
-        this.responseSection(from, to, ctx, cameras),
-        this.outcomesSection(from, to, ctx, now),
-        this.dailySection(from, to, ctx),
-        this.hourlySection(from, to, ctx),
-        this.camerasSection(from, to, ctx, cameras),
-        this.visitsSection(from, to, ctx),
-        this.alertsSection(from, to, ctx),
-      ]);
+    const [
+      response,
+      outcomes,
+      daily,
+      hourly,
+      cameraCounts,
+      visits,
+      alerts,
+      plateReadRate,
+      gateResponse,
+    ] = await Promise.allSettled([
+      this.responseSection(from, to, ctx, cameras),
+      this.outcomesSection(from, to, ctx, now),
+      this.dailySection(from, to, ctx),
+      this.hourlySection(from, to, ctx),
+      this.camerasSection(from, to, ctx, cameras),
+      this.visitsSection(from, to, ctx),
+      this.alertsSection(from, to, ctx),
+      this.plateReadRateSection(from, to, ctx),
+      this.gateResponseSection(from, to, ctx),
+    ]);
 
     return {
       range,
@@ -261,7 +324,25 @@ export class DashboardMetricsService {
       cameras: this.settled('cameras', cameraCounts),
       visits: this.settled('visits', visits),
       alerts: this.settled('alerts', alerts),
+      plateReadRate: this.settled('plateReadRate', plateReadRate),
+      gateResponse: this.settled('gateResponse', gateResponse),
     };
+  }
+
+  private async plateReadRateSection(
+    from: Date,
+    to: Date,
+    ctx: TenantContext,
+  ): Promise<PlateReadRateSectionData> {
+    return await this.lprMetrics().plateReadRate(from, to, ctx);
+  }
+
+  private async gateResponseSection(
+    from: Date,
+    to: Date,
+    ctx: TenantContext,
+  ): Promise<GateResponseSectionData> {
+    return await this.lprMetrics().gateResponse(from, to, ctx);
   }
 
   /**

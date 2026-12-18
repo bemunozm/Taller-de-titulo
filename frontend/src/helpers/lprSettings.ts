@@ -127,6 +127,7 @@ export function buildLprFormSchema(copy: LprFormCopy = DEFAULT_LPR_FORM_COPY) {
     action: z.enum(LPR_ACTIONS),
     direction: z.enum(['', ...LPR_DIRECTIONS] as const).transform(emptyToUndefined),
     emitOn: z.enum(LPR_EMIT_ON),
+    countsTraffic: z.boolean(),
     detectorImgsz: z.enum(IMGSZ_FIELD_VALUES).transform((value): DetectorImgsz | undefined => {
       const parsed = LPR_DETECTOR_IMGSZ_VALUES.find((size) => String(size) === value)
       return parsed
@@ -225,6 +226,7 @@ export function toLprFormValues(settings: LprSettings | null): LprFormValues {
     direction: settings?.direction ?? '',
     // Ausente = 'read'; una configuración guardada con 'lineCrossing' sin línea se muestra tal cual y avisa al guardar.
     emitOn: settings?.emitOn ?? 'read',
+    countsTraffic: settings?.countsTraffic === true,
     detectorImgsz: settings?.detectorImgsz === undefined ? '' : String(settings.detectorImgsz),
     sampleFps: numberToField(settings?.sampleFps),
     minWidth: numberToField(crop?.minWidth),
@@ -249,6 +251,8 @@ export function toLprSettingsPayload(values: LprFormOutput): LprSettings {
   if (values.direction !== undefined) payload.direction = values.direction
   // 'read' es el default del backend: se omite, igual que el resto de los opcionales (el PATCH reemplaza todo).
   if (values.emitOn === 'lineCrossing') payload.emitOn = values.emitOn
+  // Ausente = false: solo se envía cuando la cámara cuenta el tráfico.
+  if (values.countsTraffic) payload.countsTraffic = true
   if (values.detectorImgsz !== undefined) payload.detectorImgsz = values.detectorImgsz
   if (values.sampleFps !== undefined) payload.sampleFps = values.sampleFps
   if (values.confirmReads !== undefined) payload.confirmReads = values.confirmReads

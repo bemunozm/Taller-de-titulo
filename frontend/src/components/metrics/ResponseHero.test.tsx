@@ -8,7 +8,7 @@ describe('ResponseHero', () => {
   it('dentro de la meta: porcentaje con coma, frase con la meta del servidor y datos clave', () => {
     render(<ResponseHero section={{ ok: true, data: responseData() }} onRetry={vi.fn()} />)
 
-    expect(screen.getByRole('heading', { name: '¿El portón responde a tiempo?' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '¿El sistema decide a tiempo?' })).toBeInTheDocument()
     expect(screen.getByText(/96,4/)).toBeInTheDocument()
     expect(screen.getByText('de las pasadas se resolvieron en menos de 5 segundos')).toBeInTheDocument()
     expect(screen.getByText('Dentro de la meta (95 %)')).toBeInTheDocument()
@@ -98,7 +98,7 @@ describe('ResponseHero', () => {
   it('sección fallida: mensaje y Reintentar, sin tumbar el título', async () => {
     const onRetry = vi.fn()
     render(<ResponseHero section={{ ok: false }} onRetry={onRetry} />)
-    expect(screen.getByRole('heading', { name: '¿El portón responde a tiempo?' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '¿El sistema decide a tiempo?' })).toBeInTheDocument()
     expect(screen.getByText('No pudimos cargar esta parte.')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Reintentar' }))
     expect(onRetry).toHaveBeenCalledTimes(1)

@@ -25,7 +25,11 @@ from lpr.processor.stage_pipeline import TwoStagePipeline
 from lpr.processor.plate_tracker import EMIT_ON_LINE_CROSSING, PlateEmission
 from lpr.processor.plate_search import make_plate_search
 from lpr.processor.vehicle_tracker import VehicleTracker
-from lpr.api.client import consumes_dedupe, fetch_camera_json, is_success, post_event
+from lpr.api.client import consumes_dedupe, fetch_camera_json, is_success, post_event, post_vehicle_crossing
+from lpr.processor.vehicle_crossings import (
+    WOKE_BEFORE_MARGIN_SECONDS, CrossingJob, VehicleCrossing, VehicleCrossingSender, VehicleCrossingTracker,
+)
+from lpr.utils.zones import polygons_to_pixels
 from lpr.processor.rules import analyze_char_confidences
 from lpr.settings import apply_camera_settings, settings
 from lpr.utils.direction import DirectionLine
@@ -192,6 +196,18 @@ class LprWorker:
         # `lineCrossing`: ultimo estado reportado de descartes y ultimo aviso de tracker ciego.
         self._discard_report_state: tuple = (None, {})
         self._blind_warned_at: Optional[float] = None
+        # Cruces de vehiculo (con o sin patente): ver `processor/vehicle_crossings.py`. El tracker lo escribe
+        # solo la etapa V (o el hilo del cuadro en el modo secuencial); la etapa P lee `timing_of`.
+        self._crossings = VehicleCrossingTracker(
+            woke_before_seconds=float(settings.LPR_REST_RING_SECONDS) + WOKE_BEFORE_MARGIN_SECONDS)
+        self._crossing_sender: Optional[VehicleCrossingSender] = None
+        self._crossing_sender_lock = threading.Lock()
+        # Ultimo despertar del modo reposo (epoch s) y diferencia reloj-de-pared - reloj-del-pipeline del
+        # ultimo cuadro (el pipeline comprime los huecos del reposo): convierte `_Read.t` a hora real.
+        self._woke_at: Optional[float] = None
+        self._clock_offset = 0.0
+        # Patente emitida por vehiculo (id canonico): un cruce posterior (o ya en cola) la lleva.
+        self._plate_by_vehicle: dict = {}
 
     # ------------------------------------------------------------------
     # Config por cámara (lprSettings) con refetch en caliente
@@ -445,6 +461,12 @@ class LprWorker:
                 self._stages.close(STAGES_DRAIN_SECONDS)
             except Exception:
                 logging.exception('Error deteniendo el pipeline de dos etapas')
+        sender = self._crossing_sender
+        if sender is not None:
+            try:
+                sender.stop(STAGES_DRAIN_SECONDS)
+            except Exception:
+                logging.exception('Error deteniendo el envio de cruces de vehiculo')
 
     # ------------------------------------------------------------------
     # Modo reposo (LPR_REST_MODE): HD solo mientras pasa un vehiculo
@@ -553,6 +575,7 @@ class LprWorker:
         return True, cap
 
     def _rest_activate(self) -> None:
+        self._woke_at = time.time()   # el despertar que cubre a los vehiculos que nazcan ahora
         with self._rest_lock:
             self._rest.hd.activate()
         logging.info('Reposo -> ACTIVO (%s): vehiculo en movimiento en la zona', self.cfg.camera_id)
@@ -852,6 +875,9 @@ class LprWorker:
                         getattr(cfg, 'camera_id', '?'))
 
     def _log_throughput(self, report, quiet: bool = False) -> None:
+        sender = self._crossing_sender
+        if sender is not None and (sender.failed or sender.dropped):
+            logging.warning('%s', sender.summary())
         self._log_plate_search()
         self._log_line_crossing_counters()
         if report.low:
@@ -951,6 +977,7 @@ class LprWorker:
         vehicle_tracker = self._ensure_vehicle_tracker(cfg)
         self._warn_line_crossing_blind(cfg, vehicle_tracker)
         stage = vehicle_stage(job.frame, cfg, vehicle_tracker, clock_now)
+        self._observe_crossings(cfg, vehicle_tracker, job.frame, stage.vehicles, stage.paths, now_ts)
         current_boxes = None
         if getattr(self, '_rest', None) is not None and vehicle_tracker is not None \
                 and getattr(vehicle_tracker, 'available', False):
@@ -964,6 +991,7 @@ class LprWorker:
             job.lock_wait = time.monotonic() - waiting_since
             frame, tracker = job.frame, carry.tracker
             self._last_frame = frame
+            self._clock_offset = carry.now_ts - carry.clock_now
             self._prune_state(carry.now_ts)
             self._note_activation(job.activation, tracker)
             reads, emissions = plate_stage(
@@ -996,6 +1024,105 @@ class LprWorker:
                 logging.debug('Detección: conf=%.2f | OCR: "%s" conf=%.2f | patente=%s (%s)',
                               read.det_conf, mask_plate(read.raw_text), read.ocr_conf,
                               mask_plate(read.plate), read.status)
+
+    # ------------------------------------------------------------------
+    # Cruces de vehiculo (con o sin patente) y tiempos del vehiculo
+    # ------------------------------------------------------------------
+    def _observe_crossings_sequential(self, cfg, vehicle_tracker, frame: np.ndarray, clock_now: float,
+                                      now_ts: float) -> None:
+        """Modo de un cuadro a la vez: los vehiculos y trayectorias salen del `VehicleTracker` ya actualizado."""
+        self._clock_offset = now_ts - clock_now
+        if vehicle_tracker is None or not getattr(vehicle_tracker, 'available', False):
+            return
+        try:
+            snapshot = getattr(vehicle_tracker, 'paths_snapshot', None) or vehicle_tracker.paths
+            vehicles, paths = vehicle_tracker.current(clock_now), snapshot()
+        except Exception:
+            logging.exception('No se pudieron leer los vehiculos del cuadro para los cruces')
+            return
+        self._observe_crossings(cfg, vehicle_tracker, frame, vehicles, paths, now_ts)
+
+    def _observe_crossings(self, cfg, vehicle_tracker, frame: np.ndarray, vehicles, paths, now_ts: float) -> None:
+        """Evalua los cruces del cuadro y encola los nuevos. NUNCA lanza ni bloquea: un fallo aqui no puede
+        costar una patente (ni abrir/no abrir el porton)."""
+        if (vehicle_tracker is None or not getattr(vehicle_tracker, 'available', False) or not vehicles
+                or getattr(cfg, 'detection_blocked', False)):
+            return
+        try:
+            h, w = frame.shape[:2]
+            zone = getattr(cfg, 'zone', None)
+            polygons = polygons_to_pixels(zone, w, h) if zone else []
+            line = DirectionLine.from_settings(getattr(cfg, 'direction_line', None))
+            crossings = self._crossings.update(vehicles, paths, line, (w, h), polygons, now_ts, self._woke_at)
+            if not crossings or not bool(settings.LPR_EMIT_VEHICLE_CROSSINGS):
+                return
+            for crossing in crossings:
+                self._submit_crossing(frame, crossing)
+        except Exception:
+            logging.exception('Error evaluando los cruces de vehiculo')
+
+    def _ensure_crossing_sender(self) -> VehicleCrossingSender:
+        sender = self._crossing_sender
+        if sender is None:
+            with self._crossing_sender_lock:
+                sender = self._crossing_sender
+                if sender is None:
+                    sender = self._crossing_sender = VehicleCrossingSender(
+                        str(getattr(self.cfg, 'camera_id', 'cam')),
+                        post=lambda payload: post_vehicle_crossing(
+                            self.cfg.backend_url, payload, dry_run=self.cfg.dry_run),
+                        encode=self._encode_evidence,
+                        plate_for=self._plate_by_vehicle.get)
+        return sender
+
+    def _submit_crossing(self, frame: np.ndarray, crossing: VehicleCrossing) -> None:
+        """Encola el cruce con la foto del vehiculo y el cuadro (copias: el cuadro original lo reusa el
+        pipeline). Con la cola llena se descarta sin copiar nada."""
+        sender = self._ensure_crossing_sender()
+        if sender.full:
+            sender.dropped += 1
+            logging.warning('Cola de cruces de vehiculo llena (%s): cruce descartado [descartados=%d]',
+                            getattr(self.cfg, 'camera_id', '?'), sender.dropped)
+            return
+        crop = annotated = None
+        if bool(settings.LPR_INCLUDE_SNAPSHOT):
+            h, w = frame.shape[:2]
+            x1, y1, x2, y2 = (int(v) for v in crossing.box)
+            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+            if x2 > x1 and y2 > y1:
+                crop = frame[y1:y2, x1:x2].copy()
+                annotated = frame.copy()
+                try:
+                    cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 255), 3)
+                except Exception:
+                    logging.exception('Error anotando el cuadro del cruce; se envia sin anotar')
+        crossing.plate = self._plate_by_vehicle.get(crossing.vehicle_uid)
+        sender.submit(CrossingJob(crossing, crop=crop, frame=annotated))
+
+    def _remember_vehicle_plate(self, emission: PlateEmission) -> None:
+        uid = emission.vehicle_id
+        if uid is None:
+            return
+        self._plate_by_vehicle[uid] = emission.text
+        while len(self._plate_by_vehicle) > 256:   # acotado: se olvida el mas antiguo
+            self._plate_by_vehicle.pop(next(iter(self._plate_by_vehicle)), None)
+
+    def _timing_meta(self, emission: PlateEmission, now_ts: float) -> Optional[dict]:
+        """`meta.timing` de la lectura (contracts/plate-track-meta.json): instantes del vehiculo en ms epoch.
+        Monotonos por construccion (firstSeenAt <= firstPlateReadAt <= detectionTimestamp); si faltan datos
+        se omite el bloque entero, nunca se inventa un valor."""
+        first_read_t = getattr(emission, 'first_read_t', None)
+        timing = self._crossings.timing_of(emission.vehicle_id)
+        if first_read_t is None or timing is None:
+            return None
+        first_read = min(now_ts, float(first_read_t) + self._clock_offset)
+        first_seen = min(timing.first_seen_at, first_read)
+        out = {'firstSeenAt': int(first_seen * 1000), 'firstPlateReadAt': int(first_read * 1000)}
+        if timing.woke_at is not None:
+            out['wokeAt'] = int(timing.woke_at * 1000)
+        if timing.crossed_at is not None and first_seen <= timing.crossed_at <= now_ts:
+            out['crossedAt'] = int(timing.crossed_at * 1000)
+        return out
 
     def _prune_state(self, now_ts: float):
         """Purga `emitted_cache` pasada la ventana de dedupe desde la última
@@ -1075,6 +1202,7 @@ class LprWorker:
             vehicle_tracker=vehicle_tracker,
             plate_search=self.plate_search,
         )
+        self._observe_crossings_sequential(cfg, vehicle_tracker, frame, clock_now, now_ts)
         if getattr(self, '_rest', None) is not None:
             self._rest_hd_motion(vehicle_tracker, frame, clock_now, tracker)
         self._log_reads(reads)
@@ -1114,6 +1242,7 @@ class LprWorker:
         """Una emisión por vehículo (seguimiento) ya votada: dedupe, imágenes de
         evidencia en memoria y POST. El dedupe solo se consume si el backend aceptó."""
         plate_clean = emission.text
+        self._remember_vehicle_plate(emission)   # aunque sea un duplicado: el vehiculo SI leyo su patente
         # dedupe DESLIZANTE: una emisión descartada refresca la marca, así que
         # la ventana corre desde la ÚLTIMA vez que se vio la patente y no desde
         # la emisión. Un auto que se detiene y reanuda dentro de la ventana no
@@ -1155,6 +1284,9 @@ class LprWorker:
         meta['direction_source'] = emission.direction_source
         meta['track'] = emission.track_meta()
         meta['confirmed_by'] = 'track-vote'
+        timing = self._timing_meta(emission, now_ts)
+        if timing is not None:
+            meta['timing'] = timing
 
         payload = {
             'cameraId': self.cfg.camera_id,

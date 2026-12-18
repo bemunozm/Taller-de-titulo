@@ -6,6 +6,8 @@ import {
   plateCropKey,
   plateFrameKey,
   profilePictureKey,
+  vehicleCrossingFrameKey,
+  vehicleCrossingSnapshotKey,
 } from './object-keys';
 
 const ORG = '0b5d6d35-2f6a-4f53-9d16-5b8f3e3c0a01';
@@ -28,6 +30,12 @@ describe('claves de objeto (contracts/media-storage.json -> objectKeys)', () => 
     expect(plateFrameKey(ORG, AT, uuid)).toBe(
       `org/${ORG}/plates/2026/12/04/${UUID}-frame.jpg`,
     );
+    expect(vehicleCrossingSnapshotKey(ORG, AT, uuid)).toBe(
+      `org/${ORG}/crossings/2026/12/04/${UUID}-vehicle.jpg`,
+    );
+    expect(vehicleCrossingFrameKey(ORG, AT, uuid)).toBe(
+      `org/${ORG}/crossings/2026/12/04/${UUID}-frame.jpg`,
+    );
     expect(profilePictureKey(USER, 'webp', uuid)).toBe(
       `users/${USER}/profile/${UUID}.webp`,
     );
@@ -45,6 +53,8 @@ describe('claves de objeto (contracts/media-storage.json -> objectKeys)', () => 
       pedestrianPassageFaceKey(ORG, AT),
       plateCropKey(ORG, AT),
       plateFrameKey(ORG, AT),
+      vehicleCrossingSnapshotKey(ORG, AT),
+      vehicleCrossingFrameKey(ORG, AT),
       profilePictureKey(USER, 'jpg'),
     ];
     for (const key of keys) {

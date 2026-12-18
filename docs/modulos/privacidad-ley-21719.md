@@ -37,6 +37,8 @@ La ley no fija plazos: son **criterio propio** justificado por la proporcionalid
 | Sesión del conserje terminal: datos del visitante, nombres en `residentsNotified` (se conservan los ids), `transcript` y `functionCalls` | Anonimizar | **90 días** | `RETENTION_VISITS_DAYS` |
 | Detecciones e intentos: patente (`plate`/`plate_raw`), vínculo al residente, texto de `reason` | Anonimizar (las métricas del dashboard siguen) | **90 días** | `RETENTION_ACCESS_LOG_DAYS` |
 | Pasadas de vehículos (`vehicle_passages.plate`, D8) | Anonimizar junto con sus detecciones (`anonymizedAt`) | **90 días** | `RETENTION_ACCESS_LOG_DAYS` |
+| Cruces de vehículo (`vehicle_crossings`, [métricas LPR](metricas-lpr.md)): fotos del vehículo y del cuadro (`snapshotKey`, `frameKey`) | Borrar el objeto en R2 y limpiar la clave (la fila sigue) | **30 días** | `RETENTION_IMAGES_DAYS` |
+| Cruces de vehículo: patente que el worker ya había emitido (`plate`) | Enmascarar (`******`, `anonymizedAt`); la fila se conserva, las métricas siguen contándola | **90 días** | `RETENTION_ACCESS_LOG_DAYS` |
 | Anomalías (fila con `aiReasoning`) | Borrar | **90 días** | `RETENTION_ANOMALIES_DAYS` |
 | Pasos peatonales: foto del cuadro (`pedestrian_passages.snapshotKey`, objeto en R2, §10) | Borrar el objeto y limpiar la clave (la fila sigue) | **30 días** | `RETENTION_IMAGES_DAYS` |
 | Pasos peatonales: la fila (dirección, hora, cámara; §10) | Borrar | **90 días** | `RETENTION_ANOMALIES_DAYS` |
@@ -208,6 +210,19 @@ Qué cambió respecto de la 4.0:
 Versión en tres lugares que deben coincidir: `frontend/src/helpers/privacyPolicy.ts`, `backend/src/privacy/privacy-policy-version.ts` y `contracts/resident-onboarding.json`. Pendiente: fijar el plazo de los respaldos, y **validar con asesoría legal** el texto de la sección 12 y el artículo que sirve de base legal del consentimiento sobre datos sensibles (no se cita en el texto visible hasta confirmarlo).
 
 **Nota operativa: la retención no puede apagarse.** La política promete dos borrados que hace el barrido de retención: la caducidad del registro del rostro tras 365 días sin actividad (`biometricsInactive`) y el borrado de la dirección IP y el navegador de una autorización revocada tras 365 días (`biometricConsentEvidence`). Ambos son de datos personales y **no corren si `RETENTION_ENABLED=false`** (solo corre la limpieza técnica, entre ella el reintento del borrado de recortes pendientes). Apagarlo, o usar `RETENTION_DRY_RUN=true`, deja de cumplir lo que la política dice; si se cambia alguno de los dos plazos (`RETENTION_BIOMETRICS_INACTIVE_DAYS`, `RETENTION_BIOMETRIC_EVIDENCE_DAYS`), hay que cambiar también `RETENTION_DAYS` en `frontend/src/helpers/privacyPolicy.ts` y publicar una versión nueva de la política.
+
+## 12. Anexo: cruces de vehículos y métricas LPR (2026-12-18)
+
+Tabla `vehicle_crossings` (detalle técnico y definiciones en [metricas-lpr.md](metricas-lpr.md)).
+
+- **Finalidad.** Medir dos indicadores de la tesis y del funcionamiento del sistema: el porcentaje de vehículos cuya patente se lee y el tiempo de respuesta de la apertura del portón. No se usa para controlar el acceso, identificar personas ni seguir a un vehículo en particular.
+- **Qué se guarda y volumen.** UN registro por **cada** vehículo que entra o sale por la cámara de conteo (Portón HD), **con o sin patente leída**: hora, sentido, cámara, cómo se leyó la patente (`readBy`), la patente solo si el sistema ya la había leído, y **dos fotos** (recorte del vehículo y cuadro con su caja; pueden mostrar la patente, a los ocupantes o a peatones). El volumen es el del tráfico total del acceso, mayor que el de las detecciones (que solo existen con patente). Las cámaras exteriores también emiten cruces, pero se guardan como diagnóstico (`counted = false`).
+- **Retención.** Fotos: **30 días** (`RETENTION_IMAGES_DAYS`; se borra el objeto en R2 y se vacía la clave). Patente: se enmascara a los **90 días** (`RETENTION_ACCESS_LOG_DAYS`). La fila anonimizada se conserva (las métricas la cuentan: hora, sentido, cámara, `readBy`).
+- **Cola de respaldo de imágenes (`media_outbox`).** Retención y supresión borran con `MediaService.deleteImages`, que **primero** elimina las filas de la cola con esa clave y luego el objeto; si el job de subida ya estaba subiendo, el drenador detecta que su fila no existe y borra el objeto recién subido. Una clave ya vaciada no se vuelve a subir.
+- **Límites del derecho de supresión.** La supresión por patente (`POST /privacy/erasure`) encuentra los cruces con esa patente o enlazados a una pasada con esa patente. **No alcanza** a los cruces `readBy = 'none'` **sin pasada** (no tienen patente asociada que buscar): esos solo los barre la retención (fotos a los 30 días). La supresión por RUT no los toca.
+- **Derecho de acceso.** La exportación de datos del titular (`data-export`) **no incluye** estos cruces (mismo vacío que ya tienen las detecciones por patente).
+- **Acceso interno.** Solo `detections.read` con `condominium.view-all`; la exportación y las lecturas de imagen quedan auditadas (`DATA_EXPORT` / `READ`).
+- **Pendiente de revisar:** la EIPD de §7 (nuevo tratamiento: fotos de **todos** los vehículos del acceso, no solo los con patente) y el texto del cartel de §6 (mencionar el conteo de vehículos con fotografía).
 
 ## Fuentes (consultadas el 2026-10-09)
 

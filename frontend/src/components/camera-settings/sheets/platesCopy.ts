@@ -23,6 +23,9 @@ export const PLATES_FORM_COPY: LprFormCopy = {
   lineCrossingNeedsLine: 'Dibuja la línea de sentido o desactiva "Registrar solo al cruzar la línea".',
 }
 
+export const COUNTS_TRAFFIC_LABEL = 'Cuenta los vehículos del acceso'
+export const COUNTS_TRAFFIC_HELP = 'Úsalo solo en la cámara del portón; las exteriores ven la calle.'
+
 export const LINE_CROSSING_LABEL = 'Registrar solo al cruzar la línea'
 
 export function describeLineCrossing(action: LprAction, hasLine: boolean, active: boolean): string {

@@ -2,6 +2,7 @@ import { ArrayMaxSize, IsString, IsOptional, IsNumber, IsArray, IsBoolean, IsIn,
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 
+import { MAX_EPOCH_MS } from './create-vehicle-crossing.dto';
 import {
   PASSAGE_DIRECTION_SOURCES,
   PASSAGE_DIRECTIONS,
@@ -80,6 +81,40 @@ export class MetaTrackDto {
   vehicle_ids?: number[];
 }
 
+/**
+ * Instantes del vehículo en el camino de apertura (`meta.timing`, worker LPR;
+ * epoch en ms). Contrato: `contracts/plate-track-meta.json` -> `timing`. El
+ * DTO rechaza claves desconocidas igual que `meta.track`: una clave que el
+ * worker emita y no esté acá devolvería 400 y se perdería la patente.
+ */
+export class MetaTimingDto {
+  @IsInt()
+  @Min(0)
+  @Max(MAX_EPOCH_MS)
+  @ApiProperty({ description: 'Primer cuadro del vehículo dentro de la zona (ms epoch)', example: 1766000000000 })
+  firstSeenAt: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(MAX_EPOCH_MS)
+  @ApiPropertyOptional({ description: 'Despertar del modo reposo que cubrió al vehículo (ms epoch)' })
+  wokeAt?: number;
+
+  @IsInt()
+  @Min(0)
+  @Max(MAX_EPOCH_MS)
+  @ApiProperty({ description: 'Primera lectura válida de patente del vehículo (ms epoch)', example: 1766000001200 })
+  firstPlateReadAt: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(MAX_EPOCH_MS)
+  @ApiPropertyOptional({ description: 'Cruce de la línea de la cámara, si ya ocurrió al emitir (ms epoch)' })
+  crossedAt?: number;
+}
+
 class MetaPlateDto {
   @IsOptional()
   @IsArray()
@@ -145,6 +180,13 @@ class MetaPlateDto {
   @Type(() => MetaTrackDto)
   @ApiPropertyOptional({ description: 'Seguimiento + voto que confirmó la lectura', type: MetaTrackDto })
   track?: MetaTrackDto;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => MetaTimingDto)
+  @ApiPropertyOptional({ description: 'Instantes del vehículo (aparición, 1.ª lectura, cruce) para las métricas de tiempo de respuesta', type: MetaTimingDto })
+  timing?: MetaTimingDto;
 }
 
 

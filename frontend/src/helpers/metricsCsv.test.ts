@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import type { ResponseTimeExportRow } from '@/types/metrics'
-import { buildResponseTimeCsv, responseTimeCsvFilename, responseTimeCsvHeaders } from './metricsCsv'
+import type { GateResponseExportRow, PlateReadRateExportRow, ResponseTimeExportRow } from '@/types/metrics'
+import {
+  buildGateResponseCsv,
+  buildPlateReadCsv,
+  buildResponseTimeCsv,
+  gateResponseCsvFilename,
+  gateResponseCsvHeaders,
+  plateReadCsvFilename,
+  plateReadCsvHeaders,
+  responseTimeCsvFilename,
+  responseTimeCsvHeaders,
+} from './metricsCsv'
 
 function row(overrides: Partial<ResponseTimeExportRow> = {}): ResponseTimeExportRow {
   return {
@@ -72,5 +82,71 @@ describe('buildResponseTimeCsv', () => {
   it('nombre del archivo', () => {
     expect(responseTimeCsvFilename('2026-12-08', '2026-12-08')).toBe('pasadas_2026-12-08.csv')
     expect(responseTimeCsvFilename('2026-11-09', '2026-12-08')).toBe('pasadas_2026-11-09_a_2026-12-08.csv')
+  })
+})
+
+describe('buildPlateReadCsv', () => {
+  const crossing = (overrides: Partial<PlateReadRateExportRow> = {}): PlateReadRateExportRow => ({
+    crossingId: 'x1',
+    crossedAt: '2026-12-08T15:30:05Z',
+    cameraId: 'c1',
+    cameraName: 'Portón HD',
+    direction: 'entry',
+    readBy: 'self',
+    readingCameraId: 'c1',
+    readingCameraName: 'Portón HD',
+    daytime: true,
+    ...overrides,
+  })
+
+  it('cabeceras en español, BOM y una fila por vehículo contado, sin patente', () => {
+    const csv = buildPlateReadCsv([crossing(), crossing({ crossingId: 'x2', direction: 'exit', readBy: 'none', readingCameraId: null, readingCameraName: null, daytime: false })])
+    const rows = lines(csv)
+    expect(csv.startsWith('﻿')).toBe(true)
+    expect(rows[0]).toBe(plateReadCsvHeaders().join(','))
+    expect(rows[1]).toBe('x1,2026-12-08 12:30:05,Portón HD,Entrada,La leyó la misma cámara,Portón HD,Diurno')
+    expect(rows[2]).toBe('x2,2026-12-08 12:30:05,Portón HD,Salida,Sin patente leída,,Nocturno')
+    expect(rows[0]).not.toMatch(/patente \(/i)
+  })
+
+  it('el vehículo leído por otra cámara dice cuál', () => {
+    const csv = buildPlateReadCsv([crossing({ readBy: 'other_camera', readingCameraName: 'Acceso HD' })])
+    expect(lines(csv)[1]).toContain(',La leyó otra cámara,Acceso HD,')
+  })
+
+  it('el nombre del archivo lleva el período', () => {
+    expect(plateReadCsvFilename('2026-12-01', '2026-12-08')).toBe('lectura_patentes_2026-12-01_a_2026-12-08.csv')
+    expect(plateReadCsvFilename('2026-12-08', '2026-12-08')).toBe('lectura_patentes_2026-12-08.csv')
+  })
+})
+
+describe('buildGateResponseCsv', () => {
+  const attempt = (overrides: Partial<GateResponseExportRow> = {}): GateResponseExportRow => ({
+    attemptId: 'a1',
+    cameraId: 'c1',
+    cameraName: 'Portón HD',
+    vehicleFirstSeenAt: '2026-12-08T15:30:00Z',
+    openConfirmedAt: '2026-12-08T15:30:03Z',
+    totalMs: 3300,
+    appearToFirstReadMs: 1000,
+    firstReadToEmitMs: 1300,
+    emitToDecisionMs: 500,
+    decisionToOrderMs: 30,
+    orderToConfirmMs: 470,
+    withinTarget: true,
+    ...overrides,
+  })
+
+  it('una fila por apertura con el tiempo de cada tramo y sin patente', () => {
+    const csv = buildGateResponseCsv([attempt(), attempt({ attemptId: 'a2', totalMs: 6100, withinTarget: false })])
+    const rows = lines(csv)
+    expect(rows[0]).toBe(gateResponseCsvHeaders().join(','))
+    expect(rows[1]).toBe('a1,Portón HD,2026-12-08 12:30:00,2026-12-08 12:30:03,3300,3.3,1000,1300,500,30,470,Sí')
+    expect(rows[2]).toBe('a2,Portón HD,2026-12-08 12:30:00,2026-12-08 12:30:03,6100,6.1,1000,1300,500,30,470,No')
+  })
+
+  it('el nombre del archivo lleva el período', () => {
+    expect(gateResponseCsvFilename('2026-12-01', '2026-12-08')).toBe('respuesta_porton_2026-12-01_a_2026-12-08.csv')
+    expect(gateResponseCsvFilename('2026-12-08', '2026-12-08')).toBe('respuesta_porton_2026-12-08.csv')
   })
 })

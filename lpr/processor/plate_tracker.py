@@ -138,6 +138,9 @@ class PlateEmission:
     # settle wait (see `vote_settle_seconds`) was used for this emission.
     vehicle_raw_ids: List[int] = field(default_factory=list)
     settled: bool = False
+    # Pipeline-clock time of the FIRST valid reading of the vehicle's track (not only the winning
+    # text): the "first plate read" instant of the gate-response metric. None = unknown.
+    first_read_t: Optional[float] = None
 
     def track_meta(self) -> Dict[str, Any]:
         """The `meta.track` object of the ingestion contract. `reads` is the total of
@@ -197,6 +200,7 @@ class _Track:
     raw_ids: List[int] = field(default_factory=list)  # ByteTrack ids of the vehicle (telemetry)
     emitted_text: Optional[str] = None
     correction_warned: bool = False
+    first_read_t: Optional[float] = None  # clock time of the first valid reading (see PlateEmission)
 
 
 def _center(box: Box) -> Tuple[float, float]:
@@ -357,6 +361,8 @@ class PlateTracker:
             if obs.text:
                 track.reads.append(_Read(t, obs.text, float(obs.ocr_conf), float(obs.det_conf),
                                          obs.box, obs.ref))
+                if track.first_read_t is None:
+                    track.first_read_t = t
             if obs.text and obs.evidence is not None:
                 self._remember_evidence(track, obs)
             # Bound the history of a track whose votes never converge.
@@ -421,6 +427,8 @@ class PlateTracker:
                     track.emitted_text = other.emitted_text
             elif not track.done:
                 track.reads = sorted(track.reads + other.reads, key=lambda r: r.t)[-MAX_HISTORY:]
+                if other.first_read_t is not None and (track.first_read_t is None or other.first_read_t < track.first_read_t):
+                    track.first_read_t = other.first_read_t
                 track.widths = sorted(track.widths + other.widths)[-MAX_HISTORY:]
                 for text, ev in other.evidence.items():
                     mine = track.evidence.get(text)
@@ -532,6 +540,7 @@ class PlateTracker:
         emission.vehicle_id = track.vehicle_id
         emission.vehicle_raw_ids = list(track.raw_ids)
         emission.settled = track.settled
+        emission.first_read_t = track.first_read_t
         emission.frame_box = track.box
         evidence = track.evidence.get(emission.text)
         if evidence is not None:

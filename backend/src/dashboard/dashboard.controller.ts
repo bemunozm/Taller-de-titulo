@@ -296,6 +296,100 @@ export class DashboardController {
     );
   }
 
+  @Get('metrics/plate-read-rate/detailed')
+  @RequirePermissions('admin.dashboard')
+  @Auditable({
+    module: AuditModule.DETECTIONS,
+    action: AuditAction.DATA_EXPORT,
+    description: 'Exportación de la lectura de patentes',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary:
+      'Detalle de los cruces contados (lectura de patentes), para exportar',
+    description:
+      'Un cruce por vehículo contado (cámaras con countsTraffic), del más nuevo al más viejo, con cómo se leyó su patente (readBy) y la cámara que la leyó. Sin patente en ninguna forma. Tope de 5.000 filas: si hay más, truncated es true y total trae el conteo real. Fechas en ISO con zona. Queda registrada en la auditoría.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '{ range, rows, total, truncated }',
+  })
+  @ApiResponse({ status: 400, description: 'Rango inválido' })
+  @ApiQuery({
+    name: 'from',
+    required: true,
+    description: 'Desde, ISO 8601 con zona',
+  })
+  @ApiQuery({
+    name: 'to',
+    required: true,
+    description: 'Hasta, ISO 8601 con zona',
+  })
+  async getPlateReadRateDetailed(
+    @Query() query: MetricsRangeQueryDto,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const result = await this.metricsService.getPlateReadExport(
+      query.from,
+      query.to,
+      await this.tenantContext.getContext(),
+    );
+    request.auditNewValue = {
+      range: result.range,
+      rowCount: result.rows.length,
+      total: result.total,
+      truncated: result.truncated,
+    };
+    return result;
+  }
+
+  @Get('metrics/gate-response/detailed')
+  @RequirePermissions('admin.dashboard')
+  @Auditable({
+    module: AuditModule.DETECTIONS,
+    action: AuditAction.DATA_EXPORT,
+    description: 'Exportación de la respuesta de apertura del portón',
+    captureResponse: false,
+  })
+  @ApiOperation({
+    summary:
+      'Detalle de las aperturas medidas (respuesta del portón), para exportar',
+    description:
+      'Aperturas automáticas por patente con la cadena de instantes completa, de la más nueva a la más vieja (por openConfirmedAt), con el total y cada tramo en ms. Sin patente en ninguna forma. Tope de 5.000 filas. Queda registrada en la auditoría.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: '{ range, rows, total, truncated }',
+  })
+  @ApiResponse({ status: 400, description: 'Rango inválido' })
+  @ApiQuery({
+    name: 'from',
+    required: true,
+    description: 'Desde, ISO 8601 con zona',
+  })
+  @ApiQuery({
+    name: 'to',
+    required: true,
+    description: 'Hasta, ISO 8601 con zona',
+  })
+  async getGateResponseDetailed(
+    @Query() query: MetricsRangeQueryDto,
+    @Req() request: AuditCaptureRequest,
+  ) {
+    const result = await this.metricsService.getGateResponseExport(
+      query.from,
+      query.to,
+      await this.tenantContext.getContext(),
+    );
+    request.auditNewValue = {
+      range: result.range,
+      rowCount: result.rows.length,
+      total: result.total,
+      truncated: result.truncated,
+    };
+    return result;
+  }
+
   @Get('metrics/response-time/detailed')
   @RequirePermissions('admin.dashboard')
   @Auditable({

@@ -442,6 +442,7 @@ function lprSettingsSummary(
     'confirmReads',
     'emitOn',
     'plateRotationDeg',
+    'countsTraffic',
   ]);
   summary.zoneCount = Array.isArray(source.zone) ? source.zone.length : 0;
   const line = asRecord(source.directionLine);

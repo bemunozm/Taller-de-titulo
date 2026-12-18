@@ -27,6 +27,11 @@
       "default": "read",
       "note": "Ausente = 'read' (emite al confirmar la lectura). 'lineCrossing' exige directionLine valida presente en el mismo documento (backend/frontend lo rechazan si falta); el worker, si igual llega sin linea valida, es fail-closed: aplica emitOn y NO emite nada (loguea un warning)."
     },
+    "countsTraffic": {
+      "type": "boolean",
+      "default": false,
+      "note": "Marca la camara que CUENTA los vehiculos que entran o salen del condominio (hoy: Portón HD). Es una regla de metricas del BACKEND: el worker LPR la ignora. Solo las camaras con countsTraffic=true alimentan el total de plateReadRate; los cruces de las demas se guardan con counted=false (diagnostico). Ausente = false. Solo booleano estricto (sin null, sin texto)."
+    },
     "unknownProperties": "rechazadas",
     "explicitNull": "rechazado salvo crop.maxWidth"
   },
@@ -44,6 +49,9 @@
     { "name": "giro de placa en los bordes", "settings": { "plateRotationDeg": 45 } },
     { "name": "linea de direccion", "settings": { "directionLine": { "from": { "x": 0.2, "y": 0.7 }, "to": { "x": 0.85, "y": 0.75 }, "exitSide": "left" } } },
     { "name": "emitir al leer explicito", "settings": { "emitOn": "read" } },
+    { "name": "camara que cuenta el trafico", "settings": { "countsTraffic": true } },
+    { "name": "camara que no cuenta el trafico", "settings": { "countsTraffic": false } },
+    { "name": "cuenta trafico junto a la config del porton", "settings": { "action": "register", "direction": "both", "countsTraffic": true, "directionLine": { "from": { "x": 0.2, "y": 0.7 }, "to": { "x": 0.85, "y": 0.75 }, "exitSide": "right" } } },
     { "name": "emitir al leer con linea", "settings": { "emitOn": "read", "directionLine": { "from": { "x": 0.2, "y": 0.7 }, "to": { "x": 0.85, "y": 0.75 }, "exitSide": "left" } } },
     { "name": "emitir al cruzar la linea", "settings": { "emitOn": "lineCrossing", "direction": "entry", "directionLine": { "from": { "x": 0.2, "y": 0.7 }, "to": { "x": 0.85, "y": 0.75 }, "exitSide": "left" } } },
     { "name": "linea de direccion en los bordes", "settings": { "directionLine": { "from": { "x": 0, "y": 0 }, "to": { "x": 1, "y": 1 }, "exitSide": "right" } } },
@@ -79,6 +87,9 @@
     { "name": "giro de placa bajo minimo", "settings": { "plateRotationDeg": -46 }, "offending": "plateRotationDeg" },
     { "name": "giro de placa como texto", "settings": { "plateRotationDeg": "15" }, "offending": "plateRotationDeg" },
     { "name": "giro de placa null", "settings": { "plateRotationDeg": null }, "offending": "plateRotationDeg" },
+    { "name": "countsTraffic como texto", "settings": { "countsTraffic": "true" }, "offending": "countsTraffic" },
+    { "name": "countsTraffic como numero", "settings": { "countsTraffic": 1 }, "offending": "countsTraffic" },
+    { "name": "countsTraffic null", "settings": { "countsTraffic": null }, "offending": "countsTraffic" },
     { "name": "emitOn desconocido", "settings": { "emitOn": "always" }, "offending": "emitOn" },
     { "name": "emitOn null", "settings": { "emitOn": null }, "offending": "emitOn" },
     { "name": "emitOn como numero", "settings": { "emitOn": 1 }, "offending": "emitOn" },

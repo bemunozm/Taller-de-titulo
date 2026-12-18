@@ -53,6 +53,16 @@ export function plateFramePath(detection: DetectionImageSource | null | undefine
   return detection?.hasFrame === true ? `/detections/plates/${enc(detection.id)}/frame` : null
 }
 
+/** Recorte del vehículo de un cruce sin patente leída. */
+export function vehicleCrossingSnapshotPath(crossing: HasSnapshot | null | undefined): string | null {
+  return crossing?.hasSnapshot === true ? `/detections/vehicle-crossings/${enc(crossing.id)}/snapshot` : null
+}
+
+/** Cuadro completo de un cruce (con el vehículo recuadrado). */
+export function vehicleCrossingFramePath(crossing: { id: string; hasFrame?: boolean | null } | null | undefined): string | null {
+  return crossing?.hasFrame === true ? `/detections/vehicle-crossings/${enc(crossing.id)}/frame` : null
+}
+
 export function profilePicturePath(user: HasProfilePicture | null | undefined): string | null {
   return user?.hasProfilePicture === true ? `/users/${enc(user.id)}/profile-picture` : null
 }

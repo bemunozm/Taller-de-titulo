@@ -1,4 +1,5 @@
-import type { ResponseTimeExportRow, ResponseOutcome } from '@/types/metrics'
+import type { CrossingReadBy } from '@/types/vehicleCrossing'
+import type { GateResponseExportRow, PlateReadRateExportRow, ResponseTimeExportRow, ResponseOutcome } from '@/types/metrics'
 import { formatChileDateTime } from './chileTime'
 import { escapeCsvCell } from './traceCsv'
 
@@ -74,4 +75,85 @@ export function buildResponseTimeCsv(rows: ReadonlyArray<ResponseTimeExportRow>)
 /** Nombre del archivo: `pasadas_2026-12-01_a_2026-12-08.csv` (un solo día: `pasadas_2026-12-08.csv`). */
 export function responseTimeCsvFilename(fromKey: string, toKey: string): string {
   return fromKey === toKey ? `pasadas_${fromKey}.csv` : `pasadas_${fromKey}_a_${toKey}.csv`
+}
+
+const READ_BY_LABELS: Record<CrossingReadBy, string> = {
+  self: 'La leyó la misma cámara',
+  other_camera: 'La leyó otra cámara',
+  none: 'Sin patente leída',
+}
+
+export function plateReadCsvHeaders(): string[] {
+  return [
+    'ID del cruce',
+    'Fecha del cruce (hora de Chile)',
+    'Cámara que contó',
+    'Sentido',
+    'Cómo se leyó',
+    'Cámara que leyó la patente',
+    'Franja',
+  ]
+}
+
+/** Un vehículo contado por fila: nunca lleva patente (la métrica no la necesita). */
+export function buildPlateReadCsv(rows: ReadonlyArray<PlateReadRateExportRow>): string {
+  const lines = [
+    plateReadCsvHeaders(),
+    ...rows.map((row) => [
+      row.crossingId,
+      formatChileDateTime(row.crossedAt),
+      row.cameraName ?? '',
+      row.direction === 'entry' ? 'Entrada' : 'Salida',
+      READ_BY_LABELS[row.readBy],
+      row.readingCameraName ?? '',
+      row.daytime ? 'Diurno' : 'Nocturno',
+    ]),
+  ].map((line) => line.map(escapeCsvCell).join(','))
+  return `${BOM}${lines.join('\r\n')}\r\n`
+}
+
+export function plateReadCsvFilename(fromKey: string, toKey: string): string {
+  return fromKey === toKey ? `lectura_patentes_${fromKey}.csv` : `lectura_patentes_${fromKey}_a_${toKey}.csv`
+}
+
+export function gateResponseCsvHeaders(): string[] {
+  return [
+    'ID de la pasada',
+    'Cámara',
+    'Apareció el vehículo (hora de Chile)',
+    'El portón confirmó (hora de Chile)',
+    'Total (ms)',
+    'Total (s)',
+    'Aparición a primera lectura (ms)',
+    'Lectura a cruce (ms)',
+    'Decisión (ms)',
+    'Interlock y orden (ms)',
+    'Confirmación del portón (ms)',
+    'A tiempo (dentro de la meta)',
+  ]
+}
+
+export function buildGateResponseCsv(rows: ReadonlyArray<GateResponseExportRow>): string {
+  const lines = [
+    gateResponseCsvHeaders(),
+    ...rows.map((row) => [
+      row.attemptId,
+      row.cameraName ?? '',
+      formatChileDateTime(row.vehicleFirstSeenAt),
+      formatChileDateTime(row.openConfirmedAt),
+      String(row.totalMs),
+      secondsCell(row.totalMs),
+      String(row.appearToFirstReadMs),
+      String(row.firstReadToEmitMs),
+      String(row.emitToDecisionMs),
+      String(row.decisionToOrderMs),
+      String(row.orderToConfirmMs),
+      row.withinTarget ? 'Sí' : 'No',
+    ]),
+  ].map((line) => line.map(escapeCsvCell).join(','))
+  return `${BOM}${lines.join('\r\n')}\r\n`
+}
+
+export function gateResponseCsvFilename(fromKey: string, toKey: string): string {
+  return fromKey === toKey ? `respuesta_porton_${fromKey}.csv` : `respuesta_porton_${fromKey}_a_${toKey}.csv`
 }

@@ -1,15 +1,63 @@
 {
-  "description": "Forma de meta.track en POST /api/v1/detections/plates. El backend valida con forbidNonWhitelisted: una clave que el worker LPR emita y no esté acá se rechaza con 400 y la patente se pierde. Ambos lados prueban contra este archivo.",
-  "keys": ["id", "reads", "votes", "winner_share", "settled", "vehicle_id", "vehicle_uid", "vehicle_ids"],
+  "description": "Forma de meta.track en POST /api/v1/detections/plates. El backend valida con forbidNonWhitelisted: una clave que el worker LPR emita y no esté acá se rechaza con 400 y la patente se pierde. Ambos lados prueban contra este archivo. El bloque `timing` (meta.timing, hermano de meta.track) lleva los instantes del camino de apertura para las metricas de tesis (ver contracts/metrics-lpr.json).",
+  "keys": [
+    "id",
+    "reads",
+    "votes",
+    "winner_share",
+    "settled",
+    "vehicle_id",
+    "vehicle_uid",
+    "vehicle_ids"
+  ],
   "vehicleIdsMax": 64,
   "example": {
     "id": 6,
     "reads": 3,
     "votes": 3,
-    "winner_share": 1.0,
+    "winner_share": 1,
     "settled": false,
     "vehicle_id": 15,
     "vehicle_uid": 15,
-    "vehicle_ids": [27]
+    "vehicle_ids": [
+      27
+    ]
+  },
+  "timing": {
+    "location": "meta.timing en POST /api/v1/detections/plates (hermano de meta.track)",
+    "keys": [
+      "firstSeenAt",
+      "wokeAt",
+      "firstPlateReadAt",
+      "crossedAt"
+    ],
+    "required": [
+      "firstSeenAt",
+      "firstPlateReadAt"
+    ],
+    "optional": [
+      "wokeAt",
+      "crossedAt"
+    ],
+    "unit": "epoch en milisegundos, reloj del VPS (worker y backend comparten host)",
+    "type": "entero >= 0 y <= 4102444800000 (año 2100); sin NaN ni decimales; sin claves desconocidas (forbidNonWhitelisted)",
+    "semantics": {
+      "firstSeenAt": "primer cuadro en que el vehiculo (track de vehiculo) estuvo dentro de la zona de la camara; si el worker no tiene zona, el primer cuadro en que se le siguio. Siempre <= firstPlateReadAt (el worker lo acota).",
+      "wokeAt": "instante en que el modo reposo desperto la camara (RestController) para ese vehiculo. Ausente si la camara no usa modo reposo o el vehiculo no nacio dentro de la ventana de un despertar.",
+      "firstPlateReadAt": "primer cuadro con una lectura valida de patente del vehiculo (_Read.t del PlateTracker, convertido a reloj de pared).",
+      "crossedAt": "instante en que el vehiculo cruzo la linea de la camara. Ausente si al emitir la patente aun no la cruzo (emitOn=read)."
+    },
+    "monotonic": "firstSeenAt <= firstPlateReadAt <= detectionTimestamp; crossedAt >= firstSeenAt cuando existe. Si el worker no puede garantizarlo omite el campo, nunca lo inventa.",
+    "backendRules": [
+      "El backend guarda estos instantes en access_attempts (vehicleFirstSeenAt, wokeAt, firstPlateReadAt, crossedAt) solo en la decision AUTOMATICA por patente (no en aprobaciones del conserje).",
+      "Un instante fuera de [detectionTimestamp - 10 min, detectionTimestamp] (ni uno solo en el futuro respecto de la emision) o no monotono se descarta: si falla la cadena base (firstSeenAt/firstPlateReadAt) se descartan TODOS los instantes; si falla un opcional (wokeAt/crossedAt) solo ese campo (null): el registro de la patente nunca se rechaza por el timing.",
+      "meta.timing ausente (worker anterior) = intento sin timing: no entra a gateResponse."
+    ],
+    "example": {
+      "firstSeenAt": 1766000000000,
+      "wokeAt": 1765999999400,
+      "firstPlateReadAt": 1766000001200,
+      "crossedAt": 1766000002500
+    }
   }
 }
