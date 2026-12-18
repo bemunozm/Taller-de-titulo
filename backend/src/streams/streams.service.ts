@@ -29,12 +29,19 @@ import {
   redactUrlCredentials,
 } from '../mediamtx/mediamtx-redaction.util';
 import { MediamtxService } from '../mediamtx/mediamtx.service';
+import { cameraWhepResource } from '../mediamtx/camera-whep-resource';
 import type { StreamQuality } from './dto/whep-offer.dto';
 
 /** Resultado de la negociación: la respuesta SDP y la calidad REALMENTE servida. */
 export interface WhepNegotiation {
   answer: string;
   quality: StreamQuality;
+  /**
+   * MediaMTX session URL (`Location`, validated by `cameraWhepResource`) or
+   * `null`. The camera wall ignores it; the entrance cameras of a direct call
+   * keep it to close the session when the call ends.
+   */
+  resource: string | null;
 }
 
 @Injectable()
@@ -198,7 +205,11 @@ export class StreamsService {
         correlationId,
       });
 
-      return { answer: resp.data, quality: servedQuality };
+      return {
+        answer: resp.data,
+        quality: servedQuality,
+        resource: cameraWhepResource(resp.headers?.location, mountPath),
+      };
     } catch (err: unknown) {
       const responseTime = Date.now() - startTime;
       // Fase 4 · P6.M (corrección QA): el motivo de MediaMTX (campo `error`,

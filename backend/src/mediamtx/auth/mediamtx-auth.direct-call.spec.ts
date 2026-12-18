@@ -46,6 +46,8 @@ function record(
     phase,
     published: { visitor: false, resident: false },
     resources: new Map(),
+    entranceCameras: [],
+    cameraResource: null,
     connectedAt: null,
     endedAt: null,
     endCause: null,

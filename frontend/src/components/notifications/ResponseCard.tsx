@@ -423,6 +423,8 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
   // El aviso o el detalle: la marca no se borra una vez puesta.
   const wantsToTalk = info?.visitorWantsToTalk === true || arrival.visitorWantsToTalk === true
   const canTalk = info?.canTalk === true && !anyCallLive && !disabled
+  // During the call the card shrinks to who is calling: the call (video + buttons) needs the room on small phones.
+  const compactHeader = isPending && callLive
 
   const respond = async (approved: boolean) => {
     const result = await request.respond(approved)
@@ -443,11 +445,13 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
   return (
     <article aria-label={insists ? INSIST_REQUEST_TITLE : fromQr ? QR_CALL_TITLE : 'Tu visita está en portería'} className={CARD}>
       <div className="flex items-start gap-3">
-        <span aria-hidden="true" className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-white/10">
-          <PhoneIcon className="size-6" />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col items-start gap-1.5">
-          <h3 className="text-base leading-snug font-semibold">
+        {compactHeader ? null : (
+          <span aria-hidden="true" className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-white/10">
+            <PhoneIcon className="size-6" />
+          </span>
+        )}
+        <div className={clsx('flex min-w-0 flex-1 items-start', compactHeader ? 'flex-wrap items-center gap-x-3 gap-y-1' : 'flex-col gap-1.5')}>
+          <h3 className={clsx('text-base leading-snug font-semibold', compactHeader && 'sr-only')}>
             {insists ? `${INSIST_REQUEST_TITLE}: ¿la dejas pasar?` : fromQr ? QR_CALL_TITLE : 'Tu visita está en portería: ¿la dejas pasar?'}
           </h3>
           <p className="text-sm leading-snug">
@@ -455,7 +459,7 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
             {unit ? <span className={MUTED}> · Unidad {unit}</span> : null}
           </p>
           {info?.plate ? <LicensePlate plate={info.plate} /> : maskedPlate ? <PlateChip plate={maskedPlate} /> : null}
-          <p className={clsx('text-sm', MUTED)}>
+          <p className={clsx('text-sm', MUTED, compactHeader && 'sr-only')}>
             {fromQr
               ? `Llamó ${formatAgo(item.createdAt, nowMs)} desde su celular, con el QR impreso del acceso.`
               : `Llegó ${formatAgo(item.createdAt, nowMs)} y llama desde el citófono.`}

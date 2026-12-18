@@ -75,7 +75,11 @@ describe('DirectCallService', () => {
     holdForDirectCall: jest.Mock;
     releaseDirectCallHold: jest.Mock;
   };
-  let signaling: { negotiate: jest.Mock; closeResource: jest.Mock };
+  let signaling: {
+    negotiate: jest.Mock;
+    closeResource: jest.Mock;
+    closeCameraResource: jest.Mock;
+  };
   let sendVoiceEvent: jest.Mock;
   let sendToUser: jest.Mock;
   let auditLog: jest.Mock;
@@ -172,6 +176,7 @@ describe('DirectCallService', () => {
         }),
       ),
       closeResource: jest.fn().mockResolvedValue(undefined),
+      closeCameraResource: jest.fn().mockResolvedValue(undefined),
     };
     sendVoiceEvent = jest.fn().mockReturnValue(true);
     sendToUser = jest.fn();
@@ -214,6 +219,162 @@ describe('DirectCallService', () => {
     jest.restoreAllMocks();
   });
 
+  describe('cámaras de la entrada (solo el residente que contestó, solo mientras dura)', () => {
+    const ACCESS = {
+      id: '6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b',
+      name: 'Acceso',
+    };
+    const EXTERIOR = {
+      id: '7a2d3c4b-5e6f-4a71-8b8c-0d1e2f3a4b5c',
+      name: 'Exterior',
+    };
+    const OUTSIDE_LIST = '8b3e4d5c-6f7a-4b82-9c9d-1e2f3a4b5c6d';
+    const RES_1 = '/acceso__sub/whep/11111111-1111-4111-8111-111111111111';
+    const RES_2 = '/exterior__sub/whep/22222222-2222-4222-8222-222222222222';
+    const answerer = { side: 'resident', userId: RESIDENT } as const;
+
+    async function startWithCameras(): Promise<string> {
+      const response = await service.start(
+        input({ entranceCameras: [ACCESS, EXTERIOR] }),
+      );
+      expect(response.entranceCameras).toEqual([ACCESS, EXTERIOR]);
+      return response.callId;
+    }
+
+    it('el residente que contestó puede ver una cámara de la lista (sonando y conectada)', async () => {
+      const callId = await startWithCameras();
+      expect(
+        service.authorizeEntranceCamera(SESSION, callId, answerer, ACCESS.id),
+      ).toEqual(ACCESS);
+      await connect(callId);
+      expect(
+        service.authorizeEntranceCamera(SESSION, callId, answerer, EXTERIOR.id),
+      ).toEqual(EXTERIOR);
+    });
+
+    it('otro residente (aunque fue notificado) -> 403', async () => {
+      const callId = await startWithCameras();
+      expect(() =>
+        service.authorizeEntranceCamera(
+          SESSION,
+          callId,
+          { side: 'resident', userId: OTHER_RESIDENT },
+          ACCESS.id,
+        ),
+      ).toThrow(ForbiddenException);
+    });
+
+    it('la visita (kiosco o celular) nunca ve las cámaras -> 403', async () => {
+      const callId = await startWithCameras();
+      expect(() =>
+        service.authorizeEntranceCamera(
+          SESSION,
+          callId,
+          { side: 'visitor' },
+          ACCESS.id,
+        ),
+      ).toThrow(ForbiddenException);
+    });
+
+    it('una cámara fuera de la lista de la entrada -> 403', async () => {
+      const callId = await startWithCameras();
+      expect(() =>
+        service.authorizeEntranceCamera(
+          SESSION,
+          callId,
+          answerer,
+          OUTSIDE_LIST,
+        ),
+      ).toThrow(ForbiddenException);
+    });
+
+    it('sin cámaras configuradas no se ve ninguna', async () => {
+      const callId = await startCall();
+      expect(() =>
+        service.authorizeEntranceCamera(SESSION, callId, answerer, ACCESS.id),
+      ).toThrow(ForbiddenException);
+    });
+
+    it('otra sesión o callId ajeno (otra casa, otra llamada) -> 404', async () => {
+      const callId = await startWithCameras();
+      expect(() =>
+        service.authorizeEntranceCamera(
+          'otra-sesion',
+          callId,
+          answerer,
+          ACCESS.id,
+        ),
+      ).toThrow(NotFoundException);
+      expect(() =>
+        service.authorizeEntranceCamera(
+          SESSION,
+          '00000000-0000-4000-8000-000000000000',
+          answerer,
+          ACCESS.id,
+        ),
+      ).toThrow(NotFoundException);
+    });
+
+    it('llamada terminada -> 409 y no se acuñan sesiones nuevas', async () => {
+      const callId = await startWithCameras();
+      service.hangUp(SESSION, answerer);
+      expect(() =>
+        service.authorizeEntranceCamera(SESSION, callId, answerer, ACCESS.id),
+      ).toThrow(ConflictException);
+    });
+
+    it('cambiar de cámara cierra la sesión anterior en MediaMTX; al terminar se cierra la vigente', async () => {
+      const callId = await startWithCameras();
+      service.attachEntranceCamera(SESSION, callId, ACCESS, RES_1);
+      expect(signaling.closeCameraResource).not.toHaveBeenCalled();
+      service.attachEntranceCamera(SESSION, callId, EXTERIOR, RES_2);
+      expect(signaling.closeCameraResource).toHaveBeenCalledWith(RES_1);
+      signaling.closeCameraResource.mockClear();
+      service.hangUp(SESSION, answerer);
+      expect(signaling.closeCameraResource).toHaveBeenCalledWith(RES_2);
+    });
+
+    it('la decisión durante la llamada también cierra el video', async () => {
+      const callId = await startWithCameras();
+      service.attachEntranceCamera(SESSION, callId, ACCESS, RES_1);
+      bus.publish({ sessionId: SESSION, outcome: 'admitted' });
+      expect(signaling.closeCameraResource).toHaveBeenCalledWith(RES_1);
+    });
+
+    it('si la llamada terminó mientras se negociaba: se cierra lo recién abierto y 409', async () => {
+      const callId = await startWithCameras();
+      service.hangUp(SESSION, answerer);
+      expect(() =>
+        service.attachEntranceCamera(SESSION, callId, ACCESS, RES_1),
+      ).toThrow(ConflictException);
+      expect(signaling.closeCameraResource).toHaveBeenCalledWith(RES_1);
+    });
+
+    it('audita quién vio qué cámara de qué sesión (sin SDP ni credenciales)', async () => {
+      const callId = await startWithCameras();
+      auditLog.mockClear();
+      service.attachEntranceCamera(SESSION, callId, ACCESS, RES_1);
+      await Promise.resolve();
+      expect(auditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          module: 'STREAMS',
+          action: 'READ',
+          userId: RESIDENT,
+          organizationId: 'org-1',
+          entityType: 'Stream',
+          entityId: ACCESS.id,
+          newValue: {
+            via: 'direct-call',
+            conciergeSessionId: SESSION,
+            callId,
+            cameraId: ACCESS.id,
+          },
+        }),
+      );
+      expect(JSON.stringify(auditLog.mock.calls)).not.toContain('whep/');
+    });
+  });
+
   describe('tomar la llamada', () => {
     it('ringing: claim en BD condicionado, traspaso de Sofía, cupo del dispositivo retenido, eventos y auditoría', async () => {
       const response = await service.start(input());
@@ -225,6 +386,7 @@ describe('DirectCallService', () => {
         phase: 'ringing',
         connectTimeoutMs: DIRECT_CALL_CONNECT_TIMEOUT_MS,
         maxDurationMs: DIRECT_CALL_MAX_DURATION_MS,
+        entranceCameras: [],
       });
       expect(update).toHaveBeenCalledWith(
         { id: ROW_ID, directCallStartedAt: expect.anything() as unknown },

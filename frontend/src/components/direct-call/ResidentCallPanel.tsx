@@ -5,6 +5,7 @@ import { ExclamationTriangleIcon, MicrophoneIcon, PhoneIcon, PhoneXMarkIcon, Spe
 import { describeResidentCallEnd, describeResidentCallProblem } from '@/helpers/directCallMessages'
 import { residentDirectCall, type ResidentCallState } from '@/services/residentDirectCall'
 import { CallDuration } from './CallDuration'
+import { EntranceCameraViewer } from './EntranceCameraViewer'
 
 export type ResidentCallTone = 'surface' | 'pass'
 
@@ -94,10 +95,15 @@ export function ResidentCallPanel({ call, tone, decisionActions }: ResidentCallP
             ? 'Se oye a la visita.'
             : 'Aún no llega audio de la visita.'
 
+  const showCameras = call.sessionId !== null && call.callId !== null && call.entranceCameras.length > 0
+
   return (
-    <section aria-label="Llamada con la visita" className={clsx('flex flex-col gap-3 rounded-2xl p-3', t.frame)}>
+    <section aria-label="Llamada con la visita" className={clsx('flex flex-col rounded-2xl p-3', showCameras ? 'gap-2' : 'gap-3', t.frame)}>
+      {showCameras && call.sessionId !== null && call.callId !== null ? (
+        <EntranceCameraViewer key={call.callId} sessionId={call.sessionId} callId={call.callId} cameras={call.entranceCameras} tone={tone} />
+      ) : null}
       <div className="flex items-center gap-3">
-        <span className="relative flex size-11 shrink-0 items-center justify-center">
+        <span className={clsx('relative flex shrink-0 items-center justify-center', showCameras ? 'size-9' : 'size-11')}>
           <span
             aria-hidden="true"
             className={clsx(
@@ -108,26 +114,39 @@ export function ResidentCallPanel({ call, tone, decisionActions }: ResidentCallP
                 : 'motion-safe:animate-pulse',
             )}
           />
-          <span className={clsx('relative flex size-11 items-center justify-center rounded-full', connected ? 'bg-success text-bg' : 'bg-accent text-bg')}>
+          <span className={clsx('relative flex size-full items-center justify-center rounded-full', connected ? 'bg-success text-bg' : 'bg-accent text-bg')}>
             <PhoneIcon aria-hidden="true" className="size-5" />
           </span>
         </span>
         <div className="min-w-0 flex-1">
           {/* Región viva: se anuncia el cambio de fase, no la duración. */}
-          <p role="status" className="text-base leading-tight font-semibold">
+          <p role="status" className={clsx('leading-tight font-semibold', showCameras ? 'truncate text-sm' : 'text-base')}>
             {title}
           </p>
-          <p className={clsx('mt-0.5 flex items-center gap-1.5 text-sm', connected && call.activity.remoteFlowing ? t.live : t.muted)}>
-            {connected ? <VoiceBars active={call.activity.remoteSpeaking} className={t.live} /> : null}
-            <span>{subtitle}</span>
+          <p
+            className={clsx(
+              'mt-0.5 flex items-center gap-1.5',
+              showCameras ? 'text-xs' : 'text-sm',
+              connected && call.activity.remoteFlowing ? t.live : t.muted,
+            )}
+          >
+            {connected ? <VoiceBars active={call.activity.remoteSpeaking} className={clsx('shrink-0', t.live)} /> : null}
+            <span className={clsx(showCameras && 'truncate')}>{subtitle}</span>
           </p>
         </div>
         {connected && call.connectedAt !== null ? (
           <CallDuration since={call.connectedAt} maxDurationMs={call.maxDurationMs} className="shrink-0 text-base font-semibold" />
         ) : null}
+        {connected && showCameras ? (
+          // With the video on top there is no room for the microphone chip: the same state as a small badge.
+          <span className={clsx('flex size-8 shrink-0 items-center justify-center rounded-full', t.chip)}>
+            <MicrophoneIcon aria-hidden="true" className={clsx('size-4', call.activity.localSpeaking ? t.live : t.muted)} />
+            <span className="sr-only">{call.activity.localSpeaking ? 'Te está escuchando' : 'Tu micrófono está activo'}</span>
+          </span>
+        ) : null}
       </div>
 
-      {connected ? (
+      {connected && !showCameras ? (
         <p className={clsx('flex items-center gap-1.5 self-start rounded-full px-2.5 py-1 text-xs font-medium', t.chip)}>
           <MicrophoneIcon aria-hidden="true" className={clsx('size-4', call.activity.localSpeaking ? t.live : t.muted)} />
           {call.activity.localSpeaking ? 'Te está escuchando' : 'Tu micrófono está activo'}
@@ -145,11 +164,24 @@ export function ResidentCallPanel({ call, tone, decisionActions }: ResidentCallP
         </button>
       ) : null}
 
-      <div className="grid grid-cols-2 gap-2">{decisionActions}</div>
-      <button type="button" onClick={() => residentDirectCall.hangUp()} className={clsx(HANG_UP, t.focus)}>
-        <PhoneXMarkIcon aria-hidden="true" className="size-5" />
-        Colgar
-      </button>
+      {showCameras ? (
+        // With the video on top, "Colgar" joins the decision row (a red hang-up icon) so all three fit on a 360x640 phone.
+        <div className="grid grid-cols-[1fr_1fr_auto] gap-2">
+          {decisionActions}
+          <button type="button" onClick={() => residentDirectCall.hangUp()} className={clsx(HANG_UP, 'w-12 px-0', t.focus)}>
+            <PhoneXMarkIcon aria-hidden="true" className="size-5" />
+            <span className="sr-only">Colgar</span>
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-2">{decisionActions}</div>
+          <button type="button" onClick={() => residentDirectCall.hangUp()} className={clsx(HANG_UP, t.focus)}>
+            <PhoneXMarkIcon aria-hidden="true" className="size-5" />
+            Colgar
+          </button>
+        </>
+      )}
     </section>
   )
 }

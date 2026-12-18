@@ -373,6 +373,30 @@ sub.ontrack = (e) => { audioEl.srcObject = new MediaStream([e.track]); audioEl.p
 2. **Reinicio manual de MediaMTX**: Dokploy NO recrea el contenedor `mediamtx` cuando solo cambia el `deploy/mediamtx.yml` montado. Tras desplegar: `docker restart <contenedor mediamtx>` y confirmar en su log que cargó la configuración (sin el reinicio, WHIP/WHEP de `call/...` responden "path is not configured" → 502 en el backend). Al reiniciar se cortan unos segundos las cámaras en vivo y el backend las vuelve a registrar.
 3. Sin variables de entorno nuevas (usa `MEDIAMTX_URL` y `MEDIAMTX_AUTH_SECRET`).
 
+### Cámaras de la entrada durante la llamada (video, sin grabación)
+
+El residente que contestó ve en vivo las cámaras de la entrada del kiosco de la sesión y cambia entre ellas. Código: `backend/src/digital-concierge/entrance-cameras/` y la ruta `entrance-camera/whep` de `direct-call.controller.ts`; frontend `components/direct-call/EntranceCameraViewer.tsx`.
+
+**Dónde vive la lista.** Columna `hubs."entranceCameraIds"` (`uuid[]`, orden = orden de los chips, la primera es la que se abre; máx. 6; vacía = sin visor). El kiosco (`web-kiosk` o `virtual-kiosk`) ES la entrada: la sesión ya trae su `hubId`, así que la autorización no necesita otra tabla. Sin FK (arreglo): al leerla se descartan cámaras inactivas, borradas o de otro condominio, en el orden guardado. La lista se congela al iniciar la llamada ("Hablar"): un cambio de configuración vale para la llamada siguiente.
+
+**Cómo la configura el Administrador.** Configuración › Acceso por QR, sección "Cámaras de la entrada": un editor por kiosco (fijo o QR impreso) con agregar, subir, bajar, quitar y Guardar. Mismo permiso que esa vista (`digital-concierge.virtual-access`, solo Administrador). Se audita el cambio (`DIGITAL_CONCIERGE`/`UPDATE`, entidad `Hub`, lista antes y después).
+
+| Método y ruta | Quién | Body | 2xx | Errores |
+|---|---|---|---|---|
+| `GET /concierge/entrance-cameras` | Administrador | — | 200 `{ kiosks: [{ id, type, location, active, cameraIds }], cameras: [{ id, name }] }` (solo activas del condominio) | 401; 403 |
+| `PUT /concierge/entrance-cameras/:kioskId` | Administrador | `{ cameraIds: uuid[] }` (≤ 6, sin repetidas) | 200 el kiosco con su lista | 400 repetidas, más de 6 o cámara inactiva/ajena; 403; 404 kiosco de otro condominio o que no es kiosco |
+| `POST /concierge/session/:sessionId/direct-call/entrance-camera/whep` | Solo el residente que contestó, con la llamada en `ringing` o `connected` | `{ callId, cameraId, offer, quality? }` | 200 `{ answer, quality }` | 400 SDP inválido; 403 visita, otro residente, sesión sin kiosco o cámara fuera de la lista; 404 `callId` ajeno o sesión sin llamada; 409 llamada terminada; 502/503 como el WHEP de cámaras |
+
+- La respuesta de "Hablar" (`POST .../direct-call`) agrega `entranceCameras: [{ id, name }]` (vacío si el kiosco no tiene lista o si cargarla falla: la llamada de audio sigue igual).
+- `offer`: SDP ≤ 32 KB, `v=0`, SOLO `m=video` (`recvonly`). `quality` por defecto `sub` (subflujo, ~0,3-0,8 Mbps; si la cámara no tiene `__sub`, MediaMTX cae al principal como en el mosaico). Sin botón de captura ni grabación.
+- Transporte: el MISMO reenvío WHEP del mosaico (`StreamsService.forwardOfferToMediaMtx`, Basic del backend); el navegador nunca ve credenciales de MediaMTX. No cambia `mediamtx.yml` ni la lista blanca de `mediamtx-auth`.
+- Una sesión de video por llamada: el backend guarda el `Location` de MediaMTX y lo cierra (`DELETE`, solo rutas `/<cámara>/whep/<uuid>`, nunca `call/`) al cambiar de cámara y al terminar la llamada por cualquier causa (colgar, decisión, vencimiento, revocación, apagado). Así el video no sobrevive aunque un cliente mantenga su peer abierto. Un WHEP que llega con la llamada recién terminada se cierra en el acto y responde 409.
+- Límite `concierge-direct-call` (60/min por usuario, contador propio de esta ruta).
+- Auditoría por cada cámara abierta: `STREAMS`/`READ`, entidad `Stream` = id de la cámara, `{ via: 'direct-call', conciergeSessionId, callId, cameraId }`. Nunca SDP ni credenciales.
+- UI: visor arriba (alto `min(30svh, ancho·9/16)`), chips de cámara debajo (si hay más de una), luego el estado de la llamada y la fila Rechazar / Dejar entrar / Colgar (icono rojo con nombre accesible "Colgar"). Durante la llamada la tarjeta se reduce a nombre, unidad, patente, aviso QR y plazo. "Ocultar video" cierra el peer; "Ver la entrada" lo vuelve a abrir. Medido con Playwright (API simulada): botones visibles sin scroll en 390×844, 360×640 (kiosco fijo y QR) y 1440×900.
+- Despliegue: migración `1791930000000-HubEntranceCameras` (columna con default `'{}'`, reversible). Sin variables nuevas y SIN reiniciar MediaMTX. Mientras el Administrador no configure la lista, nada cambia para el residente.
+- No verificado: contra el MediaMTX v1.22.1 de producción (WHEP de cámara + `DELETE` del `Location` con Basic), celulares reales/4G ni la migración contra el Postgres de producción.
+
 ### Spike (2026-12-17, local, MediaMTX v1.15.2, dos Chromium headless)
 
 WHIP de solo audio y WHEP cruzados por una ruta dinámica (`paths` con regex, `source: publisher`): las dos partes reciben Opus (`inbound-rtp` creciente, 0-2 paquetes perdidos, jitter 1-2 ms, RTT ~0-2 ms en loopback, jitter buffer ~160-225 ms) y cada una oye el tono del otro (440 Hz ↔ 880 Hz). Auth por ruta: publicar en el lado ajeno o sin credencial → rechazado; ruta fuera del patrón → "path is not configured"; WHEP antes de que el otro publique → 404 "no stream is available" (de ahí `peer_not_ready`). Producción corre v1.22.1: falta repetir la prueba allá (celulares, 4G, iOS).

@@ -1,6 +1,10 @@
 import { ConflictException } from '@nestjs/common';
 import { ApiProperty } from '@nestjs/swagger';
-import { IsString, IsUUID, Validate } from 'class-validator';
+import { IsIn, IsOptional, IsString, IsUUID, Validate } from 'class-validator';
+import {
+  STREAM_QUALITIES,
+  type StreamQuality,
+} from '../../streams/dto/whep-offer.dto';
 import {
   ValidatorConstraint,
   type ValidatorConstraintInterface,
@@ -50,6 +54,76 @@ export class DirectCallSignalingDto {
   @IsString()
   @Validate(DirectCallSdpOfferConstraint)
   offer: string;
+}
+
+/**
+ * WHEP offer to watch an entrance camera: UTF-8 up to 32 KB, receive-only
+ * video (what the camera player sends: one `m=video`, no audio or data).
+ */
+@ValidatorConstraint({ name: 'entranceCameraSdpOffer', async: false })
+export class EntranceCameraSdpOfferConstraint
+  implements ValidatorConstraintInterface
+{
+  validate(value: unknown): boolean {
+    return (
+      typeof value === 'string' &&
+      value.length > 0 &&
+      Buffer.byteLength(value, 'utf8') <= MAX_DIRECT_CALL_SDP_BYTES &&
+      value.startsWith('v=0') &&
+      /^m=video /m.test(value) &&
+      !/^m=(?!video )/m.test(value)
+    );
+  }
+
+  defaultMessage(): string {
+    return 'offer debe ser un SDP de hasta 32 KB solo con video (m=video)';
+  }
+}
+
+/** Body of `POST .../direct-call/entrance-camera/whep`. */
+export class DirectCallCameraOfferDto {
+  @ApiProperty({ description: 'Id de la llamada directa', format: 'uuid' })
+  @IsUUID('4')
+  callId: string;
+
+  @ApiProperty({
+    description:
+      'Id de una de las cámaras de la entrada (entranceCameras de la respuesta de "Hablar")',
+    format: 'uuid',
+  })
+  @IsUUID('all')
+  cameraId: string;
+
+  @ApiProperty({
+    description:
+      'Oferta SDP del navegador, solo video (recvonly), hasta 32 KB, con los candidatos ICE ya reunidos',
+  })
+  @IsString()
+  @Validate(EntranceCameraSdpOfferConstraint)
+  offer: string;
+
+  @ApiProperty({
+    description:
+      "Calidad pedida. Por defecto 'sub' (sub-stream liviano, pensado para 4G); si la cámara no lo tiene se sirve 'main'.",
+    enum: STREAM_QUALITIES,
+    required: false,
+    default: 'sub',
+  })
+  @IsOptional()
+  @IsIn(STREAM_QUALITIES)
+  quality?: StreamQuality;
+}
+
+/** Answer of the entrance camera WHEP. */
+export class DirectCallCameraAnswerDto {
+  @ApiProperty({ description: 'Respuesta SDP de MediaMTX' })
+  answer: string;
+
+  @ApiProperty({
+    enum: STREAM_QUALITIES,
+    description: 'Calidad realmente servida',
+  })
+  quality: StreamQuality;
 }
 
 /** Answer of WHIP/WHEP. */

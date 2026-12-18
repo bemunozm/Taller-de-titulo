@@ -17,6 +17,11 @@ vi.mock('@/api/VirtualAccessAPI', () => api)
 // CI has no VITE_API_URL: the real client would throw on import.
 vi.mock('@/lib/axios', () => ({ default: { get: vi.fn(), post: vi.fn(), request: vi.fn() } }))
 
+// The entrance cameras have their own test (EntranceCamerasSection.test.tsx): here only whether they appear.
+vi.mock('@/components/virtual-access/EntranceCamerasSection', () => ({
+  EntranceCamerasSection: () => <section aria-label="Cámaras de la entrada (doble)" />,
+}))
+
 const permissionState = vi.hoisted(() => ({ granted: ['digital-concierge.virtual-access'] as string[] }))
 vi.mock('@/hooks/usePermissions', () => ({
   usePermissions: () => ({
@@ -57,6 +62,19 @@ describe('VirtualAccessView: permisos', () => {
     expect(screen.getByText('No tienes permiso para ver esta pantalla')).toBeInTheDocument()
     expect(api.getVirtualAccess).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: /activar/i })).not.toBeInTheDocument()
+  })
+})
+
+describe('VirtualAccessView: cámaras de la entrada', () => {
+  it('el administrador ve la sección de cámaras de la entrada; sin el permiso, no', () => {
+    api.getVirtualAccess.mockReturnValue(new Promise(() => {}))
+    const view = renderWithProviders(<VirtualAccessView />)
+    expect(screen.getByRole('region', { name: 'Cámaras de la entrada (doble)' })).toBeInTheDocument()
+    view.unmount()
+
+    permissionState.granted = []
+    renderWithProviders(<VirtualAccessView />)
+    expect(screen.queryByRole('region', { name: 'Cámaras de la entrada (doble)' })).not.toBeInTheDocument()
   })
 })
 

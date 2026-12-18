@@ -18,7 +18,7 @@ import type { CameraUnavailableReason } from '@/helpers/cameras'
 import { useAutoHide } from '@/hooks/useAutoHide'
 import { useFullscreen } from '@/hooks/useFullscreen'
 import { useViewportGate } from '@/hooks/useViewportGate'
-import { useWhepStream, WHEP_MAX_RETRIES } from '@/hooks/useWhepStream'
+import { useWhepStream, WHEP_MAX_RETRIES, type WhepNegotiator } from '@/hooks/useWhepStream'
 import type { StreamQuality } from '@/types/index'
 
 /**
@@ -61,6 +61,8 @@ export interface CameraPlayerProps {
   videoRef?: Ref<HTMLVideoElement>
   /** Avisa cada vez que cambia lo que muestra el visor. */
   onStatusChange?: (status: CameraPlayerStatus) => void
+  /** Negociación WHEP propia (cámaras de la entrada en una llamada directa); por defecto `/streams/whep`. */
+  negotiate?: WhepNegotiator
   ref?: Ref<CameraPlayerHandle>
 }
 
@@ -126,6 +128,7 @@ export function CameraPlayer({
   className,
   videoRef: videoRefProp,
   onStatusChange,
+  negotiate,
   ref,
 }: CameraPlayerProps) {
   const variant: CameraPlayerVariant = minimal ? 'minimal' : (variantProp ?? 'stage')
@@ -151,6 +154,7 @@ export function CameraPlayer({
     videoRef,
     startDelayMs: isMinimal ? 0 : startDelayMs,
     quality,
+    negotiate,
   })
   const { isFullscreen, canFullscreen, toggle: toggleFullscreen } = useFullscreen(containerRef, videoRef)
   const controls = useAutoHide(CONTROLS_HIDE_DELAY_MS)

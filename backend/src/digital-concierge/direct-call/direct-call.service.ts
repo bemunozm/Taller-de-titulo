@@ -62,6 +62,7 @@ import {
   DIRECT_CALL_PENDING_DECISION_MS,
   DIRECT_CALL_RESIDENT_EVENT,
   type DirectCallEndCause,
+  type DirectCallEntranceCamera,
   type DirectCallResidentEvent,
   type DirectCallSide,
   type DirectCallSignalingKind,
@@ -71,6 +72,9 @@ import {
 
 export const DIRECT_CALL_NOT_LIVE_MESSAGE =
   'La llamada directa ya terminó o no existe';
+
+export const DIRECT_CALL_CAMERA_NOT_ALLOWED_MESSAGE =
+  'Esa cámara no es de la entrada de esta llamada';
 
 /** Never wait less than this before closing a session left pending. */
 const MIN_PENDING_MS = 5_000;
@@ -101,6 +105,11 @@ export interface DirectCallStartInput {
    * waiting for an answer? (`DigitalConciergeService.isRequestStillWaiting`.)
    */
   isRequestStillWaiting: () => Promise<boolean>;
+  /**
+   * Cameras of the visitor's entrance (`EntranceCamerasService.forSessionHub`),
+   * the only ones the answering resident may watch. Absent or empty: no video.
+   */
+  entranceCameras?: readonly DirectCallEntranceCamera[];
 }
 
 /** Who calls a signaling or hang-up route, already authorized for the session. */
@@ -274,6 +283,8 @@ export class DirectCallService
       phase: 'ringing',
       published: { visitor: false, resident: false },
       resources: new Map(),
+      entranceCameras: [...(input.entranceCameras ?? [])],
+      cameraResource: null,
       connectedAt: null,
       endedAt: null,
       endCause: null,
@@ -374,7 +385,68 @@ export class DirectCallService
       phase: 'ringing',
       connectTimeoutMs: DIRECT_CALL_CONNECT_TIMEOUT_MS,
       maxDurationMs: DIRECT_CALL_MAX_DURATION_MS,
+      entranceCameras: record.entranceCameras.map((camera) => ({ ...camera })),
     };
+  }
+
+  // ---------------------------------------------------------------- entrance cameras
+
+  /**
+   * May this participant watch `cameraId` now? ONLY the resident who took the
+   * call (never the visitor, never another resident), only while it is live
+   * (ringing or connected) and only one of the cameras of the visitor's
+   * entrance. Throws 404 (no call / another `callId`), 403 (not the answerer,
+   * the visitor side or a camera outside the list) or 409 (call ended).
+   */
+  authorizeEntranceCamera(
+    conciergeSessionId: string,
+    callId: string,
+    participant: DirectCallParticipant,
+    cameraId: string,
+  ): DirectCallEntranceCamera {
+    if (participant.side !== 'resident') {
+      throw new ForbiddenException(
+        'Solo el residente que tomó la llamada puede ver las cámaras',
+      );
+    }
+    const record = this.liveRecordFor(conciergeSessionId, callId, participant);
+    const camera = record.entranceCameras.find(
+      (candidate) => candidate.id === cameraId,
+    );
+    if (!camera) {
+      throw new ForbiddenException(DIRECT_CALL_CAMERA_NOT_ALLOWED_MESSAGE);
+    }
+    return camera;
+  }
+
+  /**
+   * Keeps the MediaMTX session of the entrance camera just negotiated: it
+   * replaces (and closes) the previous one of the call, and it is closed when
+   * the call ends. If the call ended while negotiating, the new session is
+   * closed right away and the request gets 409. Audits who watched which
+   * camera of which session (never SDP or credentials).
+   */
+  attachEntranceCamera(
+    conciergeSessionId: string,
+    callId: string,
+    camera: DirectCallEntranceCamera,
+    resource: string | null,
+  ): void {
+    const record = this.registry.get(conciergeSessionId);
+    if (!record || record.callId !== callId || record.phase === 'ended') {
+      if (resource) {
+        this.closeCameraResource(resource);
+      }
+      throw new ConflictException(DIRECT_CALL_NOT_LIVE_MESSAGE);
+    }
+    if (resource) {
+      const previous = record.cameraResource;
+      if (previous && previous !== resource) {
+        this.closeCameraResource(previous);
+      }
+      record.cameraResource = resource;
+    }
+    void this.auditCameraView(record, camera);
   }
 
   // ---------------------------------------------------------------- signaling
@@ -562,6 +634,13 @@ export class DirectCallService
       );
     }
     record.resources.clear();
+    if (record.cameraResource) {
+      this.closeCameraResource(
+        record.cameraResource,
+        cause === 'shutdown' ? DIRECT_CALL_SHUTDOWN_TIMEOUT_MS : undefined,
+      );
+      record.cameraResource = null;
+    }
     this.liveCalls.releaseDirectCallHold(
       record.deviceKey,
       record.conciergeSessionId,
@@ -642,6 +721,47 @@ export class DirectCallService
     ).catch(() => undefined);
     this.pendingCloses.add(closing);
     void closing.finally(() => this.pendingCloses.delete(closing));
+  }
+
+  /** Best-effort DELETE of an entrance camera session, tracked for the shutdown wait. */
+  private closeCameraResource(resource: string, timeoutMs?: number): void {
+    const closing = (
+      timeoutMs === undefined
+        ? this.signaling.closeCameraResource(resource)
+        : this.signaling.closeCameraResource(resource, timeoutMs)
+    ).catch(() => undefined);
+    this.pendingCloses.add(closing);
+    void closing.finally(() => this.pendingCloses.delete(closing));
+  }
+
+  /** Who watched which entrance camera, in which session and call. Best-effort. */
+  private async auditCameraView(
+    record: DirectCallRecord,
+    camera: DirectCallEntranceCamera,
+  ): Promise<void> {
+    try {
+      await this.auditService.log({
+        module: AuditModule.STREAMS,
+        action: AuditAction.READ,
+        userId: record.residentUserId,
+        organizationId: record.organizationId,
+        entityType: 'Stream',
+        entityId: camera.id,
+        entityLabel: camera.name,
+        newValue: {
+          via: 'direct-call',
+          conciergeSessionId: record.conciergeSessionId,
+          callId: record.callId,
+          cameraId: camera.id,
+        },
+        description:
+          'El residente que contestó la llamada directa vio una cámara de la entrada',
+      });
+    } catch (error: unknown) {
+      this.logger.warn(
+        `No se pudo auditar la vista de cámara de la llamada directa ${record.callId.slice(0, 8)}: ${errorMessage(error)}`,
+      );
+    }
   }
 
   private async cancelOrphanedSessions(): Promise<void> {

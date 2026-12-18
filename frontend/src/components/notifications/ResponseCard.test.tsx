@@ -777,6 +777,7 @@ describe('ResponseCard: hablar con la visita (llamada directa)', () => {
         phase: 'ringing' as const,
         connectTimeoutMs: 30_000,
         maxDurationMs: 180_000,
+        entranceCameras: [],
       })),
       signal: vi.fn(async () => 'v=0 answer'),
       end: vi.fn(async () => true),

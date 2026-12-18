@@ -116,6 +116,12 @@ export interface DirectCallResidentEvent {
   pendingDecisionMs?: number;
 }
 
+/** A camera of the entrance the resident may watch during the call. */
+export interface DirectCallEntranceCamera {
+  id: string;
+  name: string;
+}
+
 /** Response of `POST /concierge/session/:sessionId/direct-call`. */
 export interface DirectCallStartResponse {
   sessionId: string;
@@ -124,4 +130,11 @@ export interface DirectCallStartResponse {
   phase: 'ringing';
   connectTimeoutMs: number;
   maxDurationMs: number;
+  /**
+   * Cameras of the entrance of the visitor's kiosk, in the administrator's
+   * order (`Hub.entranceCameraIds`). Empty: no video. Only the resident who
+   * took the call can watch them, and only while it lives
+   * (`POST .../direct-call/entrance-camera/whep`).
+   */
+  entranceCameras: DirectCallEntranceCamera[];
 }

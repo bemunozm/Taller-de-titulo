@@ -96,6 +96,15 @@ export interface DirectCallResidentEvent {
 }
 
 /** `POST /concierge/session/:sessionId/direct-call` (resident). */
+/** A camera of the visitor's entrance the answering resident can watch during the call (`DirectCallEntranceCamera`). */
+export interface DirectCallEntranceCamera {
+  id: string
+  name: string
+}
+
+/** Most entrance cameras a kiosk can list (backend's `MAX_ENTRANCE_CAMERAS`). */
+export const MAX_ENTRANCE_CAMERAS = 6
+
 export interface DirectCallStartResponse {
   sessionId: string
   callId: string
@@ -103,10 +112,41 @@ export interface DirectCallStartResponse {
   phase: 'ringing'
   connectTimeoutMs: number
   maxDurationMs: number
+  /** In the administrator's order; empty = no video during the call. */
+  entranceCameras: DirectCallEntranceCamera[]
+}
+
+/** Answer of `POST .../direct-call/entrance-camera/whep`. */
+export interface DirectCallCameraAnswer {
+  answer: string
+  quality: 'main' | 'sub'
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
+}
+
+const MAX_CAMERA_ID_LENGTH = 64
+const MAX_CAMERA_NAME_LENGTH = 120
+
+/**
+ * `entranceCameras` of the start response: only well-formed entries, without repeats, at most
+ * `MAX_ENTRANCE_CAMERAS`. Absent (older backend) or malformed: no cameras, never an error (the call is about audio).
+ */
+export function parseEntranceCameras(value: unknown): DirectCallEntranceCamera[] {
+  if (!Array.isArray(value)) return []
+  const cameras: DirectCallEntranceCamera[] = []
+  const seen = new Set<string>()
+  for (const entry of value) {
+    if (!isRecord(entry)) continue
+    const { id, name } = entry
+    if (typeof id !== 'string' || id === '' || id.length > MAX_CAMERA_ID_LENGTH || seen.has(id)) continue
+    if (typeof name !== 'string') continue
+    seen.add(id)
+    cameras.push({ id, name: name.trim().slice(0, MAX_CAMERA_NAME_LENGTH) || 'Cámara' })
+    if (cameras.length === MAX_ENTRANCE_CAMERAS) break
+  }
+  return cameras
 }
 
 function readCallId(value: unknown): string | null {
@@ -203,6 +243,7 @@ export function parseDirectCallStartResponse(data: unknown): DirectCallStartResp
     phase: 'ringing',
     connectTimeoutMs: readDuration(data.connectTimeoutMs, MAX_CONNECT_TIMEOUT_MS, DIRECT_CALL_CONNECT_TIMEOUT_MS),
     maxDurationMs: readDuration(data.maxDurationMs, MAX_DURATION_CAP_MS, DIRECT_CALL_MAX_DURATION_MS),
+    entranceCameras: parseEntranceCameras(data.entranceCameras),
   }
 }
 

@@ -3,6 +3,7 @@ import type { SessionStatus } from '../entities/concierge-session.entity';
 import type { ConciergeEventTarget } from '../virtual-access/concierge-event-router';
 import type {
   DirectCallEndCause,
+  DirectCallEntranceCamera,
   DirectCallSide,
   DirectCallSignalingKind,
 } from './direct-call.types';
@@ -40,6 +41,16 @@ export interface DirectCallRecord {
   published: Record<DirectCallSide, boolean>;
   /** MediaMTX resource URLs (`Location`) of the open WHIP/WHEP sessions. */
   resources: Map<`${DirectCallSide}:${DirectCallSignalingKind}`, string>;
+  /**
+   * Cameras of the visitor's entrance (snapshot at the start of the call):
+   * the ONLY cameras the answering resident may watch during the call.
+   */
+  readonly entranceCameras: readonly DirectCallEntranceCamera[];
+  /**
+   * MediaMTX WHEP session of the entrance camera being watched (one at a
+   * time: switching cameras closes the previous one). Closed when the call ends.
+   */
+  cameraResource: string | null;
   connectedAt: number | null;
   endedAt: number | null;
   endCause: DirectCallEndCause | null;
