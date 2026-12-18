@@ -24,7 +24,7 @@ Mismo objeto `session` en WebSocket (`session.start`) y en WebRTC (`POST /v1/liv
 {
   "model": "gpt-live-1",
   "instructions": "<prompt corto de conversacion/voz de Sofia>",
-  "audio": { "output": { "voice": "marin" } },
+  "audio": { "output": { "voice": "marin" } },  // en el spike; el default actual es calandria (§18)
   "delegation": {
     "type": "responses",
     "responses": {
@@ -384,3 +384,18 @@ WHIP de solo audio y WHEP cruzados por una ruta dinámica (`paths` con regex, `s
 - **iOS / PWA**: la reproducción requiere un gesto previo ("Hablar" lo es para el residente; la visita ya tocó para iniciar la voz). Sin timbre real con la app cerrada (solo la push).
 - La solicitud pendiente tras cortar sigue abriendo si el residente aprueba durante los 2 min siguientes al fin de la llamada (decisión de Benjamin). Pasado ese plazo vence, y una aprobación tardía no abre.
 - Privacidad: se audita inicio, quién contestó, fin y causa; nunca SDP, credenciales ni audio. Es un tratamiento nuevo (conversación de voz entre personas, sin grabación): va a la lista del abogado.
+
+## 18. Idioma y voz por defecto (2026-12-18)
+
+En producción, en una llamada Sofía pasó a hablar en inglés, chino y japonés. Las instrucciones de voz mezclaban secciones en inglés y no fijaban el idioma; la doc de OpenAI pide escribir el prompt en el idioma de salida y anclarlo de forma explícita.
+
+- **Voz** (`buildSofiaVoiceInstructions`, sección `# Idioma`, separada de `# Tono`): siempre español de Chile. No cambia de idioma por nombres, palabras sueltas, frases cortas, acento, muletillas, ruido, música ni conversaciones ajenas. Pasa a inglés solo si el visitante lo pide explícitamente; ningún otro idioma. Ante audio poco claro no adivina y pide en español que repita. El prompt no da indicaciones de acento (decisión de Benjamin): el sonido lo define la voz elegida.
+- **Voz por defecto: `calandria`** (`DEFAULT_OPENAI_LIVE_VOICE`; antes `marin`, que es el default de la API). Está en la tabla "Voice options" de https://developers.openai.com/api/docs/guides/live-conversations: español, influencia regional argentina, femenina, natural. Esa tabla es de GPT-Live en general (no distingue entre `gpt-live-1` y `gpt-live-1.1`). No hay voces con influencia chilena; las otras en español son `luciernaga` (mexicana, femenina), `compas`, `hornero` (argentinas) y `destello` (mexicana), masculinas. [D] no ejercitada todavía con audio real. Se cambia con `OPENAI_LIVE_VOICE` sin tocar código.
+- **Arranque** (`buildSofiaStartInstruction`) y **delegado** (`buildSofiaDelegateInstructions`): la llamada entera es en español; el delegado escribe siempre en español lo que la voz dice, también si el visitante pidió inglés (la voz se encarga).
+- Se tradujo al español el texto bajo `# Interruption policy` y la segunda oración de la regla de espera. Se conservan tal cual los encabezados de la plantilla (`# Delegation policy`, `# Interruption policy`) y las frases de formato `Generate <|SpawnThinking|> when:`, `Do not generate <|SpawnThinking|> when:` y `Generate <|SpawnThinking|> before giving an answer that depends on backend work.`
+- Fuentes: https://developers.openai.com/api/docs/guides/live-prompting ("Language and pronunciation", "Silence and background noise") y https://developers.openai.com/api/docs/guides/realtime-models-prompting ("Control language and accent separately").
+
+### gpt-live-1 vs gpt-live-1.1 [D]
+- `gpt-live-1` está deprecado: se apaga el **1-jun-2027** (https://developers.openai.com/api/docs/models/gpt-live-1). Su reemplazo, `gpt-live-1.1`, transcribe mejor y "maintains a more consistent accent and voice across languages".
+- Protocolo: igual. Mismo endpoint `v1/live/sessions`, misma delegación `responses`, y la doc dice "GPT-Live-1.1 uses the same context events as GPT-Live-1" (`session.instructions.append`, `session.thinking.append`, `session.commentary.append`). Los eventos que maneja `live-sideband.service.ts` siguen documentados.
+- **Prompt: distinto.** La guía de prompting dice que la plantilla es para `gpt-live-1.1` con la delegación "in plain language" (`Delegate to the backend when:` / `Do not delegate when:`), y que `<|SpawnThinking|>` es el formato de `gpt-live-1`. Por eso el default sigue en `gpt-live-1`: cambiar el modelo exige reescribir la política de delegación de la voz y probarla con audio real antes de producción. Pendiente antes del 1-jun-2027.

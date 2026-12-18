@@ -832,7 +832,8 @@ const rtspBaseUrl = (name: string) =>
 /**
  * Voz del kiosko con la Live API de OpenAI (docs/modulos/kiosco-voz-gpt-live.md).
  * Todas opcionales; los defaults los resuelve `parseOpenAiLiveConfig`.
- *  - OPENAI_LIVE_MODEL (default gpt-live-1) y OPENAI_LIVE_VOICE (default marin).
+ *  - OPENAI_LIVE_MODEL (default gpt-live-1) y OPENAI_LIVE_VOICE (default calandria,
+ *    voz en español de la tabla de voces de la guía Live).
  *  - OPENAI_LIVE_DELEGATE_MODEL (default gpt-6-luna): modelo de backend de la
  *    delegación Responses (razona y llama las tools).
  *  - OPENAI_LIVE_MAX_CALL_SECONDS (default 360, 30 a 1800): tope de una llamada.
@@ -850,7 +851,7 @@ const rtspBaseUrl = (name: string) =>
  *    si el visitante respondió y la voz no delegó en N s, se le empuja a hacerlo.
  */
 export const DEFAULT_OPENAI_LIVE_MODEL = 'gpt-live-1';
-export const DEFAULT_OPENAI_LIVE_VOICE = 'marin';
+export const DEFAULT_OPENAI_LIVE_VOICE = 'calandria';
 export const DEFAULT_OPENAI_LIVE_DELEGATE_MODEL = 'gpt-6-luna';
 export const DEFAULT_OPENAI_LIVE_MAX_CALL_SECONDS = 360;
 export const MAX_OPENAI_LIVE_MAX_CALL_SECONDS = 1800;
