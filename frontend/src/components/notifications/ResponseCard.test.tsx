@@ -847,6 +847,55 @@ describe('ResponseCard: hablar con la visita (llamada directa)', () => {
     expect(screen.getByTestId('dialog-id')).toHaveTextContent('intercom-9')
   })
 
+  it('en el pop-up la llamada es una consola: quién llama, estado y las tres acciones en la barra', async () => {
+    mockConcierge()
+    fakeCall()
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ canTalk: true }) }))
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    renderCard(intercom(), 'dialog')
+
+    await user.click(await screen.findByRole('button', { name: 'Hablar' }))
+    act(() => {
+      residentDirectCall.handleEvent({ sessionId: 'session-1', callId: CALL_ID, phase: 'connected', answeredByYou: true })
+    })
+    const panel = screen.getByRole('region', { name: 'Llamada con la visita' })
+    const bar = within(panel.querySelector('footer') as HTMLElement)
+    expect(bar.getByText('Ana Pérez')).toBeInTheDocument()
+    expect(bar.getByText('Unidad A-303')).toBeInTheDocument()
+    expect(bar.getByText('En llamada con la visita')).toBeInTheDocument()
+    expect(bar.getAllByRole('button').map((button) => button.textContent)).toEqual(['Dejar entrar', 'Rechazar', 'Colgar'])
+    // La tarjeta de siempre (cabecera, cuenta regresiva) cede su lugar a la consola.
+    expect(screen.queryByText('Vence en')).not.toBeInTheDocument()
+
+    await user.click(bar.getByRole('button', { name: 'Dejar entrar' }))
+    await waitFor(() => expect(respondCalls()).toHaveLength(1))
+    expect(respondCalls()[0][1]).toEqual({ approved: true, visitId: '11111111-1111-4111-8111-111111111111' })
+  })
+
+  it('la tarjeta de la lista no abre un segundo visor mientras la consola presenta la sesión (aunque sea otro aviso de ella)', async () => {
+    mockConcierge()
+    fakeCall()
+    apiMock.get.mockImplementation(() => Promise.resolve({ data: requestResponse({ canTalk: true }) }))
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    renderCard(intercom({ id: 'intercom-9' }))
+
+    await user.click(await screen.findByRole('button', { name: 'Hablar' }))
+    expect(screen.getByTestId('dialog-id')).toHaveTextContent('intercom-9')
+    act(() => {
+      residentDirectCall.handleEvent({ sessionId: 'session-1', callId: CALL_ID, phase: 'connected', answeredByYou: true })
+    })
+    // Sin consola montada, la tarjeta sigue mostrando su panel (respaldo).
+    expect(screen.getByRole('region', { name: 'Llamada con la visita' })).toBeInTheDocument()
+
+    // La consola del pop-up (de OTRO aviso de la misma sesión, `intercom-10`) declara que presenta la sesión.
+    act(() => responseDialog.present('session-1'))
+    expect(screen.getByRole('status')).toHaveTextContent('Llamada en curso, abierta en el aviso.')
+    expect(screen.queryByRole('region', { name: 'Llamada con la visita' })).not.toBeInTheDocument()
+
+    act(() => responseDialog.present(null))
+    expect(screen.getByRole('region', { name: 'Llamada con la visita' })).toBeInTheDocument()
+  })
+
   it('otro residente tomó la llamada: el aviso del socket la cierra y "Hablar" desaparece al refrescar', async () => {
     mockConcierge()
     fakeCall()

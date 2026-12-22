@@ -3,6 +3,7 @@ import { XMarkIcon } from '@heroicons/react/24/outline'
 import clsx from 'clsx'
 import { createContext, useCallback, useContext, useMemo, useRef, type ReactNode, type Ref } from 'react'
 import { useIsDesktop } from '@/hooks/useMediaQuery'
+import { useMatchMedia } from '@/hooks/useMatchMedia'
 import { SHEET_BODY_ATTRIBUTE, useSheetDrag } from '@/hooks/useSheetDrag'
 import { useVisualViewportBox } from '@/hooks/useVisualViewportBox'
 import {
@@ -13,7 +14,7 @@ import {
 } from './sheetStyles'
 
 /** Ancho del diálogo en escritorio. En celular la hoja siempre ocupa todo el ancho. */
-export type BottomSheetSize = 'sm' | 'md' | 'lg' | 'xl' | 'wide'
+export type BottomSheetSize = 'sm' | 'md' | 'lg' | 'xl' | 'wide' | 'media'
 
 const DESKTOP_WIDTH: Record<BottomSheetSize, string> = {
   sm: 'w-96',
@@ -22,6 +23,8 @@ const DESKTOP_WIDTH: Record<BottomSheetSize, string> = {
   xl: 'w-full max-w-[940px]',
   // Editores con la imagen de una cámara al lado de los ajustes.
   wide: 'w-full max-w-[1180px]',
+  // Video en vivo como protagonista (llamada con la visita).
+  media: 'w-full max-w-5xl',
 }
 
 interface SheetContextValue {
@@ -50,6 +53,8 @@ interface BottomSheetProps {
   dismissible?: boolean
   /** Ancho en escritorio. */
   size?: BottomSheetSize
+  /** Media query desde la que la hoja se muestra como diálogo centrado. Por defecto, el escritorio del shell. */
+  desktopQuery?: string
   /** Escritorio: `center` (diálogo centrado) o `top-right` (panel bajo el botón de la barra superior). */
   desktopPlacement?: 'center' | 'top-right'
   /** Fondo del diálogo en escritorio; en celular siempre es el de la página. */
@@ -90,6 +95,7 @@ export function BottomSheet({
   onClose,
   dismissible = true,
   size = 'md',
+  desktopQuery,
   desktopPlacement = 'center',
   desktopSurface = 'bg',
   spacious = false,
@@ -99,7 +105,9 @@ export function BottomSheet({
   className,
   children,
 }: BottomSheetProps) {
-  const isDesktop = useIsDesktop()
+  const shellDesktop = useIsDesktop()
+  const matchesDesktopQuery = useMatchMedia(desktopQuery ?? null)
+  const isDesktop = desktopQuery === undefined ? shellDesktop : matchesDesktopQuery
   const panelRef = useRef<HTMLElement | null>(null)
   const backdropRef = useRef<HTMLDivElement | null>(null)
 

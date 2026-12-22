@@ -7,6 +7,8 @@ import { useSyncExternalStore } from 'react'
  */
 let openId: string | null = null
 const held = new Set<string>()
+/** Sesión de la visita cuya llamada la consola del pop-up está presentando (video, acciones), o `null`. */
+let presentedSessionId: string | null = null
 const listeners = new Set<() => void>()
 
 function emit(): void {
@@ -40,9 +42,20 @@ export const responseDialog = {
   isHeld(id: string): boolean {
     return held.has(id)
   },
+  /**
+   * La consola de la llamada declara qué sesión presenta (y `null` al irse). Las tarjetas de la lista y de Visitas
+   * comparan por sesión, no por aviso: una misma visita puede tener dos avisos (el original y "pide hablar contigo")
+   * y solo la consola puede abrir el video.
+   */
+  present(sessionId: string | null): void {
+    if (presentedSessionId === sessionId) return
+    presentedSessionId = sessionId
+    emit()
+  },
   /** Para pruebas: vuelve al estado inicial. */
   reset(): void {
     openId = null
+    presentedSessionId = null
     held.clear()
     emit()
   },
@@ -50,6 +63,11 @@ export const responseDialog = {
 
 export function useOpenResponseId(): string | null {
   return useSyncExternalStore(subscribe, () => openId, () => null)
+}
+
+/** La sesión que la consola del pop-up presenta ahora mismo (ver `responseDialog.present`). */
+export function usePresentedSessionId(): string | null {
+  return useSyncExternalStore(subscribe, () => presentedSessionId, () => null)
 }
 
 export function useIsResponseHeld(id: string): boolean {
