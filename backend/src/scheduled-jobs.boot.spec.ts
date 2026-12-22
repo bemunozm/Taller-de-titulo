@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { ModulesContainer } from '@nestjs/core';
 import { SchedulerRegistry } from '@nestjs/schedule';
 import { ScheduleExplorer } from '@nestjs/schedule/dist/schedule.explorer';
 import { SchedulerOrchestrator } from '@nestjs/schedule/dist/scheduler.orchestrator';
@@ -205,5 +206,40 @@ describe('Arranque: crons registrados (Fase 4 · P7, QA A2)', () => {
     expect(moduleRef.get(LiveCallRegistry, { strict: false })).toBeInstanceOf(
       LiveCallRegistry,
     );
+  });
+
+  it('ningún provider con hooks de arranque es request-scoped (Nest no se los ejecutaría)', () => {
+    const dropped: string[] = [];
+    for (const module of moduleRef
+      .get(ModulesContainer, { strict: false })
+      .values()) {
+      for (const wrapper of module.providers.values()) {
+        const prototype = (
+          wrapper.metatype as { prototype?: Record<string, unknown> } | null
+        )?.prototype;
+        const hasStartupHook =
+          typeof prototype?.onModuleInit === 'function' ||
+          typeof prototype?.onApplicationBootstrap === 'function';
+        if (hasStartupHook && !wrapper.isDependencyTreeStatic()) {
+          dropped.push(String(wrapper.name));
+        }
+      }
+    }
+    expect(dropped).toEqual([]);
+  });
+
+  it('la confirmación de apertura y el recálculo de cruces son singletons', () => {
+    const { OpenConfirmationRecorder } = jest.requireActual<
+      typeof import('./detections/open-confirmation.recorder')
+    >('./detections/open-confirmation.recorder');
+    const { CrossingRecountService } = jest.requireActual<
+      typeof import('./detections/crossing-recount.service')
+    >('./detections/crossing-recount.service');
+    expect(
+      moduleRef.get(OpenConfirmationRecorder, { strict: false }),
+    ).toBeInstanceOf(OpenConfirmationRecorder);
+    expect(
+      moduleRef.get(CrossingRecountService, { strict: false }),
+    ).toBeInstanceOf(CrossingRecountService);
   });
 });

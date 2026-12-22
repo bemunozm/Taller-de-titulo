@@ -86,7 +86,7 @@ export class VehicleCrossing {
   @Column({ type: 'varchar', length: 16, default: 'none' })
   readBy: CrossingReadBy;
 
-  /** `true` solo si la cámara tenía `lprSettings.countsTraffic` al llegar el cruce. */
+  /** `true` si la cámara contaba al llegar el cruce, o lo recalculó `CrossingRecountService`. */
   @Column({ type: 'boolean', default: false })
   counted: boolean;
 

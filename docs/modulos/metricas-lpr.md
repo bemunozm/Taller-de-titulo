@@ -63,8 +63,18 @@ PATCH /api/v1/cameras/<id>/lpr-settings        # el mismo objeto + "countsTraffi
 ```
 
 Mientras ninguna cámara la tenga, los cruces se guardan con `counted = false` y `plateReadRate`
-sale vacío con `countingCameras: []` (la pantalla lo explica). Cambiar la bandera NO recuenta
-cruces pasados: `counted` queda como estaba al llegar cada cruce.
+sale vacío con `countingCameras: []` (la pantalla lo explica).
+
+**Recálculo del histórico** (`CrossingRecountService`). Mientras una cámara cuenta, todos sus
+cruces no anonimizados deben estar contados. El recálculo corre en segundo plano al guardar la
+configuración con `countsTraffic: true` y al arrancar el backend (para las cámaras que ya la
+tienen): marca `counted = true` y vincula con la regla de la sección 4, primero los cruces con
+patente y luego el resto en orden cronológico, por lotes. Es idempotente y reanudable (un cruce
+se marca después de vincularlo); un cruce que llegue justo mientras se enciende la bandera se
+recoge en el siguiente arranque o al volver a guardar.
+
+**Apagar la bandera** no borra ni des-cuenta: el histórico queda como está y solo los cruces
+nuevos dejan de contar. Al volver a encenderla, los del intervalo apagado también se cuentan.
 
 ## 4. Vinculación cruce <-> lectura de patente
 
@@ -122,6 +132,8 @@ Un cruce sin patente solo se reserva una pasada si no hay otro cruce con patente
 * **Dedupe de patentes** (120 s): una patente repetida no genera lectura nueva; el cruce igual la
   lleva (`self`) porque el worker la recuerda por vehículo.
 * Los cruces anteriores al despliegue no existen: la serie empieza el día del despliegue.
+* Los cruces recalculados se vinculan con las pasadas que existan al recalcular (las anonimizadas
+  no participan).
 
 ## 6. Métrica 2: respuesta de apertura (`gateResponse`)
 
@@ -160,9 +172,12 @@ Un cruce sin patente solo se reserva una pasada si no hay otro cruce con patente
   conductor.
 * **El interlock** de la puerta peatonal puede retener la apertura (hasta su plazo): ese tiempo está
   en `decision_to_order` y es parte del tiempo de respuesta real.
-* La confirmación `relay_pulsed` se guarda en memoria del proceso entre la orden y la confirmación
-  (acotado a 500 órdenes): un reinicio del backend en esos segundos deja esa apertura sin
-  `openConfirmedAt` (cuenta en `excluded`).
+* La correlación orden -> confirmación (`commandId` -> intento) vive en memoria de un singleton
+  (`OpenConfirmationRecorder`, acotado a 500 órdenes): un reinicio del backend en esos segundos
+  deja esa apertura sin `openConfirmedAt`.
+* Las aperturas anteriores a la corrección de la confirmación (PR #148 guardaba la suscripción en
+  un servicio request-scoped y nunca se ejecutaba) no tienen `openConfirmedAt` y no entran en la
+  métrica: la serie de `gateResponse` empieza el día en que se despliega la corrección.
 * Solo se mide la apertura automática por patente: las aperturas con visita/QR/manuales no.
 
 ## 7. Retención y privacidad (Ley 21.719)
