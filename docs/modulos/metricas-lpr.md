@@ -73,6 +73,11 @@ patente y luego el resto en orden cronológico, por lotes. Es idempotente y rean
 se marca después de vincularlo); un cruce que llegue justo mientras se enciende la bandera se
 recoge en el siguiente arranque o al volver a guardar.
 
+**Re-vinculación al arrancar.** Además, una vez por arranque y por cámara que cuenta, se reintenta
+vincular los cruces ya contados que siguen sin pasada (no anonimizados), primero los que traen
+patente. Así un cambio de la ventana de vinculación se aplica también al histórico. Es idempotente:
+lo ya enlazado no se toca.
+
 **Apagar la bandera** no borra ni des-cuenta: el histórico queda como está y solo los cruces
 nuevos dejan de contar. Al volver a encenderla, los del intervalo apagado también se cuentan.
 
@@ -81,10 +86,21 @@ nuevos dejan de contar. Al volver a encenderla, los del intervalo apagado tambi�
 Solo los cruces contados se vinculan; los de otras cámaras quedan `counted = false` y nunca consumen
 una pasada (`readBy = self` si traen patente, `none` si no).
 
-Ventana: `LPR_CROSSING_MATCH_SECONDS` (default 30, máx. 300), a cada lado.
+Ventana **asimétrica**: la cámara que lee (exterior al entrar, estacionamiento al salir) ve al
+vehículo antes de que cruce el portón, y la espera (aprobación del conserje, recorrido interno) puede
+durar minutos; casi nunca lee mucho después.
+
+- `LPR_CROSSING_MATCH_BEFORE_SECONDS` (default 180, máx. 900): la **última** lectura de la pasada
+  (`lastSeenAt`) puede ser hasta ese tiempo anterior a la primera vista del cruce (`firstSeenAt`).
+- `LPR_CROSSING_MATCH_AFTER_SECONDS` (default 30, máx. 300): la **primera** lectura de la pasada
+  puede ser hasta ese tiempo posterior al cruce (`crossedAt`). `LPR_CROSSING_MATCH_SECONDS` es su
+  nombre antiguo y solo rige si la nueva no está definida.
+
+Con varias candidatas gana la de menor distancia a `crossedAt`; a igual distancia, la anterior más
+reciente.
 
 1. Con patente en el evento: `readBy = self`, enlazado a la pasada de esa patente (mismo condominio,
-   sentido igual o `unknown`) cuyo intervalo `[firstSeenAt, lastSeenAt]` toca la ventana. Si la
+   sentido igual o `unknown`) dentro de la ventana. Si la
    pasada aún no existe queda `passageId = null` y se enlaza cuando llegue.
 2. Sin patente: la pasada del mismo condominio y **mismo sentido** más cercana a `crossedAt`, leída
    por cualquier cámara y que ningún otro cruce tenga. Si alguna lectura de la pasada vino de la
@@ -94,6 +110,13 @@ Ventana: `LPR_CROSSING_MATCH_SECONDS` (default 30, máx. 300), a cada lado.
    pendientes (`none -> other_camera/self`, `self` sin pasada -> `self` con pasada).
 5. **Una pasada, un solo cruce**: lo garantiza la BD (índice único parcial sobre `passageId`) y el
    candado de fila (`FOR UPDATE SKIP LOCKED`) de la pasada en cada enlace.
+
+**Riesgo conocido (autos seguidos).** La vinculación de un cruce sin patente es por tiempo y
+sentido, no por identidad. Cuanto más ancha la ventana, más fácil que la patente se atribuya al cruce
+equivocado del mismo sentido (dos autos seguidos, o alguien leído en la calle que no llegó a entrar).
+Si hay tantas pasadas como cruces, el total y el % de lectura no cambian (solo cambia a qué cruce
+quedó cada una); si hay más cruces que pasadas, o pasadas que nunca cruzaron, un cruce no leído puede
+figurar como `other_camera` y **subir** el % de lectura. Contrastar con el conteo manual (sección 8).
 
 Un cruce sin patente solo se reserva una pasada si no hay otro cruce con patente propia esperándola
 (un cruce con patente enlaza antes por patente).
@@ -223,7 +246,8 @@ python -m lpr.tools.audit_crossings --crossings export.json --manual manual.csv 
 | Variable | Dónde | Default | Efecto |
 | --- | --- | --- | --- |
 | `LPR_EMIT_VEHICLE_CROSSINGS` | worker (`lpr/`, compose `${VAR:-true}`) | `true` | apaga el envío de cruces |
-| `LPR_CROSSING_MATCH_SECONDS` | backend | `30` (1-300) | ventana de vinculación |
+| `LPR_CROSSING_MATCH_BEFORE_SECONDS` | backend | `180` (1-900) | cuánto antes del cruce puede haber leído la pasada |
+| `LPR_CROSSING_MATCH_AFTER_SECONDS` | backend | `30` (1-300) | cuánto después (alias antiguo: `LPR_CROSSING_MATCH_SECONDS`) |
 | `METRICS_DAYTIME_START` / `METRICS_DAYTIME_END` | backend | `07:00` / `20:00` | franja diurna (HH:MM, Chile); opcionales |
 
 ## 10. Despliegue

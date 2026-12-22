@@ -21,6 +21,14 @@ export interface RecountResult {
   failed: number;
 }
 
+/** Qué cruces no anonimizados de una cámara recorre una vuelta. */
+type CrossingSelection = 'uncounted' | 'unlinked';
+
+const SELECTION_CONDITIONS: Record<CrossingSelection, string> = {
+  uncounted: 'crossing.counted = false',
+  unlinked: 'crossing.counted = true AND crossing.passageId IS NULL',
+};
+
 /**
  * Recálculo de los cruces de una cámara que cuenta (`lprSettings.countsTraffic`).
  *
@@ -34,6 +42,9 @@ export interface RecountResult {
  *
  * Idempotente y reanudable: un cruce se marca `counted` DESPUÉS de vincularlo,
  * así que lo que no alcanzó a procesarse sigue siendo `counted = false`.
+ *
+ * Además, una vez por arranque, reintenta vincular los cruces YA contados que
+ * siguen sin pasada (p. ej. tras cambiar la ventana de vinculación).
  */
 @Injectable()
 export class CrossingRecountService
@@ -62,6 +73,7 @@ export class CrossingRecountService
         if (camera.lprSettings?.countsTraffic !== true) continue;
         try {
           await this.recountCamera(camera.id);
+          await this.relinkCamera(camera.id);
         } catch (error: unknown) {
           // Una cámara fallida no deja sin recalcular a las siguientes.
           this.logger.error(
@@ -98,7 +110,7 @@ export class CrossingRecountService
 
     // 1º los que traen patente: enlazan su pasada antes de que un cruce sin
     // patente (anterior en el tiempo) pueda tomarla.
-    await this.forEachUncounted(camera, async (crossing) => {
+    await this.forEachCrossing(camera, 'uncounted', async (crossing) => {
       if (crossing.plate === null || crossing.passageId !== null) return;
       try {
         await this.linker.linkCrossing(crossing, camera);
@@ -109,7 +121,7 @@ export class CrossingRecountService
     });
 
     // 2º en orden cronológico: los sin patente enlazan y todos se marcan.
-    await this.forEachUncounted(camera, async (crossing) => {
+    await this.forEachCrossing(camera, 'uncounted', async (crossing) => {
       if (failed.has(crossing.id)) return;
       try {
         if (crossing.plate === null && crossing.passageId === null) {
@@ -136,12 +148,41 @@ export class CrossingRecountService
   }
 
   /**
-   * Recorre los cruces sin contar (no anonimizados) del más antiguo al más
+   * Reintenta vincular los cruces contados sin pasada de una cámara que cuenta:
+   * primero los que traen patente y luego el resto, en orden cronológico.
+   * Devuelve cuántos recorrió sin error (se enlacen o no).
+   */
+  async relinkCamera(cameraId: string): Promise<number> {
+    const camera = await this.countingCamera(cameraId);
+    if (!camera) return 0;
+    let retried = 0;
+    for (const withPlate of [true, false]) {
+      await this.forEachCrossing(camera, 'unlinked', async (crossing) => {
+        if ((crossing.plate !== null) !== withPlate) return;
+        try {
+          await this.linker.linkCrossing(crossing, camera);
+          retried += 1;
+        } catch (error) {
+          this.logFailure(crossing.id, error);
+        }
+      });
+    }
+    if (retried > 0) {
+      this.logger.log(
+        `Re-vinculación de cruces de la cámara ${cameraId}: ${retried} sin pasada reintentados`,
+      );
+    }
+    return retried;
+  }
+
+  /**
+   * Recorre los cruces seleccionados (no anonimizados) del más antiguo al más
    * nuevo, por lotes con cursor (un cruce con error no se repite). Se detiene si
    * la cámara deja de contar o el proceso se está cerrando.
    */
-  private async forEachUncounted(
+  private async forEachCrossing(
     camera: Camera,
+    selection: CrossingSelection,
     handle: (crossing: VehicleCrossing) => Promise<void>,
   ): Promise<void> {
     let after: VehicleCrossing | null = null;
@@ -153,7 +194,7 @@ export class CrossingRecountService
           organizationId: camera.organizationId,
         })
         .andWhere('crossing.cameraId = :cameraId', { cameraId: camera.id })
-        .andWhere('crossing.counted = false')
+        .andWhere(SELECTION_CONDITIONS[selection])
         .andWhere('crossing.anonymizedAt IS NULL')
         .orderBy('crossing.crossedAt', 'ASC')
         .addOrderBy('crossing.id', 'ASC')

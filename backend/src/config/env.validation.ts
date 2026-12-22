@@ -318,13 +318,21 @@ export const DEFAULT_LPR_PASSAGE_WINDOW_SECONDS = 60;
 export const MAX_LPR_PASSAGE_WINDOW_SECONDS = 600;
 
 /**
- * LPR_CROSSING_MATCH_SECONDS (cruces de vehículo): ventana (± segundos) en que
- * un cruce contado sin patente en el evento se vincula a una pasada leída por
- * cualquier cámara del condominio (`contracts/vehicle-crossings.json`).
- * Opcional; default 30, entre 1 y 300.
+ * LPR_CROSSING_MATCH_BEFORE_SECONDS / LPR_CROSSING_MATCH_AFTER_SECONDS (cruces
+ * de vehículo): ventana ASIMÉTRICA en que un cruce contado se vincula a una
+ * pasada (`contracts/vehicle-crossings.json`). La cámara que lee (exterior al
+ * entrar, estacionamiento al salir) ve al vehículo antes de que cruce, a veces
+ * minutos antes (espera de aprobación, recorrido interno); casi nunca mucho
+ * después. BEFORE: la última lectura de la pasada puede ser hasta N s anterior
+ * a la primera vista del cruce (default 180, entre 1 y 900). AFTER: la primera
+ * lectura puede ser hasta N s posterior al cruce (default 30, entre 1 y 300).
+ * LPR_CROSSING_MATCH_SECONDS es el alias antiguo de AFTER (solo rige si AFTER
+ * no está definida). Todas opcionales.
  */
-export const DEFAULT_LPR_CROSSING_MATCH_SECONDS = 30;
-export const MAX_LPR_CROSSING_MATCH_SECONDS = 300;
+export const DEFAULT_LPR_CROSSING_MATCH_BEFORE_SECONDS = 180;
+export const MAX_LPR_CROSSING_MATCH_BEFORE_SECONDS = 900;
+export const DEFAULT_LPR_CROSSING_MATCH_AFTER_SECONDS = 30;
+export const MAX_LPR_CROSSING_MATCH_AFTER_SECONDS = 300;
 
 /**
  * METRICS_DAYTIME_START / METRICS_DAYTIME_END: franja diurna (HH:MM, hora de
@@ -1338,9 +1346,16 @@ const envFieldsSchema = z.object({
     integerDuration(MAX_LPR_PASSAGE_WINDOW_SECONDS, 'segundos'),
   ),
 
-  // Ventana (± segundos) para vincular un cruce de vehículo sin patente a una pasada.
+  // Ventana asimétrica para vincular un cruce de vehículo a una pasada.
+  LPR_CROSSING_MATCH_BEFORE_SECONDS: optionalNonBlank(
+    integerDuration(MAX_LPR_CROSSING_MATCH_BEFORE_SECONDS, 'segundos'),
+  ),
+  LPR_CROSSING_MATCH_AFTER_SECONDS: optionalNonBlank(
+    integerDuration(MAX_LPR_CROSSING_MATCH_AFTER_SECONDS, 'segundos'),
+  ),
+  // Alias antiguo de LPR_CROSSING_MATCH_AFTER_SECONDS.
   LPR_CROSSING_MATCH_SECONDS: optionalNonBlank(
-    integerDuration(MAX_LPR_CROSSING_MATCH_SECONDS, 'segundos'),
+    integerDuration(MAX_LPR_CROSSING_MATCH_AFTER_SECONDS, 'segundos'),
   ),
 
   // Franja diurna (HH:MM, hora de Chile) de la métrica de lectura de patentes.
@@ -1936,13 +1951,35 @@ export function parseLprPassageWindowSeconds(raw: string | undefined): number {
   );
 }
 
-/** Interpreta LPR_CROSSING_MATCH_SECONDS (default 30). Inválido lanza. */
-export function parseLprCrossingMatchSeconds(raw: string | undefined): number {
+/** Interpreta LPR_CROSSING_MATCH_BEFORE_SECONDS (default 180). Inválido lanza. */
+export function parseLprCrossingMatchBeforeSeconds(
+  raw: string | undefined,
+): number {
   return parseIntegerDuration(
-    'LPR_CROSSING_MATCH_SECONDS',
+    'LPR_CROSSING_MATCH_BEFORE_SECONDS',
     raw,
-    DEFAULT_LPR_CROSSING_MATCH_SECONDS,
-    MAX_LPR_CROSSING_MATCH_SECONDS,
+    DEFAULT_LPR_CROSSING_MATCH_BEFORE_SECONDS,
+    MAX_LPR_CROSSING_MATCH_BEFORE_SECONDS,
+    'segundos',
+  );
+}
+
+/**
+ * Interpreta LPR_CROSSING_MATCH_AFTER_SECONDS (default 30). Sin ella (o vacía)
+ * rige el alias LPR_CROSSING_MATCH_SECONDS. Inválido lanza.
+ */
+export function parseLprCrossingMatchAfterSeconds(
+  raw: string | undefined,
+  legacyRaw?: string,
+): number {
+  const useLegacy = (raw?.trim() ?? '') === '';
+  return parseIntegerDuration(
+    useLegacy
+      ? 'LPR_CROSSING_MATCH_SECONDS'
+      : 'LPR_CROSSING_MATCH_AFTER_SECONDS',
+    useLegacy ? legacyRaw : raw,
+    DEFAULT_LPR_CROSSING_MATCH_AFTER_SECONDS,
+    MAX_LPR_CROSSING_MATCH_AFTER_SECONDS,
     'segundos',
   );
 }
