@@ -4,8 +4,8 @@ import { PlateDetection } from './entities/plate-detection.entity';
 import { AccessAttempt } from './entities/access-attempt.entity';
 import { VehiclePassage } from './entities/vehicle-passage.entity';
 import { VehiclePassagesService } from './vehicle-passages.service';
-import { VehicleCrossing } from './entities/vehicle-crossing.entity';
-import { VehicleCrossingsService } from './vehicle-crossings.service';
+import { VehicleCrossingsModule } from './vehicle-crossings.module';
+import { OpenConfirmationRecorder } from './open-confirmation.recorder';
 import { Camera } from '../cameras/entities/camera.entity';
 import { DetectionsService } from './detections.service';
 import { DetectionsController } from './detections.controller';
@@ -29,13 +29,13 @@ import { AuditModule } from '../audit/audit.module';
       PlateDetection,
       AccessAttempt,
       VehiclePassage,
-      VehicleCrossing,
       Camera,
     ]),
     VehiclesModule,
     NotificationsModule,
     UsersModule,
     HubModule,
+    VehicleCrossingsModule,
     // Interlock con la puerta peatonal para la apertura automática por patente.
     GateSafetyModule,
     // Búsquedas en el historial de accesos (ver AuditSearchRecorder).
@@ -45,9 +45,9 @@ import { AuditModule } from '../audit/audit.module';
   providers: [
     DetectionsService,
     VehiclePassagesService,
-    VehicleCrossingsService,
+    OpenConfirmationRecorder,
   ],
   controllers: [DetectionsController, VehicleCrossingsController],
-  exports: [DetectionsService, VehicleCrossingsService],
+  exports: [DetectionsService, VehicleCrossingsModule],
 })
 export class DetectionsModule {}

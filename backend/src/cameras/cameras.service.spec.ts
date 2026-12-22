@@ -1337,6 +1337,21 @@ describe('CamerasService — aislamiento por condominio (P5.B)', () => {
       });
     });
 
+    it('al guardar con countsTraffic encendido agenda el recálculo de cruces; apagado, no', async () => {
+      const schedule = jest.fn();
+      Object.assign(service, { crossingRecount: { schedule } });
+      const patch = (countsTraffic: boolean) =>
+        service.updateLprSettings(
+          CAM_A,
+          Object.assign(new UpdateLprSettingsDto(), { countsTraffic }),
+        );
+
+      await patch(false);
+      expect(schedule).not.toHaveBeenCalled();
+      await patch(true);
+      expect(schedule).toHaveBeenCalledWith(CAM_A);
+    });
+
     it('updateLprSettings con {} resetea a null', async () => {
       rows[0].lprSettings = { ...SETTINGS };
 

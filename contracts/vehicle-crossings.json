@@ -45,13 +45,17 @@
   },
   "linking": {
     "description": "El backend vincula cada cruce CONTADO sin patente a una pasada vehicular (vehicle_passages). Solo los cruces de camaras con lprSettings.countsTraffic=true se vinculan; los demas quedan counted=false y NO consumen pasadas (readBy self si traen patente, none si no).",
-    "windowSeconds": { "env": "LPR_CROSSING_MATCH_SECONDS", "default": 30, "min": 1, "max": 300 },
+    "windowSeconds": {
+      "before": { "env": "LPR_CROSSING_MATCH_BEFORE_SECONDS", "default": 180, "min": 1, "max": 900, "meaning": "passage.lastSeenAt >= crossing.firstSeenAt - before" },
+      "after": { "env": "LPR_CROSSING_MATCH_AFTER_SECONDS", "legacyEnv": "LPR_CROSSING_MATCH_SECONDS", "default": 30, "min": 1, "max": 300, "meaning": "passage.firstSeenAt <= crossing.crossedAt + after" }
+    },
     "rules": [
       "1) con patente: readBy=self y se enlaza a la pasada de esa patente (mismo condominio) mas cercana en el tiempo dentro de la ventana; si la pasada aun no existe queda passageId=null y se enlaza cuando llegue",
-      "2) sin patente: pasada del mismo condominio y MISMO sentido (passage.direction == direction) cuyo intervalo [firstSeenAt, lastSeenAt] toca [crossedAt - ventana, crossedAt + ventana], leida por cualquier camara y no enlazada a otro cruce; gana la de menor distancia de crossedAt al intervalo (desempate: |firstSeenAt - crossedAt|) -> readBy=other_camera",
+      "2) sin patente: pasada del mismo condominio y MISMO sentido (passage.direction == direction) dentro de la ventana asimetrica (windowSeconds), leida por cualquier camara y no enlazada a otro cruce; gana la de menor distancia de crossedAt al intervalo [firstSeenAt, lastSeenAt] (desempate: la anterior al cruce, luego |firstSeenAt - crossedAt|) -> readBy=other_camera",
       "3) si no hay candidata -> readBy=none",
       "4) re-vinculacion tardia: al crear o actualizar una pasada se reintenta con los cruces contados sin pasada de la ventana (none -> other_camera; self sin pasada -> self con pasada)",
-      "5) una pasada se enlaza a lo sumo a UN cruce (indice unico parcial sobre passageId + candado de fila)"
+      "5) una pasada se enlaza a lo sumo a UN cruce (indice unico parcial sobre passageId + candado de fila)",
+      "6) al arrancar el backend se reintentan una vez los cruces contados sin pasada de las camaras que cuentan"
     ]
   },
   "list": {

@@ -1,7 +1,10 @@
 import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import type { ConfigService } from '@nestjs/config';
+import { BadRequestException, ForbiddenException, Scope } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { ContextIdFactory } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource, type Repository } from 'typeorm';
 import {
   buildTypeOrmOptions,
@@ -24,14 +27,26 @@ import {
 } from '../privacy/retention-sql';
 import { createErasureTransaction } from '../privacy/erasure.repository';
 import { plateKey } from '../privacy/privacy-identifiers';
-import type { DoorOpenConfirmation, HubGateway } from '../hub/hub.gateway';
-import type { DoorOpenAuditor } from '../hub/door-open-auditor';
-import type { NotificationsService } from '../notifications/notifications.service';
-import type { UsersService } from '../users/users.service';
-import type { VehiclesService } from '../vehicles/vehicles.service';
-import type { VisitsService } from '../visits/visits.service';
+import { HubGateway, type DoorOpenConfirmation } from '../hub/hub.gateway';
+import { DoorOpenAuditor } from '../hub/door-open-auditor';
+import { HubAuthFailureLimiter } from '../hub/hub-auth-failure-limiter';
+import { HubCredentialCache } from '../hub/hub-credential-cache';
+import { HubEventAuditor } from '../hub/hub-event-auditor';
+import { Hub, HubType } from '../hub/entities/hub.entity';
+import { Camera as CameraEntity } from '../cameras/entities/camera.entity';
+import { MediaService } from '../storage/media.service';
+import { GateSafetyService } from '../gate-safety/gate-safety.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { UsersService } from '../users/users.service';
+import { VehiclesService } from '../vehicles/vehicles.service';
+import { VisitsService } from '../visits/visits.service';
 import type { Vehicle } from '../vehicles/entities/vehicle.entity';
+import {
+  CrossingRecountService,
+  RECOUNT_BATCH_SIZE,
+} from './crossing-recount.service';
 import { DetectionsService } from './detections.service';
+import { OpenConfirmationRecorder } from './open-confirmation.recorder';
 import { AccessAttempt } from './entities/access-attempt.entity';
 import { PlateDetection } from './entities/plate-detection.entity';
 import { VehicleCrossing } from './entities/vehicle-crossing.entity';
@@ -96,6 +111,8 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
   let detections: DetectionsService;
   let sendDoorOpen: jest.Mock;
   let confirmListener: ((c: DoorOpenConfirmation) => void) | null;
+  let openConfirmations: OpenConfirmationRecorder;
+  let recount: CrossingRecountService;
   let uid: number;
   let plateCounter: number;
 
@@ -189,6 +206,20 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
       ownerId: randomUUID(),
       owner: null,
     } as unknown as Vehicle;
+    const hubDouble = {
+      sendDoorOpen,
+      onDoorOpenConfirmed: (listener: (c: DoorOpenConfirmation) => void) => {
+        confirmListener = listener;
+        return () => undefined;
+      },
+    } as unknown as HubGateway;
+    openConfirmations = new OpenConfirmationRecorder(attemptsRepo, hubDouble);
+    openConfirmations.onModuleInit();
+    recount = new CrossingRecountService(
+      cameraRepository,
+      crossingsRepo,
+      crossings,
+    );
     detections = new DetectionsService(
       detectionsRepo,
       attemptsRepo,
@@ -203,13 +234,7 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
       {
         isActiveMemberOfOrganization: jest.fn().mockResolvedValue(true),
       } as unknown as UsersService,
-      {
-        sendDoorOpen,
-        onDoorOpenConfirmed: (listener: (c: DoorOpenConfirmation) => void) => {
-          confirmListener = listener;
-          return () => undefined;
-        },
-      } as unknown as HubGateway,
+      hubDouble,
       { record: jest.fn() } as unknown as DoorOpenAuditor,
       {
         validateAccess: jest.fn(),
@@ -220,13 +245,15 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
       new VehiclePassagesService(dataSource, noConfig),
       asGateSafetyService(createGateSafetyDouble()),
       crossings,
+      openConfirmations,
     );
-    detections.onModuleInit();
   });
 
   afterEach(async () => {
     await detections.flushImageUploads();
     await crossings.flush();
+    await openConfirmations.flush();
+    await recount.flush();
     for (const org of [orgId, otherOrgId]) {
       await dataSource.query(
         `DELETE FROM "vehicle_crossings" WHERE "organizationId" = $1`,
@@ -441,6 +468,122 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
         readBy: 'self',
         passageId: null,
       });
+    });
+  });
+
+  // ----------------------------------------------- ventana asimétrica
+  describe('ventana asimétrica (lectura antes del cruce)', () => {
+    /** Lectura de una cámara con la pasada situada en `at` (ms epoch). */
+    const passageAt = async (
+      camera: FakeCamera,
+      at: number,
+      direction: 'entry' | 'exit' = 'entry',
+    ): Promise<string> => {
+      const result = await readPlate(camera, newPlate(), direction);
+      await crossings.flush();
+      const { id } = (result as { passage: { id: string } }).passage;
+      await passagesRepo.update(id, {
+        firstSeenAt: new Date(at),
+        lastSeenAt: new Date(at),
+      });
+      return id;
+    };
+    const cross = (
+      firstSeenAt: number,
+      direction: 'entry' | 'exit' = 'entry',
+    ) =>
+      ingest(gate, { firstSeenAt, crossedAt: firstSeenAt + 5000, direction });
+
+    it('entrada con espera: leída 47 s antes de que el cruce aparezca -> other_camera', async () => {
+      const seen = Date.now() - 10_000;
+      const passageId = await passageAt(street, seen - 47_000);
+      expect(await cross(seen)).toMatchObject({
+        readBy: 'other_camera',
+        passageId,
+      });
+    });
+
+    it('salida: leída en el estacionamiento 41 s antes -> other_camera', async () => {
+      const seen = Date.now() - 10_000;
+      const passageId = await passageAt(street, seen - 41_000, 'exit');
+      expect(await cross(seen, 'exit')).toMatchObject({
+        readBy: 'other_camera',
+        passageId,
+      });
+    });
+
+    it('más de 180 s antes no se vincula', async () => {
+      const seen = Date.now() - 10_000;
+      await passageAt(street, seen - 181_000);
+      expect((await cross(seen)).readBy).toBe('none');
+    });
+
+    it('leída 40 s DESPUÉS del cruce no se vincula, ni al ingerir ni al re-vincular', async () => {
+      const seen = Date.now() - 120_000;
+      const passageId = await passageAt(street, seen + 5000 + 40_000);
+      const result = await cross(seen);
+      expect(result.readBy).toBe('none');
+      await crossings.linkPassage(passageId);
+      expect((await row(result.id)).passageId).toBeNull();
+    });
+
+    it('dos autos seguidos del mismo sentido: cada uno con su pasada, sin robo', async () => {
+      const now = Date.now();
+      const firstPassage = await passageAt(street, now - 100_000);
+      const first = await cross(now - 60_000);
+      const secondPassage = await passageAt(street, now - 40_000);
+      const second = await cross(now - 20_000);
+      expect(first.passageId).toBe(firstPassage);
+      expect(second.passageId).toBe(secondPassage);
+      expect((await row(first.id)).passageId).toBe(firstPassage);
+    });
+
+    it('con dos candidatas libres gana la anterior más reciente', async () => {
+      const seen = Date.now() - 10_000;
+      await passageAt(street, seen - 90_000);
+      const recent = await passageAt(street, seen - 20_000);
+      expect((await cross(seen)).passageId).toBe(recent);
+    });
+
+    it('re-vinculación tardía: la pasada se guarda después, con lectura 47 s anterior al cruce', async () => {
+      const seen = Date.now() - 10_000;
+      const early = await cross(seen);
+      expect(early.passageId).toBeNull();
+      const passageId = await passageAt(street, seen - 47_000);
+      await crossings.linkPassage(passageId);
+      // La ingesta de la lectura (con hora actual) ya pudo enlazarla.
+      expect(await row(early.id)).toMatchObject({
+        readBy: 'other_camera',
+        passageId,
+      });
+    });
+
+    it('al arrancar re-vincula los cruces contados sin pasada; idempotente y sin tocar anonimizados', async () => {
+      const seen = Date.now() - 10_000;
+      const pending = await cross(seen);
+      const anonymized = await cross(seen, 'exit');
+      await crossingsRepo.update(anonymized.id, { anonymizedAt: new Date() });
+      // Pasadas que no dispararon el relink (como el histórico anterior a la ventana nueva).
+      const spy = jest
+        .spyOn(crossings, 'relinkPassage')
+        .mockImplementation(() => undefined);
+      const passageId = await passageAt(street, seen - 47_000);
+      await passageAt(street, seen - 41_000, 'exit');
+      spy.mockRestore();
+      expect((await row(pending.id)).passageId).toBeNull();
+
+      recount.onApplicationBootstrap();
+      await recount.flush();
+      expect(await row(pending.id)).toMatchObject({
+        counted: true,
+        readBy: 'other_camera',
+        passageId,
+      });
+      expect((await row(anonymized.id)).passageId).toBeNull();
+
+      recount.onApplicationBootstrap();
+      await recount.flush();
+      expect((await row(pending.id)).passageId).toBe(passageId);
     });
   });
 
@@ -762,7 +905,7 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
         accessType: 'vehicular',
         confirmedAt,
       });
-      await detections.flushImageUploads();
+      await openConfirmations.flush();
       const confirmed = await attemptsRepo.findOneByOrFail({ id: attemptId });
       expect(confirmed.openConfirmedAt?.getTime()).toBe(confirmedAt);
 
@@ -781,7 +924,7 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
         accessType: 'vehicular',
         confirmedAt: 1,
       });
-      await detections.flushImageUploads();
+      await openConfirmations.flush();
       expect(
         (
           await attemptsRepo.findOneByOrFail({ id: attemptId })
@@ -844,7 +987,7 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
         accessType: 'vehicular',
         confirmedAt: Date.now() + 200,
       });
-      await detections.flushImageUploads();
+      await openConfirmations.flush();
       const data = await new LprMetrics(
         attemptsRepo,
         crossingsRepo,
@@ -1537,6 +1680,267 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
         id: string;
       }>;
       expect(pending.map((r) => r.id)).toContain(id);
+    });
+  });
+
+  // ------------------------------------------- recálculo al encender countsTraffic
+  describe('recálculo al encender countsTraffic', () => {
+    const setCounts = (camera: FakeCamera, countsTraffic: boolean): void => {
+      camera.lprSettings = { ...camera.lprSettings, countsTraffic };
+    };
+    const snapshot = async () =>
+      (
+        await crossingsRepo.find({
+          where: { organizationId: orgId },
+          order: { crossedAt: 'ASC', id: 'ASC' },
+        })
+      ).map(({ id, counted, readBy, passageId }) => ({
+        id,
+        counted,
+        readBy,
+        passageId,
+      }));
+
+    it('cuenta y vincula el histórico; el cruce con patente gana su pasada a uno anterior sin patente; idempotente', async () => {
+      setCounts(gate, false);
+      const plate = newPlate();
+      await readPlate(street, plate);
+      const unplated = await ingest(gate, { crossedAt: Date.now() - 3000 });
+      const plated = await ingest(gate, {
+        plate,
+        crossedAt: Date.now() - 1000,
+      });
+      const lonely = await ingest(gate, { direction: 'exit' });
+      expect((await snapshot()).every((r) => !r.counted)).toBe(true);
+
+      setCounts(gate, true);
+      expect(await recount.recountCamera(gate.id)).toEqual({
+        counted: 3,
+        failed: 0,
+      });
+      const [passage] = await passagesRepo.find({
+        where: { organizationId: orgId },
+      });
+      expect(await row(plated.id)).toMatchObject({
+        counted: true,
+        readBy: 'self',
+        passageId: passage.id,
+      });
+      expect(await row(unplated.id)).toMatchObject({
+        counted: true,
+        readBy: 'none',
+        passageId: null,
+      });
+      expect(await row(lonely.id)).toMatchObject({
+        counted: true,
+        readBy: 'none',
+      });
+
+      const first = await snapshot();
+      expect(await recount.recountCamera(gate.id)).toEqual({
+        counted: 0,
+        failed: 0,
+      });
+      expect(await snapshot()).toEqual(first);
+    });
+
+    it('sin patente: other_camera, una pasada por cruce, y respeta los enlaces ya hechos', async () => {
+      await readPlate(street, newPlate());
+      const live = await ingest(gate); // ya contado: consume la pasada
+      setCounts(gate, false);
+      await readPlate(street, newPlate());
+      const a = await ingest(gate);
+      const b = await ingest(gate);
+      setCounts(gate, true);
+
+      // Dos recálculos a la vez (arranque + PATCH): la cola los serializa.
+      recount.schedule(gate.id);
+      recount.schedule(gate.id);
+      await recount.flush();
+
+      const rows = await snapshot();
+      expect(rows.every((r) => r.counted)).toBe(true);
+      const ids = rows.map((r) => r.passageId).filter((p) => p !== null);
+      expect(ids).toHaveLength(2);
+      expect(new Set(ids).size).toBe(2);
+      expect((await row(live.id)).passageId).toBe(live.passageId);
+      expect((await row(a.id)).readBy).toBe('other_camera');
+      expect((await row(b.id)).readBy).toBe('none');
+    });
+
+    it('no toca cruces anonimizados, ni cámaras que no cuentan; apagar conserva el histórico', async () => {
+      const counted = await ingest(gate);
+      setCounts(gate, false);
+      const off = await ingest(gate);
+      const anonymized = await ingest(gate);
+      await crossingsRepo.update(anonymized.id, { anonymizedAt: new Date() });
+
+      expect(await recount.recountCamera(gate.id)).toEqual({
+        counted: 0,
+        failed: 0,
+      });
+      expect((await row(counted.id)).counted).toBe(true);
+      expect((await row(off.id)).counted).toBe(false);
+
+      setCounts(gate, true);
+      await recount.recountCamera(gate.id);
+      expect((await row(off.id)).counted).toBe(true);
+      expect((await row(anonymized.id)).counted).toBe(false);
+    });
+
+    it('al arrancar recalcula solo las cámaras que cuentan (despliegue con la bandera ya encendida)', async () => {
+      setCounts(gate, false);
+      const pending = await ingest(gate);
+      const diagnostic = await ingest(street);
+      setCounts(gate, true);
+
+      recount.onApplicationBootstrap();
+      await recount.flush();
+
+      expect((await row(pending.id)).counted).toBe(true);
+      expect((await row(diagnostic.id)).counted).toBe(false);
+    });
+
+    it('recorre más de un lote', async () => {
+      setCounts(gate, false);
+      const total = RECOUNT_BATCH_SIZE + 5;
+      const base = Date.now() - 3_600_000;
+      await crossingsRepo.insert(
+        Array.from({ length: total }, (_, i) => ({
+          organizationId: orgId,
+          cameraId: gate.id,
+          vehicleUid: i + 1,
+          direction: 'entry' as const,
+          crossedAt: new Date(base + i * 1000),
+          firstSeenAt: new Date(base + i * 1000 - 500),
+        })),
+      );
+      setCounts(gate, true);
+      expect(await recount.recountCamera(gate.id)).toEqual({
+        counted: total,
+        failed: 0,
+      });
+    });
+  });
+
+  // ------------------------------------------- camino real de la confirmación
+  describe('confirmación por el camino de producción (DI de Nest + HubGateway real)', () => {
+    it('DetectionsService request-scoped + relay_pulsed del hub guardan openConfirmedAt', async () => {
+      const resident = {
+        id: randomUUID(),
+        active: true,
+        accessLevel: 'residente',
+        ownerId: randomUUID(),
+        owner: null,
+      };
+      const moduleRef = await Test.createTestingModule({
+        providers: [
+          DetectionsService,
+          OpenConfirmationRecorder,
+          HubGateway,
+          HubAuthFailureLimiter,
+          HubCredentialCache,
+          { provide: HubEventAuditor, useValue: {} },
+          { provide: getRepositoryToken(Hub), useValue: {} },
+          {
+            provide: getRepositoryToken(PlateDetection),
+            useValue: detectionsRepo,
+          },
+          {
+            provide: getRepositoryToken(AccessAttempt),
+            useValue: attemptsRepo,
+          },
+          {
+            provide: getRepositoryToken(CameraEntity),
+            useValue: camerasRepo(),
+          },
+          {
+            // Como en producción: request-scoped (TenantContextService) y contagia
+            // el scope a DetectionsService.
+            provide: VehiclesService,
+            scope: Scope.REQUEST,
+            useFactory: () => ({
+              findByPlate: jest.fn().mockResolvedValue(resident),
+            }),
+          },
+          {
+            provide: NotificationsService,
+            useValue: {
+              notifyByRoleForOrganization: jest.fn().mockResolvedValue([]),
+              notify: jest.fn().mockResolvedValue([]),
+            },
+          },
+          {
+            provide: UsersService,
+            useValue: {
+              isActiveMemberOfOrganization: jest.fn().mockResolvedValue(true),
+            },
+          },
+          { provide: DoorOpenAuditor, useValue: { record: jest.fn() } },
+          { provide: VisitsService, useValue: {} },
+          { provide: MediaService, useValue: asMediaService(media) },
+          { provide: ConfigService, useValue: noConfig },
+          {
+            provide: VehiclePassagesService,
+            useValue: new VehiclePassagesService(dataSource, noConfig),
+          },
+          {
+            provide: GateSafetyService,
+            useValue: asGateSafetyService(createGateSafetyDouble()),
+          },
+        ],
+      }).compile();
+      await moduleRef.init(); // corre onModuleInit como en el arranque
+
+      try {
+        const gateway = moduleRef.get(HubGateway);
+        const emit = jest.fn();
+        const hubSocket = {
+          id: 'sock-gate',
+          data: {
+            hub: {
+              hubId: 'gate-porton-01',
+              type: HubType.PHYSICAL_HUB,
+              organizationId: orgId,
+              accessType: 'vehicular',
+            },
+            authRevocation: 0,
+          },
+          disconnected: false,
+          emit,
+          disconnect: jest.fn(),
+        } as unknown as Parameters<HubGateway['handleConnection']>[0];
+        gateway.handleConnection(hubSocket);
+
+        const contextId = ContextIdFactory.create();
+        moduleRef.registerRequestByContextId({}, contextId);
+        const service = await moduleRef.resolve(DetectionsService, contextId);
+        const created = await service.createDetection(
+          {
+            cameraId: access.mountPath,
+            plate: newPlate(),
+            meta: { direction: 'entry', direction_source: 'line' },
+          },
+          orgId,
+        );
+        await service.flushImageUploads();
+        const attemptId = (created as { attempt: { id: string } }).attempt.id;
+        const order = emit.mock.calls.find(
+          (call: unknown[]) => call[0] === 'hub:door_open',
+        ) as [string, { commandId: string }];
+        expect(order).toBeDefined();
+
+        gateway.handleStateChange(hubSocket, {
+          state: 'relay_pulsed',
+          commandId: order[1].commandId,
+        });
+        await moduleRef.get(OpenConfirmationRecorder).flush();
+
+        const attempt = await attemptsRepo.findOneByOrFail({ id: attemptId });
+        expect(attempt.openConfirmedAt).not.toBeNull();
+      } finally {
+        await moduleRef.close();
+      }
     });
   });
 });

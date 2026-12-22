@@ -11,7 +11,10 @@ import { DataSource, Repository, type SelectQueryBuilder } from 'typeorm';
 import { METRICS_EXPORT_MAX_ROWS } from '../dashboard/metrics/metrics.constants';
 import { Camera } from '../cameras/entities/camera.entity';
 import { loadCameraNames } from '../cameras/camera-names';
-import { parseLprCrossingMatchSeconds } from '../config/env.validation';
+import {
+  parseLprCrossingMatchAfterSeconds,
+  parseLprCrossingMatchBeforeSeconds,
+} from '../config/env.validation';
 import type { FamilyScope } from '../common/tenant/tenant-actor';
 import { applyTenantFilter } from '../common/tenant/tenant-context.util';
 import type { TenantContext } from '../common/tenant/tenant-context.types';
@@ -95,8 +98,13 @@ function isUniqueViolation(error: unknown): boolean {
  *
  * Vinculación (solo cruces CONTADOS, `lprSettings.countsTraffic`): un cruce con
  * patente se enlaza a la pasada de esa patente; sin patente, a la pasada más
- * cercana del mismo condominio y sentido dentro de ±`LPR_CROSSING_MATCH_SECONDS`
- * que ningún otro cruce tenga. Cuando llega (o se actualiza) una pasada se
+ * cercana del mismo condominio y sentido dentro de la ventana que ningún otro
+ * cruce tenga. La ventana es asimétrica, porque la cámara que lee ve al
+ * vehículo antes de que cruce: la última lectura de la pasada (`lastSeenAt`, no
+ * `updatedAt`, que también cambia al enmascarar) no puede ser anterior a
+ * `firstSeenAt` del cruce menos `LPR_CROSSING_MATCH_BEFORE_SECONDS`, y la
+ * primera (`firstSeenAt`) no puede ser posterior a `crossedAt` más
+ * `LPR_CROSSING_MATCH_AFTER_SECONDS`. Cuando llega (o se actualiza) una pasada se
  * reintenta con los cruces pendientes (`relinkPassage`). Una pasada se enlaza
  * a lo sumo a UN cruce: lo garantiza la BD (índice único parcial sobre
  * `passageId`) y el candado de la fila de la pasada (`FOR UPDATE`) en cada
@@ -105,7 +113,8 @@ function isUniqueViolation(error: unknown): boolean {
 @Injectable()
 export class VehicleCrossingsService implements OnModuleDestroy {
   private readonly logger = new Logger(VehicleCrossingsService.name);
-  private readonly matchSeconds: number;
+  private readonly beforeSeconds: number;
+  private readonly afterSeconds: number;
   private readonly inFlight = new Set<Promise<void>>();
 
   constructor(
@@ -117,7 +126,11 @@ export class VehicleCrossingsService implements OnModuleDestroy {
     private readonly media: MediaService,
     configService: ConfigService,
   ) {
-    this.matchSeconds = parseLprCrossingMatchSeconds(
+    this.beforeSeconds = parseLprCrossingMatchBeforeSeconds(
+      configService.get<string>('LPR_CROSSING_MATCH_BEFORE_SECONDS'),
+    );
+    this.afterSeconds = parseLprCrossingMatchAfterSeconds(
+      configService.get<string>('LPR_CROSSING_MATCH_AFTER_SECONDS'),
       configService.get<string>('LPR_CROSSING_MATCH_SECONDS'),
     );
   }
@@ -285,17 +298,19 @@ export class VehicleCrossingsService implements OnModuleDestroy {
            AND p."anonymizedAt" IS NULL
            AND (p."direction" = $2 OR ($5::text IS NOT NULL AND p."direction" = 'unknown'))
            AND p."firstSeenAt" <= $3::timestamptz + make_interval(secs => $4::double precision)
-           AND p."lastSeenAt" >= $3::timestamptz - make_interval(secs => $4::double precision)
+           AND p."lastSeenAt" >= $6::timestamptz - make_interval(secs => $7::double precision)
            AND ($5::text IS NULL OR p."plate" = $5)
            AND NOT EXISTS (SELECT 1 FROM "vehicle_crossings" c WHERE c."passageId" = p."id")
            AND ($5::text IS NOT NULL OR NOT EXISTS (
                  SELECT 1 FROM "vehicle_crossings" s
                  WHERE s."organizationId" = p."organizationId" AND s."counted" = true
                    AND s."passageId" IS NULL AND s."plate" = p."plate"
-                   AND s."crossedAt" BETWEEN p."firstSeenAt" - make_interval(secs => $4::double precision)
-                                         AND p."lastSeenAt" + make_interval(secs => $4::double precision)))
+                   AND (s."direction" = p."direction" OR p."direction" = 'unknown')
+                   AND s."crossedAt" >= p."firstSeenAt" - make_interval(secs => $4::double precision)
+                   AND s."firstSeenAt" <= p."lastSeenAt" + make_interval(secs => $7::double precision)))
          ORDER BY GREATEST(0, EXTRACT(EPOCH FROM (p."firstSeenAt" - $3::timestamptz)),
                               EXTRACT(EPOCH FROM ($3::timestamptz - p."lastSeenAt"))) ASC,
+                  (p."firstSeenAt" <= $3::timestamptz) DESC,
                   ABS(EXTRACT(EPOCH FROM (p."firstSeenAt" - $3::timestamptz))) ASC,
                   p."id" ASC
          LIMIT 1
@@ -304,8 +319,10 @@ export class VehicleCrossingsService implements OnModuleDestroy {
           crossing.organizationId,
           crossing.direction,
           crossing.crossedAt,
-          this.matchSeconds,
+          this.afterSeconds,
           crossing.plate,
+          crossing.firstSeenAt,
+          this.beforeSeconds,
         ],
       );
       const passageId = candidates[0]?.id;
@@ -318,7 +335,7 @@ export class VehicleCrossingsService implements OnModuleDestroy {
       );
       await manager.query(
         `UPDATE "vehicle_crossings" SET "passageId" = $2, "readBy" = $3
-         WHERE "id" = $1 AND "passageId" IS NULL`,
+         WHERE "id" = $1 AND "passageId" IS NULL AND "anonymizedAt" IS NULL`,
         [crossing.id, passageId, readBy],
       );
     });
@@ -348,7 +365,7 @@ export class VehicleCrossingsService implements OnModuleDestroy {
              AND c."organizationId" = p."organizationId"
              AND c."counted" = true AND c."passageId" IS NULL AND c."anonymizedAt" IS NULL
              AND c."crossedAt" >= p."firstSeenAt" - make_interval(secs => $2::double precision)
-             AND c."crossedAt" <= p."lastSeenAt" + make_interval(secs => $2::double precision)
+             AND c."firstSeenAt" <= p."lastSeenAt" + make_interval(secs => $3::double precision)
              AND (
                (c."plate" IS NOT NULL AND c."plate" = p."plate"
                   AND (c."direction" = p."direction" OR p."direction" = 'unknown'))
@@ -357,11 +374,12 @@ export class VehicleCrossingsService implements OnModuleDestroy {
            ORDER BY (c."plate" IS NOT NULL) DESC,
                     GREATEST(0, EXTRACT(EPOCH FROM (p."firstSeenAt" - c."crossedAt")),
                                 EXTRACT(EPOCH FROM (c."crossedAt" - p."lastSeenAt"))) ASC,
+                    (p."firstSeenAt" <= c."crossedAt") DESC,
                     ABS(EXTRACT(EPOCH FROM (p."firstSeenAt" - c."crossedAt"))) ASC,
                     c."id" ASC
            LIMIT 1
            FOR UPDATE OF c SKIP LOCKED`,
-        [passageId, this.matchSeconds],
+        [passageId, this.afterSeconds, this.beforeSeconds],
       );
       const crossing = candidates[0];
       if (!crossing) return;
@@ -377,7 +395,7 @@ export class VehicleCrossingsService implements OnModuleDestroy {
       );
       await manager.query(
         `UPDATE "vehicle_crossings" SET "passageId" = $2, "readBy" = $3
-         WHERE "id" = $1 AND "passageId" IS NULL`,
+         WHERE "id" = $1 AND "passageId" IS NULL AND "anonymizedAt" IS NULL`,
         [crossing.id, passageId, readBy],
       );
     });

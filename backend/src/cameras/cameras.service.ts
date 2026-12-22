@@ -60,6 +60,7 @@ import {
 } from './camera-source-url';
 import { MediaService } from '../storage/media.service';
 import { TenantContextService } from 'src/common/tenant/tenant-context.service';
+import { CrossingRecountService } from '../detections/crossing-recount.service';
 import { scopeWhere } from 'src/common/tenant/tenant-context.util';
 import {
   getUserPermissionNames,
@@ -133,6 +134,8 @@ export class CamerasService {
     @Optional() private readonly media?: MediaService,
     // Interruptor global del reconocimiento facial (`shadow` exige que esté encendido).
     @Optional() private readonly config?: ConfigService,
+    // Cruces de vehículo: recalcula el histórico de la cámara que pasa a contar.
+    @Optional() private readonly crossingRecount?: CrossingRecountService,
   ) {}
 
   // Ayudante: comprobación rápida tipo UUID v4 para evitar consultar la columna UUID con cadenas no UUID
@@ -1813,6 +1816,10 @@ export class CamerasService {
       this.logger.log(
         `Configuración LPR actualizada para la cámara ${camera.name} (${camera.id})`,
       );
+      // En segundo plano e idempotente. Al APAGAR la bandera no se toca el histórico.
+      if (updated.lprSettings?.countsTraffic === true) {
+        this.crossingRecount?.schedule(updated.id);
+      }
       return {
         id: updated.id,
         name: updated.name,
