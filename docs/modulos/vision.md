@@ -315,7 +315,7 @@ Una **pasada** (`vehicle_passages`, D8) agrupa todas las lecturas de **una paten
 | Variable | Dónde | Default | Qué hace |
 |---|---|---|---|
 | `LPR_PASSAGE_WINDOW_SECONDS` | backend | 60 (1–600) | Ventana deslizante en que las lecturas de una patente son la misma pasada |
-| `LPR_CROSSING_MATCH_SECONDS` | backend | 30 (1–300) | Ventana (± s) en que un cruce de vehículo sin patente en el evento se vincula a una pasada ([métricas LPR](metricas-lpr.md)) |
+| `LPR_CROSSING_MATCH_BEFORE_SECONDS` / `LPR_CROSSING_MATCH_AFTER_SECONDS` | backend | 180 (1–900) / 30 (1–300) | Ventana asimétrica para vincular un cruce de vehículo a una pasada ([métricas LPR](metricas-lpr.md)) |
 | `LPR_EMIT_VEHICLE_CROSSINGS` | worker | true | Cada vehículo que cruza la línea de una cámara LPR se envía una vez a `POST /detections/vehicle-crossings` (total de vehículos, con o sin patente leída) |
 | `LPR_PASSAGE_REVERSE_MIN_SECONDS` | backend | 15 (1–600) | Edad mínima de la pasada para que una dirección opuesta por línea abra otra |
 | `LPR_PASSAGE_ORPHAN_SECONDS` | backend | 30 (1–600) | Una pasada sin intento cede el liderazgo tras este tiempo (el líder cayó o se colgó) |
