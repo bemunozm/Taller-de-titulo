@@ -471,6 +471,122 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
     });
   });
 
+  // ----------------------------------------------- ventana asimétrica
+  describe('ventana asimétrica (lectura antes del cruce)', () => {
+    /** Lectura de una cámara con la pasada situada en `at` (ms epoch). */
+    const passageAt = async (
+      camera: FakeCamera,
+      at: number,
+      direction: 'entry' | 'exit' = 'entry',
+    ): Promise<string> => {
+      const result = await readPlate(camera, newPlate(), direction);
+      await crossings.flush();
+      const { id } = (result as { passage: { id: string } }).passage;
+      await passagesRepo.update(id, {
+        firstSeenAt: new Date(at),
+        lastSeenAt: new Date(at),
+      });
+      return id;
+    };
+    const cross = (
+      firstSeenAt: number,
+      direction: 'entry' | 'exit' = 'entry',
+    ) =>
+      ingest(gate, { firstSeenAt, crossedAt: firstSeenAt + 5000, direction });
+
+    it('entrada con espera: leída 47 s antes de que el cruce aparezca -> other_camera', async () => {
+      const seen = Date.now() - 10_000;
+      const passageId = await passageAt(street, seen - 47_000);
+      expect(await cross(seen)).toMatchObject({
+        readBy: 'other_camera',
+        passageId,
+      });
+    });
+
+    it('salida: leída en el estacionamiento 41 s antes -> other_camera', async () => {
+      const seen = Date.now() - 10_000;
+      const passageId = await passageAt(street, seen - 41_000, 'exit');
+      expect(await cross(seen, 'exit')).toMatchObject({
+        readBy: 'other_camera',
+        passageId,
+      });
+    });
+
+    it('más de 180 s antes no se vincula', async () => {
+      const seen = Date.now() - 10_000;
+      await passageAt(street, seen - 181_000);
+      expect((await cross(seen)).readBy).toBe('none');
+    });
+
+    it('leída 40 s DESPUÉS del cruce no se vincula, ni al ingerir ni al re-vincular', async () => {
+      const seen = Date.now() - 120_000;
+      const passageId = await passageAt(street, seen + 5000 + 40_000);
+      const result = await cross(seen);
+      expect(result.readBy).toBe('none');
+      await crossings.linkPassage(passageId);
+      expect((await row(result.id)).passageId).toBeNull();
+    });
+
+    it('dos autos seguidos del mismo sentido: cada uno con su pasada, sin robo', async () => {
+      const now = Date.now();
+      const firstPassage = await passageAt(street, now - 100_000);
+      const first = await cross(now - 60_000);
+      const secondPassage = await passageAt(street, now - 40_000);
+      const second = await cross(now - 20_000);
+      expect(first.passageId).toBe(firstPassage);
+      expect(second.passageId).toBe(secondPassage);
+      expect((await row(first.id)).passageId).toBe(firstPassage);
+    });
+
+    it('con dos candidatas libres gana la anterior más reciente', async () => {
+      const seen = Date.now() - 10_000;
+      await passageAt(street, seen - 90_000);
+      const recent = await passageAt(street, seen - 20_000);
+      expect((await cross(seen)).passageId).toBe(recent);
+    });
+
+    it('re-vinculación tardía: la pasada se guarda después, con lectura 47 s anterior al cruce', async () => {
+      const seen = Date.now() - 10_000;
+      const early = await cross(seen);
+      expect(early.passageId).toBeNull();
+      const passageId = await passageAt(street, seen - 47_000);
+      await crossings.linkPassage(passageId);
+      // La ingesta de la lectura (con hora actual) ya pudo enlazarla.
+      expect(await row(early.id)).toMatchObject({
+        readBy: 'other_camera',
+        passageId,
+      });
+    });
+
+    it('al arrancar re-vincula los cruces contados sin pasada; idempotente y sin tocar anonimizados', async () => {
+      const seen = Date.now() - 10_000;
+      const pending = await cross(seen);
+      const anonymized = await cross(seen, 'exit');
+      await crossingsRepo.update(anonymized.id, { anonymizedAt: new Date() });
+      // Pasadas que no dispararon el relink (como el histórico anterior a la ventana nueva).
+      const spy = jest
+        .spyOn(crossings, 'relinkPassage')
+        .mockImplementation(() => undefined);
+      const passageId = await passageAt(street, seen - 47_000);
+      await passageAt(street, seen - 41_000, 'exit');
+      spy.mockRestore();
+      expect((await row(pending.id)).passageId).toBeNull();
+
+      recount.onApplicationBootstrap();
+      await recount.flush();
+      expect(await row(pending.id)).toMatchObject({
+        counted: true,
+        readBy: 'other_camera',
+        passageId,
+      });
+      expect((await row(anonymized.id)).passageId).toBeNull();
+
+      recount.onApplicationBootstrap();
+      await recount.flush();
+      expect((await row(pending.id)).passageId).toBe(passageId);
+    });
+  });
+
   // --------------------------------------------------------------- ingesta
   describe('ingesta', () => {
     it('es idempotente: el mismo (cámara, vehicleUid, crossedAt) devuelve el mismo registro', async () => {

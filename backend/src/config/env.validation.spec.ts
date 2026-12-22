@@ -1,7 +1,8 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import {
-  DEFAULT_LPR_CROSSING_MATCH_SECONDS,
+  DEFAULT_LPR_CROSSING_MATCH_AFTER_SECONDS,
+  DEFAULT_LPR_CROSSING_MATCH_BEFORE_SECONDS,
   DEFAULT_LPR_PASSAGE_WINDOW_SECONDS,
   DEFAULT_OPENAI_API_BASE_URL,
   DEFAULT_VISIT_APPROVAL_TTL_MINUTES,
@@ -15,7 +16,8 @@ import {
   parseGateSafetyOnNoSignal,
   parseGateSafetyStaleMs,
   hhmmToMinutes,
-  parseLprCrossingMatchSeconds,
+  parseLprCrossingMatchAfterSeconds,
+  parseLprCrossingMatchBeforeSeconds,
   parseMetricsDaytimeBand,
   parseLprPassageFuzzySeconds,
   parseLprPassageOrphanSeconds,
@@ -641,29 +643,41 @@ describe('LPR_PASSAGE_WINDOW_SECONDS', () => {
   });
 });
 
-describe('LPR_CROSSING_MATCH_SECONDS', () => {
-  it.each(['1', '30', ' 45 ', '300', '', '   '])('acepta %p', (value) => {
-    expect(() =>
-      validateEnv(validEnv({ LPR_CROSSING_MATCH_SECONDS: value })),
-    ).not.toThrow();
+describe('ventana de vinculación cruce-pasada (BEFORE / AFTER / alias)', () => {
+  it.each([
+    ['LPR_CROSSING_MATCH_BEFORE_SECONDS', 900],
+    ['LPR_CROSSING_MATCH_AFTER_SECONDS', 300],
+    ['LPR_CROSSING_MATCH_SECONDS', 300],
+  ])('%s: opcional, entero entre 1 y %i', (name, max) => {
+    for (const value of ['1', ' 45 ', String(max), '', '   ']) {
+      expect(() => validateEnv(validEnv({ [name]: value }))).not.toThrow();
+    }
+    for (const value of ['0', String(max + 1), '-5', '1.5', 'treinta']) {
+      expect(() => validateEnv(validEnv({ [name]: value }))).toThrow(
+        new RegExp(`${name}: debe ser un entero de segundos entre 1 y ${max}`),
+      );
+    }
   });
 
-  it.each(['0', '301', '-5', '1.5', 'treinta'])(
-    'rechaza %p y nombra la variable',
-    (value) => {
-      expect(() =>
-        validateEnv(validEnv({ LPR_CROSSING_MATCH_SECONDS: value })),
-      ).toThrow(
-        /LPR_CROSSING_MATCH_SECONDS: debe ser un entero de segundos entre 1 y 300/,
-      );
-    },
-  );
+  it('BEFORE: default 180, valor válido y fail-closed', () => {
+    expect(DEFAULT_LPR_CROSSING_MATCH_BEFORE_SECONDS).toBe(180);
+    expect(parseLprCrossingMatchBeforeSeconds(undefined)).toBe(180);
+    expect(parseLprCrossingMatchBeforeSeconds(' 240 ')).toBe(240);
+    expect(() => parseLprCrossingMatchBeforeSeconds('901')).toThrow(
+      /LPR_CROSSING_MATCH_BEFORE_SECONDS/,
+    );
+  });
 
-  it('parseLprCrossingMatchSeconds: default 30, valor válido y fail-closed', () => {
-    expect(DEFAULT_LPR_CROSSING_MATCH_SECONDS).toBe(30);
-    expect(parseLprCrossingMatchSeconds(undefined)).toBe(30);
-    expect(parseLprCrossingMatchSeconds(' 45 ')).toBe(45);
-    expect(() => parseLprCrossingMatchSeconds('301')).toThrow(
+  it('AFTER: default 30; el alias antiguo solo rige si AFTER no está definida', () => {
+    expect(DEFAULT_LPR_CROSSING_MATCH_AFTER_SECONDS).toBe(30);
+    expect(parseLprCrossingMatchAfterSeconds(undefined)).toBe(30);
+    expect(parseLprCrossingMatchAfterSeconds(undefined, ' 45 ')).toBe(45);
+    expect(parseLprCrossingMatchAfterSeconds('  ', '45')).toBe(45);
+    expect(parseLprCrossingMatchAfterSeconds('20', '45')).toBe(20);
+    expect(() => parseLprCrossingMatchAfterSeconds('301')).toThrow(
+      /LPR_CROSSING_MATCH_AFTER_SECONDS/,
+    );
+    expect(() => parseLprCrossingMatchAfterSeconds('', '301')).toThrow(
       /LPR_CROSSING_MATCH_SECONDS/,
     );
   });
