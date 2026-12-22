@@ -9,6 +9,7 @@ import { applyNotificationPatch, insertNewItem, notificationKeys } from '@/helpe
 import { makeIntercomCall, makeNotification, makeVehiclePending } from '@/test/notificationFixtures'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import type { NotificationItem } from '@/types/notifications'
+import { residentDirectCall } from '@/services/residentDirectCall'
 import { SETTLED_CLOSE_OTHER_MS } from './ResponseDialogs'
 import { responseDialog } from './responseDialogStore'
 
@@ -236,6 +237,47 @@ describe('pop-up de avisos que piden respuesta', () => {
     expect(dialog()).not.toBeInTheDocument()
   })
 
+  it('con una llamada directa con cámaras el pop-up se ensancha para el video y vuelve a su ancho al colgar', async () => {
+    const track = { kind: 'audio', stop: vi.fn() }
+    residentDirectCall.reset({
+      api: {
+        start: vi.fn(async () => ({
+          sessionId: 'session-1',
+          callId: '0f8b2c1e-6666-4666-8666-666666666666',
+          side: 'resident' as const,
+          phase: 'ringing' as const,
+          connectTimeoutMs: 30_000,
+          maxDurationMs: 180_000,
+          entranceCameras: [{ id: 'cam-1', name: 'Acceso HD' }],
+        })),
+        signal: vi.fn(async () => 'v=0 answer'),
+        end: vi.fn(async () => true),
+      },
+      requestMicrophone: async () => ({ getAudioTracks: () => [track], getTracks: () => [track] }) as unknown as MediaStream,
+      connectMedia: async () => ({ close: vi.fn(), resumePlayback: vi.fn(async () => true) }),
+      isSupported: () => true,
+      now: () => Date.now(),
+    })
+    serve([makeIntercomCall()])
+    renderDialogs()
+    const open = await screen.findByRole('dialog')
+    const panel = () => open.querySelector('[data-layout]') as HTMLElement
+    expect(panel()).toHaveClass('max-w-md')
+
+    await act(async () => {
+      await residentDirectCall.start('session-1')
+    })
+    await within(open).findByRole('region', { name: 'Llamada con la visita' })
+    expect(panel()).toHaveClass('max-w-5xl')
+    expect(within(open).getByRole('button', { name: 'Colgar' })).toBeInTheDocument()
+    expect(within(open).getByRole('region', { name: 'Cámaras de la entrada' })).toBeInTheDocument()
+
+    act(() => residentDirectCall.hangUp())
+    await waitFor(() => expect(panel()).toHaveClass('max-w-md'))
+    expect(within(open).queryByRole('region', { name: 'Llamada con la visita' })).not.toBeInTheDocument()
+    residentDirectCall.reset()
+  })
+
   it('las alertas del Guardián no saltan como pop-up de respuesta', async () => {
     serve([makeNotification({ eventKey: 'guardian.alert', urgency: 'needs-response', needsResponse: true, status: 'pending', expiresAt: new Date(Date.now() + 60_000).toISOString() })])
     renderDialogs()
@@ -271,5 +313,174 @@ describe('pop-up de avisos que piden respuesta', () => {
     act(() => responseDialog.open('vehicle-1'))
 
     expect(await screen.findByRole('dialog')).toBeInTheDocument()
+  })
+})
+
+describe('pop-up con una llamada directa en curso', () => {
+  const CALL_ID = '0f8b2c1e-7777-4777-8777-777777777777'
+
+  function callDeps(cameras: { id: string; name: string }[], start?: () => Promise<unknown>) {
+    const track = { kind: 'audio', stop: vi.fn() }
+    const api = {
+      start: vi.fn(
+        start ??
+          (async () => ({
+            sessionId: 'session-1',
+            callId: CALL_ID,
+            side: 'resident' as const,
+            phase: 'ringing' as const,
+            connectTimeoutMs: 30_000,
+            maxDurationMs: 180_000,
+            entranceCameras: cameras,
+          })),
+      ),
+      signal: vi.fn(async () => 'v=0 answer'),
+      end: vi.fn(async () => true),
+    }
+    residentDirectCall.reset({
+      api: api as never,
+      requestMicrophone: async () => ({ getAudioTracks: () => [track], getTracks: () => [track] }) as unknown as MediaStream,
+      connectMedia: async () => ({ close: vi.fn(), resumePlayback: vi.fn(async () => true) }),
+      isSupported: () => true,
+      now: () => Date.now(),
+    })
+    return { api }
+  }
+
+  const CAMS = [{ id: 'cam-1', name: 'Acceso HD' }]
+  const panelOf = (dialog: HTMLElement) => dialog.querySelector('[data-layout]') as HTMLElement
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    residentDirectCall.reset()
+  })
+
+  it('regresión I1: si el aviso vence con la llamada viva el pop-up no se cierra y "Colgar" sigue a mano; al colgar se cierra', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const { api } = callDeps(CAMS)
+    serve([makeIntercomCall({ expiresAt: new Date(Date.now() + 2_000).toISOString() })])
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    renderDialogs()
+    const open = await screen.findByRole('dialog')
+    await act(async () => {
+      await residentDirectCall.start('session-1')
+    })
+    const panel = await within(open).findByRole('region', { name: 'Llamada con la visita' })
+
+    // Pasa el vencimiento y de sobra el tiempo con el que se cerraría un aviso resuelto.
+    await act(() => vi.advanceTimersByTimeAsync(SETTLED_CLOSE_OTHER_MS + 5_000))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(within(panel).getByRole('button', { name: 'Colgar' })).toBeEnabled()
+    // Ya no hay nada que decidir: las decisiones se apagan, colgar no.
+    expect(within(panel).getByRole('button', { name: 'Dejar entrar' })).toBeDisabled()
+    expect(within(panel).getByRole('button', { name: 'Rechazar' })).toBeDisabled()
+
+    await user.click(within(panel).getByRole('button', { name: 'Colgar' }))
+    expect(api.end).toHaveBeenCalledWith('session-1')
+    await act(() => vi.advanceTimersByTimeAsync(SETTLED_CLOSE_OTHER_MS + 500))
+    await waitFor(() => expect(dialog()).not.toBeInTheDocument())
+  })
+
+  it('regresión I1: si el aviso sale de la lista con la llamada viva, se cuelga (el micrófono no queda abierto) y el pop-up se cierra', async () => {
+    const { api } = callDeps(CAMS)
+    serve([makeIntercomCall()])
+    const { queryClient } = renderDialogs()
+    const open = await screen.findByRole('dialog')
+    await act(async () => {
+      await residentDirectCall.start('session-1')
+    })
+    await within(open).findByRole('region', { name: 'Llamada con la visita' })
+
+    act(() => {
+      queryClient.setQueryData<NotificationItem[]>(notificationKeys.pending('user-1'), [])
+    })
+    await waitFor(() => expect(dialog()).not.toBeInTheDocument())
+    expect(api.end).toHaveBeenCalledWith('session-1')
+    expect(residentDirectCall.isLive()).toBe(false)
+  })
+
+  it('cerrar el pop-up (la X) con la llamada viva la cuelga', async () => {
+    const { api } = callDeps(CAMS)
+    serve([makeIntercomCall()])
+    const user = userEvent.setup()
+    renderDialogs()
+    const open = await screen.findByRole('dialog')
+    await act(async () => {
+      await residentDirectCall.start('session-1')
+    })
+    await within(open).findByRole('region', { name: 'Llamada con la visita' })
+
+    await user.click(within(open).getByRole('button', { name: 'Cerrar sin responder' }))
+    expect(api.end).toHaveBeenCalledWith('session-1')
+    await waitFor(() => expect(dialog()).not.toBeInTheDocument())
+  })
+
+  it('regresión I2: la visita que insiste deja su mensaje y "última solicitud" dentro de la consola', async () => {
+    callDeps(CAMS)
+    serve([makeIntercomCall({}, { attempt: 2, visitorMessage: 'Dejé un paquete en la reja' })])
+    renderDialogs()
+    const open = await screen.findByRole('dialog')
+    await act(async () => {
+      await residentDirectCall.start('session-1')
+    })
+    const panel = await within(open).findByRole('region', { name: 'Llamada con la visita' })
+    const bar = within(panel.querySelector('footer') as HTMLElement)
+    expect(bar.getByRole('note')).toHaveTextContent('Dejé un paquete en la reja')
+    expect(bar.getByText('Es la última solicitud de esta llamada.')).toBeInTheDocument()
+  })
+
+  it('celular apaisado: la consola ocupa toda la pantalla (hoja a pantalla completa, sin agarradera)', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('max-height: 500px'),
+      media: query,
+      onchange: null,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => false,
+    }))
+    callDeps(CAMS)
+    serve([makeIntercomCall()])
+    renderDialogs()
+    const open = await screen.findByRole('dialog')
+    await act(async () => {
+      await residentDirectCall.start('session-1')
+    })
+    await within(open).findByRole('region', { name: 'Llamada con la visita' })
+    const panel = panelOf(open)
+    expect(panel).toHaveAttribute('data-layout', 'mobile')
+    expect(panel).toHaveClass('h-full', 'max-h-full', 'w-full')
+    expect(panel).not.toHaveClass('rounded-t-[22px]')
+  })
+
+  it('sin cámaras el ancho no cambia entre "tomando" y "sonando": se decide por lo que tenía la última llamada', async () => {
+    // Primera llamada: el kiosco no tiene cámaras (se sabe al sonar).
+    callDeps([])
+    serve([makeIntercomCall()])
+    renderDialogs()
+    const open = await screen.findByRole('dialog')
+    await act(async () => {
+      await residentDirectCall.start('session-1')
+    })
+    await within(open).findByRole('region', { name: 'Llamada con la visita' })
+    expect(panelOf(open)).toHaveClass('max-w-md')
+    act(() => residentDirectCall.hangUp())
+
+    // Segunda: mientras se toma (aún sin respuesta del servidor) ya usa el ancho sin video.
+    let resolveStart: (value: unknown) => void = () => undefined
+    callDeps(CAMS, () => new Promise((resolve) => (resolveStart = resolve)))
+    act(() => {
+      void residentDirectCall.start('session-1')
+    })
+    await within(open).findByRole('region', { name: 'Llamada con la visita' })
+    expect(panelOf(open)).toHaveClass('max-w-md')
+    expect(panelOf(open)).not.toHaveClass('max-w-5xl')
+
+    // Con cámaras confirmadas, se ensancha; y la siguiente llamada ya parte ancha.
+    await act(async () => {
+      resolveStart({ sessionId: 'session-1', callId: CALL_ID, side: 'resident', phase: 'ringing', connectTimeoutMs: 30_000, maxDurationMs: 180_000, entranceCameras: CAMS })
+    })
+    await waitFor(() => expect(panelOf(open)).toHaveClass('max-w-5xl'))
   })
 })

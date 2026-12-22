@@ -12,6 +12,9 @@
  * fuera del árbol de la vista.
  */
 @custom-variant dark (&:where(.dark, .dark *, .kiosk-dark, .kiosk-dark *));
+/* Pantallas bajas (celular de pie con poco alto) y celular apaisado: la consola de la llamada se compacta. `short` va después de `tight`: gana. */
+@custom-variant tight (@media (max-height: 700px));
+@custom-variant short (@media (max-height: 500px) and (orientation: landscape));
 
 /*
  * Tokens de color semánticos. Los valores viven en variables `--c-*` (claro en
@@ -204,6 +207,23 @@
     to {
       opacity: 1;
       translate: 0 0;
+    }
+  }
+
+  /*
+   * Llamada directa del residente: al pasar a la consola con video, el contenido entra con opacidad y
+   * escala de 0,96 a 1 (`scale`, no `transform`). Con "reducir movimiento" se usa `camera-fade`.
+   */
+  --animate-call-in: call-in 200ms cubic-bezier(0.23, 1, 0.32, 1) both;
+
+  @keyframes call-in {
+    from {
+      opacity: 0;
+      scale: 0.96;
+    }
+    to {
+      opacity: 1;
+      scale: 1;
     }
   }
 

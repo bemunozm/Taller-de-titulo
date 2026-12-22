@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -50,8 +50,9 @@ import { useVehicleResponse } from '@/hooks/useVehicleResponse'
 import { formatChileClock } from '@/helpers/chileTime'
 import type { NotificationItem } from '@/types/notifications'
 import { residentDirectCall, useIsAnyDirectCallLive, useResidentDirectCall } from '@/services/residentDirectCall'
+import { CALL_ADMIT_BUTTON, CALL_REJECT_BUTTON } from '@/components/direct-call/callButtonStyles'
 import { ResidentCallPanel, TalkButton, TalkRequestNote } from '@/components/direct-call/ResidentCallPanel'
-import { responseDialog, useIsResponseHeld } from './responseDialogStore'
+import { responseDialog, useIsResponseHeld, usePresentedSessionId } from './responseDialogStore'
 
 export type ResponseCardLayout = 'card' | 'dialog'
 
@@ -425,11 +426,26 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
   const canTalk = info?.canTalk === true && !anyCallLive && !disabled
   // During the call the card shrinks to who is calling: the call (video + buttons) needs the room on small phones.
   const compactHeader = isPending && callLive
+  // The pop-up draws the call as a big console (video, who calls, actions) for as long as the call lives, even if the
+  // request expired meanwhile ("Colgar" must stay reachable). It publishes which session it presents, and the cards
+  // behind it (this notice or another one of the SAME session) must not open a second camera session.
+  const consoleMode = isDialog && callLive
+  const presentedSessionId = usePresentedSessionId()
+  const calledInDialog = !isDialog && callLive && presentedSessionId === arrival.sessionId
+  const held = useIsResponseHeld(item.id)
+  const { sessionId } = arrival
+  useEffect(() => {
+    if (!consoleMode) return
+    responseDialog.present(sessionId)
+    return () => responseDialog.present(null)
+  }, [consoleMode, sessionId])
 
   const respond = async (approved: boolean) => {
     const result = await request.respond(approved)
     // Decidido dentro de la llamada: el backend la cierra solo; aquí se deja de sonar de inmediato.
     if (result && result.status !== 'error') residentDirectCall.afterDecision(arrival.sessionId)
+    // "Aprobada, pero el portón no abrió": el aviso se queda hasta que la persona lo lea.
+    if (result?.status === 'approved-not-opened') responseDialog.hold(item.id)
   }
   const admitButton = (
     <button type="button" className={clsx(FULL_PRIMARY, isDialog && !callLive && 'min-h-14 text-base')} disabled={disabled} onClick={() => void respond(true)}>
@@ -441,6 +457,61 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
       {request.pendingAnswer === false ? 'Rechazando…' : callLive ? 'Rechazar' : 'No la conozco'}
     </button>
   )
+
+  if (consoleMode) {
+    const consoleDisabled = disabled || !isPending
+    const hasConsoleNotice = insists || fromQr || (stoppedWaiting && !request.isResolved) || (request.error && !request.isResolved)
+    const consoleNotice = hasConsoleNotice ? (
+      <>
+        {insists ? <IntercomInsistNotice message={insistMessage} className="flex flex-col gap-1 rounded-xl bg-surface-2 p-3 text-fg" /> : null}
+        {fromQr ? (
+          <p role="note" className="flex items-start gap-2 text-sm font-semibold text-warning">
+            <ExclamationTriangleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+            <span>{QR_CALL_WARNING}.</span>
+          </p>
+        ) : null}
+        {stoppedWaiting && !request.isResolved ? (
+          <p role="status" className="text-sm font-semibold text-warning">
+            Esta visita ya no espera respuesta.
+          </p>
+        ) : null}
+        {request.error && !request.isResolved ? (
+          <p role="alert" className="text-sm font-semibold text-danger">
+            {request.error}
+          </p>
+        ) : null}
+      </>
+    ) : null
+    return (
+      <article aria-label={insists ? INSIST_REQUEST_TITLE : fromQr ? QR_CALL_TITLE : 'Tu visita está en portería'} className="flex min-h-0 flex-1 flex-col">
+        <ResidentCallPanel
+          call={call}
+          tone="surface"
+          layout="dialog"
+          visitor={{
+            name,
+            unit: unit ?? null,
+            plate: info?.plate ? (
+              <LicensePlate plate={info.plate} />
+            ) : maskedPlate ? (
+              <span className="inline-block rounded-md bg-surface-2 px-2.5 py-0.5 font-mono text-sm font-bold tracking-wider text-fg">{displayPlate(maskedPlate)}</span>
+            ) : null,
+          }}
+          notice={consoleNotice}
+          reject={
+            <button type="button" className={CALL_REJECT_BUTTON} disabled={consoleDisabled} onClick={() => void respond(false)}>
+              {request.pendingAnswer === false ? 'Rechazando…' : 'Rechazar'}
+            </button>
+          }
+          admit={
+            <button type="button" className={CALL_ADMIT_BUTTON} disabled={consoleDisabled} onClick={() => void respond(true)}>
+              {request.pendingAnswer === true ? 'Abriendo…' : 'Dejar entrar'}
+            </button>
+          }
+        />
+      </article>
+    )
+  }
 
   return (
     <article aria-label={insists ? INSIST_REQUEST_TITLE : fromQr ? QR_CALL_TITLE : 'Tu visita está en portería'} className={CARD}>
@@ -490,11 +561,16 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
               {request.error}
             </p>
           ) : null}
-          {callLive ? (
-            <ResidentCallPanel call={call} tone="pass" decisionActions={<>{rejectButton}{admitButton}</>} />
+          {calledInDialog ? (
+            <p role="status" className="flex items-center gap-2 text-sm font-semibold text-pass-tone-success">
+              <PhoneIcon aria-hidden="true" className="size-5 shrink-0" />
+              Llamada en curso, abierta en el aviso.
+            </p>
+          ) : callLive ? (
+            <ResidentCallPanel call={call} tone="pass" reject={rejectButton} admit={admitButton} />
           ) : (
             <>
-              {call !== null ? <ResidentCallPanel call={call} tone="pass" decisionActions={null} /> : null}
+              {call !== null ? <ResidentCallPanel call={call} tone="pass" reject={null} admit={null} /> : null}
               <div className={clsx('grid gap-2', isDialog ? 'grid-cols-1' : 'grid-cols-2')}>
                 {admitButton}
                 {rejectButton}
@@ -516,12 +592,19 @@ function IntercomCard({ item, arrival, layout }: { item: NotificationItem; arriv
           item={item}
           nowMs={nowMs}
           extra={
-            request.notOpenedNotice ? (
-              <p role="alert" className="flex items-start gap-2 text-sm font-semibold text-pass-tone-warning">
-                <ExclamationTriangleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
-                {request.notOpenedNotice}
-              </p>
-            ) : null
+            <>
+              {request.notOpenedNotice ? (
+                <p role="alert" className="flex items-start gap-2 text-sm font-semibold text-pass-tone-warning">
+                  <ExclamationTriangleIcon aria-hidden="true" className="mt-0.5 size-5 shrink-0" />
+                  {request.notOpenedNotice}
+                </p>
+              ) : null}
+              {isDialog && held ? (
+                <button type="button" className={FULL_PRIMARY} onClick={() => responseDialog.close()}>
+                  Entendido
+                </button>
+              ) : null}
+            </>
           }
         />
       )}

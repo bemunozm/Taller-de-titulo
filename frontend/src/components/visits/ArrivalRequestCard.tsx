@@ -1,4 +1,4 @@
-import { CheckCircleIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline'
+import { CheckCircleIcon, ExclamationTriangleIcon, PhoneIcon } from '@heroicons/react/24/outline'
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'react-toastify'
@@ -16,10 +16,12 @@ import { useServerNow } from '@/hooks/useServerNow'
 import { QR_CALL_TITLE, QR_CALL_WARNING } from '@/api/ConciergeAPI'
 import { INSIST_REQUEST_TITLE, IntercomInsistNotice } from '@/components/notifications/IntercomInsistNotice'
 import { LicensePlate } from '@/components/visits/LicensePlate'
-import { displayPlate } from '@/helpers/notifications'
+import { describeSettled, displayPlate } from '@/helpers/notifications'
+import type { NotificationItem } from '@/types/notifications'
 import { useSessionRequest } from '@/hooks/useSessionRequest'
 import { residentDirectCall, useIsAnyDirectCallLive, useResidentDirectCall } from '@/services/residentDirectCall'
 import { ResidentCallPanel, TalkButton, TalkRequestNote } from '@/components/direct-call/ResidentCallPanel'
+import { responseDialog, usePresentedSessionId } from '@/components/notifications/responseDialogStore'
 import { BRAND_BUTTON_FIT, SECONDARY_BUTTON } from './visitButtonStyles'
 
 /** Cuánto se queda visible el resultado antes de que la tarjeta se retire. */
@@ -111,6 +113,31 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
   const call = useResidentDirectCall(arrival.sessionId)
   const anyCallLive = useIsAnyDirectCallLive()
   const callLive = call !== null && (call.phase === 'starting' || call.phase === 'ringing' || call.phase === 'connected')
+  // "Hablar" abre el pop-up: la llamada se ve ahí, en la consola grande, y la tarjeta no abre una segunda sesión de cámara.
+  // Se compara por sesión, no por aviso: la misma visita puede tener otro aviso (p. ej. "pide hablar contigo").
+  const presentedSessionId = usePresentedSessionId()
+  const calledInDialog = callLive && presentedSessionId === arrival.sessionId
+  // Si se decide desde el pop-up (o en otro dispositivo) el aviso de esta visita deja de estar pendiente: la tarjeta
+  // muestra el resultado y se retira, sin esperar a su propia respuesta.
+  const { items: notifications } = usePendingResponses()
+  const liveAnsweredItem = notifications.find(
+    (item) =>
+      item.status === 'resolved' &&
+      toPendingArrival(item)?.sessionId === arrival.sessionId &&
+      new Date(item.createdAt).getTime() >= arrival.timestamp.getTime(),
+  )
+  // Se fija la primera vez que aparece: si otra pantalla retira el aviso resuelto de la lista (`dropSettledResponses`)
+  // mientras el resultado sigue a la vista, la tarjeta no vuelve a ofrecer los botones.
+  const [pinnedAnswer, setPinnedAnswer] = useState<NotificationItem | null>(null)
+  useEffect(() => {
+    if (liveAnsweredItem && pinnedAnswer === null) setPinnedAnswer(liveAnsweredItem)
+  }, [liveAnsweredItem, pinnedAnswer])
+  const answeredItem = pinnedAnswer ?? liveAnsweredItem ?? null
+  const answeredElsewhere = answeredItem !== null
+  // La visita ya cambió de estado fuera de esta tarjeta (otro aviso o el pop-up): la lista de visitas se actualiza.
+  useEffect(() => {
+    if (answeredElsewhere) void queryClient.invalidateQueries({ queryKey: ['visits'] })
+  }, [answeredElsewhere, queryClient])
   // El aviso o el detalle: la marca no se borra una vez puesta.
   const visitorWantsToTalk = detail?.visitorWantsToTalk === true || arrival.visitorWantsToTalk === true
 
@@ -129,7 +156,10 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
   const expiresAt = arrival.expiresAt?.getTime() ?? 0
   const remainingMs = expiresAt - now.getTime()
   const isExpired = remainingMs <= 0
-  const isClosed = outcome !== null || isResolved || (isExpired && !isProcessing)
+  // El resultado de OTRA vía (pop-up, otro residente) se dice con la autoría y el alcance del aviso (`describeSettled`,
+  // como la lista): la tarjeta no sabe si el portón abrió ni quién decidió, así que no lo promete ni se lo atribuye.
+  const answeredText = answeredItem ? describeSettled(answeredItem, now.getTime()) : null
+  const isClosed = outcome !== null || answeredElsewhere || isResolved || (isExpired && !isProcessing)
   // La advertencia de "no se abrió solo" pide un gesto: no se retira sola.
   const retiresItself = isClosed && !notOpenedNotice
 
@@ -263,7 +293,12 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
           />
           {outcome === 'approved' ? 'Listo, la visita puede entrar.' : 'Rechazaste la solicitud.'}
         </p>
-      ) : isResolved ? (
+      ) : answeredText ? (
+        <p role="status" className="flex items-center gap-2 text-sm font-semibold text-fg">
+          <CheckCircleIcon aria-hidden="true" className={answeredText.tone === 'success' ? 'size-5 text-success' : 'size-5 text-fg-muted'} />
+          {answeredText.text}
+        </p>
+      ) : isResolved || answeredElsewhere ? (
         <p role="alert" className="text-sm text-fg-muted">
           {error ?? 'La solicitud ya fue respondida o venció.'}
         </p>
@@ -271,9 +306,14 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
         <p role="status" className="text-sm text-fg-muted">
           La solicitud venció. El visitante ya no está esperando respuesta.
         </p>
+      ) : calledInDialog ? (
+        <p role="status" className="flex items-center gap-2 text-sm font-semibold text-success">
+          <PhoneIcon aria-hidden="true" className="size-5 shrink-0" />
+          Llamada en curso, abierta en el aviso.
+        </p>
       ) : callLive ? (
         <div className="flex flex-col gap-2 lg:w-full">
-          <ResidentCallPanel call={call} tone="surface" decisionActions={<>{rejectButton}{admitButton}</>} />
+          <ResidentCallPanel call={call} tone="surface" reject={rejectButton} admit={admitButton} />
           {error ? (
             <p role="alert" className="text-sm text-danger">
               {error}
@@ -282,11 +322,12 @@ function ArrivalCard({ arrival, moreWaiting, onDismiss }: ArrivalCardProps) {
         </div>
       ) : (
         <div className="flex flex-col gap-2 lg:items-end">
-          {call !== null ? <ResidentCallPanel call={call} tone="surface" decisionActions={null} /> : null}
+          {call !== null ? <ResidentCallPanel call={call} tone="surface" reject={null} admit={null} /> : null}
           {canTalk ? (
             <TalkButton
               sessionId={arrival.sessionId}
               requested={visitorWantsToTalk}
+              onStart={() => responseDialog.open(arrival.notificationId)}
               className={`${SECONDARY_BUTTON} w-full ${visitorWantsToTalk ? 'border-accent text-accent' : ''}`}
             />
           ) : null}
