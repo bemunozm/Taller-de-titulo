@@ -14,6 +14,7 @@ import { LprAccessConfigWarner } from './lpr-access-config.warner';
 import { CameraStatusService } from './camera-status.service';
 import { PlateReaderMonitor } from './plate-reader-monitor.service';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { VehicleCrossingsModule } from '../detections/vehicle-crossings.module';
 
 @Module({
   imports: [
@@ -23,6 +24,8 @@ import { NotificationsModule } from '../notifications/notifications.module';
     UsersModule,
     // Aviso `camera.down` (lector de patentes detenido).
     NotificationsModule,
+    // Recálculo de cruces al encender `countsTraffic`.
+    VehicleCrossingsModule,
   ],
   controllers: [CamerasController],
   // Fase 4 · P6.M: MediamtxSyncService re-registra las cámaras al arrancar y

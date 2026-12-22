@@ -318,7 +318,7 @@ export class VehicleCrossingsService implements OnModuleDestroy {
       );
       await manager.query(
         `UPDATE "vehicle_crossings" SET "passageId" = $2, "readBy" = $3
-         WHERE "id" = $1 AND "passageId" IS NULL`,
+         WHERE "id" = $1 AND "passageId" IS NULL AND "anonymizedAt" IS NULL`,
         [crossing.id, passageId, readBy],
       );
     });
@@ -377,7 +377,7 @@ export class VehicleCrossingsService implements OnModuleDestroy {
       );
       await manager.query(
         `UPDATE "vehicle_crossings" SET "passageId" = $2, "readBy" = $3
-         WHERE "id" = $1 AND "passageId" IS NULL`,
+         WHERE "id" = $1 AND "passageId" IS NULL AND "anonymizedAt" IS NULL`,
         [crossing.id, passageId, readBy],
       );
     });
