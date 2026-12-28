@@ -116,6 +116,11 @@ export function plateReadCsvFilename(fromKey: string, toKey: string): string {
   return fromKey === toKey ? `lectura_patentes_${fromKey}.csv` : `lectura_patentes_${fromKey}_a_${toKey}.csv`
 }
 
+function yesNoCell(value: boolean | null | undefined): string {
+  if (value == null) return ''
+  return value ? 'Sí' : 'No'
+}
+
 export function gateResponseCsvHeaders(): string[] {
   return [
     'ID de la pasada',
@@ -130,6 +135,10 @@ export function gateResponseCsvHeaders(): string[] {
     'Interlock y orden (ms)',
     'Confirmación del portón (ms)',
     'A tiempo (dentro de la meta)',
+    'Cruzó la línea (hora de Chile)',
+    'Desde el cruce (ms)',
+    'Desde el cruce (s)',
+    'A tiempo desde el cruce (dentro de la meta)',
   ]
 }
 
@@ -149,6 +158,11 @@ export function buildGateResponseCsv(rows: ReadonlyArray<GateResponseExportRow>)
       String(row.decisionToOrderMs),
       String(row.orderToConfirmMs),
       row.withinTarget ? 'Sí' : 'No',
+      // Sin cruce válido (o servidor sin actualizar) las celdas quedan vacías, nunca en 0 ni en "No".
+      row.crossedAt ? formatChileDateTime(row.crossedAt) : '',
+      String(row.crossingToConfirmMs ?? ''),
+      row.crossingToConfirmMs == null ? '' : secondsCell(row.crossingToConfirmMs),
+      yesNoCell(row.withinTargetSinceCrossing),
     ]),
   ].map((line) => line.map(escapeCsvCell).join(','))
   return `${BOM}${lines.join('\r\n')}\r\n`

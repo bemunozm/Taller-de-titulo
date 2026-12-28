@@ -134,12 +134,84 @@ describe('PlateReadSection', () => {
   })
 })
 
+const region = (name: string) => screen.getByRole('region', { name })
+
+/** Lo que manda un servidor sin actualizar: solo la medida desde la aparición. */
+function oldServerGateData() {
+  const { daytime, nighttime, sinceCrossing, ...old } = gateResponseData()
+  void daytime
+  void nighttime
+  void sinceCrossing
+  return old
+}
+
 describe('GateResponseSection', () => {
+  it('muestra las dos medidas a la vista, primero la que parte en el cruce de la línea', () => {
+    renderGate({ ok: true, data: gateResponseData() })
+
+    const headings = screen.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent)
+    expect(headings).toEqual(['Desde que cruza la línea', 'Desde que aparece en cámara'])
+    expect(screen.getByText(/Las dos terminan cuando el portón confirma que abrió/)).toBeInTheDocument()
+
+    const crossing = region('Desde que cruza la línea')
+    expect(within(crossing).getByText('Lo normal (mediana)').closest('div')).toHaveTextContent('0,9 s')
+    expect(within(crossing).getByText('El 95 % tardó menos de').closest('div')).toHaveTextContent('3,1 s')
+    expect(within(crossing).getByText('Abrió en menos de 5 s').closest('div')).toHaveTextContent('97,4 %')
+    expect(within(crossing).getByText('Abrió en menos de 5 s').closest('div')).toHaveTextContent('Meta 95 % · dentro de la meta')
+    expect(within(crossing).getByText('Aperturas medidas').closest('div')).toHaveTextContent('38Aperturas medidas2 sin cruce registrado')
+  })
+
+  it('cada medida se desglosa de día y de noche con la franja del servidor', () => {
+    renderGate({ ok: true, data: gateResponseData() }, { band: plateReadRateData().band })
+
+    const rows = (name: string) => within(within(region(name)).getByRole('table', { name: `${name}: de día y de noche` })).getAllByRole('row')
+    const crossing = rows('Desde que cruza la línea')
+    expect(crossing[1]).toHaveTextContent('De día07:00 a 20:00330,8 s100,0 %')
+    expect(crossing[2]).toHaveTextContent('De noche20:00 a 07:0052,7 s80,0 %')
+    const appear = rows('Desde que aparece en cámara')
+    expect(appear[1]).toHaveTextContent('De día07:00 a 20:00342,9 s97,1 %')
+    expect(appear[2]).toHaveTextContent('De noche20:00 a 07:0064,4 s66,7 %')
+  })
+
+  it('sin la franja del servidor dice solo día y noche; una franja vacía muestra "–"', () => {
+    const data = gateResponseData({ nighttime: { n: 0, medianMs: null, withinTarget: 0, withinTargetPct: null } })
+    renderGate({ ok: true, data })
+
+    const table = screen.getByRole('table', { name: 'Desde que aparece en cámara: de día y de noche' })
+    expect(within(table).getByRole('rowheader', { name: 'De día' })).toBeInTheDocument()
+    expect(within(table).getAllByRole('row')[2]).toHaveTextContent('De noche0––')
+  })
+
+  it('sin cruces registrados lo dice y conserva el recorrido completo', () => {
+    const empty = { n: 0, medianMs: null, withinTarget: 0, withinTargetPct: null }
+    renderGate({
+      ok: true,
+      data: gateResponseData({
+        sinceCrossing: { ...empty, p95Ms: null, averageMs: null, withoutCrossing: 40, daytime: empty, nighttime: empty },
+      }),
+    })
+
+    const crossing = region('Desde que cruza la línea')
+    expect(crossing).toHaveTextContent('Todavía no hay aperturas con el cruce de la línea registrado en este período. Hay 40 sin cruce registrado.')
+    expect(within(crossing).queryByRole('table')).not.toBeInTheDocument()
+    expect(within(region('Desde que aparece en cámara')).getByText('Lo normal (mediana)').closest('div')).toHaveTextContent('3,1 s')
+  })
+
+  it('con un servidor sin actualizar se ve solo el recorrido completo, como antes', () => {
+    renderGate({ ok: true, data: oldServerGateData() })
+
+    expect(screen.queryByRole('heading', { name: 'Desde que cruza la línea' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Desde que aparece en cámara' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('table', { name: /de día y de noche/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 3, name: '¿En qué se va el tiempo?' })).toBeInTheDocument()
+    expect(screen.getByText('Lo normal (mediana)').closest('div')).toHaveTextContent('3,1 s')
+  })
+
   it('con datos: mediana, p95, porcentaje en meta y cantidad medida', () => {
     renderGate({ ok: true, data: gateResponseData() })
 
     expect(screen.getByRole('heading', { name: 'Respuesta del portón' })).toBeInTheDocument()
-    const stats = screen.getByText('Lo normal (mediana)').closest('dl') as HTMLElement
+    const stats = within(region('Desde que aparece en cámara')).getByText('Lo normal (mediana)').closest('dl') as HTMLElement
     expect(stats).toHaveTextContent('3,1 s')
     expect(within(stats).getByText('El 95 % tardó menos de').closest('div')).toHaveTextContent('5,2 s')
     expect(within(stats).getByText('Abrió en menos de 5 s').closest('div')).toHaveTextContent('92,5 %')
@@ -164,7 +236,7 @@ describe('GateResponseSection', () => {
 
   it('dentro de la meta lo dice distinto', () => {
     renderGate({ ok: true, data: gateResponseData({ withinTargetPct: 97.1 }) })
-    expect(screen.getByText('Meta 95 % · dentro de la meta')).toBeInTheDocument()
+    expect(within(region('Desde que aparece en cámara')).getByText('Meta 95 % · dentro de la meta')).toBeInTheDocument()
   })
 
   it('sin aperturas medidas dice que todavía no hay y avisa las que quedaron sin tiempo', () => {

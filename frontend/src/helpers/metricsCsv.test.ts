@@ -134,6 +134,9 @@ describe('buildGateResponseCsv', () => {
     decisionToOrderMs: 30,
     orderToConfirmMs: 470,
     withinTarget: true,
+    crossedAt: '2026-12-08T15:30:02Z',
+    crossingToConfirmMs: 900,
+    withinTargetSinceCrossing: true,
     ...overrides,
   })
 
@@ -141,8 +144,17 @@ describe('buildGateResponseCsv', () => {
     const csv = buildGateResponseCsv([attempt(), attempt({ attemptId: 'a2', totalMs: 6100, withinTarget: false })])
     const rows = lines(csv)
     expect(rows[0]).toBe(gateResponseCsvHeaders().join(','))
-    expect(rows[1]).toBe('a1,Portón HD,2026-12-08 12:30:00,2026-12-08 12:30:03,3300,3.3,1000,1300,500,30,470,Sí')
-    expect(rows[2]).toBe('a2,Portón HD,2026-12-08 12:30:00,2026-12-08 12:30:03,6100,6.1,1000,1300,500,30,470,No')
+    expect(rows[1]).toBe('a1,Portón HD,2026-12-08 12:30:00,2026-12-08 12:30:03,3300,3.3,1000,1300,500,30,470,Sí,2026-12-08 12:30:02,900,0.9,Sí')
+    expect(rows[2]).toBe('a2,Portón HD,2026-12-08 12:30:00,2026-12-08 12:30:03,6100,6.1,1000,1300,500,30,470,No,2026-12-08 12:30:02,900,0.9,Sí')
+  })
+
+  it('sin cruce válido (o servidor sin actualizar) las columnas del cruce quedan vacías', () => {
+    const csv = buildGateResponseCsv([
+      attempt({ crossedAt: null, crossingToConfirmMs: null, withinTargetSinceCrossing: null }),
+      attempt({ crossedAt: undefined, crossingToConfirmMs: undefined, withinTargetSinceCrossing: undefined }),
+    ])
+    expect(lines(csv)[1]).toMatch(/,470,Sí,,,,$/)
+    expect(lines(csv)[2]).toMatch(/,470,Sí,,,,$/)
   })
 
   it('el nombre del archivo lleva el período', () => {

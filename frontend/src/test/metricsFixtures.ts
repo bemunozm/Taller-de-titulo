@@ -87,6 +87,19 @@ export function gateResponseData(overrides: Partial<GateResponseMetrics> = {}): 
       { key: 'order_to_confirm', medianMs: 400, p95Ms: 700, averageMs: 470 },
     ],
     total: { key: 'appear_to_confirm', medianMs: 3100, p95Ms: 5200, averageMs: 3300 },
+    daytime: { n: 34, medianMs: 2900, withinTarget: 33, withinTargetPct: 97.1 },
+    nighttime: { n: 6, medianMs: 4400, withinTarget: 4, withinTargetPct: 66.7 },
+    sinceCrossing: {
+      n: 38,
+      medianMs: 900,
+      p95Ms: 3100,
+      averageMs: 1200,
+      withinTarget: 37,
+      withinTargetPct: 97.4,
+      withoutCrossing: 2,
+      daytime: { n: 33, medianMs: 800, withinTarget: 33, withinTargetPct: 100 },
+      nighttime: { n: 5, medianMs: 2700, withinTarget: 4, withinTargetPct: 80 },
+    },
     ...overrides,
   }
 }

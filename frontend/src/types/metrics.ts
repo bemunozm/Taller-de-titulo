@@ -130,6 +130,18 @@ const plateReadRateSchema = z.object({
 
 const stageStatsSchema = z.object({ medianMs: rateOrNull, p95Ms: rateOrNull, averageMs: rateOrNull })
 
+const gatePeriodSchema = z.object({ n: z.number(), medianMs: rateOrNull, withinTarget: z.number(), withinTargetPct: rateOrNull })
+
+/** La misma apertura medida desde que el vehículo cruza la línea de la cámara. */
+const gateSinceCrossingSchema = stageStatsSchema.extend({
+  n: z.number(),
+  withinTarget: z.number(),
+  withinTargetPct: rateOrNull,
+  withoutCrossing: z.number(),
+  daytime: gatePeriodSchema,
+  nighttime: gatePeriodSchema,
+})
+
 /** `gateResponse` (contracts/metrics-lpr.json): desde que el vehículo aparece hasta que el portón confirma la apertura. */
 const gateResponseSchema = z.object({
   n: z.number(),
@@ -143,6 +155,10 @@ const gateResponseSchema = z.object({
   excluded: z.number(),
   stages: z.array(stageStatsSchema.extend({ key: z.enum(GATE_STAGE_KEYS) })),
   total: stageStatsSchema.extend({ key: z.literal('appear_to_confirm') }),
+  // Campos nuevos: opcionales para que un servidor que aún no los envía no deje sin sección a la vista.
+  daytime: gatePeriodSchema.optional(),
+  nighttime: gatePeriodSchema.optional(),
+  sinceCrossing: gateSinceCrossingSchema.optional(),
 })
 
 export const metricsOverviewSchema = z.object({
@@ -170,6 +186,8 @@ export type AlertsMetrics = z.infer<typeof alertsSchema>
 export type PlateReadRateMetrics = z.infer<typeof plateReadRateSchema>
 export type GateResponseMetrics = z.infer<typeof gateResponseSchema>
 export type GateStageStats = GateResponseMetrics['stages'][number]
+export type GatePeriodStats = z.infer<typeof gatePeriodSchema>
+export type GateSinceCrossingMetrics = z.infer<typeof gateSinceCrossingSchema>
 export type HourlyMetrics = Extract<MetricsOverview['hourly'], { ok: true }>
 export type MetricsSection<T> = { ok: true; data: T } | { ok: false }
 
@@ -249,6 +267,10 @@ const gateResponseRowSchema = z.object({
   decisionToOrderMs: z.number(),
   orderToConfirmMs: z.number(),
   withinTarget: z.boolean(),
+  // Opcionales por el mismo motivo; `null` cuando la apertura no tiene un cruce válido.
+  crossedAt: z.string().nullable().optional(),
+  crossingToConfirmMs: z.number().nullable().optional(),
+  withinTargetSinceCrossing: z.boolean().nullable().optional(),
 })
 
 /** `GET /dashboard/metrics/gate-response/detailed`. */
