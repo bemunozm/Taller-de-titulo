@@ -1,12 +1,16 @@
 import { BadRequestException, Logger } from '@nestjs/common';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DataSource, SelectQueryBuilder, type Repository } from 'typeorm';
 import { AnomalyEvent } from '../../anomalies/entities/anomaly-event.entity';
 import { Camera } from '../../cameras/entities/camera.entity';
 import type { TenantContext } from '../../common/tenant/tenant-context.types';
 import { AccessAttempt } from '../../detections/entities/access-attempt.entity';
+import { VehicleCrossing } from '../../detections/entities/vehicle-crossing.entity';
 import { PedestrianPassage } from '../../pedestrian-passages/entities/pedestrian-passage.entity';
 import { Visit } from '../../visits/entities/visit.entity';
+import { parseMetricsDaytimeBand } from '../../config/env.validation';
+import { LprMetrics } from './lpr-metrics';
 import { METRICS_TIME_ZONE } from './metrics.constants';
 import { DashboardMetricsService } from './metrics.service';
 
@@ -894,5 +898,191 @@ describe('DashboardMetricsService — pasos de Inicio (SQL real, sin BD)', () =>
     for (const { sql } of captured) {
       expect(sql).toContain('1 = 0');
     }
+  });
+});
+
+describe('LprMetrics — respuesta de apertura: día/noche y desde el cruce', () => {
+  const band = parseMetricsDaytimeBand(undefined, undefined);
+  const from = new Date(FROM);
+  const to = new Date(TO);
+
+  const metricsWith = (reply: Reply) => {
+    const attempts = fakeRepo(reply);
+    const cameras = fakeRepo();
+    cameras.find.mockResolvedValue(CAMERAS);
+    const metrics = new LprMetrics(
+      attempts as unknown as Repository<AccessAttempt>,
+      fakeRepo() as unknown as Repository<VehicleCrossing>,
+      cameras as unknown as Repository<Camera>,
+      band,
+    );
+    return { metrics, attempts };
+  };
+
+  const emptyBand = {
+    n: 0,
+    medianMs: null,
+    withinTarget: 0,
+    withinTargetPct: null,
+  };
+
+  const contract = JSON.parse(
+    readFileSync(
+      join(__dirname, '../../../../contracts/metrics-lpr.json'),
+      'utf8',
+    ),
+  ) as {
+    gateResponse: {
+      example: { data: Record<string, unknown> };
+      export: { row: Record<string, unknown> };
+    };
+  };
+
+  /** Árbol de claves (sin valores ni arreglos) para comparar con el contrato. */
+  const shape = (value: unknown): unknown =>
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([key, child]) => [key, shape(child)]),
+        )
+      : null;
+
+  it('n = 0: medianas y porcentajes null, con la forma del contrato', async () => {
+    const { metrics } = metricsWith(() => undefined);
+
+    const data = await metrics.gateResponse(from, to, CTX_A);
+
+    expect(data.daytime).toEqual(emptyBand);
+    expect(data.nighttime).toEqual(emptyBand);
+    expect(data.sinceCrossing).toEqual({
+      ...emptyBand,
+      p95Ms: null,
+      averageMs: null,
+      withoutCrossing: 0,
+      daytime: emptyBand,
+      nighttime: emptyBand,
+    });
+    expect(shape(data)).toEqual(shape(contract.gateResponse.example.data));
+  });
+
+  it('la noche es el resto del día y withoutCrossing completa n en ambas medidas', async () => {
+    const { metrics, attempts } = metricsWith(() => ({
+      opened: '11',
+      n: '10',
+      withinTarget: '8',
+      appear_day_n: '7',
+      appear_day_withinTarget: '7',
+      appear_day_median: '2900.4',
+      appear_night_median: '6000',
+      crossing_n: '8',
+      crossing_withinTarget: '7',
+      crossing_median: '900',
+      crossing_p95: '3100',
+      crossing_avg: '1200.6',
+      crossing_day_n: '6',
+      crossing_day_withinTarget: '6',
+      crossing_day_median: '800',
+      crossing_night_median: '2700',
+    }));
+
+    const data = await metrics.gateResponse(from, to, CTX_A);
+
+    expect(data.daytime).toEqual({
+      n: 7,
+      medianMs: 2900,
+      withinTarget: 7,
+      withinTargetPct: 100,
+    });
+    expect(data.nighttime).toEqual({
+      n: 3,
+      medianMs: 6000,
+      withinTarget: 1,
+      withinTargetPct: 33.3,
+    });
+    expect(data.sinceCrossing).toEqual({
+      n: 8,
+      medianMs: 900,
+      p95Ms: 3100,
+      averageMs: 1201,
+      withinTarget: 7,
+      withinTargetPct: 87.5,
+      withoutCrossing: 2,
+      daytime: {
+        n: 6,
+        medianMs: 800,
+        withinTarget: 6,
+        withinTargetPct: 100,
+      },
+      nighttime: {
+        n: 2,
+        medianMs: 2700,
+        withinTarget: 1,
+        withinTargetPct: 50,
+      },
+    });
+    // Una sola consulta agregada, con la franja por defecto y el condominio.
+    expect(attempts.builders).toHaveLength(1);
+    const [qb] = attempts.builders;
+    expect(qb.params).toMatchObject({
+      tz: METRICS_TIME_ZONE,
+      dayStart: 420,
+      dayEnd: 1200,
+      tenantOrgId: ORG_A,
+    });
+    const sql = selectsOf(qb);
+    expect(sql).toContain('>= :dayStart');
+    expect(sql).toContain('< :dayEnd');
+    expect(sql).toContain('a."vehicleFirstSeenAt" <= a."crossedAt"');
+    expect(sql).toContain('a."crossedAt" <= a."emittedAt"');
+  });
+
+  it('exportación con y sin cruce, con los campos del contrato', async () => {
+    const base = {
+      cameraRef: 'live/porton',
+      vehicleFirstSeenAt: new Date('2026-12-08T10:00:00Z'),
+      openConfirmedAt: new Date('2026-12-08T10:00:08Z'),
+      totalMs: '8000',
+      appear_to_first_read: '4000',
+      first_read_to_emit: '3000',
+      emit_to_decision: '500',
+      decision_to_order: '100',
+      order_to_confirm: '400',
+    };
+    const { metrics } = metricsWith((qb) =>
+      selectsOf(qb).includes('attemptId')
+        ? [
+            {
+              ...base,
+              attemptId: 'with',
+              crossedAt: new Date('2026-12-08T10:00:06Z'),
+              crossingToConfirmMs: '2000.2',
+            },
+            {
+              ...base,
+              attemptId: 'without',
+              crossedAt: null,
+              crossingToConfirmMs: null,
+            },
+          ]
+        : { count: '2' },
+    );
+
+    const { rows } = await metrics.gateResponseExport(from, to, CTX_A);
+
+    expect(rows[0]).toMatchObject({
+      withinTarget: false,
+      crossedAt: '2026-12-08T10:00:06.000Z',
+      crossingToConfirmMs: 2000,
+      withinTargetSinceCrossing: true,
+    });
+    expect(rows[1]).toMatchObject({
+      crossedAt: null,
+      crossingToConfirmMs: null,
+      withinTargetSinceCrossing: null,
+    });
+    expect(Object.keys(rows[0]).sort()).toEqual(
+      Object.keys(contract.gateResponse.export.row).sort(),
+    );
   });
 });

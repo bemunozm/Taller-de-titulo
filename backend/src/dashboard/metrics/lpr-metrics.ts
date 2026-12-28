@@ -20,6 +20,7 @@ import {
 } from './metrics.constants';
 import { listZonedDays } from './metrics-time';
 import type {
+  GateResponseBandStats,
   GateResponseExport,
   GateResponseExportRow,
   GateResponseSectionData,
@@ -60,9 +61,15 @@ function isoOf(value: Date | string): string {
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Minutos desde medianoche, hora de Chile, del cruce (`c` = vehicle_crossings). */
-const SQL_MINUTE_OF_DAY = `(EXTRACT(HOUR FROM c."crossedAt" AT TIME ZONE :tz) * 60 + EXTRACT(MINUTE FROM c."crossedAt" AT TIME ZONE :tz))`;
-const SQL_IS_DAYTIME = `(${SQL_MINUTE_OF_DAY} >= :dayStart AND ${SQL_MINUTE_OF_DAY} < :dayEnd)`;
+/** El instante `column` cae en la franja diurna (hora de Chile, inicio inclusivo, fin exclusivo). */
+const sqlIsDaytime = (column: string): string => {
+  const minuteOfDay = `(EXTRACT(HOUR FROM ${column} AT TIME ZONE :tz) * 60 + EXTRACT(MINUTE FROM ${column} AT TIME ZONE :tz))`;
+  return `(${minuteOfDay} >= :dayStart AND ${minuteOfDay} < :dayEnd)`;
+};
+/** Franja del cruce (`c` = vehicle_crossings). */
+const SQL_IS_DAYTIME = sqlIsDaytime('c."crossedAt"');
+/** Franja de la apertura (`a` = access_attempts). */
+const SQL_OPENED_DAYTIME = sqlIsDaytime('a."openConfirmedAt"');
 const SQL_IS_READ = `c."readBy" <> 'none'`;
 /** Referencia (id o mountPath) de la cámara que LEYÓ la patente de un cruce leído. */
 const SQL_READER_REF = `CASE WHEN c."readBy" = 'self' THEN c."cameraId"::text ELSE (SELECT d."cameraId" FROM "plate_detections" d WHERE d."passageId" = c."passageId" ORDER BY d."createdAt" ASC, d."id" ASC LIMIT 1) END`;
@@ -86,6 +93,20 @@ const STAGE_SQL: Record<GateStageKey, string> = {
   order_to_confirm: ms('openConfirmedAt', 'openOrderedAt'),
 };
 const TOTAL_SQL = ms('openConfirmedAt', 'vehicleFirstSeenAt');
+/** La misma apertura, medida desde que el vehículo cruza la línea de la cámara. */
+const SINCE_CROSSING_SQL = ms('openConfirmedAt', 'crossedAt');
+/** Cruce utilizable: cadena válida y `vehicleFirstSeenAt <= crossedAt <= emittedAt`. */
+const SQL_CROSSING_VALID = `(${SQL_CHAIN_VALID} AND a."crossedAt" IS NOT NULL AND a."vehicleFirstSeenAt" <= a."crossedAt" AND a."crossedAt" <= a."emittedAt")`;
+
+/** Las dos mediciones de la apertura: prefijo de sus columnas, expresión y filas que entran. */
+const GATE_MEASURES = [
+  { prefix: 'appear', expression: TOTAL_SQL, valid: SQL_CHAIN_VALID },
+  {
+    prefix: 'crossing',
+    expression: SINCE_CROSSING_SQL,
+    valid: SQL_CROSSING_VALID,
+  },
+] as const;
 
 interface TotalsRow {
   crossings: RawNumeric;
@@ -139,6 +160,8 @@ interface GateExportRaw {
   emit_to_decision: RawNumeric;
   decision_to_order: RawNumeric;
   order_to_confirm: RawNumeric;
+  crossedAt: Date | string | null;
+  crossingToConfirmMs: RawNumeric;
 }
 
 interface CountRow {
@@ -156,7 +179,9 @@ interface CameraLookup {
  *    `counted = true`) y cuántos tuvieron la patente leída; diurno vs nocturno
  *    con la franja `METRICS_DAYTIME_*` en hora de Chile.
  *  - `gateResponse`: tiempo de la aparición del vehículo a la confirmación del
- *    relé, con desglose por tramos. Solo aperturas AUTOMÁTICAS por patente.
+ *    relé, con desglose por tramos; además la misma apertura medida desde el
+ *    cruce de la línea, ambas con día/noche. Solo aperturas AUTOMÁTICAS por
+ *    patente.
  * Todo el SQL es agregado (nada de filas en memoria salvo la exportación,
  * acotada) y con el filtro de condominio del actor.
  */
@@ -416,6 +441,42 @@ export class LprMetrics {
           `${key}_avg`,
         );
     }
+    query
+      .addSelect(`COUNT(*) FILTER (WHERE ${SQL_CROSSING_VALID})`, 'crossing_n')
+      .addSelect(
+        `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ${SINCE_CROSSING_SQL}) FILTER (WHERE ${SQL_CROSSING_VALID})`,
+        'crossing_median',
+      )
+      .addSelect(
+        `PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ${SINCE_CROSSING_SQL}) FILTER (WHERE ${SQL_CROSSING_VALID})`,
+        'crossing_p95',
+      )
+      .addSelect(
+        `AVG(${SINCE_CROSSING_SQL}) FILTER (WHERE ${SQL_CROSSING_VALID})`,
+        'crossing_avg',
+      )
+      .addSelect(
+        `COUNT(*) FILTER (WHERE ${SQL_CROSSING_VALID} AND ${SINCE_CROSSING_SQL} <= :targetMs)`,
+        'crossing_withinTarget',
+      );
+    for (const { prefix, expression, valid } of GATE_MEASURES) {
+      const day = `${valid} AND ${SQL_OPENED_DAYTIME}`;
+      const night = `${valid} AND NOT ${SQL_OPENED_DAYTIME}`;
+      query
+        .addSelect(`COUNT(*) FILTER (WHERE ${day})`, `${prefix}_day_n`)
+        .addSelect(
+          `COUNT(*) FILTER (WHERE ${day} AND ${expression} <= :targetMs)`,
+          `${prefix}_day_withinTarget`,
+        )
+        .addSelect(
+          `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ${expression}) FILTER (WHERE ${day})`,
+          `${prefix}_day_median`,
+        )
+        .addSelect(
+          `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ${expression}) FILTER (WHERE ${night})`,
+          `${prefix}_night_median`,
+        );
+    }
     const row = await query
       .setParameter('targetMs', GATE_RESPONSE_TARGET_MS)
       .getRawOne<GateStatsRow>();
@@ -432,6 +493,33 @@ export class LprMetrics {
       averageMs: n > 0 ? roundedOrNull(row?.[`${key}_avg`]) : null,
     });
     const total = stat(GATE_TOTAL_KEY);
+    const band = (
+      count: number,
+      ok: number,
+      median: RawNumeric,
+    ): GateResponseBandStats => ({
+      n: count,
+      medianMs: count > 0 ? roundedOrNull(median) : null,
+      withinTarget: ok,
+      withinTargetPct: ratePct(ok, count),
+    });
+    /** Día según la BD; la noche es el resto, así siempre suman el total. */
+    const split = (prefix: string, count: number, ok: number) => {
+      const dayN = Math.trunc(toNumber(row?.[`${prefix}_day_n`]));
+      const dayOk = Math.trunc(toNumber(row?.[`${prefix}_day_withinTarget`]));
+      return {
+        daytime: band(dayN, dayOk, row?.[`${prefix}_day_median`]),
+        nighttime: band(
+          count - dayN,
+          ok - dayOk,
+          row?.[`${prefix}_night_median`],
+        ),
+      };
+    };
+    const crossingN = Math.trunc(toNumber(row?.crossing_n));
+    const crossingOk = Math.trunc(toNumber(row?.crossing_withinTarget));
+    const crossingStat = (value: RawNumeric): number | null =>
+      crossingN > 0 ? roundedOrNull(value) : null;
     return {
       n,
       medianMs: total.medianMs,
@@ -444,6 +532,17 @@ export class LprMetrics {
       excluded: opened - n,
       stages: GATE_STAGE_KEYS.map((key) => stat(key)),
       total,
+      ...split('appear', n, withinTarget),
+      sinceCrossing: {
+        n: crossingN,
+        medianMs: crossingStat(row?.crossing_median),
+        p95Ms: crossingStat(row?.crossing_p95),
+        averageMs: crossingStat(row?.crossing_avg),
+        withinTarget: crossingOk,
+        withinTargetPct: ratePct(crossingOk, crossingN),
+        withoutCrossing: n - crossingN,
+        ...split('crossing', crossingN, crossingOk),
+      },
     };
   }
 
@@ -463,7 +562,15 @@ export class LprMetrics {
       .addSelect(`COALESCE(a."requestedByCameraId", d."cameraId")`, 'cameraRef')
       .addSelect('a."vehicleFirstSeenAt"', 'vehicleFirstSeenAt')
       .addSelect('a."openConfirmedAt"', 'openConfirmedAt')
-      .addSelect(TOTAL_SQL, 'totalMs');
+      .addSelect(TOTAL_SQL, 'totalMs')
+      .addSelect(
+        `CASE WHEN ${SQL_CROSSING_VALID} THEN a."crossedAt" END`,
+        'crossedAt',
+      )
+      .addSelect(
+        `CASE WHEN ${SQL_CROSSING_VALID} THEN ${SINCE_CROSSING_SQL} END`,
+        'crossingToConfirmMs',
+      );
     for (const key of GATE_STAGE_KEYS) {
       query.addSelect(STAGE_SQL[key], key);
     }
@@ -479,6 +586,7 @@ export class LprMetrics {
     const rows: GateResponseExportRow[] = rawRows.map((raw) => {
       const camera = this.resolveCamera(raw.cameraRef, lookup);
       const totalMs = Math.round(toNumber(raw.totalMs));
+      const crossingToConfirmMs = roundedOrNull(raw.crossingToConfirmMs);
       return {
         attemptId: raw.attemptId,
         cameraId: camera?.id ?? null,
@@ -492,6 +600,12 @@ export class LprMetrics {
         decisionToOrderMs: Math.round(toNumber(raw.decision_to_order)),
         orderToConfirmMs: Math.round(toNumber(raw.order_to_confirm)),
         withinTarget: totalMs <= GATE_RESPONSE_TARGET_MS,
+        crossedAt: raw.crossedAt ? isoOf(raw.crossedAt) : null,
+        crossingToConfirmMs,
+        withinTargetSinceCrossing:
+          crossingToConfirmMs === null
+            ? null
+            : crossingToConfirmMs <= GATE_RESPONSE_TARGET_MS,
       };
     });
     const total = Math.trunc(toNumber(totalRow?.count));
@@ -521,7 +635,10 @@ export class LprMetrics {
     return applyTenantFilter(query, 'c', ctx);
   }
 
-  /** Aperturas automáticas confirmadas por el ESP32 con `openConfirmedAt` en el rango. */
+  /**
+   * Aperturas automáticas confirmadas por el ESP32 con `openConfirmedAt` en el
+   * rango (con los parámetros de zona y franja).
+   */
   private autoConfirmed(
     from: Date,
     to: Date,
@@ -533,7 +650,10 @@ export class LprMetrics {
         from,
         to,
       })
-      .andWhere(SQL_AUTO_CONFIRMED);
+      .andWhere(SQL_AUTO_CONFIRMED)
+      .setParameter('tz', METRICS_TIME_ZONE)
+      .setParameter('dayStart', this.band.startMinutes)
+      .setParameter('dayEnd', this.band.endMinutes);
     return applyTenantFilter(query, 'a', ctx);
   }
 

@@ -219,6 +219,24 @@ export interface GateStageStats {
   averageMs: number | null;
 }
 
+/** Aperturas de una franja (día o noche) según `openConfirmedAt` en hora de Chile. */
+export interface GateResponseBandStats {
+  n: number;
+  medianMs: number | null;
+  withinTarget: number;
+  withinTargetPct: number | null;
+}
+
+/** La misma apertura medida desde que el vehículo cruza la línea de la cámara. */
+export interface GateSinceCrossingStats extends GateResponseBandStats {
+  p95Ms: number | null;
+  averageMs: number | null;
+  /** Intentos de `n` (medida desde la aparición) sin cruce válido. */
+  withoutCrossing: number;
+  daytime: GateResponseBandStats;
+  nighttime: GateResponseBandStats;
+}
+
 export interface GateResponseSectionData {
   /** Intentos medidos (apertura automática con la cadena de instantes completa y monótona). */
   n: number;
@@ -234,6 +252,9 @@ export interface GateResponseSectionData {
   excluded: number;
   stages: GateStageStats[];
   total: GateStageStats & { key: typeof GATE_TOTAL_KEY };
+  daytime: GateResponseBandStats;
+  nighttime: GateResponseBandStats;
+  sinceCrossing: GateSinceCrossingStats;
 }
 
 export interface PlateReadExportRow {
@@ -268,6 +289,10 @@ export interface GateResponseExportRow {
   decisionToOrderMs: number;
   orderToConfirmMs: number;
   withinTarget: boolean;
+  /** ISO UTC; null si no hay cruce válido. */
+  crossedAt: string | null;
+  crossingToConfirmMs: number | null;
+  withinTargetSinceCrossing: boolean | null;
 }
 
 export interface GateResponseExport {
