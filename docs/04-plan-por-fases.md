@@ -7,7 +7,7 @@ Plan priorizado para llevar el prototipo a un sistema **robusto, production-read
 ## Horizonte temporal
 - **Tope:** noviembre. **Ideal:** mediados de septiembre. Son fechas **holgadas** (colchón), no un cronograma inflado.
 - **Cadencia real:** desarrollo asistido por IA (Claude Code) → se avanza en **días por fase, no semanas**. Medir por **entregable**, no por calendario.
-- **Orden:** Fase 0 (auth/multi-tenant) → Fases 1–2 (agente-cerebro, el diferenciador) → Fase 3 (robustez del `lpr/`) → Fase 4 (hardening pre-piloto: seguridad, base de producción, privacidad) → Fase 5 (banco de pruebas y benchmark de visión, en paralelo con la 4) → Fase 6 (kiosko QR, pendiente de confirmación) → Fase 7 (piloto y validación). La redacción de la tesis corre en paralelo desde ya.
+- **Orden:** Fase 0 (auth/multi-tenant) → Fases 1–2 (agente-cerebro, el diferenciador) → Fase 3 (robustez del `lpr/`) → Fase 4 (hardening pre-piloto: seguridad, base de producción, privacidad) → Fase 5 (banco de pruebas y benchmark de visión, en paralelo con la 4) → Fase 6 (kiosko QR) → Fase 7 (piloto y validación). La redacción de la tesis corre en paralelo desde ya.
 - **Replanificación (2026-10-08):** una auditoría integral (estado por subsistema, builds/tests, seguridad y fuentes de video; ver memoria del proyecto) concluyó que el sistema **no es apto para piloto**: hay caminos que abren el portón sin aprobación, el repo es público con credenciales en su historial, no existe migración base de BD ni CI, y faltan mínimos de la Ley 21.719. Las Fases 4–7 se reescribieron a partir de esa auditoría.
 - Regla: no sobredimensionar; la Fase 0 es plumbing con librería, debe ser rápida.
 
@@ -85,8 +85,9 @@ Dejar el pipeline de visión **correcto, desplegable y operable** antes de medir
 >
 > El diseño, los contratos y el cierre de cada fase están en [modulos/hardening-pre-piloto.md](modulos/hardening-pre-piloto.md). La privacidad está en [modulos/privacidad-ley-21719.md](modulos/privacidad-ley-21719.md) y la guía de smoke en [modulos/smoke-pre-piloto.md](modulos/smoke-pre-piloto.md).
 >
+> **P10** cerrada: PR #57 integrado a `main` el 2026-10-20.
+>
 > Pendiente:
-> - **P10:** commits y PR.
 > - **Smoke manual.**
 > - **Operación de Benjamin** (§7 del doc de hardening): secretos, BD limpia, backfill, hubs, Vercel, ruleset de `main` y Raspberry de 64 bits.
 >
@@ -123,7 +124,13 @@ Dejar el pipeline de visión **correcto, desplegable y operable** antes de medir
   - La voz **no** se usa para identificar; si algún día se usa, pasa a ser dato biométrico y requiere consentimiento expreso.
 - **Entregable:** sistema **apto para piloto**: sin caminos de apertura no autorizados, aislado por condominio, desplegable desde migraciones, con CI en verde y mínimos de privacidad cumplidos.
 
-## Fase 5 — Visión: banco de pruebas, benchmark y rendimiento 🔴 *(en paralelo con la Fase 4)*
+## Fase 5 — Visión: banco de pruebas, benchmark y rendimiento 🟡 *(en paralelo con la Fase 4)*
+> **Estado (2026-12-28): en progreso.**
+> - **Hecho:** cámaras reales conectadas a través del NVR; runtime NCNN para CPU y modo reposo; voto de patente por vehículo, dirección por trayectoria y emisión por cruce de línea; herramientas de repetición con video grabado (`lpr/tools/`).
+> - **Falta:** auditoría manual de precisión contra video y mejorar la lectura nocturna.
+>
+> La planificación original queda abajo como referencia. Detalle en [modulos/vision.md](modulos/vision.md).
+
 > Sobre un `lpr/` ya correcto y desplegable (Fase 3), recién ahora tiene sentido medir y optimizar. Primero el **banco de pruebas**, porque sin datos con verdad de terreno cualquier optimización es a ciegas.
 
 - **5.A — Banco de pruebas (1–2 días)**
@@ -147,7 +154,11 @@ Dejar el pipeline de visión **correcto, desplegable y operable** antes de medir
   - (Opcional, objetivo 1) reconocimiento de **rostros**.
 - **Entregable:** pipeline de visión validado con números reales + costo/cámaras por condominio (input de pricing del SaaS).
 
-## Fase 6 — Kiosko QR de acceso peatonal 🔴 *(pendiente de confirmación)*
+## Fase 6 — Kiosko QR de acceso peatonal 🟡
+> **Estado (2026-12-28): en progreso, con un cambio de diseño.** No hay un equipo fijo en la entrada, por riesgo de robo: la visita escanea un **QR impreso** y usa el conserje digital desde su celular ([modulos/kiosco-virtual.md](modulos/kiosco-virtual.md)). Reemplaza al firmware de kiosko ESP32 con QR rotativo planificado abajo.
+> - **Hecho:** canje de QR, kiosco virtual, conserje de voz y dos módulos ESP32 con relé en paralelo al pulsador, para el portón y la puerta peatonal (`edge/gate-module/`).
+> - **Falta:** prueba completa en terreno con visitas reales.
+
 > Decisión de integración con el citófono: ver [investigaciones/aiphone-gt-vs-kiosko-qr](investigaciones/aiphone-gt-vs-kiosko-qr/informe.md) (informe y notas, 2026-09-26). Se recomienda el **kiosko QR** frente a intervenir la placa del Aiphone: no anula la garantía, no requiere asamblea extraordinaria (Ley 21.442) y, si falla, el citófono sigue funcionando. El **Aiphone queda intacto** como canal para quien no tiene smartphone.
 
 - **Prerrequisitos**
@@ -163,7 +174,11 @@ Dejar el pipeline de visión **correcto, desplegable y operable** antes de medir
 - **Módulo de apertura en el lado protegido (1–2 días):** `vigilia-hub` con relé de señal con contacto de oro (Omron G5V-1) o PhotoMOS (AQY212) hacia **BP** (puerta, pulso de ~0,5 s), y relé hacia la entrada **P.P./START** del motor (portón, pulso corto de 200–500 ms), con watchdog. Los módulos de relé genéricos con contacto de plata no son fiables con la baja corriente de BP.
 - **Entregable:** visitante → QR → conserje IA en su celular → residente aprueba en la app → se abre la puerta o el portón, con todo registrado.
 
-## Fase 7 — Piloto San Lorenzo y validación (objetivo 5) 🔴
+## Fase 7 — Piloto San Lorenzo y validación (objetivo 5) 🟡
+> **Estado (2026-12-28): en progreso.**
+> - **Hecho:** producción desplegada en un servidor propio, primeros residentes cargados y métricas en el panel: lectura de patentes y respuesta del portón, desde la aparición y desde el cruce de la línea ([modulos/metricas-lpr.md](modulos/metricas-lpr.md)).
+> - **Falta:** resultados del piloto con más datos, auditoría manual y encuesta de satisfacción.
+
 - Despliegue en la RPi/servidor del piloto **desde migraciones y CI** (Fase 4).
 - **Métricas al dashboard** para admins + métricas internas:
   - Latencia **punta a punta** (cámara → decisión → portón), no solo la del backend (`responseTimeMs`).
