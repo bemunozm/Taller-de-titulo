@@ -7,7 +7,7 @@ cada dato y qué NO miden. Contratos: `contracts/vehicle-crossings.json`, `contr
 | Métrica | Meta | Sección de `GET /dashboard/metrics/overview` |
 | --- | --- | --- |
 | Lectura de patentes diurna | >= 80 % de los vehículos contados | `plateReadRate` |
-| Tiempo de respuesta de apertura del portón | total <= 5000 ms (95 % de las aperturas) | `gateResponse` |
+| Tiempo de respuesta de apertura del portón (desde la aparición y desde el cruce de la línea) | <= 5000 ms (95 % de las aperturas) | `gateResponse` |
 
 La sección que ya existía (`response`) NO cambia de forma ni de nombre en el cable. Mide otra
 cosa (de la emisión de la patente a la decisión del sistema) y la pantalla la rotula
@@ -187,6 +187,33 @@ Un cruce sin patente solo se reserva una pasada si no hay otro cruce con patente
 * **Exportación**: `GET /dashboard/metrics/gate-response/detailed` (total y los cinco tramos por
   apertura, sin patente en ninguna forma).
 * `responseTimeMs` y la sección `response` se conservan intactos (compatibilidad).
+
+### Segunda medida: desde el cruce de la línea (`sinceCrossing`)
+
+* **Definición**: desde que el vehículo **cruza la línea** de la cámara hasta que el ESP32 confirma
+  el pulso: `crossingToConfirm = openConfirmedAt - crossedAt` (`crossedAt` lo informa el worker en
+  `meta.timing`).
+* **Por qué existe**: en la entrada el sistema **espera a propósito el cruce** antes de abrir, y lo
+  que pasa antes de la línea depende de cómo conduce la persona (se detiene, avanza lento), no del
+  sistema.
+* **Las dos se conservan**: la medida desde la aparición **no cambia** (mismos campos y mismo
+  cálculo); esta se agrega al lado, con la misma meta (`targetMs`, `targetRate`).
+* **Qué entra**: solo aperturas que ya entran a `n` y además cumplen
+  `vehicleFirstSeenAt <= crossedAt <= emittedAt`. El resto se informa en
+  `sinceCrossing.withoutCrossing` (`sinceCrossing.n + withoutCrossing = n`).
+* **Estadística**: `n`, mediana, p95, promedio, `withinTarget` y `withinTargetPct`; con `n = 0`, las
+  medianas y porcentajes son `null`.
+* **Día y noche** (ambas medidas): `daytime` y `nighttime` (`n`, mediana, `withinTarget`,
+  `withinTargetPct`) según la hora local de `openConfirmedAt` y la franja `METRICS_DAYTIME_*` de la
+  sección 5 (07:00 es diurno, 20:00 es nocturno). `daytime.n + nighttime.n = n`.
+* **Exportación** (campos nuevos por fila): `crossedAt` (ISO UTC), `crossingToConfirmMs` y
+  `withinTargetSinceCrossing` (`crossingToConfirmMs <= targetMs`); los tres son `null` sin cruce
+  válido.
+* **Límites**:
+  * Las aperturas sin cruce válido quedan fuera de esta medida (no de la original), así que las dos
+    pueden calcularse sobre conjuntos distintos.
+  * El resultado depende de **dónde se dibuje la línea**: moverla cambia la serie.
+  * Si la patente se confirma **después** del cruce, ese tiempo **sí cuenta**.
 
 ### Limitaciones
 

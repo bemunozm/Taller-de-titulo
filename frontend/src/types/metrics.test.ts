@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { overviewFixture } from '@/test/metricsFixtures'
-import { GATE_STAGE_KEYS, metricsOverviewSchema } from './metrics'
+import { GATE_STAGE_KEYS, gateResponseExportSchema, metricsOverviewSchema } from './metrics'
 
 // Contrato compartido con el backend: contracts/metrics-lpr.json (los ejemplos son lo que el servidor manda).
 interface MetricsContract {
@@ -40,6 +40,37 @@ describe('metricsOverviewSchema con las secciones LPR del contrato', () => {
     const parsed = metricsOverviewSchema.parse(old)
     expect(parsed.plateReadRate).toBeUndefined()
     expect(parsed.gateResponse).toBeUndefined()
+  })
+
+  it('un servidor que aún no envía el cruce ni las franjas no deja sin vista la respuesta del portón', () => {
+    const example = JSON.parse(JSON.stringify(contract.gateResponse.example)) as { data: Record<string, unknown> }
+    delete example.data.daytime
+    delete example.data.nighttime
+    delete example.data.sinceCrossing
+    const parsed = metricsOverviewSchema.parse({ ...base, gateResponse: example })
+    expect(parsed.gateResponse).toEqual(example)
+  })
+
+  it('la exportación del portón conserva las columnas del cruce y también se lee sin ellas', () => {
+    const row = {
+      attemptId: 'a1',
+      cameraId: null,
+      cameraName: null,
+      vehicleFirstSeenAt: '2026-12-08T15:30:00Z',
+      openConfirmedAt: '2026-12-08T15:30:03Z',
+      totalMs: 3000,
+      appearToFirstReadMs: 1000,
+      firstReadToEmitMs: 1000,
+      emitToDecisionMs: 500,
+      decisionToOrderMs: 30,
+      orderToConfirmMs: 470,
+      withinTarget: true,
+    }
+    const crossing = { crossedAt: '2026-12-08T15:30:02Z', crossingToConfirmMs: 1000, withinTargetSinceCrossing: true }
+    const noCrossing = { crossedAt: null, crossingToConfirmMs: null, withinTargetSinceCrossing: null }
+    const rows = [{ ...row, ...crossing }, { ...row, ...noCrossing }, row]
+    const range = { from: 'a', to: 'b', timezone: 'America/Santiago' }
+    expect(gateResponseExportSchema.parse({ range, rows, total: 3, truncated: false }).rows).toEqual(rows)
   })
 
   it('una sección con forma inesperada cuenta como fallida sin tumbar el resto', () => {

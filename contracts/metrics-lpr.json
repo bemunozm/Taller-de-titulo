@@ -111,7 +111,10 @@
       "targetRate": 95,
       "excluded": "number: intentos Permitidos automaticos con openConfirmedAt a los que les falta timing o cuya cadena no es monotona (no entran a n; sirve para que la UI avise 'x sin timing completo')",
       "stages": "[{ key: <uno de stageKeysOrder, en ese orden>, medianMs: number | null, p95Ms: number | null, averageMs: number | null }] siempre 5 entradas",
-      "total": "{ key: 'appear_to_confirm', medianMs, p95Ms, averageMs } (los mismos medianMs/p95Ms/averageMs de arriba; repetidos para que la barra apilada y la leyenda lean un solo tipo)"
+      "total": "{ key: 'appear_to_confirm', medianMs, p95Ms, averageMs } (los mismos medianMs/p95Ms/averageMs de arriba; repetidos para que la barra apilada y la leyenda lean un solo tipo)",
+      "daytime": "{ n, medianMs: number | null, withinTarget, withinTargetPct: number | null }: el total (desde la aparicion) solo de las aperturas cuyo openConfirmedAt cae en la franja diurna (METRICS_DAYTIME_*, hora de Chile, inicio inclusivo y fin exclusivo)",
+      "nighttime": "mismo tipo que daytime, para el resto del dia. daytime.n + nighttime.n = n",
+      "sinceCrossing": "la MISMA apertura medida desde que el vehiculo cruza la linea de la camara: crossing_to_confirm = openConfirmedAt - crossedAt. No depende de como conduce la persona antes de la linea. Solo intentos que ya entran a n y ademas tienen vehicleFirstSeenAt <= crossedAt <= emittedAt. { n, medianMs: number | null, p95Ms: number | null, averageMs: number | null, withinTarget, withinTargetPct: number | null, withoutCrossing: number (intentos de n sin cruce valido; sinceCrossing.n + withoutCrossing = n), daytime, nighttime (mismo tipo que arriba) }. Usa los mismos targetMs y targetRate."
     },
     "note": "La mediana de los tramos NO suma la mediana del total (las medianas no son aditivas): la barra apilada de la UI debe usar averageMs de cada tramo (que SI suma al averageMs del total) y mostrar las medianas como cifra secundaria.",
     "example": {
@@ -133,7 +136,14 @@
           { "key": "decision_to_order", "medianMs": 20, "p95Ms": 60, "averageMs": 30 },
           { "key": "order_to_confirm", "medianMs": 400, "p95Ms": 700, "averageMs": 470 }
         ],
-        "total": { "key": "appear_to_confirm", "medianMs": 3100, "p95Ms": 5200, "averageMs": 3300 }
+        "total": { "key": "appear_to_confirm", "medianMs": 3100, "p95Ms": 5200, "averageMs": 3300 },
+        "daytime": { "n": 34, "medianMs": 2900, "withinTarget": 33, "withinTargetPct": 97.1 },
+        "nighttime": { "n": 6, "medianMs": 4400, "withinTarget": 4, "withinTargetPct": 66.7 },
+        "sinceCrossing": {
+          "n": 38, "medianMs": 900, "p95Ms": 3100, "averageMs": 1200, "withinTarget": 37, "withinTargetPct": 97.4, "withoutCrossing": 2,
+          "daytime": { "n": 33, "medianMs": 800, "withinTarget": 33, "withinTargetPct": 100 },
+          "nighttime": { "n": 5, "medianMs": 2700, "withinTarget": 4, "withinTargetPct": 80 }
+        }
       }
     },
     "export": {
@@ -152,7 +162,10 @@
         "emitToDecisionMs": "number",
         "decisionToOrderMs": "number",
         "orderToConfirmMs": "number",
-        "withinTarget": "boolean (totalMs <= targetMs)"
+        "withinTarget": "boolean (totalMs <= targetMs)",
+        "crossedAt": "ISO UTC | null (null si no hay cruce valido)",
+        "crossingToConfirmMs": "number | null (openConfirmedAt - crossedAt)",
+        "withinTargetSinceCrossing": "boolean | null (crossingToConfirmMs <= targetMs; null sin cruce valido)"
       }
     }
   },

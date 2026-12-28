@@ -246,6 +246,7 @@ export function MetricsView() {
           <GateResponseSection
             section={overview.gateResponse}
             periodLabel={periodLabel}
+            band={overview.plateReadRate?.ok ? overview.plateReadRate.data.band : undefined}
             exporting={exportingSection === 'gate'}
             onExport={handleExportGate}
             onRetry={retry}

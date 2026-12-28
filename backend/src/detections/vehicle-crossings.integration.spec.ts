@@ -1298,6 +1298,8 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
         organizationId?: string;
         breakChain?: boolean;
         skipTiming?: boolean;
+        /** ms antes de la confirmación en que cruzó la línea; sin él, sin cruce. */
+        crossedBefore?: number;
       } = {},
     ): Promise<string> => {
       const [first, emit, decide, order, confirm] = stages;
@@ -1334,6 +1336,8 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
                   ? confirmedMinus.seen + 1000
                   : confirmedMinus.firstRead,
               ),
+          crossedAt:
+            over.crossedBefore === undefined ? null : t(over.crossedBefore),
           emittedAt: over.skipTiming ? null : t(confirmedMinus.emitted),
           decidedAt: over.skipTiming ? null : t(confirmedMinus.decision),
           openOrderedAt: over.skipTiming ? null : t(confirmedMinus.order),
@@ -1425,6 +1429,86 @@ suite('Cruces de vehículo y métricas LPR (Postgres real)', () => {
       });
       expect(data.stages).toHaveLength(5);
       expect(data.stages.every((s) => s.medianMs === null)).toBe(true);
+    });
+
+    // Base [1000, 1000, 400, 20, 400]: total 2820, emitida 820 ms y vista 2820 ms antes de confirmar.
+    const BASE: [number, number, number, number, number] = [
+      1000, 1000, 400, 20, 400,
+    ];
+
+    it('día/noche: 07:00 y 19:59 son diurnos; 06:59 y 20:00 nocturnos', async () => {
+      await seedOpening(day(8, 6, 59), BASE, { crossedBefore: 900 });
+      await seedOpening(day(8, 7, 0), BASE, { crossedBefore: 1000 });
+      await seedOpening(day(8, 19, 59), BASE, { crossedBefore: 1200 });
+      await seedOpening(day(8, 20, 0), [6000, 1000, 400, 20, 400], {
+        crossedBefore: 6000,
+      });
+
+      const data = await metrics().gateResponse(FROM, TO, ctxA);
+
+      expect(data.n).toBe(4);
+      expect(data.daytime).toEqual({
+        n: 2,
+        medianMs: 2820,
+        withinTarget: 2,
+        withinTargetPct: 100,
+      });
+      expect(data.nighttime).toEqual({
+        n: 2,
+        medianMs: 5320, // (2820 + 7820) / 2
+        withinTarget: 1,
+        withinTargetPct: 50,
+      });
+      expect(data.sinceCrossing).toMatchObject({
+        n: 4,
+        medianMs: 1100,
+        averageMs: 2275,
+        withinTarget: 3,
+        withinTargetPct: 75,
+        withoutCrossing: 0,
+        daytime: { n: 2, medianMs: 1100, withinTarget: 2 },
+        nighttime: { n: 2, medianMs: 3450, withinTarget: 1 },
+      });
+    });
+
+    it('sin cruce o con el cruce fuera de orden: entra a n pero no a sinceCrossing; exportación con nulls', async () => {
+      const valid = await seedOpening(day(8, 10), BASE, {
+        crossedBefore: 1500,
+      });
+      const none = await seedOpening(day(8, 10, 1), BASE);
+      // Antes de aparecer (> 2820) y después de la emisión (< 820).
+      const early = await seedOpening(day(8, 10, 2), BASE, {
+        crossedBefore: 3000,
+      });
+      const late = await seedOpening(day(8, 10, 3), BASE, {
+        crossedBefore: 500,
+      });
+
+      const data = await metrics().gateResponse(FROM, TO, ctxA);
+      expect(data.n).toBe(4);
+      expect(data.medianMs).toBe(2820);
+      expect(data.sinceCrossing).toMatchObject({
+        n: 1,
+        medianMs: 1500,
+        p95Ms: 1500,
+        withoutCrossing: 3,
+        nighttime: { n: 0, medianMs: null, withinTargetPct: null },
+      });
+
+      const { rows } = await metrics().gateResponseExport(FROM, TO, ctxA);
+      const byId = new Map(rows.map((r) => [r.attemptId, r]));
+      expect(byId.get(valid)).toMatchObject({
+        crossedAt: new Date(day(8, 10).getTime() - 1500).toISOString(),
+        crossingToConfirmMs: 1500,
+        withinTargetSinceCrossing: true,
+      });
+      for (const id of [none, early, late]) {
+        expect(byId.get(id)).toMatchObject({
+          crossedAt: null,
+          crossingToConfirmMs: null,
+          withinTargetSinceCrossing: null,
+        });
+      }
     });
 
     it('overview: las dos secciones nuevas conviven con las demás y una falla no tumba al resto', async () => {
