@@ -53,6 +53,7 @@ const EXPECTED_CRON_JOBS = [
   'privacy-retention',
   'push-devices.inactive',
   'monitor.plate-readers',
+  'monitor.vision-fleet',
   'monitor.gate-modules',
   'monitor.system-errors',
   'household-invitations.expire',

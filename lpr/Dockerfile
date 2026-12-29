@@ -170,8 +170,10 @@ VOLUME ["/app/lpr/detecciones", "/app/lpr/logs"]
 
 EXPOSE 8000
 
+# Unhealthy tambien si pasado el plazo de gracia (180 s) el manager nunca pudo reconciliar las
+# camaras con el backend (`reconcileOverdue`). Una camara caida no cambia este resultado.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ.get('WORKER_MANAGER_PORT', '8000'), timeout=4)"]
+    CMD ["python", "-c", "import json, os, sys, urllib.request; r = urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ.get('WORKER_MANAGER_PORT', '8000'), timeout=4); sys.exit(1 if json.load(r).get('reconcileOverdue') else 0)"]
 
 ENTRYPOINT ["tini", "--"]
 CMD ["python", "-m", "lpr.manager"]
