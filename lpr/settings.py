@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     # Popen y nunca poll()/wait(): un worker caído quedaba zombie y /health
     # mentía. Este hilo cosecha procesos muertos y los reinicia con backoff,
     # hasta un tope de reinicios por cámara dentro de una ventana.
+    # Cada cuántos segundos el manager vuelve a pedir las cámaras al backend tras el primer
+    # éxito, para recuperar las que falten. 0 = solo al arrancar (con sus reintentos).
+    LPR_RECONCILE_INTERVAL_SECONDS: float = Field(300.0, ge=0)
     LPR_SUPERVISOR_INTERVAL: float = Field(5.0, gt=0)
     LPR_SUPERVISOR_MAX_RESTARTS: int = Field(5, ge=0)
     LPR_SUPERVISOR_RESTART_WINDOW_SECONDS: float = Field(300.0, gt=0)

@@ -11,6 +11,8 @@ import secrets
 import threading
 import subprocess
 import logging
+from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Dict, Iterable, Optional
 import requests
@@ -90,11 +92,33 @@ _HOST_HTTP.trust_env = False
 # intervención manual). El registro no hace I/O: lo empuja el supervisor.
 _PENDING_PUSH: set = set()
 
+# Serializa las altas/bajas explícitas con la reconciliación: la comprobación "¿cambió desde que
+# empezó mi ciclo?" y el alta deben ser atómicas. Orden de candados: _REGISTRY_LOCK -> _LOCK.
+_REGISTRY_LOCK = threading.RLock()
+# cameraId -> número de secuencia de su última alta/baja. La reconciliación no toca una cámara que
+# cambió después de que empezó (si no, resucitaría una cámara recién dada de baja).
+_CHANGE_SEQ: Dict[str, int] = {}
+_SEQ = 0
+
 _SHUTDOWN_EVENT = threading.Event()
 # Despierta al supervisor antes de su intervalo (p. ej. tras registrar una cámara).
 _WAKE_EVENT = threading.Event()
 _SUPERVISOR_THREAD: Optional[threading.Thread] = None
 _LEGACY_CLEANUP_THREAD: Optional[threading.Thread] = None
+_RECONCILE_THREAD: Optional[threading.Thread] = None
+# Propio y nuevo en cada arranque: un reconciliador rezagado nunca registra tras el apagado.
+_RECONCILE_STOP = threading.Event()
+
+# Reintentos de la reconciliación contra el backend.
+RECONCILE_RETRY_BASE_SECONDS = 2.0
+RECONCILE_RETRY_MAX_SECONDS = 30.0
+# 401/403 y otras respuestas que no se arreglan solas: ritmo lento.
+RECONCILE_REJECTED_RETRY_SECONDS = 300.0
+# Pasado este plazo sin ninguna reconciliación exitosa, /health marca `reconcileOverdue`
+# (el HEALTHCHECK del contenedor lo trata como unhealthy).
+RECONCILE_GRACE_SECONDS = 180.0
+_STARTED_AT: Optional[float] = None  # time.monotonic() del arranque
+_LAST_RECONCILED_AT: Optional[float] = None  # epoch del último éxito
 
 LOG_DIR = Path(__file__).parent.parent / 'logs'
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -388,6 +412,13 @@ def _stop_host(mode: str) -> None:
             del _HOSTS[mode]
 
 
+def _mark_changed(camera_id: str) -> None:
+    """Anota un alta/baja. El llamador debe tener `_LOCK` tomado."""
+    global _SEQ
+    _SEQ += 1
+    _CHANGE_SEQ[camera_id] = _SEQ
+
+
 @APP.post('/register-camera')
 def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret)):
     if not payload.rtspUrl:
@@ -422,7 +453,8 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
     }
     # Proceso que le toca (el de su modo o un shard extra de patentes, ver LPR_PLATE_HOST_GROUPS).
     host_id = _host_key_for(new_cam)
-    with _LOCK:
+    with _REGISTRY_LOCK, _LOCK:
+        _mark_changed(camera_id)
         existing = _CAMERAS.get(camera_id)
         host = _HOSTS.get(host_id)
 
@@ -474,7 +506,8 @@ def register_camera(payload: RegisterPayload, auth: bool = Depends(_check_secret
 @APP.post('/unregister-camera')
 def unregister_camera(payload: UnregisterPayload, auth: bool = Depends(_check_secret)):
     camera_id = payload.cameraId
-    with _LOCK:
+    with _REGISTRY_LOCK, _LOCK:
+        _mark_changed(camera_id)
         cam = _CAMERAS.pop(camera_id, None)
         if cam is None:
             return {'status': 'not_found'}
@@ -796,7 +829,19 @@ def health():
         for cam_id, view in views.items()
     ]
     alive_count = sum(1 for w in workers if w['alive'])
-    return {'ok': True, 'running_workers': alive_count, 'workers': workers, 'hosts': hosts}
+    return {'ok': True, 'running_workers': alive_count, 'workers': workers, 'hosts': hosts,
+            **_reconcile_health()}
+
+
+def _reconcile_health() -> Dict:
+    last = _LAST_RECONCILED_AT
+    overdue = bool(BACKEND_URL) and last is None and _STARTED_AT is not None \
+        and time.monotonic() - _STARTED_AT > RECONCILE_GRACE_SECONDS
+    return {
+        'reconciled': last is not None,
+        'lastReconciledAt': None if last is None else datetime.fromtimestamp(last, timezone.utc).isoformat(),
+        'reconcileOverdue': overdue,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1036,7 +1081,10 @@ def _warn_unmatched_plate_group_ids(known_ids) -> None:
 
 @APP.on_event('startup')
 def _start_background_threads():
-    global _SUPERVISOR_THREAD, _LEGACY_CLEANUP_THREAD
+    global _SUPERVISOR_THREAD, _LEGACY_CLEANUP_THREAD, _RECONCILE_THREAD, _RECONCILE_STOP
+    global _STARTED_AT, _LAST_RECONCILED_AT
+    _STARTED_AT = time.monotonic()
+    _LAST_RECONCILED_AT = None
     _log_plate_groups()
     _SHUTDOWN_EVENT.clear()
     _WAKE_EVENT.clear()
@@ -1044,12 +1092,20 @@ def _start_background_threads():
     _SUPERVISOR_THREAD.start()
     _LEGACY_CLEANUP_THREAD = threading.Thread(target=_legacy_cleanup, name='lpr-legacy-cleanup', daemon=True)
     _LEGACY_CLEANUP_THREAD.start()
+    # En segundo plano: un backend que aún no resuelve (reinicio del servidor) no frena uvicorn.
+    _RECONCILE_STOP = threading.Event()
+    _RECONCILE_THREAD = threading.Thread(target=_reconcile_loop, args=(_RECONCILE_STOP,), name='lpr-reconcile',
+                                         daemon=True)
+    _RECONCILE_THREAD.start()
 
 
 @APP.on_event('shutdown')
 def _stop_background_threads():
     _SHUTDOWN_EVENT.set()
     _WAKE_EVENT.set()
+    _RECONCILE_STOP.set()
+    if _RECONCILE_THREAD is not None:
+        _RECONCILE_THREAD.join(timeout=6)
     if _SUPERVISOR_THREAD is not None:
         _SUPERVISOR_THREAD.join(timeout=5)
     if _LEGACY_CLEANUP_THREAD is not None:
@@ -1070,109 +1126,217 @@ def _backend_auth_headers() -> Dict[str, str]:
     return {'x-api-key': api_key} if api_key else {}
 
 
-@APP.on_event('startup')
-def reconcile_with_backend():
-    """Al iniciar, consulta el backend (si está configurado) y registra las
-    cámaras con enableLpr / enableGuardian.
+class ReconcileOutcome(str, Enum):
+    OK = 'ok'
+    PARTIAL = 'partial'          # la lista llegó, pero alguna fuente falló de forma transitoria
+    UNAVAILABLE = 'unavailable'  # red/DNS/timeout/429/5xx: reintentar pronto
+    REJECTED = 'rejected'        # 401/403 u otra respuesta que no se arregla sola: reintentar lento
+    DISABLED = 'disabled'        # sin backend o sin API key: nada que reintentar
+
+
+class _BackendRejected(Exception):
+    def __init__(self, status_code: int):
+        super().__init__(status_code)
+        self.status_code = status_code
+
+
+def _is_transient_status(status_code: int) -> bool:
+    return status_code == 429 or status_code >= 500
+
+
+def _register_if_needed(payload: RegisterPayload, cycle_seq: int, stop: threading.Event) -> None:
+    """Alta idempotente desde la reconciliación. No llama a `register_camera` si la cámara ya
+    está registrada con la misma configuración (así no se re-empuja ni se revive una `failed`,
+    que respeta su tope de reinicios), ni si cambió por un alta/baja posterior al inicio del
+    ciclo."""
+    with _REGISTRY_LOCK:
+        if stop.is_set():
+            return
+        with _LOCK:
+            if _CHANGE_SEQ.get(payload.cameraId, 0) > cycle_seq:
+                return
+            existing = _CAMERAS.get(payload.cameraId)
+            sub_url = payload.subRtspUrl if payload.mode == 'patente' else None
+            if (existing is not None and existing['mode'] == payload.mode and existing['rtspUrl'] == payload.rtspUrl
+                    and existing.get('subRtspUrl') == sub_url
+                    and _host_key_for(existing) == _host_key_for(
+                        {'cameraId': payload.cameraId, 'mode': payload.mode, 'mountPath': payload.mountPath})):
+                return
+        register_camera(payload, True)
+
+
+def reconcile_with_backend(stop: Optional[threading.Event] = None) -> ReconcileOutcome:
+    """Consulta el backend y registra las cámaras con enableLpr / enableGuardian que faltan o
+    cambiaron. No detiene cámaras que el backend ya no lista (eso lo hace el push de baja).
 
     Usa `GET /workers/cameras` y `GET /workers/cameras/{id}/source`, acotados
     al condominio de la API key (`x-api-key: LPR_SERVICE_API_KEY`). Una key sin
     condominio recibe 403; sin key, 401.
     """
+    global _LAST_RECONCILED_AT
     if not BACKEND_URL:
-        return
+        return ReconcileOutcome.DISABLED
     headers = _backend_auth_headers()
     if not headers:
         logger.error(
             'LPR_SERVICE_API_KEY no está configurada: no se pueden reconciliar las cámaras con el '
             'backend (GET /workers/cameras exige x-api-key).'
         )
-        return
+        return ReconcileOutcome.DISABLED
+    with _LOCK:
+        cycle_seq = _SEQ
     try:
-        url_base = BACKEND_URL.rstrip('/')
-
-        resp = requests.get(f'{url_base}/workers/cameras', timeout=5, headers=headers, allow_redirects=False)
-        if resp.status_code != 200:
-            logger.error(
-                'Reconciliación de cámaras falló: GET /workers/cameras -> %s '
-                '(401 = key inválida/expirada, 403 = key sin condominio).',
-                resp.status_code,
-            )
-            return
-        cams = resp.json()
-        if not isinstance(cams, list):
-            return
-        lpr_ids = set()
-        for cam in cams:
-            try:
-                cam_id = cam.get('id') or cam.get('mountPath')
-                if not cam_id:
-                    continue
-
-                # Decidir qué modos arrancar
-                enable_lpr = cam.get('enableLpr', False)
-                if enable_lpr:
-                    lpr_ids.update((cam.get('id'), cam.get('mountPath')))
-                enable_guardian = cam.get('enableGuardian', False)
-
-                if not (enable_lpr or enable_guardian):
-                    continue
-
-                # Intentar obtener source desencriptada
-                sresp = requests.get(f"{url_base}/workers/cameras/{cam_id}/source", timeout=5, headers=headers,
-                                 allow_redirects=False)
-                if sresp.status_code != 200:
-                    logger.warning('Sin source para la cámara %s: GET /workers/cameras/:id/source -> %s', cam_id, sresp.status_code)
-                    continue
-                sbody = sresp.json()
-                src = sbody.get('sourceUrl')
-                if not src:
-                    continue
-                if not _is_rtsp_url(src):
-                    # sin citar la URL: lleva credenciales
-                    logger.error('Camara %s omitida en la reconciliacion: sourceUrl no es rtsp:// ni rtsps://', cam_id)
-                    continue
-                # Con WORKERS_READ_FROM_MEDIAMTX el backend manda tambien el sub-stream
-                # (solo para el LPR). Un backend viejo no lo manda.
-                sub_src = sbody.get('subSourceUrl')
-                if not isinstance(sub_src, str) or not sub_src:
-                    sub_src = None
-                elif not _is_rtsp_url(sub_src):
-                    logger.error('Camara %s omitida en la reconciliacion: subSourceUrl no es rtsp:// ni rtsps://', cam_id)
-                    continue
-
-                # Arrancar LPR si aplica
-                if enable_lpr:
-                    try:
-                        payload = RegisterPayload(cameraId=cam_id, rtspUrl=src, mountPath=cam.get('mountPath'),
-                                                  subRtspUrl=sub_src)
-                        register_camera(payload, True)
-                    except Exception as e:
-                        logger.error(f"Error arrancando LPR para {cam_id} en startup: {e}")
-
-                # Arrancar Guardián si aplica
-                if enable_guardian:
-                    try:
-                        # Usar ID con sufijo para no colisionar con LPR en el manager
-                        payload = RegisterPayload(
-                            cameraId=f"{cam_id}_guardia",
-                            rtspUrl=src,
-                            mountPath=cam.get('mountPath'),
-                            mode='guardia'
-                        )
-                        register_camera(payload, True)
-                    except Exception as e:
-                        logger.error(f"Error arrancando Guardián para {cam_id} en startup: {e}")
-
-            except Exception as e:
-                logger.error(f"Error procesando cámara {cam.get('id')} en startup: {e}")
-                continue
-        _warn_unmatched_plate_group_ids(lpr_ids)
+        outcome = _reconcile_pass(BACKEND_URL.rstrip('/'), headers, cycle_seq, stop or threading.Event())
+    except _BackendRejected as e:
+        logger.error(
+            'Reconciliación de cámaras falló: el backend respondió %s '
+            '(401 = key inválida/expirada, 403 = key sin condominio).', e.status_code,
+        )
+        return ReconcileOutcome.REJECTED
+    except (requests.RequestException, ValueError) as e:
+        logger.error('Error reconciliando cámaras con el backend: %s: %s', type(e).__name__, e)
+        return ReconcileOutcome.UNAVAILABLE
     except Exception:
-        # Antes se tragaba en silencio: un backend caído dejaba al manager sin
-        # cámaras y sin rastro en el log.
         logger.exception('Error reconciliando cámaras con el backend')
-        return
+        return ReconcileOutcome.UNAVAILABLE
+    if outcome in (ReconcileOutcome.OK, ReconcileOutcome.PARTIAL):
+        first = _LAST_RECONCILED_AT is None
+        _LAST_RECONCILED_AT = time.time()
+        if first:
+            logger.info('Cámaras reconciliadas con el backend (%s)', outcome.value)
+    return outcome
+
+
+def _reconcile_pass(url_base: str, headers: Dict[str, str], cycle_seq: int,
+                    stop: threading.Event) -> ReconcileOutcome:
+    resp = requests.get(f'{url_base}/workers/cameras', timeout=5, headers=headers, allow_redirects=False)
+    if resp.status_code != 200:
+        if _is_transient_status(resp.status_code):
+            logger.error('Reconciliación de cámaras falló: GET /workers/cameras -> %s', resp.status_code)
+            return ReconcileOutcome.UNAVAILABLE
+        raise _BackendRejected(resp.status_code)
+    cams = resp.json()
+    if not isinstance(cams, list):
+        logger.error('Reconciliación de cámaras falló: GET /workers/cameras no devolvió una lista')
+        return ReconcileOutcome.UNAVAILABLE
+    lpr_ids = set()
+    handled = 0
+    transient = 0
+    for cam in cams:
+        if stop.is_set():
+            break
+        try:
+            cam_id = cam.get('id') or cam.get('mountPath')
+            if not cam_id:
+                continue
+
+            # Decidir qué modos arrancar
+            enable_lpr = cam.get('enableLpr', False)
+            if enable_lpr:
+                lpr_ids.update((cam.get('id'), cam.get('mountPath')))
+            enable_guardian = cam.get('enableGuardian', False)
+
+            if not (enable_lpr or enable_guardian):
+                continue
+
+            # Intentar obtener source desencriptada
+            try:
+                sresp = requests.get(f"{url_base}/workers/cameras/{cam_id}/source", timeout=5, headers=headers,
+                                     allow_redirects=False)
+            except requests.RequestException as e:
+                transient += 1
+                logger.warning('Sin source para la cámara %s: %s', cam_id, type(e).__name__)
+                continue
+            if sresp.status_code != 200:
+                logger.warning('Sin source para la cámara %s: GET /workers/cameras/:id/source -> %s', cam_id, sresp.status_code)
+                if sresp.status_code in (401, 403):
+                    raise _BackendRejected(sresp.status_code)
+                if _is_transient_status(sresp.status_code):
+                    transient += 1
+                continue
+            sbody = sresp.json()
+            src = sbody.get('sourceUrl')
+            if not src:
+                continue
+            if not _is_rtsp_url(src):
+                # sin citar la URL: lleva credenciales
+                logger.error('Camara %s omitida en la reconciliacion: sourceUrl no es rtsp:// ni rtsps://', cam_id)
+                continue
+            # Con WORKERS_READ_FROM_MEDIAMTX el backend manda tambien el sub-stream
+            # (solo para el LPR). Un backend viejo no lo manda.
+            sub_src = sbody.get('subSourceUrl')
+            if not isinstance(sub_src, str) or not sub_src:
+                sub_src = None
+            elif not _is_rtsp_url(sub_src):
+                logger.error('Camara %s omitida en la reconciliacion: subSourceUrl no es rtsp:// ni rtsps://', cam_id)
+                continue
+            handled += 1
+
+            # Arrancar LPR si aplica
+            if enable_lpr:
+                try:
+                    payload = RegisterPayload(cameraId=cam_id, rtspUrl=src, mountPath=cam.get('mountPath'),
+                                              subRtspUrl=sub_src)
+                    _register_if_needed(payload, cycle_seq, stop)
+                except Exception as e:
+                    logger.error(f"Error arrancando LPR para {cam_id} en la reconciliación: {e}")
+
+            # Arrancar Guardián si aplica
+            if enable_guardian:
+                try:
+                    # Usar ID con sufijo para no colisionar con LPR en el manager
+                    payload = RegisterPayload(
+                        cameraId=f"{cam_id}_guardia",
+                        rtspUrl=src,
+                        mountPath=cam.get('mountPath'),
+                        mode='guardia'
+                    )
+                    _register_if_needed(payload, cycle_seq, stop)
+                except Exception as e:
+                    logger.error(f"Error arrancando Guardián para {cam_id} en la reconciliación: {e}")
+
+        except _BackendRejected:
+            raise
+        except Exception as e:
+            logger.error(f"Error procesando cámara {cam.get('id')} en la reconciliación: {e}")
+            continue
+    if _LAST_RECONCILED_AT is None:
+        _warn_unmatched_plate_group_ids(lpr_ids)
+    if not transient:
+        return ReconcileOutcome.OK
+    # Sin ninguna fuente obtenida no se avanzó nada: no cuenta como reconciliado.
+    return ReconcileOutcome.PARTIAL if handled else ReconcileOutcome.UNAVAILABLE
+
+
+def _reconcile_delay(outcome: ReconcileOutcome, failures: int, interval: float) -> float:
+    if outcome is ReconcileOutcome.REJECTED:
+        return RECONCILE_REJECTED_RETRY_SECONDS
+    cap = RECONCILE_RETRY_MAX_SECONDS
+    if outcome is ReconcileOutcome.PARTIAL:
+        # Casi todo está arriba: una fuente que falla siempre no debe insistir cada 30 s.
+        cap = max(cap, interval)
+    return min(RECONCILE_RETRY_BASE_SECONDS * (2 ** min(failures - 1, 16)), cap)
+
+
+def _reconcile_loop(stop: threading.Event) -> None:
+    """Reintenta hasta el primer éxito; después reconcilia cada
+    `LPR_RECONCILE_INTERVAL_SECONDS` (0 = no repetir)."""
+    failures = 0
+    while not stop.is_set():
+        outcome = reconcile_with_backend(stop)
+        if outcome is ReconcileOutcome.DISABLED:
+            return
+        interval = float(settings.LPR_RECONCILE_INTERVAL_SECONDS)
+        if outcome is ReconcileOutcome.OK:
+            failures = 0
+            if interval <= 0:
+                return
+            delay = interval
+        else:
+            failures += 1
+            delay = _reconcile_delay(outcome, failures, interval)
+        if stop.wait(delay):
+            return
 
 
 if __name__ == '__main__':
