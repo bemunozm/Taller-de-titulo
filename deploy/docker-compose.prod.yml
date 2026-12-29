@@ -258,6 +258,9 @@ services:
       WORKER_MANAGER_HOST: 0.0.0.0
       WORKER_MANAGER_PORT: "8000"
       LPR_SERVICE_API_KEY: ${LPR_SERVICE_API_KEY:?LPR_SERVICE_API_KEY is required (issue it after the first admin exists, see README)}
+      # Re-read the camera list from the backend every N seconds to recover missing cameras
+      # (0 = only at startup, which always retries until it succeeds).
+      LPR_RECONCILE_INTERVAL_SECONDS: ${LPR_RECONCILE_INTERVAL_SECONDS:-300}
       # Counts CAMERAS (all modes), not processes, since one process hosts a mode.
       LPR_MAX_PROCS: ${LPR_MAX_PROCS:-14}
       LPR_MAX_WORKERS: ${LPR_MAX_WORKERS:-1}

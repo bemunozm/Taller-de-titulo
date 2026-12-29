@@ -245,6 +245,18 @@ V del cuadro N+1 corre mientras P procesa el N. Orden estricto (un hilo por etap
   - Son solo 8 pasadas, de día, con el mismo ángulo y de una sola tarde. Por la **regla del 3**, 0 incorrectas en 8 es compatible con una tasa real de error de hasta ~37 % (IC 95 %). La diferencia entre 7/8 y 8/8 no es estadísticamente significativa.
   - **Antes del piloto** falta muestra de noche, con lluvia, con motos (sin formato soportado todavía) y con vehículos detenidos frente a la cámara.
 
+## Operación: qué pasa tras un reinicio del servidor
+
+Cuando el host se reinicia, Docker revive todos los contenedores a la vez y **no** aplica `depends_on: service_healthy`: el manager puede arrancar antes de que `backend` resuelva. Las cámaras registradas viven en memoria, así que el manager las vuelve a pedir:
+
+- **Arranque.** En segundo plano (no frena uvicorn) reintenta `GET /workers/cameras` hasta lograrlo: ante DNS/red/timeout/429/5xx espera 2, 4, 8, 16 y luego 30 s; ante 401/403 (u otra respuesta que no se arregla sola) cada 300 s, con error en el log.
+- **Periódica.** Tras el primer éxito repite cada `LPR_RECONCILE_INTERVAL_SECONDS` (300; `0` la desactiva). Solo registra lo que falta o cambió de URL: no reinicia workers iguales ni revive los `failed`.
+- **No detiene cámaras.** Una cámara que el backend deja de listar se da de baja solo por el push `unregister-camera`; si ese push se perdió, se resuelve reiniciando `lpr`.
+- **Salud.** `GET /health` informa `reconciled`, `lastReconciledAt` y `reconcileOverdue` (más de 180 s desde el arranque sin ningún éxito). El HEALTHCHECK del contenedor pasa a `unhealthy` solo por `reconcileOverdue`; Docker no reinicia por eso. Una cámara caída no lo cambia.
+- **Backend.** El monitor `monitor.vision-fleet` (cada minuto) avisa con un WARN, una vez por caída, si el manager responde con `reconciled: false` o sin ningún worker habiendo cámaras con análisis durante dos pasadas, y le empuja las cámaras que no tiene.
+
+Para revisarlo: `docker compose ps lpr` y en el log del manager, `Cámaras reconciliadas con el backend`.
+
 ## Dirección por trayectoria (ByteTrack + línea)
 
 > Fecha: 2026-10-21. Decisión [D8](../05-decisiones-tecnicas.md#d8--dirección-por-trayectoria-del-vehículo-y-pasadas-multicámara--implementado-2026-10-21-falta-gate-completo-y-pr). Mismos clips, verdad terreno y anonimización (P1…P8) que la evaluación de arriba.
