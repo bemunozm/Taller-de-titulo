@@ -60,6 +60,16 @@ interface ExternalSnapshot {
   manager: ManagerState;
   /** `cameraId` del manager (el Guardián lleva `_guardia`) -> estado del worker. */
   workers: Map<string, string>;
+  /** `reconciled` del manager; `null` si no respondió o es uno viejo sin el campo. */
+  reconciled: boolean | null;
+}
+
+/** Estado de la flota de workers según el manager LPR (global, sin condominio). */
+export interface VisionFleetReading {
+  reconciled: boolean | null;
+  runningWorkers: number;
+  /** Ids registrados en el manager (el Guardián lleva `_guardia`), en cualquier estado. */
+  registeredIds: ReadonlySet<string>;
 }
 
 const DEFAULT_CACHE_TTL_MS = 5000;
@@ -210,6 +220,22 @@ export class CameraStatusService {
     return readings;
   }
 
+  /** `null` si el manager no respondió o no está configurado. Usa el mismo caché corto. */
+  async readVisionFleet(): Promise<VisionFleetReading | null> {
+    const external = await this.externalSnapshot();
+    if (external.manager !== 'ok') {
+      return null;
+    }
+    const statuses = [...external.workers.values()];
+    return {
+      reconciled: external.reconciled,
+      runningWorkers: statuses.filter(
+        (status) => status === 'running' || status === 'starting',
+      ).length,
+      registeredIds: new Set(external.workers.keys()),
+    };
+  }
+
   private loadCameras(tenant: TenantContext): Promise<StatusCamera[]> {
     return this.cameraRepository.find({
       where: scopeWhere({}, tenant),
@@ -278,20 +304,25 @@ export class CameraStatusService {
 
   private readManager(
     health: WorkerHealthResponse | null,
-  ): Pick<ExternalSnapshot, 'manager' | 'workers'> {
+  ): Pick<ExternalSnapshot, 'manager' | 'workers' | 'reconciled'> {
     const workers = new Map<string, string>();
     if (health?.status === 'disabled') {
-      return { manager: 'disabled', workers };
+      return { manager: 'disabled', workers, reconciled: null };
     }
     // Un health sano sin `workers` legible no deja saber el estado de las
     // cámaras: se trata como caído, no como "todas sin worker".
     if (!health?.ok || !isManagerHealthDetails(health.details)) {
-      return { manager: 'down', workers };
+      return { manager: 'down', workers, reconciled: null };
     }
     for (const worker of health.details.workers) {
       workers.set(worker.cameraId, workerStatusOf(worker));
     }
-    return { manager: 'ok', workers };
+    const { reconciled } = health.details;
+    return {
+      manager: 'ok',
+      workers,
+      reconciled: typeof reconciled === 'boolean' ? reconciled : null,
+    };
   }
 
   private async safe<T>(operation: () => Promise<T>, fallback: T): Promise<T> {

@@ -13,6 +13,7 @@ import { MediamtxSyncService } from './mediamtx-sync.service';
 import { LprAccessConfigWarner } from './lpr-access-config.warner';
 import { CameraStatusService } from './camera-status.service';
 import { PlateReaderMonitor } from './plate-reader-monitor.service';
+import { VisionFleetMonitor } from './vision-fleet-monitor.service';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { VehicleCrossingsModule } from '../detections/vehicle-crossings.module';
 
@@ -38,6 +39,7 @@ import { VehicleCrossingsModule } from '../detections/vehicle-crossings.module';
     MediamtxSyncService,
     LprAccessConfigWarner,
     PlateReaderMonitor,
+    VisionFleetMonitor,
   ],
   exports: [
     CameraViewGuard,
