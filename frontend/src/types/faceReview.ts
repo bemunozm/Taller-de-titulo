@@ -229,7 +229,7 @@ const identificationSchema = z.object({
     margin: finiteOrNull,
     votes: z.number().int().nonnegative().nullable().catch(null),
     frames: z.number().int().nonnegative().nullable().catch(null),
-    reason: z.unknown(),
+    reason: z.unknown().optional(),
     // Ausente o ilegible: el default depende de si el paso está revisado (ver `buildIdentification`).
     proposalHidden: z.boolean().optional().catch(undefined),
     model: z.string().catch(''),
@@ -267,7 +267,7 @@ const itemSchema = z.object({
   crossedAt: z.string().catch(''),
   hasFace: z.boolean().catch(false),
   hasSnapshot: z.boolean().catch(false),
-  faceShots: z.unknown(),
+  faceShots: z.unknown().optional(),
   identification: identificationSchema,
   // Una revisión que no se entiende NO se lee como "pendiente": la fila se descarta.
   review: decisionSchema.nullable(),
@@ -375,14 +375,14 @@ function parseFaceReviewCrops(data: unknown): FaceReviewCrop[] | null {
 
 const proposalSchema = z.object({
   passageId: z.string().min(1),
-  aggregation: z.unknown().transform(toFaceReviewAggregation),
-  crops: z.unknown().transform(parseFaceReviewCrops),
+  aggregation: z.unknown().optional().transform(toFaceReviewAggregation),
+  crops: z.unknown().optional().transform(parseFaceReviewCrops),
   matched: nullablePerson,
   score: finiteOrNull,
   margin: finiteOrNull,
   votes: countSchema,
   frames: countSchema,
-  reason: z.unknown().transform(toFaceReviewReason),
+  reason: z.unknown().optional().transform(toFaceReviewReason),
   proposalSeenAt: z.string().nullable().catch(null),
 })
 
