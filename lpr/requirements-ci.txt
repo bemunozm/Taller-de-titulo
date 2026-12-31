@@ -26,6 +26,9 @@ opencv-python-headless==4.11.0.86
 Pillow==12.3.0
 requests==2.33.1
 fastapi==0.136.1
+# anyio 4.17 rompe el tope de tiempo del analisis de rostro (la solicitud espera la carga
+# completa en vez de responder 503 al segundo): test_manager_face_analyze lo detecta.
+anyio>=4.13,<4.17
 pydantic==2.13.4
 pydantic-settings==2.14.2
 
