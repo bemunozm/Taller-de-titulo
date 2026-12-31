@@ -92,6 +92,9 @@ requests==2.33.1
 
 # --- Manager / API HTTP ------------------------------------------------------
 fastapi==0.136.1
+# anyio 4.17 rompe el tope de tiempo del analisis de rostro (la solicitud espera la carga
+# completa en vez de responder 503 al segundo): test_manager_face_analyze lo detecta.
+anyio>=4.13,<4.17
 uvicorn[standard]==0.47.0
 pydantic==2.13.4
 # CAUSA RAÍZ del arranque fallido: settings.py hace `from pydantic_settings

@@ -22,7 +22,7 @@
     "@mediapipe/tasks-vision": "1.4.0",
     "@remotion/player": "^4.0.427",
     "@remotion/shapes": "^4.0.427",
-    "@tailwindcss/vite": "^4.1.13",
+    "@tailwindcss/vite": "^4.3.5",
     "@tanstack/react-query": "^5.90.2",
     "axios": "^1.12.2",
     "clsx": "^2.1.1",
@@ -40,8 +40,8 @@
     "recharts": "^3.5.1",
     "remotion": "^4.0.427",
     "socket.io-client": "^4.8.1",
-    "tailwindcss": "^4.1.13",
-    "zod": "^3.25.76"
+    "tailwindcss": "^4.3.5",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^9.36.0",

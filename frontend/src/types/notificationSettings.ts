@@ -16,7 +16,7 @@ export type NotificationUrgency = (typeof NOTIFICATION_URGENCIES)[number]
 /** Hora de Chile `HH:mm` (el tramo puede cruzar la medianoche). */
 const timeOfDaySchema = z.string().regex(/^\d{2}:\d{2}$/)
 
-function lenientArray<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>) {
+function lenientArray<T>(schema: z.ZodType<T>) {
   return z.array(z.unknown()).transform((items): T[] =>
     items.flatMap((item) => {
       const result = schema.safeParse(item)

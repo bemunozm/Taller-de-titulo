@@ -16,7 +16,7 @@ import {
   unitToFormValues,
 } from './unitForm'
 
-function issues(result: { success: boolean; error?: { issues: Array<{ path: Array<string | number>; message: string }> } }) {
+function issues(result: { success: boolean; error?: { issues: Array<{ path: PropertyKey[]; message: string }> } }) {
   return result.success ? [] : (result.error?.issues ?? []).map((issue) => `${issue.path.join('.')}: ${issue.message}`)
 }
 

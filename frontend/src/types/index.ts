@@ -690,8 +690,8 @@ export const createVehicleSchema = z.object({
     // '' = "sin elegir" en el <select>; el payload lo traduce (ver toVehiclePayload).
     vehicleType: z.union([z.literal(''), vehicleTypeSchema]).optional(),
     accessLevel: z.union([z.literal(''), vehicleAccessLevelSchema]).optional(),
-    ownerId: z.string().optional().transform(val => !val || val === '' ? undefined : val),
-    active: z.boolean().default(true).optional(),
+    ownerId: z.string().transform(val => val === '' ? undefined : val).optional(),
+    active: z.boolean().optional(),
     // Solo el super-admin al crear (ver OrganizationScoped).
     organizationId: optionalUuidField,
 })

@@ -58,7 +58,7 @@ export interface HouseholdInvitation {
 }
 
 /** Las entradas que no se pueden leer se descartan en vez de tumbar toda la lista. */
-function tolerantList<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>) {
+function tolerantList<T>(schema: z.ZodType<T>) {
   return z
     .array(z.unknown())
     .catch([])
